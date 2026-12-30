@@ -3314,7 +3314,24 @@ impl GroupMemberFocus {
         (self.current(self.scope, visit, frame)
             && self.scope.session == owner
             && matches!(self.scope.target, CallTarget::Room { group: g, .. } if g == group)
+            && self.control != self.origin
             && focused == Some(self.control)).then_some(self.origin)
+    }
+
+    // Only the retired focus of this exact live call/visit may return.
+    // A duplicate member is as ambiguous as a removed member. Do not let
+    // the old controller edge fall onto a surviving neighbour.
+    fn retired_destination(self, state: &State, scope: VoiceCallScope, visit: u64,
+        frame: u64, focused: Option<Id>) -> Option<Id> {
+        if !self.current(scope, visit, frame) || call_scope(state) != Some(scope)
+            || !matches!(scope.target, CallTarget::Room { .. })
+            || !matches!(focused, Some(id) if id == self.control || id == self.origin)
+        { return None; }
+        let call = state.voice.call.as_ref()?;
+        let present = target_allowed(state, scope.target)
+            && super::group_voice::ordered_party_people(&call.people, state.steam_id)
+                .iter().any(|person| person.steam_id == self.who);
+        (!present).then(|| leave_row_id(scope, visit))
     }
 }
 
@@ -3436,18 +3453,6 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
     {
         restore_dismissed_origin(bp, back.origin);
     }
-    let prior = back.or_else(|| is_group.then(|| ui.ctx().data(|d|
-        d.get_temp::<GroupMemberFocus>(voice_id("group-member-focus")))).flatten())
-        .filter(|p| p.current(scope, controls.visit, controls.frame));
-    if let Some(prior) = prior
-        && (bp.focus.current == Some(prior.control) || bp.focus.current == Some(prior.origin))
-        && !labels.iter().any(|(id, _)| *id == prior.who)
-        && let Some(&(who, _)) = labels.iter().find(|(id, _)| *id != state.steam_id)
-        && baseline.is_some() && controls.enabled && !panel.input_blocked
-    {
-        bp.focus.take_press();
-        bp.focus.redirect_direction(group_member_origin(scope, controls.visit, who));
-    }
     for (person, (id, name)) in participants.into_iter().zip(labels) {
         let own = id == state.steam_id;
         let status = if live { participant_label(state, scope, call, person) }
@@ -3457,8 +3462,19 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         let key = member_controls_id(scope, controls.visit, id);
         let summary = member.map_or_else(|| voice_id((scope, id, "participant-readout")),
             |(scope, visit, who)| group_member_origin(scope, visit, who));
+        let summary_top = panel.y;
         let opened = panel.card(bp, ui, summary, &name, Some(status), sound, false,
             member.is_some() && baseline.is_some() && controls.enabled && !panel.input_blocked);
+        // Summary focus needs the same retirement bookmark as a member
+        // operation, but ordinary Back from a summary still leaves the page.
+        if member.is_some() && baseline.is_some() && controls.enabled && !panel.input_blocked
+            && bp.focus.current == Some(summary) && !bp.focus.by_pointer && ui.is_visible()
+        {
+            panel.group_member_focus = Some(GroupMemberFocus { scope, visit: controls.visit,
+                frame: controls.frame, who: id, control: summary, origin: summary,
+                required: Rect::from_min_max(pos2(panel.left, summary_top),
+                    pos2(panel.left + panel.width, panel.y)), clip: panel.clip });
+        }
         if own { continue; }
         let stream_revision = person.stream_revision;
         // The roster is still the current call during reconnect. Keep its
@@ -4395,6 +4411,26 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             |ticket| current_room_ticket(state, &f.app.client, ticket))
     });
     if let Some((call, scope)) = call_in_view(state, view) {
+        // Resolve a missing member before registering the destination card.
+        // Returning to the current call is navigation only: neither its
+        // Leave action nor any adjacent control inherits an old A/release.
+        if matches!(view, View::Group(_)) && controls.enabled && !controls.block_panel
+            && controls.device_picker.is_none() && ui.is_visible() && !bp.focus.by_pointer
+        {
+            let prior = ui.ctx().data(|d| {
+                d.get_temp::<(u64, GroupMemberFocus)>(voice_id("group-member-back"))
+                    .filter(|(at, _)| *at == controls.frame).map(|(_, bookmark)| bookmark)
+                    .or_else(|| d.get_temp::<GroupMemberFocus>(voice_id("group-member-focus")))
+            });
+            if let Some(destination) = prior.and_then(|prior| prior.retired_destination(
+                state, scope, controls.visit, controls.frame, bp.focus.current))
+            {
+                bp.focus.take_press();
+                restore_dismissed_origin(bp, destination);
+                panel.gate.moving = true;
+                ui.ctx().request_repaint();
+            }
+        }
         render_call_safety(bp, ui, f, &mut panel, &mut controls, call, scope);
         let origin = leave_row_id(scope, controls.visit);
         if bp.focus.current == Some(origin) && let Some(place) = focus_place {
@@ -5485,6 +5521,118 @@ mod tests {
         assert_eq!(f.back(51, owner, 7, 41, Some(control)), None);
         assert_eq!(f.back(50, owner, 7, 42, Some(control)), None);
         assert!(!f.current(VoiceCallScope { target: CallTarget::Room { group: 50, room: 22 }, ..scope }, 7, 41));
+    }
+
+    #[test]
+    fn m25l_removed_group_member_returns_to_current_call_not_neighbor() {
+        let (mut state, _, scope, view) = w40_mic_state(w36_room());
+        assert!(matches!(view, View::Group(_)));
+        let origin = group_member_origin(scope, 7, 41);
+        let control = member_controls_id(scope, 7, 41).with("volume").with("up");
+        let sibling = group_member_origin(scope, 7, 42);
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0));
+        let focus = GroupMemberFocus { scope, visit: 7, frame: 40, who: 41,
+            control, origin, required: bounds, clip: bounds };
+        let member = |steam_id| model::voice::Participant {steam_id, stream_revision: 5, ..Default::default()};
+        state.voice.call.as_mut().unwrap().people = vec![member(41), member(42)];
+        assert_eq!(focus.retired_destination(&state, scope, 7, 41, Some(control)), None);
+        state.voice.call.as_mut().unwrap().people.reverse();
+        assert_eq!(focus.retired_destination(&state, scope, 7, 41, Some(origin)), None);
+        state.voice.call.as_mut().unwrap().people.push(member(41));
+        let destination = leave_row_id(scope, 7);
+        assert_eq!(focus.retired_destination(&state, scope, 7, 41, Some(control)), Some(destination));
+        state.voice.call.as_mut().unwrap().people = vec![member(42)];
+        for focused in [control, origin] {
+            assert_eq!(focus.retired_destination(&state, scope, 7, 41, Some(focused)), Some(destination));
+        }
+        assert_eq!(focus.retired_destination(&state, scope, 7, 41, Some(sibling)), None);
+        state.voice.call.as_mut().unwrap().people.clear();
+        assert_eq!(focus.retired_destination(&state, scope, 7, 41, Some(control)), Some(destination));
+        assert_eq!(focus.retired_destination(&state, scope, 8, 41, Some(control)), None);
+        assert_eq!(focus.retired_destination(&state, scope, 7, 42, Some(control)), None);
+        // Losing the room permission also retires the old member even if
+        // the actor temporarily retains the participant snapshot.
+        let saved_rooms = state.chat_groups.clone();
+        state.chat_groups.clear();
+        state.voice.call.as_mut().unwrap().people = vec![member(41)];
+        assert_eq!(focus.retired_destination(&state, scope, 7, 41, Some(control)), Some(destination));
+        state.chat_groups = saved_rooms;
+        let replacement = VoiceCallScope { generation: scope.generation + 1, ..scope };
+        state.voice_call_scope = Some(replacement);
+        assert_eq!(focus.retired_destination(&state, replacement, 7, 41, Some(control)), None);
+        assert_eq!(focus.retired_destination(&state, scope, 7, 41, Some(control)), None);
+        let summary = GroupMemberFocus { control: origin, ..focus };
+        let CallTarget::Room { group, .. } = scope.target else { unreachable!() };
+        assert_eq!(summary.back(group, scope.session, 7, 41, Some(origin)), None);
+    }
+
+    #[test]
+    fn m25l_member_return_fence_cannot_activate_destination_on_old_release() {
+        use egui::TouchPhase::{Start, End};
+        let (_, session, scope, view) = w40_mic_state(w36_room());
+        let surface = VoiceSurface { view, visit: 7, session: Some(session), call: Some(scope), ..w26_surface() };
+        let destination = leave_row_id(scope, 7);
+        let old_control = member_controls_id(scope, 7, 41).with("volume").with("up");
+        let paint = w26_paint();
+        let mut first = VoiceGate::new(None, surface, 1, true, false);
+        first.observe(destination, paint, &[], false);
+        first.observe(old_control, paint, &[], false);
+        let mut down = VoiceGate::new(Some(first.next), surface, 2, true, false);
+        assert!(down.observe(old_control, paint, &[w26_touch(1, Start, paint.rect.center())], false).held);
+        let mut returned = VoiceGate::new(Some(down.next), surface, 3, true, false);
+        returned.moving = true;
+        let proof = returned.observe(destination, paint, &[w26_touch(1, End, paint.rect.center())], false);
+        assert!(!returned.permit(&proof, true, false));
+        assert!(!returned.permit(&proof, false, false));
+        let mut settled = VoiceGate::new(Some(returned.next), surface, 4, true, false);
+        let proof = settled.observe(destination, paint, &[], false);
+        assert!(!settled.permit(&proof, false, false));
+        let mut fresh = VoiceGate::new(Some(settled.next), surface, 5, true, false);
+        let proof = fresh.observe(destination, paint, &[], false);
+        assert!(fresh.permit(&proof, false, false));
+    }
+
+    #[test]
+    fn m25l_group_friend_transfer_and_same_room_rejoin_require_fresh_direction() {
+        let (mut state, session, old, group_view) = w40_mic_state(w36_room());
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "fixture".into();
+        state.friends.insert(9, Relationship::Friend);
+        let friend_view = View::Friend(Some(9));
+        state.voice_settings.readback.capture = Some((old, 5));
+        state.voice_settings.readback.output_device.verified_route = Some((old, "a".into()));
+        state.voice_settings.output_volume = 1.0;
+        assert_eq!(microphone_readiness(&state, old), Some(MicrophoneReadiness::Ready(5)));
+        assert_eq!(call_playback_readout(&state, old), Some(CallPlaybackReadout::Ready));
+        assert!(route_visible(&state, friend_view, session, Intent::Confirmed(Confirm::Microphone(old, 5)), |_| false).is_none());
+        assert!(route_visible(&state, group_view, session, Intent::Scoped(old, VoiceOp::Leave), |_| false).is_some());
+        assert!(other_call_route(&state, friend_view, old).is_some());
+
+        // The same room ID after rejoin is not the old permission, while a
+        // listening-mode caller may still leave using the new exact scope.
+        let current = VoiceCallScope { generation: old.generation + 1, ..old };
+        state.voice_call_scope = Some(current);
+        assert!(other_call_route(&state, friend_view, old).is_none());
+        assert!(other_call_route(&state, friend_view, current).is_some());
+        assert_eq!(microphone_readiness(&state, current), Some(MicrophoneReadiness::WaitingForCapture));
+        assert_eq!(call_playback_readout(&state, current), Some(CallPlaybackReadout::Unverified));
+        assert!(route_visible(&state, group_view, session, Intent::Scoped(old, VoiceOp::Leave), |_| false).is_none());
+        assert!(route_visible(&state, group_view, session, Intent::Scoped(current, VoiceOp::Leave), |_| false).is_some());
+        assert!(route_visible(&state, group_view, session, Intent::Confirmed(Confirm::Microphone(current, 5)), |_| false).is_none());
+
+        state.voice_settings.readback.capture = Some((current, 6));
+        state.voice_settings.readback.output_device.verified_route = Some((current, "a".into()));
+        assert_eq!(microphone_readiness(&state, current), Some(MicrophoneReadiness::Ready(6)));
+        assert_eq!(call_playback_readout(&state, current), Some(CallPlaybackReadout::Ready));
+        assert!(route_visible(&state, group_view, session, Intent::Confirmed(Confirm::Microphone(current, 6)), |_| false).is_some());
+        assert!(route_visible(&state, friend_view, session, Intent::Confirmed(Confirm::Microphone(current, 6)), |_| false).is_none());
+
+        state.chat_groups.clear();
+        assert!(microphone_readiness(&state, current).is_none());
+        assert!(call_playback_readout(&state, current).is_none());
+        assert!(route_visible(&state, group_view, session, Intent::Confirmed(Confirm::Microphone(current, 6)), |_| false).is_none());
+        assert!(route_visible(&state, group_view, session, Intent::Scoped(current, VoiceOp::Leave), |_| false).is_some());
+        assert!(state.voice.call.as_ref().unwrap().muted, "presentation never grants capture");
     }
 
     #[test]
