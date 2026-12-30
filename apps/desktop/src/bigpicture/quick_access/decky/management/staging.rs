@@ -48,7 +48,9 @@ const MAX_STAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ZIP_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_STORE_CATALOG_BYTES: usize = 2 * 1024 * 1024;
-const MAX_STORE_ENTRIES: usize = 256;
+// Limit the registered/painted result window, not the coverage of a fully
+// downloaded finite catalog (which is already bounded by the 2 MiB body).
+pub(super) const MAX_STORE_ENTRIES: usize = 256;
 const DECKY_STORE_PLUGINS_URL: &str = "https://plugins.deckbrew.xyz/plugins";
 const DECKY_STORE_CDN_PREFIX: &str = "https://cdn.tzatzikiweeb.moe/file/steam-deck-homebrew/versions/";
 const MAX_FLAGS: usize = 32;
@@ -2410,17 +2412,17 @@ pub(super) async fn fetch_decky_store_catalog() -> Result<Vec<StorePluginEntry>,
     parse_store_catalog_json(&body)
 }
 
-fn parse_store_catalog_json(bytes: &[u8]) -> Result<Vec<StorePluginEntry>, StageError> {
+pub(super) fn parse_store_catalog_json(bytes: &[u8]) -> Result<Vec<StorePluginEntry>, StageError> {
     if bytes.len() > MAX_STORE_CATALOG_BYTES {
         return Err(StageError::LimitExceeded("store catalog size"));
     }
     let raw: Vec<RawStorePlugin> = serde_json::from_slice(bytes)
         .map_err(|_| StageError::CorruptManifest("invalid store catalog json"))?;
     let mut out = Vec::new();
+    // Retain every validated entry from this bounded complete response. A
+    // later window or a search must see its tail; all admission checks below
+    // still apply to every item, including the former first omitted item.
     for plugin in raw {
-        if out.len() >= MAX_STORE_ENTRIES {
-            break;
-        }
         if !displayable(&plugin.name) || is_npu_locked(&plugin.name) {
             continue;
         }
