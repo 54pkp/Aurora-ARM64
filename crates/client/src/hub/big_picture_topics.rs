@@ -1,6 +1,6 @@
 //! Pure closed navigation/parser for the public Big Picture feedback board.
 //! No Web client, I/O, permission, write operation, arbitrary href or raw HTML.
-use std::num::NonZeroU64;
+use std::{borrow::Cow, num::NonZeroU64};
 
 pub const ROOT_URL: &str = "https://steamcommunity.com/groups/bigpicture/discussions/4/";
 const ROOT_PATH: &str = "/groups/bigpicture/discussions/4/";
@@ -585,16 +585,48 @@ impl<'a> Dom<'a> {
             let decoded = super::decode(raw);
             if decoded.chars().any(forbidden_control) { return Err(Failure::InvalidMarkup); }
             for word in decoded.split_whitespace() {
-                let lower = word.to_ascii_lowercase();
-                let word = if lower.contains("://") || lower.contains("www.") || ["mailto:","javascript:","file:","steam:","http:","https:","ftp:","data:"]
-                    .iter().any(|prefix| lower.contains(*prefix)) { "[link]" } else { word };
+                let word = inert_word(word);
                 if plain.len() + word.len() + (if plain.is_empty() { 0 } else { 1 }) > limit { return Err(Failure::LimitExceeded); }
                 if !plain.is_empty() { plain.push(' '); }
-                plain.push_str(word);
+                plain.push_str(&word);
             }
         }
         Ok(PlainText(plain))
     }
+}
+
+fn has_link_marker(lower: &str) -> bool {
+    lower.contains("://") || lower.contains("www.")
+        || ["mailto:", "javascript:", "file:", "steam:", "http:", "https:", "ftp:", "data:"]
+            .iter().any(|prefix| lower.contains(*prefix))
+}
+
+fn inert_word(word: &str) -> Cow<'_, str> {
+    let lower = word.to_ascii_lowercase();
+    if !has_link_marker(&lower) {
+        return Cow::Borrowed(word);
+    }
+    // Paired, full-width prose delimiters give the inert address its own
+    // segment even when the language does not put spaces between words.
+    // Require a single unambiguous enclosure; a bare comma/period or an
+    // additional link marker outside it is not proof of an address boundary.
+    for (open, close) in [('（', '）'), ('［', '］'), ('【', '】'), ('「', '」'), ('『', '』')] {
+        let (Some(left), Some(right)) = (word.find(open), word.rfind(close)) else { continue };
+        let start = left + open.len_utf8();
+        let Some(inner) = lower.get(start..right) else { continue };
+        if inner.contains([open, close]) || !has_link_marker(inner)
+            || has_link_marker(&lower[..left])
+            || has_link_marker(&lower[right + close.len_utf8()..])
+        {
+            continue;
+        }
+        let mut safe = String::with_capacity(start + "[link]".len() + word.len() - right);
+        safe.push_str(&word[..start]);
+        safe.push_str("[link]");
+        safe.push_str(&word[right..]);
+        return Cow::Owned(safe);
+    }
+    Cow::Borrowed("[link]")
 }
 
 #[cfg(test)]
@@ -716,6 +748,21 @@ mod tests {
         for id in ["0","-1","01","18446744073709551616"] {
             assert_eq!(parse(r,&list(1,1,1,&valid.replace("data-gidforumtopic=\"1\"",&format!("data-gidforumtopic=\"{id}\"")))).err(),Some(Failure::InvalidMarkup));
         }
+    }
+
+    #[test]
+    fn w53_qam_discussion_inert_link_keeps_cjk_surrounding_text() {
+        let id = TopicId::new(42).unwrap();
+        let read = Read::thread(id, 1, Language::from_steam("schinese").unwrap()).unwrap();
+        let replies = reply(51).replace("Synthetic reply",
+            "再開&#x300C;www.example.invalid/guide&#12301;を確認。 Then https://example.invalid/check now. 次ftp://example.invalid/path、後");
+        let html = thread(42,
+            "先设为离线&#65288;https://example.invalid/guide&#xFF09;再重试。 <script>hidden</script>",
+            &replies, 1, 1, 1).replace("Synthetic title", "説明【HTTP://example.invalid/title】を読む。");
+        let Page::Thread(page) = parse(read, &html).unwrap() else { panic!("thread") };
+        assert_eq!(page.title.as_str(), "説明【[link]】を読む。");
+        assert_eq!(page.original.text.as_str(), "先设为离线（[link]）再重试。");
+        assert_eq!(page.replies[0].text.as_str(), "再開「[link]」を確認。 Then [link] now. [link]");
     }
 
     #[test]
