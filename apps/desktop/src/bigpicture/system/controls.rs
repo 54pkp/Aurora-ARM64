@@ -1,6 +1,8 @@
 //! Odin system controls. Only the worker is allowed to touch an audio or
 //! backlight backend. Cached requests are explicitly marked as unconfirmed.
-use super::super::quick_access::app_volume_target::{AudioScope, Intent, Publication, PulsePriority, StreamBackend, TrackChange};
+use super::super::quick_access::app_volume_target::{
+    AudioScope, Intent, MixerProbeTarget, Publication, PulsePriority, StreamBackend, TrackChange,
+};
 use super::super::quick_access::{QamOutputKey, QamOutputOutcome};
 use super::audio_mixer::{
     self, AppAudioStream, AudioDeviceKind, AudioOutputDevice, AudioPrefsCache, AudioUiPrefs,
@@ -811,6 +813,8 @@ pub struct Controls {
     pub pending_mixer: bool,
     qam_mixer_receipt: Option<QamMixerReceipt>,
     track_route_revision: u64,
+    global_track_route_revision: u64,
+    track_loss_revisions: std::collections::BTreeMap<u32, u64>,
     qam_output_receipt: Option<QamOutputReceipt>,
     qam_route_generation: u64,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
@@ -1045,6 +1049,17 @@ impl Controls {
 
     pub(in crate::bigpicture) fn track_route_revision(&self) -> u64 {
         self.track_route_revision
+    }
+
+    pub(in crate::bigpicture) fn global_track_route_revision(&self) -> u64 {
+        self.global_track_route_revision
+    }
+
+    pub(in crate::bigpicture) fn lost_tracks_since(&self, since_revision: u64) -> Vec<u32> {
+        self.track_loss_revisions
+            .iter()
+            .filter_map(|(&id, &rev)| (rev > since_revision).then_some(id))
+            .collect()
     }
 
     pub(in crate::bigpicture) fn qam_mixer_receipt(&self) -> Option<&QamMixerReceipt> {
@@ -1498,6 +1513,7 @@ struct Job {
     // Separate from the drawer and master-output lease: only per-app work.
     track_route_lease: Option<Arc<std::sync::atomic::AtomicBool>>,
     mixer_visit: Option<(AudioScope, Arc<std::sync::atomic::AtomicBool>)>,
+    mixer_probe_targets: Vec<MixerProbeTarget>,
     wifi: Option<WifiRequest>,
     wifi_join_ticket: Option<u64>,
     read_levels: bool,
@@ -1548,13 +1564,33 @@ impl Job {
                 && audio_mixer::mono::mixer_read_current(ticket.sample))
     }
 
-    fn bind_mixer_visit(&mut self, owner: Option<&(AudioScope, Arc<std::sync::atomic::AtomicBool>)>) {
+    fn bind_mixer_visit(
+        &mut self,
+        owner: Option<&(AudioScope, Arc<std::sync::atomic::AtomicBool>)>,
+        probe_targets: Option<&(AudioScope, Arc<std::sync::atomic::AtomicBool>, Vec<MixerProbeTarget>)>,
+    ) {
         // A closed drawer can leave a revoked lease in the shared state.
         // Ordinary Settings / microphone refreshes must still publish then.
         if self.read_mixer && self.mixer.is_none() {
-            self.mixer_visit = owner.filter(|(scope, lease)| {
-                scope.playing.is_some() && lease.load(Ordering::Acquire)
-            }).cloned();
+            let active_targets = probe_targets.and_then(|(probe_scope, probe_lease, targets)| {
+                (!targets.is_empty()
+                    && probe_lease.load(Ordering::Acquire)
+                    && owner.is_some_and(|(scope, lease)| {
+                        *scope == *probe_scope && Arc::ptr_eq(lease, probe_lease)
+                    }))
+                .then(|| targets.clone())
+            });
+            let want_visit = owner.is_some_and(|(scope, lease)| {
+                lease.load(Ordering::Acquire)
+                    && (scope.playing.is_some() || active_targets.is_some())
+            });
+            if want_visit {
+                self.mixer_visit = owner.cloned();
+                self.mixer_probe_targets = active_targets.unwrap_or_default();
+            } else {
+                self.mixer_visit = None;
+                self.mixer_probe_targets.clear();
+            }
         }
     }
 
@@ -1566,7 +1602,16 @@ impl Job {
             });
         }
         let (scope, visit) = self.mixer_visit.as_ref()?;
-        visit.load(Ordering::Acquire).then_some(PulsePriority::Playing(*scope))
+        if !visit.load(Ordering::Acquire) {
+            return None;
+        }
+        if !self.mixer_probe_targets.is_empty() {
+            return Some(PulsePriority::MixerVisible {
+                scope: *scope,
+                targets: self.mixer_probe_targets.clone(),
+            });
+        }
+        scope.playing.is_some().then_some(PulsePriority::Playing(*scope))
     }
 
     fn passive_read(&self) -> bool {
@@ -2936,6 +2981,13 @@ struct State {
     mixer_mono_cutover: Option<Instant>,
     // UI-facing continuity witness, separate from mixer freshness and mic/master.
     mixer_track_revision: u64,
+    // Real global Mono / system Sink / card cutover revision.
+    mixer_global_route_revision: u64,
+    // Bounded per-stream-ID continuity loss revisions since last global cutover.
+    mixer_track_loss_revisions: std::collections::BTreeMap<u32, u64>,
+    // Visit-scoped read-only probe targets for focused/visible late mixer rows.
+    qam_mixer_probe_targets: Option<(AudioScope, Arc<std::sync::atomic::AtomicBool>, Vec<MixerProbeTarget>)>,
+    qam_mixer_probe_dispatched: Vec<MixerProbeTarget>,
     // Level-only reads may omit topology; keep the last complete target inventory.
     mixer_track_inventory: Option<Audio>,
     qam_track_receipt_sample: Option<Instant>,
@@ -3569,7 +3621,7 @@ impl State {
         self.network_generation = self.network_generation.saturating_add(1);
         self.active.network_generation = self.network_generation;
         self.active.independent_health = self.health_live_enabled;
-        self.active.bind_mixer_visit(self.qam_audio_owner.as_ref());
+        self.active.bind_mixer_visit(self.qam_audio_owner.as_ref(), self.qam_mixer_probe_targets.as_ref());
         self.active.clone()
     }
 
@@ -3652,7 +3704,7 @@ impl State {
         self.network_generation = self.network_generation.saturating_add(1);
         self.active.network_generation = self.network_generation;
         self.active.independent_health = self.health_live_enabled;
-        self.active.bind_mixer_visit(self.qam_audio_owner.as_ref());
+        self.active.bind_mixer_visit(self.qam_audio_owner.as_ref(), self.qam_mixer_probe_targets.as_ref());
         if self.active.read_audio && !self.active.read_settings_output
             && self.qam_audio_owner.as_ref().is_some_and(|(_, lease)| lease.load(Ordering::Acquire))
         {
@@ -4155,6 +4207,8 @@ impl State {
         self.qam_output_receipt = None;
         self.report.qam_pulse = None;
         self.qam_pulse_attempt_at = None;
+        self.qam_mixer_probe_targets = None;
+        self.qam_mixer_probe_dispatched.clear();
         self.qam_audio_owner = scope;
     }
 
@@ -4181,6 +4235,10 @@ impl State {
     fn retire_track_route(&mut self, at: Instant) {
         self.mixer_track_floor = Some(self.mixer_track_floor.map_or(at, |old| old.max(at)));
         self.mixer_track_revision = self.mixer_track_revision.wrapping_add(1);
+        self.mixer_global_route_revision = self.mixer_track_revision;
+        self.mixer_track_loss_revisions.clear();
+        self.qam_mixer_probe_targets = None;
+        self.qam_mixer_probe_dispatched.clear();
         for pending in [&self.queued, &self.active, &self.active_fast] {
             if let Some(lease) = &pending.track_route_lease {
                 lease.store(false, Ordering::Release);
@@ -4189,6 +4247,30 @@ impl State {
         if let Some(receipt) = &mut self.qam_mixer_receipt
             && matches!(receipt.endpoint, QamMixerEndpoint::Track { .. }) {
             receipt.outcome = QamMixerOutcome::RejectedStale;
+        }
+    }
+
+    fn record_lost_tracks(&mut self, lost_ids: impl IntoIterator<Item = u32>, unparseable: bool) {
+        let mut any = unparseable;
+        let next_rev = self.mixer_track_revision.wrapping_add(1);
+        let mut overflow = false;
+        for id in lost_ids {
+            any = true;
+            if !self.mixer_track_loss_revisions.contains_key(&id)
+                && self.mixer_track_loss_revisions.len() >= 256
+            {
+                overflow = true;
+            } else {
+                self.mixer_track_loss_revisions.insert(id, next_rev);
+            }
+        }
+        if !any {
+            return;
+        }
+        self.mixer_track_revision = next_rev;
+        if unparseable || overflow {
+            self.mixer_global_route_revision = self.mixer_track_revision;
+            self.mixer_track_loss_revisions.clear();
         }
     }
 
@@ -4272,8 +4354,25 @@ impl State {
                 // Unknown after a missing proof. A later, independent
                 // observation can reestablish the route, but never this receipt.
                 self.mixer_publish_floor = Some(now);
-                if matches!(original.endpoint, QamMixerEndpoint::Track { .. }) {
-                    self.mixer_track_revision = self.mixer_track_revision.wrapping_add(1);
+                if let QamMixerEndpoint::Track { id, .. } = &original.endpoint {
+                    // Record per-track losses so an unpainted gap cannot inherit
+                    // an old gesture, while keeping mixer_global_route_revision
+                    // separate for real Mono/Sink hardware cutovers.
+                    let mut ids = Vec::new();
+                    let mut unparseable = false;
+                    if let Ok(num) = id.parse::<u32>() {
+                        ids.push(num);
+                    } else {
+                        unparseable = true;
+                    }
+                    if let Some(prior) = self.report.mixer.as_ref()
+                        && prior.stream_backend == Some(StreamBackend::ObservedPulseSinkInput)
+                    {
+                        let lost = audio_mixer::route_change::lost_proven_tracks(&prior.streams, &[]);
+                        ids.extend(lost.lost_ids);
+                        unparseable |= lost.unparseable;
+                    }
+                    self.record_lost_tracks(ids, unparseable);
                 }
                 self.report.mixer = None;
                 self.mixer_at = None;
@@ -4289,15 +4388,23 @@ impl State {
             // A Mono switch (or a brief loss of its proof) can settle back
             // to byte-identical rows before the QAM paints again.
             self.observe_mono_track_cutover(audio_mixer::mono::mixer_settled_cutover(at));
-            if self.report.mixer.as_ref().is_some_and(|prior|
-                prior.stream_backend == Some(StreamBackend::ObservedPulseSinkInput)
-                && audio_mixer::route_change::lost_proven_track(&prior.streams,
-                    if mixer.stream_backend == Some(StreamBackend::ObservedPulseSinkInput) {
-                        &mixer.streams
-                    } else { &[] })) {
-                // Keep the new sample. The generation retires old UI leases
-                // even when a later observation returns the same exact ID.
-                self.mixer_track_revision = self.mixer_track_revision.wrapping_add(1);
+            let lost = self.report.mixer.as_ref()
+                .filter(|prior| prior.stream_backend == Some(StreamBackend::ObservedPulseSinkInput))
+                .map(|prior| {
+                    let current_streams: &[AppAudioStream] =
+                        if mixer.stream_backend == Some(StreamBackend::ObservedPulseSinkInput) {
+                            &mixer.streams
+                        } else {
+                            &[]
+                        };
+                    audio_mixer::route_change::lost_proven_tracks(&prior.streams, current_streams)
+                });
+            if let Some(lost) = lost
+                && lost.any()
+            {
+                // Keep the new sample. Record only the lost stream IDs so
+                // unrelated untouched rows keep their exact route and receipt.
+                self.record_lost_tracks(lost.lost_ids, lost.unparseable);
             }
             // An observed gap or reused index permanently retires the exact
             // old receipt/ticket; a later equal-looking route is a new read.
@@ -4416,8 +4523,28 @@ impl State {
         self.observed_mixer_sample(at, now)
     }
 
+    #[cfg(test)]
     fn drawn_track_sample(&self, revision: u64, now: Instant) -> Option<(&MixerSnapshot, Instant)> {
         if revision != self.mixer_track_revision { return None; }
+        self.fresh_mixer_sample(now)
+            .filter(|(_, at)| self.track_sample_current(*at))
+    }
+
+    fn track_continuous_since(&self, drawn_revision: u64, track_id: u32) -> bool {
+        drawn_revision <= self.mixer_track_revision
+            && self.mixer_global_route_revision <= drawn_revision
+            && self.mixer_track_loss_revisions.get(&track_id).is_none_or(|&rev| rev <= drawn_revision)
+    }
+
+    fn drawn_track_sample_for(
+        &self,
+        drawn_revision: u64,
+        track_id: u32,
+        now: Instant,
+    ) -> Option<(&MixerSnapshot, Instant)> {
+        if !self.track_continuous_since(drawn_revision, track_id) {
+            return None;
+        }
         self.fresh_mixer_sample(now)
             .filter(|(_, at)| self.track_sample_current(*at))
     }
@@ -4787,6 +4914,8 @@ impl State {
             state.mic_volume_pct = m.mic_volume_pct;
         }
         state.track_route_revision = self.mixer_track_revision;
+        state.global_track_route_revision = self.mixer_global_route_revision;
+        state.track_loss_revisions = self.mixer_track_loss_revisions.clone();
         state.qam_mixer_receipt = self.qam_mixer_receipt.clone();
         if let Some(receipt) = &mut state.qam_mixer_receipt {
             if matches!(receipt.endpoint, QamMixerEndpoint::Track { .. })
@@ -5793,6 +5922,58 @@ impl SystemMonitor {
         state.replace_qam_audio_invocation(Some((scope, visit)));
     }
 
+    pub(in crate::bigpicture) fn publish_qam_mixer_probe_targets(
+        &mut self,
+        scope: AudioScope,
+        visit: Arc<std::sync::atomic::AtomicBool>,
+        targets: Vec<MixerProbeTarget>,
+        ctx: &egui::Context,
+    ) {
+        let needs_read = {
+            let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            let same_visit = visit.load(Ordering::Acquire)
+                && s.qam_audio_owner.as_ref().is_some_and(|(owner, lease)| {
+                    *owner == scope && Arc::ptr_eq(lease, &visit) && lease.load(Ordering::Acquire)
+                });
+            if !same_visit || targets.is_empty() {
+                s.qam_mixer_probe_targets = None;
+                if !same_visit {
+                    s.qam_mixer_probe_dispatched.clear();
+                }
+                return;
+            }
+            let changed = s.qam_mixer_probe_targets.as_ref().is_none_or(|(old_scope, old_lease, old_targets)| {
+                *old_scope != scope || !Arc::ptr_eq(old_lease, &visit) || *old_targets != targets
+            });
+            if !changed {
+                return;
+            }
+            s.qam_mixer_probe_targets = Some((scope, Arc::clone(&visit), targets.clone()));
+            s.qam_mixer_probe_dispatched != targets
+                && !s.active.read_mixer
+                && !s.queued.read_mixer
+                && !s.mixer_busy()
+        };
+        if needs_read {
+            self.update(Some(ctx), |s| {
+                let live = visit.load(Ordering::Acquire)
+                    && s.qam_audio_owner.as_ref().is_some_and(|(owner, lease)| {
+                        *owner == scope && Arc::ptr_eq(lease, &visit) && lease.load(Ordering::Acquire)
+                    });
+                if live
+                    && s.qam_mixer_probe_targets.as_ref().is_some_and(|(_, _, cur)| *cur == targets)
+                    && s.qam_mixer_probe_dispatched != targets
+                    && !s.active.read_mixer
+                    && !s.queued.read_mixer
+                    && !s.mixer_busy()
+                {
+                    s.qam_mixer_probe_dispatched = targets;
+                    s.queued.read_mixer = true;
+                }
+            });
+        }
+    }
+
     // Both gain and mute reach the same identity-bound worker. A numeric ID
     // alone cannot enqueue either operation.
     pub(in crate::bigpicture) fn set_qam_stream_volume_receipted(
@@ -5807,7 +5988,7 @@ impl SystemMonitor {
             let now = Instant::now();
             // The worker can publish a new route between this frame's
             // geometry/input decision and submission under the State lock.
-            let Some((mixer, sample)) = s.drawn_track_sample(drawn_route_revision, now) else { return };
+            let Some((mixer, sample)) = s.drawn_track_sample_for(drawn_route_revision, intent.numeric_id(), now) else { return };
             let Some(backend) = mixer.stream_backend else { return };
             let Some((owner, lease)) = s.qam_audio_owner.as_ref() else { return };
             let Some((id, change)) = intent.authorize(Publication {
@@ -7789,6 +7970,54 @@ mod w52_m24f_track_route_tests {
         assert_eq!(shown.controls.app_streams, original.streams);
         assert_eq!(shown.volume_percent, Some(71));
         assert_eq!(shown.mic_volume_percent, Some(31));
+    }
+
+    #[test]
+    fn w53_controls_tail_track_loss_and_probe_targets_keep_scope_and_continuity() {
+        let now = Instant::now();
+        let (mut state, scope, original) = state_with_mixer(now);
+        let rev0 = state.cached_at(now).controls.track_route_revision();
+        let global0 = state.cached_at(now).controls.global_track_route_revision();
+
+        // Removing unrelated tail stream #43 bumps track_route_revision for #43 only;
+        // global_track_route_revision stays unchanged and stream #41 remains continuous.
+        let mut without_tail = original.clone();
+        without_tail.streams.retain(|s| s.stream_id != "43");
+        let t1 = now + Duration::from_millis(1);
+        let read = Job { read_mixer: true, ..Default::default() };
+        state.complete_mixer(&read, None, Some(without_tail.clone()), Some(t1), None);
+        let status1 = state.cached_at(t1);
+        assert_ne!(status1.controls.track_route_revision(), rev0);
+        assert_eq!(status1.controls.global_track_route_revision(), global0);
+        assert_eq!(status1.controls.lost_tracks_since(rev0), vec![43]);
+        assert!(state.drawn_track_sample_for(rev0, 41, t1).is_some(),
+            "untouched stream 41 stays admissible across unrelated tail exit");
+        assert!(state.drawn_track_sample_for(rev0, 43, t1).is_none(),
+            "lost tail stream 43 must never stay admissible");
+
+        // Real global route cutover advances global_track_route_revision and retires #41 too.
+        let t2 = t1 + Duration::from_millis(1);
+        state.retire_track_route(t2);
+        let t3 = t2 + Duration::from_millis(1);
+        state.complete_mixer(&read, None, Some(without_tail), Some(t3), None);
+        assert!(state.cached_at(t3).controls.global_track_route_revision() > global0);
+        assert!(state.drawn_track_sample_for(rev0, 41, t3).is_none());
+
+        // Visit-scoped read-only probe targets attach to passive mixer reads even without
+        // a running game, and retire immediately when the visit lease is revoked.
+        let non_game_scope = AudioScope { playing: None, ..scope };
+        let lease = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        state.replace_qam_audio_invocation(Some((non_game_scope, Arc::clone(&lease))));
+        let target = MixerProbeTarget { index: 116, serial: 1160, sink: 9, pid: 116 };
+        state.qam_mixer_probe_targets = Some((non_game_scope, Arc::clone(&lease), vec![target]));
+        state.queued.read_mixer = true;
+        let (job, _, _) = state.next_slow();
+        assert_eq!(job.mixer_priority(), Some(PulsePriority::MixerVisible {
+            scope: non_game_scope,
+            targets: vec![target],
+        }));
+        lease.store(false, Ordering::Release);
+        assert_eq!(job.mixer_priority(), None);
     }
 }
 

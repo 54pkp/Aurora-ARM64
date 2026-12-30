@@ -12,7 +12,7 @@ use model::AppId;
 
 use super::super::system::audio_mixer::{
     AppAudioStream, PulseAppIdentity, PulseStreamReceipt, PulseStreamSample, PulseTrackOwner, PulseTrackFocus,
-    parse_pulse_stream_sample, set_stream_mute,
+    WpctlStatusSnapshot, parse_pulse_stream_sample, set_stream_mute,
 };
 #[cfg(test)]
 use super::super::system::audio_mixer::parse_pactl_list_sink_inputs;
@@ -593,9 +593,155 @@ pub(in crate::bigpicture) struct Intent {
     change: TrackChange,
 }
 
+/// Row identity for a display-only terminal receipt notice. Never carries
+/// write authority or a process/route lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) struct TrackNoteIdentity {
+    pub(in crate::bigpicture) numeric_id: u32,
+    pub(in crate::bigpicture) serial: u64,
+    pub(in crate::bigpicture) sink: u32,
+    pub(in crate::bigpicture) focus: Option<PulseTrackFocus>,
+    pub(in crate::bigpicture) app_identity: PulseAppIdentity,
+    pub(in crate::bigpicture) app_id: Option<AppId>,
+    pub(in crate::bigpicture) app_name: String,
+    pub(in crate::bigpicture) binary_name: String,
+}
+
+impl TrackNoteIdentity {
+    pub(in crate::bigpicture) fn matches_publication(&self, latest: Publication<'_>) -> bool {
+        if latest.backend != StreamBackend::ObservedPulseSinkInput {
+            return false;
+        }
+        let mut matches = latest.streams.iter()
+            .filter(|s| numeric_id(&s.stream_id) == Some(self.numeric_id));
+        let Some(stream) = matches.next() else { return false };
+        if matches.next().is_some()
+            || stream.stream_id != self.numeric_id.to_string()
+            || stream.app_identity != self.app_identity
+            || stream.app_id != self.app_id
+            || stream.app_name != self.app_name
+            || stream.binary_name != self.binary_name
+            || latest.streams.iter().filter(|s| {
+                s.pulse_receipt.is_some_and(|r| r.serial == self.serial)
+            }).count() != 1
+        {
+            return false;
+        }
+        let Some(receipt) = stream.pulse_receipt else { return false };
+        receipt.serial == self.serial
+            && receipt.sink == self.sink
+            && self.focus.is_some_and(|expected| receipt.focus_identity() == Some(expected))
+    }
+}
+
+pub(in crate::bigpicture) const MIXER_TERMINAL_NOTE_TTL: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum MixerTerminalKind {
+    TimedOut,
+    Unconfirmed,
+    SourceChanged,
+}
+
+impl MixerTerminalKind {
+    pub(in crate::bigpicture) fn label(self) -> &'static str {
+        match self {
+            Self::TimedOut => super::t!("Audio change timed out."),
+            Self::Unconfirmed => super::t!("Audio change not confirmed."),
+            Self::SourceChanged => super::t!("Audio source changed."),
+        }
+    }
+}
+
+/// Display-only bounded terminal notice scoped to account, visit, global route
+/// cutover revision, request ID, and exact row identity. Carries zero write
+/// permission and survives a temporary `publication == None` sample clear until
+/// the exact row re-reads, expires, leaves/changes, or scope/visit/route ends.
+#[derive(Clone, Debug)]
+pub(in crate::bigpicture) struct MixerTerminalNote {
+    owner: AudioScope,
+    visit: Arc<AtomicBool>,
+    global_route_revision: u64,
+    request_id: u64,
+    row: TrackNoteIdentity,
+    kind: MixerTerminalKind,
+    expires_at: Instant,
+}
+
+impl MixerTerminalNote {
+    pub(in crate::bigpicture) fn new(
+        owner: AudioScope,
+        visit: Arc<AtomicBool>,
+        global_route_revision: u64,
+        request_id: u64,
+        row: TrackNoteIdentity,
+        kind: MixerTerminalKind,
+        now: Instant,
+    ) -> Option<Self> {
+        if owner.account == 0 || owner.login == 0 || !visit.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(Self {
+            owner,
+            visit,
+            global_route_revision,
+            request_id,
+            row,
+            kind,
+            expires_at: now.checked_add(MIXER_TERMINAL_NOTE_TTL)?,
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::bigpicture) fn request_id(&self) -> u64 { self.request_id }
+
+    pub(in crate::bigpicture) fn kind(&self) -> MixerTerminalKind { self.kind }
+
+    pub(in crate::bigpicture) fn valid(
+        &self,
+        owner: Option<AudioScope>,
+        visit: Option<&Arc<AtomicBool>>,
+        global_route_revision: u64,
+        latest_receipt_id: Option<u64>,
+        publication: Option<Publication<'_>>,
+        now: Instant,
+    ) -> bool {
+        if now >= self.expires_at
+            || owner != Some(self.owner)
+            || global_route_revision != self.global_route_revision
+            || !self.visit.load(Ordering::Acquire)
+            || !visit.is_some_and(|live| Arc::ptr_eq(live, &self.visit))
+            || latest_receipt_id.is_some_and(|id| id > self.request_id)
+        {
+            return false;
+        }
+        match publication {
+            None => true,
+            Some(latest) => self.row.matches_publication(latest),
+        }
+    }
+}
+
 impl Intent {
     fn track_id(&self) -> Id {
         self.binding.row_id()
+    }
+
+    pub(in crate::bigpicture) fn numeric_id(&self) -> u32 {
+        self.binding.numeric_id
+    }
+
+    pub(in crate::bigpicture) fn note_identity(&self) -> TrackNoteIdentity {
+        TrackNoteIdentity {
+            numeric_id: self.binding.numeric_id,
+            serial: self.binding.receipt.serial,
+            sink: self.binding.receipt.sink,
+            focus: self.binding.receipt.focus_identity(),
+            app_identity: self.binding.app_identity.clone(),
+            app_id: self.binding.app_id,
+            app_name: self.binding.app_name.clone(),
+            binary_name: self.binding.binary_name.clone(),
+        }
     }
 
     #[cfg(test)]
@@ -745,72 +891,270 @@ fn sink_serials(raw: &str) -> BTreeMap<u32, u64> {
     }).collect()
 }
 
+/// Read-only scheduling hint for a focused or visibly displayed full-mixer
+/// Pulse row that did not fit in the first 16 distinct-PID birth probes.
+/// Carries zero write authority and never supplies a birth/owner proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) struct MixerProbeTarget {
+    pub(in crate::bigpicture) index: u32,
+    pub(in crate::bigpicture) serial: u64,
+    pub(in crate::bigpicture) sink: u32,
+    pub(in crate::bigpicture) pid: u32,
+}
+
+/// Structurally validated Pulse sink-input observation distinguishing a
+/// confirmed silent/empty roster from a command failure or malformed reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum PulseInventory {
+    ConfirmedEmpty,
+    Streams(Vec<AppAudioStream>),
+    Unknown,
+}
+
+/// Map a validated Pulse inventory and an optional `wpctl status` read into the
+/// four mixer roster states without merging confirmed-empty with unknown, and
+/// without letting stale WirePlumber rows override a confirmed-empty Pulse read.
+pub(in crate::bigpicture) fn resolve_mixer_inventory(
+    pulse: PulseInventory,
+    wpctl_snap: Option<WpctlStatusSnapshot>,
+) -> (Vec<AppAudioStream>, Option<StreamBackend>) {
+    match pulse {
+        PulseInventory::Streams(streams) => (streams, Some(StreamBackend::ObservedPulseSinkInput)),
+        PulseInventory::ConfirmedEmpty => (Vec::new(), Some(StreamBackend::ObservedPulseSinkInput)),
+        PulseInventory::Unknown => {
+            if let Some(snap) = wpctl_snap
+                && !snap.streams.is_empty()
+            {
+                let fallback = snap
+                    .streams
+                    .into_iter()
+                    .map(|st| AppAudioStream {
+                        app_identity: Default::default(),
+                        stream_id: st.id,
+                        app_name: st.friendly_name,
+                        binary_name: String::new(),
+                        app_id: None,
+                        secure_pid: None,
+                        pulse_receipt: None,
+                        volume_pct: st.volume_pct.unwrap_or(100),
+                        muted: st.muted,
+                    })
+                    .collect();
+                (fallback, Some(StreamBackend::WirePlumberNode))
+            } else {
+                (Vec::new(), None)
+            }
+        }
+    }
+}
+
 /// A read scheduling hint only. The parser has already retired duplicate
 /// indices/serials across the full inventory. Never carry an old birth into it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::bigpicture) enum PulsePriority {
     Playing(AudioScope),
     Confirm { index: u32, original: PulseStreamReceipt },
+    /// Visit-scoped full-mixer read-only hint. Any running game's birth
+    /// reservation always runs first; visible/focused mixer rows use only the
+    /// remaining slots within the same bounded 16-PID budget.
+    MixerVisible {
+        scope: AudioScope,
+        targets: Vec<MixerProbeTarget>,
+    },
+}
+
+fn playing_single_candidate(
+    scope: AudioScope,
+    streams: &[AppAudioStream],
+    sinks: &BTreeMap<u32, u64>,
+) -> Option<u32> {
+    let game = scope.playing.filter(|id| *id != 0)?;
+    if scope.account == 0 || scope.login == 0 || scope.playing_revision == 0 {
+        return None;
+    }
+    let mut common = None;
+    for row in streams.iter().filter(|row| game_candidate(row, game)) {
+        let receipt = row.pulse_receipt?;
+        let pid = receipt.secure_pid.filter(|pid| *pid > 1)?;
+        if receipt.game != Some(game) || receipt.process_pid != Some(pid)
+            || row.secure_pid != Some(pid) || !sinks.contains_key(&receipt.sink)
+            || common.replace(pid).is_some_and(|previous| previous != pid)
+        {
+            return None;
+        }
+    }
+    common
+}
+
+fn playing_candidates(
+    scope: AudioScope,
+    streams: &[AppAudioStream],
+    sinks: &BTreeMap<u32, u64>,
+) -> Vec<u32> {
+    if let Some(pid) = playing_single_candidate(scope, streams, sinks) {
+        return vec![pid];
+    }
+    let Some(game) = scope.playing.filter(|id| *id != 0) else { return Vec::new() };
+    if scope.account == 0 || scope.login == 0 || scope.playing_revision == 0 {
+        return Vec::new();
+    }
+    let mut pids = BTreeSet::new();
+    for row in streams.iter().filter(|row| game_candidate(row, game)) {
+        let Some(receipt) = row.pulse_receipt else { return Vec::new() };
+        let Some(pid) = receipt.secure_pid.filter(|pid| *pid > 1) else { return Vec::new() };
+        if receipt.game != Some(game) || row.app_id != Some(game) || receipt.process_pid != Some(pid)
+            || row.secure_pid != Some(pid) || !sinks.contains_key(&receipt.sink)
+            || !has_label(row) || transient_source(row) || !receipt.observed_gain
+        {
+            return Vec::new();
+        }
+        pids.insert(pid);
+        if pids.len() > MAX_MULTI_PROCESSES {
+            return Vec::new();
+        }
+    }
+    if pids.len() > 1 {
+        pids.into_iter().collect()
+    } else {
+        Vec::new()
+    }
 }
 
 impl PulsePriority {
-    fn candidate(self, streams: &[AppAudioStream], cookie: u32, sinks: &BTreeMap<u32, u64>) -> Option<u32> {
+    fn ordered_candidates(&self, streams: &[AppAudioStream], cookie: u32, sinks: &BTreeMap<u32, u64>) -> Option<Vec<u32>> {
         match self {
             Self::Playing(scope) => {
-                let game = scope.playing.filter(|id| *id != 0)?;
-                if scope.account == 0 || scope.login == 0 || scope.playing_revision == 0 {
-                    return None;
-                }
-                let mut common = None;
-                for row in streams.iter().filter(|row| game_candidate(row, game)) {
-                    let receipt = row.pulse_receipt?;
-                    let pid = receipt.secure_pid.filter(|pid| *pid > 1)?;
-                    if receipt.game != Some(game) || receipt.process_pid != Some(pid)
-                        || row.secure_pid != Some(pid) || !sinks.contains_key(&receipt.sink)
-                        || common.replace(pid).is_some_and(|previous| previous != pid)
-                    {
-                        return None;
-                    }
-                }
-                common
+                let pids = playing_candidates(*scope, streams, sinks);
+                (!pids.is_empty()).then_some(pids)
             }
             Self::Confirm { index, original } => {
                 let owner = original.track_owner?;
-                let row = streams.iter().find(|row| numeric_id(&row.stream_id) == Some(index))?;
-                let expected = PulseStreamReceipt { track_owner: None, ..original };
+                let row = streams.iter().find(|row| numeric_id(&row.stream_id) == Some(*index))?;
+                let expected = PulseStreamReceipt { track_owner: None, ..*original };
                 if cookie != owner.daemon_cookie || sinks.get(&original.sink) != Some(&owner.sink_serial)
                     || !expected.same_track(row.pulse_receipt?)
                 {
                     return None;
                 }
-                original.process_pid
+                original.process_pid.map(|pid| vec![pid])
+            }
+            Self::MixerVisible { scope, targets } => {
+                if scope.account == 0 || scope.login == 0 {
+                    return None;
+                }
+                // Running-game reservation always takes precedence over full-mixer read-only hints.
+                let mut ordered = playing_candidates(*scope, streams, sinks);
+                for target in targets {
+                    if ordered.len() >= MAX_MULTI_PROCESSES {
+                        break;
+                    }
+                    if target.serial == 0 || target.pid <= 1 || !sinks.contains_key(&target.sink) {
+                        continue;
+                    }
+                    let mut by_index = streams.iter()
+                        .filter(|row| numeric_id(&row.stream_id) == Some(target.index));
+                    let Some(row) = by_index.next() else { continue };
+                    if by_index.next().is_some()
+                        || row.stream_id != target.index.to_string()
+                        || !has_label(row)
+                        || transient_source(row)
+                    {
+                        continue;
+                    }
+                    let Some(receipt) = row.pulse_receipt else { continue };
+                    let unique_serial = streams.iter()
+                        .filter(|s| s.pulse_receipt.is_some_and(|r| r.serial == target.serial))
+                        .count() == 1;
+                    if unique_serial
+                        && receipt.serial == target.serial
+                        && receipt.sink == target.sink
+                        && receipt.process_pid == Some(target.pid)
+                        && receipt.secure_pid.is_none_or(|sp| sp == target.pid)
+                        && (receipt.observed_gain || receipt.observed_mute.is_some())
+                        && !ordered.contains(&target.pid)
+                    {
+                        ordered.push(target.pid);
+                    }
+                }
+                (!ordered.is_empty()).then_some(ordered)
             }
         }
     }
+}
 
-    fn candidates(self,streams:&[AppAudioStream],cookie:u32,sinks:&BTreeMap<u32,u64>)->Option<BTreeSet<u32>> {
-        // Preserve the original one-process/explicit confirmation scheduling.
-        if let Some(pid)=self.candidate(streams,cookie,sinks){return Some(BTreeSet::from([pid]));}
-        let Self::Playing(scope)=self else{return None;};
-        let game=scope.playing.filter(|id|*id!=0)?;
-        if scope.account==0||scope.login==0||scope.playing_revision==0{return None;}
-        let mut pids=BTreeSet::new();
-        for row in streams.iter().filter(|row|game_candidate(row,game)){
-            let receipt=row.pulse_receipt?;
-            let pid=receipt.secure_pid.filter(|pid|*pid>1)?;
-            if receipt.game!=Some(game)||row.app_id!=Some(game)||receipt.process_pid!=Some(pid)
-                ||row.secure_pid!=Some(pid)||!sinks.contains_key(&receipt.sink)
-                ||!has_label(row)||transient_source(row)||!receipt.observed_gain{return None;}
-            pids.insert(pid);
-            if pids.len()>MAX_MULTI_PROCESSES{return None;}
+fn pulse_sink_inputs_structure_valid(raw: &str, parsed: &PulseStreamSample) -> bool {
+    if raw.len() > 4 * 1024 * 1024
+        || raw.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return false;
+    }
+    if raw.trim().is_empty() {
+        return true;
+    }
+    let mut blocks = 0_usize;
+    let mut current_has_field = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        (pids.len()>1).then_some(pids)
+        if let Some(rest) = line.strip_prefix("Sink Input #") {
+            let id = rest.trim();
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            if blocks > 0 && !current_has_field {
+                return false;
+            }
+            blocks += 1;
+            current_has_field = false;
+            continue;
+        }
+        if blocks == 0 {
+            // Non-empty text before any `Sink Input #` header indicates an error
+            // banner or corrupted stream rather than a valid Pulse list.
+            return false;
+        }
+        if [
+            "Driver:", "Owner Module:", "Client:", "Sink:", "Sample Specification:",
+            "Channel Map:", "Format:", "Corked:", "Mute:", "Volume:", "Balance",
+            "Base Volume:", "Buffer Latency:", "Sink Latency:", "Resample method:",
+            "State:", "Properties:",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+        {
+            current_has_field = true;
+        }
+    }
+    if blocks == 0 || !current_has_field {
+        return false;
+    }
+    !parsed.streams.is_empty() || raw.contains("aurora.accessibility.mono.")
+}
+
+enum PulseSampleOutcome {
+    ConfirmedEmpty,
+    Sample(PulseStreamSample),
+    Unknown,
+}
+
+/// Capture inventory and proofs with explicit empty vs unknown distinction.
+pub(in crate::bigpicture) fn observe_pulse_inventory(
+    command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
+    priority: Option<PulsePriority>,
+) -> PulseInventory {
+    match sample_pulse_inventory(command, None, false, priority) {
+        PulseSampleOutcome::ConfirmedEmpty => PulseInventory::ConfirmedEmpty,
+        PulseSampleOutcome::Sample(sample) => PulseInventory::Streams(sample.streams),
+        PulseSampleOutcome::Unknown => PulseInventory::Unknown,
     }
 }
 
 /// Capture inventory and proofs; absent proofs leave rows readable but never writable.
 /// Only the selected process set is re-probed on the command path. Snapshot process
 /// reads are bounded; older/larger inventories remain visible without write proof.
+#[cfg(test)]
 pub(in crate::bigpicture) fn observe_pulse_tracks(
     command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
     priority: Option<PulsePriority>,
@@ -824,17 +1168,58 @@ fn sample_pulse_tracks(
     confirm_inventory: bool,
     priority: Option<PulsePriority>,
 ) -> Option<PulseStreamSample> {
+    match sample_pulse_inventory(command, only_pids, confirm_inventory, priority) {
+        PulseSampleOutcome::ConfirmedEmpty => Some(PulseStreamSample {
+            streams: Vec::new(),
+            gains: BTreeMap::new(),
+        }),
+        PulseSampleOutcome::Sample(sample) => Some(sample),
+        PulseSampleOutcome::Unknown => None,
+    }
+}
+
+fn sample_pulse_inventory(
+    command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
+    only_pids: Option<&BTreeSet<u32>>,
+    confirm_inventory: bool,
+    priority: Option<PulsePriority>,
+) -> PulseSampleOutcome {
     let before = command("pactl", &["info"]).as_deref().and_then(server_cookie);
-    let mut sample = parse_pulse_stream_sample(&command("pactl", &["list", "sink-inputs"])?);
-    let Some(cookie) = before else { return Some(sample) };
+    let Some(raw) = command("pactl", &["list", "sink-inputs"]) else {
+        return PulseSampleOutcome::Unknown;
+    };
+    let mut sample = parse_pulse_stream_sample(&raw);
+    if !pulse_sink_inputs_structure_valid(&raw, &sample) {
+        return PulseSampleOutcome::Unknown;
+    }
+    let Some(cookie) = before else {
+        return if sample.streams.is_empty() {
+            PulseSampleOutcome::Unknown
+        } else {
+            PulseSampleOutcome::Sample(sample)
+        };
+    };
+    if sample.streams.is_empty() && !confirm_inventory {
+        return if command("pactl", &["info"]).as_deref().and_then(server_cookie) == Some(cookie) {
+            PulseSampleOutcome::ConfirmedEmpty
+        } else {
+            PulseSampleOutcome::Unknown
+        };
+    }
     let sinks = command("pactl", &["list", "sinks"]).as_deref().map(sink_serials).unwrap_or_default();
     let mut starts = BTreeMap::new();
     // Reserve the same bounded sixteen probes, failures included. A
-    // structural multi-process candidate only gets read scheduling priority;
-    // every resulting birth still needs independent managed-launch proof.
-    if let Some(pids)=priority.and_then(|p|p.candidates(&sample.streams,cookie,&sinks)){
-        for pid in pids{
-            starts.insert(pid,probe_process_start(command,pid));
+    // structural multi-process or visible mixer candidate only gets read
+    // scheduling priority; every resulting birth still needs independent proof.
+    if let Some(pids) = priority.as_ref().and_then(|p| p.ordered_candidates(&sample.streams, cookie, &sinks)) {
+        for pid in pids {
+            if starts.len() >= MAX_MULTI_PROCESSES {
+                break;
+            }
+            if only_pids.is_some_and(|selected| !selected.contains(&pid)) {
+                continue;
+            }
+            starts.entry(pid).or_insert_with(|| probe_process_start(command, pid));
         }
     }
     for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
@@ -858,7 +1243,13 @@ fn sample_pulse_tracks(
         // only the second list's observation, never the prior owner proof.
         // No extra command for empty/unproven passive inventory; keep the
         // existing 16-distinct-PID budget, final sink/server and worker guards.
-        let mut latest = parse_pulse_stream_sample(&command("pactl", &["list", "sink-inputs"])?);
+        let Some(latest_raw) = command("pactl", &["list", "sink-inputs"]) else {
+            return PulseSampleOutcome::Unknown;
+        };
+        let mut latest = parse_pulse_stream_sample(&latest_raw);
+        if !pulse_sink_inputs_structure_valid(&latest_raw, &latest) {
+            return PulseSampleOutcome::Unknown;
+        }
         retain_unchanged_track_owners(&sample.streams, &mut latest.streams);
         sample = latest;
     }
@@ -873,7 +1264,11 @@ fn sample_pulse_tracks(
             }
         }
     }
-    if command("pactl", &["info"]).as_deref().and_then(server_cookie) != Some(cookie) {
+    let cookie_ok = command("pactl", &["info"]).as_deref().and_then(server_cookie) == Some(cookie);
+    if !cookie_ok {
+        if sample.streams.is_empty() {
+            return PulseSampleOutcome::Unknown;
+        }
         for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
             receipt.track_owner = None;
         }
@@ -895,7 +1290,11 @@ fn sample_pulse_tracks(
             }
         }
     }
-    Some(sample)
+    if sample.streams.is_empty() {
+        PulseSampleOutcome::ConfirmedEmpty
+    } else {
+        PulseSampleOutcome::Sample(sample)
+    }
 }
 
 /// Attach the probes only to the same unambiguous row in both inventories.
@@ -1571,6 +1970,20 @@ impl Gate {
         self.clear_group_rows();
     }
 
+    /// Retire only the affected numeric track ID without disturbing unrelated
+    /// live peers whose exact route and layout did not change.
+    pub(super) fn retire_track_route(&mut self, numeric_id: u32) {
+        if !self.group_rows.is_empty() {
+            if let Some(removed) = self.group_rows.remove(&numeric_id)
+                && self.group_current == removed.current_track()
+            {
+                self.group_current = None;
+            }
+        } else if self.displayed.as_ref().is_some_and(|b| b.numeric_id == numeric_id) {
+            self.reset_single();
+        }
+    }
+
     pub(super) fn retire_steam_launch(&mut self) {
         self.steam_launch_readback.clear();
         self.reset();
@@ -2158,10 +2571,10 @@ impl Gate {
         let pointer_changed = pressed || pointer.zip(self.gain_pointer_pos)
             .is_some_and(|(now, previous)| now != previous);
         // A stable logical track can keep focus through a list reorder, but
-        // a new scale or viewport must paint before it accepts a fresh step.
+        // a moved row, new scale or viewport must paint before it accepts a fresh step.
         let mut volume = self.reduce(frame, leased, gesture, pending,
-            proposed.filter(|_| gain_continuous
-                && (!pointer_frame || (gain_same && in_gain && pointer_changed))));
+            proposed.filter(|_| gain_continuous && gain_same
+                && (!pointer_frame || (in_gain && pointer_changed))));
         self.gain_pointer_pos = if self.pointer_owner && gain_visible { pointer } else { None };
         self.surface = Some(surface);
         self.gain_rect = gain_rect;
@@ -2197,7 +2610,7 @@ impl Gate {
         if !mute_visible || released || !down {
             self.mute_pointer_owner = false;
         }
-        if mute_continuous && !pending && mute_activated && (pointer_mute || pad_mute)
+        if mute_continuous && mute_same && !pending && mute_activated && (pointer_mute || pad_mute)
             && let (Some(binding), Some(visit), Some(was)) = (leased, self.visit.as_ref(), mute)
         {
             return Some(Intent {
@@ -2477,6 +2890,186 @@ pub(super) fn restore_mixer_parent(section: &mut super::SectionState, opener: Id
     section.steam_manual_row = None;
 }
 
+/// Localized confirmed-empty roster message (Pulse succeeded and confirmed zero
+/// playing applications), distinct from read-failure (`Cannot read audio output.`)
+/// and generic unavailable fallback.
+pub(super) fn mixer_empty_roster_note() -> &'static str {
+    match i18n::language() {
+        i18n::Lang::English => "No apps playing audio.",
+        i18n::Lang::SimplifiedChinese => "当前没有正在播放音频的应用。",
+        i18n::Lang::Russian => "Нет приложений, воспроизводящих звук.",
+        i18n::Lang::French => "Aucune application ne lit de son.",
+        i18n::Lang::Spanish => "Ninguna aplicación está reproduciendo audio.",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MixerOpenerView {
+    viewport: egui::ViewportId,
+    pixels_per_point: u32,
+    clip: egui::Rect,
+    rect: egui::Rect,
+    scale: u32,
+    open: bool,
+}
+
+/// Complete-row and previous-frame view witness scoped exclusively to the
+/// Per-app volume opener row (`Panel::show_mixer`), without modifying global Focus.
+#[derive(Default)]
+pub(super) struct MixerOpenerGate {
+    painted: Option<(u64, MixerOpenerView)>,
+    frame: Option<u64>,
+    pointer_armed: Option<MixerOpenerView>,
+    toggled_frame: Option<u64>,
+}
+
+impl MixerOpenerGate {
+    pub(super) fn retire(&mut self) {
+        self.painted = None;
+        self.pointer_armed = None;
+    }
+}
+
+/// Draw the Per-app volume opener row and return `true` only on a fresh,
+/// independent gamepad A or pointer/touch press+release targeting a completely
+/// presented row whose exact viewport/scale/clip/rect matched the prior frame.
+/// When clipped (full or partial), confirm only requests reveal via `Focus::moved`.
+pub(super) fn draw_mixer_opener(
+    gate: &mut MixerOpenerGate,
+    rows: &mut DrawerRows<'_>,
+    id: Id,
+    open: bool,
+    eligible: bool,
+    action_free: bool,
+) -> bool {
+    let ctx = rows.ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let label = super::t!("Per-app volume");
+    let value = if open { "-" } else { super::icons::CARET_RIGHT };
+    let viewport_clip = rows.clip.intersect(rows.ui.clip_rect());
+    let (down, pressed, released, pointer_pos) = ctx.input(|i| {
+        let p = &i.pointer;
+        (p.primary_down(), p.primary_pressed(), p.primary_released(), p.interact_pos())
+    });
+    let pointer_owns_frame = down || pressed || released;
+    let focused_before = rows.focus.current == Some(id);
+
+    let (rect, whole, live, hit) = if super::is_steam_skin(&ctx) {
+        let nominal = super::steam_qam_field_rect(rows, 48.0);
+        let pane = rows.ui.max_rect();
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(nominal.left().max(pane.left()), nominal.top()),
+            egui::pos2(nominal.right().min(pane.right()), nominal.bottom()),
+        );
+        let whole = super::super::steam_ui::qam::rail::complete_activity_row(rect, viewport_clip).is_some();
+        let live = eligible && whole && rows.active && rows.ui.is_enabled()
+            && rows.ui.is_visible() && !ctx.will_discard();
+        // Register the logical row even when clipped. A clipped confirm sets
+        // focus.moved = true for reveal without exposing a pointer hit area.
+        let hit_clip = if live { viewport_clip } else { egui::Rect::NOTHING };
+        let hit = rows.focus.item(rows.ui, id, rect, hit_clip, rows.place);
+        if viewport_clip.intersects(rect) {
+            let palette = super::steam_skin_panels::SteamSkinPalette::steam_deck_dark();
+            let painter = rows.ui.painter().with_clip_rect(viewport_clip);
+            super::steam_skin_panels::paint_qam_action_row(
+                &painter, rect, super::icons::SPEAKER_HIGH, label, value,
+                whole && hit.focused, false, rows.s, &palette,
+            );
+        }
+        if !whole && hit.focused {
+            rows.focus.hide_ring();
+        }
+        (rect, whole, live, hit)
+    } else {
+        let h = if rows.open_style { 56.0 } else { 50.0 };
+        let rect = rows.next_rect(h);
+        let whole = super::super::steam_ui::qam::rail::complete_activity_row(rect, viewport_clip).is_some();
+        let live = eligible && whole && rows.active && rows.ui.is_enabled()
+            && rows.ui.is_visible() && !ctx.will_discard();
+        let hit_clip = if live { viewport_clip } else { egui::Rect::NOTHING };
+        let hit = rows.focus.item(rows.ui, id, rect, hit_clip, rows.place);
+        if viewport_clip.intersects(rect) {
+            let radius = if rows.open_style { 12.0 * rows.s } else { 10.0 * rows.s };
+            let idle = if rows.open_style { egui::Color32::from_white_alpha(9) } else { rows.theme.surface };
+            let active_bg = if rows.open_style { egui::Color32::from_white_alpha(30) } else { rows.theme.surface_hi };
+            let bg = super::w::mix(idle, active_bg, if whole { hit.glow } else { 0.0 });
+            rows.ui.painter().with_clip_rect(viewport_clip)
+                .rect_filled(rect, super::paint::radius(radius), bg);
+            if whole && hit.focused {
+                rows.focus.ring_around_clipped(rect, radius, viewport_clip);
+            }
+            rows.button_text(rect, super::icons::SPEAKER_HIGH, label, value, rows.theme.text);
+        }
+        if !whole && hit.focused {
+            rows.focus.hide_ring();
+        }
+        (rect, whole, live, hit)
+    };
+
+    let view = MixerOpenerView {
+        viewport: ctx.viewport_id(),
+        pixels_per_point: ctx.pixels_per_point().to_bits(),
+        clip: viewport_clip,
+        rect,
+        scale: rows.s.to_bits(),
+        open,
+    };
+    if gate.frame == Some(frame) {
+        if !live || gate.painted.map(|(_, v)| v) != Some(view) {
+            gate.retire();
+        }
+        return false;
+    }
+    gate.frame = Some(frame);
+    let previous = gate.painted.take();
+    if !live || !whole {
+        gate.pointer_armed = None;
+        return false;
+    }
+    let stable = previous.is_some_and(|(old_frame, old_view)| {
+        old_frame.checked_add(1) == Some(frame) && old_view == view
+    });
+    gate.painted = Some((frame, view));
+    if !stable {
+        gate.pointer_armed = None;
+        return false;
+    }
+
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
+    let owns_row = hit.response.as_ref().is_some_and(|r| {
+        (r.is_pointer_button_down_on() || clicked)
+            && pointer_pos.is_some_and(|pos| rect.contains(pos) && viewport_clip.contains(pos))
+    });
+    let pointer_action = if pointer_owns_frame {
+        if pressed {
+            gate.pointer_armed = owns_row.then_some(view);
+        }
+        if released {
+            gate.pointer_armed.take() == Some(view) && clicked && owns_row
+        } else {
+            if !down || !owns_row || gate.pointer_armed != Some(view) {
+                gate.pointer_armed = None;
+            }
+            false
+        }
+    } else {
+        gate.pointer_armed = None;
+        false
+    };
+    let pad_action = !pointer_owns_frame
+        && focused_before
+        && hit.activated
+        && rows.focus.current == Some(id);
+    let toggled = action_free
+        && gate.toggled_frame != Some(frame)
+        && (pointer_action || pad_action);
+    if toggled {
+        gate.toggled_frame = Some(frame);
+        gate.retire();
+    }
+    toggled
+}
+
 /// Rows belong to the actual sink-input, not its position or a guessed app
 /// name. Retiring a row drops its Gate and revokes any queued worker lease.
 #[derive(Default)]
@@ -2484,6 +3077,8 @@ pub(super) struct Mixer {
     rows: BTreeMap<u32, Gate>,
     track_births: TrackBirths,
     focus_hold: TrackFocusHold,
+    probe_targets: Vec<MixerProbeTarget>,
+    readonly_focus: Option<(Id, MixerProbeTarget, AudioScope)>,
 }
 
 fn active_tracks(latest: Publication<'_>) -> Vec<&AppAudioStream> {
@@ -2536,11 +3131,29 @@ fn mixer_track_labels<'a>(tracks: &[&'a AppAudioStream]) -> Vec<std::borrow::Cow
 impl Mixer {
     pub(super) fn retire_route_gestures(&mut self) {
         self.rows.clear();
+        self.probe_targets.clear();
+        self.readonly_focus = None;
+    }
+
+    /// Retire only the affected numeric track ID without discarding unrelated
+    /// live peers whose exact route and layout stayed intact.
+    pub(super) fn retire_track_route(&mut self, numeric_id: u32) {
+        self.rows.remove(&numeric_id);
+        self.probe_targets.retain(|target| target.index != numeric_id);
+        if self.readonly_focus.as_ref().is_some_and(|(_, target, _)| target.index == numeric_id) {
+            self.readonly_focus = None;
+        }
     }
 
     pub(super) fn reset(&mut self) {
         self.rows.clear();
-        self.focus_hold=Default::default();
+        self.focus_hold = Default::default();
+        self.probe_targets.clear();
+        self.readonly_focus = None;
+    }
+
+    pub(super) fn probe_targets(&self) -> &[MixerProbeTarget] {
+        &self.probe_targets
     }
 
     pub(super) fn owns_receipt(&self, intent: &Intent) -> bool {
@@ -2561,15 +3174,17 @@ impl Mixer {
         usable: bool,
         pending: bool,
     ) -> Option<Intent> {
-        let now=Instant::now();
+        let now = Instant::now();
+        self.probe_targets.clear();
+        let prev_ro_focus = self.readonly_focus.take();
         // The current real row is remembered below, not the old paint.
-        self.focus_hold.prepare(rows.focus.current,now);
+        self.focus_hold.prepare(rows.focus.current, now);
         let Some(latest) = publication else {
             // Temporary sample loss drops every existing writable Gate/lease.
             // HostControls::sync_audio_scope/reset already clears the hold on
             // account, game visit, drawer exit or actual loss of UI ownership.
             self.rows.clear();
-            if !self.focus_hold.show_missing(rows,None,now,super::t!("Cannot read audio output.")){
+            if !self.focus_hold.show_missing(rows, None, now, super::t!("Cannot read audio output.")) {
                 rows.note(super::t!("Cannot read audio output."));
             }
             return None;
@@ -2578,8 +3193,13 @@ impl Mixer {
         let tracks = active_tracks(latest);
         if tracks.is_empty() {
             self.rows.clear();
-            if !self.focus_hold.show_missing(rows,Some(latest),now,super::t!("Unavailable")){
-                rows.note(super::t!("Unavailable"));
+            let empty_note = match latest.backend {
+                StreamBackend::ObservedPulseSinkInput => mixer_empty_roster_note(),
+                StreamBackend::WirePlumberNode => super::t!("Cannot read audio output."),
+                StreamBackend::PulseSinkInput => super::t!("Unavailable"),
+            };
+            if !self.focus_hold.show_missing(rows, Some(latest), now, empty_note) {
+                rows.note(empty_note);
             }
             return None;
         }
@@ -2592,10 +3212,75 @@ impl Mixer {
         let active_ids: BTreeSet<_> = tracks.iter().filter_map(|stream| unique_id(stream)).collect();
         self.rows.retain(|id, _| active_ids.contains(id));
         let labels = mixer_track_labels(&tracks);
+        let ctx = rows.ui.ctx().clone();
+        let viewport = rows.clip.intersect(rows.ui.clip_rect());
+        let gain_height = if super::is_steam_skin(&ctx) { 64.0 } else { 80.0 };
+        let mut focused_probe = None;
+        let mut visible_probes = Vec::new();
         let mut intent = None;
         for (index, (stream, name)) in tracks.into_iter().zip(labels).enumerate() {
             let presentation = select_stream(None, latest, stream)
                 .filter(|binding| self.track_births.permits(binding));
+            // When a previously focused late read-only Pulse row gains its
+            // independent birth proof for the exact same stream identity, carry
+            // logical focus to the newly actionable row without consuming any
+            // old gesture (Gate::draw_stream sees consecutive == false).
+            if let (Some(binding), Some((ro_id, target, prev_owner))) = (presentation.as_ref(), prev_ro_focus)
+                && rows.focus.current == Some(ro_id)
+                && latest.owner == Some(prev_owner)
+                && binding.numeric_id == target.index
+                && binding.receipt.serial == target.serial
+                && binding.receipt.sink == target.sink
+                && binding.receipt.process_pid == Some(target.pid)
+            {
+                rows.focus.current = Some(binding.row_id());
+            }
+            let probe_candidate = (presentation.is_none()
+                && latest.backend == StreamBackend::ObservedPulseSinkInput
+                && latest.owner.is_some_and(|o| o.account != 0 && o.login != 0)
+                && has_label(stream))
+                .then(|| {
+                    let id = unique_id(stream)?;
+                    let r = stream.pulse_receipt?;
+                    let pid = r.process_pid.filter(|p| *p > 1)?;
+                    let unique_serial = latest.streams.iter()
+                        .filter(|s| s.pulse_receipt.is_some_and(|sr| sr.serial == r.serial))
+                        .count() == 1;
+                    (r.track_owner.is_none()
+                        && r.serial != 0
+                        && unique_serial
+                        && r.secure_pid.is_none_or(|sp| sp == pid)
+                        && (r.observed_gain || r.observed_mute.is_some()))
+                        .then_some(MixerProbeTarget { index: id, serial: r.serial, sink: r.sink, pid })
+                })
+                .flatten();
+            let row_rect = control_rect(rows, gain_height);
+            if let (Some(candidate), Some(scope)) = (probe_candidate, latest.owner) {
+                let ro_id = qa_id(&format!(
+                    "app-volume-probe:{:?}:{}:{}:{}:{}",
+                    scope, candidate.index, candidate.serial, candidate.sink, candidate.pid,
+                ));
+                if rows.active && rows.ui.is_enabled() && !ctx.will_discard()
+                    && row_rect.is_positive() && row_rect.is_finite()
+                {
+                    // Focus-only inert placeholder (empty hit clip): lets D-pad
+                    // scroll down to late unproven rows without granting pointer
+                    // click, confirm, or write authority.
+                    let ro_hit = rows.focus.item(rows.ui, ro_id, row_rect, egui::Rect::NOTHING, rows.place);
+                    if ro_hit.focused {
+                        self.readonly_focus = Some((ro_id, candidate, scope));
+                        focused_probe = Some(candidate);
+                        if !viewport.contains_rect(row_rect) {
+                            rows.focus.hide_ring();
+                        }
+                    } else if viewport.intersects(row_rect)
+                        && visible_probes.len() < MAX_MULTI_PROCESSES
+                        && !visible_probes.contains(&candidate)
+                    {
+                        visible_probes.push(candidate);
+                    }
+                }
+            }
             // Ordinals distinguish only non-actionable drawing; they can
             // never be used as a stream identity or acquire a write lease.
             let readonly_key = format!("app-volume-readonly:{index}");
@@ -2608,24 +3293,35 @@ impl Mixer {
             // Retain only the selected focus metadata if this exact control
             // really registers in the current pass, even with a busy action
             // budget. Avoid cloning the full candidate for every other row.
-            let mut offered_focus=TrackFocusHold::default();
-            if let Some(binding)=presentation.as_ref(){
-                offered_focus.remember(binding,rows.focus.current,now);
+            let mut offered_focus = TrackFocusHold::default();
+            if let Some(binding) = presentation.as_ref() {
+                offered_focus.remember(binding, rows.focus.current, now);
             }
             let next = gate.draw_stream(
                 rows, step, stream, latest.backend, &name,
                 presentation, usable, &readonly_key, pending || intent.is_some(), true,
             );
             if offered_focus.0.as_ref().is_some_and(|h|
-                rows.focus.current==Some(h.id) && rows.focus.exists(h.id)){
-                self.focus_hold=offered_focus;
+                rows.focus.current == Some(h.id) && rows.focus.exists(h.id)) {
+                self.focus_hold = offered_focus;
             }
-            self.focus_hold.remember_gate(gate,rows.focus.current,now);
+            self.focus_hold.remember_gate(gate, rows.focus.current, now);
             if intent.is_none() {
                 intent = next;
             }
         }
-        self.focus_hold.show_missing(rows,Some(latest),now,super::t!("Unavailable"));
+        if let Some(focused) = focused_probe {
+            self.probe_targets.push(focused);
+        }
+        for candidate in visible_probes {
+            if self.probe_targets.len() >= MAX_MULTI_PROCESSES {
+                break;
+            }
+            if !self.probe_targets.contains(&candidate) {
+                self.probe_targets.push(candidate);
+            }
+        }
+        self.focus_hold.show_missing(rows, Some(latest), now, super::t!("Unavailable"));
         intent
     }
 }
@@ -6183,5 +6879,830 @@ mod tests {
             _ => panic!("unexpected synthetic worker command"),
         }));
         assert_eq!(stale_writes, 0);
+    }
+
+    /// Real headless egui texture consumer for multi-frame tests (M28LM
+    /// `crate::test_textures::FrameTextures` is not yet in this base commit).
+    /// Applies every `set` delta before inspecting textures and applies `free`
+    /// only after frame inspection; never discards deltas with `clear()`.
+    #[derive(Default)]
+    struct TestFrameTextures {
+        images: BTreeMap<egui::TextureId, egui::ColorImage>,
+    }
+
+    impl TestFrameTextures {
+        fn apply_set<I>(&mut self, set: I)
+        where
+            I: IntoIterator<Item = (egui::TextureId, Vec<egui::epaint::ImageDelta>)>,
+        {
+            for (id, deltas) in set {
+                for image_delta in deltas {
+                    let egui::ImageData::Color(patch) = image_delta.image;
+                    if let Some([x0, y0]) = image_delta.pos {
+                        let base = self.images.get_mut(&id)
+                            .expect("partial texture update must target an uploaded texture");
+                        assert!(
+                            x0 + patch.size[0] <= base.size[0]
+                                && y0 + patch.size[1] <= base.size[1],
+                            "partial texture patch must stay within allocated bounds"
+                        );
+                        for y in 0..patch.size[1] {
+                            let dst = (y0 + y) * base.size[0] + x0;
+                            let src = y * patch.size[0];
+                            base.pixels[dst..dst + patch.size[0]]
+                                .copy_from_slice(&patch.pixels[src..src + patch.size[0]]);
+                        }
+                    } else {
+                        self.images.insert(id, patch.as_ref().clone());
+                    }
+                }
+            }
+        }
+
+        fn apply_free<I>(&mut self, free: I)
+        where
+            I: IntoIterator<Item = egui::TextureId>,
+        {
+            for id in free {
+                self.images.remove(&id);
+            }
+        }
+
+        fn image(&self, id: egui::TextureId) -> Option<&egui::ColorImage> {
+            self.images.get(&id)
+        }
+
+        fn finish(&mut self, out: &mut egui::FullOutput) {
+            let set = std::mem::take(&mut out.textures_delta.set);
+            let free = std::mem::take(&mut out.textures_delta.free);
+            self.apply_set(set);
+            self.apply_free(free);
+        }
+
+        fn with_frame<R>(
+            &mut self,
+            out: &mut egui::FullOutput,
+            f: impl FnOnce(&Self, &egui::FullOutput) -> R,
+        ) -> R {
+            let set = std::mem::take(&mut out.textures_delta.set);
+            let free = std::mem::take(&mut out.textures_delta.free);
+            self.apply_set(set);
+            let result = f(self, out);
+            self.apply_free(free);
+            result
+        }
+    }
+
+    fn w53_collect_texts(shape: &egui::Shape, clip: Rect, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let bounds = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                if bounds.is_positive() && clip.intersects(bounds) {
+                    out.push(text.galley.text().to_owned());
+                }
+            }
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    w53_collect_texts(child, clip, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn w53_frame_texts(output: &egui::FullOutput, clip: Rect) -> Vec<String> {
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            w53_collect_texts(&clipped.shape, clip.intersect(clipped.clip_rect), &mut texts);
+        }
+        texts
+    }
+
+    fn w53_steam_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::unique("aurora_active_skin"),
+                super::super::super::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        ctx
+    }
+
+    #[test]
+    fn w53_mixer_unconfirmed_readback_keeps_scoped_terminal_note() {
+        let sinks = format!("{W15_SINK}Sink #11\n\tProperties:\n\t\tobject.serial = \"602\"\n");
+        let observe = |raw: &str| {
+            observe_pulse_tracks(&mut |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(sinks.clone()),
+                ("pactl", ["list", "sink-inputs"]) => Some(raw.to_owned()),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+                _ => None,
+            }, None).unwrap()
+        };
+        let raw_a = w33_track(41, Some(74), 19, Some(19), 38);
+        let moved_sink = raw_a.replace("Sink: 9\n", "Sink: 11\n");
+        let reused_serial = raw_a.replace("object.serial = \"74\"", "object.serial = \"99\"");
+        let streams_a = observe(&raw_a);
+        let streams_moved = observe(&moved_sink);
+        let streams_reused = observe(&reused_serial);
+        let owner = w33_owner();
+        let pub_a = Publication { owner: Some(owner), backend: StreamBackend::ObservedPulseSinkInput, streams: &streams_a };
+        let pub_moved = Publication { owner: Some(owner), backend: StreamBackend::ObservedPulseSinkInput, streams: &streams_moved };
+        let pub_reused = Publication { owner: Some(owner), backend: StreamBackend::ObservedPulseSinkInput, streams: &streams_reused };
+        let pub_empty = Publication { owner: Some(owner), backend: StreamBackend::ObservedPulseSinkInput, streams: &[] };
+        let binding_a = select_stream(None, pub_a, &streams_a[0]).unwrap();
+        let mute_id = qa_id(&format!("{}:mute", binding_a.row_key()));
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42_f32, 1.5_f32] {
+                    for kind in [MixerTerminalKind::TimedOut, MixerTerminalKind::Unconfirmed] {
+                        let ctx = w53_steam_ctx();
+                        let mut textures = TestFrameTextures::default();
+                        let theme = Theme::default();
+                        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 960.0));
+                        let pane = Rect::from_min_size(egui::pos2(360.0, 40.0), vec2(520.0, 760.0));
+                        let mut focus = Focus::default();
+                        focus.current = Some(mute_id);
+                        let mut mixer = Mixer::default();
+                        let visit = Arc::new(AtomicBool::new(true));
+                        let global_rev = 3_u64;
+                        let t0 = Instant::now();
+                        let mut terminal: Option<MixerTerminalNote> = None;
+
+                        let mut run_frame = |latest: Option<Publication<'_>>, press: bool, now: Instant, note: &mut Option<MixerTerminalNote>, latest_id: Option<u64>| {
+                            let mut intent = None;
+                            let mut out = ctx.run_ui(
+                                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                                |ui| {
+                                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                                    child.set_clip_rect(pane);
+                                    let prev = focus.current;
+                                    focus.begin_drawer(&child, None, press, |_| false, false);
+                                    let mut rows = DrawerRows {
+                                        ui: &child, theme: &theme, focus: &mut focus, clip: pane,
+                                        span: Rangef::new(pane.left() + 24.0, pane.right() - 24.0),
+                                        y: pane.top() + 24.0, s: scale, active: true,
+                                        place: Place::Page, open_style: true,
+                                    };
+                                    intent = mixer.draw(&mut rows, Step { item: prev, delta: 0 }, latest, true, false);
+                                    if note.as_ref().is_some_and(|n| !n.valid(Some(owner), Some(&visit), global_rev, latest_id, latest, now)) {
+                                        *note = None;
+                                    }
+                                    if let Some(n) = note.as_ref() {
+                                        rows.note(n.kind().label());
+                                    }
+                                    rows.focus.end(&[mute_id], mute_id);
+                                },
+                            );
+                            let texts = textures.with_frame(&mut out, |frame, output| {
+                                assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                                w53_frame_texts(output, pane)
+                            });
+                            (intent, texts)
+                        };
+
+                        // Settle then submit one fresh mute intent on drawn row A.
+                        assert!(run_frame(Some(pub_a), false, t0, &mut terminal, None).0.is_none());
+                        let submitted = run_frame(Some(pub_a), true, t0, &mut terminal, None)
+                            .0.expect("fresh mute gesture on exact drawn row");
+                        assert!(mixer.owns_receipt(&submitted));
+
+                        // Latch terminal failure before `publication == None` drops live Gates.
+                        mixer.cancel_receipt_gesture(&submitted);
+                        terminal = MixerTerminalNote::new(
+                            owner, Arc::clone(&visit), global_rev, 7,
+                            submitted.note_identity(), kind, t0,
+                        );
+                        assert_eq!(terminal.as_ref().map(MixerTerminalNote::request_id), Some(7));
+
+                        // Frame with cleared sample (`publication == None`): write authority is gone,
+                        // but the scoped terminal notice remains visible alongside read-loss copy.
+                        let (cleared_intent, cleared_texts) = run_frame(None, true, t0 + Duration::from_secs(1), &mut terminal, Some(7));
+                        assert!(cleared_intent.is_none());
+                        assert!(!mixer.owns_receipt(&submitted) && !submitted.active());
+                        assert!(terminal.is_some());
+                        assert!(cleared_texts.iter().any(|s| s == super::super::t!("Cannot read audio output.")));
+                        assert!(cleared_texts.iter().any(|s| s == kind.label()),
+                            "explicit terminal note must not be lost on cleared sample ({lang:?}, {scale}, {kind:?}): {cleared_texts:?}");
+
+                        // Independent re-read returns the exact same row A: old held press cannot fire,
+                        // while the scoped terminal notice stays visible for this exact row.
+                        let (reread_intent, reread_texts) = run_frame(Some(pub_a), true, t0 + Duration::from_secs(2), &mut terminal, Some(7));
+                        assert!(reread_intent.is_none(), "reappearing row must never inherit held press");
+                        assert!(terminal.is_some());
+                        assert!(reread_texts.iter().any(|s| s == kind.label()));
+
+                        // Verify every retirement boundary: TTL, newer request, sink move,
+                        // reused serial, missing row, global cutover, account switch, Back/reopen.
+                        let latched = terminal.as_ref().unwrap();
+                        assert!(!latched.valid(Some(owner), Some(&visit), global_rev, Some(7), Some(pub_a), t0 + MIXER_TERMINAL_NOTE_TTL));
+                        assert!(!latched.valid(Some(owner), Some(&visit), global_rev, Some(8), Some(pub_a), t0 + Duration::from_secs(2)));
+                        assert!(!latched.valid(Some(owner), Some(&visit), global_rev, Some(7), Some(pub_moved), t0 + Duration::from_secs(2)));
+                        assert!(!latched.valid(Some(owner), Some(&visit), global_rev, Some(7), Some(pub_reused), t0 + Duration::from_secs(2)));
+                        assert!(!latched.valid(Some(owner), Some(&visit), global_rev, Some(7), Some(pub_empty), t0 + Duration::from_secs(2)));
+                        assert!(!latched.valid(Some(owner), Some(&visit), global_rev + 1, Some(7), Some(pub_a), t0 + Duration::from_secs(2)));
+                        let other_account = AudioScope { account: 99, ..owner };
+                        assert!(!latched.valid(Some(other_account), Some(&visit), global_rev, Some(7), Some(pub_a), t0 + Duration::from_secs(2)));
+                        let reopened_visit = Arc::new(AtomicBool::new(true));
+                        assert!(!latched.valid(Some(owner), Some(&reopened_visit), global_rev, Some(7), Some(pub_a), t0 + Duration::from_secs(2)));
+                        visit.store(false, Ordering::Release);
+                        assert!(!latched.valid(Some(owner), Some(&visit), global_rev, Some(7), Some(pub_a), t0 + Duration::from_secs(2)));
+
+                        // Fresh gesture after settle on the re-read row A creates a brand-new lease.
+                        let (fresh, _) = run_frame(Some(pub_a), true, t0 + Duration::from_secs(3), &mut terminal, Some(7));
+                        let fresh = fresh.expect("fresh gesture after settled re-read");
+                        assert!(terminal.is_none(), "revoked visit cleared old terminal note");
+                        assert!(!Arc::ptr_eq(&submitted.visit, &fresh.visit));
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_mixer_unrelated_tail_track_loss_keeps_current_exact_row() {
+        use super::super::super::system::audio_mixer::route_change::lost_proven_tracks;
+        let raw_head = w33_track(40, Some(73), 20, Some(20), 60).replace("Twin", "HeadApp");
+        let raw_a = w33_track(41, Some(74), 19, Some(19), 38).replace("Twin", "CurrentApp");
+        let raw_b = w33_track(42, Some(75), 20, Some(20), 21).replace("Twin", "TailApp");
+        let ab = w33_observed(&format!("{raw_a}{raw_b}"));
+        let a_only = w33_observed(&raw_a);
+        let head_a = w33_observed(&format!("{raw_head}{raw_a}"));
+
+        // Tail B exiting reports only {42}, leaving untouched A (#41) continuous.
+        let tail_loss = lost_proven_tracks(&ab, &a_only);
+        assert_eq!(tail_loss.lost_ids, BTreeSet::from([42]));
+        assert!(!tail_loss.unparseable);
+        let head_loss = lost_proven_tracks(&head_a, &a_only);
+        assert_eq!(head_loss.lost_ids, BTreeSet::from([40]));
+        assert!(!head_loss.unparseable);
+
+        let pub_ab = w33_publication(&ab);
+        let pub_a = w33_publication(&a_only);
+        let pub_head_a = w33_publication(&head_a);
+        let a_id = select_stream(None, pub_ab, &ab[0]).unwrap().row_id();
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42_f32, 1.5_f32] {
+                    let ctx = w53_steam_ctx();
+                    let mut textures = TestFrameTextures::default();
+                    let theme = Theme::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 1200.0));
+                    let pane = Rect::from_min_size(egui::pos2(360.0, 20.0), vec2(520.0, 1080.0));
+                    let mut focus = Focus::default();
+                    focus.current = Some(a_id);
+                    let mut mixer = Mixer::default();
+
+                    let mut draw_step = |latest: Publication<'_>, delta: i32| {
+                        let mut intent = None;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                                child.set_clip_rect(pane);
+                                let prev = focus.current;
+                                focus.begin_drawer(&child, None, false, |_| false, false);
+                                let mut rows = DrawerRows {
+                                    ui: &child, theme: &theme, focus: &mut focus, clip: pane,
+                                    span: Rangef::new(pane.left() + 24.0, pane.right() - 24.0),
+                                    y: pane.top() + 24.0, s: scale, active: true,
+                                    place: Place::Page, open_style: true,
+                                };
+                                intent = mixer.draw(&mut rows, Step { item: prev, delta }, Some(latest), true, false);
+                                rows.focus.end(&[a_id], a_id);
+                            },
+                        );
+                        textures.with_frame(&mut out, |frame, _| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                        });
+                        intent
+                    };
+
+                    // Paint [A, B], submit fresh gesture on A.
+                    assert!(draw_step(pub_ab, 0).is_none());
+                    let keep = draw_step(pub_ab, 1).expect("fresh step on A");
+                    assert_eq!(keep.authorize(pub_ab), Some(("41", TrackChange::Volume(43))));
+                    assert!(mixer.owns_receipt(&keep));
+
+                    // Unrelated tail B (#42) exits: retire only #42, A keeps its Gate/receipt/position.
+                    for lost_id in &tail_loss.lost_ids {
+                        mixer.retire_track_route(*lost_id);
+                    }
+                    assert!(mixer.owns_receipt(&keep) && keep.active(),
+                        "unrelated tail exit must not wipe untouched A's receipt");
+                    let next = draw_step(pub_a, 1)
+                        .expect("untouched A keeps exact position and accepts step after tail B exits");
+                    assert_eq!(next.authorize(pub_a), Some(("41", TrackChange::Volume(43))));
+                    assert!(mixer.owns_receipt(&keep));
+
+                    // Real global Mono / Sink cutover retires ALL rows and receipts.
+                    mixer.retire_route_gestures();
+                    assert!(!mixer.owns_receipt(&keep) && !keep.active());
+                    assert!(draw_step(pub_a, 1).is_none(), "post-cutover first paint cannot inherit input");
+
+                    // Head row ABOVE A disappearing moves A upward: moved row must NOT inherit input.
+                    mixer.reset();
+                    assert!(draw_step(pub_head_a, 0).is_none());
+                    let moved_old = draw_step(pub_head_a, 1).expect("settled A below Head");
+                    for lost_id in &head_loss.lost_ids {
+                        mixer.retire_track_route(*lost_id);
+                    }
+                    assert!(draw_step(pub_a, 1).is_none(),
+                        "moved row A (after Head above exited) must never inherit input on the shift frame");
+                    assert!(!moved_old.active());
+                    let after_shift = draw_step(pub_a, 1).expect("fresh step after A settles at new position");
+                    assert_eq!(after_shift.authorize(pub_a), Some(("41", TrackChange::Volume(43))));
+
+                    // Back/reopen and account switch retire everything immediately.
+                    mixer.reset();
+                    assert!(!after_shift.active());
+                    let other_account = Publication {
+                        owner: Some(AudioScope { account: 99, ..w33_owner() }),
+                        ..pub_a
+                    };
+                    assert!(after_shift.authorize(other_account).is_none());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_qam_mixer_distinguishes_no_playing_apps_from_unknown_inventory() {
+        use super::super::super::system::audio_mixer::parse_wpctl_status;
+        let wpctl_stale = parse_wpctl_status(
+            "PipeWire fixture\nAudio\n ├─ Sinks:\n │ * 31. Speaker [vol: 0.50]\n ├─ Sources:\n │ * 17. Mic [vol: 0.65]\n └─ Streams:\n   99. Previous Song [vol: 0.70]\nVideo\n"
+        );
+        let wpctl_empty = parse_wpctl_status(
+            "PipeWire fixture\nAudio\n ├─ Sinks:\n │ * 31. Speaker [vol: 0.50]\n ├─ Sources:\n │ * 17. Mic [vol: 0.65]\n └─ Streams:\nVideo\n"
+        );
+
+        // 1. Confirmed empty Pulse beats stale WirePlumber residual stream.
+        let inv_empty = observe_pulse_inventory(&mut |tool, args| match (tool, args) {
+            ("pactl", ["info"]) => Some(W15_INFO.into()),
+            ("pactl", ["list", "sink-inputs"]) => Some(String::new()),
+            _ => None,
+        }, None);
+        assert_eq!(inv_empty, PulseInventory::ConfirmedEmpty);
+        let (empty_streams, empty_backend) = resolve_mixer_inventory(inv_empty, Some(wpctl_stale.clone()));
+        assert!(empty_streams.is_empty());
+        assert_eq!(empty_backend, Some(StreamBackend::ObservedPulseSinkInput));
+
+        // 2. Pulse command failure + empty WirePlumber -> Unknown (None), never ConfirmedEmpty.
+        let inv_fail = observe_pulse_inventory(&mut |tool, args| match (tool, args) {
+            ("pactl", ["info"]) => Some(W15_INFO.into()),
+            ("pactl", ["list", "sink-inputs"]) => None,
+            _ => None,
+        }, None);
+        assert_eq!(inv_fail, PulseInventory::Unknown);
+        assert_eq!(resolve_mixer_inventory(inv_fail, Some(wpctl_empty.clone())), (Vec::new(), None));
+
+        // 3. Unparseable Pulse output or missing daemon cookie -> Unknown.
+        for bad in [
+            "Connection failure: Connection refused\n",
+            "Sink Input #abc\nSink: 9\n",
+            "Sink Input #41\nunrecognized garbage\n",
+        ] {
+            let inv_bad = observe_pulse_inventory(&mut |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sink-inputs"]) => Some(bad.into()),
+                _ => None,
+            }, None);
+            assert_eq!(inv_bad, PulseInventory::Unknown, "malformed output must be Unknown: {bad:?}");
+        }
+        let no_cookie_empty = observe_pulse_inventory(&mut |tool, args| match (tool, args) {
+            ("pactl", ["info"]) => None,
+            ("pactl", ["list", "sink-inputs"]) => Some(String::new()),
+            _ => None,
+        }, None);
+        assert_eq!(no_cookie_empty, PulseInventory::Unknown);
+
+        // 4. Pulse failure + non-empty WirePlumber -> read-only WirePlumberNode fallback (zero write).
+        let (fallback_streams, fallback_backend) = resolve_mixer_inventory(PulseInventory::Unknown, Some(wpctl_stale));
+        assert_eq!(fallback_backend, Some(StreamBackend::WirePlumberNode));
+        assert_eq!(fallback_streams.len(), 1);
+        assert!(fallback_streams[0].pulse_receipt.is_none());
+        let fallback_pub = Publication {
+            owner: Some(w33_owner()),
+            backend: StreamBackend::WirePlumberNode,
+            streams: &fallback_streams,
+        };
+        assert!(select_stream(None, fallback_pub, &fallback_streams[0]).is_none());
+
+        // 5. Same-name new serial returning after ConfirmedEmpty requires a fresh gesture.
+        let raw_v1 = w33_track(41, Some(74), 19, Some(19), 38);
+        let raw_v2 = w33_track(41, Some(90), 19, Some(19), 52);
+        let streams_v1 = w33_observed(&raw_v1);
+        let streams_v2 = w33_observed(&raw_v2);
+        let pub_v1 = w33_publication(&streams_v1);
+        let pub_v2 = w33_publication(&streams_v2);
+        let pub_confirmed_empty = Publication {
+            owner: Some(w33_owner()),
+            backend: StreamBackend::ObservedPulseSinkInput,
+            streams: &[],
+        };
+        let id_v1 = select_stream(None, pub_v1, &streams_v1[0]).unwrap().row_id();
+        let id_v2 = select_stream(None, pub_v2, &streams_v2[0]).unwrap().row_id();
+        assert_ne!(id_v1, id_v2);
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                assert_ne!(mixer_empty_roster_note(), super::super::t!("Cannot read audio output."));
+                assert_ne!(mixer_empty_roster_note(), super::super::t!("Unavailable"));
+                for scale in [1.42_f32, 1.5_f32] {
+                    let ctx = w53_steam_ctx();
+                    let mut textures = TestFrameTextures::default();
+                    let theme = Theme::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 960.0));
+                    let pane = Rect::from_min_size(egui::pos2(360.0, 40.0), vec2(520.0, 760.0));
+                    let mut focus = Focus::default();
+                    let mut mixer = Mixer::default();
+
+                    let mut draw_state = |latest: Option<Publication<'_>>, target: Option<Id>, press: bool, delta: i32| {
+                        if let Some(id) = target { focus.current = Some(id); }
+                        let mut intent = None;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                                child.set_clip_rect(pane);
+                                let prev = focus.current;
+                                focus.begin_drawer(&child, None, press, |_| false, false);
+                                let mut rows = DrawerRows {
+                                    ui: &child, theme: &theme, focus: &mut focus, clip: pane,
+                                    span: Rangef::new(pane.left() + 24.0, pane.right() - 24.0),
+                                    y: pane.top() + 24.0, s: scale, active: true,
+                                    place: Place::Page, open_style: true,
+                                };
+                                intent = mixer.draw(&mut rows, Step { item: prev, delta }, latest, true, false);
+                                if let Some(id) = target { rows.focus.end(&[id], id); }
+                            },
+                        );
+                        let texts = textures.with_frame(&mut out, |frame, output| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                            w53_frame_texts(output, pane)
+                        });
+                        (intent, texts)
+                    };
+
+                    // Confirmed empty vs Unknown render distinct messages with zero actions.
+                    let (empty_act, empty_texts) = draw_state(Some(pub_confirmed_empty), None, true, 1);
+                    assert!(empty_act.is_none());
+                    assert!(empty_texts.iter().any(|s| s == mixer_empty_roster_note()),
+                        "confirmed empty must show dedicated empty copy: {empty_texts:?}");
+                    assert!(!empty_texts.iter().any(|s| s == super::super::t!("Cannot read audio output.")));
+
+                    let (unk_act, unk_texts) = draw_state(None, None, true, 1);
+                    assert!(unk_act.is_none());
+                    assert!(unk_texts.iter().any(|s| s == super::super::t!("Cannot read audio output.")));
+                    assert!(!unk_texts.iter().any(|s| s == mixer_empty_roster_note()));
+
+                    // Read-only WirePlumber fallback renders row with zero write authority.
+                    let (fb_act, fb_texts) = draw_state(Some(fallback_pub), None, true, 1);
+                    assert!(fb_act.is_none());
+                    assert!(fb_texts.iter().any(|s| s.contains("Previous Song")));
+
+                    // Same-page reconnect: v1 -> ConfirmedEmpty -> same-name new-serial v2.
+                    assert!(draw_state(Some(pub_v1), Some(id_v1), false, 0).0.is_none());
+                    let old = draw_state(Some(pub_v1), Some(id_v1), false, 1).0.expect("v1 step");
+                    assert!(draw_state(Some(pub_confirmed_empty), None, true, 1).0.is_none());
+                    assert!(!old.active());
+                    assert!(draw_state(Some(pub_v2), Some(id_v2), false, 1).0.is_none(),
+                        "new-serial returning row must not consume old gesture on first paint");
+                    let fresh = draw_state(Some(pub_v2), Some(id_v2), false, 1).0
+                        .expect("fresh gesture on settled new-serial row");
+                    assert_eq!(fresh.authorize(pub_v2), Some(("41", TrackChange::Volume(57))));
+                    assert!(fresh.authorize(pub_v1).is_none());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_mixer_opener_clipped_confirm_only_reveals() {
+        use egui::{TouchDeviceId, TouchId, TouchPhase};
+        let opener_id = qa_id("audio-mixer");
+        let neighbor_id = qa_id("w53-mixer-opener-neighbor");
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42_f32, 1.5_f32] {
+                    let ctx = w53_steam_ctx();
+                    let mut textures = TestFrameTextures::default();
+                    let theme = Theme::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
+                    let pane = Rect::from_min_size(egui::pos2(380.0, 60.0), vec2(440.0, 460.0));
+                    let full_clip_pane = Rect::from_min_size(pane.min, vec2(pane.width(), 140.0));
+                    let half_bottom_clip = Rect::from_min_size(pane.min, vec2(pane.width(), 170.0));
+                    let side_clip = Rect::from_min_size(pane.min, vec2(pane.width() - 28.0, pane.height()));
+
+                    let mut section = super::super::SectionState::default();
+                    section.focus.current = Some(opener_id);
+                    let mut gate = MixerOpenerGate::default();
+                    let mut open = false;
+                    let mut time = 1.0_f64;
+
+                    let mut run = |clip: Rect, y: f32, cur_scale: f32, press: bool, events: Vec<Event>, is_open: bool| {
+                        time += 0.05;
+                        let mut toggled = false;
+                        let mut moved = false;
+                        let mut row_rect = Rect::NOTHING;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                time: Some(time),
+                                events,
+                                ..Default::default()
+                            },
+                            |ui| {
+                                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                                child.set_clip_rect(clip);
+                                section.focus.begin_drawer(&child, None, press, |_| false, false);
+                                let mut rows = DrawerRows {
+                                    ui: &child, theme: &theme, focus: &mut section.focus, clip,
+                                    span: Rangef::new(pane.left() + 16.0, pane.right() - 16.0),
+                                    y, s: cur_scale, active: true, place: Place::Page, open_style: true,
+                                };
+                                toggled = draw_mixer_opener(&mut gate, &mut rows, opener_id, is_open, true, true);
+                                moved = rows.focus.moved;
+                                row_rect = rows.focus.focused().map(|(r, _)| r).unwrap_or(Rect::NOTHING);
+                                let next = rows.next_rect(48.0);
+                                assert!(!rows.focus.item(rows.ui, neighbor_id, next, clip, Place::Page).activated,
+                                    "clipped opener A must not bleed into neighboring row");
+                                rows.focus.end(&[opener_id], opener_id);
+                            },
+                        );
+                        let texts = textures.with_frame(&mut out, |frame, output| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                            w53_frame_texts(output, clip)
+                        });
+                        (toggled, moved, row_rect, texts)
+                    };
+
+                    // 1. Fully offscreen (below clip): A only reveals (`moved == true`), never toggles.
+                    let (toggled, moved, _, _) = run(full_clip_pane, pane.top() + 260.0, scale, true, vec![], open);
+                    assert!(!toggled && moved, "offscreen confirm must reveal only ({lang:?}, {scale})");
+
+                    // 2. Half-clipped at bottom edge: A only reveals (`moved == true`), never toggles.
+                    let (toggled, moved, half_rect, _) = run(half_bottom_clip, pane.top() + 145.0, scale, true, vec![], open);
+                    assert!(!toggled && moved, "half-clipped bottom confirm must reveal only ({lang:?}, {scale})");
+                    assert!(half_bottom_clip.intersects(half_rect) && !half_bottom_clip.contains_rect(half_rect));
+
+                    // 3. Narrow side-clipped row: A only reveals, touch cannot activate.
+                    let (toggled, moved, _, _) = run(side_clip, pane.top() + 40.0, scale, true, vec![], open);
+                    assert!(!toggled && moved, "side-clipped confirm must reveal only");
+
+                    // 4. First fully visible frame after scroll: stale A must NOT toggle yet.
+                    let (toggled, _, rect, texts) = run(pane, pane.top() + 40.0, scale, true, vec![], open);
+                    assert!(!toggled, "first fully visible frame must settle before confirming");
+                    assert!(texts.iter().any(|s| s == super::super::t!("Per-app volume")));
+
+                    // 5. Next frame at identical view: fresh A toggles open ONCE.
+                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, scale, true, vec![], open);
+                    assert!(toggled, "fresh A on settled complete row toggles once");
+                    open = !open;
+
+                    // 6. Held A on immediate post-toggle frame does NOT double-toggle.
+                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, scale, true, vec![], open);
+                    assert!(!toggled, "held A immediately after toggle must not re-toggle");
+
+                    // 7. Return from mixer/details (`retire` + `restore_mixer_parent`): stale A does not trigger.
+                    open = false;
+                    gate.retire();
+                    restore_mixer_parent(&mut section, opener_id);
+                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, scale, true, vec![], open);
+                    assert!(!toggled, "return frame stale A must not reopen mixer");
+                    // Idle frame settles Focus's return fence so step 8 exercises
+                    // MixerOpenerGate's own touch arming and rescale revocation.
+                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, scale, false, vec![], open);
+                    assert!(!toggled);
+
+                    // 8. Touch press at `scale`, then rescale (142% <-> 150%) before release -> does not trigger.
+                    let other_scale = if (scale - 1.42).abs() < 0.01 { 1.5 } else { 1.42 };
+                    let pos = rect.center();
+                    let touch = |down: bool| vec![
+                        Event::Touch {
+                            device_id: TouchDeviceId(1), id: TouchId(1),
+                            phase: if down { TouchPhase::Start } else { TouchPhase::End },
+                            pos, force: None,
+                        },
+                        Event::PointerMoved(pos),
+                        Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
+                    ];
+                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, scale, false, touch(true), open);
+                    assert!(!toggled);
+                    assert!(gate.pointer_armed.is_some(), "settled touch down must arm opener");
+                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, other_scale, false, touch(false), open);
+                    assert!(!toggled, "touch release after scale change must not trigger");
+                    assert!(gate.pointer_armed.is_none(), "scale change must revoke armed touch");
+
+                    // 9. Fresh settled touch press + release at `other_scale` triggers ONCE.
+                    let (toggled, _, rect2, _) = run(pane, pane.top() + 40.0, other_scale, false, vec![], open);
+                    assert!(!toggled);
+                    let pos2 = rect2.center();
+                    let touch2 = |down: bool| vec![
+                        Event::Touch {
+                            device_id: TouchDeviceId(1), id: TouchId(2),
+                            phase: if down { TouchPhase::Start } else { TouchPhase::End },
+                            pos: pos2, force: None,
+                        },
+                        Event::PointerMoved(pos2),
+                        Event::PointerButton { pos: pos2, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
+                    ];
+                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, other_scale, false, touch2(true), open);
+                    assert!(!toggled);
+                    let (toggled, _, _, _) = run(pane, pane.top() + 40.0, other_scale, false, touch2(false), open);
+                    assert!(toggled, "fresh settled touch press+release toggles once");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_full_mixer_late_visible_track_gets_bounded_readonly_probe() {
+        // 16 distinct background PIDs (100..116) + running Steam game (id=41, pid=19)
+        // + 18th late non-Steam browser stream (id=150, serial=1500, pid=150).
+        let bg: String = (100..116_u32)
+            .map(|pid| w33_track(pid, Some(u64::from(pid) * 10), pid, Some(pid), 30).replace("Twin", &format!("BgApp-{pid}")))
+            .collect();
+        let game = w37_secure_game_track(41, 74, 19, 45);
+        let browser = w33_track(150, Some(1500), 150, Some(150), 64).replace("Twin", "Browser Media");
+        let raw = format!("{bg}{game}{browser}");
+        let scope = w15_owner();
+
+        let run_poll = |priority: Option<PulsePriority>, browser_birth: u64| {
+            let mut probed_order = Vec::new();
+            let streams = observe_pulse_tracks(&mut |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("pactl", ["list", "sink-inputs"]) => Some(raw.clone()),
+                ("/usr/bin/cat", [path]) => {
+                    probed_order.push(path.to_string());
+                    let pid = path.strip_prefix("/proc/")?.strip_suffix("/stat")?.parse::<u32>().ok()?;
+                    let birth = match pid {
+                        19 => 732,
+                        150 => browser_birth,
+                        p => u64::from(p) + 500,
+                    };
+                    Some(w15_start(pid, birth))
+                }
+                _ => panic!("unexpected synthetic probe {tool} {args:?}"),
+            }, priority).unwrap();
+            let unique_probed: BTreeSet<_> = probed_order.iter().cloned().collect();
+            assert_eq!(unique_probed.len(), MAX_MULTI_PROCESSES, "must preserve strict 16-PID budget");
+            (streams, probed_order)
+        };
+
+        // Repeated same-order polls without MixerVisible: game (pid 19) is proved,
+        // 16 distinct PIDs exhaust budget, and late browser stream #150 stays read-only.
+        let (initial, _) = run_poll(Some(PulsePriority::Playing(scope)), 1500);
+        assert_eq!(initial.len(), 18);
+        assert!(initial.iter().find(|s| s.stream_id == "41").unwrap().pulse_receipt.unwrap().track_owner.is_some());
+        assert!(initial.iter().find(|s| s.stream_id == "150").unwrap().pulse_receipt.unwrap().track_owner.is_none());
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42_f32, 1.5_f32] {
+                    let ctx = w53_steam_ctx();
+                    let mut textures = TestFrameTextures::default();
+                    let theme = Theme::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
+                    let pane = Rect::from_min_size(egui::pos2(360.0, 40.0), vec2(520.0, 420.0));
+                    let mut focus = Focus::default();
+                    let mut mixer = Mixer::default();
+
+                    let pub_initial = Publication {
+                        owner: Some(scope),
+                        backend: StreamBackend::ObservedPulseSinkInput,
+                        streams: &initial,
+                    };
+                    // Scroll down so the late 18th row (#150) is inside the visible viewport.
+                    let scroll_down_y = pane.top() - 1800.0 * scale;
+                    let ro_probe_id = qa_id(&format!("app-volume-probe:{:?}:150:1500:9:150", scope));
+
+                    let mut draw_at = |latest: Publication<'_>, y: f32, target_focus: Option<Id>, press: bool, delta: i32| {
+                        focus.current = target_focus;
+                        let mut intent = None;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                                child.set_clip_rect(pane);
+                                let prev = focus.current;
+                                focus.begin_drawer(&child, None, press, |_| false, false);
+                                let mut rows = DrawerRows {
+                                    ui: &child, theme: &theme, focus: &mut focus, clip: pane,
+                                    span: Rangef::new(pane.left() + 24.0, pane.right() - 24.0),
+                                    y, s: scale, active: true, place: Place::Page, open_style: true,
+                                };
+                                intent = mixer.draw(&mut rows, Step { item: prev, delta }, Some(latest), true, false);
+                            },
+                        );
+                        textures.with_frame(&mut out, |frame, _| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                        });
+                        intent
+                    };
+
+                    // Both explicit scrolled viewport visibility (without focus) and direct
+                    // focus collect the bounded read-only probe target, never writing.
+                    let expected_target = MixerProbeTarget { index: 150, serial: 1500, sink: 9, pid: 150 };
+                    assert!(draw_at(pub_initial, scroll_down_y, None, true, 1).is_none());
+                    assert!(mixer.probe_targets().contains(&expected_target),
+                        "scrolled-into-view late unproven row must enter read-only probe targets");
+                    assert!(draw_at(pub_initial, scroll_down_y, Some(ro_probe_id), true, 1).is_none());
+                    assert_eq!(mixer.probe_targets().first().copied(), Some(expected_target));
+
+                    // Refresh with MixerVisible priority: strictly <=16 PIDs, game PID 19 STILL
+                    // probed first (never preempted), and late browser PID 150 now has birth proof.
+                    let (refreshed, order) = run_poll(
+                        Some(PulsePriority::MixerVisible { scope, targets: mixer.probe_targets().to_vec() }),
+                        1500,
+                    );
+                    assert_eq!(order.first().map(String::as_str), Some("/proc/19/stat"),
+                        "running game birth probe must always precede full-mixer read-only hint");
+                    assert_eq!(order.get(1).map(String::as_str), Some("/proc/150/stat"),
+                        "focused late visible mixer row must get bounded read-only probe");
+                    let probed_browser = refreshed.iter().find(|s| s.stream_id == "150").unwrap();
+                    assert_eq!(probed_browser.pulse_receipt.unwrap().track_owner.unwrap().process_start, 1500);
+                    assert!(refreshed.iter().find(|s| s.stream_id == "41").unwrap().pulse_receipt.unwrap().track_owner.is_some());
+
+                    // Stale target with changed serial / sink / PID retires and does not hijack budget.
+                    for stale in [
+                        MixerProbeTarget { serial: 9999, ..expected_target },
+                        MixerProbeTarget { sink: 11, ..expected_target },
+                        MixerProbeTarget { pid: 151, ..expected_target },
+                    ] {
+                        let (stale_rows, _) = run_poll(
+                            Some(PulsePriority::MixerVisible { scope, targets: vec![stale] }),
+                            1500,
+                        );
+                        assert!(stale_rows.iter().find(|s| s.stream_id == "150").unwrap()
+                            .pulse_receipt.unwrap().track_owner.is_none());
+                    }
+
+                    // First frame when #150 becomes actionable must NOT consume held gesture,
+                    // while smoothly handing logical focus to the exact proven row ID.
+                    let pub_refreshed = Publication {
+                        owner: Some(scope),
+                        backend: StreamBackend::ObservedPulseSinkInput,
+                        streams: &refreshed,
+                    };
+                    let browser_id = select_stream(None, pub_refreshed, probed_browser).unwrap().row_id();
+                    let mut tall_focus = Focus::default();
+                    tall_focus.current = Some(ro_probe_id);
+                    let mut tall_mixer = Mixer::default();
+                    let tall = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 5000.0));
+                    let mut draw_tall = |latest: Publication<'_>, press: bool, delta: i32| {
+                        let mut intent = None;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(tall), ..Default::default() },
+                            |ui| {
+                                let prev = tall_focus.current;
+                                tall_focus.begin_drawer(ui, None, press, |_| false, false);
+                                let mut rows = DrawerRows {
+                                    ui, theme: &theme, focus: &mut tall_focus, clip: tall,
+                                    span: Rangef::new(120.0, 620.0), y: 20.0, s: scale,
+                                    active: true, place: Place::Page, open_style: true,
+                                };
+                                intent = tall_mixer.draw(&mut rows, Step { item: prev, delta }, Some(latest), true, false);
+                            },
+                        );
+                        textures.with_frame(&mut out, |frame, _| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                        });
+                        intent
+                    };
+                    assert!(draw_tall(pub_initial, false, 0).is_none());
+                    assert_eq!(tall_mixer.probe_targets().first().copied(), Some(expected_target));
+                    // Transition read-only -> actionable with held delta=1: must NOT write!
+                    assert!(draw_tall(pub_refreshed, false, 1).is_none(),
+                        "first frame becoming actionable must not consume an old gesture");
+                    assert_eq!(tall_focus.current, Some(browser_id));
+                    // Next settled frame with fresh delta=1: succeeds!
+                    let fresh = draw_tall(pub_refreshed, false, 1).expect("fresh step on newly proved late row");
+                    assert_eq!(fresh.authorize(pub_refreshed), Some(("150", TrackChange::Volume(69))));
+
+                    // Reused PID (same daemon_cookie + serial 1500, different birth 9999) has zero write.
+                    let (recycled, _) = run_poll(
+                        Some(PulsePriority::MixerVisible { scope, targets: vec![expected_target] }),
+                        9999,
+                    );
+                    let pub_recycled = Publication {
+                        owner: Some(scope),
+                        backend: StreamBackend::ObservedPulseSinkInput,
+                        streams: &recycled,
+                    };
+                    assert!(draw_tall(pub_recycled, false, 0).is_none());
+                    assert!(draw_tall(pub_recycled, false, 1).is_none(),
+                        "recycled PID on same Pulse node serial must never grant write authority");
+                }
+            });
+        }
     }
 }
