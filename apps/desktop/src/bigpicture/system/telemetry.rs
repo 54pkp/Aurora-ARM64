@@ -52,6 +52,9 @@ pub(crate) struct Details {
     ac_input_mw: Option<u32>,
     // Some only for a complete, consistent /run/vpower reading.
     vpower_ac: Option<bool>,
+    // Only the existing physical background battery worker supplies this
+    // paired pinned readback, with its actual read-time wake generation.
+    active_charge: Option<(u64, super::armada_power::ActiveChargeReadback)>,
     fault: bool,
     low: bool,
 }
@@ -1637,6 +1640,7 @@ pub(crate) struct QamBatteryReadback {
     pub(crate) ac_input_mw: Option<u32>,
     pub(crate) ac: Option<bool>,
     pub(crate) temp_tenths_c: Option<i16>,
+    pub(crate) active_charge: Option<super::armada_power::ActiveChargeReadback>,
 }
 
 impl BatteryReadback {
@@ -1671,6 +1675,9 @@ impl BatteryReadback {
             ac_input_mw,
             ac: details.vpower_ac.or_else(|| ac_input_mw.map(|_| true)),
             temp_tenths_c: details.tenths,
+            active_charge: details.active_charge
+                .filter(|(observed_wake, _)| *observed_wake == wake_epoch)
+                .map(|(_, receipt)| receipt),
         })
     }
 }
@@ -1721,15 +1728,16 @@ impl SystemStatus {
 
 // Refuse partial/contradictory firmware snapshots instead of guessing power source.
 #[cfg(any(test, target_os = "linux"))]
-fn vpower_sample(mut get: impl FnMut(&str) -> Option<String>, fallback: Battery) -> Option<Battery> {
-    fn ac_state(raw: &str) -> Option<bool> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "online" | "on-line" | "on" | "ac" | "connected" | "1" => Some(true),
-            "offline" | "off-line" | "off" | "battery" | "disconnected" | "0" => Some(false),
-            _ => None,
-        }
+fn vpower_ac_state(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "online" | "on-line" | "on" | "ac" | "connected" | "1" => Some(true),
+        "offline" | "off-line" | "off" | "battery" | "disconnected" | "0" => Some(false),
+        _ => None,
     }
-    let ac = ac_state(&get("ac_status")?)?;
+}
+
+fn vpower_sample(mut get: impl FnMut(&str) -> Option<String>, fallback: Battery) -> Option<Battery> {
+    let ac = vpower_ac_state(&get("ac_status")?)?;
     let raw_percent = get("battery_percent")?;
     let pct = raw_percent.trim();
     let percent = pct.strip_suffix('%').unwrap_or(pct).parse::<u8>().ok().filter(|n| *n <= 100)?;
@@ -1743,7 +1751,7 @@ fn vpower_sample(mut get: impl FnMut(&str) -> Option<String>, fallback: Battery)
     }.and_then(|key| validate_eta_secs(get(key)?.trim().parse().ok()?));
     // Files are published separately. Never combine a previous source/status
     // with subsequent capacity/ETA values across an unplug or charging step.
-    let ac_after = ac_state(&get("ac_status")?)?;
+    let ac_after = vpower_ac_state(&get("ac_status")?)?;
     if ac != ac_after || Charge::parse(&get("battery_status")?) != charge { return None; }
     let same_charge = matches!(fallback, Battery::Present { charge: c, .. } if c == charge);
     if !same_charge { details.power_mw = None; }
@@ -2144,7 +2152,20 @@ pub(super) fn sample_battery<'a>(samples: impl IntoIterator<Item = Option<&'a st
         // original ticket after all bounded reads have completed.
         let rows = samples.into_iter().map(|s| s.map(SystemStatus::supplement_odin_pack_row)).collect::<Vec<_>>();
         let sysfs = sysfs_supplies(rows.iter().map(Option::as_deref));
-        let battery = vpower_sample(read_vpower_value, sysfs).unwrap_or(sysfs);
+        let mut battery = vpower_sample(read_vpower_value, sysfs).unwrap_or(sysfs);
+        // Reuse the same bounded physical worker and its original battery
+        // ticket, not a UI-thread probe or a standalone refresh cadence.
+        if let Battery::Present { details, .. } = &mut battery
+            && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
+            && !crate::odin_sway::drm_probe::virtual_session()
+        {
+            let wake = crate::odin_resume::recovery::global_wake_epoch();
+            let observed = super::armada_power::probe_active_charge_readback(
+                || read_vpower_value("ac_status").as_deref().and_then(vpower_ac_state));
+            if wake == crate::odin_resume::recovery::global_wake_epoch() {
+                details.active_charge = observed.map(|receipt| (wake, receipt));
+            }
+        }
         update_host_load();
         battery
     }
@@ -2623,6 +2644,23 @@ mod pack_power_tests {
         // Only a genuinely newer observation can re-arm this lifetime.
         let next = start + Duration::from_secs(16);
         assert_eq!(super::hud_pack_at(Some((next, pack)), next), Some((pack, Duration::from_secs(15))));
+    }
+
+    #[test]
+    fn w52_m24r_active_charge_is_retired_on_wake_or_expiry() {
+        use super::{Battery, BatteryReadback, Charge, Details, HostReadStamp};
+        use super::super::{armada_power::ActiveChargeReadback, hardware_info::BatteryStatus};
+        let now = std::time::Instant::now();
+        let receipt = ActiveChargeReadback { threshold_pct: 80, status: BatteryStatus::NotCharging, ac: Some(true) };
+        let sample = |published_wake, observed_wake| BatteryReadback {
+            stamp: HostReadStamp { started: now, wake_epoch: published_wake },
+            battery: Battery::Present { percent: Some(80), charge: Charge::Stopped,
+                details: Details { active_charge: Some((observed_wake, receipt)), ..Default::default() } },
+        };
+        assert_eq!(sample(2,2).qam_at(now,2).unwrap().active_charge, Some(receipt));
+        assert!(sample(2,2).qam_at(now,3).is_none());
+        assert_eq!(sample(3,2).qam_at(now,3).unwrap().active_charge, None);
+        assert!(sample(2,2).qam_at(now + std::time::Duration::from_secs(15), 2).is_none());
     }
 
     #[test]
