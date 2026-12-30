@@ -2,7 +2,9 @@
 //! Provisioned, signed metadata is read separately from manual build labels
 //! and the unverified local comparison. No channel or installer write port.
 use super::*;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use hardware_info::UpdateChannel as Channel;
@@ -227,7 +229,6 @@ enum CachedComparison {
 enum CheckFailure {
     Missing,
     Invalid,
-    TimedOut,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,10 +282,25 @@ impl PresentedCatalog {
 
 type CacheResult = Result<CachedComparison, CheckFailure>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CacheVisit {
+    page: u64,
+    wake: u64,
+}
+
 struct CacheRequest {
     id: u64,
     started: Instant,
-    rx: mpsc::Receiver<CacheResult>,
+    visible: bool,
+    reader: std::thread::JoinHandle<CacheResult>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheControl {
+    Unavailable,
+    Check { visit: CacheVisit, seen: u64 },
+    Cancel { visit: CacheVisit, id: u64 },
+    Draining,
 }
 
 #[derive(Default)]
@@ -299,6 +315,8 @@ struct UpdateState {
     catalogs: [PresentedCatalog; 2],
     cache: Option<(Instant, CacheResult)>,
     pending: Option<CacheRequest>,
+    cache_visit: Option<CacheVisit>,
+    cache_timed_out: bool,
     last_cache_request: u64,
     last_frame: Option<u64>,
     // A previously accepted readback must not get a new visual lease just
@@ -366,8 +384,7 @@ impl UpdateState {
         self.preview = None;
         self.resolution = None;
         self.os_check = OsCheckFeedback::Idle;
-        self.pending = None;
-        self.cache = None;
+        self.observe_cache_visit(None);
         self.managed.suspend_native(&mut self.native);
         self.sync_catalogs();
     }
@@ -403,19 +420,70 @@ impl UpdateState {
         {
             self.resolution = Some(ResolutionNotice::from_preview(&preview, Resolution::Invalidated, now));
         }
-        let Some(pending) = &self.pending else { return };
-        let result = if !fresh(now, pending.started, TIMEOUT) {
-            Some(Err(CheckFailure::TimedOut))
-        } else {
-            match pending.rx.try_recv() {
-                Ok(value) => Some(value),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err(CheckFailure::Missing)),
-                Err(mpsc::TryRecvError::Empty) => None,
+    }
+
+    fn observe_cache_visit(&mut self, visit: Option<CacheVisit>) {
+        if self.cache_visit == visit { return; }
+        self.cache_visit = visit;
+        self.cache = None;
+        self.cache_timed_out = false;
+        if let Some(request) = &mut self.pending {
+            request.visible = false;
+        }
+    }
+
+    fn poll_cache(&mut self, now: Instant) {
+        let Some(request) = &mut self.pending else { return };
+        if request.visible && !fresh(now, request.started, TIMEOUT) {
+            request.visible = false;
+            self.cache_timed_out = true;
+        }
+        // A retired result still owns the physical reader. Only join after
+        // exit; cancellation and page changes never block the UI.
+        if request.reader.is_finished() {
+            let request = self.pending.take().expect("finished cache reader");
+            let result = request.reader.join().unwrap_or(Err(CheckFailure::Missing));
+            if request.visible {
+                self.cache = Some((now, result));
+                self.cache_timed_out = false;
             }
-        };
-        if let Some(result) = result {
-            self.cache = Some((now, result));
-            self.pending = None;
+        }
+    }
+
+    fn cache_control(&self) -> CacheControl {
+        let Some(visit) = self.cache_visit else { return CacheControl::Unavailable };
+        match &self.pending {
+            Some(request) if request.visible => CacheControl::Cancel { visit, id: request.id },
+            Some(_) => CacheControl::Draining,
+            None => CacheControl::Check { visit, seen: self.last_cache_request },
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn use_cache_control(
+        &mut self, action: CacheControl, visit: CacheVisit, now: Instant,
+        spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<CacheResult>>,
+    ) {
+        if self.cache_visit != Some(visit) || action != self.cache_control() { return; }
+        match action {
+            CacheControl::Cancel { visit: painted, .. } if painted == visit => {
+                if let Some(request) = &mut self.pending {
+                    request.visible = false;
+                }
+            }
+            CacheControl::Check { visit: painted, seen } if painted == visit => {
+                let Some(id) = seen.checked_add(1) else { return };
+                self.last_cache_request = id;
+                self.cache_timed_out = false;
+                match spawn() {
+                    Ok(reader) => self.pending = Some(CacheRequest { id, started: now, visible: true, reader }),
+                    Err(_) if !self.cache.as_ref().is_some_and(|(at, _)| fresh(now, *at, CACHE_MAX_AGE)) => {
+                        self.cache = Some((now, Err(CheckFailure::Missing)));
+                    }
+                    Err(_) => {} // retain a fresh result, without renewing it
+                }
+            }
+            _ => {}
         }
     }
 
@@ -437,9 +505,12 @@ impl UpdateState {
         self.resolution = Some(ResolutionNotice::from_preview(&preview, kind, now));
     }
 
-    fn cancel(&mut self, request: u64) {
+    fn cancel(&mut self, request: u64) -> bool {
         if self.preview.as_ref().is_some_and(|p| p.request == request) {
             self.preview = None;
+            true
+        } else {
+            false
         }
     }
 }
@@ -662,8 +733,23 @@ fn os_lookup_note_for(lang: i18n::Lang, lookup: Lookup) -> &'static str {
     }
 }
 
+type UpdateWriter = fn(&Preview) -> Resolution;
+
+fn updates_read_only() -> &'static str {
+    updates_read_only_for(i18n::language())
+}
+
+fn updates_read_only_for(lang: i18n::Lang) -> &'static str {
+    steam_system_text_for(lang,
+        "Read-only here · changes are unavailable", "Lecture seule ici · modifications indisponibles",
+        "Solo lectura aquí · no se pueden hacer cambios", "Только чтение · изменения недоступны",
+        "此处仅供查看，无法修改",
+    )
+}
+
 fn channel_row(
     shared: &Shared, target: Target, epoch: u64, status: Option<ManagedStatus>, lookup: Lookup, now: Instant,
+    writer: Option<UpdateWriter>,
 ) -> Row {
     // The lane can retain a verified receipt during its periodic recheck.
     // It is not the current result of that check and supplies no menu entries.
@@ -671,12 +757,13 @@ fn channel_row(
     let current = status.as_ref().and_then(|s| s.current(now)).unwrap_or_default();
     let choices = status.as_ref().map(|s| s.allowed_choices(now)).unwrap_or_default();
     let selected = choices.iter().position(|value| *value == current);
-    let locked = selected.is_none();
+    let locked = selected.is_none() || writer.is_none();
     let lookup = if lookup == Lookup::Ready && status.is_none() { Lookup::Invalid } else { lookup };
     let lookup_summary = if target == Target::Os { os_lookup_note(lookup) } else { lookup_note(lookup) };
     let note = match &status {
         _ if matches!(lookup, Lookup::Checking | Lookup::WaitingForReader) => lookup_summary,
         None => lookup_summary,
+        Some(_) if writer.is_none() && current != Channel::Unknown => updates_read_only(),
         Some(_) if locked => steam_system_text(
             "Channel status or choices unavailable", "État ou choix du canal indisponibles",
             "Estado u opciones del canal no disponibles", "Канал или список недоступен",
@@ -728,7 +815,7 @@ fn booted_os_image_channel_note_for(lang: i18n::Lang) -> &'static str {
 
 fn os_channel_row(
     state: &Shared, epoch: u64, managed: Option<ManagedStatus>, lookup: Lookup,
-    installed: Option<&InstalledOs>, now: Instant,
+    installed: Option<&InstalledOs>, now: Instant, writer: Option<UpdateWriter>,
 ) -> Row {
     if !matches!(lookup, Lookup::Checking | Lookup::WaitingForReader)
         && managed.as_ref().filter(|status| lookup == Lookup::Ready && status.belongs_to(Target::Os))
@@ -738,7 +825,7 @@ fn os_channel_row(
         return choice(OS_ROW, Target::Os.label(), booted_os_image_channel_note(),
             image.tag.clone(), true, true, step_act(|_, _, _, _| {}));
     }
-    channel_row(state, Target::Os, epoch, managed, lookup, now)
+    channel_row(state, Target::Os, epoch, managed, lookup, now, writer)
 }
 
 fn native_cached_os_label() -> &'static str {
@@ -787,13 +874,17 @@ fn steam_client_channel_row(chosen: Option<SteamClientChannel>) -> Row {
 }
 
 fn cache_value(state: &UpdateState, now: Instant) -> String {
-    if state.pending.is_some() {
+    if matches!(state.cache_control(), CacheControl::Cancel { .. }) {
         return steam_system_text(
             "Checking the local cache…", "Vérification du cache local…", "Comprobando caché local…",
             "Проверка локального кэша…", "正在检查本地缓存…",
         ).into();
     }
-    let Some((at, result)) = &state.cache else { return t!("Unknown").into() };
+    let Some((at, result)) = &state.cache else {
+        if state.cache_timed_out { return cache_timeout_note().into(); }
+        if state.pending.is_some() { return cache_draining_note().into(); }
+        return t!("Unknown").into();
+    };
     if !fresh(now, *at, CACHE_MAX_AGE) {
         return steam_system_text(
             "Cached check expired", "Vérification du cache expirée", "La consulta de caché ha caducado",
@@ -816,73 +907,85 @@ fn cache_value(state: &UpdateState, now: Instant) -> String {
             "Invalid cached manifest", "Manifeste en cache non valide", "Manifiesto en caché no válido",
             "Некорректный манифест в кэше", "缓存清单无效",
         ).into(),
-        Err(CheckFailure::TimedOut) => steam_system_text(
-            "Cache check timed out", "Délai de vérification du cache dépassé", "La consulta de caché agotó el tiempo",
-            "Истекло время проверки кэша", "缓存检查超时",
-        ).into(),
         Err(CheckFailure::Missing) => t!("Unavailable").into(),
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn cache_action(state: Shared, running: Option<u64>, seen_request: u64) -> Row {
+fn cache_timeout_note() -> &'static str {
+    steam_system_text(
+        "Cache check timed out", "Délai de vérification du cache dépassé", "La consulta de caché agotó el tiempo",
+        "Истекло время проверки кэша", "缓存检查超时",
+    )
+}
+
+fn cache_draining_note() -> &'static str {
+    steam_system_text(
+        "Waiting for the previous cache check to finish", "En attente de la vérification du cache précédente",
+        "Esperando a que termine la comprobación de caché anterior",
+        "Ожидание завершения предыдущей проверки кэша", "正在等待上一次缓存检查结束",
+    )
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn cache_action(state: Shared, control: CacheControl, read: fn() -> CacheResult) -> Row {
+    const CACHE_CHECK: &str = "sys-update-cache-check";
     let check = steam_system_text(
         "Check cached Aurora client release", "Vérifier la version Aurora en cache",
         "Comprobar versión de Aurora en caché", "Проверить кэш выпуска Aurora",
         "检查 Aurora 客户端缓存版本",
     );
-    action_row("sys-update-cache-check", icons::REFRESH, if running.is_some() { t!("Cancel") } else { check },
-        act(move |bp, f, ctx| {
-            if !can_act(bp, f, ctx) { return; }
-            let mut value = lock(&state);
-            if let Some(request) = running {
-                if value.pending.as_ref().is_some_and(|pending| pending.id == request) {
-                    value.pending = None;
-                }
-            } else if value.pending.is_none() && value.last_cache_request == seen_request {
-                let Some(id) = seen_request.checked_add(1) else { return };
-                value.last_cache_request = id;
-                let (tx, rx) = mpsc::channel();
-                let repaint = ctx.clone();
-                value.cache = None;
-                if std::thread::Builder::new().name("aurora-release-cache-read".into())
-                    .spawn(move || {
-                        let _ = tx.send(read_cached_comparison());
+    match control {
+        CacheControl::Check { .. } | CacheControl::Cancel { .. } => {
+            let label = if matches!(control, CacheControl::Cancel { .. }) { t!("Cancel") } else { check };
+            action_row(CACHE_CHECK, icons::REFRESH, label, act(move |bp, f, ctx| {
+                if !can_act(bp, f, ctx) { return; }
+                let visit = CacheVisit { page: bp.page_focus_epoch, wake: current_wake_epoch() };
+                lock(&state).use_cache_control(control, visit, Instant::now(), || {
+                    let repaint = ctx.clone();
+                    std::thread::Builder::new().name("aurora-release-cache-read".into()).spawn(move || {
+                        let result = read();
                         repaint.request_repaint();
-                    }).is_ok()
-                {
-                    value.pending = Some(CacheRequest { id, started: Instant::now(), rx });
-                } else {
-                    value.cache = Some((Instant::now(), Err(CheckFailure::Missing)));
-                }
-            }
-            ctx.request_repaint();
-        }))
+                        result
+                    })
+                });
+                ctx.request_repaint();
+            }))
+        }
+        CacheControl::Draining | CacheControl::Unavailable => {
+            let reason = if control == CacheControl::Draining { cache_draining_note() } else { t!("Unavailable") };
+            choice(CACHE_CHECK, check, reason, String::new(), true, true, step_act(|_, _, _, _| {}))
+        }
+    }
 }
 
-fn preview_rows(rows: &mut Vec<Row>, state: &Shared, preview: Preview, lookup: Lookup) {
+fn preview_rows(rows: &mut Vec<Row>, state: &Shared, preview: Preview, lookup: Lookup, writer: Option<UpdateWriter>) {
     let request = preview.request;
     let target = preview.target;
+    let opener = match (target, &preview.proposed) {
+        (Target::Os, Operation::Apply(_)) => OS_REVIEW_ROW,
+        (Target::Client, Operation::Apply(_)) => "sys-client-review-release",
+        (target, Operation::Switch(_)) => target.key(),
+    };
     if lookup == Lookup::Ready {
         let proposed = match preview.proposed {
             Operation::Switch(channel) => format!("{} → {}", channel_label(preview.snapshot.current.value.unwrap_or_default()), channel_label(channel)),
             Operation::Apply(version) => version,
         };
         rows.push(info(target.label(), proposed));
-        let confirm = state.clone();
-        rows.push(action_row("sys-update-preview-confirm", icons::REFRESH, t!("Confirm"),
-            act(move |bp, f, ctx| {
-                if !can_act(bp, f, ctx) { return; }
-                // No production write port: actual switch/apply is only exercised
-                // through an isolated fixture, never through a service command.
-                let mut model = lock(&confirm);
-                let now = Instant::now();
-                model.refresh_managed(now);
-                if model.lookup(target) == Lookup::Ready {
-                    model.confirm(request, now, |_| Resolution::Refused);
-                }
-                ctx.request_repaint();
-            })));
+        if let Some(submit) = writer {
+            let confirm = state.clone();
+            rows.push(action_row("sys-update-preview-confirm", icons::REFRESH, t!("Confirm"),
+                act(move |bp, f, ctx| {
+                    if !can_act(bp, f, ctx) { return; }
+                    let mut model = lock(&confirm);
+                    let now = Instant::now();
+                    model.refresh_managed(now);
+                    if model.lookup(target) == Lookup::Ready {
+                        model.confirm(request, now, submit);
+                    }
+                    ctx.request_repaint();
+                })));
+        }
     } else {
         // Keep an unchanged review internally across a recheck, but don't
         // display its old proposal or allow confirmation until it is current.
@@ -892,12 +995,26 @@ fn preview_rows(rows: &mut Vec<Row>, state: &Shared, preview: Preview, lookup: L
             lookup_note(lookup)
         }));
     }
+    if writer.is_none() {
+        let label = steam_system_text(
+            "Read-only preview", "Aperçu en lecture seule", "Vista previa de solo lectura",
+            "Предпросмотр · только чтение", "只读预览",
+        );
+        rows.push(info(label, updates_read_only()));
+    }
     let cancel = state.clone();
-    rows.push(action_row("sys-update-preview-cancel", icons::REFRESH, t!("Cancel"),
+    let label = if writer.is_some() { t!("Cancel") } else { t!("Close") };
+    rows.push(action_row("sys-update-preview-cancel", icons::REFRESH, label,
         act(move |bp, f, ctx| {
             if !can_act(bp, f, ctx) { return; }
-            lock(&cancel).cancel(request);
-            ctx.request_repaint();
+            if lock(&cancel).cancel(request) {
+                let id = Id::unique(("bp-set-row", SYSTEM, opener));
+                bp.focus.redirect_direction(id);
+                bp.preferred = Some(id);
+                bp.settings.last_focus = Some(id);
+                bp.settings.pending_step = None;
+                ctx.request_repaint();
+            }
         })));
 }
 
@@ -923,13 +1040,12 @@ struct RowProjection {
     retry_os: bool,
     retry_client: bool,
     cache: String,
-    running: Option<u64>,
-    seen_request: u64,
+    cache_control: CacheControl,
     preview: Option<Preview>,
     resolution: Option<ResolutionNotice>,
 }
 
-pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
+pub(super) fn rows(ctx: &egui::Context, page_epoch: u64) -> UpdateRows {
     let state = ctx.data_mut(|data| {
         let key = Id::new(STATE_KEY);
         data.get_temp::<Shared>(key).unwrap_or_else(|| {
@@ -946,7 +1062,7 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
     });
     let now = Instant::now();
     let (installed_os, steam_channel, os, client, os_epoch, client_epoch, mut os_lookup, client_lookup,
-        retry_os, retry_client, managed_wake, cache, running, seen_request, preview, resolution) = {
+        retry_os, retry_client, managed_wake, cache, cache_control, cache_reader_busy, preview, resolution) = {
         let mut value = lock(&state);
         let frame = ctx.cumulative_frame_nr();
         let focused = ctx.viewport_id() == egui::ViewportId::ROOT
@@ -955,6 +1071,8 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
             value.suspend_managed();
         }
         value.last_frame = Some(frame);
+        value.observe_cache_visit(focused.then(|| CacheVisit { page: page_epoch, wake: current_wake_epoch() }));
+        value.poll_cache(now);
         if focused { value.refresh_managed(now); }
         (
             value.native.installed_os(now).cloned(),
@@ -974,8 +1092,8 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
                     } else { None }).min()
             } else { None },
             cache_value(&value, now),
-            value.pending.as_ref().map(|pending| pending.id),
-            value.last_cache_request,
+            value.cache_control(),
+            value.pending.is_some(),
             value.preview.clone(),
             value.resolution.clone(),
         )
@@ -995,9 +1113,10 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
     {
         ctx.request_repaint_after(left);
     }
-    if running.is_some() || preview.is_some() {
+    if cache_reader_busy || preview.is_some() {
         ctx.request_repaint_after(Duration::from_millis(200));
-    } else {
+    }
+    {
         let cache_expiry = {
             let value = lock(&state);
             value.cache.as_ref().and_then(|(at, _)| CACHE_MAX_AGE.checked_sub(now.checked_duration_since(*at)?))
@@ -1012,7 +1131,7 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
     }
     project_rows(&state, now, RowProjection {
         installed_os, steam_channel, os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
-        cache, running, seen_request, preview, resolution,
+        cache, cache_control, preview, resolution,
     })
 }
 
@@ -1264,21 +1383,48 @@ fn os_update_rows(state: &Shared, now: Instant, status: Option<&ManagedStatus>,
 }
 
 fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> UpdateRows {
+    // There is no native writer. Keep genuine source facts and previews
+    // without offering a switch or apply action that cannot be submitted.
+    project_rows_with_writer(state, now, projection, None)
+}
+
+fn project_rows_with_writer(
+    state: &Shared, now: Instant, projection: RowProjection, writer: Option<UpdateWriter>,
+) -> UpdateRows {
     let RowProjection {
         installed_os, steam_channel, os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
-        cache, running, seen_request, preview, resolution,
+        cache, cache_control, preview, resolution,
     } = projection;
     let mut out = UpdateRows {
         updates: os_update_rows(state, now, os.as_ref(), os_epoch, os_lookup, retry_os),
         beta: vec![
-            os_channel_row(state, os_epoch, os.clone(), os_lookup, installed_os.as_ref(), now),
+            os_channel_row(state, os_epoch, os.clone(), os_lookup, installed_os.as_ref(), now, writer),
             steam_client_channel_row(steam_channel),
         ],
-        maintenance: vec![channel_row(state, Target::Client, client_epoch, client.clone(), client_lookup, now)],
+        maintenance: vec![channel_row(state, Target::Client, client_epoch, client.clone(), client_lookup, now, writer)],
         // A passive booted version is a device detail, never channel or update
         // proof. Do not reserve a primary row when it is absent or expired.
         installed_os_version: installed_os.as_ref().map(|installed| installed.version.clone()),
     };
+    if writer.is_none() {
+        for (target, lookup, snapshot, group) in [
+            (Target::Os, os_lookup, os.as_ref(), &mut out.beta),
+            (Target::Client, client_lookup, client.as_ref(), &mut out.maintenance),
+        ] {
+            if let Some(status) = snapshot.filter(|status| lookup == Lookup::Ready && status.belongs_to(target))
+                && let Some(current) = status.current(now)
+            {
+                let choices = status.allowed_choices(now);
+                if choices.len() > 1 && choices.contains(&current) {
+                    let label = steam_system_text(
+                        "Reported channels", "Canaux signalés", "Canales notificados",
+                        "Каналы по данным службы", "来源报告的通道",
+                    );
+                    group.push(info(label, choices.into_iter().map(channel_label).collect::<Vec<_>>().join(" · ")));
+                }
+            }
+        }
+    }
     if let Some(hint) = installed_os.as_ref().and_then(|installed| installed.cached_hint.as_ref()) {
         out.updates.push(info(native_cached_os_label(),
             format!("{} · {}", hint.version, native_cached_os_note())));
@@ -1346,9 +1492,9 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
         }
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    out.maintenance.push(cache_action(state.clone(), running, seen_request));
+    out.maintenance.push(cache_action(state.clone(), cache_control, read_cached_comparison));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let _ = (running, seen_request);
+    let _ = cache_control;
     out.maintenance.push(info(steam_system_text(
         "Aurora release metadata", "Métadonnées de version Aurora", "Metadatos de la versión de Aurora",
         "Метаданные выпуска Aurora", "Aurora 发布元数据",
@@ -1363,7 +1509,7 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
             Target::Os => os_lookup,
             Target::Client => client_lookup,
         };
-        preview_rows(group, state, preview, lookup);
+        preview_rows(group, state, preview, lookup, writer);
     }
     if let Some(note) = resolution.filter(|note| matches!(note.kind, Resolution::Invalidated | Resolution::Refused)) {
         let status = if note.switching_channel {
@@ -1395,13 +1541,15 @@ pub(super) fn unavailable_fixture_rows() -> UpdateRows {
         installed_os: None, steam_channel: None, os: None, client: None, os_epoch: 1, client_epoch: 2,
         os_lookup: Lookup::NoOsAdapter, client_lookup: Lookup::ManualArchive,
         retry_os: true, retry_client: true, cache: t!("Unknown").into(),
-        running: None, seen_request: 0, preview: None, resolution: None,
+        cache_control: CacheControl::Unavailable, preview: None, resolution: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_writer(_: &Preview) -> Resolution { Resolution::ReadBack }
 
     #[test]
     fn w47_badge_requires_matching_live_managed_candidate_and_fresh_post_wake_receipt() {
@@ -1454,15 +1602,15 @@ mod tests {
             (Target::Client, Operation::Apply("0.8.1-rc1".into()), 2),
         ] {
             let reviewed = if target == Target::Os { os.clone() } else { client.clone() };
-            let groups = project_rows(&state, now, RowProjection {
+            let groups = project_rows_with_writer(&state, now, RowProjection {
                 installed_os: None, steam_channel: None,
                 os: Some(os.clone()), client: Some(client.clone()), os_epoch: 7, client_epoch: 9,
                 os_lookup: Lookup::Ready, client_lookup: Lookup::Ready,
                 retry_os: true, retry_client: true, cache: t!("Unknown").into(),
-                running: None, seen_request: 0,
+                cache_control: CacheControl::Unavailable,
                 preview: Some(Preview { request: 12, target, snapshot: reviewed, proposed: operation, opened: now }),
                 resolution: None,
-            });
+            }, Some(fixture_writer));
             let grouped = [&groups.updates, &groups.beta, &groups.maintenance].map(|rows| keys(rows));
             assert!(grouped[0].contains(&"sys-os-review-release"));
             assert!(!grouped[2].contains(&"sys-os-review-release"));
@@ -1625,7 +1773,7 @@ mod tests {
                 os:None, client:Some(aurora.clone()), os_epoch:4, client_epoch:9,
                 os_lookup:phase, client_lookup:Lookup::Ready, retry_os:phase!=Lookup::Checking,
                 retry_client:true, cache:"9.9.9 fixture (unverified)".into(),
-                running:None, seen_request:0, preview:None, resolution:None,
+                cache_control:CacheControl::Unavailable, preview:None, resolution:None,
             });
             assert!(matches!(&groups.updates[1],Row::Info{value,..} if value==os_lookup_note(phase)));
             assert_eq!(groups.updates.len(), 2);
@@ -1648,12 +1796,12 @@ mod tests {
         let client = status(Target::Client, start);
         let installed = InstalledOs { version: "44.fixture".into(), image: None, cached_hint: None };
         let project = |now, os, os_lookup, os_epoch, installed_os| {
-            project_rows(&state, now, RowProjection {
+            project_rows_with_writer(&state, now, RowProjection {
                 installed_os, steam_channel: Some(SteamClientChannel::Stable),
                 os: Some(os), client: Some(client.clone()), os_epoch, client_epoch: 7,
                 os_lookup, client_lookup: Lookup::Ready, retry_os: true, retry_client: false,
-                cache: t!("Unknown").into(), running: None, seen_request: 0, preview: None, resolution: None,
-            })
+                cache: t!("Unknown").into(), cache_control: CacheControl::Unavailable, preview: None, resolution: None,
+            }, Some(fixture_writer))
         };
 
         let available = project(start, os.clone(), Lookup::Ready, 1, Some(installed.clone()));
@@ -1715,24 +1863,24 @@ mod tests {
         let now = Instant::now();
         let shared = Shared::default();
         let mut client = status(Target::Client, now);
-        let mismatched = channel_row(&shared, Target::Os, 7, Some(client.clone()), Lookup::Ready, now);
+        let mismatched = channel_row(&shared, Target::Os, 7, Some(client.clone()), Lookup::Ready, now, Some(fixture_writer));
         assert!(matches!(mismatched, Row::Choice { at_start: true, at_end: true, step, .. }
             if step.menu.is_none()));
 
         client.allowed.value = vec![Channel::Stable];
-        let missing_current = channel_row(&shared, Target::Client, 8, Some(client.clone()), Lookup::Ready, now);
+        let missing_current = channel_row(&shared, Target::Client, 8, Some(client.clone()), Lookup::Ready, now, Some(fixture_writer));
         assert!(matches!(missing_current, Row::Choice { at_start: true, at_end: true, step, .. }
             if step.menu.is_none()));
 
         client.allowed.value.push(Channel::Beta);
-        let ready = channel_row(&shared, Target::Client, 8, Some(client.clone()), Lookup::Ready, now);
+        let ready = channel_row(&shared, Target::Client, 8, Some(client.clone()), Lookup::Ready, now, Some(fixture_writer));
         assert!(matches!(ready, Row::Choice { step, .. } if step.menu.is_some()));
 
         let groups = project_rows(&shared, now, RowProjection {
             installed_os: None, steam_channel: None, os: None, client: Some(client), os_epoch: 0, client_epoch: 8,
             os_lookup: Lookup::WaitingForReader, client_lookup: Lookup::Checking,
             retry_os: false, retry_client: false, cache: t!("Unknown").into(),
-            running: None, seen_request: 0, preview: None, resolution: None,
+            cache_control: CacheControl::Unavailable, preview: None, resolution: None,
         });
         assert!(matches!(&groups.updates[0], Row::Info { value, .. } if value == t!("Checking")));
         assert!(matches!(&groups.updates[1], Row::Info { value, .. }
@@ -1753,13 +1901,13 @@ mod tests {
             request: 3, target: Target::Client, snapshot: client.clone(),
             proposed: Operation::Apply("0.8.1-rc1".into()), opened: now,
         };
-        let groups = |lookup, client: &ManagedStatus, preview| project_rows(&state, now, RowProjection {
+        let groups = |lookup, client: &ManagedStatus, preview| project_rows_with_writer(&state, now, RowProjection {
             installed_os: None, steam_channel: None,
             os: Some(os.clone()), client: Some(client.clone()), os_epoch: 4, client_epoch: 9,
             os_lookup: Lookup::Ready, client_lookup: lookup, retry_os: false, retry_client: false,
-            cache: "manual archive comparison".into(), running: None, seen_request: 0,
+            cache: "manual archive comparison".into(), cache_control: CacheControl::Unavailable,
             preview, resolution: None,
-        });
+        }, Some(fixture_writer));
         for phase in [Lookup::Checking, Lookup::WaitingForReader, Lookup::ProviderGone, Lookup::TimedOut] {
             let rows = groups(phase, &client, Some(review.clone()));
             assert!(matches!(&rows.maintenance[0], Row::Choice { value, step, at_start: true, at_end: true, .. }
@@ -1804,12 +1952,12 @@ mod tests {
         };
         for observed in [None, Some(status(Target::Os, now))] {
             for phase in [Lookup::Checking, Lookup::WaitingForReader] {
-                let row = os_channel_row(&state, 0, observed.clone(), phase, Some(&installed), now);
+                let row = os_channel_row(&state, 0, observed.clone(), phase, Some(&installed), now, None);
                 assert!(matches!(row, Row::Choice { value, step, at_start: true, at_end: true, .. }
                     if value == channel_label(Channel::Unknown) && step.menu.is_none()));
             }
         }
-        let fallback = os_channel_row(&state, 0, None, Lookup::ProviderGone, Some(&installed), now);
+        let fallback = os_channel_row(&state, 0, None, Lookup::ProviderGone, Some(&installed), now, None);
         assert!(matches!(fallback, Row::Choice { value, note, at_start: true, at_end: true, step, .. }
             if value == "testing" && note == booted_os_image_channel_note() && step.menu.is_none()));
     }
@@ -1826,7 +1974,7 @@ mod tests {
             os: None, client: None, os_epoch: 0, client_epoch: 0,
             os_lookup: Lookup::NoOsAdapter, client_lookup: Lookup::ManualArchive,
             retry_os: true, retry_client: true, cache: t!("Unknown").into(),
-            running: None, seen_request: 0, preview: None, resolution: None,
+            cache_control: CacheControl::Unavailable, preview: None, resolution: None,
         });
         let missing = project(Some(observed.clone()));
         observed.cached_hint = Some(native_os_status::NativeCachedHint { version: "45.cached".into() });
@@ -1861,7 +2009,7 @@ mod tests {
             os: None, client: None, os_epoch: 0, client_epoch: 0,
             os_lookup: Lookup::NoOsAdapter, client_lookup: Lookup::ManualArchive,
             retry_os: true, retry_client: true, cache: t!("Unknown").into(),
-            running: None, seen_request: 0, preview: None, resolution: None,
+            cache_control: CacheControl::Unavailable, preview: None, resolution: None,
         });
         assert!(matches!(&groups.beta[0], Row::Choice { key, value, note, at_start: true, at_end: true, step, .. }
             if key == OS_ROW && value == "testing" && note == booted_os_image_channel_note() && step.menu.is_none()));
@@ -1882,12 +2030,12 @@ mod tests {
         let state = Shared::default();
         let os = status(Target::Os, now);
         for steam_channel in [None, Some(SteamClientChannel::Stable)] {
-            let out = project_rows(&state, now, RowProjection {
+            let out = project_rows_with_writer(&state, now, RowProjection {
                 installed_os: None, steam_channel, os: Some(os.clone()), client: None,
                 os_epoch: 1, client_epoch: 2, os_lookup: Lookup::Ready, client_lookup: Lookup::ManualArchive,
                 retry_os: true, retry_client: false, cache: t!("Unknown").into(),
-                running: None, seen_request: 0, preview: None, resolution: None,
-            });
+                cache_control: CacheControl::Unavailable, preview: None, resolution: None,
+            }, Some(fixture_writer));
             assert!(matches!(&out.beta[0], Row::Choice { key, value, step, .. } if key == OS_ROW
                 && value == channel_label(Channel::Beta) && step.menu.is_some()));
             let expected = if steam_channel.is_some() { "Steam Stable" } else { t!("Unknown") };
@@ -2055,14 +2203,166 @@ mod tests {
     }
 
     #[test]
+    fn w53_update_readonly_sources_do_not_offer_submit() {
+        let now = Instant::now();
+        let state = Shared::default();
+        let os = status(Target::Os, now);
+        let mut client = status(Target::Client, now);
+        client.candidate.value = Some("0.9.2".into());
+        lock(&state).managed.seed_fixture(Target::Os, os.clone());
+        lock(&state).managed.seed_fixture(Target::Client, client.clone());
+        let project = || project_rows(&state, now, RowProjection {
+            installed_os: None, steam_channel: Some(SteamClientChannel::Stable),
+            os: Some(os.clone()), client: Some(client.clone()), os_epoch: 7, client_epoch: 9,
+            os_lookup: Lookup::Ready, client_lookup: Lookup::Ready, retry_os: true, retry_client: true,
+            cache: t!("Unknown").into(), cache_control: CacheControl::Unavailable,
+            preview: lock(&state).preview.clone(), resolution: None,
+        });
+        let rows = project();
+        for (expected, row) in [(OS_ROW, &rows.beta[0]), (CLIENT_ROW, &rows.maintenance[0])] {
+            assert!(matches!(row, Row::Choice { key, value, note, at_start: true, at_end: true, step, .. }
+                if key == expected && value == channel_label(Channel::Beta) &&
+                    note == updates_read_only() && step.menu.is_none()));
+        }
+        let compare = format!("{} · {}", channel_label(Channel::Beta), channel_label(Channel::Preview));
+        assert!(rows.beta.iter().any(|row| matches!(row, Row::Info { value, .. } if value == &compare)));
+        assert!(rows.maintenance.iter().any(|row| matches!(row, Row::Info { value, .. } if value == &compare)));
+        assert!(matches!(&rows.updates[0], Row::Button { key, .. } if key == OS_REVIEW_ROW));
+        assert!(rows.maintenance.iter().any(|row| matches!(row, Row::Button { key, .. }
+            if key == "sys-client-review-release" || key == "sys-client-update-read-retry")));
+        for (target, status, version) in [(Target::Os, &os, "0.8.1-rc1"), (Target::Client, &client, "0.9.2")] {
+            lock(&state).preview(target, status, Operation::Apply(version.into()), now);
+            let request = lock(&state).preview.as_ref().expect("valid preview").request;
+            let opened = project();
+            let (reviewed, other) = if target == Target::Os {
+                (&opened.updates, &opened.maintenance)
+            } else {
+                (&opened.maintenance, &opened.updates)
+            };
+            assert!(reviewed.iter().any(|row| matches!(row, Row::Info { value, .. } if value == version)));
+            assert!(reviewed.iter().any(|row| matches!(row, Row::Info { value, .. } if value == updates_read_only())));
+            assert!(reviewed.iter().any(|row| matches!(row, Row::Button { key, label, .. }
+                if key == "sys-update-preview-cancel" && label == t!("Close"))));
+            assert!(opened.updates.iter().chain(&opened.beta).chain(&opened.maintenance).all(|row|
+                !matches!(row, Row::Button { key, .. } if key == "sys-update-preview-confirm")));
+            assert!(!other.iter().any(|row|
+                matches!(row, Row::Button { key, .. } if key == "sys-update-preview-cancel")));
+            let mut model = lock(&state);
+            assert!(!model.cancel(request + 1), "a stale close must not move focus or retire the review");
+            assert!(model.cancel(request));
+            assert!(model.preview.is_none() && model.resolution.is_none());
+            assert_eq!(model.status(Target::Os), Some(&os));
+            assert_eq!(model.status(Target::Client), Some(&client));
+        }
+        assert!(matches!(&project().updates[0], Row::Button { key, .. } if key == OS_REVIEW_ROW));
+        assert!(!updates_read_only_for(i18n::Lang::English).is_empty());
+        assert!(i18n::Lang::ALL.iter().filter(|lang| **lang != i18n::Lang::English)
+            .all(|lang| updates_read_only_for(*lang) != updates_read_only_for(i18n::Lang::English)));
+    }
+
+    fn drain_cache_fixture(model: &mut UpdateState, simulated_now: Instant) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while model.pending.is_some() {
+            assert!(Instant::now() < deadline, "offline reader never drained");
+            model.poll_cache(simulated_now);
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn w53_aurora_cache_cancel_timeout_and_route_return_keep_one_reader() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let start = Instant::now();
+        let visit = CacheVisit { page: 41, wake: 8 };
+        for mode in ["cancel", "timeout", "leave", "wake"] {
+            let mut model = UpdateState::default();
+            let starts = Arc::new(AtomicUsize::new(0));
+            let (began, begun) = mpsc::sync_channel(0);
+            let (release, gate) = mpsc::channel();
+            let old = start - Duration::from_secs(1);
+            model.observe_cache_visit(Some(visit));
+            model.cache = Some((old, Ok(CachedComparison::Candidate("previous-version".into()))));
+            let first = model.cache_control();
+            let seen_starts = starts.clone();
+            model.use_cache_control(first, visit, start, || std::thread::Builder::new().spawn(move || {
+                seen_starts.fetch_add(1, Ordering::SeqCst);
+                began.send(()).unwrap();
+                gate.recv().unwrap_or(Err(CheckFailure::Missing))
+            }));
+            begun.recv_timeout(Duration::from_secs(2)).expect("reader actually entered its gate");
+            let cancel = model.cache_control();
+            let now = if mode == "timeout" { start + TIMEOUT } else { start + Duration::from_millis(1) };
+            let current = match mode {
+                "cancel" => {
+                    model.use_cache_control(cancel, visit, now, || panic!("Cancel must never start a job"));
+                    visit
+                }
+                "timeout" => {
+                    model.poll_cache(now);
+                    visit
+                }
+                "leave" => {
+                    model.suspend_managed();
+                    let returned = CacheVisit { page: visit.page + 2, ..visit };
+                    model.observe_cache_visit(Some(returned));
+                    returned
+                }
+                "wake" => {
+                    let woke = CacheVisit { wake: visit.wake + 1, ..visit };
+                    model.observe_cache_visit(Some(woke));
+                    woke
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(model.cache_control(), CacheControl::Draining);
+            assert_eq!(cache_value(&model, now).contains("previous-version"), current == visit);
+            assert!(!cache_value(&model, old + CACHE_MAX_AGE).contains("previous-version"));
+            let no_read = || panic!("draining, or an obsolete action, must not start a second job");
+            for _ in 0..4 {
+                model.use_cache_control(first, current, now, no_read);
+                model.use_cache_control(cancel, current, now, no_read);
+                model.use_cache_control(CacheControl::Draining, current, now, no_read);
+                model.poll_cache(now);
+            }
+            let read_never = || panic!("constructing the row is not a read");
+            let row = cache_action(Shared::default(), model.cache_control(), read_never);
+            assert!(matches!(&row, Row::Choice { key, note, at_start: true, at_end: true, step, .. }
+                if key == "sys-update-cache-check" && note == cache_draining_note() && step.menu.is_none()));
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            release.send(Ok(CachedComparison::Candidate("stale-job".into()))).unwrap();
+            drain_cache_fixture(&mut model, now);
+            assert!(!cache_value(&model, now).contains("stale-job"));
+            assert_eq!(starts.load(Ordering::SeqCst), 1, "drain must not silently retry");
+            assert_eq!(model.cache.as_ref().map(|(seen, _)| *seen), (current == visit).then_some(old));
+            let check = model.cache_control();
+            assert!(matches!(check, CacheControl::Check { visit, seen: 1 } if visit == current));
+            assert!(matches!(cache_action(Shared::default(), check, read_never), Row::Button { key, .. }
+                if key == "sys-update-cache-check"));
+            model.use_cache_control(check, current, now, || std::thread::Builder::new().spawn(move || {
+                starts.fetch_add(1, Ordering::SeqCst);
+                Ok(CachedComparison::Candidate("current-job".into()))
+            }));
+            drain_cache_fixture(&mut model, now);
+            assert!(cache_value(&model, now).contains("current-job"));
+            assert!(model.status(Target::Client).is_none(), "cache is never release authority");
+        }
+    }
+
+    #[test]
     fn w13_update_channels_cache_is_never_a_release_provider_and_late_response_is_discarded() {
         let now = Instant::now();
         let (tx, rx) = mpsc::channel();
         let mut model = UpdateState::default();
-        model.pending = Some(CacheRequest { id: 1, started: now, rx });
-        model.poll(now + TIMEOUT);
-        assert!(tx.send(Ok(CachedComparison::Candidate("0.9.1".into()))).is_err());
-        assert!(matches!(model.cache, Some((_, Err(CheckFailure::TimedOut)))));
+        let visit = CacheVisit { page: 1, wake: 1 };
+        model.observe_cache_visit(Some(visit));
+        model.use_cache_control(model.cache_control(), visit, now, ||
+            std::thread::Builder::new().spawn(move || rx.recv().expect("fixture reply")));
+        model.poll_cache(now + TIMEOUT);
+        assert_eq!(model.cache_control(), CacheControl::Draining);
+        tx.send(Ok(CachedComparison::Candidate("0.9.1".into()))).expect("retired reader still owns the slot");
+        drain_cache_fixture(&mut model, now + TIMEOUT);
+        assert!(model.cache.is_none());
+        assert_eq!(cache_value(&model, now + TIMEOUT), cache_timeout_note());
         model.cache = Some((now, Ok(CachedComparison::Candidate("0.9.1".into()))));
         assert!(model.status(Target::Client).is_none());
         assert!(!cache_value(&model, now + CACHE_MAX_AGE).contains("0.9.1"));
@@ -2071,10 +2371,10 @@ mod tests {
     #[test]
     fn w13_update_channels_unavailable_control_keeps_shape_row_without_fake_entries() {
         let shared = Shared::default();
-        let row = channel_row(&shared, Target::Os, 0, None, Lookup::NoOsAdapter, Instant::now());
+        let row = channel_row(&shared, Target::Os, 0, None, Lookup::NoOsAdapter, Instant::now(), None);
         assert!(matches!(row, Row::Choice { key, at_start: true, at_end: true, step, .. }
             if key == OS_ROW && step.menu.is_none()));
-        let row = channel_row(&shared, Target::Client, 0, None, Lookup::ManualArchive, Instant::now());
+        let row = channel_row(&shared, Target::Client, 0, None, Lookup::ManualArchive, Instant::now(), None);
         assert!(matches!(row, Row::Choice { key, at_start: true, at_end: true, step, .. }
             if key == CLIENT_ROW && step.menu.is_none()));
         assert!(matches!(steam_client_channel_row(None), Row::Choice { key, at_start: true, at_end: true, step, .. }
@@ -2137,13 +2437,13 @@ mod tests {
 
         // 1. Unverified booted image: right dropdown carries only the short tag,
         // left subtitle marks booted-image provenance, and refresh/retry controls stay concise.
-        let unverified = project_rows(&state, now, RowProjection {
+        let unverified = project_rows_with_writer(&state, now, RowProjection {
             installed_os: Some(installed.clone()), steam_channel: None,
             os: None, client: None, os_epoch: 1, client_epoch: 1,
             os_lookup: Lookup::NoOsAdapter, client_lookup: Lookup::ManualArchive,
             retry_os: true, retry_client: true, cache: t!("Unknown").into(),
-            running: None, seen_request: 0, preview: None, resolution: None,
-        });
+            cache_control: CacheControl::Unavailable, preview: None, resolution: None,
+        }, Some(fixture_writer));
         assert!(matches!(&unverified.updates[0], Row::Button { key, label, .. }
             if key == OS_CHECK_ROW && label == t!("Check for updates")));
         assert!(matches!(&unverified.beta[0], Row::Choice { key, value, note, at_start: true, at_end: true, step, .. }
@@ -2158,13 +2458,13 @@ mod tests {
         // 2. Verified managed catalog: selectable dropdown with empty note, clearly distinct from booted image.
         let os = status(Target::Os, now);
         let client = status(Target::Client, now);
-        let verified = project_rows(&state, now, RowProjection {
+        let verified = project_rows_with_writer(&state, now, RowProjection {
             installed_os: Some(installed), steam_channel: Some(SteamClientChannel::Stable),
             os: Some(os), client: Some(client), os_epoch: 2, client_epoch: 2,
             os_lookup: Lookup::Ready, client_lookup: Lookup::Ready,
             retry_os: true, retry_client: true, cache: t!("Unknown").into(),
-            running: None, seen_request: 0, preview: None, resolution: None,
-        });
+            cache_control: CacheControl::Unavailable, preview: None, resolution: None,
+        }, Some(fixture_writer));
         assert!(matches!(&verified.beta[0], Row::Choice { key, value, note, at_start: false, at_end: false, step, .. }
             if key == OS_ROW && value == channel_label(Channel::Beta) && note.is_empty() && step.menu.is_some()));
         assert!(matches!(&verified.maintenance[0], Row::Choice { key, value, note, at_start: false, at_end: false, step, .. }
