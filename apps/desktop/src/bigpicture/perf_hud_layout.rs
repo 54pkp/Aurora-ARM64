@@ -564,7 +564,7 @@ pub(crate) struct HudSegment {
     pub value: String,
     pub tone: MetricTone,
     text_value: bool,
-    value_width_hint: Option<&'static str>,
+    value_width_hint: Option<std::borrow::Cow<'static,str>>,
 }
 
 impl HudSegment {
@@ -578,8 +578,8 @@ impl HudSegment {
         }
     }
 
-    fn stable_value_width(mut self, widest_reading: &'static str) -> Self {
-        self.value_width_hint = Some(widest_reading);
+    fn stable_value_width(mut self, widest_reading: impl Into<std::borrow::Cow<'static,str>>) -> Self {
+        self.value_width_hint = Some(widest_reading.into());
         self
     }
 
@@ -636,6 +636,9 @@ pub(crate) struct PerfHudLayout {
     row_height: f32,
     text_factor: f32,
     bar_plot_below: bool,
+    // History exists independently of whether the first side/corner
+    // geometry could fit a plot. Only actual admitted samples set this.
+    plot_requested:bool,
 }
 
 fn sanitize_non_negative(value: Option<f32>, max_allowed: f32) -> Option<f32> {
@@ -657,10 +660,16 @@ pub(crate) fn format_fps(fps: Option<f32>) -> String {
 }
 
 pub(crate) fn format_frametime_ms(ms: Option<f32>) -> String {
-    match ms.filter(|v| v.is_finite() && *v > 0.0 && *v <= 10_000.0) {
-        Some(v) => format!("{v:.1} ms"),
+    match ms.filter(|v| valid_frametime(*v)) {
+        Some(v) => format!("{} ms",format_positive_interval(v)),
         None => MISSING_METRIC.to_string(),
     }
+}
+
+// A positive observation below the display precision is not a zero frame
+// interval. Reject actual zero at the same original validity boundary.
+fn format_positive_interval(ms:f32)->String {
+    if ms<0.1 {"<0.1".into()}else{format!("{ms:.1}")}
 }
 
 pub(crate) fn format_percent(pct: Option<f32>) -> String {
@@ -794,6 +803,25 @@ fn format_battery_compact(snapshot: &PerfHudSnapshot, pack: PackReadout) -> Stri
 
 fn format_battery_full(snapshot: &PerfHudSnapshot, pack: PackReadout, locale: HudLocale) -> String {
     format!("{} ({})", format_battery_compact(snapshot, pack), format_eta(snapshot.battery_eta_mins, locale))
+}
+
+// Both actual power-flow glyphs are accounted for in the invisible floor.
+// This is the admitted power/pack-temperature display envelope, not a
+// sampled value or a placeholder printed after withdrawal of a reading.
+const BATTERY_VALUE_FLOOR:&str="100% ↑↓250.0\u{00a0}W · 150.0\u{00a0}°C";
+
+fn battery_segment(snapshot:&PerfHudSnapshot,pack:PackReadout,locale:HudLocale,label:&str,full:bool)->HudSegment {
+    let tone=battery_tone(snapshot.battery_percent);
+    if full{
+        // Measurements above this ordinary ETA floor still win at actual
+        // glyph width. Localized hour/minute tokens use the real format.
+        let eta=format_eta(Some(snapshot.battery_eta_mins.unwrap_or(0).max(99*60+59)),locale);
+        HudSegment::new(label,format_battery_full(snapshot,pack,locale),tone)
+            .stable_value_width(format!("{BATTERY_VALUE_FLOOR} ({eta})"))
+    }else{
+        HudSegment::new(label,format_battery_compact(snapshot,pack),tone)
+            .stable_value_width(BATTERY_VALUE_FLOOR)
+    }
 }
 
 fn hud_safe_viewport(viewport: Rect, margin: f32) -> Rect {
@@ -958,7 +986,8 @@ fn layout_with_pack(
 
     let counter = || HudSegment::new(label_for!(locale.lang(), t!("Generated frames")),
         rates.generated_frames.map_or_else(|| MISSING_METRIC.to_owned(), |v| v.to_string()),
-        if rates.generated_frames.is_some() { MetricTone::Normal } else { MetricTone::Muted });
+        if rates.generated_frames.is_some() { MetricTone::Normal } else { MetricTone::Muted })
+        .stable_value_width("18446744073709551615");
     let upscale = || HudSegment::new("SGSR", rates.upscale.text(locale.lang(), MISSING_METRIC),
         if rates.upscale.active.is_some() { MetricTone::Normal } else { MetricTone::Muted });
     let scanout = || HudSegment::new(label_for!(locale.lang(), t!("Direct scanout")),
@@ -994,11 +1023,7 @@ fn layout_with_pack(
             segs.push(ft_seg());
             segs.push(cpu_seg());
             segs.push(gpu_seg());
-            segs.push(HudSegment::new(
-                l.battery,
-                format_battery_compact(snapshot, pack),
-                battery_tone(snapshot.battery_percent),
-            ));
+            segs.push(battery_segment(snapshot,pack,locale,l.battery,false));
 
             let panel = anchor_corner_rect(viewport, vec2(viewport.width(), (36.0 * scale).round()),
                 margin, HudCorner::TopLeft);
@@ -1027,11 +1052,7 @@ fn layout_with_pack(
             rows.push(HudRow::single(gpu_seg()));
             rows.extend(cpu_clock_row());
             rows.extend(sensor_row());
-            rows.push(HudRow::single(HudSegment::new(
-                l.battery,
-                format_battery_full(snapshot, pack, locale),
-                battery_tone(snapshot.battery_percent),
-            )));
+            rows.push(HudRow::single(battery_segment(snapshot,pack,locale,l.battery,true)));
 
             let spark_h = if has_frametime_history { (38.0 * scale).round() } else { 0.0 };
             let spark_gap = if has_frametime_history { (6.0 * scale).round() } else { 0.0 };
@@ -1051,7 +1072,8 @@ fn layout_with_pack(
             rows.push(HudRow::single(counter()));
             rows.push(HudRow::single(upscale()));
             let ft_summary = match snapshot.frametime_history.stats() {
-                Some(st) => format!("{:.1}/{:.1}/{:.1} ms", st.min_ms, st.avg_ms, st.max_ms),
+                Some(st) => format!("{}/{}/{} ms",format_positive_interval(st.min_ms),
+                    format_positive_interval(st.avg_ms),format_positive_interval(st.max_ms)),
                 None => MISSING_METRIC.to_string(),
             };
             rows.push(HudRow::single(HudSegment::new(
@@ -1062,7 +1084,7 @@ fn layout_with_pack(
                 } else {
                     MetricTone::Normal
                 },
-            )));
+            ).stable_value_width("10000.0/10000.0/10000.0 ms")));
             rows.push(HudRow::single(cpu_seg()));
             rows.push(HudRow::single(gpu_seg()));
             rows.extend(cpu_clock_row());
@@ -1077,11 +1099,7 @@ fn layout_with_pack(
                 format_memory_mib(snapshot.vram_used_mib, snapshot.vram_total_mib),
                 if snapshot.vram_used_mib.is_some() { MetricTone::Normal } else { MetricTone::Muted },
             )));
-            rows.push(HudRow::single(HudSegment::new(
-                l.battery,
-                format_battery_full(snapshot, pack, locale),
-                battery_tone(snapshot.battery_percent),
-            )));
+            rows.push(HudRow::single(battery_segment(snapshot,pack,locale,l.battery,true)));
             let scanout_val = format_scanout_mode(snapshot.scanout_mode.as_deref());
             let scanout_tone = if scanout_val == MISSING_METRIC {
                 MetricTone::Muted
@@ -1113,6 +1131,7 @@ fn layout_with_pack(
         row_height,
         text_factor: 1.0,
         bar_plot_below: false,
+        plot_requested:level>=PerfOverlayLevel::HorizontalBar&&has_frametime_history,
     })
 }
 
@@ -1563,7 +1582,7 @@ fn hud_value_width(
         return measure("…", color);
     }
     let actual = measure(&segment.value, color);
-    if let Some(hint) = segment.value_width_hint.filter(|_| stable) {
+    if let Some(hint) = segment.value_width_hint.as_deref().filter(|_| stable) {
         actual.max(measure(hint, color))
     } else {
         actual
@@ -1651,7 +1670,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
     });
     let gutter = 2.0_f32.max(2.0 * hud_raster_guard(ctx.pixels_per_point()));
     let needed_width = widest + gutter;
-    if bar && had_plot && longest_row > (hud_text_rect(layout).width() - gutter).max(0.0) {
+    if bar && layout.plot_requested && (!had_plot || longest_row > (hud_text_rect(layout).width() - gutter).max(0.0)) {
         // Lay out the same full-width readings with or without history.
         // The plot can move below those rows, not force them to wrap.
         layout.bar_plot_below = true;
@@ -1669,6 +1688,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
 
     let room = (hud_text_rect(layout).width() - gutter).max(0.0);
     if !layout.bar_plot_below && (longest_row <= room || layout.rows.iter().all(|r| r.segments.len() <= 1)) {
+        reclaim_unpainted_plot(layout,viewport,corner);
         return;
     }
     let mut rows = Vec::with_capacity(layout.rows.len());
@@ -1704,6 +1724,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
     });
     layout.rows = rows;
     if layout.rows.len() == old_rows && !layout.bar_plot_below {
+        reclaim_unpainted_plot(layout,viewport,corner);
         return;
     }
     let row_h = (22.0 * scale * layout.text_factor).round();
@@ -1731,6 +1752,29 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
         PerfOverlayLevel::DetailVertical | PerfOverlayLevel::FullVertical => None,
     };
     layout.row_height = row_h.min(hud_text_rect(layout).height() / layout.rows.len().max(1) as f32);
+    reclaim_unpainted_plot(layout,viewport,corner);
+}
+
+// A failed plot placement must not leave a graph-sized empty card. Match
+// the real text-only height at this scale and row count, with no stale
+// panel or history pixels. Actual plot allocation is never shortened here.
+fn reclaim_unpainted_plot(layout:&mut PerfHudLayout,viewport:Rect,corner:HudCorner){
+    if !layout.plot_requested||layout.sparkline_rect.is_some(){return;}
+    let scale=layout.scale;
+    let row_h=(22.0*scale*layout.text_factor).round();
+    let rows=layout.rows.len().max(1) as f32;
+    let bar=layout.level==PerfOverlayLevel::HorizontalBar;
+    let text_height=if bar{(36.0*scale).round()+rows*row_h-(22.0*scale).round()}
+        else{2.0*(8.0*scale).round()+rows*row_h};
+    if text_height<layout.panel_rect.height(){
+        let margin=(14.0*scale).round().min(viewport.width().min(viewport.height())*0.25);
+        let padding=layout.content_rect.min-layout.panel_rect.min;
+        layout.panel_rect=anchor_corner_rect(viewport,vec2(layout.panel_rect.width(),text_height),margin,
+            if bar{HudCorner::TopLeft}else{corner});
+        layout.content_rect=inset_hud_panel(layout.panel_rect,padding);
+    }
+    layout.bar_plot_below=false;
+    layout.row_height=row_h.min(layout.content_rect.height()/rows);
 }
 
 fn ellipsize_hud_text(
@@ -1797,10 +1841,19 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                 }).sum::<f32>() + row.segments.len().saturating_sub(1) as f32 * (group_gap + separator_w);
                 vec2(width, height)
             };
-            // Prefer the real reading to a reservation hint on a tight row.
-            let stable_ink = row_ink(font.size, true);
-            let stable = stable_ink.x <= width && stable_ink.y <= ink_h;
-            let size = hud_fit_row_font(font.size, ppp, vec2(width, ink_h), |size| row_ink(size, stable));
+            // First fit the hint's ink height at the actual DPR. A hinted
+            // plateau may make the preferred font a fraction too tall even
+            // though the stable columns can fit at the height-safe size.
+            // Never sacrifice the real reading just to squeeze in a hint
+            // whose width is still impossible at that size.
+            let preferred_stable=if row.segments.iter().any(|seg|seg.value_width_hint.is_some()){
+                hud_fit_row_font(font.size,ppp,vec2(f32::INFINITY,ink_h),|size|row_ink(size,true))
+            }else{font.size};
+            let stable_ink=row_ink(preferred_stable,true);
+            let stable=stable_ink.x<=width&&stable_ink.y<=ink_h;
+            let size=if stable{preferred_stable}else{
+                hud_fit_row_font(font.size,ppp,vec2(width,ink_h),|size|row_ink(size,false))
+            };
             let (label_gap, group_gap) = row_gaps(size);
             let font = FontId::monospace(size);
             let separator = bar.then(|| clipped.layout_no_wrap("|".to_owned(), font.clone(), sep_color));
@@ -1841,7 +1894,7 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                     continue;
                 }
                 let width = value_ink.width();
-                let value_cell_width = if let Some(hint) = seg.value_width_hint.filter(|_| stable) {
+                let value_cell_width = if let Some(hint) = seg.value_width_hint.as_deref().filter(|_| stable) {
                     width.max(hud_galley_bounds(&clipped.layout_no_wrap(hint.to_owned(), font.clone(), color)).width())
                 } else {
                     width
@@ -3087,6 +3140,144 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_dynamic_hud_power_withdrawal_keeps_real_cells_and_chart_at_dpr(){
+        let ctx=egui::Context::default();
+        for ppp in [1.0_f32,1.25,1.42,1.5,2.0] {
+            let viewport=Rect::from_min_size(pos2(10.125,7.625),vec2(1100.,900.)/ppp);
+            for locale in [HudLocale::En,HudLocale::ZhCn,HudLocale::Fr,HudLocale::Ru]{
+                for level in [PerfOverlayLevel::HorizontalBar,PerfOverlayLevel::DetailVertical,PerfOverlayLevel::FullVertical]{
+                    let mut previous=None;
+                    for pack in [PackReadout::new(Some(250_000),Some(1500),Some(false),Some(false)),
+                        PackReadout::new(Some(0),Some(0),Some(false),Some(false)),PackReadout::default(),
+                        PackReadout::new(Some(250_000),Some(1500),Some(false),Some(false))]{
+                        let mut snap=sample_snapshot();
+                        snap.native_fps=Some(0.0);
+                        snap.cpu_percent=Some(0.0);
+                        snap.gpu_percent=None;
+                        snap.battery_percent=Some(100.0);
+                        snap.battery_eta_mins=Some(135);
+                        snap.pack=pack;
+                        snap.frametime_history.clear();
+                        for ms in [0.04,16.7,10_000.0]{snap.push_frametime(ms);}
+                        snap.host_sensors=Some(HudSensorReadout{
+                            gpu_clock_hz:Some(3_456_789_123),..Default::default()});
+                        let mut raw=egui::RawInput{screen_rect:Some(viewport),..Default::default()};
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(ppp);
+                        let mut layout=None;
+                        let mut out=ctx.run_ui(raw,|ui|{
+                            super::super::level_hud::publish_native_passive_text_factor(ui.ctx(),1.5);
+                            layout=paint_perf_hud_with_observation(ui.ctx(),level,&snap,HudCorner::BottomRight,locale,None,false);
+                        });
+                        out.textures_delta.clear();
+                        let layout=layout.unwrap();
+                        assert!(viewport.expand(0.01).contains_rect(layout.panel_rect));
+                        let rows=layout.rows.iter().map(|row|row.segments.iter().map(|seg|seg.label.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+                        let geometry=(layout.panel_rect,layout.sparkline_rect,rows);
+                        if let Some(prior)=&previous{assert_eq!(prior,&geometry,"{level:?} {locale:?} {ppp}");}
+                        previous=Some(geometry);
+                        let expected=if level==PerfOverlayLevel::HorizontalBar{format_battery_compact(&snap,pack)}
+                            else{format_battery_full(&snap,pack,locale)};
+                        let mut ink=Vec::new();
+                        let mut painted=Vec::new();
+                        for shape in &out.shapes {
+                            let Shape::Text(t)=&shape.shape else{continue;};
+                            let origin=vec2((t.pos.x*ppp).round(),(t.pos.y*ppp).round())/ppp;
+                            let bounds=t.galley.mesh_bounds.translate(origin);
+                            if bounds.is_positive(){
+                                assert!(shape.clip_rect.expand(0.002).contains_rect(bounds),"{level:?} {locale:?} {ppp}: {}",t.galley.text());
+                                assert!(ink.iter().all(|old:&Rect|!old.shrink(0.002).intersect(bounds).is_positive()));
+                                if let Some(plot)=layout.sparkline_rect{assert!(!plot.intersect(bounds).is_positive());}
+                                ink.push(bounds);
+                                painted.push(t.galley.text());
+                            }
+                        }
+                        assert!(painted.contains(&expected.as_str()),"{level:?} {locale:?} {ppp} {painted:?}");
+                        let whole=|value:&str|out.shapes.iter().any(|shape|matches!(&shape.shape,
+                            Shape::Text(text) if text.galley.text()==value&&!text.galley.elided));
+                        assert!(whole(&expected)&&whole("0")&&whole("0% 68°C")&&whole("-- 71°C"));
+                        assert!(whole("10000.0 ms"));
+                        assert_eq!(whole("3456.789123 MHz"),level>=PerfOverlayLevel::DetailVertical);
+                        if pack==PackReadout::default(){assert!(!expected.contains("\u{00a0}W"));}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_dynamic_hud_narrow_bar_moves_real_plot_below_and_reclaims_failed_plot(){
+        let ctx=egui::Context::default();
+        let mut sample=sample_snapshot();
+        sample.frametime_history.clear();
+        for ms in [TARGET_60FPS_MS,8.0,1000.0]{sample.push_frametime(ms);}
+        for ppp in [1.0_f32,1.42,1.5,2.0]{
+            let viewport=Rect::from_min_size(pos2(13.25,9.75),vec2(142.0,640.0));
+            // The legacy side graph cannot attain 32 points here, but the
+            // actual full-width region below the measured rows is available.
+            let initial=compute_perf_hud_layout(PerfOverlayLevel::HorizontalBar,&sample,viewport,HudCorner::TopLeft,HudLocale::En).unwrap();
+            assert!(initial.sparkline_rect.is_none()&&initial.plot_requested);
+            let render=|snapshot:&PerfHudSnapshot,vp:Rect|{
+                let mut raw=egui::RawInput{screen_rect:Some(vp),..Default::default()};
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(ppp);
+                let mut layout=None;
+                let mut output=ctx.run_ui(raw,|ui|{
+                    layout=paint_perf_hud_with_observation(ui.ctx(),PerfOverlayLevel::HorizontalBar,
+                        snapshot,HudCorner::TopLeft,HudLocale::En,None,false);
+                });
+                output.textures_delta.clear();
+                (layout.unwrap(),output)
+            };
+            let (shown,out)=render(&sample,viewport);
+            let plot=shown.sparkline_rect.expect("narrow but tall viewport fits a real below-row chart");
+            assert!(shown.bar_plot_below&&shown.content_rect.contains_rect(plot));
+            assert!(!hud_text_rect(&shown).intersect(plot).is_positive());
+            let inner=plot.shrink(1.0);
+            let bounds=sample.frametime_history.sparkline_bounds();
+            let pts=sample.frametime_history.sparkline_points(inner);
+            let expected_y=inner.bottom()-(bounds.target_60_ms-bounds.min_ms)/(bounds.max_ms-bounds.min_ms)*inner.height();
+            assert!((pts[0].y-expected_y).abs()<0.001);
+            assert_eq!(pts[2].y,inner.top());
+            let peaks=out.shapes.iter().filter(|shape|
+                matches!(&shape.shape,Shape::Circle(c) if c.fill==Color32::from_rgb(255,184,104)&&plot.contains(c.center))).count();
+            assert_eq!(peaks,1);
+            let mut absent=sample.clone();
+            absent.frametime_history.clear();
+            let (text_only,_)=render(&absent,viewport);
+            let margin=(14.0*text_only.scale).round();
+            let short=Rect::from_min_size(viewport.min,vec2(viewport.width(),text_only.panel_rect.height()+2.0*margin+4.0));
+            let (short_history,_)=render(&sample,short);
+            let (short_absent,_)=render(&absent,short);
+            assert!(short_history.sparkline_rect.is_none()&&!short_history.bar_plot_below);
+            assert_eq!(short_history.panel_rect,short_absent.panel_rect,"no phantom chart height");
+            assert_eq!(short_history.rows,short_absent.rows);
+            assert_eq!(sample.frametime_history.latest(),Some(1000.0));
+        }
+    }
+
+    #[test]
+    fn w52_dynamic_hud_true_zero_and_positive_subprecision_are_not_unknown_or_fake_zero(){
+        assert_eq!(format_frametime_ms(Some(0.0)),MISSING_METRIC);
+        assert_eq!(format_frametime_ms(None),MISSING_METRIC);
+        assert_eq!(format_frametime_ms(Some(0.04)),"<0.1 ms");
+        assert_eq!(format_frametime_ms(Some(10_000.0)),"10000.0 ms");
+        let mut snap=PerfHudSnapshot{native_fps:Some(0.0),framegen_output_fps:Some(0.0),
+            gpu_percent:Some(0.0),frametime_ms:Some(0.0),pack:PackReadout::new(Some(0),None,Some(false),Some(false)),
+            ..Default::default()};
+        snap.frametime_history.push(0.0);
+        let level=PerfOverlayLevel::FullVertical;
+        let absent=compute_perf_hud_layout(level,&snap,viewport_1080p(),HudCorner::TopLeft,HudLocale::En).unwrap();
+        let labels=flat_text(&absent);
+        assert!(labels.contains("Native FPS 0")&&labels.contains("Output FPS 0")&&labels.contains("GPU 0% --"));
+        assert!(labels.contains("FT --")&&labels.contains("FT Range --")&&labels.contains("0.0\u{00a0}W"));
+        assert!(absent.sparkline_rect.is_none());
+        snap.push_frametime(0.04);
+        let actual=compute_perf_hud_layout(level,&snap,viewport_1080p(),HudCorner::TopLeft,HudLocale::En).unwrap();
+        assert!(flat_text(&actual).contains("FT <0.1 ms"));
+        assert!(flat_text(&actual).contains("FT Range <0.1/<0.1/<0.1 ms"));
+        assert_eq!(snap.frametime_history.stats().unwrap().min_ms,0.04);
     }
 
     #[test]
