@@ -5035,6 +5035,7 @@ pub(in crate::bigpicture) struct Gallery {
     // target or changing from Filter to Options in the same frame.
     d01_instance: u64,
     d01_keys: MediaD01KeyFence,
+    manual_discard_review: Option<MediaManualDiscardReview>,
     focus_before_overlay: Option<Id>,
     pending_focus: Option<Id>,
     confirm: Option<ConfirmState>,
@@ -5775,6 +5776,7 @@ impl Gallery {
     }
 
     fn forget_steam_overlay(&mut self) {
+        self.manual_discard_review=None;
         self.cancel_d01_preparation();
         self.steam_overlay = None;
         self.d01_scope = None;
@@ -5853,7 +5855,19 @@ impl Gallery {
         target
     }
 
+    fn restore_manual_discard_parent(&mut self, review:MediaManualDiscardReview)->Id {
+        self.d01_scroll=review.parent_scroll;
+        self.d01_reveal_focus=true;
+        // Same logical Options menu and origin, but never reuse the old
+        // parent's presentation/input receipt after a child.
+        self.reset_d01_presentation(true);
+        review.parent_focus
+    }
+
     fn pop_steam_overlay(&mut self) -> Id {
+        if let Some(review)=self.manual_discard_review.take(){
+            return self.restore_manual_discard_parent(review);
+        }
         if let (Some(SteamMediaOverlay::Options), Some(parent)) =
             (self.steam_overlay, self.d01_parent.take())
         {
@@ -5866,6 +5880,40 @@ impl Gallery {
         } else {
             self.end_steam_overlay()
         }
+    }
+
+    fn open_manual_discard_review(&mut self,focus:&mut super::super::focus::Focus,
+        key:MediaManualDiscardKey,viewport:egui::ViewportId,frame:u64,now:f64)->bool {
+        if self.steam_overlay!=Some(SteamMediaOverlay::Options) || self.d01_scope!=Some(key.menu)
+            || self.manual_discard_review.is_some() || self.d01_instance==0
+            || !self.d01_scroll.is_finite() || self.d01_scroll<0.0 || !now.is_finite() || !(now+10.0).is_finite(){return false;}
+        let parent_focus=media_d01_action_id(SteamMediaOverlay::Options,
+            MediaD01Action::Recording(MediaRecordingAction::DiscardManual(key.ticket)));
+        if focus.current!=Some(parent_focus){return false;}
+        let parent_instance=self.d01_instance;
+        let parent_scroll=self.d01_scroll;
+        self.d01_scroll=0.0;
+        self.d01_reveal_focus=false;
+        self.reset_d01_presentation(false);
+        let review=MediaManualDiscardReview{key,viewport,parent_instance,parent_focus,parent_scroll,
+            instance:self.d01_instance,opened:frame,last_frame:frame,started:now,deadline:now+10.0,
+            warning_seen:None,neutral:None,previous:None,pointer:None,confirmed:None};
+        let cancel=media_d01_action_id(SteamMediaOverlay::Options,review.cancel_action());
+        self.manual_discard_review=Some(review);
+        self.pending_focus=Some(cancel);
+        focus.take_press();
+        restore_focus(focus,cancel);
+        true
+    }
+
+    fn take_manual_discard_confirmation(&mut self,scope:MediaD01Scope,viewport:egui::ViewportId,
+        frame:u64,now:f64,ticket:u64,instance:u64,live:Option<&MediaRecordingProjection>,front:bool)
+        ->Option<MediaManualDiscardReview>{
+        let valid=self.steam_overlay==Some(SteamMediaOverlay::Options)&&self.d01_scope==Some(scope)
+            && self.manual_discard_review.as_ref().is_some_and(|review|
+                review.instance==instance && review.key.ticket==ticket && review.confirmed==Some(frame)
+                && review.current(scope,self.d01_instance,viewport,frame,now,live,front));
+        if valid{self.manual_discard_review.take()}else{None}
     }
 
     fn close_steam_overlay(&mut self, focus: &mut super::super::focus::Focus) {
@@ -8624,6 +8672,8 @@ enum MediaD01Action {
     SharePath,
     DeleteShot,
     Recording(MediaRecordingAction),
+    ConfirmManualDiscard { ticket:u64, review:u64 },
+    CancelManualDiscard { review:u64 },
     RecordingStatus,
     Refresh,
     Cancel,
@@ -8933,6 +8983,10 @@ fn media_d01_wrapped_label(
     (galley.rows.len() > 1 && galley.size().y + 8.0 * scale <= max_row).then_some(galley)
 }
 
+fn media_discard_review_galley(painter:&egui::Painter,label:&str,scale:f32,text_width:f32)->Arc<egui::Galley>{
+    painter.layout(label.to_owned(),w::font(16.0*scale),Color32::PLACEHOLDER,text_width.max(1.0))
+}
+
 fn media_d01_body_offsets(
     rows: &[MediaD01Row], heights: &[f32], divider: f32,
 ) -> (Vec<(f32, f32, bool)>, f32) {
@@ -9043,13 +9097,16 @@ enum MediaRecordingAction {
 }
 
 impl MediaRecordingAction {
-    fn root(self) -> super::super::RecordingUiAction {
+    fn root(self) -> Option<super::super::RecordingUiAction> {
         use super::super::RecordingUiAction as Ui;
-        match self {
+        Some(match self {
             Self::Review => Ui::Review, Self::Confirm => Ui::Confirm, Self::Cancel => Ui::Cancel,
             Self::Stop => Ui::Revoke, Self::SaveRecent(_, _) => Ui::SaveRecent,
-            Self::SaveManual(ticket) => Ui::SaveManual(ticket), Self::DiscardManual(ticket) => Ui::DiscardManual(ticket),
-        }
+            Self::SaveManual(ticket) => Ui::SaveManual(ticket),
+            // This is the first, harmless AskDiscard row. Only the private
+            // separate review can produce a destructive root action.
+            Self::DiscardManual(_) => return None,
+        })
     }
 }
 
@@ -9063,6 +9120,130 @@ struct MediaRecordingProjection {
     login_epoch: u64,
     reviewing: bool,
     rows: Vec<MediaD01Row>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MediaManualDiscardKey {
+    menu:MediaD01Scope,
+    recording:recording::RecordingScope,
+    ticket:u64,
+}
+
+impl MediaRecordingProjection {
+    fn manual_discard_key(&self,menu:MediaD01Scope,ticket:u64)->Option<MediaManualDiscardKey>{
+        (ticket!=0 && menu.owner!=0 && menu.login!=0 && self.login_epoch==menu.login
+            && self.scope.account==menu.owner && self.scope.app_id!=0 && self.scope.session!=0 && !self.scope.output.is_empty()
+            && (menu.game==0 || self.scope.app_id==menu.game) && !self.reviewing
+            && self.rows.iter().any(|row|row.enabled&&row.action==MediaD01Action::Recording(MediaRecordingAction::DiscardManual(ticket))))
+            .then(||MediaManualDiscardKey{menu,recording:self.scope.clone(),ticket})
+    }
+}
+
+#[derive(Clone,Copy,PartialEq)]
+struct MediaDiscardWitness { identity:Id,rect:Rect,frame:u64,focused:bool }
+
+struct MediaManualDiscardReview {
+    key:MediaManualDiscardKey,
+    viewport:egui::ViewportId,
+    parent_instance:u64,
+    parent_focus:Id,
+    parent_scroll:f32,
+    instance:u64,
+    opened:u64,
+    last_frame:u64,
+    started:f64,
+    deadline:f64,
+    warning_seen:Option<Id>,
+    neutral:Option<(Id,u64)>,
+    previous:Option<MediaDiscardWitness>,
+    pointer:Option<(MediaDiscardWitness,Option<TimelineTouch>)>,
+    confirmed:Option<u64>,
+}
+impl MediaManualDiscardReview {
+    fn confirm_action(&self)->MediaD01Action{
+        MediaD01Action::ConfirmManualDiscard{ticket:self.key.ticket,review:self.instance}
+    }
+    fn cancel_action(&self)->MediaD01Action{
+        MediaD01Action::CancelManualDiscard{review:self.instance}
+    }
+    fn current(&self,menu:MediaD01Scope,instance:u64,viewport:egui::ViewportId,frame:u64,
+        now:f64,projection:Option<&MediaRecordingProjection>,front:bool)->bool{
+        front && instance==self.instance && self.parent_instance!=self.instance
+            && viewport==self.viewport && menu==self.key.menu
+            && (frame==self.last_frame || self.last_frame.checked_add(1)==Some(frame))
+            && now.is_finite() && now>=self.started && now<self.deadline
+            && projection.and_then(|rec|rec.manual_discard_key(menu,self.key.ticket)).as_ref()==Some(&self.key)
+    }
+    fn notice_warning(&mut self,geometry:Id,frame:u64,fully_visible:bool,first_pass:bool){
+        if !first_pass{return;}
+        if self.warning_seen!=Some(geometry){
+            self.warning_seen=None;
+        }
+        if frame>self.opened && fully_visible{self.warning_seen=Some(geometry);}
+    }
+    /// Requires a previous fully painted confirm row and an independently
+    /// released/neutral frame. Track the actual initiating touch contact,
+    /// not egui's unified pointer click alone.
+    fn confirm_input(&mut self,identity:Id,geometry:Id,frame:u64,rect:Rect,ready:bool,
+        first_pass:bool,focused:bool,moved:bool,activated:bool,clicked:bool,
+        controller_busy:bool,key_down:bool,released:bool,pointer:TimelinePointerSample)->bool{
+        if !first_pass || self.confirmed.is_some(){return false;}
+        if !ready || !pointer.live || self.warning_seen!=Some(geometry) || moved {
+            self.neutral=None;self.previous=None;self.pointer=None;self.confirmed=None;
+            return false;
+        }
+        let prior=self.previous.filter(|p|p.identity==identity && p.rect==rect
+            && p.frame.checked_add(1)==Some(frame));
+        if prior.is_none(){self.neutral=None;self.pointer=None;}
+        let busy=pointer.pressed || pointer.down || released || pointer.touch_start || pointer.touch_end;
+        let allowed=frame>self.opened && self.neutral.is_some_and(|(seen,at)|seen==identity && frame>at)
+            && self.confirmed.is_none();
+        let sample=MediaDiscardWitness{identity,rect,frame,focused};
+        if pointer.pressed || pointer.touch_start {
+            self.pointer=None;
+            if allowed && prior.is_some() && pointer.captured_press && pointer.down && !released
+                && !pointer.touch_end && (pointer.touch.is_none() || pointer.touch_start)
+                && !controller_busy && !key_down{
+                self.pointer=Some((sample,pointer.touch));
+            }
+        } else if let Some((w,touch))=self.pointer {
+            if w.identity!=identity || w.rect!=rect || (pointer.touch.is_some() && pointer.touch!=touch)
+                || (!pointer.down && !released){self.pointer=None;}
+        }
+        let pointer_ok=allowed && released && !pointer.pressed && !pointer.touch_start
+            && clicked && activated && !controller_busy && !key_down && pointer.released_x.is_some() && prior.is_some()
+            && self.pointer.is_some_and(|(w,touch)|w.identity==identity&&w.rect==rect&&w.frame<frame
+                && touch==pointer.touch && (touch.is_none()||pointer.touch_end));
+        if released || pointer.touch_end {self.pointer=None;}
+        let pad_ok=allowed && !busy && controller_busy && activated && focused && prior.is_some_and(|p|p.focused);
+        if !busy && !controller_busy && !key_down && !activated && frame>self.opened
+            && self.neutral.is_none(){self.neutral=Some((identity,frame));}
+        self.previous=Some(sample);
+        if pointer_ok || pad_ok {
+            self.confirmed=Some(frame);self.pointer=None;true
+        }else{false}
+    }
+    fn rows(&self)->Vec<MediaD01Row>{
+        vec![
+            MediaD01Row{label:t!("Discard this recording? This cannot be undone.").into(),
+                divider_after:true,enabled:false,action:MediaD01Action::RecordingStatus},
+            MediaD01Row{label:t!("Discard recording").into(),divider_after:false,
+                enabled:true,action:self.confirm_action()},
+            MediaD01Row{label:t!("Cancel").into(),divider_after:false,enabled:true,action:self.cancel_action()},
+        ]
+    }
+}
+
+fn media_manual_discard_front(bp:&BigPicture,ui:&Ui,id:AppId,same:bool)->bool{
+    same && bp.active && bp.page()==Page::Media(id) && bp.is_steam_skin()
+        && ui.is_enabled() && ui.is_visible() && ui.opacity()>=0.99
+        && super::super::handoff::focused(ui.ctx()) && !bp.pin_modal_open()
+        && !bp.is_lock_screen_active() && !bp.osk_open() && bp.menu.is_none()
+        && bp.quick_access.is_none() && !bp.cloud_conflict.is_open()
+        && !bp.activate_product.is_open() && !bp.launch_dialog && !bp.guide_chord_sheet
+        && ui.input(|i|i.raw.focused && i.viewport().focused!=Some(false)
+            && i.viewport().minimized!=Some(true)
+            && !i.raw.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))))
 }
 
 fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaRecordingProjection> {
@@ -9201,7 +9382,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         restore_focus(&mut bp.focus, shot_focus_id());
     }
     let overlay = bp.media.steam_overlay;
-    let old_cancel_edge = std::mem::take(&mut bp.media.d01_cancel_edge);
+    let mut old_cancel_edge = std::mem::take(&mut bp.media.d01_cancel_edge);
     let browse = !retired_overlay && !old_cancel_edge && !bp.media.asset_return_pending
         && ui.is_enabled() && overlay.is_none() && !bp.media.filter_dropdown_open;
     let base_ready = same && !bp.media.asset_return_pending && bp.media.steam_shelf_return.is_none()
@@ -9227,6 +9408,17 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     }
     let rec = (same && overlay == Some(SteamMediaOverlay::Options))
         .then(||media_recording_projection(f.app,id)).flatten();
+    let frame=ui.ctx().cumulative_frame_nr();
+    let discard_front=media_manual_discard_front(bp,ui,id,same);
+    if bp.media.manual_discard_review.as_ref().is_some_and(|review|
+        !review.current(scope,bp.media.d01_instance,ui.ctx().viewport_id(),frame,f.now,rec.as_ref(),discard_front)){
+        bp.media.cancel_steam_overlay(&mut bp.focus);
+        // Do not let a stale confirmation's input hit the returned Options.
+        old_cancel_edge=true;
+        ui.ctx().request_repaint();
+    }else if let Some(review)=bp.media.manual_discard_review.as_mut(){
+        review.last_frame=frame;
+    }
 
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
     // Align with `tb1d1.media.grid` / `tb1d1.media.list`: deep `#0E141B` SteamOS canvas.
@@ -9826,6 +10018,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let mut copy_full_req = false;
     let mut delete_req = false;
     let mut recording_req = None;
+    let mut confirmed_discard_req = None;
     let mut open_fullscreen_req = false;
 
     // Footer & gamepad/keyboard overlay triggers:
@@ -10038,6 +10231,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 format!("{} · {}", t!("Filters"), LOCAL_ONLY_BADGE_TEXT)
             }
             SteamMediaOverlay::Options => {
+                if let Some(review)=bp.media.manual_discard_review.as_ref(){
+                    rows=review.rows();
+                    t!("Game Recording").to_owned()
+                }else{
                 if scoped_asset && show_play {
                     rows.push(MediaD01Row {
                         label: if can_play { t!("Play video").to_owned() } else {
@@ -10147,6 +10344,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     };
                     format!("{item_name} · {LOCAL_ONLY_BADGE_TEXT}{status}")
                 }
+                }
             }
         };
 
@@ -10157,8 +10355,13 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let text_width = (menu_w - 2.0 * zoo::CONTEXT_MENU_PAD_CSS * scale).max(1.0);
         // Only the small fixed Filter/Options list needs wrapping. The game
         // picker remains its existing visual/pagination route.
+        let discard_child=bp.media.manual_discard_review.is_some();
         let wrapped: Vec<Option<Arc<egui::Galley>>> = rows[..list_count].iter().map(|row|
-            media_d01_wrapped_label(ui.painter(), &row.label, scale, text_width, max_list_row)
+            if discard_child {
+                // Never truncate the irreversible warning or long locale
+                // caption; the existing body remains scrollable.
+                Some(media_discard_review_galley(ui.painter(),&row.label,scale,text_width))
+            }else{media_d01_wrapped_label(ui.painter(), &row.label, scale, text_width, max_list_row)}
         ).collect();
         let list_heights: Vec<f32> = wrapped.iter().map(|g| {
             g.as_ref().map_or(row_h, |g| row_h.max(g.size().y + 8.0 * scale))
@@ -10305,6 +10508,14 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         );
 
         let mut chosen: Option<MediaD01Action> = None;
+        let discard_geometry=media_d01_identity(bp.media.d01_instance,
+            Id::new((scale.to_bits(),i18n::language() as u8,text_width.to_bits())),layout,layout);
+        let discard_first_pass=ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
+        let discard_controller_busy=bp.media.manual_discard_review.as_ref().is_some_and(|review|
+            [review.confirm_action(),review.cancel_action()].into_iter().any(|action|
+                bp.focus.controller_press_on(media_d01_action_id(active_overlay,action))));
+        let discard_key_down=ui.input(|i|i.key_down(egui::Key::Enter)||i.key_down(egui::Key::Space));
+        let discard_released=ui.input(|i|i.pointer.primary_released());
         let high_contrast=super::is_high_contrast(bp);
         let mut preferred_offered=false;
         let picker_cancel_top = card.bottom() - row_h;
@@ -10365,7 +10576,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 },
             };
             let offered=row.enabled && !keyboard_was_open && !picker_header_changed && media_d01_visible(ui,r,row_clip);
-            if offered&&!preferred_offered{bp.preferred=Some(rid);preferred_offered=true;}
+            if offered&&!preferred_offered&&(!discard_child||matches!(row.action,MediaD01Action::CancelManualDiscard{..})){
+                bp.preferred=Some(rid);preferred_offered=true;
+            }
             let hit=shelf_hit(offered,||bp.focus.item(ui,rid,r,row_clip,Place::Page));
             if hit.focused {
                 bp.focus.hide_ring();
@@ -10388,11 +10601,31 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     zoo::paint_context_menu_row(&row_p, r, &row.label, hit.focused, row.enabled, high_contrast, scale);
                 }
             }
+            if discard_child && matches!(row.action,MediaD01Action::RecordingStatus) {
+                if let Some(review)=bp.media.manual_discard_review.as_mut(){
+                    review.notice_warning(discard_geometry,frame,ready&&discard_front&&media_d01_visible(ui,r,row_clip),discard_first_pass);
+                }
+            }
+            if let MediaD01Action::ConfirmManualDiscard{ticket,review:instance}=row.action{
+                let sample=TimelinePointerSample::read(ui,r,r.intersect(row_clip),hit.response.as_ref());
+                let clicked=hit.response.as_ref().is_some_and(|response|response.clicked_by(egui::PointerButton::Primary));
+                if let Some(review)=bp.media.manual_discard_review.as_mut().filter(|review|
+                    review.instance==instance && review.key.ticket==ticket){
+                    if review.confirm_input(identity,discard_geometry,frame,r,offered&&ready&&discard_front,
+                        discard_first_pass,hit.focused,bp.focus.moved,hit.activated,clicked,
+                        discard_controller_busy,discard_key_down,discard_released,sample){
+                        chosen=Some(row.action);
+                    }
+                }
+                // Never fall through to the generic affirmative action.
+                continue;
+            }
             if offered {
                 // Register/consume only a real available and visible row. Cancel remains
                 // available, but all other choices require reviewed visible
                 // geometry (including non-destructive context actions).
                 let is_cancel = matches!(row.action, MediaD01Action::Cancel
+                    | MediaD01Action::CancelManualDiscard{..}
                     | MediaD01Action::Recording(MediaRecordingAction::Cancel));
                 if is_cancel && hit.activated && !bp.focus.moved
                     && (is_game_picker || ready)
@@ -10460,7 +10693,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             fresh
         });
         if !keyboard_was_open && !picker_header_changed && !old_cancel_edge && (chrome.dismissed_outside || back) {
-            cancel_media_recording_review(f.app);
+            if bp.media.manual_discard_review.is_none(){cancel_media_recording_review(f.app);}
             bp.media.cancel_steam_overlay(&mut bp.focus);
             ui.ctx().request_repaint();
         } else if let Some(action) = chosen {
@@ -10530,6 +10763,12 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     bp.media.cancel_steam_overlay(&mut bp.focus);
                 }
                 MediaD01Action::Recording(action) => { recording_req = Some(action); }
+                MediaD01Action::ConfirmManualDiscard{ticket,review}=>{confirmed_discard_req=Some((ticket,review));}
+                MediaD01Action::CancelManualDiscard{review}=>{
+                    if bp.media.manual_discard_review.as_ref().is_some_and(|r|r.instance==review){
+                        bp.media.cancel_steam_overlay(&mut bp.focus);
+                    }
+                }
                 MediaD01Action::RecordingStatus | MediaD01Action::GamePickerEmpty => {}
                 MediaD01Action::Refresh => {
                     bp.media.close_steam_overlay(&mut bp.focus);
@@ -10589,13 +10828,46 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 && live.rows.iter().any(|r|r.enabled&&r.action==MediaD01Action::Recording(action)));
         if !unchanged {
             f.app.toast(f.now,t!("Recording state changed"),"");
-        } else {
+        } else if let MediaRecordingAction::DiscardManual(ticket)=action {
+            // The original Options row can only begin a review. It has no
+            // destructive root action, even if the same A is repeated.
+            if discard_front && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
+                && let Some(key)=rec.as_ref().and_then(|r|r.manual_discard_key(scope,ticket)){
+                bp.media.open_manual_discard_review(&mut bp.focus,key,ui.ctx().viewport_id(),frame,f.now);
+            }
+        } else if let Some(root)=action.root() {
             match super::super::request_recording_control(
-                f.app,crate::app::client_lifecycle::RecordingSurface::Media,action.root()) {
+                f.app,crate::app::client_lifecycle::RecordingSurface::Media,root) {
                 Ok(()) if action!=MediaRecordingAction::Review => bp.media.close_steam_overlay(&mut bp.focus),
                 Ok(()) => {}
                 Err(message) => f.app.toast(f.now,message,""),
             }
+        }
+        ui.ctx().request_repaint();
+    }
+
+    if let Some((ticket,instance))=confirmed_discard_req {
+        let live=media_recording_projection(f.app,id);
+        let front=ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard()
+            && media_manual_discard_front(bp,ui,id,same);
+        if let Some(review)=bp.media.take_manual_discard_confirmation(scope,ui.ctx().viewport_id(),
+            frame,f.now,ticket,instance,live.as_ref(),front) {
+            // Retire this exact one-shot before invoking the original scoped
+            // endpoint. Failed/ambiguous results require a fresh review.
+            bp.focus.take_press();
+            match super::super::request_recording_control(f.app,crate::app::client_lifecycle::RecordingSurface::Media,
+                super::super::RecordingUiAction::DiscardManual(ticket)){
+                Ok(())=>bp.media.close_steam_overlay(&mut bp.focus),
+                Err(message)=>{
+                    let target=bp.media.restore_manual_discard_parent(review);
+                    bp.media.pending_focus=Some(target);
+                    restore_focus(&mut bp.focus,target);
+                    f.app.toast(f.now,message,"");
+                }
+            }
+        }else{
+            if bp.media.manual_discard_review.is_some(){bp.media.cancel_steam_overlay(&mut bp.focus);}
+            f.app.toast(f.now,t!("Recording state changed"),"");
         }
         ui.ctx().request_repaint();
     }
@@ -11284,10 +11556,212 @@ mod tests {
         assert_eq!(discard_label, t!("Discard"));
         assert_ne!(save_label, t!("Stop recording"));
         assert_ne!(save_label, t!("Save 30s clip"));
-        assert_eq!(save.root(), RecordingUiAction::SaveManual(42));
-        assert_eq!(discard.root(), RecordingUiAction::DiscardManual(42));
-        assert_eq!(MediaRecordingAction::Stop.root(), RecordingUiAction::Revoke);
+        assert_eq!(save.root(), Some(RecordingUiAction::SaveManual(42)));
+        assert_eq!(discard,MediaRecordingAction::DiscardManual(42));
+        assert_eq!(discard.root(), None, "first Discard is only a local review");
+        assert_eq!(MediaRecordingAction::Stop.root(), Some(RecordingUiAction::Revoke));
         assert_ne!(manual_recording_choices(43)[0].1, save);
+    }
+
+    fn w52_manual_discard_fixture(ticket:u64)->(Gallery,crate::bigpicture::focus::Focus,MediaD01Scope,MediaRecordingProjection) {
+        let menu=MediaD01Scope{owner:7,login:8,visit:9,online:true,game:42};
+        let projection=MediaRecordingProjection{scope:recording::RecordingScope{account:7,app_id:42,session:3,
+            output:"synthetic".into()},login_epoch:8,reviewing:false,
+            rows:manual_recording_choices(ticket).into_iter().map(|(label,action)|
+                MediaD01Row{label:label.into(),divider_after:false,enabled:true,action:MediaD01Action::Recording(action)}).collect()};
+        let mut gallery=Gallery::default();
+        let mut focus=crate::bigpicture::focus::Focus::default();
+        gallery.open_steam_overlay(&mut focus,SteamMediaOverlay::Options);
+        gallery.d01_scope=Some(menu);
+        gallery.d01_scroll=37.0;
+        focus.current=Some(media_d01_action_id(SteamMediaOverlay::Options,
+            MediaD01Action::Recording(MediaRecordingAction::DiscardManual(ticket))));
+        (gallery,focus,menu,projection)
+    }
+
+    #[test]
+    fn w52_manual_discard_review_exact_scope_instance_cancel_back_and_save() {
+        let (mut gallery,mut focus,menu,projection)=w52_manual_discard_fixture(77);
+        let original=gallery.d01_instance;
+        let parent=focus.current.unwrap();
+        let viewport=egui::ViewportId::ROOT;
+        let key=projection.manual_discard_key(menu,77).unwrap();
+        assert!(projection.manual_discard_key(menu,78).is_none());
+        assert!(gallery.open_manual_discard_review(&mut focus,key.clone(),viewport,100,1.0));
+        let review=gallery.manual_discard_review.as_ref().unwrap();
+        assert_ne!(review.instance,original);
+        assert_eq!(review.parent_instance,original);
+        assert_eq!(focus.current,Some(media_d01_action_id(SteamMediaOverlay::Options,review.cancel_action())));
+        assert_eq!(review.rows().last().unwrap().action,review.cancel_action());
+        assert!(review.current(menu,review.instance,viewport,101,2.0,Some(&projection),true));
+        assert!(!review.current(menu,review.instance,viewport,101,2.0,Some(&projection),false));
+        assert!(!review.current(menu,review.instance,viewport,102,2.0,Some(&projection),true));
+        assert!(!review.current(menu,review.instance,viewport,101,11.0,Some(&projection),true));
+        for different in [MediaD01Scope{owner:8,..menu},MediaD01Scope{login:9,..menu},
+            MediaD01Scope{visit:10,..menu},MediaD01Scope{game:43,..menu},MediaD01Scope{online:false,..menu}]{
+            assert!(!review.current(different,review.instance,viewport,101,2.0,Some(&projection),true));
+        }
+        let (_,_,_,later)=w52_manual_discard_fixture(78);
+        assert!(!review.current(menu,review.instance,viewport,101,2.0,Some(&later),true));
+        let (_,_,_,mut replacement)=w52_manual_discard_fixture(77);
+        replacement.scope.session+=1;
+        assert!(!review.current(menu,review.instance,viewport,101,2.0,Some(&replacement),true));
+        assert!(!review.current(menu,original,viewport,101,2.0,Some(&projection),true));
+        let child=review.instance;
+        assert!(gallery.dismiss_active_dialog_or_fullscreen()); // B consumes child only
+        assert!(gallery.manual_discard_review.is_none());
+        assert_eq!(gallery.steam_overlay,Some(SteamMediaOverlay::Options));
+        assert_eq!(gallery.pending_focus,Some(parent));
+        assert_eq!(gallery.d01_scroll,37.0);
+        assert_ne!(gallery.d01_instance,child);
+        assert!(gallery.dismiss_active_dialog_or_fullscreen(), "same input batch cannot pop parent");
+        assert_eq!(gallery.steam_overlay,Some(SteamMediaOverlay::Options));
+        gallery.d01_cancel_edge=false;
+        restore_focus(&mut focus,parent);
+        assert!(gallery.open_manual_discard_review(&mut focus,key,viewport,102,2.0));
+        let replacement_id=gallery.manual_discard_review.as_ref().unwrap().instance;
+        gallery.manual_discard_review.as_mut().unwrap().confirmed=Some(103);
+        assert!(gallery.take_manual_discard_confirmation(menu,viewport,103,3.0,77,child,Some(&projection),true).is_none());
+        assert!(gallery.take_manual_discard_confirmation(menu,viewport,103,3.0,77,replacement_id,Some(&later),true).is_none());
+        assert!(gallery.take_manual_discard_confirmation(menu,viewport,103,3.0,77,replacement_id,Some(&projection),true).is_some());
+        assert!(gallery.take_manual_discard_confirmation(menu,viewport,103,3.0,77,replacement_id,Some(&projection),true).is_none());
+        assert_eq!(MediaRecordingAction::SaveManual(77).root(),Some(crate::bigpicture::RecordingUiAction::SaveManual(77)));
+        assert!(MediaRecordingAction::DiscardManual(77).root().is_none());
+    }
+
+    #[test]
+    fn w52_manual_discard_review_held_double_retarget_touch_and_positive_witness() {
+        let (mut gallery,mut focus,menu,projection)=w52_manual_discard_fixture(77);
+        assert!(gallery.open_manual_discard_review(&mut focus,projection.manual_discard_key(menu,77).unwrap(),
+            egui::ViewportId::ROOT,100,1.0));
+        let review=gallery.manual_discard_review.as_mut().unwrap();
+        let identity=Id::new("synthetic child paint");
+        let geometry=Id::new("synthetic warning layout");
+        let rect=Rect::from_min_size(pos2(10.0,10.0),vec2(140.0,64.0));
+        let neutral=TimelinePointerSample{live:true,..Default::default()};
+        let touch_a=(egui::TouchDeviceId(1),egui::TouchId(11));
+        let touch_b=(egui::TouchDeviceId(1),egui::TouchId(12));
+        // Same opening frame/held or repeated key cannot arm.
+        assert!(!review.confirm_input(identity,geometry,100,rect,true,true,true,false,true,false,true,true,false,neutral));
+        review.notice_warning(geometry,101,true,true);
+        assert!(!review.confirm_input(identity,geometry,101,rect,false,true,true,false,true,false,true,true,false,neutral));
+        assert!(!review.confirm_input(identity,geometry,102,rect,true,true,true,false,true,false,true,true,false,neutral));
+        assert!(!review.confirm_input(identity,geometry,103,rect,true,true,true,false,false,false,false,false,false,neutral));
+        let pressed=TimelinePointerSample{live:true,pressed:true,down:true,captured_press:true,
+            touch:Some(touch_a),touch_start:true,..Default::default()};
+        let release_b=TimelinePointerSample{live:true,released_x:Some(30.0),touch:Some(touch_b),touch_end:true,..Default::default()};
+        assert!(!review.confirm_input(identity,geometry,104,rect,true,true,false,false,false,false,false,false,false,pressed));
+        assert!(!review.confirm_input(identity,geometry,105,rect,true,true,true,false,true,true,false,false,true,release_b));
+        let double=TimelinePointerSample{live:false,pressed:true,released_x:Some(30.0),touch:Some(touch_a),
+            touch_start:true,touch_end:true,..Default::default()};
+        assert!(!review.confirm_input(identity,geometry,106,rect,true,true,true,false,true,true,false,false,true,double));
+        assert!(!review.confirm_input(identity,geometry,107,rect,true,true,true,false,false,false,false,false,false,neutral));
+        assert!(!review.confirm_input(identity,geometry,108,rect,true,true,true,false,false,false,false,false,false,pressed));
+        let release=TimelinePointerSample{live:true,released_x:Some(30.0),touch:Some(touch_a),touch_end:true,..Default::default()};
+        assert!(review.confirm_input(identity,geometry,109,rect,true,true,true,false,true,true,false,false,true,release));
+        assert!(!review.confirm_input(identity,geometry,109,rect,true,false,true,false,true,true,false,false,true,release));
+        assert!(!review.confirm_input(identity,geometry,110,rect,true,true,true,false,true,false,true,false,false,neutral));
+        assert_eq!(review.confirmed,Some(109));
+        // B takes priority even after a positive input in the same pending batch.
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(gallery.manual_discard_review.is_none());
+    }
+
+    #[test]
+    fn w52_manual_discard_review_actual_focus_and_warning_layout_at_locales() {
+        let viewport=egui::ViewportId::ROOT;
+        for (scale,lang) in [(1.0,i18n::Lang::English),(1.42,i18n::Lang::SimplifiedChinese),
+            (1.5,i18n::Lang::French),(1.5,i18n::Lang::Russian)]{
+            let ctx=egui::Context::default();
+            ui::install_fonts(&ctx);
+            let view=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,360.0));
+            let (mut gallery,mut focus,menu,projection)=w52_manual_discard_fixture(77);
+            let opened=ctx.cumulative_frame_nr();
+            assert!(gallery.open_manual_discard_review(&mut focus,projection.manual_discard_key(menu,77).unwrap(),
+                viewport,opened,1.0));
+            let review=gallery.manual_discard_review.as_mut().unwrap();
+            let confirm_id=media_d01_action_id(SteamMediaOverlay::Options,review.confirm_action());
+            let cancel_id=media_d01_action_id(SteamMediaOverlay::Options,review.cancel_action());
+            let identity=Id::new(("manual-child",scale.to_bits(),review.instance));
+            let geometry=Id::new(("manual-size",scale.to_bits(),review.instance));
+            let label=i18n::tr_for_language(lang,"Discard this recording? This cannot be undone.");
+            let mut keys=MediaD01KeyFence::default();
+            let mut actual=Vec::new();
+            for (i,(target,press)) in [(cancel_id,false),(confirm_id,true),(confirm_id,false),(confirm_id,false),(confirm_id,true)].into_iter().enumerate(){
+                let mut accepted=false;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,time:Some(1.0+i as f64*0.1),..Default::default()},|ui|{
+                    focus.current=Some(target);
+                    focus.begin(ui,None,press);
+                    let frame=ui.ctx().cumulative_frame_nr();
+                    let width=media_d01_menu_width(view.width(),scale);
+                    let text_w=(width-2.0*zoo::CONTEXT_MENU_PAD_CSS*scale).max(1.0);
+                    let g=media_discard_review_galley(ui.painter(),label,scale,text_w);
+                    assert_eq!(g.text(),label);assert!(!g.elided && g.size().x<=text_w+0.5);
+                    let row_h=(super::super::super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT*scale).max(paint::MIN_HIT_TARGET_PX);
+                    let warning=Rect::from_min_size(pos2(24.0,12.0),vec2(width,g.size().y+8.0*scale));
+                    let confirm_rect=Rect::from_min_size(pos2(warning.left(),warning.bottom()+4.0),vec2(width,row_h));
+                    let cancel_rect=confirm_rect.translate(vec2(0.0,row_h+4.0));
+                    assert!(view.contains_rect(warning)&&view.contains_rect(confirm_rect)&&view.contains_rect(cancel_rect));
+                    ui.painter().galley(warning.min,g,Color32::WHITE);
+                    let first=ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard();
+                    let ready=keys.ready(ui,identity,true);
+                    review.notice_warning(geometry,frame,ready&&view.contains_rect(warning),first);
+                    let controller_busy=focus.controller_press_on(confirm_id)||focus.controller_press_on(cancel_id);
+                    let hit=focus.item(ui,confirm_id,confirm_rect,view,Place::Page);
+                    let pointer=TimelinePointerSample::read(ui,confirm_rect,confirm_rect,hit.response.as_ref());
+                    let clicked=hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+                    let result=review.confirm_input(identity,geometry,frame,confirm_rect,ready,first,hit.focused,
+                        focus.moved,hit.activated,clicked,controller_busy,false,false,pointer);
+                    let _=focus.item(ui,cancel_id,cancel_rect,view,Place::Page);
+                    if first{accepted=result;}
+                });
+                out.textures_delta.clear();
+                actual.push(accepted);
+            }
+            assert_eq!(actual,[false,false,false,false,true],"{lang:?} at {scale}");
+        }
+    }
+
+    #[test]
+    fn w52_manual_discard_review_actual_pointer_click_only_after_separate_contact() {
+        let ctx=egui::Context::default();
+        let view=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,480.0));
+        let rect=Rect::from_min_size(pos2(100.0,130.0),vec2(360.0,60.0));
+        let cancel_rect=rect.translate(vec2(0.0,64.0));
+        let pos=rect.center();
+        let (mut gallery,mut focus,menu,projection)=w52_manual_discard_fixture(77);
+        assert!(gallery.open_manual_discard_review(&mut focus,projection.manual_discard_key(menu,77).unwrap(),
+            egui::ViewportId::ROOT,ctx.cumulative_frame_nr(),1.0));
+        let review=gallery.manual_discard_review.as_mut().unwrap();
+        let confirm_id=media_d01_action_id(SteamMediaOverlay::Options,review.confirm_action());
+        let cancel_id=media_d01_action_id(SteamMediaOverlay::Options,review.cancel_action());
+        let identity=Id::new("real pointer child");
+        let geometry=Id::new("real pointer warning");
+        let event=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        let frames=[vec![],vec![],vec![egui::Event::PointerMoved(pos),event(true),event(false)],
+            vec![],vec![egui::Event::PointerMoved(pos),event(true)],vec![event(false)]];
+        let mut actual=Vec::new();
+        for (i,events) in frames.into_iter().enumerate(){
+            let mut accepted=false;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),time:Some(1.0+i as f64*0.2),
+                focused:true,events,..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                let frame=ui.ctx().cumulative_frame_nr();
+                let first=ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard();
+                review.notice_warning(geometry,frame,true,first);
+                let hit=focus.item(ui,confirm_id,rect,view,Place::Page);
+                let sample=TimelinePointerSample::read(ui,rect,rect,hit.response.as_ref());
+                let clicked=hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+                let release=ui.input(|i|i.pointer.primary_released());
+                let result=review.confirm_input(identity,geometry,frame,rect,true,first,hit.focused,focus.moved,
+                    hit.activated,clicked,false,false,release,sample);
+                let _=focus.item(ui,cancel_id,cancel_rect,view,Place::Page);
+                if first{accepted=result;}
+            });
+            out.textures_delta.clear();
+            actual.push(accepted);
+        }
+        assert_eq!(actual,[false,false,false,false,false,true]);
     }
 
     fn w33_media_catalog_key() -> MediaGameCatalogKey {
