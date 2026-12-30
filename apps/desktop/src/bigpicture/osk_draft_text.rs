@@ -538,4 +538,54 @@ pub(super) mod tests {
         assert_eq!(run(&mut state, &ctx, vec![Event::Paste("unrelated".into()), Event::Copy, Event::Cut,
             Event::Text("A\nB\u{2028}C\u{2029}\u{001b}".into())], true), ("ABC".into(), true, Vec::new()));
     }
+
+    #[test]
+    fn w52_m28o_long_mixed_en_zh_draft_preserves_full_text_across_ime_echoes_and_retirement() {
+        let ctx = Context::default();
+        let mut state = DraftTextInput::default();
+        let blocked = (String::new(), true, Vec::new());
+        let long_zh = "这是一段用于验证高缩放与长文本输入框边界的中文混合草稿_e\u{301}👩‍💻_结尾".repeat(3);
+        let long_en = " LongEnglishQuerySegment_0123456789".repeat(3);
+        let long_en_raw = format!("{long_en}\n\u{2028}\u{001b}");
+
+        assert_eq!(run(&mut state, &ctx, vec![preedit("changwenben")], true), blocked);
+        let commit_events = vec![
+            Event::Ime(ImeEvent::Commit(long_zh.clone())),
+            Event::Text(long_zh.clone()),
+            Event::Text(long_en_raw),
+            enter(),
+            enter_up(),
+        ];
+        assert_eq!(
+            run(&mut state, &ctx, commit_events, true),
+            (format!("{long_zh}{long_en}"), true, Vec::new()),
+        );
+        assert_eq!(
+            run(&mut state, &ctx, vec![enter(), enter_up()], true),
+            (String::new(), false, vec![enter(), enter_up()]),
+        );
+
+        // Retire an in-flight composition across owner replacement (e.g. dock/focus switch)
+        // and verify stale long commits, echoes, and held Backspace repeats cannot leak.
+        assert_eq!(run(&mut state, &ctx, vec![preedit("jiu")], true), blocked);
+        assert_eq!(run(&mut state, &ctx, vec![], false), blocked);
+        let mut next = DraftTextInput::default();
+        let stale_batch = vec![
+            Event::Ime(ImeEvent::Commit(long_zh.clone())),
+            Event::Text(long_zh),
+            backspace(true, true),
+            enter(),
+            enter_up(),
+        ];
+        assert_eq!(run(&mut next, &ctx, stale_batch, true), blocked);
+        assert_eq!(run(&mut next, &ctx, vec![Event::Ime(ImeEvent::Enabled), preedit("xin")], true), blocked);
+        assert_eq!(
+            run(&mut next, &ctx, vec![
+                Event::Ime(ImeEvent::Commit("新长文本".into())),
+                Event::Text("新长文本".into()),
+                Event::Text("_OK".into()),
+            ], true),
+            ("新长文本_OK".into(), true, Vec::new()),
+        );
+    }
 }

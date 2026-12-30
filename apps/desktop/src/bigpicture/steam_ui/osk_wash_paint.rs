@@ -136,48 +136,67 @@ pub(crate) fn layout_steam_osk_panel(
             scale: s,
         };
     }
-    let total_h = (mode.height_css() * s).min(screen.height());
-    let band_y = if dock_top {
-        screen.top()
+    let nominal_h = mode.height_css() * s;
+    let total_h = nominal_h.min(screen.height());
+    let fit_y = if nominal_h > 0.0 {
+        (total_h / nominal_h).min(1.0)
     } else {
-        screen.bottom() - total_h
+        1.0
     };
-    let outer_band = Rect::from_min_size(pos2(screen.left(), band_y), vec2(screen.width(), total_h));
+    let (band_top, band_bottom) = if dock_top {
+        (screen.top(), (screen.top() + total_h).min(screen.bottom()))
+    } else {
+        ((screen.bottom() - total_h).max(screen.top()), screen.bottom())
+    };
+    let outer_band = Rect::from_min_max(pos2(screen.left(), band_top), pos2(screen.right(), band_bottom));
     let shell_w = (OSK_PANEL_WIDTH_CSS * s).min(screen.width());
-    let shell_x = screen.center().x - shell_w * 0.5;
-    let shell_rect = Rect::from_min_size(pos2(shell_x, band_y), vec2(shell_w, total_h));
+    let shell_left = (screen.center().x - shell_w * 0.5)
+        .clamp(screen.left(), (screen.right() - shell_w).max(screen.left()));
+    let shell_right = (shell_left + shell_w).min(screen.right());
+    let shell_rect = Rect::from_min_max(pos2(shell_left, band_top), pos2(shell_right, band_bottom));
 
-    let pad_l = OSK_SHELL_PAD_LEFT_CSS * s;
-    let pad_r = OSK_SHELL_PAD_RIGHT_CSS * s;
-    let pad_t = OSK_SHELL_PAD_TOP_CSS * s;
-    let pad_b = OSK_SHELL_PAD_BOTTOM_CSS * s;
-    let inner_w = (shell_w - pad_l - pad_r).min(OSK_INNER_ROW_WIDTH_CSS * s).max(0.0);
-    let inner_h = (total_h - pad_t - pad_b).max(0.0);
-    let inner_rect = Rect::from_min_size(pos2(shell_x + pad_l, band_y + pad_t), vec2(inner_w, inner_h));
+    let raw_pad_x = (OSK_SHELL_PAD_LEFT_CSS + OSK_SHELL_PAD_RIGHT_CSS) * s;
+    let fit_x = if raw_pad_x > shell_rect.width() && raw_pad_x > 0.0 {
+        shell_rect.width() / raw_pad_x
+    } else {
+        1.0
+    };
+    let pad_l = OSK_SHELL_PAD_LEFT_CSS * s * fit_x;
+    let pad_r = OSK_SHELL_PAD_RIGHT_CSS * s * fit_x;
+    let pad_t = OSK_SHELL_PAD_TOP_CSS * s * fit_y;
+    let pad_b = OSK_SHELL_PAD_BOTTOM_CSS * s * fit_y;
+    let inner_left = (shell_rect.left() + pad_l).min(shell_rect.right());
+    let inner_right = (shell_rect.right() - pad_r)
+        .min(inner_left + OSK_INNER_ROW_WIDTH_CSS * s)
+        .max(inner_left);
+    let inner_top = (shell_rect.top() + pad_t).min(shell_rect.bottom());
+    let inner_bottom = (shell_rect.bottom() - pad_b).max(inner_top);
+    let inner_rect = Rect::from_min_max(pos2(inner_left, inner_top), pos2(inner_right, inner_bottom));
+    let inner_h = inner_rect.height();
 
     let key_gap = OSK_KEY_GAP_CSS * s;
-    let key_h = OSK_KEY_HEIGHT_CSS * s;
-    let row_pitch = if mode == SteamOskPanelMode::Emoji { OSK_KEY_HEIGHT_CSS + OSK_KEY_GAP_CSS } else { OSK_ROW_PITCH_CSS } * s;
+    let key_h = OSK_KEY_HEIGHT_CSS * s * fit_y;
+    let row_pitch = if mode == SteamOskPanelMode::Emoji { OSK_KEY_HEIGHT_CSS + OSK_KEY_GAP_CSS } else { OSK_ROW_PITCH_CSS } * s * fit_y;
 
     let (candidate_bar, rows_top) = match mode {
         SteamOskPanelMode::WithCandidateBar => {
-            let bar_h = (OSK_CANDIDATE_BAR_HEIGHT_CSS * s).min(inner_h);
-            let bar = Rect::from_min_size(inner_rect.min, vec2(inner_w, bar_h));
+            let bar_h = (OSK_CANDIDATE_BAR_HEIGHT_CSS * s * fit_y).min(inner_h);
+            let bar = Rect::from_min_max(
+                inner_rect.min,
+                pos2(inner_rect.right(), (inner_rect.top() + bar_h).min(inner_rect.bottom())),
+            );
             (Some(bar), bar.bottom())
         }
         SteamOskPanelMode::Standard | SteamOskPanelMode::Emoji => (None, inner_rect.top()),
     };
 
-    let cap_inset_l = 0.0;
-    let cap_inset_r = 0.0 * s;
-    let cap_inset_t = if mode == SteamOskPanelMode::Emoji { 0.0 } else { (OSK_FIRST_FACE_TOP_CSS - OSK_SHELL_PAD_TOP_CSS) * s };
-    let cap_w = (inner_w - cap_inset_l - cap_inset_r).max(0.0);
+    let cap_inset_t = if mode == SteamOskPanelMode::Emoji { 0.0 } else { (OSK_FIRST_FACE_TOP_CSS - OSK_SHELL_PAD_TOP_CSS) * s * fit_y };
     let rows = std::array::from_fn(|i| {
-        let y = rows_top + i as f32 * row_pitch + cap_inset_t;
+        let y = (rows_top + i as f32 * row_pitch + cap_inset_t).min(inner_rect.bottom());
         let max_y = (y + key_h).min(inner_rect.bottom());
         Rect::from_min_max(
-            pos2(inner_rect.left() + cap_inset_l, y.min(max_y)),
-            pos2(inner_rect.left() + cap_inset_l + cap_w, max_y),
+            pos2(inner_rect.left(), y.min(max_y)),
+            pos2(inner_rect.right(), max_y),
         )
     });
 
@@ -204,7 +223,7 @@ pub(crate) fn paint_steam_osk_shell(p: &Painter, screen: Rect, layout: &SteamOsk
         return;
     }
     paint_osk_wash(p, screen, layout.shell_rect, layout.scale, false, |_, _, _, _| {});
-    let clip = layout.shell_rect.intersect(p.clip_rect());
+    let clip = layout.shell_rect.intersect(screen).intersect(p.clip_rect());
     if clip.is_positive() {
         let radius = CornerRadius::same(OSK_KEY_RADIUS_CSS.max(0.0) as u8);
         p.with_clip_rect(clip)
@@ -405,5 +424,54 @@ mod tests {
             &s.shape,
             Shape::Rect(r) if r.rect == std_lay.shell_rect && r.fill == OSK_SHELL_BG && r.corner_radius == CornerRadius::ZERO
         )));
+    }
+
+    #[test]
+    fn w52_m28o_osk_shell_and_rows_stay_within_moved_high_scale_screen_without_collapse() {
+        for origin in [pos2(0.0, 0.0), pos2(17.37, 11.23), pos2(143.65, 29.85)] {
+            for size in [vec2(640.1, 310.2), vec2(960.3, 540.1), vec2(1280.0, 720.0)] {
+                let screen = Rect::from_min_size(origin, size);
+                for scale in [1.25_f32, 1.42, 1.5, 2.0] {
+                    for mode in [SteamOskPanelMode::Standard, SteamOskPanelMode::WithCandidateBar] {
+                        for dock_top in [true, false] {
+                            let lay = layout_steam_osk_panel(screen, scale, mode, dock_top);
+                            assert!(screen.contains_rect(lay.outer_band));
+                            assert!(screen.contains_rect(lay.shell_rect));
+                            assert!(lay.shell_rect.contains_rect(lay.inner_rect) && lay.inner_rect.is_positive());
+                            if dock_top {
+                                assert_eq!(lay.shell_rect.top(), screen.top());
+                            } else {
+                                assert_eq!(lay.shell_rect.bottom(), screen.bottom());
+                            }
+                            if mode == SteamOskPanelMode::WithCandidateBar {
+                                let bar = lay.candidate_bar.expect("candidate bar");
+                                assert!(bar.is_positive() && lay.inner_rect.contains_rect(bar));
+                                assert!(bar.bottom() <= lay.rows[0].top() + 1e-4);
+                            } else {
+                                assert!(lay.candidate_bar.is_none());
+                            }
+                            for row in lay.rows {
+                                assert!(row.is_positive() && lay.inner_rect.contains_rect(row));
+                            }
+                            for pair in lay.rows.windows(2) {
+                                assert!(pair[0].bottom() <= pair[1].top() + 1e-4);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Painting a shell shifted past the right viewport edge must stay clipped to screen.
+        let screen = Rect::from_min_size(pos2(17.37, 11.23), vec2(640.0, 360.0));
+        let mut shifted = layout_steam_osk_panel(screen, 1.5, SteamOskPanelMode::WithCandidateBar, true);
+        shifted.shell_rect = shifted.shell_rect.translate(vec2(120.0, 0.0));
+        let ctx = Context::default();
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen.expand(200.0)), ..Default::default() }, |ui| {
+            paint_steam_osk_shell(ui.painter(), screen, &shifted);
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+        assert!(out.shapes.iter().all(|s| screen.contains_rect(s.clip_rect)));
     }
 }
