@@ -230,6 +230,42 @@ pub(super) fn clear(ctx: &Context) {
     }
 }
 
+/// Retire only this app's old decode generations, including an already
+/// queued upgrade. No file probing or other app eviction.
+pub(super) fn invalidate_app(ctx: &Context, app: model::AppId) {
+    let Some(cell) = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())) else { return; };
+    let mut removed = Vec::new();
+    if let Ok(mut cache) = cell.lock() {
+        let mut keep = VecDeque::new();
+        while let Some(entry) = cache.entries.pop_front() {
+            if entry.key.2 == app {
+                entry.working.store(false, std::sync::atomic::Ordering::Release);
+                if cache.foreground.as_ref().is_some_and(|(w,_)| w.ptr_eq(&Arc::downgrade(&entry.state))) {
+                    cache.foreground = None;
+                }
+                removed.push(entry);
+            } else {
+                keep.push_back(entry);
+            }
+        }
+        cache.entries = keep;
+        if cache.last_focus.as_ref().is_some_and(|k| k.2 == app) {
+            cache.last_focus = None;
+        }
+    }
+    drop(removed);
+}
+
+/// A retained texture handle is not proof the source is still current.
+/// Read only the bounded cache's exact current decoded version.
+pub(super) fn is_current_frame(ctx: &Context, app: model::AppId, uri: &str, texture: egui::TextureId) -> bool {
+    let Some(cell) = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())) else { return false; };
+    let Ok(cache) = cell.lock() else { return false; };
+    cache.entries.iter().any(|entry| entry.key.2 == app && entry.state.lock().ok().is_some_and(|state|
+        matches!(&*state, State::Ready(Some(asset)) if asset.uri == uri
+            && asset.gpu.as_ref().is_some_and(|(_, handle)| handle.id() == texture))))
+}
+
 pub(super) struct Frame {
     pub(super) uri: String,
     pub(super) handle: egui::TextureHandle,
@@ -311,7 +347,8 @@ fn frame_with_staged_decoder(
     })
 }
 
-type Version = (String, [u8; 32]);
+// URI + file-byte digest + whether this exact version needs a playback upgrade.
+type Version = (String, [u8; 32], bool);
 enum Load { New(Asset), Unchanged }
 
 #[cfg(test)]
@@ -354,7 +391,6 @@ fn frame_with_refresh_sample(
     let mut job: Option<Box<dyn FnOnce() + Send>> = None;
     let mut previous = None;
     let mut state = None;
-    let mut keep_poster_on_failed_upgrade = false;
     let mut playback_upgrade = false;
     let mut prior_version = None;
     if let Some(pos) = c.entries.iter().position(|e| e.key == key) {
@@ -380,11 +416,10 @@ fn frame_with_refresh_sample(
             c.entries.push_back(entry);
         } else {
             playback_upgrade = needs_upgrade;
-            keep_poster_on_failed_upgrade = needs_upgrade && valid;
-            if !needs_upgrade && let Ok(slot) = entry.state.lock()
+            if let Ok(slot) = entry.state.lock()
                 && let State::Ready(Some(a)) = &*slot
             {
-                prior_version = Some((a.uri.clone(), a.source_digest));
+                prior_version = Some((a.uri.clone(), a.source_digest, needs_upgrade));
             }
             previous = Some(entry);
         }
@@ -458,6 +493,7 @@ fn frame_with_refresh_sample(
             let poster = |asset: Asset| {
                 let published = weak.upgrade().is_some_and(|cell| {
                     let Ok(mut slot) = cell.lock() else { return false };
+                    if !live() { return false; }
                     // Only the identical version may keep its currently drawn
                     // sample. A replaced same-path file presents its new first
                     // frame without waiting for the entire tail or mutating
@@ -478,10 +514,9 @@ fn frame_with_refresh_sample(
                 let change = match load(&key, animate, &live, &poster, prior_version.as_ref()) {
                     Some(Load::Unchanged) => None,
                     Some(Load::New(asset)) => Some(Some(asset)),
-                    None if keep_poster_on_failed_upgrade => None,
                     None => Some(None),
                 };
-                if let Some(found) = change
+                if live() && let Some(found) = change
                     && let Some(cell) = weak.upgrade()
                 {
                     // Drop a displaced clip/texture outside the shared lock.
@@ -489,7 +524,7 @@ fn frame_with_refresh_sample(
                         .lock()
                         .ok()
                         .and_then(|mut slot| {
-                            if found.is_none() && matches!(&*slot, State::Ready(None)) { None }
+                            if !live() || (found.is_none() && matches!(&*slot, State::Ready(None))) { None }
                             else { Some(replace_ready(&mut slot, found)) }
                         });
                     published = replaced.is_some();
@@ -658,7 +693,8 @@ fn read_version(
         let uri = reqwest::Url::from_file_path(&path).ok()?.to_string();
         let digest = std::cell::OnceCell::<[u8; 32]>::new();
         let source_digest = || *digest.get_or_init(|| Sha256::digest(&bytes).into());
-        if prior.is_some_and(|(name, digest)| name == &uri && digest == &source_digest()) {
+        let same_version = prior.is_some_and(|(name, digest, _)| name == &uri && digest == &source_digest());
+        if same_version && prior.is_some_and(|(_,_,upgrade)| !upgrade) {
             return Some(Load::Unchanged);
         }
         if let Some(clip) = decode_staged(&bytes, animated, live, &|clip| {
@@ -677,6 +713,12 @@ fn read_version(
                 phase: Phase::default(),
                 gpu: None,
             }));
+        }
+        // Only fresh proof of the same file bytes may keep a valid poster
+        // when the animation upgrade fails. Missing/replaced/vertical files
+        // must retire the old version, even inside the visible TTL.
+        if same_version && live() {
+            return Some(Load::Unchanged);
         }
     }
     None
@@ -1335,7 +1377,7 @@ mod tests {
                 move |_, play, live, _, prior| {
                     assert_eq!(play, mode.wants_animation(), "use current demand, not old playback");
                     let digest: [u8; 32] = Sha256::digest(bytes).into();
-                    if prior.is_some_and(|(_, old)| old == &digest) { return Some(Load::Unchanged); }
+                    if prior.is_some_and(|(_, old, _)| old == &digest) { return Some(Load::Unchanged); }
                     Some(Load::New(Asset { uri: "fixture:hero".into(), source_digest: digest,
                         clip: decode(bytes, play, live)?, phase: Phase::default(), gpu: None }))
                 },
@@ -1477,6 +1519,46 @@ mod tests {
     }
 
     #[test]
+    fn m29yg_lost_or_vertical_source_retires_upgrade_poster_and_app_invalidation_is_local() {
+        use std::cell::RefCell;
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        for vertical in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let grid = root.path().join("userdata/7/config/grid");
+            std::fs::create_dir_all(&grid).unwrap();
+            let path = grid.join("42_hero.png");
+            std::fs::write(&path, APNG).unwrap();
+            std::fs::write(grid.join("43_hero.png"), APNG).unwrap();
+            let ctx = Context::default();
+            let jobs = RefCell::new(Vec::<Box<dyn FnOnce() + Send>>::new());
+            let render = |app, paint| frame_with_refresh(&ctx, (root.path().to_owned(),7,app), paint,
+                [Some(42),Some(43)], &POOL, |job| jobs.borrow_mut().push(job),
+                |k, play, live, post, prior| read_version(&k.0,k.1,k.2,play,live,post,prior));
+            assert!(render(42,Paint::Still).is_err());
+            jobs.borrow_mut().pop().unwrap()();
+            let (uri, old) = render(42,Paint::Still).unwrap().unwrap();
+            assert!(render(43,Paint::Still).is_err());
+            jobs.borrow_mut().pop().unwrap()();
+            let (other_uri, other) = render(43,Paint::Still).unwrap().unwrap();
+            let follow = Paint::Follow { elapsed: 0.0, continuing: true, source: Some(old.id()) };
+            let (_, pending) = render(42,follow).unwrap().unwrap();
+            assert_eq!(pending.id(),old.id());
+            if vertical { image::RgbImage::new(2,8).save(&path).unwrap(); }
+            else { std::fs::remove_file(&path).unwrap(); }
+            jobs.borrow_mut().pop().unwrap()();
+            assert!(render(42,follow).unwrap().is_none());
+            assert!(!is_current_frame(&ctx,42,&uri,old.id()));
+            assert!(is_current_frame(&ctx,43,&other_uri,other.id()));
+            invalidate_app(&ctx,42);
+            assert!(render(42,Paint::Still).is_err());
+            invalidate_app(&ctx,42); // retire queued generation before its worker can publish
+            jobs.borrow_mut().pop().unwrap()();
+            assert!(!is_current_frame(&ctx,42,&uri,old.id()));
+            assert!(is_current_frame(&ctx,43,&other_uri,other.id()));
+        }
+    }
+
+    #[test]
     fn w10_qp03_failed_animation_upgrade_keeps_the_resident_poster() {
         use std::cell::RefCell;
         static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -1510,15 +1592,23 @@ mod tests {
         assert_eq!(poster.id(), waiting.id());
         assert!(work.borrow().is_none());
         drop(lock);
-        let fail = |_: &Key, _: bool, _: &dyn Fn() -> bool| None;
-        let (_, upgrading) = frame_with_decoder(&ctx, key(), 0.15, true, &POOL, spawn, fail)
-            .unwrap()
-            .unwrap();
+        // A decoder failure may keep only the exact same-byte source
+        // witnessed by the real read_version path. None means source lost.
+        let fail = |_: &Key, play: bool, _: &dyn Fn() -> bool, _: &dyn Fn(Asset), prior: Option<&Version>| {
+            assert!(play);
+            let (uri,digest,upgrade) = prior.expect("exact upgrade source witness");
+            assert_eq!(uri,"fixture:poster");
+            assert_eq!(*digest,<[u8;32]>::from(Sha256::digest(APNG)));
+            assert!(*upgrade);
+            Some(Load::Unchanged)
+        };
+        let mode = Paint::Follow { elapsed: 0.15, continuing: true, source: Some(poster.id()) };
+        let (_, upgrading) = frame_with_refresh(&ctx, key(), mode, [None;2], &POOL, spawn, fail)
+            .unwrap().unwrap();
         assert_eq!(poster.id(), upgrading.id());
         work.borrow_mut().take().unwrap()();
-        let (uri, after) = frame_with_decoder(&ctx, key(), 0.15, true, &POOL, spawn, fail)
-            .unwrap()
-            .unwrap();
+        let (uri, after) = frame_with_refresh(&ctx, key(), mode, [None;2], &POOL, spawn, fail)
+            .unwrap().unwrap();
         assert_eq!(uri, "fixture:poster");
         assert_eq!(poster.id(), after.id());
         assert!(work.borrow().is_none(), "failed upgrade must not retry each frame");
