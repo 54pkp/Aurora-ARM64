@@ -7094,11 +7094,20 @@ mod tests {
                 // Narrow/150% viewport that fits only 2 cards vertically reselects
                 // so both the newest screenshot and the settled replay receipt fit.
                 for ppp in [1.0_f32, 1.5_f32] {
-                    ctx.set_pixels_per_point(ppp);
+                    // Native monitor scale is a viewport property. A zoom
+                    // change would temporarily replace the incoming screen
+                    // rectangle with the previous viewport scaled by its ratio.
+                    let raw_frame = |screen: Rect| {
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                        let viewport = raw.viewports.entry(ViewportId::ROOT).or_default();
+                        viewport.native_pixels_per_point = Some(ppp);
+                        viewport.monitor_size = Some(screen.size());
+                        raw
+                    };
                     let narrow_two = Rect::from_min_size(Pos2::ZERO, egui::vec2(280.0, 230.0));
                     let mut picked_two = Vec::new();
                     let mut hit_two = None;
-                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow_two), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(raw_frame(narrow_two), |ui| {
                         let notices = select_native_notices_for_height(
                             ui, narrow_two, &toasts, now, true, &theme, true, 56.0,
                             ToastCorner::TopRight, None, None, true, false,
@@ -7110,6 +7119,8 @@ mod tests {
                         );
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert_eq!(out.pixels_per_point, ppp);
+                    assert_eq!(ctx.content_rect(), narrow_two);
                     assert_eq!(picked_two.len(), 2, "narrow viewport should reselect to 2 fitting cards");
                     assert!(picked_two.iter().any(|(k, _, u, _)| *k == Some(key) && *u == 14.5));
                     assert!(picked_two.iter().any(|(_, shot, u, _)| *shot && *u == 14.9));
@@ -7121,36 +7132,39 @@ mod tests {
                     // Single-card height cannot fit both: newest screenshot wins and
                     // no false replay hit is fabricated.
                     let narrow_one = Rect::from_min_size(Pos2::ZERO, egui::vec2(280.0, 140.0));
-                    let mut picked_one = 0usize;
+                    let mut picked_one = Vec::new();
                     let mut hit_one = None;
-                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow_one), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(raw_frame(narrow_one), |ui| {
                         let notices = select_native_notices_for_height(
                             ui, narrow_one, &toasts, now, true, &theme, true, 56.0,
                             ToastCorner::TopRight, None, None, true, false,
                         );
-                        picked_one = notices.len();
+                        picked_one = notices.iter().map(|(t, _)| (t.is_screenshot(), t.until)).collect();
                         hit_one = paint_ingame_toasts_scoped(
                             ui, narrow_one, &notices, &theme, true, 56.0,
                             ToastCorner::TopRight, None, None, true, false,
                         );
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
-                    assert_eq!(picked_one, 1);
+                    assert_eq!(picked_one, [(true, 14.9)]);
                     assert!(hit_one.is_none(), "unpainted replay must never produce a hit");
 
                     // Non-steam surface still denies replay activation even when visible.
+                    let mut non_steam_selected_replay = false;
                     let mut non_steam_hit = None;
-                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow_two), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(raw_frame(narrow_two), |ui| {
                         let notices = select_native_notices_for_height(
                             ui, narrow_two, &toasts, now, true, &theme, true, 56.0,
                             ToastCorner::TopRight, None, None, false, true,
                         );
+                        non_steam_selected_replay = notices.iter().any(|(t, _)| t.replay_feedback_key() == Some(key));
                         non_steam_hit = paint_ingame_toasts_scoped(
                             ui, narrow_two, &notices, &theme, true, 56.0,
                             ToastCorner::TopRight, None, None, false, true,
                         );
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert!(non_steam_selected_replay, "non-Steam frame must still exercise the replay receipt");
                     assert!(non_steam_hit.is_none());
                 }
 
