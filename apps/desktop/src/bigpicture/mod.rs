@@ -12387,7 +12387,7 @@ impl BigPicture {
                     // Typing on a real keyboard with OSK closed: Enter submits cleanly.
                     Press::A if typing && from_keys && chat && field_focused && !self.drafts.text.trim().is_empty() => {
                         if let Page::Chat(target) = page
-                            && chat_peer_send_allowed(&f.app.state, target)
+                            && chat_peer_send_allowed(&app.state, target)
                         {
                             self.drafts.request(target);
                             nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
