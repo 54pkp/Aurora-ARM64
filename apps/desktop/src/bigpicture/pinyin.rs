@@ -227,9 +227,8 @@ impl Default for Pinyin {
     }
 }
 
-// A single frame can consume a candidate before the target checks its
-// limit. Keep only its spelling and page on the stack, never the field text.
-#[cfg(any(test, target_os = "linux"))]
+// A rejected candidate or a temporary extra keyboard page may need to
+// restore the same live spelling. Never snapshot the committed field text.
 pub(super) struct Spelling {
     bytes: [u8; MAX_INPUT],
     len: usize,
@@ -237,7 +236,6 @@ pub(super) struct Spelling {
 }
 
 impl Pinyin {
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn spelling(&self) -> Option<Spelling> {
         if self.is_empty() {
             return None;
@@ -247,7 +245,6 @@ impl Pinyin {
         Some(Spelling { bytes, len: self.raw.len(), page: self.page })
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn restore(&mut self, spelling: Spelling) {
         let len = spelling.len.min(MAX_INPUT);
         self.raw.clear();
@@ -1051,7 +1048,6 @@ mod tests {
         assert!(!cloned.words.is_empty());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn spelling_snapshot_roundtrips_and_clamps_oversized_input() {
         let mut ime = compose("shi");

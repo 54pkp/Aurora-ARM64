@@ -7958,10 +7958,13 @@ fn show_with_geometry(
             false
     } else if help_active {
         help_nav = if matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
-            let group_entry=group_entry_scope.filter(|_|!input.help_back&&!input.block_activate
-                && input.dir.is_none()&&!manual_scroll).map(|entry|(entry,!input.press
-                && rows.ui.input(|i|!i.key_down(egui::Key::Enter)
-                    && !i.key_down(egui::Key::Space)&&!i.key_down(egui::Key::Escape))));
+            let group_entry=group_entry_scope.and_then(|entry| {
+                let gesture=!input.help_back&&!input.block_activate
+                    && input.dir.is_none()&&!manual_scroll;
+                let neutral=!input.press && rows.ui.input(|i|!i.key_down(egui::Key::Enter)
+                    && !i.key_down(egui::Key::Space)&&!i.key_down(egui::Key::Escape));
+                help_discussions::EntryPresentation::new(entry,gesture,neutral)
+            });
             draw_scoped_help_report(
                 &mut rows,
                 gap12,
@@ -18794,7 +18797,7 @@ fn draw_scoped_help_report(
     logged_in: bool,
     foreground: bool,
     pending_back: bool,
-    discussion_entry: Option<(help_discussions::EntryScope,bool)>,
+    discussion_entry: Option<help_discussions::EntryPresentation>,
 ) -> Option<HelpNav> {
     use help_report::Stage;
     let before = rows.active;
@@ -18836,7 +18839,11 @@ fn draw_scoped_help_report(
         Stage::Home => {
             copy = draw_link(rows, report, "help-report-copy");
             let start=rows.y;
-            let (accepted, full) = action(rows, "help-report-discussions", t!("Open discussions"), report.scope().is_some());
+            // Eligibility is the very same current native entry stamp that
+            // can reach present_entry. A local draft scope alone is not a
+            // discussion credential. Keep the row focusable while a
+            // controller move/scroll reveals it, but never arm that gesture.
+            let (accepted, full) = action(rows, "help-report-discussions", t!("Open discussions"), discussion_entry.is_some());
             let gap=style.map_or(20.0*rows.s,|s|s.px(30.0));
             let rect=Rect::from_min_max(pos2(rows.span.min,start),pos2(rows.span.max,rows.y-gap));
             let (pointer,released)=rows.ui.input(|i|(i.pointer.any_down()||i.pointer.any_pressed()
@@ -18844,8 +18851,15 @@ fn draw_scoped_help_report(
             let focused=rows.focus.current==Some(qa_id("help-report-discussions"));
             let live=rows.active&&full&&!(released&&!accepted);
             open_discussions=help_discussions::present_entry(rows.ui.ctx(),
-                discussion_entry.map(|(scope,_)|scope),live.then_some(rect),
-                focused,pointer,neutral&&discussion_entry.is_some_and(|(_,ready)|ready),accepted&&full);
+                discussion_entry.and_then(|entry|entry.scope_for_gesture()),live.then_some(rect),
+                focused,pointer,neutral&&discussion_entry.is_some_and(|entry|entry.is_neutral()),accepted&&full);
+            if discussion_entry.is_none() {
+                draw_qam_recording_note(rows, if logged_in { t!("Discussion unavailable") } else { t!("Sign in") });
+            } else if discussion_entry.is_some_and(|entry|!entry.online()) {
+                // Opening the local reader is still possible for this login.
+                // Its independent Load action retains the offline/read gates.
+                draw_qam_recording_note(rows, t!("You're offline"));
+            }
             if report.scope().is_some() {
                 draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
                 if action(rows, "help-report-open", t!("Edit local draft"), true).0 {
@@ -19019,6 +19033,69 @@ fn w37_qam_feedback_back_restores_the_control_that_opened_each_stage() {
     assert_eq!(state.focus.current, Some(HelpEntry::Report.id()));
     assert!(matches!(visit, HelpVisit::Root));
     assert_eq!(report.draft(), draft);
+}
+
+#[test]
+fn m26a_qam_open_discussions_paints_exact_credential_and_preserves_local_draft() {
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(900.0,1080.0));
+    let theme=Theme::daylight();
+    let owner=(7,2);
+    let visit=help_discussions::Visit {
+        owner:Some(owner),transport:1,drawer:3,visit:4,page:5,
+        viewport:egui::ViewportId::ROOT,online:false,
+    };
+    let scope=help_discussions::EntryScope {
+        visit,connection:1,wake:0,game:None,playing_revision:0,game_instance:0,
+        language:client::hub::big_picture_topics::Language::from_steam("english").unwrap(),
+    };
+    let id=qa_id("help-report-discussions");
+    let local=qa_id("help-report-open");
+    let copy=qa_id("help-report-copy");
+    for scale in [1.0,1.5] {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut state=SectionState::default();
+        let mut report=help_report::Flow::default();
+        report.observe(Some(help_report::Scope{account:owner.0,login:owner.1,drawer:3,visit:4}),true);
+        report.observe_discussions(Some(visit));
+        report.restore_draft("synthetic local draft".to_owned());
+        let paint=|state:&mut SectionState,report:&mut help_report::Flow,entry,press,enabled| {
+            state.focus.current=Some(id);
+            state.focus.by_pointer=false;
+            let mut nav=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+                let child=clipped_child(ui,screen,screen);
+                state.focus.begin(&child,None,press);
+                let mut rows=DrawerRows {
+                    ui:&child,theme:&theme,focus:&mut state.focus,clip:screen,
+                    span:Rangef::new(40.0,420.0),y:30.0,s:1.495*scale,
+                    active:true,place:Place::Page,open_style:true,
+                };
+                nav=draw_scoped_help_report(&mut rows,None,report,true,true,false,entry);
+                assert_eq!(rows.focus.exists(id),enabled);
+                assert!(rows.focus.exists(local) && rows.focus.exists(copy));
+                rows.focus.end(&[id,copy,local],copy);
+            });
+            assert!(!out.platform_output.commands.iter().any(|c|matches!(c,egui::OutputCommand::CopyText(_))));
+            out.textures_delta.clear();
+            assert_eq!(report.draft(),"synthetic local draft");
+            nav
+        };
+        // Valid local report scope alone must not expose the native entry.
+        assert_eq!(paint(&mut state,&mut report,None,false,false),None);
+        assert_eq!(paint(&mut state,&mut report,None,true,false),None);
+        let no_login=help_discussions::EntryScope {
+            visit:help_discussions::Visit{owner:Some((7,0)),..visit},..scope
+        };
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(no_login,true,true),true,false),None);
+        // Reveal while moving/scrolling: available row but not authority.
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(scope,false,true),true,true),None);
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(scope,true,false),true,true),None);
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(scope,true,true),false,true),None);
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(scope,true,false),true,true),Some(HelpNav::OpenDiscussions));
+        // Navigation only (no URL/clipboard/submit effect), including offline.
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(scope,true,false),true,true),None);
+    }
 }
 
 #[test]

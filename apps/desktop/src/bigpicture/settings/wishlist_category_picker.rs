@@ -16,6 +16,9 @@ fn opener() -> Id { Id::unique(("bp-set-row", NOTIFICATIONS, ROW_KEY)) }
 struct Scope {
     owner: model::SteamId,
     epoch: u64,
+    login: u64,
+    connection: Option<u64>,
+    generation: u64,
     page: u64,
     entered_at: u64,
     viewport: egui::ViewportId,
@@ -39,8 +42,15 @@ impl Scope {
             || state.phase != client::state::Phase::LoggedIn || state.launch_epoch == 0
         { return None; }
         let owner = crate::bigpicture::identity::viewer(state)?;
-        Some(Self { owner, epoch: state.launch_epoch, page: bp.page_focus_epoch,
-            entered_at: bp.page_since.to_bits(), viewport: ctx.viewport_id() })
+        let login = f.app.qam_identity_epochs().0;
+        let generation = super::security::personal_action_generation();
+        if login == 0 || generation == u64::MAX { return None; }
+        Some(Self {
+            owner, epoch: state.launch_epoch, login,
+            connection: state.store_preferences_connection(), generation,
+            page: bp.page_focus_epoch, entered_at: bp.page_since.to_bits(),
+            viewport: ctx.viewport_id(),
+        })
     }
     fn visit_matches(self, bp: &BigPicture, ctx: &egui::Context) -> bool {
         root(bp,ctx) && self.page == bp.page_focus_epoch
@@ -49,14 +59,15 @@ impl Scope {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Choice { Category(u64), DisableAll }
+enum Choice { Category(u64), DisableAll, Refresh }
 
 impl Choice {
     fn id(self, root: Id) -> Id { root.with(self) }
-    fn edit(self) -> WishlistCategoryEdit {
+    fn edit(self) -> Option<WishlistCategoryEdit> {
         match self {
-            Self::Category(id) => WishlistCategoryEdit::Flip(id),
-            Self::DisableAll => WishlistCategoryEdit::DisableAllOptedIn,
+            Self::Category(id) => Some(WishlistCategoryEdit::Flip(id)),
+            Self::DisableAll => Some(WishlistCategoryEdit::DisableAllOptedIn),
+            Self::Refresh => None,
         }
     }
 }
@@ -141,6 +152,11 @@ impl EntryGate {
     }
 }
 
+struct Recovery {
+    opened: u64,
+    surface: Surface,
+}
+
 pub(super) struct Picker {
     scope: Scope,
     opened: u64,
@@ -148,6 +164,7 @@ pub(super) struct Picker {
     watch: WishlistCategoryWatch,
     pending: Option<Receiver<WishlistCategoryResult>>,
     failed: bool,
+    recovery: Option<Recovery>,
     surface: Surface,
 }
 
@@ -188,7 +205,7 @@ pub(in crate::bigpicture::settings) fn append(rows: &mut Vec<Row>, bp: &BigPictu
         if watch.owner() != scope.owner || watch.login_epoch() != scope.epoch { return; }
         let scroll=bp.scroller("rows");
         let picker=Picker{scope,opened:frame,root_scroll:(scroll.pos,scroll.target),
-            watch,pending:None,failed:false,surface:Surface::default()};
+            watch,pending:None,failed:false,recovery:None,surface:Surface::default()};
         bp.settings.listed_dropdown.context=Some(ctx.clone());
         bp.settings.listed_dropdown.wishlist_categories=Some(picker);
         restore_listed_choice(bp,NOTIFICATIONS,opener());
@@ -269,8 +286,12 @@ fn message(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, text:&str) {
     let card=Rect::from_center_size(screen.center(),vec2(width,(g.size().y+32.0*s).min(screen.height())));
     let _=primitives::sp_modal_shell(ui,screen,card,1.0,None,s);
     ui.painter().with_clip_rect(card).galley(card.center()-g.size()*0.5,g,Color32::WHITE);
-    // Preserve only last confirmed numeric model/logical focus, never use
-    // it to paint stale labels/counts or to dispatch while the watch is busy.
+    suspend_list(surface,ui);
+}
+
+fn suspend_list(surface: &mut Surface, ui: &Ui) {
+    // Preserve only the last confirmed logical focus and scroll. A status
+    // or recovery paint offers neither stale private data nor a write witness.
     surface.readback.suspend();
     surface.focus.take_press();
     surface.focus.retire_drawer_pointer_for_repaint();
@@ -287,6 +308,8 @@ fn category_widget_info(row:RowModel,enabled:bool)->egui::WidgetInfo {
             egui::WidgetType::CheckBox,enabled,row.checked,t!("Wishlist category")),
         Choice::DisableAll=>egui::WidgetInfo::labeled(
             egui::WidgetType::Button,enabled,t!("Disable all category notifications")),
+        Choice::Refresh=>egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,enabled,t!("Refresh")),
     }
 }
 
@@ -339,6 +362,13 @@ fn row_columns(rect:Rect,pad:f32,check:f32,stacked:bool,count_width:f32)->RowCol
 // clipped columns, with a stacked count when the viewport is too narrow.
 fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u64, version:u64,
     items:Vec<RowModel>, name:impl Fn(u64)->Option<&'a str>, input:&SettingsDropdownFrame) -> Option<Choice> {
+    draw_rows(surface,ui,screen,scale,opened,version,items,name,input,
+        t!("Wishlist category notifications"),false)
+}
+
+fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u64, version:u64,
+    items:Vec<RowModel>, name:impl Fn(u64)->Option<&'a str>, input:&SettingsDropdownFrame,
+    title_text:&str, recovery:bool) -> Option<Choice> {
     let ctx=ui.ctx();
     let frame=ctx.cumulative_frame_nr();
     let fresh=frame>opened && surface.painted.is_some_and(|last|last.checked_add(1)==Some(frame))
@@ -349,9 +379,9 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     let width=(720.0*s).min(screen.width()*0.94);
     let pad=(12.0*s).min(width*0.05);
     let check=(24.0*s).min(width*0.12);
-    let title_limit=screen.height()*0.25;
+    let title_limit=screen.height()*if recovery {0.48} else {0.25};
     let title_lines=((title_limit-2.0*pad)/(font.size*1.22)).floor().max(1.0) as usize;
-    let title=visible_label(ui.painter(),t!("Wishlist category notifications"),font.clone(),
+    let title=visible_label(ui.painter(),title_text,font.clone(),
         Color32::WHITE,(width-2.0*pad).max(1.0),title_lines);
     let title_h=(title.size().y+2.0*pad).max(42.0*s).min(title_limit);
     let max_body=(screen.height()*0.92-title_h).max(1.0);
@@ -420,7 +450,8 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         surface.retire_contact(frame);
     }
     let actionable=allowed&&!scroll_motion&&!settling&&!mixed;
-    let root=opener().with(("wishlist-checklist",opened));
+    let root=if recovery { opener().with(("wishlist-read-again",opened)) }
+        else { opener().with(("wishlist-checklist",opened)) };
     let previous=surface.focus.current;
     // A suspended paint can return only to the exact ID still published in
     // this current Ready model. Otherwise use the existing safe category fallback.
@@ -485,6 +516,7 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
             let label=match row.choice {
                 Choice::Category(id)=>name(id).unwrap_or(""),
                 Choice::DisableAll=>t!("Disable all category notifications"),
+                Choice::Refresh=>t!("Refresh"),
             };
             let g=visible_label(&painter,label,font.clone(),ink,label_rect.width(),lines);
             painter.with_clip_rect(label_rect.intersect(visible)).galley(
@@ -549,6 +581,32 @@ fn confirmed_request(receipt:u64,receipt_current:bool,ready:Option<(u64,bool)>)-
     receipt_current&&ready==Some((receipt,true))
 }
 
+fn recovery_available(failed: bool, pending: bool, readout: &WishlistCategoryReadout) -> bool {
+    use client::WishlistCategoryError as Error;
+    use WishlistCategoryReadout::*;
+    if pending { return false; }
+    match readout {
+        Loading | Saving | Unavailable(Error::NotCurrent | Error::TooLarge) => false,
+        Ready(_) => failed,
+        // In particular an ambiguous save gets a new read, not another flip.
+        Unavailable(_) => true,
+    }
+}
+
+fn draw_recovery(picker: &mut Picker, ui: &Ui, body: Rect, scale: f32,
+    input: &SettingsDropdownFrame, label: &str) -> bool {
+    suspend_list(&mut picker.surface, ui);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mixed = picker.surface.mixed_frame == Some(frame);
+    let recovery = picker.recovery.get_or_insert_with(|| Recovery {
+        opened: frame, surface: Surface::default(),
+    });
+    if mixed { recovery.surface.mixed_frame = Some(frame); }
+    let rows = vec![RowModel { choice: Choice::Refresh, checked: false, count: 0 }];
+    draw_rows(&mut recovery.surface,ui,body,scale,recovery.opened,picker.watch.view_id(),
+        rows, |_| None, input, label, true) == Some(Choice::Refresh)
+}
+
 pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&SettingsDropdownFrame) {
     let ctx=ui.ctx();
     let Some(mut picker)=bp.settings.listed_dropdown.wishlist_categories.take() else {return;};
@@ -592,8 +650,32 @@ pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&
             Ok(Err(_))|Err(TryRecvError::Closed)=>{picker.pending=None;picker.failed=true;}
         }
     }
-    if picker.failed {
+    let may_refresh = recovery_available(picker.failed,picker.pending.is_some(),&readout);
+    if !may_refresh { picker.recovery=None; }
+    if may_refresh {
+        let label=if picker.failed { t!("Wishlist category change could not be confirmed.") }
+            else { t!("Wishlist categories are unavailable.") };
+        if draw_recovery(&mut picker,ui,body,f.s,input,label)
+            && Scope::current(bp,f,ctx)==Some(picker.scope) && picker.pending.is_none()
+            && !ctx.will_discard() && ctx.current_pass_index()==0
+        {
+            // This path never calls Set and holds no edit or stale snapshot.
+            // Retire the recovery button even on failed admission, so a
+            // repeated pass/contact cannot produce a second request.
+            picker.recovery=None;
+            if let Some(watch)=f.app.client.try_watch_wishlist_categories(&f.app.state)
+                && watch.owner()==picker.scope.owner && watch.login_epoch()==picker.scope.epoch
+            {
+                picker.watch=watch;
+                picker.failed=false;
+            }
+            ctx.request_repaint();
+        }
+    } else if picker.failed {
         message(&mut picker.surface,ui,body,f.s,t!("Wishlist category change could not be confirmed."));
+        if matches!(&readout,Loading|Saving) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
     } else if picker.pending.is_some() {
         message(&mut picker.surface,ui,body,f.s,t!("Saving…"));
         ctx.request_repaint_after(std::time::Duration::from_millis(80));
@@ -605,12 +687,13 @@ pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&
                     Some(items) if !items.is_empty()=>{
                         let choice=draw_list(&mut picker.surface,ui,body,f.s,picker.opened,snapshot.request_id(),
                             items,|id|rows.iter().find(|r|r.id()==id).map(|r|r.name_for_current_visual_ui()),input);
-                        if let Some(choice)=choice && Scope::current(bp,f,ctx)==Some(picker.scope)
+                        if let Some(edit)=choice.and_then(Choice::edit)
+                            && Scope::current(bp,f,ctx)==Some(picker.scope)
                             && snapshot.is_current(&f.app.state) && !ctx.will_discard()
                             && ctx.current_pass_index()==0
                         {
                             picker.pending=f.app.client.try_set_wishlist_category_notifications(
-                                &f.app.state,&picker.watch,&snapshot,choice.edit());
+                                &f.app.state,&picker.watch,&snapshot,edit);
                             if picker.pending.is_none(){picker.failed=true;}
                             ctx.request_repaint();
                         }
@@ -640,6 +723,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m26a_wishlist_failed_edit_can_only_read_again_after_a_fresh_paint() {
+        use client::WishlistCategoryError as Error;
+        use WishlistCategoryReadout::*;
+        for readout in [
+            Loading, Saving, Unavailable(Error::NotCurrent), Unavailable(Error::TooLarge),
+        ] {
+            assert!(!recovery_available(true,false,&readout));
+        }
+        for error in [Error::WriteUnconfirmed, Error::ReadbackMismatch, Error::TimedOut] {
+            assert!(recovery_available(true,false,&Unavailable(error)));
+            assert!(!recovery_available(true,true,&Unavailable(error)));
+        }
+        assert_eq!(Choice::Refresh.edit(),None);
+        let ctx=egui::Context::default();
+        let opened=ctx.cumulative_frame_nr();
+        let mut surface=Surface::default();
+        let mut tick=0.0;
+        let mut paint=|surface:&mut Surface,width:f32,presses:&[(Press,bool)]| {
+            tick+=1.0/60.0;
+            let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(width,360.0));
+            let (_,input)=input_batch(presses,false);
+            let mut picked=None;
+            let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
+                time:Some(tick),..Default::default()},|ui|{
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
+                picked=draw_rows(surface,ui,screen,1.5,opened,1,vec![RowModel {
+                    choice:Choice::Refresh,checked:false,count:0,
+                }], |_| None, &input, "The synthetic write could not be confirmed.", true);
+            });
+            out.textures_delta.clear();
+            picked
+        };
+        assert_eq!(paint(&mut surface,460.0,&[(Press::A,false)]),None);
+        assert_eq!(paint(&mut surface,420.0,&[(Press::A,false)]),None);
+        assert_eq!(paint(&mut surface,420.0,&[],),None);
+        assert_eq!(paint(&mut surface,420.0,&[(Press::A,true)]),None);
+        assert_eq!(paint(&mut surface,420.0,&[(Press::A,false)]),Some(Choice::Refresh));
+    }
+
+    #[test]
     fn w52_wish_category_picker_nine_ten_hidden_zero_and_exact_edit() {
         let nine=project_values((1..=9).map(|id|(id,0,id==7))).unwrap();
         assert_eq!(nine.len(),10); // 9 actual categories + separate disable-all action
@@ -649,8 +772,9 @@ mod tests {
         let ten=project_values((1..=10).map(|id|(id,if id==4{1}else{0},id==7))).unwrap();
         assert_eq!(ten.iter().map(|r|r.choice).collect::<Vec<_>>(),
             [Choice::DisableAll,Choice::Category(7),Choice::Category(4)]);
-        assert_eq!(Choice::Category(7).edit(),WishlistCategoryEdit::Flip(7));
-        assert_eq!(Choice::DisableAll.edit(),WishlistCategoryEdit::DisableAllOptedIn);
+        assert_eq!(Choice::Category(7).edit(),Some(WishlistCategoryEdit::Flip(7)));
+        assert_eq!(Choice::DisableAll.edit(),Some(WishlistCategoryEdit::DisableAllOptedIn));
+        assert_eq!(Choice::Refresh.edit(),None);
         assert!(project_values(std::iter::empty()).unwrap().is_empty());
         assert!(project_values((1..=10).map(|id|(id,0,false))).unwrap().is_empty());
         assert!(project_values([(3,4,false),(3,5,true)]).is_none());
@@ -679,7 +803,7 @@ mod tests {
         assert!(!confirmed_request(8,true,Some((8,false))));
         assert!(!confirmed_request(8,true,None)); // unconfirmed/error/stale watch never equals actual success
 
-        let scope=Scope{owner:42,epoch:5,page:7,entered_at:0,viewport:egui::ViewportId::ROOT};
+        let scope=Scope{owner:42,epoch:5,login:6,connection:Some(9),generation:3,page:7,entered_at:0,viewport:egui::ViewportId::ROOT};
         let first=EntryGate::observe(None,scope,1,false);
         assert!(!first.armed);
         let next=EntryGate::observe(Some(first),scope,2,true);
