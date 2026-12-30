@@ -2734,12 +2734,6 @@ fn steam_source_fingerprint(app: &SteamApp, folders: &FolderCheck) -> u64 {
     if let Some(history) = history {
         for g in history { (g.app_id, &g.name, g.playtime_minutes, g.playtime_2weeks, g.last_played).hash(&mut h); }
     }
-    for (id, rel) in &state.friends {
-        if *rel != model::Relationship::Friend { continue; }
-        id.hash(&mut h);
-        state.personas.get(id).map(|p| (p.steam_id, &p.name, std::mem::discriminant(&p.state),
-            p.game_app_id, &p.game_name, &p.avatar_hash, &p.rich_status, p.last_logoff)).hash(&mut h);
-    }
     state.launching.hash(&mut h);
     for id in &state.cloud_syncing { id.hash(&mut h); }
     for (id, p) in &state.moving { (id, (p.fraction() * 100.0) as u32).hash(&mut h); }
@@ -2784,6 +2778,14 @@ fn home_model_fingerprint(
     // Raw recommendation ranks can stay unchanged while Store evidence
     // resolves, expires or is invalidated by a platform selection change.
     store_recommendations.hash(&mut h);
+    // Home paints names, avatars and rich presence; a Library grid does not.
+    let state = &app.state;
+    for (id, rel) in &state.friends {
+        if *rel != model::Relationship::Friend { continue; }
+        id.hash(&mut h);
+        state.personas.get(id).map(|p| (p.steam_id, &p.name, std::mem::discriminant(&p.state),
+            p.game_app_id, &p.game_name, &p.avatar_hash, &p.rich_status, p.last_logoff)).hash(&mut h);
+    }
     hash_home_news(news, &mut h);
     pinned.hash(&mut h);
     activity.hash(&mut h);
@@ -7573,6 +7575,22 @@ fn w35_shortcut_history_cache_distinguishes_unknown_unrecorded_and_epoch() {
     assert_ne!(stamp(Some(&LastLaunch(7))),stamp(Some(&LastLaunch(9))));
 }
 
+// Explicit search sort and mixed-collection order can each consume these
+// ranks. Other sorts never read them, so presence cannot invalidate the grid.
+fn library_uses_playing_counts(mode: library_search::LibrarySortMode, explicit: Option<library_search::LibrarySortMode>) -> bool {
+    use library_search::LibrarySortMode::FriendsPlaying;
+    super::steam_ui::library::effective_sort(explicit.unwrap_or(mode)) == FriendsPlaying
+}
+
+#[test]
+fn w52_library_grid_depends_only_on_the_selected_friends_rank() {
+    use library_search::LibrarySortMode::{Title, FriendsPlaying};
+    assert!(!library_uses_playing_counts(Title, None));
+    assert!(library_uses_playing_counts(FriendsPlaying, None));
+    assert!(library_uses_playing_counts(Title, Some(FriendsPlaying)));
+    assert!(!library_uses_playing_counts(FriendsPlaying, Some(Title)));
+}
+
 fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryInputs, collect_languages: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -7616,7 +7634,9 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     }
     for row in &f.app.state.achievements { row.hash(&mut h); }
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
-    f.app.state.library_friend_playing_stamp().hash(&mut h);
+    if library_uses_playing_counts(inputs.steam_filter.sort_mode, inputs.explicit_search_sort) {
+        f.app.state.library_friend_playing_stamp().hash(&mut h);
+    }
     super::identity::viewer(&f.app.state).hash(&mut h);
     // The projected FilterScope carries these two generations; never
     // reuse an Arc from a retired visit. Drawer repaint alone changes neither.
@@ -8034,7 +8054,8 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
 
     // Aggregate the same current authenticated CM presence as the detail
     // cards once per view. No raw group-persona/phase-only or fabricated zero.
-    let friends_by_app = (!f.app.demo && !f.app.exiting)
+    let friends_by_app = (!f.app.demo && !f.app.exiting
+        && library_uses_playing_counts(steam_filter.sort_mode, explicit_search_sort))
         .then(|| f.app.state.library_friend_playing_counts()).flatten();
     let mut languages = BTreeSet::new();
     let mut raw_games = Vec::new();
