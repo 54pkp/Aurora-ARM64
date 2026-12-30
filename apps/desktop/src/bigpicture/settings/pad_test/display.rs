@@ -9,6 +9,14 @@ use egui::{Align2, Color32, CornerRadius, Id, Painter, Pos2, Rect, Sense, Stroke
 use i18n::t;
 use ui::{Theme, widgets as w};
 
+impl super::TestRequest {
+    /// Presentation and activation must use the very same captured instance.
+    /// Looking up the generation again at paint time could see its replacement.
+    pub(in crate::bigpicture::settings) fn wizard_row_presentation(&self) -> (Id, Option<u32>, &str, bool) {
+        (self.row_id, self.generation, self.pad.name.as_str(), self.pad.has_gyro)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GyroCalUi {
     pub(super) state: CalibrationState,
@@ -530,28 +538,25 @@ impl Canvas<'_> {
         }
     }
 
-    fn side_readings(&self, cx: f32, left: bool, readings: Side, c: PadCalibration) {
+    fn side_readings(&self, cx: f32, left: bool, readings: Side, guides: Option<PadCalibration>) {
         let t = self.t;
-        let (label, trigger, deadzone) = if left {
-            (t!("Left stick"), "LT", c.left_deadzone)
-        } else {
-            (t!("Right stick"), "RT", c.right_deadzone)
-        };
-        let deadzone = sanitize_calibration_fraction(deadzone);
-        let threshold = sanitize_calibration_fraction(c.trigger_threshold);
+        let (label, trigger) = if left { (t!("Left stick"), "LT") } else { (t!("Right stick"), "RT") };
+        let deadzone = guides.map(|c| sanitize_calibration_fraction(if left { c.left_deadzone } else { c.right_deadzone }));
         let [rz, cal] = readings.trigger;
         self.label_box(self.box_at(cx - 68.0, 156., 162., 46.), Align2::LEFT_CENTER, label, t.text, 23.);
-        self.label_box(
-            self.box_at(cx + 82.0, 156., 134., 46.),
-            Align2::RIGHT_CENTER,
-            &t!("Deadzone {pct}%", pct = (deadzone * 100.).round() as u32),
-            t.text_dim,
-            17.,
-        );
+        if let Some(deadzone) = deadzone {
+            self.label_box(
+                self.box_at(cx + 82.0, 156., 134., 46.),
+                Align2::RIGHT_CENTER,
+                &t!("Deadzone {pct}%", pct = (deadzone * 100.).round() as u32),
+                t.text_dim,
+                17.,
+            );
+        }
         let radius = 99. * self.s;
         let center = self.point(cx, 292.);
         self.p.circle_filled(center, radius, t.bg);
-        if deadzone > 0.0 {
+        if let Some(deadzone) = deadzone.filter(|v| *v > 0.0) {
             self.p.circle_filled(center, radius * deadzone, w::mix(t.bg, t.away, 0.32));
         }
         self.p.circle_stroke(center, radius, Stroke::new(1.6 * self.s, t.border));
@@ -601,20 +606,23 @@ impl Canvas<'_> {
                 t.accent,
             );
         }
-        let line = track.left() + threshold * track.width();
-        self.p.vline(
-            line,
-            track.top() - 4. * self.s..=track.bottom() + 4. * self.s,
-            Stroke::new(2.5 * self.s, t.away),
-        );
-        self.center(
-            cx,
-            575.,
-            306.,
-            &t!("Threshold {pct}%", pct = (threshold * 100.).round() as u32),
-            t.text_dim,
-            17.,
-        );
+        if let Some(c) = guides {
+            let threshold = sanitize_calibration_fraction(c.trigger_threshold);
+            let line = track.left() + threshold * track.width();
+            self.p.vline(
+                line,
+                track.top() - 4. * self.s..=track.bottom() + 4. * self.s,
+                Stroke::new(2.5 * self.s, t.away),
+            );
+            self.center(
+                cx,
+                575.,
+                306.,
+                &t!("Threshold {pct}%", pct = (threshold * 100.).round() as u32),
+                t.text_dim,
+                17.,
+            );
+        }
     }
 
     fn buttons(&self, view: &View) {
@@ -942,7 +950,7 @@ fn draw(
                     d.center(center, 156.0, 306.0, label, text_col, 23.0);
                     d.center(center, 362.0, 306.0, t!("Unavailable"), dim_col, 18.0);
                 } else {
-                    d.side_readings(center, left, side, c);
+                    d.side_readings(center, left, side, Some(c));
                 }
             }
             d.buttons(view);
@@ -950,8 +958,12 @@ fn draw(
         } else {
             // The rounded button/motion snapshot cannot prove an analog zero.
             let [left, right] = view.analog.unwrap_or_default();
-            d.side_readings(222., true, left, c);
-            d.side_readings(1058., false, right, c);
+            // The producer already calibrates these samples for the bound
+            // controller. The UI's global defaults are not a readback of that
+            // connection's applied profile, so don't draw them as its limits.
+            let guides = (!view.host.is_some_and(super::TestOrigin::pins_instance)).then_some(c);
+            d.side_readings(222., true, left, guides);
+            d.side_readings(1058., false, right, guides);
             d.buttons(view);
             d.motion(pad, live, &view.motion_reason, c);
         }
@@ -1544,6 +1556,27 @@ mod tests {
             probe_interval_ms: Some(600),
             receipt: ProbeReceipt::Unverified,
         };
+        let global = PadCalibration {
+            left_deadzone: 0.41, right_deadzone: 0.42, trigger_threshold: 0.43,
+            ..Default::default()
+        };
+        let unbound_guides = [
+            t!("Deadzone {pct}%", pct = 41_u32),
+            t!("Deadzone {pct}%", pct = 42_u32),
+            t!("Threshold {pct}%", pct = 43_u32),
+        ];
+        // Positive control: the existing non-wizard renderer still presents
+        // its global guides. The same fixtures show neither on a wizard visit.
+        let ctx = test_context();
+        let root_view = View { host: None, ..active.clone() };
+        let output = ctx.run_ui(RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.))),
+            ..Default::default()
+        }, |ui| {
+            draw_with_gyro(ui, &Theme::default(), 1., &selected, &root_view, global, false, false, None);
+        });
+        assert!(unbound_guides.iter().all(|expected| output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if &t.galley.job.text == expected))));
         let active_axes = format_stick_axes([0.81, -0.42]);
         let active_calibrated = format_stick_axes([0.64, -0.28]);
         let back = t!("Hold {button} to return", button = "B");
@@ -1563,7 +1596,7 @@ mod tests {
                     paddle_rect = Rect::from_center_size(at + vec2(487., 454.) * s, vec2(53., 44.) * s);
                     assert_eq!(
                         draw_with_gyro(ui, &Theme::default(), zoom, device, observed,
-                            PadCalibration::default(), leaving, false, Some(controls)),
+                            global, leaving, false, Some(controls)),
                         (false, false, false)
                     );
                 });
@@ -1573,6 +1606,7 @@ mod tests {
                 let text = |expected: &str| out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(t) if t.galley.job.text == expected));
                 assert!(text(expected_status));
+                assert!(unbound_guides.iter().all(|guide| !text(guide)));
                 assert!(text(if leaving { t!("Returning…") } else { &back }));
                 assert_eq!(text(&active_axes), has_paddle);
                 assert_eq!(text(&active_calibrated), has_paddle);

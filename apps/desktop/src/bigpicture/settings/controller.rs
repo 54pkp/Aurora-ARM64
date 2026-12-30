@@ -1776,9 +1776,49 @@ pub(super) fn current_controller_panel(bp: &BigPicture) -> Option<ControllerPane
     bp.settings.controller_calibration_parent.as_ref().map(|p| p.panel)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WizardTestRow {
+    id: Id,
+    generation: Option<u32>,
+    name: String,
+    has_gyro: bool,
+}
+
+#[derive(Clone)]
+struct WizardTestRows {
+    visit: controller_wizard::WizardVisit,
+    rows: Vec<WizardTestRow>,
+}
+
+fn reconcile_wizard_test_rows(
+    bp: &mut BigPicture, ctx: &Context, visit: controller_wizard::WizardVisit, rows: Vec<WizardTestRow>,
+) {
+    let key = Id::unique(("controller-wizard-test-rows", ctx.viewport_id()));
+    let previous = ctx.data_mut(|data| {
+        let old = data.get_temp::<WizardTestRows>(key);
+        data.insert_temp(key, WizardTestRows { visit, rows: rows.clone() });
+        old
+    });
+    let Some(old) = previous.filter(|old| old.visit == visit && old.rows != rows) else { return };
+
+    // A pointer started against the previous layout cannot activate the
+    // re-painted row. Pad focus, however, is independent of list order.
+    bp.focus.retire_drawer_pointer_for_repaint();
+    let focused = bp.focus.current.and_then(|id| old.rows.iter().find(|row| row.id == id));
+    if focused.is_some_and(|row| !rows.contains(row)) {
+        let refresh = controller_calibration_row_id("ctrl-refresh");
+        bp.focus.take_press();
+        bp.settings.pending_step = None;
+        bp.focus.redirect_direction(refresh);
+        bp.settings.last_focus = Some(refresh);
+        bp.settings.rows_paused = None;
+    }
+}
+
 pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, panel: ControllerPanel) -> Vec<Row> {
     use controller_wizard::Step;
     let mut out = Vec::new();
+    let tracks_test_rows = matches!(panel, ControllerPanel::Calibration(Step::LeftStick | Step::RightStick | Step::Gyro));
     match panel {
         ControllerPanel::Tests => {
             let has_selected = bp.settings.controller_calibration_parent.as_ref()
@@ -1908,6 +1948,16 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                 *row = Row::Info { label, value: t!("Input unavailable").into() };
             }
         }
+    }
+    if tracks_test_rows && let Some(visit) = controller_wizard::WizardVisit::capture(
+        current_controller_panel(bp), bp.page_focus_epoch, super::system::current_wake_epoch(), ctx.viewport_id(),
+    ) {
+        let rows = out.iter().filter_map(|row| {
+            let Row::Button { act: Act::TestController(request), .. } = row else { return None };
+            let (id, generation, name, has_gyro) = request.wizard_row_presentation();
+            Some(WizardTestRow { id, generation, name: name.to_owned(), has_gyro })
+        }).collect();
+        reconcile_wizard_test_rows(bp, ctx, visit, rows);
     }
     out.push(panel_button("ctrl-wizard-next", icons::CARET_RIGHT,
         if panel.next().is_some() { t!("Next") } else { t!("Finish") }, Act::ControllerPanelNext));
@@ -2285,6 +2335,32 @@ mod ui_w06_settings_controller {
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(&ctx);
         bp
+    }
+
+    #[test]
+    fn w52_wizard_device_focus_tracks_reorder_but_retires_same_id_reconnect() {
+        let ctx = Context::default();
+        let mut bp = fixture_page();
+        let panel = ControllerPanel::Calibration(controller_wizard::Step::RightStick);
+        let visit = controller_wizard::WizardVisit::capture(Some(panel), 1, 0, ctx.viewport_id()).unwrap();
+        let key = controller_calibration_row_id(&pad_details::controller_test_row_key(&fixture_pad("same-id")));
+        let other = controller_calibration_row_id(&pad_details::controller_test_row_key(&fixture_pad("other")));
+        let row = |id, generation| WizardTestRow { id, generation: Some(generation), name: "twin".into(), has_gyro: false };
+        bp.focus.current = Some(key);
+        reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![row(key, 7), row(other, 8)]);
+        reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![row(other, 8), row(key, 7)]);
+        assert_eq!(bp.focus.current, Some(key));
+        reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![row(other, 8), row(key, 9)]);
+        let refresh = controller_calibration_row_id("ctrl-refresh");
+        assert_eq!(bp.focus.current, Some(refresh));
+        assert_eq!(bp.settings.last_focus, Some(refresh));
+        // Even if the user explicitly picked the new generation, a later
+        // removal must not move that selection onto the remaining twin.
+        bp.focus.current = Some(key);
+        reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![row(other, 8)]);
+        assert_eq!(bp.focus.current, Some(refresh));
+        reconcile_wizard_test_rows(&mut bp, &ctx, visit, vec![row(key, 10), row(other, 8)]);
+        assert_eq!(bp.focus.current, Some(refresh));
     }
 
     #[test]
