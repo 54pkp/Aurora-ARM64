@@ -1941,6 +1941,7 @@ struct HeaderStatusIdentity {
     connection: Option<(SteamConnectionStatus, u64)>,
     voice: Option<HeaderVoiceTarget>,
     download: Option<CapsuleWorker>,
+    bell: Option<(model::SteamId, u64)>,
 }
 
 /// Header navigation uses the last frame's focus geometry. A press must not
@@ -2002,6 +2003,9 @@ impl HeaderStatusGate {
         }
         if self.identity.download != identity.download {
             self.retire(HeaderStatusAction::Download);
+        }
+        if self.identity.bell != identity.bell {
+            self.retire(HeaderStatusAction::Bell);
         }
         self.identity = identity;
         let new_frame = self.frame != Some(frame);
@@ -2090,8 +2094,28 @@ fn header_search_target(layout: &TopBarLayout, screen: Rect, clip: Rect) -> Opti
         .and_then(|_| visible_header_target(cell, container, screen.intersect(clip)))
 }
 
-fn header_notification_label(unread: usize) -> String {
-    format!("{} · {}: {unread}", t!("Notifications"), t!("Unread"))
+/// The inbox entry belongs to the current account, not to the unread count.
+/// A cached/absent inbox is still reachable; its own QAM controls retain
+/// their independent read/transport authorization. Never infer a count from
+/// chats, another login, or a missing snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeaderNotification {
+    scope: (model::SteamId, u64),
+    unread: Option<usize>,
+}
+
+fn header_notification(state: &client::State, demo: bool, concealed: bool) -> Option<HeaderNotification> {
+    if demo || concealed { return None; }
+    let owner = crate::offline_ui::session_owner(state)?;
+    Some(HeaderNotification {
+        scope: (owner, state.launch_epoch),
+        unread: state.notifications.as_ref().map(|_| state.notification_badge()),
+    })
+}
+
+fn header_notification_label(unread: Option<usize>) -> String {
+    unread.map_or_else(|| t!("Notifications").to_owned(),
+        |unread| format!("{} · {}: {unread}", t!("Notifications"), t!("Unread")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2641,11 +2665,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let interactive = ui.is_enabled() && ui.is_visible()
         && !bp.controller_view_chrome_active()
         && !matches!(initial_group, SteamHeaderGroup::OverlaySuppressed { .. });
-    let unread = f.app.state.notification_badge();
     // Scoped current-user data only: never show another scanned profile's VAC status,
     // a group-chat unread count as a DM, or somebody else's group voice presence.
     let owner = f.app.state.steam_id;
     let conceal_avatar = bp.pin_modal_open() || f.app.login.cancelling || f.app.login.signing_in.is_some();
+    let notifications = header_notification(&f.app.state, f.app.demo, conceal_avatar);
+    let unread = notifications.and_then(|n| n.unread).unwrap_or(0);
     let avatar_target = super::super::settings::account_avatar_snapshot(&f.app.state, f.app.demo, conceal_avatar)
         .map(|(target, _)| target);
     let avatar_owner = avatar_target.map(|(owner, _)| owner);
@@ -2669,7 +2694,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     #[cfg(not(all(target_os="linux", target_arch="aarch64")))]
     let settings_alert = false;
     let flags = Re5Indicators {controller: re5_controller_alert(ui.ctx(), f.app, bp.active), download: dl_summary.is_some(),
-        settings: settings_alert, support, bell: unread>0, chat:dm_sender.is_some(),
+        settings: settings_alert, support, bell: notifications.is_some(), chat:dm_sender.is_some(),
         recording: recording.is_visible(), party, bluetooth: bluetooth.is_visible(),
         battery:battery.visible(), avatar:signed_in};
     if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
@@ -2803,15 +2828,22 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let connection_transport = f.app.state.launch_epoch;
     let avatar_replaced = contacts.identity.avatar != avatar_target || contacts.scope.is_some_and(|(_, old_owner, old_epoch)|
         (old_owner, old_epoch) != (owner, connection_transport));
+    let bell_scope = notifications.map(|n| n.scope);
+    let bell_replaced = contacts.identity.bell != bell_scope;
     let connection_key=targets[Status::Connection as usize].map(|_|(steam_status,f.app.qam_identity_epochs().0));
     let (connection_changed, voice_changed) = contacts.show_with_identity(
         ui.ctx().cumulative_frame_nr(), (visit, owner, connection_transport), targets, pressed_at,
         HeaderStatusIdentity {
             avatar: avatar_target, connection: connection_key, voice: voice_key,
             download: link.map(|(_, worker, _)| worker),
+            bell: bell_scope,
         },
     );
     retire_header_status_confirm(&mut bp.focus, &contacts);
+    if bp.focus.current == Some(top_bell_id()) && (bell_replaced || bell_scope.is_none()) {
+        bp.focus.current = None;
+        ui.memory_mut(|m| m.surrender_focus(top_bell_id()));
+    }
     if bp.focus.current == Some(top_avatar_id()) && (avatar_replaced || avatar_owner.is_none()) {
         bp.focus.current = None;
         ui.memory_mut(|m| m.surrender_focus(top_avatar_id()));
@@ -2952,7 +2984,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         if register_right && let Some(rect) = contacts.visible(Status::Bell) {
             let hit = header_status_hit(&mut bp.focus, ui, Status::Bell, rect, clip, &contacts, pointer_at);
             if let Some(response) = &hit.response {
-                let label = header_notification_label(unread);
+                let label = header_notification_label(notifications.and_then(|n| n.unread));
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.as_str()));
                 if contacts.stable(Status::Bell) {
                     let _ = response.clone().on_hover_text(label);
@@ -7937,6 +7969,7 @@ mod tests {
                     target: CallTarget::Friend(8),
                 })),
                 download: Some(CapsuleWorker { owner: 7, app: 42, job: 1 }),
+                bell: Some((7, 1)),
             };
             let mut gate = HeaderStatusGate::default();
             let mut focus = Focus::default();
@@ -8033,6 +8066,116 @@ mod tests {
     }
 
     #[test]
+    fn m26u_header_notification_entry_survives_zero_absent_offline_and_relogin() {
+        let mut state = client::State::default();
+        assert_eq!(header_notification(&state, false, false), None);
+        let owner = 7;
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner, epoch: 11 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let empty = header_notification(&state, false, false).unwrap();
+        assert_eq!(empty.scope, (owner, 11));
+        assert_eq!(empty.unread, None);
+        assert_eq!(header_notification_label(empty.unread), t!("Notifications"));
+        let token = std::sync::Arc::new(());
+        let snapshot = |refresh, unread| client::Event::NotificationSnapshot {
+            owner, login_epoch: 11, refresh, ticket: std::sync::Arc::downgrade(&token),
+            data: model::Notifications { unread, ..Default::default() },
+        };
+        state.apply(&snapshot(1, 0));
+        assert_eq!(header_notification(&state, false, false).unwrap().unread, Some(0));
+        state.apply(&snapshot(2, 3));
+        let observed = header_notification(&state, false, false).unwrap();
+        assert_eq!(observed.unread, Some(3));
+        assert_eq!(observed.scope, empty.scope);
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert!(!state.notification_live());
+        // A known cached observation is displayable but not permission to
+        // mark read or fetch. The local entry does not disappear offline.
+        assert_eq!(header_notification(&state, false, false), Some(observed));
+        assert_eq!(header_notification(&state, false, true), None);
+        assert_eq!(header_notification(&state, true, false), None);
+        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture2".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 8, epoch: 12 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&snapshot(3, 5)); // stale account; cannot restore the prior badge
+        let replaced = header_notification(&state, false, false).unwrap();
+        assert_eq!(replaced.scope, (8, 12));
+        assert_eq!(replaced.unread, None);
+        state.apply(&client::Event::Connecting);
+        assert_eq!(header_notification(&state, false, false), None);
+    }
+
+    #[test]
+    fn m26u_header_plain_bell_and_unread_dot_share_the_same_live_cell_and_gate() {
+        use HeaderStatusAction as A;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        for scale in [1.0, 1.5] {
+            for width in [720.0, 1353.5, 1920.0] {
+                let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(width, 761.5));
+                let flags = Re5Indicators {
+                    download: true, bell: true, battery: true, avatar: true, recording: true,
+                    bluetooth: true, party: true, ..Default::default()
+                };
+                let layout = re5_header_layout_with_text(screen, scale, Re5Left::Icon, flags,
+                    true, Some(180.0), Re5Activity { cloud_sync: true, recording_save: true,
+                        clock_ink_width: Some(120.0) },
+                    Re5TextSizing { factor: scale, battery_ink_width: Some(55.0), download_ink_width: None });
+                let bell = visible_header_target(layout.bell_rect, layout.bar_rect, screen).unwrap();
+                let live = layout.live.unwrap();
+                let cells = [Some(layout.search_rect), live.reason, layout.download_rect,
+                    live.cloud_sync, Some(bell), layout.recording_rect, live.recording_save,
+                    live.party, layout.bt_rect, Some(layout.wifi_rect), layout.battery_rect,
+                    Some(layout.clock_rect), live.avatar_hit].map(Option::unwrap);
+                for (i, cell) in cells.iter().enumerate() {
+                    assert!(cell.is_positive() && layout.bar_rect.contains_rect(*cell));
+                    assert!(cells.iter().skip(i + 1).all(|other| !cell.intersect(*other).is_positive()));
+                }
+                for unread in [0, 3, 0] {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let mut state = sample_top_state();
+                        state.unread_notifications = unread;
+                        state.download_summary = Some(HeaderDownload::Task { phase: CapsulePhase::Offline, progress: None });
+                        paint_top_bar_with_radio_and_full(ui.painter(), &layout, &state, Some(PageChrome::Home),
+                            None, HeaderWifi::Disconnected, false);
+                    });
+                    out.textures_delta.clear();
+                    assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Path(path)
+                        if path.closed && path.fill == SpPalette::HIGH_EMPHASIS
+                            && path.points.iter().all(|pt| bell.contains(*pt))
+                            && bell.contains_rect(entry.clip_rect))), "entry ink at zero and positive unread");
+                    assert_eq!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Circle(c)
+                        if c.fill == SpPalette::BLUE_8 && bell.contains(c.center) && bell.contains_rect(entry.clip_rect))), unread > 0);
+                }
+                let id = HeaderStatusIdentity { bell: Some((7, 11)), ..Default::default() };
+                let scope = (1, 7, 11);
+                let mut shown = [None; A::ALL.len()];
+                shown[A::Bell as usize] = Some(bell);
+                let mut gate = HeaderStatusGate::default();
+                gate.show_with_identity(1, scope, shown, None, id);
+                gate.show_with_identity(2, scope, shown, Some(bell.center()), id);
+                assert!(gate.accepts(A::Bell, true, Some(bell.center())));
+                // Badge-only refresh keeps the entry geometry/identity.
+                gate.show_with_identity(3, scope, shown, None, id);
+                assert!(gate.accepts(A::Bell, true, Some(bell.center())));
+                // Conceal/reopen in one frame cannot resurrect either the old
+                // pointer or controller confirmation, even at identical geometry.
+                gate.show_with_identity(3, scope, [None; A::ALL.len()], None, Default::default());
+                gate.show_with_identity(3, scope, shown, Some(bell.center()), id);
+                assert!(!gate.accepts(A::Bell, true, Some(bell.center())));
+                assert!(!gate.accepts(A::Bell, false, None));
+                gate.show_with_identity(4, scope, shown, None, id);
+                assert!(gate.accepts(A::Bell, false, None));
+                assert!(!gate.accepts(A::Bell, true, Some(bell.center())));
+                gate.show_with_identity(5, (1, 8, 12), shown, Some(bell.center()),
+                    HeaderStatusIdentity { bell: Some((8, 12)), ..Default::default() });
+                assert!(!gate.accepts(A::Bell, false, None));
+            }
+        }
+    }
+
+    #[test]
     fn w52_dense_header_paints_independent_status_lanes_with_long_clock() {
         use SteamConnectionStatus as S;
         for scale in [1.25, 1.5] {
@@ -8075,7 +8218,7 @@ mod tests {
                     true, 1.0, false, false));
                 assert!(live.reason.unwrap().contains_rect(
                     paint_steam_connection_reason(ui.painter(), &layout, &connect).unwrap()));
-                assert!(header_notification_label(state.unread_notifications).ends_with(": 3"));
+                assert!(header_notification_label(Some(state.unread_notifications)).ends_with(": 3"));
                 actual = Some(layout);
             });
             out.textures_delta.clear();
