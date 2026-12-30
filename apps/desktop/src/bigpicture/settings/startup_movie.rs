@@ -349,7 +349,7 @@ impl Catalog {
                     None
                 },
                 thumbnail: if unique {
-                    model::art::startup_movie_art_url(item.app_id, &item.image)
+                    crate::bigpicture::startup_movie::public_thumbnail(item)
                 } else {
                     None
                 },
