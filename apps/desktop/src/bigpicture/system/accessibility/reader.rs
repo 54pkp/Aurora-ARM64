@@ -19,6 +19,7 @@ const FOCUS_SETTLE: Duration = Duration::from_millis(75);
 // slow backend launch must not start speaking that same label much later.
 const MAX_HANDOFF_AGE: Duration = Duration::from_millis(500);
 const MISSING_BACKEND_REPROBE: Duration = Duration::from_secs(1);
+const DRAINED_OUTPUT_RETRY_COOLDOWN: Duration = Duration::from_secs(1);
 
 // The existing process-wide wake epoch is a second fence independent of
 // the retained ROOT frame. No power probe, extra thread or device access.
@@ -45,6 +46,25 @@ enum Work {
     Speech(Utterance),
     WaitUntil(Instant),
     Idle,
+}
+
+/// Internal classifications only: no process error or user label escapes.
+#[derive(Clone, Copy)]
+enum OutputReceipt {
+    Interrupted,
+    Success,
+    Failed,
+    NonZeroOrTimedOut,
+}
+
+impl OutputReceipt {
+    fn success(self) -> Option<bool> {
+        match self {
+            Self::Interrupted => None,
+            Self::Success => Some(true),
+            Self::Failed | Self::NonZeroOrTimedOut => Some(false),
+        }
+    }
 }
 
 struct Utterance {
@@ -85,6 +105,9 @@ struct Mailbox {
     // backend failure, not a permission to play another child over it.
     drain_uncertain: bool,
     failed: bool,
+    // Timing only. Never hold a failed utterance for retry; only a later
+    // retained public focus may submit new text.
+    drained_retry_at: Option<Instant>,
     settings_revision: u64,
     probe_pending: bool,
     unavailable_until: Option<Instant>,
@@ -108,6 +131,7 @@ impl Default for Mailbox {
             wake_epoch: live_wake_epoch(),
             drain_uncertain: false,
             failed: false,
+            drained_retry_at: None,
             settings_revision: 0,
             probe_pending: false,
             unavailable_until: None,
@@ -159,7 +183,13 @@ impl Mailbox {
         if self.observe_wake(live_wake_epoch()) {
             return SpeechAdmission::WakeOnly;
         }
-        let Some(timing) = self.clipped_offer.take().filter(|t| now < t.expires_at) else {
+        let clipped = self.clipped_offer.take();
+        // RecoverClipped is a pickup of a preceding offer, not the fresh
+        // visible target required to retry after a failed output.
+        if self.drained_retry_at.is_some() {
+            return SpeechAdmission::Unchanged;
+        }
+        let Some(timing) = clipped.filter(|t| now < t.expires_at) else {
             return SpeechAdmission::Unchanged;
         };
         let admitted = self.admit_current(text, now, language);
@@ -216,6 +246,7 @@ impl Mailbox {
         // let an old voice's failure suppress the new one indefinitely.
         // Identical frame publication still preserves the failure receipt.
         self.failed = self.drain_uncertain;
+        self.drained_retry_at = None;
         // Allow one worker start for a changed configuration, even if the
         // prior spawn failed while speech remained enabled.
         self.start_attempted = false;
@@ -242,8 +273,15 @@ impl Mailbox {
                 // successful independent reprobe.
                 self.revoke_if_live();
                 self.failed = true;
+                self.drained_retry_at = None;
             }
         }
+    }
+
+    fn accepts_public_focus(&self, supported: bool) -> bool {
+        // Keep publishing valid targets throughout the cooldown. Waiting to
+        // publish until the timer expires could re-offer a stationary row.
+        !self.settings.enabled || (supported && (!self.failed || self.drained_retry_at.is_some()))
     }
 
     fn reserve_worker_start(&mut self) -> bool {
@@ -258,6 +296,7 @@ impl Mailbox {
     fn worker_start_failed(&mut self) {
         self.worker_started = false;
         self.failed = self.settings.enabled;
+        self.drained_retry_at = None;
         self.revoke_if_live();
     }
 
@@ -305,6 +344,14 @@ impl Mailbox {
                 return SpeechAdmission::WakeOnly;
             }
             return SpeechAdmission::Unchanged;
+        }
+        if let Some(not_before) = self.drained_retry_at {
+            if now < not_before {
+                return self.wake_on_revoke();
+            }
+            // Reserve the quiet window at admission too: multiple focus
+            // changes cannot race the worker or each start a child.
+            self.drained_retry_at = Some(now + DRAINED_OUTPUT_RETRY_COOLDOWN);
         }
         // A short phrase may have finished before the next retained pass,
         // leaving both slots empty even though the user is still navigating.
@@ -382,13 +429,26 @@ impl Mailbox {
         now < job.expires_at && self.can_output(job.generation, live_language)
     }
 
+    #[cfg(test)]
     fn finish_output(&mut self, generation: u64, live_language: i18n::Lang, success: Option<bool>) {
         let accounted = if self.can_output(generation, live_language) { success } else { None };
         self.finish(generation, accounted);
     }
 
+    #[cfg(test)]
     fn finish_drained(&mut self, generation: u64, live_language: i18n::Lang,
         success: Option<bool>, drained: bool)
+    {
+        let receipt = match success {
+            None => OutputReceipt::Interrupted,
+            Some(true) => OutputReceipt::Success,
+            Some(false) => OutputReceipt::Failed,
+        };
+        self.finish_drained_at(generation, live_language, receipt, drained, Instant::now());
+    }
+
+    fn finish_drained_at(&mut self, generation: u64, live_language: i18n::Lang,
+        receipt: OutputReceipt, drained: bool, now: Instant)
     {
         if self.active != Some(generation) { return; }
         if !drained {
@@ -400,9 +460,19 @@ impl Mailbox {
             self.drain_uncertain = true;
             self.probe_pending = false;
             self.failed = true;
+            self.drained_retry_at = None;
             return;
         }
-        self.finish_output(generation, live_language, success);
+        let current = self.can_output(generation, live_language);
+        self.active = None;
+        self.active_unhanded = None;
+        if current {
+            if let Some(success) = receipt.success() {
+                self.failed = !success;
+                self.drained_retry_at = matches!(receipt, OutputReceipt::NonZeroOrTimedOut)
+                    .then_some(now + DRAINED_OUTPUT_RETRY_COOLDOWN);
+            }
+        }
     }
 
     fn take_speech(&mut self) -> Option<Utterance> {
@@ -427,6 +497,7 @@ impl Mailbox {
         }
     }
 
+    #[cfg(test)]
     fn finish(&mut self, generation: u64, success: Option<bool>) {
         if self.active != Some(generation) {
             return;
@@ -589,6 +660,11 @@ pub(crate) fn resume_boundary(boundary: ResumeBoundary) {
     if changed { engine.changed.notify_one(); }
 }
 
+/// Publishing eligible Settings labels is distinct from claiming speech.
+pub(crate) fn accepts_public_focus() -> bool {
+    engine().lock().accepts_public_focus(cfg!(all(target_os = "linux", not(test))))
+}
+
 /// This is an unavailable/error indication, not a claim that sound reached
 /// the speakers. Only a current utterance's successful exit clears an error.
 pub(crate) fn failed() -> bool {
@@ -731,7 +807,9 @@ mod linux {
                 }
                 Ready::Speech(job) => {
                     let (result, drained) = render(engine, &job);
-                    engine.lock().finish_drained(job.generation, i18n::language(), result, drained);
+                    engine.lock().finish_drained_at(
+                        job.generation, i18n::language(), result, drained, Instant::now(),
+                    );
                 }
             }
         }
@@ -811,24 +889,28 @@ mod linux {
         engine.lock().can_handoff_at(job, i18n::language(), Instant::now())
     }
 
-    fn render(engine: &Engine, job: &Utterance) -> (Option<bool>, bool) {
+    fn failed_if_live(engine: &Engine, job: &Utterance) -> OutputReceipt {
+        if handoff_allowed(engine, job) { OutputReceipt::Failed } else { OutputReceipt::Interrupted }
+    }
+
+    fn render(engine: &Engine, job: &Utterance) -> (OutputReceipt, bool) {
         if !handoff_allowed(engine, job) {
-            return (None, true); // no child was launched
+            return (OutputReceipt::Interrupted, true); // no child was launched
         }
         let mut active = match launch(engine, job) {
             Ok(Some(child)) => child,
-            Ok(None) => return (None, true), // canceled before any child existed
-            Err(_) => return (handoff_allowed(engine, job).then_some(false), true),
+            Ok(None) => return (OutputReceipt::Interrupted, true),
+            Err(_) => return (failed_if_live(engine, job), true),
         };
         let result = render_owned(engine, job, &mut active);
         let drained = active.stop_and_reap();
         (result, drained)
     }
 
-    fn render_owned(engine: &Engine, job: &Utterance, active: &mut OwnedChild) -> Option<bool> {
+    fn render_owned(engine: &Engine, job: &Utterance, active: &mut OwnedChild) -> OutputReceipt {
         let mut stdin = match active.child.stdin.take() {
             Some(pipe) => pipe,
-            None => return handoff_allowed(engine, job).then_some(false),
+            None => return failed_if_live(engine, job),
         };
         // A single short nonblocking write, smaller than Linux PIPE_BUF.
         // The lock only covers the bounded handoff and ticket check, never
@@ -839,15 +921,15 @@ mod linux {
             let flags = libc::fcntl(fd, libc::F_GETFL);
             flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
         } {
-            return handoff_allowed(engine, job).then_some(false);
+            return failed_if_live(engine, job);
         }
         {
             let mut state = engine.lock();
             if !state.can_handoff_at(job, i18n::language(), Instant::now()) {
-                return None;
+                return OutputReceipt::Interrupted;
             }
             if !matches!(stdin.write(job.text.as_bytes()), Ok(n) if n == job.text.len()) {
-                return Some(false);
+                return OutputReceipt::Failed;
             }
             // EOF is part of the short handoff. Do not let a revocation
             // slip between this check/write and committing the input.
@@ -859,17 +941,18 @@ mod linux {
         let deadline = Instant::now() + MAX_SPEECH;
         loop {
             if !engine.lock().can_output(job.generation, i18n::language()) {
-                return None; // render must prove reaped before another utterance.
+                return OutputReceipt::Interrupted; // render still has to prove reap.
             }
             match active.try_wait() {
-                Ok(Some(status)) => return Some(status.success()),
-                Err(_) => return Some(false),
-                Ok(None) if Instant::now() >= deadline => return Some(false),
+                Ok(Some(status)) if status.success() => return OutputReceipt::Success,
+                Ok(Some(_)) => return OutputReceipt::NonZeroOrTimedOut,
+                Err(_) => return OutputReceipt::Failed,
+                Ok(None) if Instant::now() >= deadline => return OutputReceipt::NonZeroOrTimedOut,
                 Ok(None) => {}
             }
             let state = engine.lock();
             if !state.can_output(job.generation, i18n::language()) {
-                return None;
+                return OutputReceipt::Interrupted;
             }
             // Notifications wake immediately for replacement/revocation;
             // bounded polling only while the one owned child is active.
@@ -1405,6 +1488,99 @@ mod tests {
         assert_eq!(state.admit("Public fresh after probe", retry, en), SpeechAdmission::Claimed);
         let fresh = ready(&mut state, retry, en);
         assert_eq!(fresh.text, "Public fresh after probe");
+    }
+
+    #[test]
+    fn m29yr_reader_drained_output_retry_needs_fresh_visible_offer() {
+        use OutputReceipt::{Failed, NonZeroOrTimedOut, Success};
+        use SpeechAdmission::{Claimed, Unchanged};
+
+        let lang = i18n::Lang::French;
+        let now = Instant::now();
+        let cd = DRAINED_OUTPUT_RETRY_COOLDOWN;
+        let mut state = Mailbox::default();
+        let mut sink = FakeOutput::default();
+        state.configure_at(on(), lang, now);
+        accept_probe(&mut state, now, lang);
+
+        assert_eq!(state.admit("Première commande", now, lang), Claimed);
+        let old = ready(&mut state, now, lang);
+        assert!(sink.handoff(&state, &old, lang));
+        state.finish_drained_at(old.generation, lang, NonZeroOrTimedOut, true, now);
+        assert!(state.failed && state.accepts_public_focus(true));
+        assert!(!state.accepts_public_focus(false));
+        assert!(!state.configure_at(on(), lang, now));
+        assert_eq!(state.admit("Avant le délai", now + cd / 2, lang), Unchanged);
+        assert_eq!(state.recover_clipped("Ancienne commande", now + cd, lang), Unchanged);
+        assert!(matches!(state.next_work(now + cd, lang), Work::Idle));
+        assert!(state.failed, "a cooldown is not a successful render");
+
+        assert_eq!(state.admit("Deuxième commande", now + cd, lang), Claimed);
+        let retry = ready(&mut state, now + cd, lang);
+        assert!(sink.handoff(&state, &retry, lang));
+        let failed_again = now + cd + FOCUS_SETTLE;
+        state.finish_drained_at(retry.generation, lang, NonZeroOrTimedOut, true, failed_again);
+        assert_eq!(state.admit("Trop tôt", now + cd * 2, lang), Unchanged);
+        assert!(matches!(state.next_work(failed_again + cd, lang), Work::Idle));
+        assert_eq!(state.admit("Nouvelle commande", failed_again + cd, lang), Claimed);
+        let fresh = ready(&mut state, failed_again + cd, lang);
+        assert!(sink.handoff(&state, &fresh, lang));
+        state.finish_drained_at(fresh.generation, lang, Success, true, failed_again + cd);
+        assert!(!state.failed && state.drained_retry_at.is_none());
+        assert_eq!(sink.0, [
+            ("Première commande".to_owned(), lang),
+            ("Deuxième commande".to_owned(), lang),
+            ("Nouvelle commande".to_owned(), lang),
+        ]);
+
+        for (receipt, verified_reaped) in [(Failed, true), (NonZeroOrTimedOut, false)] {
+            let mut state = Mailbox::default();
+            state.configure_at(on(), lang, now);
+            accept_probe(&mut state, now, lang);
+            assert_eq!(state.admit("Commande publique", now, lang), Claimed);
+            let job = ready(&mut state, now, lang);
+            state.finish_drained_at(job.generation, lang, receipt, verified_reaped, now);
+            assert!(state.failed && state.drained_retry_at.is_none());
+            assert!(!state.accepts_public_focus(true));
+            if !verified_reaped {
+                assert_eq!(state.admit("Pas de reprise", now + cd, lang), Unchanged);
+                assert!(matches!(state.next_work(now + cd, lang), Work::Idle));
+            }
+        }
+    }
+
+    #[test]
+    fn m29yr_reader_settings_keeps_same_focus_silent_and_revokes_stale_retry() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let mut state = Mailbox::default();
+        let mut sink = FakeOutput::default();
+        let lang = i18n::Lang::SimplifiedChinese;
+        let now = Instant::now();
+        let late = now + DRAINED_OUTPUT_RETRY_COOLDOWN;
+        let scope = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
+        state.configure_at(on(), lang, now);
+        accept_probe(&mut state, now, lang);
+        ctx.set_zoom_factor(1.25);
+        retained_focus(&ctx, &mut textures, &mut state, now, Some((scope, "volume", "朗读器音量 75%")));
+        let old = ready(&mut state, now, lang);
+        assert!(sink.handoff(&state, &old, lang));
+        state.finish_drained_at(old.generation, lang, OutputReceipt::NonZeroOrTimedOut, true, now);
+        assert!(state.accepts_public_focus(true));
+
+        // Settings keeps publishing the valid row through the cooldown. A
+        // repaint of that very row must not consume the retry at its deadline.
+        retained_focus(&ctx, &mut textures, &mut state, late, Some((scope, "volume", "朗读器音量 75%")));
+        assert!(matches!(state.next_work(late, lang), Work::Idle));
+        retained_focus(&ctx, &mut textures, &mut state, late, Some((scope, "rate", "朗读器语速 50%")));
+        let fresh = ready(&mut state, late, lang);
+        retained_focus(&ctx, &mut textures, &mut state, late, None); // owner/cover revoked
+        assert!(!sink.handoff(&state, &fresh, lang));
+        state.finish_drained_at(fresh.generation, lang, OutputReceipt::NonZeroOrTimedOut, true, late);
+        state.resume_boundary(ResumeBoundary::Suspend);
+        state.resume_boundary(ResumeBoundary::Resume);
+        assert!(matches!(state.next_work(late + DRAINED_OUTPUT_RETRY_COOLDOWN, lang), Work::Idle));
+        assert_eq!(sink.0, [("朗读器音量 75%".to_owned(), lang)]);
     }
 
     #[test]
