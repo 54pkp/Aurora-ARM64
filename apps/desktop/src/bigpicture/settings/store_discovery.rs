@@ -73,7 +73,7 @@ impl Scope {
             .then_some(Self {
                 owner:crate::offline_ui::session_owner(state),epoch:state.launch_epoch,
                 login:f.app.qam_identity_epochs().0,
-                connection:state.connection_attempt,generation,visit:bp.page_focus_epoch,
+                connection:state.store_preferences_connection(),generation,visit:bp.page_focus_epoch,
                 since:bp.page_since.to_bits(),online:state.online(),demo:f.app.demo,
             })
     }
@@ -87,7 +87,7 @@ impl Scope {
             && self.epoch != 0 && self.login != 0 && self.generation != u64::MAX
     }
     fn remote(self)->Option<model::SteamId>{
-        (self.authenticated() && self.online && self.connection.is_some_and(|n|n!=0))
+        (self.authenticated() && self.online && self.connection.is_some())
             .then_some(self.owner).flatten()
     }
     // Strict equality for every action and result stays unchanged.
@@ -150,6 +150,7 @@ struct Active {
     opener: Id, old_scroll: (f32,f32), values: Option<Values>, pending: Option<Pending>, notice: Notice,
     account_values: Option<client::StoreAccountPreferences>,
     account_pending: Option<AccountPending>,
+    account_refresh: client::state::StorePreferencesRefresh,
     account_editor: AccountEditor,
     editor_lease: Arc<()>,
     refresh_focus: RefreshFocus,
@@ -248,7 +249,22 @@ fn request_account(view: &mut Active, client: &client::Client) -> bool {
         reply: client::StoreAccountPreferencesReply::new(tx),
     });
     view.account_values = None; // a refresh never certifies the previous observation
-    view.account_pending = Some(AccountPending { _lease: lease, reply, deadline: Instant::now() + MAX_REQUEST });
+    let now = Instant::now();
+    view.account_pending = Some(AccountPending { _lease: lease, reply, deadline: now + MAX_REQUEST });
+    view.account_refresh.sent(now);
+    view.notice = Notice::Checking;
+    view.revision = view.revision.saturating_add(1);
+    view.ctx.request_repaint();
+    true
+}
+
+// Before polling any already-queued receipt, invalidate both displayed values
+// and the in-flight lease. A notification never supplies an account value.
+fn observe_account_preference_change(view: &mut Active, revision: u64, now: Instant) -> bool {
+    if !view.pane.account_readback() || view.scope.remote().is_none()
+        || !view.account_refresh.observe(revision, now) { return false; }
+    view.account_pending = None;
+    view.account_values = None;
     view.notice = Notice::Checking;
     view.revision = view.revision.saturating_add(1);
     view.ctx.request_repaint();
@@ -388,7 +404,8 @@ fn open(pane:Pane,scope:Scope,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context
     let mut view=Active{scope,pane,serial,revision:0,rendered_revision:0,viewport:ctx.viewport_id(),ctx:ctx.clone(),
         frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr(),opener,old_scroll,
         values:None,pending:None,notice:Notice::Idle,
-        account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
+        account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),
+        account_refresh:client::state::StorePreferencesRefresh::with_revision(f.app.state.store_preferences_revision),refresh_focus:RefreshFocus::default()};
     // Explicit Manage opens its exact kind. The two sources do not proxy
     // for each other (global account vs. per-queue).
     if pane.queue().is_some(){request(&mut view,&f.app.client,None);}
@@ -635,7 +652,7 @@ fn account_rows(view: &Active) -> Vec<Row> {
         view.account_values
     } else { None };
     let status = if view.scope.remote().is_none() { t!("This page needs a connection to Steam.") }
-        else if view.account_pending.is_some() { t!("Checking") }
+        else if view.account_pending.is_some() || view.account_refresh.deadline().is_some() { t!("Checking") }
         else if view.notice == Notice::Failed { t!("Unavailable") }
         else if account_known(view.pane, current_values) { t!("Ready") }
         else { t!("Unknown") };
@@ -845,10 +862,17 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
         active.frame=active.ctx.cumulative_frame_nr();active.pass=active.ctx.cumulative_pass_nr();
         poll(active);
         if active.pane.account_readback() {
+            let now = Instant::now();
+            observe_account_preference_change(active, f.app.state.store_preferences_revision, now);
             poll_account(active,Instant::now);
             let focused = crate::bigpicture::handoff::focused(&active.ctx);
-            if account_editor_readback_due(active, focused, Instant::now()) {
+            if account_editor_readback_due(active, focused, now) {
                 request_account(active,&f.app.client);
+            } else if focused && active.account_editor == AccountEditor::Idle {
+                if let Some(due) = active.account_refresh.deadline() {
+                    if now >= due { request_account(active,&f.app.client); }
+                    else { active.ctx.request_repaint_after(due.saturating_duration_since(now)); }
+                }
             }
         }
         let serial=active.serial;
@@ -943,7 +967,7 @@ mod tests {
                 frame:0,pass:0,opener:row_id(&scope.root_key(Pane::Platform)),old_scroll:(0.0,0.0),
                 values:None,pending:None,notice:Notice::Checking,account_values:None,
                 account_pending:Some(AccountPending{_lease:lease,reply:rx,deadline:now+MAX_REQUEST}),
-                account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
+                account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default()};
             assert!(tx.send(Ok(value)).is_ok());
             if cross_deadline {
                 let mut times=[now,now+MAX_REQUEST].into_iter();
@@ -990,7 +1014,7 @@ mod tests {
             values:None,pending:None,notice:Notice::Checking,
             account_values:Some(client::StoreAccountPreferences{platform_linux:Some(true),..Default::default()}),
             account_pending:Some(AccountPending{_lease:lease,reply,deadline:now+MAX_REQUEST}),
-            account_editor:AccountEditor::AwaitBlur { deadline: now + MAX_REQUEST },editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
+            account_editor:AccountEditor::AwaitBlur { deadline: now + MAX_REQUEST },editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default()};
         // Model the explicit copy action only; no actual clipboard or browser.
         let previous_editor=Arc::downgrade(&view.editor_lease);
         account_editor_clicked(&mut view,false,now);
@@ -1031,7 +1055,7 @@ mod tests {
                 scope:owner,pane:Pane::Discovery,serial:7,revision:0,rendered_revision:0,viewport:c.viewport_id(),ctx:c.clone(),
                 frame:c.cumulative_frame_nr(),pass:c.cumulative_pass_nr(),opener,
                 old_scroll:(32.0,49.0),values:None,pending:pending.take(),notice:Notice::Checking,
-                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default(),
+                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default(),
             }));
             let scroll=bp.scroller("rows");scroll.pos=0.0;scroll.target=0.0;
             bp.focus.current=Some(child);
@@ -1074,7 +1098,7 @@ mod tests {
                 opener:row_id(&scope.root_key(Pane::Discovery)),old_scroll:(0.0,0.0),
                 values:Some([Some(false);6]),notice:Notice::Checking,
                 pending:Some(Pending{_lease:lease,reply:receiver,change:Some((4,true)),deadline:now+MAX_REQUEST}),
-                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
+                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default()};
             if send_reply { assert!(reply.send(Ok(values)).is_ok()); }
             else {
                 // The receiver and weak lease stay alive while still in time.
@@ -1200,7 +1224,7 @@ mod tests {
                 opener,old_scroll:(42.0,47.0),values:None,pending:None,notice:Notice::Checking,
                 account_values:Some(client::StoreAccountPreferences{platform_linux:Some(true),..Default::default()}),
                 account_pending:pending.take(),account_editor:AccountEditor::Idle,
-                editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default(),
+                editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default(),
             }));
             bp.focus.current=Some(child);
             assert!(consume_back(&mut bp));
@@ -1231,7 +1255,7 @@ mod tests {
             opener:row_id(&scope.root_key(Pane::Platform)),old_scroll:(32.0,49.0),values:None,
             pending:None,notice:Notice::Checking,account_values:Some(known),
             account_pending:Some(AccountPending{_lease:lease,reply,deadline:now+MAX_REQUEST}),
-            account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
+            account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default()};
         assert!(tx.send(Ok(known)).is_ok());
         let rows=account_rows(&view);
         assert!(rows.iter().any(|r|matches!(r,Row::Info{label,value}
@@ -1252,8 +1276,36 @@ mod tests {
             opener: row_id(&scope.root_key(Pane::Exclusions)), old_scroll: (0.0, 0.0),
             values: None, pending: None, notice: Notice::Idle, account_values: None,
             account_pending: None, account_editor: AccountEditor::Idle,
-            editor_lease: Arc::new(()), refresh_focus: RefreshFocus::default(),
+            editor_lease: Arc::new(()), account_refresh: Default::default(), refresh_focus: RefreshFocus::default(),
         }
+    }
+
+    #[test]
+    fn m24_open_store_account_panel_invalidates_before_consuming_old_reply() {
+        let now = Instant::now();
+        let mut view = exclusion_fixture(exclusion_scope(), 7);
+        view.account_values = Some(client::StoreAccountPreferences {
+            excluded_tag_count: Some(2), ..Default::default()
+        });
+        let lease = Arc::new(());
+        let old = Arc::downgrade(&lease);
+        let (tx, reply) = oneshot::channel();
+        view.account_pending = Some(AccountPending {
+            _lease: lease, reply, deadline: now + MAX_REQUEST,
+        });
+        assert!(tx.send(Ok(client::StoreAccountPreferences {
+            excluded_tag_count: Some(3), ..Default::default()
+        })).is_ok()); // stale response was already waiting
+        assert!(observe_account_preference_change(&mut view, 1, now));
+        poll_account(&mut view, || now);
+        assert!(old.upgrade().is_none());
+        assert!(view.account_values.is_none() && view.account_pending.is_none());
+        let due = view.account_refresh.deadline().unwrap();
+        assert!(observe_account_preference_change(&mut view, 2, now + Duration::from_millis(1)));
+        assert_eq!(view.account_refresh.deadline(), Some(due));
+        assert!(!observe_account_preference_change(&mut view, 2, now));
+        let mut offline = exclusion_fixture(Scope { online:false, connection:None, ..exclusion_scope() }, 8);
+        assert!(!observe_account_preference_change(&mut offline, 3, now));
     }
 
     fn exclusion_scope() -> Scope {

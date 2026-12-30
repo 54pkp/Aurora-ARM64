@@ -7441,6 +7441,7 @@ struct Online {
     profile_events: login_events::LoginEvents,
     profile_read: Option<login_events::LoginEvents>,
     discovery_reads:crate::discovery::QueueReadLane,
+    store_preference_changes: store_preferences::ChangeFence,
     chat_policy_reads: crate::chat_policy::Lane,
     group_read_scope: group_read_scope::Lane,
     // Revoke even same-account family replies at the connection boundary.
@@ -10005,6 +10006,7 @@ async fn online(
         profile_events: login_events::LoginEvents::new(sink),
         profile_read: None,
         discovery_reads:Default::default(),
+        store_preference_changes: Default::default(),
         chat_policy_reads: Default::default(),
         group_read_scope: Default::default(),
         family_events: login_events::LoginEvents::new(sink),
@@ -13143,8 +13145,8 @@ async fn online(
                     }
                     // Same current transport lease as the existing Store queue
                     // reads, but never send a queue request or a write.
-                    store_preferences::submit(st.conn.clone(), st.discovery_reads.clone(), owner,
-                        request, reply);
+                    store_preferences::submit(st.conn.clone(), st.discovery_reads.clone(),
+                        st.store_preference_changes.clone(), owner, request, reply);
                 }
                 Some(Command::LoadPointsBalance) => {
                     let conn = conn.clone();
@@ -14897,6 +14899,14 @@ impl Online {
                     // Parental notifications only retire the current group
                     // reading observation. Never inspect the body or requery.
                     self.group_read_scope.changed();
+                } else if self.live_social() && self.account != "demo" && !self.account.is_empty()
+                    && !offline::is_ephemeral(self.me) && self.launch_epoch != 0
+                    && store_preferences::changed_hint(&p, self.me)
+                {
+                    let revision = self.store_preference_changes.changed();
+                    sink(Event::StoreAccountPreferencesChanged {
+                        owner: self.me, launch_epoch: self.launch_epoch, revision,
+                    });
                 } else if matches!(name.as_str(), "SteamNotificationClient.PreferencesUpdated#1" | "SteamNotificationClient.PreferencesUpdated") {
                     let scope = self.notification_preferences_scope();
                     self.notification_preferences.preferences_updated(&p, scope, &self.conn);

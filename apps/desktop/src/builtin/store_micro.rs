@@ -34,13 +34,8 @@ impl Scope {
         // The current catalogue epoch is the accepted LaunchEpoch fence,
         // not a requirement to have a populated catalogue. LoggedIn and
         // non-online Link clear it before the next authenticated epoch.
-        (state.online() && state.connection_attempt.is_none()
-            && state.launch_epoch != 0 && state.catalog_license_epoch == state.launch_epoch)
-            .then_some(Self {
-                owner,
-                epoch: state.launch_epoch,
-                connection: state.connection_attempt_floor,
-            })
+        Some(Self { owner, epoch: state.launch_epoch,
+            connection: state.store_preferences_connection()? })
     }
 }
 
@@ -59,6 +54,7 @@ pub(super) struct Preferences {
     observed: Option<(bool, Instant)>,
     tag_ids: Option<(Arc<[u32]>, Instant)>,
     next_read: Option<Instant>,
+    refresh: client::state::StorePreferencesRefresh,
     wanted: bool,
 }
 
@@ -68,6 +64,17 @@ impl Preferences {
             return false;
         }
         *self = Self { scope, ..Self::default() };
+        true
+    }
+
+    fn observe_change(&mut self, revision: u64, now: Instant) -> bool {
+        if self.scope.is_none() || !self.refresh.observe(revision, now) { return false; }
+        // Revoke evidence synchronously, even if a prior reply is already in
+        // the channel. Neither missing nor partial notifications grant a clip.
+        self.pending = None;
+        self.observed = None;
+        self.tag_ids = None;
+        self.next_read = None;
         true
     }
 
@@ -92,13 +99,15 @@ impl Preferences {
 
     fn read(&mut self, now: Instant) -> Option<client::Command> {
         let scope = self.scope?;
-        if !self.wanted || self.pending.is_some() || self.next_read.is_some_and(|next| next > now) {
+        if !self.wanted || self.pending.is_some() || self.next_read.is_some_and(|next| next > now)
+            || self.refresh.deadline().is_some_and(|due| due > now) {
             return None;
         }
         let lease = Arc::new(());
         let (tx, reply) = oneshot::channel();
         let request = Arc::downgrade(&lease);
         self.pending = Some(Pending { _lease: lease, reply, deadline: now + PREFERENCES_TIMEOUT });
+        self.refresh.sent(now);
         Some(client::Command::StoreAccountPreferences {
             owner: scope.owner,
             launch_epoch: scope.epoch,
@@ -169,9 +178,14 @@ impl Micro {
 impl Store {
     pub(super) fn sync_micro_scope(&mut self, state: &client::State) {
         if self.micro_preferences.sync(Scope::current(state)) {
+            self.micro_preferences.refresh = client::state::StorePreferencesRefresh::with_revision(state.store_preferences_revision);
             self.micro = Micro::default();
             // Same account plus a new transport is a different search lease.
             self.retire_native_search();
+        } else if self.micro_preferences.observe_change(state.store_preferences_revision, Instant::now()) {
+            self.micro.stop();
+            self.sync_native_search_account_tags(None);
+            self.egui.request_repaint();
         }
     }
 
@@ -214,7 +228,7 @@ impl Store {
         if std::mem::take(&mut preferences.wanted) {
             if let Some(pending) = &preferences.pending {
                 self.egui.request_repaint_after(PREFERENCES_POLL.min(pending.deadline.saturating_duration_since(now)));
-            } else if let Some(next) = preferences.next_read {
+            } else if let Some(next) = preferences.refresh.deadline().or(preferences.next_read) {
                 self.egui.request_repaint_after(next.saturating_duration_since(now));
             }
         }
@@ -505,6 +519,37 @@ mod preference_tests {
         state.apply(&Event::Link(Link::Online));
         store.sync_micro_scope(&state);
         assert_eq!(store.micro_preferences.scope, None);
+    }
+
+    #[test]
+    fn m24_micro_change_stops_cached_permission_and_rejects_queued_old_reply() {
+        let now = Instant::now();
+        let mut prefs = Preferences::default();
+        prefs.sync(Some(scope(21, 4, 1)));
+        prefs.wanted = true;
+        let _old_command = prefs.read(now).unwrap();
+        assert!(pending(&mut prefs, now).send(flag(Some(false))).is_ok());
+        assert!(prefs.poll(now));
+        assert!(prefs.allows(now));
+        prefs.tag_ids = Some((Arc::from([7]), now + PREFERENCES_AGE));
+        assert!(pending(&mut prefs, now).send(flag(Some(false))).is_ok());
+        assert!(prefs.observe_change(1, now));
+        assert!(!prefs.poll(now)); // the queued old allowing response has no receiver
+        assert!(!prefs.allows(now));
+        assert!(prefs.tag_ids(now).is_none());
+        assert!(prefs.read(now).is_none());
+        let due = prefs.refresh.deadline().unwrap();
+        assert!(prefs.observe_change(2, now + Duration::from_millis(1)));
+        assert_eq!(prefs.refresh.deadline(), Some(due));
+        assert!(prefs.read(due).is_some());
+        assert!(pending(&mut prefs, due).send(flag(None)).is_ok());
+        assert!(prefs.poll(due));
+        assert!(!prefs.allows(due)); // incomplete refresh is not a permission
+        assert!(prefs.observe_change(3, due + Duration::from_millis(1)));
+        let next = prefs.refresh.deadline().unwrap();
+        assert!(pending(&mut prefs, next).send(flag(Some(true))).is_ok());
+        assert!(prefs.poll(next));
+        assert!(!prefs.allows(next));
     }
 
     #[test]
