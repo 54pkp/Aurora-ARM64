@@ -1046,20 +1046,22 @@ fn paint_calibration_deep_section(
     )
 }
 
-fn current_layout_labels<'a>(model: &ControllerOverviewModel<'a>) -> (&'a str, &'a str) {
-    // A saved choice is not a successful source read. When there is no
-    // document or real set to present, surface the scoped reader's reason
-    // alongside navigation into the existing catalog. No enumeration or
-    // binding change is initiated by painting this row.
-    if model.can_edit
-        && let Some(quick) = model.quick.as_ref()
-        && quick.saved_layout.is_none()
-        && quick.action_sets.is_empty()
-        && let Some(reason) = quick.action_set_reason
-    {
-        return (reason, t!("Browse Layouts"));
+fn current_layout_recovery_reason(model: &ControllerOverviewModel<'_>) -> Option<&'static str> {
+    let quick = model.quick.as_ref()?;
+    // A saved choice is not a successful source read. Use the host's scoped
+    // reason only until it has a document or a real action set to present.
+    if model.can_edit && quick.saved_layout.is_none() && quick.action_sets.is_empty() {
+        quick.action_set_reason
+    } else {
+        None
     }
-    (t!("Current Layout"), model.layout_name)
+}
+
+fn current_layout_labels<'a>(model: &ControllerOverviewModel<'a>) -> (&'a str, &'a str) {
+    match current_layout_recovery_reason(model) {
+        Some(reason) => (reason, t!("Browse Layouts")),
+        None => (t!("Current Layout"), model.layout_name),
+    }
 }
 
 /// The card and its optional catalog cue are one focus / tap target, so
@@ -1067,7 +1069,7 @@ fn current_layout_labels<'a>(model: &ControllerOverviewModel<'a>) -> (&'a str, &
 fn current_layout_card(
     ui: &Ui, focus: &mut Focus, rect: Rect, catalog_cue: Option<Rect>,
     clip: Rect, model: &ControllerOverviewModel<'_>, s: f32,
-) -> bool {
+) -> (bool, bool) {
     let p = ui.painter().with_clip_rect(rect.intersect(clip));
     let target = catalog_cue.map_or(rect, |cue| rect.union(cue));
     let (caption, name) = current_layout_labels(model);
@@ -1084,7 +1086,7 @@ fn current_layout_card(
         else if model.can_edit || model.can_view { SpPalette::HIGH_EMPHASIS }
         else { SpPalette::GREYNEUTRAL_11 };
     let secondary = if focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_12 };
-    let arrow = overview_paint::paint_current_layout_labels_with_arrow(
+    let (arrow, caption_visible) = overview_paint::paint_current_layout_labels_with_arrow(
         &p, rect, s, caption, name, model.can_edit.then_some(icons::CARET_RIGHT),
         primary, secondary,
     );
@@ -1092,7 +1094,10 @@ fn current_layout_card(
         crate::shell::protect_visible_controller_top(ui.ctx(), crate::shell::ControllerNoticeTop::BrowseArrow,
             arrow.intersect(ui.clip_rect()));
     }
-    ui.is_enabled() && target.intersect(clip).is_positive() && active
+    (
+        ui.is_enabled() && target.intersect(clip).is_positive() && active,
+        ui.is_visible() && ui.opacity() > 0.0 && caption_visible,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1194,13 +1199,13 @@ fn rear_binding_span(card_w:f32,s:f32,inline:bool)->(f32,f32,f32,f32,bool){
 }
 
 fn measured_rear_grid(p:&egui::Painter,card_w:f32,card_h:f32,gap:f32,s:f32,
-    bindings:&[String;4])->(f32,f32,f32,bool) {
+    bindings:&[&str;4])->(f32,f32,f32,bool) {
     let (_,inline)=rear_card_height(card_w,card_h,gap,s);
     let side=(40.0*s).max(paint::MIN_HIT_TARGET_PX);
     let (_,_,key_l,key_r,show_tag)=rear_binding_span(card_w,s,inline);
     let key_h=if key_r-key_l<paint::MIN_HIT_TARGET_PX{side}else{bindings.iter().zip(OVERVIEW_PADDLES).map(|(binding,tag)|{
         let prefixed=(!show_tag).then(||format!("{tag} · {binding}"));
-        let text=prefixed.as_deref().unwrap_or(binding);
+        let text=prefixed.as_deref().unwrap_or(*binding);
         overview_paint::controller_label_galley(p,text,w::font(16.0*s),egui::Color32::WHITE,
             (key_r-key_l-12.0*s).max(1.0),Align2::CENTER_CENTER).size().y+8.0*s
     }).fold(side,f32::max)};
@@ -1241,10 +1246,25 @@ fn r5_sub_geometry(p: &egui::Painter, left:f32, y:f32, card_w:f32, card_h:f32,
     R5SubGeometry {card,sub,gear,arrow,badge,height:gear.bottom().max(card.bottom())-y}
 }
 
+fn rear_binding_available(quick: &ControllerQuickSummary, editable: bool) -> bool {
+    editable && quick.extended_buttons_enabled
+        && !matches!(quick.rear_origin, RearBindingOrigin::ScopeUnavailable | RearBindingOrigin::ReadUnavailable)
+}
+
+fn rear_binding_labels(quick: &ControllerQuickSummary, editable: bool) -> [&str; 4] {
+    if quick.rear_origin == RearBindingOrigin::Initial {
+        // The switch owns "Not saved". An initial row offers a real editor,
+        // not a displayed binding or a claim that the default was saved.
+        [if rear_binding_available(quick, editable) { t!("Edit binding") } else { t!("Unavailable") }; 4]
+    } else {
+        std::array::from_fn(|slot| quick.rear_bindings[slot].as_str())
+    }
+}
+
 fn r5_sub_label(quick:&ControllerQuickSummary)->&str {
-    quick.r5_subcommand.as_deref().filter(|_|quick.r5_sub_proof.is_some())
+    quick.r5_subcommand.as_deref()
+        .filter(|_| rear_binding_available(quick, true) && quick.r5_sub_proof.is_some())
         .unwrap_or_else(|| match quick.rear_origin {
-            RearBindingOrigin::Initial=>t!("Not saved"),
             RearBindingOrigin::ReadUnavailable=>t!("Readback unavailable"),
             _=>t!("Unavailable"),
         })
@@ -1819,7 +1839,7 @@ fn overview_axis_note(p:&egui::Painter,width:f32,s:f32)->std::sync::Arc<egui::Ga
 fn draw_overview_quick(
     ui: &Ui, focus: &mut Focus, clip: Rect, model: &ControllerOverviewModel<'_>,
     quick: &ControllerQuickSummary, sets: &overview_paint::ActionSetLayout,
-    reason: Option<&ActionSetReasonLayout>,
+    reason: Option<&ActionSetReasonLayout>, top_has_reason: bool,
     left: f32, width: f32, mut y: f32, s: f32, intent: &mut Option<ControllerOverviewAction>,
 ) -> f32 {
     use ControllerOverviewAction as Action;
@@ -1848,9 +1868,10 @@ fn draw_overview_quick(
             intent.get_or_insert(Action::SelectActionSet(None));
         }
     }
-    if let Some(reason) = reason {
+    if !top_has_reason && let Some(reason) = reason {
         p.galley(pos2(left, y + reason.top), reason.galley.clone(), SpPalette::GREYNEUTRAL_11);
     }
+    // Keep the same scroll geometry as the top card moves offscreen.
     y += sets.height + reason.map_or(0.0, |reason| reason.extra_height) + 12.0 * s;
 
     // The switch is the persisted per-game preference, not a hardware status.
@@ -1859,13 +1880,19 @@ fn draw_overview_quick(
     let toggle=toggle_layout.card;
     let visible = toggle.intersect(clip);
     let toggle_id = overview_extended_buttons_id(model.app_id);
-    if !rear_grid_visible(quick) && focus.current.is_some_and(|current|
-        current == overview_r5_commands_id(model.app_id)
-            || current == overview_r5_subcommand_id(model.app_id)
-            || (0..4).any(|slot| [false, true].into_iter()
-                .any(|gear| current == overview_paddle_id(model.app_id, slot, gear))))
+    let rear_editable = rear_binding_available(quick, model.can_edit && ui.is_enabled());
+    let sub_editable = rear_editable && quick.r5_sub_proof.is_some() && quick.r5_subcommand.is_some();
+    if ui.is_enabled() && focus.current.is_some_and(|current|
+        (!sub_editable && (current == overview_r5_commands_id(model.app_id)
+            || current == overview_r5_subcommand_id(model.app_id)))
+        || (!rear_editable && (0..4).any(|slot| [false, true].into_iter()
+            .any(|gear| current == overview_paddle_id(model.app_id, slot, gear)))))
     {
-        focus.current = Some(toggle_id);
+        focus.current = if model.can_edit && quick.rear_origin != RearBindingOrigin::ReadUnavailable {
+            Some(toggle_id)
+        } else {
+            Some(overview_entry_focus(model.app_id, model.can_edit, model.can_view))
+        };
         focus.moved = true;
     }
     // Keep the original focus ID and exact card admission; the production
@@ -1912,7 +1939,8 @@ fn draw_overview_quick(
     if rear_grid_visible(quick) {
         let rear_proof = projection;
         let card_w = (width - gap * (cols - 1) as f32) / cols as f32;
-        let (rear_card_h,key_h,rear_h,inline_gear)=measured_rear_grid(&p,card_w,card_h,gap,s,&quick.rear_bindings);
+        let binding_labels = rear_binding_labels(quick, model.can_edit && ui.is_enabled());
+        let (rear_card_h,key_h,rear_h,inline_gear)=measured_rear_grid(&p,card_w,card_h,gap,s,&binding_labels);
         let (inset,tag_size,key_l,key_r,show_tag)=rear_binding_span(card_w,s,inline_gear);
         for (slot, &label) in OVERVIEW_PADDLES.iter().enumerate() {
             let x = left + (slot % cols) as f32 * (card_w + gap);
@@ -1937,15 +1965,15 @@ fn draw_overview_quick(
                     SpPalette::FOCUS_INK, tag.width());
             }
             // At extreme widths the badge gives way to the real binding target.
-            let tooltip=format!("{label} · {}",quick.rear_bindings[slot]);
-            let binding_label=if show_tag{&quick.rear_bindings[slot]}else{&tooltip};
+            let tooltip=format!("{label} · {}",binding_labels[slot]);
+            let binding_label=if show_tag{binding_labels[slot]}else{tooltip.as_str()};
             if quick_control_guarded(ui, focus, clip, overview_paddle_id(model.app_id, slot, false), key,
-                binding_label, Some(label), field, false,
-                actionable && key.width() >= paint::MIN_HIT_TARGET_PX, s, Some(rear_proof))
+                binding_label, Some(label), if rear_editable { field } else { bg }, false,
+                rear_editable && key.width() >= paint::MIN_HIT_TARGET_PX, s, Some(rear_proof))
             { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Binding)); }
-            if gear.width() >= paint::MIN_HIT_TARGET_PX && quick_control_visual(ui, focus, clip,
+            if rear_editable && gear.width() >= paint::MIN_HIT_TARGET_PX && quick_control_visual(ui, focus, clip,
                 overview_paddle_id(model.app_id, slot, true), gear,
-                t!("Edit binding"),Some(t!("Edit binding")), field, false, actionable,s,Some(rear_proof),
+                t!("Edit binding"),Some(t!("Edit binding")), field, false, true,s,Some(rear_proof),
                 Some(overview_paint::OverviewIcon::Gear))
             { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Gear)); }
         }
@@ -1967,14 +1995,14 @@ fn draw_overview_quick(
         }
         let prefixed=sub.badge.is_none().then(||format!("R5 · {label}"));
         let proof=projection.with((quick.r5_sub_proof,quick.r5_subcommand.as_deref()));
-        let enabled=model.can_edit&&quick.r5_sub_proof.is_some()&&quick.r5_subcommand.is_some();
         if quick_control_guarded(ui,focus,clip,overview_r5_subcommand_id(model.app_id),sub.sub,
-            prefixed.as_deref().unwrap_or(label),Some(label),field,false,
-            enabled&&sub.sub.width()>=paint::MIN_HIT_TARGET_PX,s,Some(proof)) {
+            prefixed.as_deref().unwrap_or(label),Some(label),if sub_editable { field } else { bg },false,
+            sub_editable&&sub.sub.width()>=paint::MIN_HIT_TARGET_PX,s,Some(proof)) {
             intent.get_or_insert(Action::OpenPaddle(3,PaddleSource::Subcommand));
         }
-        if quick_control_visual(ui,focus,clip,overview_r5_commands_id(model.app_id),sub.gear,
-            t!("Edit binding"),Some(t!("Edit binding")),field,false,enabled&&sub.gear.width()>=paint::MIN_HIT_TARGET_PX,s,Some(proof),
+        if sub_editable && sub.gear.width()>=paint::MIN_HIT_TARGET_PX
+            && quick_control_visual(ui,focus,clip,overview_r5_commands_id(model.app_id),sub.gear,
+            t!("Edit binding"),Some(t!("Edit binding")),field,false,true,s,Some(proof),
             Some(overview_paint::OverviewIcon::Gear)) {
             intent.get_or_insert(Action::OpenPaddle(3,PaddleSource::Commands));
         }
@@ -1988,7 +2016,7 @@ fn draw_overview_quick(
         crate::shell::protect_visible_controller_row(ui.ctx(),painted_gyro);
     }
     let choice=gyro.choice;
-    let gyro_available = model.can_edit && quick.gyro_proof.is_some()
+    let gyro_available = model.can_edit && ui.is_enabled() && quick.gyro_proof.is_some()
         && choice.width() >= paint::MIN_HIT_TARGET_PX;
     overview_paint::paint_controller_label(&p,gyro.label,t!("Gyro behavior"),w::font(16.0*s),
         SpPalette::HIGH_EMPHASIS,Align2::LEFT_CENTER);
@@ -2007,13 +2035,15 @@ fn draw_overview_quick(
             intent.get_or_insert(Action::OpenOverviewGyro(proof));
         }
     }
-    let marker=gyro.caret.center();
-    let half=(6.0*s).min(gyro.caret.width()/2.0);
-    let h=(4.0*s).min(gyro.caret.height()/2.0);
-    p.with_clip_rect(p.clip_rect().intersect(gyro.caret)).add(egui::Shape::convex_polygon(
-        vec![marker+vec2(-half,-h),marker+vec2(half,-h),marker+vec2(0.0,h)],
-        SpPalette::GREYNEUTRAL_11,egui::Stroke::NONE,
-    ));
+    if gyro_available {
+        let marker=gyro.caret.center();
+        let half=(6.0*s).min(gyro.caret.width()/2.0);
+        let h=(4.0*s).min(gyro.caret.height()/2.0);
+        p.with_clip_rect(p.clip_rect().intersect(gyro.caret)).add(egui::Shape::convex_polygon(
+            vec![marker+vec2(-half,-h),marker+vec2(half,-h),marker+vec2(0.0,h)],
+            SpPalette::GREYNEUTRAL_11,egui::Stroke::NONE,
+        ));
+    }
     y += gyro_row.height() + 16.0 * s;
     if let Some(proof) = quick.odin_test {
         let id = odin_test_id(model.app_id);
@@ -2155,7 +2185,8 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
         let toggle_h=overview_paint::extended_card_layout(&p,quick_left,0.0,quick_width,s,
             &extended_overview_caption(quick)).card.height();
         let card_w = (quick_width - gap * (cols - 1) as f32) / cols as f32;
-        let (_,_,rear_card_h,_)=measured_rear_grid(&p,card_w,card_h,gap,s,&quick.rear_bindings);
+        let binding_labels = rear_binding_labels(quick, model.can_edit && ui.is_enabled());
+        let (_,_,rear_card_h,_)=measured_rear_grid(&p,card_w,card_h,gap,s,&binding_labels);
         let rear_h = if rear_grid_visible(quick) {
             (4 / cols) as f32 * (rear_card_h + gap)
                 + r5_sub_geometry(&p,quick_left,0.0,card_w,card_h,gap,s,r5_sub_label(quick)).height + gap
@@ -2203,7 +2234,19 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
         (pad, family, name, name_w, inset, text_h, row_h)
     }).collect();
     let device_rows_h: f32 = device_rows.iter().map(|row| row.6).sum();
-    let bottom_layout_h = 100.0 * s + device_rows_h + step * quick_rows as f32
+    let controller_heading = match state {
+        Observation::NotObserved => t!("Input unavailable").to_owned(),
+        Observation::NoDevices => t!("No controllers detected").to_owned(),
+        Observation::Detected(count) => format!("{} ({count})", t!("Controller")),
+    };
+    let controller_heading = if model.game_title.is_empty() { controller_heading } else {
+        format!("{controller_heading} · {}", model.game_title)
+    };
+    let controller_heading_galley = device_title_galley(&p, &controller_heading, w::font_semibold(16.0 * s),
+        SpPalette::HIGH_EMPHASIS, section_w);
+    let controller_heading_h = (28.0 * s).max(controller_heading_galley.size().y + 6.0 * s);
+    let bottom_layout_h = 100.0 * s + (controller_heading_h - 28.0 * s)
+        + device_rows_h + step * quick_rows as f32
         + target_h + saved_summary_h + actual_quick_h + quick_heading_h-33.0*s;
     overview_paint::paint_overview_shell(
         &p, view, top, &layout, bottom_layout_h, s, t!("Current Button Layout"),
@@ -2211,8 +2254,9 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
     let catalog_cue = community_hint.map(|_| community);
 
     let id = model.app_id;
-    let mut intent = current_layout_card(ui, focus, layout.current, catalog_cue, clip, model, s)
-        .then_some(Action::ChooseLayout);
+    let (catalog_activated, caption_visible) =
+        current_layout_card(ui, focus, layout.current, catalog_cue, clip, model, s);
+    let mut intent = catalog_activated.then_some(Action::ChooseLayout);
     overview_paint::paint_overview_notes_measured(&p, community, note, s, community_hint, controller_note);
     if model.can_view && quick_control(ui, focus, clip, view_layout_id(id), layout.inspect,
         t!("View Layout"), None, egui::Color32::from_rgb(26,159,255), false, true, s)
@@ -2246,7 +2290,9 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
     y += quick_heading_h;
     if let Some((quick, sets, reason)) = &quick_flow {
         y = draw_overview_quick(
-            ui, focus, clip, model, quick, sets, reason.as_ref(), quick_left, quick_width, y, s, &mut intent,
+            ui, focus, clip, model, quick, sets, reason.as_ref(),
+            current_layout_recovery_reason(model).is_some() && caption_visible,
+            quick_left, quick_width, y, s, &mut intent,
         );
     }
     let input = match model.steam_input_preference {
@@ -2311,17 +2357,9 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
         y += height + 8.0 * s;
     }
     y += 10.0 * s;
-    let heading = match state {
-        Observation::NotObserved => t!("Input unavailable").to_owned(),
-        Observation::NoDevices => t!("No controllers detected").to_owned(),
-        Observation::Detected(count) => format!("{} ({count})", t!("Controller")),
-    };
-    let heading = if model.game_title.is_empty() { heading } else {
-        format!("{heading} · {}", model.game_title)
-    };
-    paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &heading, w::font_semibold(16.0 * s),
-        SpPalette::HIGH_EMPHASIS, section_w);
-    y += 28.0 * s;
+    paint::line_galley(&p, pos2(left, y), Align2::LEFT_TOP, &controller_heading,
+        controller_heading_galley, SpPalette::HIGH_EMPHASIS);
+    y += controller_heading_h;
     for (pad, family, name, name_w, inset, text_h, row_h) in device_rows {
         let cy = y + row_h * 0.5 - 3.0 * s;
         let name_top = cy - text_h * 0.5;
@@ -3301,7 +3339,10 @@ mod tests {
         use ControllerOverviewAction as Action;
         use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 1000.0));
-        for (gear,change_visit) in [(false,false),(true,false),(false,true),(true,true)] {
+        for (gear,change_visit,lose_scope) in [
+            (false,false,false),(true,false,false),(false,true,false),(true,true,false),
+            (false,false,true),(true,false,true),
+        ] {
             let original_pad = pad(ControllerFamily::Xbox, "fixture");
             let mut replacement = original_pad.clone();
             replacement.id = "another-controller-with-the-same-name".into();
@@ -3330,7 +3371,9 @@ mod tests {
                 .into_iter().enumerate()
             {
                 if frame == 2 {
-                    if change_visit {
+                    if lose_scope {
+                        model.quick.as_mut().unwrap().rear_origin=RearBindingOrigin::ScopeUnavailable;
+                    } else if change_visit {
                         // Same app, label, controller and selected bank, but
                         // the exact owner/visit readback witness was replaced.
                         model.quick.as_mut().unwrap().rear_scope_proof=Some(Id::new("new-owner-visit"));
@@ -3339,6 +3382,8 @@ mod tests {
                     } else {
                         model.quick.as_mut().unwrap().active_action_set = Some(1);
                     }
+                } else if lose_scope && frame == 3 {
+                    model.quick.as_mut().unwrap().rear_origin=RearBindingOrigin::EndpointProven;
                 }
                 let events = edge.map_or_else(Vec::new, |pressed| {
                     let pos = target.expect("warm frame registered the rear cell");
@@ -3355,15 +3400,20 @@ mod tests {
                     screen_rect: Some(view), time: Some(1.0 + frame as f64 * 0.1), focused: true,
                     events, ..Default::default()
                 }, |ui| {
-                    let pad_confirm = frame == 3;
-                    if pad_confirm { focus.current = Some(id); }
+                    let pad_confirm = frame == 3 && !lose_scope;
+                    if pad_confirm || (lose_scope && frame == 2) { focus.current = Some(id); }
                     focus.begin(ui, None, pad_confirm);
                     let action = draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &model).1;
-                    assert_eq!(action, if frame == 3 || frame == 5 {
+                    assert_eq!(action, if pad_confirm || frame == 5 {
                         Some(Action::OpenPaddle(1, source))
                     } else { None });
+                    if lose_scope && frame == 2 {
+                        assert_eq!(focus.current, Some(overview_extended_buttons_id(42)));
+                        assert!(focus.moved);
+                    }
                 });
                 out.textures_delta.clear();
+                if lose_scope && frame == 2 { continue; }
                 let point = ctx.read_response(id).expect("actual rear control remains registered").rect.center();
                 if let Some(target) = target { assert_eq!(target, point); }
                 target = Some(point);
@@ -3375,10 +3425,11 @@ mod tests {
     fn w52_rear_overview_initial_and_failed_cards_have_distinct_labels_and_actions() {
         use ControllerOverviewAction as Action;
         let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,2000.0));
-        for origin in [RearBindingOrigin::Initial,RearBindingOrigin::ReadUnavailable] {
+        for origin in [RearBindingOrigin::Initial, RearBindingOrigin::ScopeUnavailable, RearBindingOrigin::ReadUnavailable] {
             for scale in [1.0,1.25,1.42,1.5] {
                 let ctx=egui::Context::default();
                 let initial=origin==RearBindingOrigin::Initial;
+                let toggle_available=origin!=RearBindingOrigin::ReadUnavailable;
                 let fixture=ControllerOverviewModel{
                     app_id:42,game_title:"Fixture",steam_input_preference:ControllerInputPreference::Enabled,
                     virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,
@@ -3398,8 +3449,8 @@ mod tests {
                     focus.current=Some(toggle);
                     focus.begin(ui,None,true);
                     let action=draw_controller_overview(ui,&mut focus,view,0.0,scale,&fixture).1;
-                    assert_eq!(action,if initial{Some(Action::ToggleExtendedButtons(true))}else{None});
-                    assert_eq!(ui.ctx().read_response(toggle).is_some(),initial);
+                    assert_eq!(action,if toggle_available{Some(Action::ToggleExtendedButtons(true))}else{None});
+                    assert_eq!(ui.ctx().read_response(toggle).is_some(),toggle_available);
                     for slot in 0..4 {for gear in [false,true] {
                         assert_eq!(ui.ctx().read_response(overview_paddle_id(42,slot,gear)).is_some(),initial);
                     }}
@@ -3409,6 +3460,10 @@ mod tests {
                 assert!(caption.contains(origin.label()));
                 assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(text)
                     if text.galley.text()==caption && !text.galley.elided)),"{origin:?} {scale}");
+                let painted_label = |label: &str| out.shapes.iter().filter(|s|
+                    matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == label)).count();
+                assert_eq!(painted_label(t!("Edit binding")), if initial { 4 } else { 0 });
+                assert_eq!(painted_label(t!("Not saved")), 0, "only the switch caption carries the first-save state");
             }
         }
     }
@@ -3977,23 +4032,46 @@ mod tests {
                     .expect("actual Browse target in the painting pass").rect;
             });
             out.textures_delta.clear();
-            let mut reason_rect = None;
-            for shape in &out.shapes {
-                if let egui::Shape::Text(text) = &shape.shape {
-                    assert!(!matches!(text.galley.text(), "DESKTOP" | "GAMEPAD"));
-                    if text.galley.text() == reason {
-                        assert_eq!(text.galley.rows.len() == 1, inline);
-                        reason_rect = Some(Rect::from_min_size(text.pos, text.galley.size()));
+            let visible_reason = |shapes: &[egui::epaint::ClippedShape]| {
+                shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == reason => {
+                        let ink = Rect::from_min_size(text.pos, text.galley.size());
+                        ink.intersect(shape.clip_rect).is_positive().then_some(ink)
                     }
-                }
-            }
-            let note = reason_rect.expect("honest missing-source reason stays visible");
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if matches!(text.galley.text(), "DESKTOP" | "GAMEPAD"))));
+            let notes = visible_reason(&out.shapes);
+            assert_eq!(notes.len(), 1, "the fully visible source card owns the status");
+            assert!(notes[0].bottom() < browse.top());
             assert!((browse.center().x - full.center().x).abs() < 0.1);
+
+            // Scroll the source card away while the genuine action-set
+            // catalog target remains reachable. Keep its status nearby
+            // without resizing the logical page or the target.
+            let shift = body.top() + 55.0 - browse.center().y;
+            let mut scrolled_browse = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(body), ..Default::default() }, |ui| {
+                ui.set_clip_rect(body);
+                focus.begin(ui, None, false);
+                let (h, intent, _) = draw_controller_overview_mode(ui, &mut focus, body, full.top() + shift, scale, &model, None);
+                assert_eq!(intent, None);
+                assert!((height - h).abs() < 0.1);
+                scrolled_browse = ui.ctx().read_response(overview_action_set_id(42, None))
+                    .expect("the real catalog target remains registered").rect;
+            });
+            out.textures_delta.clear();
+            assert!(body.contains_rect(scrolled_browse));
+            let notes = visible_reason(&out.shapes);
+            assert_eq!(notes.len(), 1);
+            let note = notes[0];
             if inline {
-                assert!(note.right() < browse.left());
-                assert!((note.center().y - browse.center().y).abs() < 0.1);
+                assert!(note.right() < scrolled_browse.left());
+                assert!((note.center().y - scrolled_browse.center().y).abs() < 0.1);
             } else {
-                assert!(note.top() > browse.bottom());
+                assert!(note.top() > scrolled_browse.bottom());
             }
             assert!(height > body.height());
             let top = body.top() - (height - body.height());
