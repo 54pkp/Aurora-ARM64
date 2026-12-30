@@ -27,17 +27,44 @@ impl Preview {
 
 pub(super) enum Choice { Stay, Back, OpenShop(String) }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RewardArt {
+    Unavailable,
+    Loading,
+    Ready,
+    Failed,
+}
+
+pub(super) fn is_customization_reward(item: &RewardItem) -> bool {
+    matches!(item.class, class::KEYBOARD | class::STARTUP_MOVIE | class::AVATAR)
+}
+
 // Ask the loader for this listing's current source only. Never retain a
 // texture, an animation result, or the prior listing's fallback in the view.
 fn current_art(
     item: &RewardItem,
     allow_animation: bool,
     paint: impl FnOnce(&str, bool) -> w::ImageState,
-) -> w::ImageState {
+) -> RewardArt {
     if item.image.is_empty() {
-        return w::ImageState::Missing;
+        return RewardArt::Unavailable;
     }
-    paint(&item.image, allow_animation && item.animated)
+    match paint(&item.image, allow_animation && item.animated) {
+        w::ImageState::Loading => RewardArt::Loading,
+        w::ImageState::Ready => RewardArt::Ready,
+        // A supplied source permanently failed; this is not a listing
+        // without artwork, nor evidence about the item's ownership.
+        w::ImageState::Missing => RewardArt::Failed,
+    }
+}
+
+fn paint_art_status(ui: &Ui, t: &Theme, rect: Rect, radius: CornerRadius, label: &str) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, radius, t.surface_hover);
+    if rect.width() > 16.0 && rect.height() > 16.0 {
+        let galley = painter.layout(label.to_owned(), w::font_semibold(12.5), t.text_dim, rect.width() - 8.0);
+        painter.galley(rect.center() - galley.size() / 2.0, galley, t.text_dim);
+    }
 }
 
 pub(super) fn paint_art(
@@ -57,10 +84,14 @@ pub(super) fn paint_art(
         }
     });
     match state {
-        w::ImageState::Ready => {}
-        w::ImageState::Loading => w::skeleton(ui, t, rect, radius),
-        w::ImageState::Missing => w::placeholder(
-            ui, t, rect, if detail { t!("Preview unavailable") } else { &item.name }, radius,
+        RewardArt::Ready => {}
+        RewardArt::Loading => w::skeleton(ui, t, rect, radius),
+        RewardArt::Unavailable | RewardArt::Failed if !is_customization_reward(item) => {
+            w::placeholder(ui, t, rect, if detail { t!("Preview unavailable") } else { &item.name }, radius);
+        }
+        RewardArt::Unavailable => paint_art_status(ui, t, rect, radius, t!("Preview unavailable")),
+        RewardArt::Failed => paint_art_status(
+            ui, t, rect, radius, &format!("{}: {}", t!("Preview"), t!("Failed")),
         ),
     }
 }
@@ -166,19 +197,51 @@ fn w52_reward_art_switch_queries_only_current_source_even_when_old_is_ready() {
         reads.borrow_mut().push((url.to_owned(), play));
         if url == "fixture://reward-a" { Ready } else { ready_b.get() }
     };
-    assert_eq!(current_art(&a, true, paint), Ready);
-    assert_eq!(current_art(&b, true, paint), Loading, "A's ready image cannot become B's poster");
+    assert_eq!(current_art(&a, true, paint), RewardArt::Ready);
+    assert_eq!(current_art(&b, true, paint), RewardArt::Loading, "A's ready image cannot become B's poster");
     ready_b.set(Missing);
-    assert_eq!(current_art(&b, true, paint), Missing, "failed B must settle without falling back to A");
-    assert_eq!(current_art(&missing, true, paint), Missing, "a video URL is not an image fallback");
+    assert_eq!(current_art(&b, true, paint), RewardArt::Failed, "failed B must settle without falling back to A");
+    assert_eq!(current_art(&missing, true, paint), RewardArt::Unavailable, "a video URL is not an image fallback");
     ready_b.set(Ready);
-    assert_eq!(current_art(&b, false, paint), Ready);
+    assert_eq!(current_art(&b, false, paint), RewardArt::Ready);
     assert_eq!(reads.into_inner(), [
         ("fixture://reward-a".to_owned(), true),
         ("fixture://reward-b".to_owned(), true),
         ("fixture://reward-b".to_owned(), true),
         ("fixture://reward-b".to_owned(), false),
     ]);
+}
+
+#[cfg(test)]
+#[test]
+fn w53_customization_art_no_source_loading_failure_and_reentry_are_distinct() {
+    for class in [class::KEYBOARD, class::STARTUP_MOVIE, class::AVATAR] {
+        let mut item = RewardItem { defid: 4, class, animated: true, ..Default::default() };
+        assert!(is_customization_reward(&item));
+        assert_eq!(
+            current_art(&item, true, |_, _| panic!("no source must not hit the loader")),
+            RewardArt::Unavailable,
+        );
+        item.image = "fixture://this-item".into();
+        for (input, expected) in [
+            (w::ImageState::Loading, RewardArt::Loading),
+            (w::ImageState::Missing, RewardArt::Failed),
+            (w::ImageState::Ready, RewardArt::Ready),
+        ] {
+            assert_eq!(current_art(&item, true, |url, animated| {
+                assert_eq!(url, "fixture://this-item");
+                assert!(animated);
+                input
+            }), expected);
+        }
+        // The newly opened listing has its own state, not the ready result above.
+        item.image = "fixture://other-item".into();
+        assert_eq!(current_art(&item, false, |url, animated| {
+            assert_eq!(url, "fixture://other-item");
+            assert!(!animated);
+            w::ImageState::Loading
+        }), RewardArt::Loading);
+    }
 }
 
 #[cfg(test)]

@@ -246,11 +246,6 @@ impl Profile {
         }
     }
 
-    pub(super) fn page_read_waiting(&self, state: &client::State, id: SteamId) -> bool {
-        self.page_reads.scope.is_some() && self.page_reads.scope == page_scope(state)
-            && self.page_reads.waiting(id, i18n::language().steam_name(), Instant::now())
-    }
-
     pub(super) fn page_read_notice(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx,
         id: SteamId, readout: &ProfilePageReadout)
     {
@@ -290,14 +285,20 @@ impl Profile {
     /// profile actions (Edit Profile and Copy SteamID side by side), then
     /// "Member since" below them.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn header_side(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool, member_since: Option<u64>) {
+    pub(super) fn header_side(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool, member_since: Option<u64>, remote_ready: bool) {
         ui.spacing_mut().item_spacing.y = 6.0;
-        let page = match self.page_data(ctx, id) {
-            ProfilePageReadout::Ready(p) => Some(p),
-            _ => None,
-        };
-        // Level.
-        let level = page.as_ref().and_then(|p| p.level).or(if mine { ctx.state.level } else { None });
+        let page = if remote_ready {
+            match self.page_data(ctx, id) {
+                ProfilePageReadout::Ready(p) => Some(p),
+                _ => None,
+            }
+        } else { None };
+        // The raw level has no subject on it. Only this subject's bound
+        // page or badge projection can feed a clickable Level row.
+        let level = page.as_ref().and_then(|p| p.level).or_else(|| {
+            (remote_ready && mine).then(|| ctx.state.badges.get(&id))
+                .flatten().and_then(|result| result.as_ref().ok()).map(|badges| badges.level)
+        });
         if let Some(level) = level {
             let r = ui.horizontal(|ui| {
                 ui.label(w::text(t!("Level"), 24.0, t.text));

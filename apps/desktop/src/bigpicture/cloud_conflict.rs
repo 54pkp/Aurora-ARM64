@@ -223,6 +223,12 @@ enum ReviewControl {
 }
 
 impl ReviewControl {
+    /// These controls never consume a staged source. Their own complete
+    /// label and hit rectangle still have to fit on this frame.
+    fn safe_without_comparison(self) -> bool {
+        matches!(self, Self::Action(ConflictAction::Cancel | ConflictAction::CheckAgain))
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Action(action) => action.label(),
@@ -1025,17 +1031,24 @@ impl ReviewSession {
             }
             return out;
         }
+        // A rejected read enqueue is not a renewed comparison. This also
+        // covers rechecks initiated from a shortage or an absent cloud copy
+        // before any choice/watch exists.
+        if self.manual_retry_unsent {
+            return if report_ready(&self.report) {
+                vec![ConflictAction::Cancel, ConflictAction::CheckAgain]
+            } else { vec![ConflictAction::Cancel] };
+        }
         let held = self.held_launch.is_some();
-        let mut out: Vec<ConflictAction> = available_actions(
-            crate::offline_ui::can_restore_cloud(&self.report),
-            held,
-        )
-        .into_iter()
-        .filter(|action| action_allowed(*action, &self.report, held))
-        .collect();
-        // A measured shortage disables cloud restore, not the existing read-only
-        // recheck. Freeing space must not require uploading the local copy.
-        if self.report.restore_space().is_some_and(model::RestoreSpace::insufficient) {
+        let restorable = crate::offline_ui::can_restore_cloud(&self.report);
+        let mut out: Vec<ConflictAction> = available_actions(restorable, held)
+            .into_iter()
+            .filter(|action| action_allowed(*action, &self.report, held))
+            .collect();
+        // Neither a missing cloud copy nor a measured shortage should require
+        // uploading a local file to obtain a new comparison.
+        if (!restorable || self.report.restore_space().is_some_and(model::RestoreSpace::insufficient))
+            && action_allowed(ConflictAction::CheckAgain, &self.report, held) {
             out.push(ConflictAction::CheckAgain);
         }
         if self.family_block.is_some() {
@@ -1212,10 +1225,12 @@ impl ReviewSession {
         let Some(report) = state.cloud_report_for(source, next)
             .filter(|r| verified_origin(state, r) == Some(None))
         else { return; };
-        let changed = next != *read || !same_live_report(&self.report, report)
-            || restore_space_changed(self.report.restore_space(), report.restore_space());
-        if changed {
+        let renewed = next != *read || !same_live_report(&self.report, report);
+        if renewed || restore_space_changed(self.report.restore_space(), report.restore_space()) {
             *read = next;
+            // Only a newly verified comparison, never a capacity-only update,
+            // can supersede a prior unconfirmed recheck of this installed copy.
+            if renewed { self.manual_retry_unsent = false; }
             self.replace_presented_report(report.clone(), frame);
         }
     }
@@ -1337,7 +1352,8 @@ impl ReviewSession {
         // actions. They are not alternate ways to consume a source choice.
         let available = self.actions();
         let mut controls = Vec::with_capacity(3);
-        if self.resolving.is_none() && self.watch.is_none() && self.hold_cancel.is_none() {
+        if self.resolving.is_none() && self.watch.is_none() && self.hold_cancel.is_none()
+            && !self.manual_retry_unsent {
             controls.push(Continue);
         }
         controls.push(Action(Cancel));
@@ -2316,7 +2332,7 @@ fn painted_review_targets(
     }
     for button in footer {
         let rect = button.local.translate(footer_offset);
-        if (can_show_choice || button.control == ReviewControl::Action(ConflictAction::Cancel))
+        if (can_show_choice || button.control.safe_without_comparison())
             && button.label_complete && session.control_enabled(button.control)
             && review_fully_visible(rect, footer_clip) {
             targets.push((button.control, rect));
@@ -2394,7 +2410,7 @@ fn measure_review_footer(
         let mut height = nominal;
         let mut galley = None;
         let mut complete = true;
-        if steam || text_s != s {
+        if steam || text_s != s || legacy_width > width {
             let scale = s.clamp(0.5, 4.0);
             let font_scale = text_s.clamp(0.5, 4.0);
             let text = format!("{}  {label}", control.icon());
@@ -2441,19 +2457,28 @@ fn review_footer_budget(card_height: f32, inner_pad: f32, header_height: f32,
         - source_height - 48.0 * s).max(0.0)
 }
 
-/// A physically too-short card retains the real Cancel rather than painting
-/// clipped affirmative controls above its reading/warning region.
+/// When the full footer cannot fit, keep only fully legible recovery
+/// controls. Never take extra space away from the comparison just to show Retry.
 fn fit_review_footer(ui: &Ui, controls: &[(ReviewControl, &str)], width: f32, s: f32,
     text_s: f32, steam: bool, height_budget: f32, cancel_budget: f32) -> (Vec<ReviewFooterButton>, f32, bool) {
     let (buttons, height) = measure_review_footer(ui, controls, width, s, text_s, steam);
-    if (!steam && text_s == s) || height <= height_budget {
+    if height <= height_budget {
         return (buttons, height, false);
     }
     let cancel: Vec<_> = controls.iter().copied()
         .filter(|(control, _)| *control == ReviewControl::Action(ConflictAction::Cancel)).collect();
-    let (buttons, height) = measure_review_footer(ui, &cancel, width, s, text_s, steam);
-    if height <= cancel_budget {
-        (buttons, height, true)
+    let (cancel_buttons, cancel_h) = measure_review_footer(ui, &cancel, width, s, text_s, steam);
+    let recovery: Vec<_> = controls.iter().copied()
+        .filter(|(control, _)| control.safe_without_comparison()).collect();
+    if recovery.len() > cancel.len() {
+        let (buttons, height) = measure_review_footer(ui, &recovery, width, s, text_s, steam);
+        if height <= height_budget.max(cancel_h).min(cancel_budget)
+            && buttons.iter().all(|button| button.label_complete) {
+            return (buttons, height, true);
+        }
+    }
+    if cancel_h <= cancel_budget {
+        (cancel_buttons, cancel_h, true)
     } else {
         (Vec::new(), 0.0, true) // Existing owned fresh Back still cancels.
     }
@@ -2650,7 +2675,7 @@ pub(crate) fn show(
     // A wrapped footer must leave room for both sources and a scroll viewport.
     let footer_budget = review_footer_budget(max_card_h, inner_pad, header_h, warning_h, compact_source_h, s);
     let cancel_budget = (max_card_h - 2.0 * inner_pad - header_h).max(0.0);
-    let (footer_buttons, needed_btn_h, footer_cancel_only) =
+    let (footer_buttons, needed_btn_h, footer_recovery_only) =
         fit_review_footer(ui, &footer_labels, inner_w, s, text_s, steam_skin, footer_budget, cancel_budget);
     let file_row_h = 34.0 * s;
     let extra_row_h = 24.0 * s;
@@ -2771,7 +2796,7 @@ pub(crate) fn show(
     let reading_visible = body.reading.height() >= 24.0 * s && review_fully_visible(body.reading, modal_clip);
     let titles_fit = compact_titles.iter().all(|g| !g.elided
         && review_footer_ink(g).width() <= col_w - 48.0 * s);
-    let can_show_choice = warning_visible && reading_visible && !footer_cancel_only
+    let can_show_choice = warning_visible && reading_visible && !footer_recovery_only
         && (body.source_strip.is_none() || titles_fit);
     // A reflow that hides the comparison or the overwrite warning cannot
     // preserve the affirmative highlight for a later, newly visible visit.
@@ -3947,7 +3972,7 @@ mod tests {
 
     #[test]
     fn w44_conflict_rows_keep_wrapped_path_and_known_version_sides() {
-        let name = format!("fixture/{}/slot.sav", "a-very-long-synthetic-folder/".repeat(5));
+        let name = format!("fixture/{}/slot.sav", "a-very-long-synthetic-folder/".repeat(8));
         let mut report = sample_report(true);
         report.conflicts.truncate(1);
         report.files.truncate(1);
@@ -3966,10 +3991,11 @@ mod tests {
         let cloud_value = format!("{} · {}", timestamp_label(0), review_size_label(None));
         assert_ne!(cloud_value, local_value, "unknown cloud size is not a zero-byte local file");
 
-        for s in [1.0, 1.42, 1.5] {
+        for (s, width, stacked) in [1.0_f32, 1.42, 1.5].into_iter()
+            .flat_map(|s| [(s, 390.0, true), (s, 820.0, false)]) {
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
-            let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(390.0, 460.0));
+            let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 720.0));
             for have_cloud in [true, false] {
                 let mut row = report.clone();
                 if !have_cloud {
@@ -3991,12 +4017,18 @@ mod tests {
                 let (cloud_label, ..) = pos_for(t!("Cloud saves"));
                 let (local_label, ..) = pos_for(t!("Local saves"));
                 let expected = if have_cloud { cloud_value.as_str() } else { t!("No cloud copy") };
-                let (cloud, ..) = pos_for(expected);
-                let (local, ..) = pos_for(&local_value);
+                let (cloud, _, cloud_size) = pos_for(expected);
+                let (local, _, local_size) = pos_for(&local_value);
                 assert!(rows > 1 && path.y + path_size.y <= cloud_label.y + 1.0);
-                assert!(cloud_label.x < local_label.x && cloud.x < local.x);
+                if stacked {
+                    assert!(cloud.y + cloud_size.y <= local_label.y + 1.0);
+                } else {
+                    assert!(cloud_label.x < local_label.x && cloud.x + cloud_size.x <= local.x + 1.0);
+                }
                 assert!(cloud.y > cloud_label.y && local.y > local_label.y);
-                assert!(area.contains_rect(Rect::from_min_size(path, path_size)));
+                for (pos, size) in [(path, path_size), (cloud, cloud_size), (local, local_size)] {
+                    assert!(area.contains_rect(Rect::from_min_size(pos, size)));
+                }
                 out.textures_delta.clear();
             }
         }
@@ -4546,15 +4578,26 @@ mod tests {
         assert_eq!(session.click_control(Action(KeepLocalUpload), 11), None);
         assert_eq!(session.selected_source(), Some(KeepLocalUpload));
 
+        let mut refused = session.clone();
+        refused.record_manual_retry_enqueue(None, std::time::Instant::now(), 11);
+        assert!(!refused.can_apply(KeepLocalUpload));
         publish(&mut state, &other_source, 2, None, &fresh);
+        refused.refresh_current_manual_report(&state, 12);
+        assert!(refused.manual_retry_unsent && !refused.can_apply(KeepLocalUpload));
         session.refresh_current_manual_report(&state, 12);
         assert!(same_live_report(&session.report, &old), "same AppID on another copy");
         publish(&mut state, &old_source, 3, Some(42), &fresh);
+        refused.refresh_current_manual_report(&state, 13);
+        assert!(refused.manual_retry_unsent && !refused.can_apply(KeepLocalUpload));
         session.refresh_current_manual_report(&state, 13);
         assert!(same_live_report(&session.report, &old), "never adopt another request's read");
         assert!(!session.admits_dispatch(KeepLocalUpload, 7, true, Some(&fresh)));
 
         publish(&mut state, &old_source, 4, None, &fresh);
+        refused.refresh_current_manual_report(&state, 14);
+        assert!(!refused.manual_retry_unsent && refused.can_apply(KeepLocalUpload));
+        assert!(refused.selected_source().is_none() && !refused.control_enabled(Continue));
+        assert_eq!(refused.focused_control(), Action(Cancel));
         session.refresh_current_manual_report(&state, 14);
         assert!(same_live_report(&session.report, &fresh));
         assert_eq!(session.report.restore_space(), Some(Unknown));
@@ -4608,6 +4651,98 @@ mod tests {
         assert!(action_allowed(UseCloudWithBackup, &next, true));
         next.review = None;
         assert!(!action_allowed(UseCloudWithBackup, &next, true));
+    }
+
+    #[test]
+    fn m28v_missing_cloud_recheck_failure_requires_a_fresh_source_and_continue() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = ReviewModal::default();
+        let old = sample_local_only_report();
+        modal.open_manual(7, old.app_id, PathBuf::from("synthetic/copy"), old.clone(), DriveLocation::SdCard, 10);
+        let now = std::time::Instant::now();
+        let s = modal.session.as_mut().unwrap();
+        assert!(s.can_apply(CheckAgain) && !s.can_apply(UseCloudWithBackup));
+        assert_eq!(s.focused_control(), Action(Cancel));
+        assert_eq!(s.click_control(Action(KeepLocalUpload), 11), None); // stage only
+        assert_eq!(s.selected_source(), Some(KeepLocalUpload));
+        assert_eq!(s.click_control(Action(CheckAgain), 12), Some(CheckAgain));
+        s.record_manual_retry_enqueue(None, now, 12); // queue refused, not a receipt
+        assert_eq!(s.footer_controls(), [Action(Cancel), Action(CheckAgain)]);
+        assert_eq!(s.focused_control(), Action(Cancel));
+        assert_eq!(s.selected_source(), None);
+        assert!(!s.can_apply(KeepLocalUpload) && !s.can_apply(UseCloudWithBackup));
+        assert!(!s.admits_dispatch(KeepLocalUpload, 7, true, Some(&old)));
+        assert_eq!(s.click_control(Action(CheckAgain), 12), None);
+        assert_eq!(s.click_control(Action(CheckAgain), 13), Some(CheckAgain));
+        s.record_manual_retry_enqueue(Some(72), now, 13);
+        assert_eq!(s.actions(), [Cancel]);
+        s.finish_manual_recheck_unconfirmed(14, true);
+        assert_eq!(s.actions(), [Cancel, CheckAgain]);
+        assert_eq!(s.handle_press(Press::B, 15), Some(Cancel));
+
+        // A later verified comparison must never use the pre-retry draft.
+        let new = sample_report(true);
+        modal.revalidate(16, 7, true, |_| false, None, None, |_| Some(&new));
+        let s = modal.session.as_mut().unwrap();
+        assert!(s.same_receipt(7, new.app_id, &new) && s.can_apply(UseCloudWithBackup));
+        assert_eq!(s.focused_control(), Action(Cancel));
+        assert!(!s.control_enabled(Continue));
+        assert_eq!(s.click_control(Action(UseCloudWithBackup), 16), None);
+        assert_eq!(s.selected_source(), None);
+        assert_eq!(s.click_control(Action(UseCloudWithBackup), 17), None);
+        assert_eq!(s.click_control(Continue, 17), None);
+        assert_eq!(s.click_control(Continue, 18), Some(UseCloudWithBackup));
+        assert_eq!(s.click_control(Continue, 19), None);
+    }
+
+    #[test]
+    fn m28v_measured_recovery_footer_keeps_read_only_gamepad_retry_at_large_text() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(980.0, 720.0));
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                for (steam, text_s) in [(true, 1.0), (true, 1.5), (false, 1.0), (false, 1.5)] {
+                    let _output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let mut session = ReviewSession::open(7, 440, PathBuf::from("synthetic/copy"),
+                            sample_local_only_report(), None, DriveLocation::Internal, 10);
+                        let cancel = Action(Cancel);
+                        let retry = Action(CheckAgain);
+                        let width = 430.0;
+                        let recovery = [(cancel, cancel.label()), (retry, retry.label())];
+                        let long = format!("{} ", KeepLocalUpload.label()).repeat(12);
+                        let labels = [(Continue, long.as_str()), recovery[0], recovery[1]];
+                        let (_, budget) = measure_review_footer(ui, &recovery, width, 1.0, text_s, steam);
+                        let (buttons, h, restricted) = fit_review_footer(ui, &labels, width, 1.0, text_s, steam, budget, budget);
+                        assert!(restricted && h <= budget);
+                        assert_eq!(buttons.iter().map(|b| b.control).collect::<Vec<_>>(), [cancel, retry]);
+                        let inner = Rect::from_min_size(pos2(16.0, 16.0), vec2(width, 600.0));
+                        let offset = vec2(inner.left(), inner.bottom() - h);
+                        let body = review_body_scroll(inner, 85.0, offset.y - 52.0, 10.0, 920.0, 60.0, true);
+                        let strip = body.source_strip.unwrap();
+                        let targets = painted_review_targets(&session,
+                            [(UseCloudWithBackup, strip), (KeepLocalUpload, strip)],
+                            strip, &buttons, offset, inner, false);
+                        assert_eq!(targets.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [cancel, retry]);
+                        let (a, b) = (targets[0].1, targets[1].1);
+                        assert!(buttons.iter().all(|b| b.label_complete));
+                        assert!(!a.intersect(b).is_positive() && body.reading.bottom() <= strip.top());
+                        assert!(strip.bottom() < a.top().min(b.top()) && inner.contains_rect(a) && inner.contains_rect(b));
+                        let dir = if a.top() == b.top() { Dir::Right } else { Dir::Down };
+                        let mut press = |batch: &[(Press, bool)], frame| session.route_review_press_in_presentation(
+                            batch, frame, true, true, ReviewPresentation::Painted(&targets), || {});
+                        assert_eq!(press(&[(Press::Move(dir), false), (Press::A, false)], 11), None);
+                        assert_eq!(press(&[(Press::A, true)], 12), None);
+                        assert_eq!(press(&[(Press::A, false)], 13), Some(CheckAgain));
+                        assert_eq!(press(&[(Press::A, false), (Press::B, false)], 14), Some(Cancel));
+                        assert_eq!(session.selected_source(), None);
+                    });
+                }
+            });
+        }
     }
 
     fn sample_local_only_report() -> CloudReport {
@@ -5249,7 +5384,7 @@ mod tests {
         let dir = PathBuf::from("/home/deck/Game");
         let local_only_session =
             ReviewSession::open(owner, 440, dir.clone(), sample_local_only_report(), None, DriveLocation::Internal, 1);
-        assert_eq!(local_only_session.actions(), vec![ConflictAction::Cancel, ConflictAction::KeepLocalUpload]);
+        assert_eq!(local_only_session.actions(), vec![ConflictAction::Cancel, ConflictAction::KeepLocalUpload, ConflictAction::CheckAgain]);
         assert!(!local_only_session.can_apply(ConflictAction::UseCloudWithBackup));
         assert!(local_only_session.can_apply(ConflictAction::Cancel));
 

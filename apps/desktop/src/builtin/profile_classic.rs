@@ -1,20 +1,20 @@
 //! Aurora's classic desktop profile layout.
 
-use super::{Profile, Section, badge_icon, level_badge, open_badge, panel};
+use super::{Profile, Section, badge_icon, current_profile_info, level_badge, open_badge, panel,
+    profile_can_open_chat, profile_persona, profile_public_name};
 use client::Command;
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::{Action, Ctx};
 use i18n::t;
-use model::{SteamId, Visibility, art};
+use model::{SteamId, art};
 use ui::{Theme, icons, widgets as w};
 
 impl Profile {
-    pub(super) fn classic_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, open: bool) {
-        let mine = id == ctx.state.steam_id;
-        let persona = ctx.state.persona(id);
-        let info = ctx.state.profiles.get(&id).cloned();
-        let visibility = info.as_ref().map(|i| i.visibility).unwrap_or_default();
-        let display_name = if mine && !ctx.state.persona_name.is_empty() { ctx.state.persona_name.clone() } else { persona.name.clone() };
+    pub(super) fn classic_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, remote_ready: bool) {
+        let mine = crate::offline_ui::session_owner(ctx.state) == Some(id);
+        let persona = profile_persona(ctx.state, id);
+        let info = current_profile_info(ctx.state, id).cloned();
+        let display_name = profile_public_name(ctx.state, &persona, mine);
 
         // Full-page background, like a Steam profile.
         let full = ui.max_rect();
@@ -32,9 +32,9 @@ impl Profile {
             w::centered(ui, 1180.0, 32.0, |ui| {
                 match self.section {
                     Section::Profile => {}
-                    Section::Games => return self.games_page(ui, t, ctx, id, &display_name, mine),
+                    Section::Games => return self.games_page(ui, t, ctx, id, display_name, mine),
                     Section::Edit => return self.edit_page(ui, t, ctx),
-                    other => return self.list_page(ui, t, ctx, id, &display_name, mine, other),
+                    other => return self.list_page(ui, t, ctx, id, display_name, mine, other),
                 }
                 // Identity header on a translucent panel.
                 egui::Frame::new()
@@ -44,9 +44,13 @@ impl Profile {
                     .inner_margin(Margin::same(24))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        let available = ui.available_width();
+                        let avatar_size = (available * 0.30).min(164.0);
+                        let gap = ui.spacing().item_spacing.x;
+                        let name_width = (available - avatar_size - gap).max(0.0);
                         ui.horizontal_top(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(164.0, 164.0), Sense::hover());
-                            let img = r.shrink(14.0);
+                            let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(avatar_size), Sense::hover());
+                            let img = r.shrink((avatar_size * 0.12).min(14.0));
                             let still = art::avatar_full(persona.avatar_hash.as_deref());
                             let avatar_url = info.as_ref().and_then(|i| i.animated_avatar.as_deref()).unwrap_or(&still);
                             if !w::paint_cover(ui, img, avatar_url, CornerRadius::same(6)) {
@@ -55,17 +59,21 @@ impl Profile {
                             if let Some(frame) = info.as_ref().and_then(|i| i.avatar_frame.as_deref()) {
                                 w::paint_cover(ui, r, frame, CornerRadius::ZERO);
                             }
-                            ui.add_space(12.0);
-                            ui.vertical(|ui| {
+                            ui.allocate_ui_with_layout(vec2(name_width, 0.0), Layout::top_down(Align::Min), |ui| {
+                                let clip = ui.clip_rect();
+                                let x = ui.max_rect().left();
+                                ui.set_clip_rect(clip.intersect(Rect::from_min_max(
+                                    pos2(x, clip.top()), pos2(x + name_width, clip.bottom()))));
                                 ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(w::text_bold(&display_name, 30.0, Color32::WHITE));
-                                    if mine {
-                                        if let Some(level) = ctx.state.level {
-                                            level_badge(ui, t, level);
-                                        }
+                                ui.add(egui::Label::new(w::text_bold(display_name, 30.0, Color32::WHITE)).truncate())
+                                    .on_hover_text(display_name);
+                                if mine && remote_ready {
+                                    if let Some(level) = ctx.state.badges.get(&id)
+                                        .and_then(|result| result.as_ref().ok()).map(|badges| badges.level)
+                                    {
+                                        level_badge(ui, t, level);
                                     }
-                                });
+                                }
                                 if let Some(i) = &info {
                                     let mut sub = Vec::new();
                                     if !i.real_name.is_empty() {
@@ -106,27 +114,33 @@ impl Profile {
                                     ui.add_space(6.0);
                                     ui.label(w::text(t!("Member since {date}", date = ui::date(since)), 12.5, t.text_faint)).on_hover_text(ui::ago(since));
                                 }
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    if !mine && w::button(ui, t, Some(icons::CHAT), t!("Send a message"), w::Kind::Primary, w::Size::Sm).clicked() {
-                                        ctx.act(Action::OpenChat(id));
-                                    }
-                                    if mine {
-                                        if w::button(ui, t, Some(icons::NOTE), t!("Edit profile"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                            ctx.navigate("profile", Some("edit".into()));
-                                        }
-                                    } else if w::button(ui, t, Some(icons::EXTERNAL), t!("View on Steam"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                        crate::links::open_page(ui.ctx(), &format!("https://steamcommunity.com/profiles/{id}"));
-                                    }
-                                    if w::button(ui, t, Some(icons::COPY), t!("Copy SteamID"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                        ui.ctx().copy_text(id.to_string());
-                                        ctx.toast(t!("SteamID copied"));
-                                    }
-                                });
                             });
+                        });
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if !mine && profile_can_open_chat(ctx.state, id)
+                                && w::button(ui, t, Some(icons::CHAT), t!("Send a message"), w::Kind::Primary, w::Size::Sm).clicked() {
+                                ctx.act(Action::OpenChat(id));
+                            }
+                            if mine {
+                                if w::button(ui, t, Some(icons::NOTE), t!("Edit profile"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                    ctx.navigate("profile", Some("edit".into()));
+                                }
+                            } else if w::button(ui, t, Some(icons::EXTERNAL), t!("View on Steam"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                crate::links::open_page(ui.ctx(), &format!("https://steamcommunity.com/profiles/{id}"));
+                            }
+                            if w::button(ui, t, Some(icons::COPY), t!("Copy SteamID"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                                ui.ctx().copy_text(id.to_string());
+                                ctx.toast(t!("SteamID copied"));
+                            }
                         });
                     });
                 ui.add_space(16.0);
+                if !remote_ready {
+                    self.recent_games_readout(ui, t, ctx, id, false);
+                    self.local_games_link(ui, t, ctx, id);
+                    return;
+                }
 
                 // Two columns, like Steam: showcases on the left, links and
                 // friends on the right.
@@ -153,32 +167,18 @@ impl Profile {
                             });
                             ui.add_space(14.0);
                         }
-                        if open {
-                            self.recent_games(ui, t, ctx, id);
-                            ui.add_space(14.0);
-                            self.showcase(ui, t, ctx, id);
-                            ui.add_space(14.0);
-                            self.most_played(ui, t, ctx, id);
-                            ui.add_space(14.0);
-                            self.comments(ui, t, ctx, id, mine);
-                        } else {
-                            panel(ui, t, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(w::text(icons::LOCK_SIMPLE, 26.0, t.text_dim));
-                                    ui.add_space(6.0);
-                                    ui.vertical(|ui| {
-                                        let title = if visibility == Visibility::FriendsOnly { t!("This profile is visible to friends only") } else { t!("This profile is private") };
-                                        ui.label(w::text_bold(title, 16.0, t.text));
-                                        ui.label(w::text(t!("Games, inventory and friends are hidden by its owner."), 13.0, t.text_dim));
-                                    });
-                                });
-                            });
-                        }
+                        self.recent_games(ui, t, ctx, id);
+                        ui.add_space(14.0);
+                        self.showcase(ui, t, ctx, id);
+                        ui.add_space(14.0);
+                        self.most_played(ui, t, ctx, id);
+                        ui.add_space(14.0);
+                        self.comments(ui, t, ctx, id, mine);
                     });
                     ui.allocate_ui_with_layout(vec2(side, 0.0), Layout::top_down(Align::Min), |ui| {
                         ui.set_width(side);
-                        self.badges(ui, t, ctx, id, open);
-                        self.sidebar(ui, t, ctx, id, mine, open);
+                        self.badges(ui, t, ctx, id, true);
+                        self.sidebar(ui, t, ctx, id, mine, true);
                     });
                 });
             });
@@ -283,7 +283,9 @@ impl Profile {
     fn most_played(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
         let mut games: Vec<(model::AppId, String, u64)> = match ctx.state.player_games.get(&id) {
             Some(Ok(g)) if !g.is_empty() => g.iter().map(|g| (g.app_id, g.name.clone(), g.playtime_minutes)).collect(),
-            _ if id == ctx.state.steam_id => ctx.local.games.iter().map(|g| (g.app_id, g.name.clone(), g.playtime_minutes.unwrap_or(0))).collect(),
+            _ if crate::offline_ui::session_owner(ctx.state) == Some(id) =>
+                crate::offline_ui::personal_games(ctx.state, ctx.local).iter()
+                    .map(|g| (g.app_id, g.name.clone(), g.playtime_minutes.unwrap_or(0))).collect(),
             _ => return,
         };
         games.retain(|g| g.2 > 0);

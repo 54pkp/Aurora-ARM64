@@ -169,6 +169,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn w53_m28v_successful_block_retires_category_before_transport_roster() {
+        use crate::{Event, Link, State};
+
+        let owner = model::account_to_steam_id(1);
+        let blocked = model::account_to_steam_id(2);
+        let remaining = model::account_to_steam_id(3);
+        let epoch = 10;
+        let scope = Scope::current(owner, epoch, 0, true).unwrap();
+        let roster = || Event::Friends(vec![
+            (blocked, Relationship::Friend),
+            (remaining, Relationship::Friend),
+        ]);
+        let groups = |turn| Event::FriendGroupsRead(FriendGroupsReceipt::observed(
+            scope, turn, Some(vec![
+                FriendGroup { id: 1, name: "fixture A".into(), members: vec![blocked] },
+                FriendGroup { id: 2, name: "fixture B".into(), members: vec![remaining] },
+            ]),
+        ));
+        let result = |result| Event::Blocked { steam_id: blocked, result };
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&roster());
+        state.apply(&Event::FriendGroupsRead(FriendGroupsReceipt::bound(scope)));
+        state.apply(&groups(1));
+        let initial = state.friend_groups_snapshot().unwrap().revision_key();
+
+        state.apply(&result(Err("fixture failure".into())));
+        state.apply(&result(Ok(false)));
+        assert_eq!(state.friend_groups_snapshot().unwrap().revision_key(), initial);
+
+        state.apply(&result(Ok(true)));
+        let now = state.friend_groups_snapshot().expect("unrelated category remains available");
+        assert_ne!(now.revision_key(), initial);
+        assert!(now.groups()[0].members().is_empty());
+        assert_eq!(now.groups()[1].members(), &[remaining]);
+        assert_eq!(now.classified_members(), &[remaining]);
+        assert!(!state.friends.contains_key(&blocked));
+        let after_block = now.revision_key();
+
+        // A subsequent friend roster cannot restore the removed group slot,
+        // and replaying the original group table cannot act as a new receipt.
+        state.apply(&roster());
+        state.apply(&groups(1));
+        let now = state.friend_groups_snapshot().unwrap();
+        assert_eq!(state.friends.get(&blocked), Some(&Relationship::Friend));
+        assert_eq!(now.revision_key(), after_block);
+        assert_eq!(now.classified_members(), &[remaining]);
+
+        state.apply(&groups(2));
+        assert_eq!(state.friend_groups_snapshot().unwrap().classified_members(),
+            &[blocked, remaining]);
+    }
+
+    #[test]
     fn m26b_friend_group_revision_changes_only_for_visible_changes() {
         let first = Scope::current(1, 10, 0, true).unwrap();
         let next = Scope::current(1, 11, 2, true).unwrap();

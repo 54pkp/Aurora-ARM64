@@ -8,15 +8,25 @@ use ui::widgets as w;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::bigpicture) enum Stage {
     Initial, LoadingFirst, LoadingOlder, Ready, Empty, Filtered, Unknown, Error, Unavailable, Changed, Limit,
+    OlderTimeout,
 }
 
 impl Stage {
     pub(in crate::bigpicture) fn retryable(self) -> bool {
-        matches!(self, Self::Unknown | Self::Error | Self::Changed)
+        matches!(self, Self::Unknown | Self::Error | Self::Changed | Self::OlderTimeout)
+    }
+
+    pub(in crate::bigpicture) fn retries_older(self) -> bool { self == Self::OlderTimeout }
+
+    pub(in crate::bigpicture) fn retains_on_older_timeout(
+        self, has_cursor: bool, previous_access_current: bool,
+    ) -> bool {
+        self == Self::LoadingOlder && has_cursor && previous_access_current
     }
 
     pub(in crate::bigpicture) fn has_verified_content(self) -> bool {
-        matches!(self, Self::Ready | Self::Empty | Self::Filtered | Self::Limit | Self::LoadingOlder)
+        matches!(self, Self::Ready | Self::Empty | Self::Filtered | Self::Limit
+            | Self::LoadingOlder | Self::OlderTimeout)
     }
 
     fn notice(self) -> Option<String> {
@@ -27,6 +37,7 @@ impl Stage {
             Self::Filtered => i18n::tr_dyn("No comments are visible on this page."),
             Self::Unknown => i18n::tr_dyn("Comment access or status could not be verified."),
             Self::Error => i18n::tr_dyn("Could not load comments."),
+            Self::OlderTimeout => i18n::tr_dyn("Could not load older comments. Previously loaded comments are still shown."),
             Self::Unavailable => t!("Unavailable").into(),
             Self::Changed => i18n::tr_dyn("The comment thread changed. Reload it to continue."),
             Self::Limit => i18n::tr_dyn("Older comments aren’t shown here."),
@@ -213,6 +224,22 @@ fn w52_status_notices_distinguish_unknown_zero_error_and_filtered() {
     assert!(!Stage::Empty.retryable());
     assert!(!Stage::Filtered.retryable());
     assert!(Stage::Error.retryable() && Stage::Changed.retryable() && Stage::Unknown.retryable());
+}
+
+#[cfg(test)]
+#[test]
+fn w53_history_timeout_keeps_content_only_with_a_live_older_cursor() {
+    assert!(Stage::OlderTimeout.has_verified_content() && Stage::OlderTimeout.retryable());
+    assert!(Stage::OlderTimeout.retries_older());
+    for stage in [Stage::LoadingOlder, Stage::LoadingFirst, Stage::Ready, Stage::Changed, Stage::Unavailable] {
+        for cursor in [false, true] {
+            for access in [false, true] {
+                assert_eq!(stage.retains_on_older_timeout(cursor, access),
+                    stage == Stage::LoadingOlder && cursor && access);
+            }
+        }
+    }
+    assert!(!Stage::Changed.retries_older());
 }
 
 #[cfg(test)]

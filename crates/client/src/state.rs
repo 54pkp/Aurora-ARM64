@@ -357,10 +357,6 @@ pub struct State {
     pub achievements: HashMap<AppId, (u32, u32)>,
     /// Game server details asked for with "View server info".
     pub servers: HashMap<String, Result<crate::a2s::ServerInfo, String>>,
-    /// Cached A2S_PLAYER lists keyed by `"ip:port"`.
-    pub server_players: HashMap<String, Result<Vec<crate::a2s::ServerPlayer>, String>>,
-    /// Cached A2S_RULES key/value lists keyed by `"ip:port"`.
-    pub server_rules: HashMap<String, Result<Vec<(String, String)>, String>>,
     /// Steam Community "Recently Played With" coplay list.
     pub recent_players: Option<Result<Vec<model::RecentPlayer>, String>>,
     /// Players seen in-session via `ISteamFriends::SetPlayedWith`.
@@ -1600,6 +1596,8 @@ impl State {
             Event::Reviews { steam_id, page, result } => {
                 self.reviews.insert((*steam_id, *page), result.clone());
             }
+            // Scoped pages belong only to their requesting window, never to Store's shared cache.
+            Event::AppReviewsScoped { .. } => {}
             Event::AppReviews { app_id, filter, more, result } => match (result, self.app_reviews.get_mut(&(*app_id, *filter))) {
                 (Ok(page), Some(Ok(have))) if *more => {
                     have.items.extend(page.items.iter().cloned());
@@ -1688,6 +1686,9 @@ impl State {
             }
             Event::Blocked { steam_id, result: Ok(true) } => {
                 let removed_friend = self.friends.remove(steam_id) == Some(Relationship::Friend);
+                // The block receipt retires this membership before a CM roster
+                // arrives. Re-adding the peer must not revive the old category.
+                self.friend_groups.prune(&self.friends);
                 if self.forget_library_friend(*steam_id) || removed_friend {
                     self.bump_library_friend_presence();
                 }
@@ -3055,13 +3056,8 @@ impl State {
             | Event::ControllerLayoutDownloaded { .. }
             | Event::ControllerLayoutRoute { .. }
             | Event::ControllerLayoutApplied { .. } => {}
-            Event::GameServerList { .. } | Event::LanServerList { .. } => {}
-            Event::ServerPlayers { addr, result } => {
-                self.server_players.insert(addr.clone(), result.clone());
-            }
-            Event::ServerRules { addr, result } => {
-                self.server_rules.insert(addr.clone(), result.clone());
-            }
+            // The browser consumes these against its own request/visit identity.
+            Event::GameServerList { .. } | Event::LanServerList { .. } | Event::BrowserServerPart { .. } => {}
             Event::RecentPlayers(r) => {
                 self.recent_players = Some(r.clone());
             }
@@ -8007,5 +8003,44 @@ mod m27b_direct_history_tests {
         ui.apply(&event(next,&[(1,0,12,"stale")],false));
         assert!(ui.older_friend_history(12,(17,1)).is_none());
         assert!(ui.chats.get(&12).is_none());assert_eq!(ui.unread.get(&12),None);
+    }
+}
+
+#[cfg(test)]
+mod m29b_review_cache_tests {
+    use crate::{Event, State};
+    use std::sync::Arc;
+
+    #[test]
+    fn scoped_review_receipts_do_not_publish_or_replace_store_pages() {
+        let mut state = State::default();
+        let owner = Arc::new(());
+        let request = Arc::downgrade(&owner);
+        let scoped_page = model::AppReviews {
+            label: "window".into(),
+            cursor: Some("window-next".into()),
+            ..Default::default()
+        };
+        state.apply(&Event::AppReviewsScoped {
+            request: request.clone(),
+            result: Ok(scoped_page.clone()),
+        });
+        assert!(state.app_reviews.is_empty());
+
+        let filter = model::ReviewFilter::default();
+        let store_page = model::AppReviews { label: "store".into(), ..Default::default() };
+        state.apply(&Event::AppReviews {
+            app_id: 41,
+            filter,
+            more: false,
+            result: Ok(store_page),
+        });
+        let before = state.app_reviews.clone();
+        assert!(matches!(before.get(&(41, filter)), Some(Ok(page)) if page.label == "store"));
+        state.apply(&Event::AppReviewsScoped { request: request.clone(), result: Ok(scoped_page) });
+        assert_eq!(state.app_reviews, before);
+        drop(owner);
+        state.apply(&Event::AppReviewsScoped { request, result: Err("late window".into()) });
+        assert_eq!(state.app_reviews, before);
     }
 }

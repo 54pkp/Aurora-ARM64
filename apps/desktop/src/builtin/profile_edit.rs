@@ -61,13 +61,34 @@ pub(super) struct EditState {
     filter: String,
     /// "See all" toggled on animated avatars and avatar frames.
     see_all: [bool; 2],
-    /// Whether badges for the Featured Badge picker were requested.
-    badges_asked: bool,
+    badge_request: BadgeRequest,
 }
 
 impl EditState {
     fn saving(&self) -> bool {
         self.batch.active() || self.reloading || self.privacy.pending()
+    }
+}
+
+#[derive(Default)]
+struct BadgeRequest(Option<model::SteamId>);
+
+impl BadgeRequest {
+    fn pending(&self, owner: model::SteamId) -> bool { self.0 == Some(owner) }
+
+    fn start(&mut self, online: bool, owner: model::SteamId) -> Option<Command> {
+        if !online || owner == 0 || self.pending(owner) { return None; }
+        self.0 = Some(owner);
+        Some(Command::LoadBadges { steam_id: owner })
+    }
+
+    fn observe(&mut self, event: &client::Event) {
+        match event {
+            client::Event::LoggedIn { .. }
+            | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => self.0 = None,
+            client::Event::Badges { steam_id, .. } if self.pending(*steam_id) => self.0 = None,
+            _ => {}
+        }
     }
 }
 
@@ -127,6 +148,18 @@ pub(crate) fn restrict_children(before: ProfilePrivacy, p: &mut ProfilePrivacy) 
     if p.inventory < before.inventory { p.gifts = p.gifts.min(p.inventory); }
 }
 
+fn desktop_restrict_children(before: ProfilePrivacy, p: &mut ProfilePrivacy) {
+    restrict_children(before, p);
+    // Widen only an unchanged child that was already following its nonprivate
+    // parent. An explicit private checkbox change in this frame wins as well.
+    if (before.games, p.games, before.playtime, p.playtime) == (2, 3, 2, 2) {
+        p.playtime = 3;
+    }
+    if (before.inventory, p.inventory, before.gifts, p.gifts) == (2, 3, 2, 2) {
+        p.gifts = 3;
+    }
+}
+
 pub(crate) fn save_kind(command: &Command) -> ProfileSave {
     match command {
         Command::UploadAvatar { .. } => ProfileSave::Avatar,
@@ -172,6 +205,7 @@ enum PrivacyPhase {
     #[default]
     NeedsRead,
     Ready,
+    Refreshing(std::time::Instant),
     Saving(ProfilePrivacy, std::time::Instant),
     Reading(ProfilePrivacy, std::time::Instant),
 }
@@ -190,13 +224,15 @@ pub(crate) fn privacy_scope(state: &client::State) -> Option<(model::SteamId, u6
 
 pub(crate) use client::profile_edit::complete_privacy;
 
-pub(crate) fn observed_privacy(edit: &ProfileEdit, scope: Option<(model::SteamId, u64)>) -> Option<ProfilePrivacy> {
-    let (owner, epoch) = scope?;
+fn profile_edit_matches_scope(edit: &ProfileEdit, scope: Option<(model::SteamId, u64)>) -> bool {
     // This stamp comes from the actor's profile edit request. A missing
     // startup-items owner is independent of the profile settings response.
-    (edit.startup_movies_epoch == epoch
-        && (edit.startup_movies_owner == 0 || edit.startup_movies_owner == owner)
-        && complete_privacy(edit.privacy)).then_some(edit.privacy)
+    scope.is_some_and(|(owner, epoch)| edit.startup_movies_epoch == epoch
+        && (edit.startup_movies_owner == 0 || edit.startup_movies_owner == owner))
+}
+
+pub(crate) fn observed_privacy(edit: &ProfileEdit, scope: Option<(model::SteamId, u64)>) -> Option<ProfilePrivacy> {
+    (profile_edit_matches_scope(edit, scope) && complete_privacy(edit.privacy)).then_some(edit.privacy)
 }
 
 impl PrivacyFlight {
@@ -208,8 +244,23 @@ impl PrivacyFlight {
 
     fn ready(&self) -> bool { self.scope.is_some() && self.phase == PrivacyPhase::Ready }
 
-    fn pending(&self) -> bool {
+    fn write_pending(&self) -> bool {
         matches!(self.phase, PrivacyPhase::Saving(..) | PrivacyPhase::Reading(..))
+    }
+
+    fn pending(&self) -> bool {
+        self.write_pending() || matches!(self.phase, PrivacyPhase::Refreshing(_))
+    }
+
+    fn begin_refresh(&mut self, scope: Option<(model::SteamId, u64)>, now: std::time::Instant) -> bool {
+        if self.scope.is_none() || self.scope != scope || self.pending() { return false; }
+        self.phase = PrivacyPhase::Refreshing(now);
+        true
+    }
+
+    fn accepts_profile_edit(&self, result: &Result<ProfileEdit, String>) -> bool {
+        !matches!(self.phase, PrivacyPhase::Refreshing(_))
+            || result.as_ref().map_or(true, |edit| profile_edit_matches_scope(edit, self.scope))
     }
 
     fn observe(&mut self, privacy: Option<ProfilePrivacy>) -> Option<bool> {
@@ -223,7 +274,7 @@ impl PrivacyFlight {
 
     fn expire(&mut self, now: std::time::Instant) -> bool {
         let since = match self.phase {
-            PrivacyPhase::Saving(_, since) | PrivacyPhase::Reading(_, since) => since,
+            PrivacyPhase::Refreshing(since) | PrivacyPhase::Saving(_, since) | PrivacyPhase::Reading(_, since) => since,
             _ => return false,
         };
         if now.saturating_duration_since(since) < std::time::Duration::from_secs(30) { return false; }
@@ -316,13 +367,22 @@ impl Profile {
         let me = ctx.state.steam_id;
         if me == 0 { return; }
         self.bind_privacy(ctx);
-        if self.edit.privacy.expire(std::time::Instant::now()) {
-            self.edit.asked = false;
-            self.edit.reloading = false;
-            ctx.toast(t!("Could not confirm the write. Check the saved value before trying again."));
+        let now = std::time::Instant::now();
+        let write_pending = self.edit.privacy.write_pending();
+        if self.edit.privacy.expire(now) {
+            if write_pending {
+                self.edit.asked = false;
+                self.edit.reloading = false;
+                ctx.toast(t!("Could not confirm the write. Check the saved value before trying again."));
+            } else {
+                ctx.toast(t!("Couldn't load your profile settings"));
+            }
         }
-        if !self.edit.asked && ctx.state.online() {
+        if !self.edit.asked && ctx.state.online() && !self.edit.privacy.pending() {
             self.edit.asked = true;
+            if self.edit.privacy.begin_refresh(privacy_scope(ctx.state), now) {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
+            }
             ctx.send(Command::LoadProfileEdit { language: lang() });
         }
         if self.edit.draft.is_none() && !self.edit.reloading {
@@ -347,7 +407,9 @@ impl Profile {
                 w::empty(ui, t, icons::WARNING, t!("Couldn't load your profile settings"), &i18n::tr_dyn(e));
                 ui.add_space(10.0);
                 ui.vertical_centered(|ui| {
-                    if w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    if !self.edit.privacy.pending()
+                        && w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked()
+                    {
                         self.edit.asked = false;
                     }
                 });
@@ -831,9 +893,11 @@ impl Profile {
     fn edit_badge(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, me: model::SteamId) {
         let saving = self.edit.saving();
         let badges = ctx.state.badges.get(&me).cloned();
-        if badges.is_none() && !self.edit.badges_asked {
-            self.edit.badges_asked = true;
-            ctx.send(Command::LoadBadges { steam_id: me });
+        let online = ctx.state.online();
+        if badges.is_none() {
+            if let Some(command) = self.edit.badge_request.start(online, me) {
+                ctx.send(command);
+            }
         }
         let Some(d) = self.edit.draft.as_mut() else { return };
         section_title(
@@ -843,6 +907,9 @@ impl Profile {
             t!("The badge shown next to your level on your profile and mini profile. Community badges can be featured here; game badges from Steam's own page."),
         );
         match &badges {
+            None if !online => {
+                ui.label(w::text(t!("Offline"), 13.0, t.text_dim));
+            }
             None => {
                 for _ in 0..2 {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::hover());
@@ -850,7 +917,16 @@ impl Profile {
                 }
             }
             Some(Err(e)) => {
-                ui.label(w::text(i18n::tr_dyn(e), 13.0, t.text_dim));
+                if self.edit.badge_request.pending(me) {
+                    ui.label(w::text(t!("Pending"), 13.0, t.text_dim));
+                } else {
+                    ui.label(w::text(i18n::tr_dyn(e), 13.0, t.text_dim));
+                    if online && w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                        if let Some(command) = self.edit.badge_request.start(online, me) {
+                            ctx.send(command);
+                        }
+                    }
+                }
             }
             Some(Ok(b)) => {
                 let list: Vec<(u32, &model::Badge)> = b.items.iter().filter_map(|x| community_badge_id(&x.url).map(|id| (id, x))).collect();
@@ -917,10 +993,14 @@ impl Profile {
             else if ready { t!("Choose who can see your profile and its parts. Changes are saved right away.") }
             else { t!("Could not confirm the write. Check the saved value before trying again.") };
         section_title(ui, t, t!("Privacy settings"), note);
-        if !ready && !pending && ctx.state.online() {
-            if w::button(ui, t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Secondary, w::Size::Sm).clicked() {
+        let scope = privacy_scope(ctx.state);
+        if !ready && !self.edit.saving() && scope.is_some() {
+            if w::button(ui, t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Secondary, w::Size::Sm).clicked()
+                && self.edit.privacy.begin_refresh(scope, std::time::Instant::now())
+            {
                 self.edit.asked = true;
                 ctx.send(Command::LoadProfileEdit { language: lang() });
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
             }
         }
         // Keep rendering the last verified settings, not the proposed values.
@@ -928,7 +1008,7 @@ impl Profile {
         if !complete_privacy(before) { return; }
         let mut desired = before;
         ui.add_enabled_ui(ready && !self.edit.saving(), |ui| privacy_rows(ui, t, &mut desired));
-        restrict_children(before, &mut desired);
+        desktop_restrict_children(before, &mut desired);
         if desired != before {
             if self.edit.privacy.begin(ctx.state, desired) {
                 ctx.send(Command::SaveProfilePrivacy(desired));
@@ -940,7 +1020,7 @@ impl Profile {
     }
 
     fn bind_privacy(&mut self, ctx: &mut Ctx) {
-        let pending = self.edit.privacy.pending();
+        let pending = self.edit.privacy.write_pending();
         if self.edit.privacy.bind(privacy_scope(ctx.state)) {
             self.edit.asked = false;
             self.edit.reloading = false;
@@ -952,6 +1032,7 @@ impl Profile {
 
     pub(super) fn edit_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         self.bind_privacy(ctx);
+        self.edit.badge_request.observe(event);
         if matches!(event, client::Event::LoggedIn { .. } | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })) {
             self.edit.asked = false;
             self.edit.reloading = false;
@@ -960,7 +1041,7 @@ impl Profile {
             }
         }
         if let client::Event::ProfileEdit(res) = event {
-            if self.edit.asked {
+            if self.edit.asked && self.edit.privacy.accepts_profile_edit(res) {
                 self.edit.reloading = false;
                 let previous = self.edit.draft.as_ref().map(|d| d.privacy);
                 let saving = matches!(self.edit.privacy.phase, PrivacyPhase::Saving(..));
@@ -1541,6 +1622,126 @@ mod tests {
         assert!(!flight.ready());
         flight.observe(observed_privacy(&current_read, flight.scope));
         assert!(flight.ready());
+    }
+
+    #[test]
+    fn m29c_badges_single_flight_retries_and_resets() {
+        use client::{Event, Link};
+        let mut request = BadgeRequest::default();
+        let mut state = client::State::default();
+        state.steam_id = 42;
+        state.link = Link::Offline;
+        assert!(request.start(state.online(), state.steam_id).is_none());
+
+        state.link = Link::Online;
+        assert!(matches!(request.start(state.online(), state.steam_id),
+            Some(Command::LoadBadges { steam_id: 42 })));
+        assert!(request.start(state.online(), state.steam_id).is_none());
+
+        request.observe(&Event::Badges { steam_id: 66, result: Err("other owner".into()) });
+        assert!(request.pending(42));
+        request.observe(&Event::Badges { steam_id: 42, result: Err("fixture failure".into()) });
+        assert!(!request.pending(42));
+        assert!(request.start(state.online(), state.steam_id).is_some());
+        assert!(request.start(state.online(), state.steam_id).is_none());
+
+        for link in [Link::Offline, Link::Reconnecting { attempt: 1, retry_in: 1 }] {
+            state.link = link;
+            request.observe(&Event::Link(link));
+            assert!(!request.pending(42));
+            assert!(request.start(state.online(), state.steam_id).is_none());
+            state.link = Link::Online;
+            assert!(request.start(state.online(), state.steam_id).is_some());
+        }
+
+        request.observe(&Event::LoggedIn { steam_id: 84, account: "fixture".into() });
+        assert!(!request.pending(42));
+        state.steam_id = 84;
+        assert!(matches!(request.start(state.online(), state.steam_id),
+            Some(Command::LoadBadges { steam_id: 84 })));
+        request.observe(&Event::Badges { steam_id: 42, result: Err("late".into()) });
+        assert!(request.pending(84));
+    }
+
+    #[test]
+    fn m29c_privacy_refresh_waits_for_authenticated_readback() {
+        use std::time::{Duration, Instant};
+        let mut flight = PrivacyFlight::default();
+        let now = Instant::now();
+        let mut state = client::State::default();
+        state.steam_id = 42;
+        state.launch_epoch = 9;
+        state.account = "demo".into();
+        assert!(!flight.begin_refresh(privacy_scope(&state), now));
+
+        state.account = "fixture".into();
+        let scope = privacy_scope(&state);
+        assert_eq!(scope, Some((42, 9)));
+        assert!(flight.bind(scope));
+        assert!(!flight.begin_refresh(Some((42, 8)), now));
+        assert!(flight.begin_refresh(scope, now));
+        assert!(flight.pending());
+        assert!(!flight.ready());
+        assert!(!flight.begin_refresh(scope, now));
+        assert!(!flight.received_save());
+        assert!(!flight.expire(now + Duration::from_secs(29)));
+
+        let before = ProfilePrivacy { profile: 3, games: 2, playtime: 2, friends: 2,
+            inventory: 2, gifts: 1, comments: 0 };
+        assert!(!flight.begin(&state, before));
+        let prior = ProfileEdit { privacy: before, startup_movies_epoch: 8, startup_movies_owner: 42, ..Default::default() };
+        assert!(!flight.accepts_profile_edit(&Ok(prior.clone())));
+        let foreign = ProfileEdit { startup_movies_epoch: 9, startup_movies_owner: 84, ..prior.clone() };
+        assert!(!flight.accepts_profile_edit(&Ok(foreign)));
+        assert!(flight.pending());
+
+        let read = ProfileEdit { startup_movies_epoch: 9, ..prior };
+        assert!(flight.accepts_profile_edit(&Ok(read.clone())));
+        assert_eq!(flight.observe(observed_privacy(&read, scope)), None);
+        assert!(flight.ready() && !flight.pending());
+
+        assert!(flight.begin_refresh(scope, now));
+        assert!(flight.accepts_profile_edit(&Err("fixture failure".into())));
+        assert_eq!(flight.observe(None), None);
+        assert!(!flight.ready() && !flight.pending());
+        assert!(flight.begin_refresh(scope, now));
+        assert!(flight.expire(now + Duration::from_secs(30)));
+        assert!(!flight.ready() && !flight.pending());
+        assert!(flight.begin_refresh(scope, now));
+        assert!(flight.bind(None));
+        assert!(!flight.ready() && !flight.pending());
+    }
+
+    #[test]
+    fn m29c_desktop_widens_only_inherited_nonprivate_children() {
+        let before = ProfilePrivacy { profile: 3, games: 2, playtime: 2, friends: 2,
+            inventory: 2, gifts: 2, comments: 0 };
+        let mut all_public_parents = ProfilePrivacy { games: 3, inventory: 3, ..before };
+        let mut big_picture = all_public_parents;
+        restrict_children(before, &mut big_picture);
+        assert_eq!((big_picture.playtime, big_picture.gifts), (2, 2));
+
+        desktop_restrict_children(before, &mut all_public_parents);
+        assert_eq!((all_public_parents.playtime, all_public_parents.gifts), (3, 3));
+
+        let private_child = ProfilePrivacy { playtime: 1, ..before };
+        let mut changed = ProfilePrivacy { games: 3, inventory: 3, ..private_child };
+        desktop_restrict_children(private_child, &mut changed);
+        assert_eq!((changed.playtime, changed.gifts), (1, 3));
+        let mut made_private = ProfilePrivacy { games: 3, inventory: 3, gifts: 1, ..before };
+        desktop_restrict_children(before, &mut made_private);
+        assert_eq!((made_private.playtime, made_private.gifts), (3, 1));
+
+        let private_parents = ProfilePrivacy { games: 1, playtime: 1, inventory: 1, gifts: 1, ..before };
+        let mut changed = ProfilePrivacy { games: 3, inventory: 3, ..private_parents };
+        desktop_restrict_children(private_parents, &mut changed);
+        assert_eq!((changed.playtime, changed.gifts), (1, 1));
+        changed = ProfilePrivacy { comments: 1, ..before };
+        desktop_restrict_children(before, &mut changed);
+        assert_eq!(changed, ProfilePrivacy { comments: 1, ..before });
+        changed = ProfilePrivacy { profile: 1, ..before };
+        desktop_restrict_children(before, &mut changed);
+        assert_eq!((changed.games, changed.playtime, changed.inventory, changed.gifts), (1, 1, 1, 1));
     }
 
     #[test]

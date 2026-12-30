@@ -4,7 +4,7 @@
 //! Filter controls adapted from upstream work by `madonchik123` (PR #74 `be8d333`).
 
 use client::Command;
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::{Arc, Weak}};
 use egui::{Align, Layout, Margin, Ui, vec2};
 use extensions::Ctx;
 use i18n::t;
@@ -38,8 +38,9 @@ struct FeedVisit {
 #[derive(Default)]
 struct ReviewHistory {
     visit: Option<FeedVisit>,
-    // Outer Some = requested; inner None = first page, Some = exact continuation.
-    in_flight: Option<Option<String>>,
+    // Only this view owns the strong token. Other feeds and retired requests
+    // cannot contribute to this history, even after returning to the same filter.
+    in_flight: Option<(Option<String>, Arc<()>)>,
     current: Option<model::AppReviews>,
     error: Option<String>,
     ids: HashSet<String>,
@@ -73,34 +74,31 @@ impl ReviewHistory {
         {
             return None;
         }
-        self.in_flight = Some(cursor.clone());
+        let request = Arc::new(());
+        let receipt = Arc::downgrade(&request);
+        self.in_flight = Some((cursor.clone(), request));
         self.error = None;
-        Some(Command::LoadAppReviews {
+        Some(Command::LoadAppReviewsScoped {
             app_id: visit.review.app,
             language: visit.language.clone(),
             cursor,
             filter: visit.filter,
+            request: receipt,
         })
     }
 
     fn receive(
         &mut self,
         now: &FeedVisit,
-        app: AppId,
-        filter: ReviewFilter,
-        more: bool,
+        receipt: &Weak<()>,
         result: &Result<model::AppReviews, String>,
     ) {
-        // The legacy Event does not echo its language, cursor or request
-        // identity. Do not adopt the shared reducer's aggregate or an
-        // unsolicited continuation. Same-app/filter/phase superseded reads
-        // still need an exact receipt from the transport owner.
-        if self.visit.as_ref() != Some(now) || now.review.app != app || now.filter != filter
-            || !self.in_flight.as_ref().is_some_and(|cursor| cursor.is_some() == more)
+        if self.visit.as_ref() != Some(now)
+            || !self.in_flight.as_ref().is_some_and(|(_, request)| receipt.ptr_eq(&Arc::downgrade(request)))
         {
             return;
         }
-        let requested = self.in_flight.take().expect("checked in-flight review read");
+        let (requested, _) = self.in_flight.take().expect("checked in-flight review read");
         let page = match result {
             Ok(page) => page,
             Err(reason) => {
@@ -367,11 +365,11 @@ impl ReviewWindow {
                 }
                 self.interrupt_connection();
             }
-            Event::AppReviews { app_id, filter, more, result }
+            Event::AppReviewsScoped { request, result }
                 if self.visit == Some(self.scope(ctx)) && ctx.state.account != "demo" && ctx.state.online() =>
             {
                 let now = self.feed_visit(ctx);
-                self.history.receive(&now, *app_id, *filter, *more, result);
+                self.history.receive(&now, request, result);
             }
             Event::MyReview { app_id, ticket, result } if *app_id == self.app
                 && self.can_read_own(self.scope(ctx), ctx.state.online()) && self.owned
@@ -912,27 +910,36 @@ mod review_editor_tests {
         })
     }
 
+    fn scoped_request(cards: &mut ReviewHistory, cursor: Option<&str>) -> Weak<()> {
+        match cards.request(cursor.map(str::to_owned)) {
+            Some(Command::LoadAppReviewsScoped { request, .. }) => request,
+            _ => panic!("expected an exact public review request"),
+        }
+    }
+
     #[test]
     fn public_reviews_preserve_first_page_and_merge_stable_rows_on_retry() {
         let visit = feed_visit(17, 1, 3, "english");
         let mut cards = ReviewHistory::default();
         assert!(cards.select(visit.clone()));
-        assert!(cards.request(None).is_some());
+        let first = scoped_request(&mut cards, None);
         assert!(cards.request(None).is_none());
-        cards.receive(&visit, 17, visit.filter, true, &page(&["stale"], 0, None));
+        let alien = Arc::new(());
+        cards.receive(&visit, &Arc::downgrade(&alien), &page(&["stale"], 0, None));
         assert!(cards.current.is_none());
-        cards.receive(&visit, 17, visit.filter, false, &page(&["a","a","b"], 10, Some("next")));
+        cards.receive(&visit, &first, &page(&["a","a","b"], 10, Some("next")));
         assert_eq!(cards.current.as_ref().unwrap().items.len(), 2);
-        let next = Some("next".to_owned());
         assert!(cards.request(Some("wrong".into())).is_none());
-        assert!(cards.request(next.clone()).is_some());
-        assert!(cards.request(next.clone()).is_none());
-        cards.receive(&visit, 17, visit.filter, false, &page(&["stale"], 0, None));
-        cards.receive(&visit, 17, visit.filter, true, &Err("retry fixture".into()));
+        let append = scoped_request(&mut cards, Some("next"));
+        assert!(cards.request(Some("next".into())).is_none());
+        cards.receive(&visit, &first, &page(&["stale"], 0, None));
+        cards.receive(&visit, &append, &Err("retry fixture".into()));
         assert_eq!(cards.current.as_ref().unwrap().total, 10);
         assert_eq!(cards.error.as_deref(), Some("retry fixture"));
-        assert!(cards.request(next).is_some());
-        cards.receive(&visit, 17, visit.filter, true, &page(&["b","c","c"], 0, Some("next")));
+        let retry = scoped_request(&mut cards, Some("next"));
+        cards.receive(&visit, &append, &page(&["old append"], 0, None));
+        assert!(cards.in_flight.is_some());
+        cards.receive(&visit, &retry, &page(&["b","c","c"], 0, Some("next")));
         let items = &cards.current.as_ref().unwrap().items;
         assert_eq!(items.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["a","b","c"]);
         assert_eq!(cards.current.as_ref().unwrap().total, 10);
@@ -946,28 +953,50 @@ mod review_editor_tests {
         let other_login = feed_visit(18, 1, 4, "french");
         let mut cards = ReviewHistory::default();
         assert!(cards.select(old.clone()));
-        assert!(cards.request(None).is_some());
+        let previous = scoped_request(&mut cards, None);
         assert!(cards.select(current.clone()));
-        assert!(cards.request(None).is_some());
+        let exact = scoped_request(&mut cards, None);
         assert!(!cards.select(current.clone()));
-        let wrong_filter = ReviewFilter { all_languages: true, ..current.filter };
+        let mut other_filter = current.clone();
+        other_filter.filter.all_languages = true;
         let rows = page(&["stale"], 20, Some("next"));
-        cards.receive(&old, 18, current.filter, false, &rows);
-        cards.receive(&other_login, 18, current.filter, false, &rows);
-        cards.receive(&current, 17, current.filter, false, &rows);
-        cards.receive(&current, 18, wrong_filter, false, &rows);
-        cards.receive(&current, 18, current.filter, true, &rows);
+        for wrong_visit in [&old, &other_login, &other_filter] {
+            cards.receive(wrong_visit, &exact, &rows);
+        }
+        cards.receive(&current, &previous, &rows);
         assert!(cards.current.is_none());
-        cards.receive(&current, 18, current.filter, false, &page(&[], 0, None));
-        cards.receive(&current, 18, current.filter, true, &rows);
+        cards.receive(&current, &exact, &page(&[], 0, None));
+        cards.receive(&current, &exact, &rows);
         assert!(cards.current.as_ref().unwrap().items.is_empty());
-        let changed_language = feed_visit(18, 1, 3, "russian");
-        assert!(cards.select(changed_language.clone()));
-        assert!(cards.current.is_none());
-        assert!(cards.request(None).is_some());
-        // A retired receipt when the host scope has changed is ignored.
-        cards.receive(&current, 18, current.filter, false, &rows);
-        assert!(cards.current.is_none());
+    }
+
+    #[test]
+    fn w53_m28v_public_reviews_require_exact_receipt_after_aba_and_reopen() {
+        let a = feed_visit(17, 1, 3, "english");
+        let mut b = feed_visit(17, 1, 3, "french");
+        b.filter.kind = ReviewKind::Positive;
+        let mut cards = ReviewHistory::default();
+        cards.select(a.clone());
+        let old_a = scoped_request(&mut cards, None);
+        cards.select(b);
+        let old_b = scoped_request(&mut cards, None);
+        cards.select(a.clone());
+        let new_a = scoped_request(&mut cards, None);
+        assert!(old_a.upgrade().is_none() && old_b.upgrade().is_none());
+        let mut reopened = ReviewHistory::default();
+        reopened.select(a.clone());
+        let own = scoped_request(&mut reopened, None);
+        // Both independent windows request the very same app, filter and language.
+        let old = page(&["stale"], 1, None);
+        cards.receive(&a, &old_a, &old);
+        cards.receive(&a, &old_b, &old);
+        cards.receive(&a, &own, &old);
+        reopened.receive(&a, &new_a, &old);
+        assert!(cards.current.is_none() && reopened.current.is_none());
+        cards.receive(&a, &new_a, &page(&["a"], 1, None));
+        reopened.receive(&a, &own, &page(&["reopened"], 1, None));
+        assert_eq!(cards.current.as_ref().unwrap().items[0].id, "a");
+        assert_eq!(reopened.current.as_ref().unwrap().items[0].id, "reopened");
     }
 
     #[test]

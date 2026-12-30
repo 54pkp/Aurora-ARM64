@@ -2,7 +2,7 @@
 //! own wishlist categories. Category names are private display text: no
 //! Event, serialization, Debug detail, QA or screen-reader export.
 use crate::{State, state::Phase};
-use model::SteamId;
+use model::{AppId, SteamId};
 use std::{
     fmt,
     sync::{Arc, Mutex, Weak, atomic::{AtomicU64, Ordering}},
@@ -58,6 +58,49 @@ impl Scope {
     }
 }
 
+/// Bounds the explicit owner-only read. An incomplete oversized wishlist
+/// stays unavailable rather than being projected as (partially) empty.
+pub(crate) const MAX_MEMBER_APPS: usize = 96;
+
+#[derive(Clone)]
+pub(crate) struct MembershipSource {
+    pub(crate) app_ids: Arc<[AppId]>,
+    ticket: Weak<()>,
+    connection: u64,
+}
+
+impl MembershipSource {
+    fn ids(state: &State) -> Option<Vec<AppId>> {
+        let wishlist = state.wishlist.as_ref()?;
+        if wishlist.len() > MAX_MEMBER_APPS { return None; }
+        let mut ids: Vec<_> = wishlist.iter().map(|&(id, _)| id).collect();
+        ids.sort_unstable();
+        (!ids.contains(&0) && ids.windows(2).all(|pair| pair[0] != pair[1])).then_some(ids)
+    }
+
+    fn from_state(state: &State) -> Option<Self> {
+        Some(Self {
+            app_ids: Self::ids(state)?.into(),
+            ticket: Arc::downgrade(&state.wishlist_ticket()?),
+            connection: state.store_preferences_connection()?,
+        })
+    }
+
+    pub(crate) fn live(&self) -> bool { self.ticket.strong_count()!=0 }
+
+    fn is_current(&self, state: &State) -> bool {
+        state.store_preferences_connection() == Some(self.connection)
+            && state.wishlist_ticket().is_some_and(|ticket| self.ticket.ptr_eq(&Arc::downgrade(&ticket)))
+            && Self::ids(state).is_some_and(|ids| ids.as_slice() == self.app_ids.as_ref())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Membership {
+    pub(crate) source: MembershipSource,
+    pub(crate) groups: Arc<std::collections::BTreeMap<u64, Vec<AppId>>>,
+}
+
 #[derive(Clone)]
 pub struct WishlistCategorySnapshot {
     pub(crate) scope:Scope,
@@ -66,6 +109,7 @@ pub struct WishlistCategorySnapshot {
     pub(crate) rows:Arc<[WishlistCategory]>,
     pub(crate) view_lease:Weak<()>,
     pub(crate) witness:Weak<()>,
+    pub(crate) membership:Option<Membership>,
 }
 impl fmt::Debug for WishlistCategorySnapshot {
     fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
@@ -80,6 +124,12 @@ impl WishlistCategorySnapshot {
     pub fn is_current(&self,state:&State)->bool {
         current_owner(state).is_some_and(|(owner,epoch)|self.scope.belongs(owner,epoch))
             && self.view_lease.strong_count()!=0 && self.witness.strong_count()!=0
+            && self.membership.as_ref().is_none_or(|proof| proof.source.is_current(state))
+    }
+    /// None is absent/stale evidence. Some(&[]) is a proved empty category.
+    pub fn member_app_ids(&self, state: &State, category_id: u64) -> Option<&[AppId]> {
+        if !self.is_current(state) { return None; }
+        self.membership.as_ref()?.groups.get(&category_id).map(Vec::as_slice)
     }
     /// Expose private names only through a current owner/visit proof.
     pub fn categories(&self,state:&State)->Option<&[WishlistCategory]> {
@@ -127,10 +177,13 @@ pub struct WishlistCategoryWatch {
     pub(crate) epoch:u64,
     pub(crate) lease:Arc<()>,
     rx:watch::Receiver<WishlistCategoryReadout>,
+    membership_source:Option<MembershipSource>,
 }
 impl WishlistCategoryWatch {
     pub fn readout(&self,state:&State)->WishlistCategoryReadout {
-        if current_owner(state)!=Some((self.owner,self.epoch)) {
+        if current_owner(state)!=Some((self.owner,self.epoch))
+            || self.membership_source.as_ref().is_some_and(|source|!source.is_current(state))
+        {
             return WishlistCategoryReadout::Unavailable(WishlistCategoryError::NotCurrent);
         }
         let value=self.rx.borrow().clone();
@@ -150,6 +203,7 @@ pub(crate) enum Intent {
     Watch {
         id:u64,owner:SteamId,epoch:u64,lease:Weak<()>,
         tx:watch::Sender<WishlistCategoryReadout>,
+        membership:Option<MembershipSource>,
     },
     Set {
         id:u64,snapshot:WishlistCategorySnapshot,edit:WishlistCategoryEdit,
@@ -165,18 +219,25 @@ pub struct WishlistCategoryRequest(Arc<Mutex<Option<Intent>>>);
 
 impl WishlistCategoryRequest {
     pub(crate) fn watch(state:&State)->Option<(Self,WishlistCategoryWatch)> {
+        Self::watch_inner(state, None)
+    }
+    pub(crate) fn watch_membership(state:&State)->Option<(Self,WishlistCategoryWatch)> {
+        Self::watch_inner(state, Some(MembershipSource::from_state(state)?))
+    }
+    fn watch_inner(state:&State, membership:Option<MembershipSource>)->Option<(Self,WishlistCategoryWatch)> {
         let (owner,epoch)=current_owner(state)?;
         let id=next_request()?;
         let lease=Arc::new(());
         let (tx,rx)=watch::channel(WishlistCategoryReadout::Loading);
-        let request=Self::new(Intent::Watch{id,owner,epoch,lease:Arc::downgrade(&lease),tx});
-        Some((request,WishlistCategoryWatch{id,owner,epoch,lease,rx}))
+        let membership_source=membership.clone();
+        let request=Self::new(Intent::Watch{id,owner,epoch,lease:Arc::downgrade(&lease),tx,membership});
+        Some((request,WishlistCategoryWatch{id,owner,epoch,lease,rx,membership_source}))
     }
     pub(crate) fn set(state:&State,view:&WishlistCategoryWatch,snapshot:&WishlistCategorySnapshot,
         edit:WishlistCategoryEdit)->Option<(Self,oneshot::Receiver<WishlistCategoryResult>)> {
         if view.rx.has_changed().is_err() || !snapshot.is_current(state) || current_owner(state)!=Some((view.owner,view.epoch))
             || snapshot.view_id!=view.id || !Weak::ptr_eq(&snapshot.view_lease,&Arc::downgrade(&view.lease))
-            || !edit.has_change(&snapshot.rows) {return None;}
+            || snapshot.membership.is_some() || !edit.has_change(&snapshot.rows) {return None;}
         let id=next_request()?;
         let (reply,rx)=oneshot::channel();
         Some((Self::new(Intent::Set{id,snapshot:snapshot.clone(),edit,reply}),rx))
@@ -211,15 +272,59 @@ mod tests {
         state.launch_epoch=7;state.account="synthetic".into();state
     }
     #[test]
+    fn m28v_wishlist_membership_rejects_offline_foreign_and_late_results() {
+        let mut state=state();
+        state.catalog_license_epoch=state.launch_epoch;
+        state.connection_attempt_floor=11;
+        state.wishlist=Some(vec![(9,3),(7,4)]);
+        let ticket=Arc::new(());
+        state.wishlist_status=crate::WishlistStatus::Ready(ticket.clone());
+        let (req,view)=WishlistCategoryRequest::watch_membership(&state).unwrap();
+        let Intent::Watch{id,owner,epoch,lease,tx,membership:Some(source)}=req.take().unwrap()
+            else{panic!("expected a member read")};
+        assert_eq!(&*source.app_ids,&[7,9]);
+        let witness=Arc::new(());
+        let snapshot=WishlistCategorySnapshot{scope:Scope::new(owner,epoch,0,true).unwrap(),
+            view_id:id,request_id:id,view_lease:lease,witness:Arc::downgrade(&witness),
+            rows:vec![WishlistCategory{id:3,name:"Synthetic".into(),item_count:1,notification_opt_in:false},
+                      WishlistCategory{id:5,name:"Synthetic".into(),item_count:0,notification_opt_in:false}].into(),
+            membership:Some(Membership{source,groups:Arc::new([(3,vec![7]),(5,vec![])].into())})};
+        tx.send_replace(WishlistCategoryReadout::Ready(snapshot.clone()));
+        assert_eq!(snapshot.member_app_ids(&state,3),Some(&[7][..]));
+        assert_eq!(snapshot.member_app_ids(&state,5),Some(&[][..]));
+        assert_eq!(snapshot.member_app_ids(&state,999),None);
+        assert!(WishlistCategoryRequest::set(&state,&view,&snapshot,WishlistCategoryEdit::Flip(3)).is_none());
+
+        state.link=Link::Offline;
+        assert!(snapshot.member_app_ids(&state,3).is_none());
+        assert!(WishlistCategoryRequest::watch_membership(&state).is_none());
+        state.link=Link::Online;
+        state.steam_id=80;
+        assert!(snapshot.member_app_ids(&state,3).is_none());
+        state.steam_id=42;
+        state.connection_attempt_floor=12;
+        assert!(snapshot.member_app_ids(&state,3).is_none());
+        state.connection_attempt_floor=11;
+        state.wishlist=Some(vec![(9,3),(10,4)]);
+        assert!(snapshot.member_app_ids(&state,3).is_none());
+        state.wishlist=Some(vec![(9,3),(7,4)]);
+        // Same IDs going A-B-A do not revive a result after a new proof.
+        state.wishlist_status=crate::WishlistStatus::Ready(Arc::new(()));
+        assert!(matches!(view.readout(&state),WishlistCategoryReadout::Unavailable(WishlistCategoryError::NotCurrent)));
+        state.wishlist=Some((1..=MAX_MEMBER_APPS as u32+1).map(|id|(id,0)).collect());
+        assert!(WishlistCategoryRequest::watch_membership(&state).is_none());
+    }
+
+    #[test]
     fn w52_wishlist_category_view_and_command_leases_redact_and_revoke() {
         let mut state=state();
         let (request,view)=WishlistCategoryRequest::watch(&state).unwrap();
         let duplicate=request.clone();
-        let Intent::Watch{id,owner,epoch,lease,tx}=request.take().unwrap()else{panic!("watch")};
+        let Intent::Watch{id,owner,epoch,lease,tx,membership:_}=request.take().unwrap()else{panic!("watch")};
         assert!(duplicate.take().is_none());
         let witness=Arc::new(());
         let snapshot=WishlistCategorySnapshot{scope:Scope::new(owner,epoch,0,true).unwrap(),
-            view_id:id,request_id:id,view_lease:lease,witness:Arc::downgrade(&witness),
+            view_id:id,request_id:id,view_lease:lease,witness:Arc::downgrade(&witness),membership:None,
             rows:vec![WishlistCategory{id:9,name:"PRIVATE-SYNTHETIC-NAME".into(),item_count:1,notification_opt_in:true}].into()};
         assert!(snapshot.is_current(&state));
         assert!(!format!("{:?}",snapshot).contains("PRIVATE-SYNTHETIC-NAME"));

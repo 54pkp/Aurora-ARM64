@@ -12913,15 +12913,18 @@ async fn online(
                         sink(Event::LanServerList { request_id, servers });
                     });
                 }
-                Some(Command::QueryServerDetails { addr }) => {
+                Some(Command::QueryBrowserServer { request_id, addr, details }) => {
+                    use crate::game_servers::BrowserServerPart;
                     let sink = sink.clone();
                     tokio::task::spawn_blocking(move || {
                         let info = crate::a2s::query(&addr);
-                        sink(Event::ServerInfo { addr: addr.clone(), result: info });
-                        let players = crate::a2s::query_players(&addr);
-                        sink(Event::ServerPlayers { addr: addr.clone(), result: players });
-                        let rules = crate::a2s::query_rules(&addr);
-                        sink(Event::ServerRules { addr, result: rules });
+                        sink(Event::BrowserServerPart { request_id, addr: addr.clone(), part: BrowserServerPart::Info(info) });
+                        if details {
+                            let players = crate::a2s::query_players(&addr);
+                            sink(Event::BrowserServerPart { request_id, addr: addr.clone(), part: BrowserServerPart::Players(players) });
+                            let rules = crate::a2s::query_rules(&addr);
+                            sink(Event::BrowserServerPart { request_id, addr, part: BrowserServerPart::Rules(rules) });
+                        }
                     });
                 }
                 Some(Command::LoadRecentPlayers) => {
@@ -12971,7 +12974,7 @@ async fn online(
                     }
                     });
                 }
-                Some(Command::LoadBadges { steam_id }) => st.with_web(sink, move |web, sink| async move {
+                Some(Command::LoadBadges { steam_id }) => st.with_web(chat_sink, move |web, sink| async move {
                     let result = crate::social::badges(web.as_deref().ok(), steam_id).await;
                     sink(Event::Badges { steam_id, result });
                 }),
@@ -12989,6 +12992,17 @@ async fn online(
                         let more = cursor.is_some();
                         let result = crate::reviews::load_filtered(app_id, &language, cursor.as_deref().unwrap_or("*"), filter).await;
                         sink(Event::AppReviews { app_id, filter, more, result });
+                    });
+                }
+                Some(Command::LoadAppReviewsScoped { app_id, language, cursor, filter, request }) => {
+                    if request.strong_count() == 0 { continue; }
+                    let sink = sink.clone();
+                    tokio::spawn(async move {
+                        if request.strong_count() == 0 { return; }
+                        let result = crate::reviews::load_filtered(app_id, &language, cursor.as_deref().unwrap_or("*"), filter).await;
+                        if request.strong_count() != 0 {
+                            sink(Event::AppReviewsScoped { request, result });
+                        }
                     });
                 }
                 Some(Command::LoadMyReview { app_id }) => st.review(app_id, None, sink),
@@ -17159,6 +17173,7 @@ impl Online {
         });
         tokio::spawn(async move {
             let mut inv = model::Inventory { steam_id, app_id, context_id, ..Default::default() };
+            let mut pages = InventoryPages::default();
             let mut start = None;
             // Steam caps a page at 2000 items; stop at a sane total.
             while inv.items.len() < 20_000 {
@@ -17180,10 +17195,13 @@ impl Online {
                             let Some(d) = descs.get(&(a.classid(), a.instanceid())) else { continue };
                             inv.items.push(econ_item(steam_id, a, d));
                         }
-                        if r.more_items() && r.last_assetid() != 0 {
-                            start = Some(r.last_assetid());
-                        } else {
-                            break;
+                        match pages.next(&r) {
+                            Ok(Some(cursor)) => start = Some(cursor),
+                            Ok(None) => break,
+                            Err(()) => {
+                                inv.error = Some("Inventory pagination did not complete.".into());
+                                break;
+                            }
                         }
                     }
                     Err(net::Error::EResult(code, _)) if code == eresult::ACCESS_DENIED => {
@@ -20663,6 +20681,68 @@ fn cart_lines(cart: Option<proto::webui::AccountCartContents>) -> Vec<model::Car
             .collect()
     })
     .unwrap_or_default()
+}
+
+#[derive(Default)]
+struct InventoryPages {
+    seen: HashSet<u64>,
+}
+
+impl InventoryPages {
+    // Bound requests independently of displayed rows: a page can have no
+    // matching descriptions. The cursor is opaque, so only repeats are rejected.
+    const MAX_REQUESTS: usize = 100;
+
+    fn next(&mut self, page: &CEconGetInventoryItemsWithDescriptionsResponse) -> Result<Option<u64>, ()> {
+        if !page.more_items() {
+            return Ok(None);
+        }
+        let cursor = page.last_assetid();
+        if cursor == 0 || self.seen.len() >= Self::MAX_REQUESTS - 1 || !self.seen.insert(cursor) {
+            return Err(());
+        }
+        Ok(Some(cursor))
+    }
+}
+
+#[cfg(test)]
+mod inventory_page_tests {
+    use super::*;
+
+    fn page(more: bool, cursor: Option<u64>) -> CEconGetInventoryItemsWithDescriptionsResponse {
+        CEconGetInventoryItemsWithDescriptionsResponse {
+            more_items: Some(more), last_assetid: cursor, ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pagination_continues_through_empty_pages_and_stops_on_the_terminal_response() {
+        let mut pages = InventoryPages::default();
+        assert_eq!(pages.next(&page(true, Some(61))), Ok(Some(61)));
+        assert_eq!(pages.next(&page(true, Some(17))), Ok(Some(17)));
+        assert_eq!(pages.next(&page(false, None)), Ok(None));
+        assert_eq!(InventoryPages::default().next(&page(false, None)), Ok(None));
+    }
+
+    #[test]
+    fn pagination_rejects_missing_repeated_and_cyclic_cursors() {
+        let mut pages = InventoryPages::default();
+        assert_eq!(pages.next(&page(true, None)), Err(()));
+        assert_eq!(pages.next(&page(true, Some(61))), Ok(Some(61)));
+        assert_eq!(pages.next(&page(true, Some(61))), Err(()));
+        assert_eq!(pages.next(&page(true, Some(17))), Ok(Some(17)));
+        assert_eq!(pages.next(&page(true, Some(61))), Err(()));
+    }
+
+    #[test]
+    fn pagination_has_a_request_limit_even_when_no_rows_can_be_displayed() {
+        let mut pages = InventoryPages::default();
+        for cursor in 1..InventoryPages::MAX_REQUESTS as u64 {
+            assert_eq!(pages.next(&page(true, Some(cursor))), Ok(Some(cursor)));
+        }
+        assert_eq!(pages.next(&page(true, Some(100))), Err(()));
+        assert_eq!(pages.next(&page(false, Some(99))), Ok(None));
+    }
 }
 
 fn econ_item(owner: SteamId, a: &CEconAsset, d: &CEconItemDescription) -> model::InventoryItem {

@@ -105,8 +105,21 @@ enum Face {
     Cancel { option: EmailOption, target: bool, opened: u64 },
     Confirm { option: EmailOption, target: bool, opened: u64 },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadFace { Waiting, Ready, Unavailable }
+
+impl From<&State> for ReadFace {
+    fn from(state: &State) -> Self {
+        match state {
+            State::Loading | State::Applying => Self::Waiting,
+            State::Ready(_) => Self::Ready,
+            State::Unavailable(_) => Self::Unavailable,
+        }
+    }
+}
+
 #[derive(Clone)]
-struct Plan { stamp: Stamp, rows: Vec<(&'static str, Face)> }
+struct Plan { stamp: Stamp, rows: Vec<(&'static str, Face)>, read: Option<ReadFace> }
 #[derive(Clone, Copy, PartialEq)]
 struct HitProof { key: &'static str, face: Face, rect: egui::Rect }
 #[derive(Clone)]
@@ -118,8 +131,10 @@ fn plan_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("w52-email-plan", 
 fn book_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("w52-email-painted", ctx.viewport_id())) }
 fn handle_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("w52-email-watch", ctx.viewport_id())) }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReturnAfter { Write, Reload }
 #[derive(Clone, Copy)]
-struct FocusReturn { scope: Scope, row: OptionRow }
+struct FocusReturn { scope: Scope, row: OptionRow, after: ReturnAfter }
 fn return_key(ctx:&egui::Context)->Id {Id::new(("w52-email-return-focus",ctx.viewport_id()))}
 fn return_owned(intent:FocusReturn, stamp:Stamp, current:Option<Id>)->bool {
     intent.scope==stamp.scope && current==Some(Id::unique(("bp-set-row",NOTIFICATIONS,OPEN)))
@@ -293,6 +308,7 @@ struct View {
     review: Option<Review>,
     pending: Option<Pending>,
     notice: Option<(EmailOption, &'static str)>,
+    recovery_row: Option<OptionRow>,
     failed: Option<Error>,
     confirmed: Option<Snapshot>,
     last_confirmed: Option<LastConfirmed>,
@@ -312,9 +328,8 @@ fn focus_row(bp: &mut BigPicture, key: &str) {
     bp.settings.last_row_index = None;
     bp.settings.rows_paused = None;
 }
-/// Pending cells are not focus targets. After the exact confirmed readback,
-/// restore the original cell only if the same visitor is still waiting on
-/// the explicit Close button; never steal a later independent focus.
+/// Pending cells are not focus targets. Return to the original enabled
+/// cell or to the explicit read-only retry, but never steal a later focus.
 pub(in crate::bigpicture::settings) fn restore_matrix_focus(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context) {
     let id=return_key(ctx);
     let Some(intent)=ctx.data(|d|d.get_temp::<FocusReturn>(id)) else{return;};
@@ -336,13 +351,43 @@ pub(in crate::bigpicture::settings) fn restore_matrix_focus(bp:&mut BigPicture,f
     let Some(view)=slot.as_ref().filter(|view|view.seen.continues(stamp)) else{
         drop(slot);ctx.data_mut(|d|d.remove::<FocusReturn>(id));return;
     };
-    if view.pending.is_some(){return;}
-    let confirmed=view.confirmed.as_ref().is_some_and(|snapshot|snapshot.is_current(&f.app.state))
-        && view.notice.is_some_and(|(option,_)|option==intent.row.option)
-        && matches!(face(ctx,intent.row.key),Some(Face::Toggle{value:Some(_),enabled:true}));
+    let state = &f.app.state;
+    // Use the exact current projection to avoid a watch completing between
+    // assembling the rows and painting/focusing them this pass.
+    let plan_id = plan_key(ctx);
+    let read = ctx.data(|d| d.get_temp::<Plan>(plan_id))
+        .filter(|plan| plan.stamp == stamp).and_then(|plan| plan.read);
+    let same_write = view.confirmed.as_ref().is_some_and(|snapshot|snapshot.is_current(state))
+        && view.notice.is_some_and(|(option,_)|option==intent.row.option);
+    let same_recovery = view.recovery_row.is_some_and(|row|row.option==intent.row.option);
+    let destination = return_destination(intent, read, same_write, same_recovery,
+        face(ctx, intent.row.key), face(ctx, RETRY));
+    if destination == ReturnDestination::Wait { return; }
     drop(slot);
     ctx.data_mut(|d|d.remove::<FocusReturn>(id));
-    if confirmed {focus_row(bp,intent.row.key);}
+    if let ReturnDestination::Focus(key) = destination { focus_row(bp, key); }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReturnDestination { Wait, Stay, Focus(&'static str) }
+
+fn return_destination(
+    intent: FocusReturn, read: Option<ReadFace>, same_write: bool, same_recovery: bool,
+    row_face: Option<Face>, retry_face: Option<Face>,
+) -> ReturnDestination {
+    let same_ready = match intent.after {
+        ReturnAfter::Write => same_write,
+        ReturnAfter::Reload => same_recovery,
+    };
+    match read {
+        Some(ReadFace::Waiting) => ReturnDestination::Wait,
+        Some(ReadFace::Ready)
+            if same_ready && matches!(row_face, Some(Face::Toggle { value: Some(_), enabled: true })) =>
+                ReturnDestination::Focus(intent.row.key),
+        Some(ReadFace::Unavailable) if same_recovery && retry_face == Some(Face::Retry) =>
+            ReturnDestination::Focus(RETRY),
+        _ => ReturnDestination::Stay,
+    }
 }
 fn cancel_review<T>(scope: Scope, seen: Scope, slot:&mut Option<T>) -> Option<T> {
     if scope != seen {return None;} slot.take()
@@ -430,6 +475,20 @@ impl View {
         self.failed = Some(error);
         self.confirmed = None;
         self.notice = Some((row.option, error_text(error)));
+        self.recovery_row = Some(row);
+    }
+
+    fn failure_readout(&self, stamp: Stamp, now: std::time::Instant, error: Error) -> Row {
+        let row = self.recovery_row;
+        let last = row.and_then(|row| {
+            let index = OPTIONS.iter().position(|item| item.option == row.option)?;
+            self.last_confirmed.as_ref()?.value(stamp, now, index)
+        });
+        let reason = error_text(error);
+        let value = last.map_or_else(|| reason.to_owned(), |on| {
+            format!("{}\n{}: {}", reason, t!("Last confirmed"), if on { t!("On") } else { t!("Off") })
+        });
+        Row::Info { label: row.map_or_else(|| t!("Email"), |row| (row.label)()).into(), value }
     }
 
     fn retryable(&self, state: &client::State) -> bool {
@@ -463,7 +522,7 @@ fn open_action(stamp: Stamp) -> Act {
     act(move |bp,f,ctx| {
         if !action_current(bp,f,ctx,stamp,OPEN,Face::Open) || current_handle(ctx).is_some() { return; }
         let watch = f.app.client.try_watch_account_email_options(&f.app.state);
-        let handle = Arc::new(Mutex::new(Some(View { seen:stamp,watch,review:None,pending:None,notice:None,failed:None,confirmed:None,last_confirmed:None })));
+        let handle = Arc::new(Mutex::new(Some(View { seen:stamp,watch,review:None,pending:None,notice:None,recovery_row:None,failed:None,confirmed:None,last_confirmed:None })));
         let key = handle_key(ctx);
         ctx.data_mut(|d| d.insert_temp(key,handle));
         focus_row(bp, OPEN);
@@ -493,7 +552,15 @@ fn retry_action(stamp: Stamp) -> Act {
         view.failed = None;
         view.notice = None;
         view.watch = f.app.client.try_watch_account_email_options(state);
+        let recovery_row = view.recovery_row;
         drop(slot);
+        if let Some(row) = recovery_row {
+            let return_id = return_key(ctx);
+            ctx.data_mut(|d| d.insert_temp(return_id, FocusReturn {
+                scope: stamp.scope, row, after: ReturnAfter::Reload,
+            }));
+            focus_row(bp, OPEN);
+        }
         ctx.request_repaint();
     })
 }
@@ -513,6 +580,7 @@ fn review_action(stamp: Stamp, row: OptionRow, before: Snapshot, value: bool) ->
         let target=value;
         view.review=Some(Review { row,target,before,opened:stamp.frame });
         view.notice=None;
+        view.recovery_row=None;
         drop(slot);
         bp.settings.email_review_back=Some(Back{scope:stamp.scope,handle:Arc::downgrade(&handle)});
         focus_row(bp,CANCEL); // default cancel, never default write
@@ -535,7 +603,6 @@ fn review_effect(stamp: Stamp, expected: Face, confirm: bool) -> Act {
         // fails, the receipt closes or Steam cannot confirm the change.
         view.review=None;
         bp.settings.email_review_back=None;
-        let mut pending_return=false;
         if confirm {
             let state=&f.app.state;
             let current=matches!(view.read(state),State::Ready(now) if same_snapshot(&review.before,&now,state));
@@ -543,7 +610,6 @@ fn review_effect(stamp: Stamp, expected: Face, confirm: bool) -> Act {
                 .and_then(|confirmed|f.app.client.try_set_account_email_option_confirmed(state,confirmed));
             if let Some(receiver)=reply {
                 view.pending=Some(Pending{row:review.row,target:review.target,receiver});
-                pending_return=true;
                 view.confirmed=None;
                 view.notice=None;
             } else {
@@ -553,10 +619,10 @@ fn review_effect(stamp: Stamp, expected: Face, confirm: bool) -> Act {
         drop(slot);
         let return_id=return_key(ctx);
         ctx.data_mut(|d| {
-            if pending_return {d.insert_temp(return_id,FocusReturn{scope:stamp.scope,row:review.row});}
+            if confirm {d.insert_temp(return_id,FocusReturn{scope:stamp.scope,row:review.row,after:ReturnAfter::Write});}
             else {d.remove::<FocusReturn>(return_id);}
         });
-        focus_row(bp,if pending_return {OPEN} else {review.row.key});
+        focus_row(bp,if confirm {OPEN} else {review.row.key});
         ctx.request_repaint();
     })
 }
@@ -572,7 +638,7 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
     };
     register_retirement(ctx);
     let starting_rows=rows.len();
-    let mut plan=Plan{stamp,rows:Vec::new()};
+    let mut plan=Plan{stamp,rows:Vec::new(),read:None};
     let mut handle=current_handle(ctx);
     if handle.as_ref().is_some_and(|h|h.try_lock().ok().and_then(|slot|slot.as_ref().map(|v|v.seen.continues(stamp)))!=Some(true)) {
         retire(ctx);clear_proof(ctx);handle=None;
@@ -584,8 +650,24 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&mut BigPicture,f:&Frame,ctx:&egui::C
                 view.poll(&f.app.state);
                 let state=&f.app.state;
                 let read=view.read(state);
+                plan.read=Some((&read).into());
                 view.observe_display(stamp, &read, state);
-                if view.retryable(state) {
+                if let State::Ready(snapshot) = &read
+                    && let Some(row) = OPTIONS.into_iter().find(|row| {
+                        bp.focus.current == Some(Id::unique(("bp-set-row", NOTIFICATIONS, row.key)))
+                            && display_value(snapshot, state, row.option).is_some()
+                    })
+                {
+                    // A later read failure can explain the last category
+                    // this visitor actually reached, even without a write.
+                    view.recovery_row = Some(row);
+                }
+                if let State::Unavailable(error) = &read {
+                    // Matrix glyphs do not carry disabled toggle notes. A
+                    // single passive status stays visible beside recovery.
+                    rows.push(view.failure_readout(stamp, std::time::Instant::now(), *error));
+                }
+                if view.review.is_none() && view.pending.is_none() && matches!(&read, State::Unavailable(_)) {
                     push_button(rows, &mut plan, RETRY, t!("Try again").into(), Face::Retry, retry_action(stamp));
                 } else if bp.focus.current == Some(Id::unique(("bp-set-row", NOTIFICATIONS, RETRY))) {
                     focus_row(bp, OPEN);
@@ -695,7 +777,7 @@ mod tests {
     #[test]
     fn w52_email_matrix_focus_return_is_same_visit_and_waiting_target_only() {
         let s=stamp();
-        let intent=FocusReturn{scope:s.scope,row:OPTIONS[2]};
+        let intent=FocusReturn{scope:s.scope,row:OPTIONS[2],after:ReturnAfter::Write};
         let waiting=Id::unique(("bp-set-row",NOTIFICATIONS,OPEN));
         assert!(return_owned(intent,s,Some(waiting)));
         assert!(!return_owned(intent,s,Some(Id::new("different-focus"))));
@@ -716,7 +798,7 @@ mod tests {
                 s.scope.viewport=ctx.viewport_id();
                 s.frame=ctx.cumulative_frame_nr();s.pass=ctx.cumulative_pass_nr();
                 let key=plan_key(ctx);
-                ctx.data_mut(|d|d.insert_temp(key,Plan{stamp:s,rows:vec![
+                ctx.data_mut(|d|d.insert_temp(key,Plan{stamp:s,read:Some(ReadFace::Ready),rows:vec![
                     (global,Face::Toggle{value:global_on,enabled:global_on.is_some()}),
                     (optional,Face::Toggle{value:Some(true),enabled:global_on==Some(true)}),
                 ]}));
@@ -782,7 +864,7 @@ mod tests {
         assert_eq!(cancel_review(s.scope,s.scope,&mut review),None);
         let (tx,rx)=oneshot::channel();
         let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None,
-            pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,failed:None,confirmed:None,last_confirmed:None})));
+            pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,recovery_row:None,failed:None,confirmed:None,last_confirmed:None})));
         let ctx=egui::Context::default();
         let key=handle_key(&ctx);ctx.data_mut(|d|d.insert_temp(key,handle.clone()));
         retire(&ctx);
@@ -791,7 +873,7 @@ mod tests {
         assert!(current_handle(&ctx).is_none());
         let (tx,rx)=oneshot::channel();
         let mut new=View{seen:Stamp{scope:Scope{connection:10,..s.scope},..s},watch:None,review:None,
-            pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,failed:None,confirmed:None,last_confirmed:None};
+            pending:Some(Pending{row:OPTIONS[0],target:true,receiver:rx}),notice:None,recovery_row:None,failed:None,confirmed:None,last_confirmed:None};
         drop(tx);
         new.poll(&client::State::default());
         assert!(new.pending.is_none()&&new.failed==Some(Error::WriteUnconfirmed)&&new.confirmed.is_none());
@@ -816,7 +898,7 @@ mod tests {
             assert_eq!(old.value(Stamp{scope,..s},now,0),None);
         }
         let mut view = View { seen:s, watch:None, review:None, pending:None,
-            notice:None, failed:None, confirmed:None, last_confirmed:Some(old) };
+            notice:None, recovery_row:None, failed:None, confirmed:None, last_confirmed:Some(old) };
         let state = client::State::default();
         let (_tx,rx) = oneshot::channel();
         view.pending = Some(Pending{row:OPTIONS[0],target:false,receiver:rx});
@@ -828,6 +910,61 @@ mod tests {
         assert!(matches!(view.read(&state),State::Unavailable(Error::WriteUnconfirmed)));
         view.observe_display(s,&State::Unavailable(Error::NotCurrent),&state);
         assert!(view.last_confirmed.is_none());
+    }
+
+    #[test]
+    fn w53_email_failed_readback_reports_only_its_scoped_confirmed_value() {
+        let s = stamp();
+        let now = std::time::Instant::now();
+        let until = now + std::time::Duration::from_secs(1);
+        let (tx, rx) = oneshot::channel();
+        let mut values = [None; OPTIONS.len()];
+        values[2] = Some(false);
+        let mut view = View {
+            seen: s, watch: None, review: None,
+            pending: Some(Pending { row: OPTIONS[2], target: false, receiver: rx }),
+            notice: None, recovery_row: None, failed: None, confirmed: None,
+            last_confirmed: Some(LastConfirmed { scope: s.scope, until, values }),
+        };
+        let state = client::State::default();
+        assert_eq!(ReadFace::from(&view.read(&state)), ReadFace::Waiting);
+        assert!(tx.send(Err(Error::WriteUnconfirmed)).is_ok());
+        view.poll(&state);
+        assert!(view.retryable(&state));
+        let value = |scope, time| match view.failure_readout(scope, time, Error::WriteUnconfirmed) {
+            Row::Info { label, value } => {
+                assert_eq!(label, (OPTIONS[2].label)());
+                value
+            }
+            _ => panic!("failure is always read-only"),
+        };
+        let reason = error_text(Error::WriteUnconfirmed);
+        assert_eq!(value(s, now), format!("{}\n{}: {}", reason, t!("Last confirmed"), t!("Off")));
+        assert_eq!(value(s, until), reason);
+        assert_eq!(value(Stamp { scope: Scope { visit: 12, ..s.scope }, ..s }, now), reason);
+        assert_eq!(value(Stamp { scope: Scope { owner: 8, ..s.scope }, ..s }, now), reason);
+    }
+
+    #[test]
+    fn w53_email_return_uses_only_same_attempt_and_current_pass_faces() {
+        use ReturnDestination::{Focus, Stay, Wait};
+        let s = stamp();
+        let row = OPTIONS[2];
+        let write = FocusReturn { scope: s.scope, row, after: ReturnAfter::Write };
+        let retry = FocusReturn { after: ReturnAfter::Reload, ..write };
+        let unavailable = Some(ReadFace::Unavailable);
+        let ready = Some(ReadFace::Ready);
+        let enabled = Some(Face::Toggle { value: Some(true), enabled: true });
+        let unknown = Some(Face::Toggle { value: None, enabled: false });
+        assert_eq!(return_destination(write, Some(ReadFace::Waiting), false, false, unknown, None), Wait);
+        assert_eq!(return_destination(write, unavailable, false, true, unknown, Some(Face::Retry)), Focus(RETRY));
+        assert_eq!(return_destination(write, unavailable, false, false, unknown, Some(Face::Retry)), Stay);
+        assert_eq!(return_destination(retry, unavailable, false, true, unknown, None), Stay);
+        assert_eq!(return_destination(write, ready, true, false, enabled, None), Focus(row.key));
+        assert_eq!(return_destination(write, ready, false, true, enabled, None), Stay);
+        assert_eq!(return_destination(retry, ready, false, true, enabled, None), Focus(row.key));
+        assert_eq!(return_destination(retry, ready, false, true, unknown, None), Stay);
+        assert_eq!(return_destination(retry, None, false, true, enabled, None), Stay);
     }
 
     #[test]
@@ -854,7 +991,7 @@ mod tests {
         let mut output=ctx.run_ui(Default::default(),|ui| {
             let ctx=ui.ctx();register_retirement(ctx);
             let mut s=stamp();s.scope.viewport=ctx.viewport_id();s.frame=ctx.cumulative_frame_nr();s.pass=ctx.cumulative_pass_nr();
-            let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None,pending:None,notice:None,failed:None,confirmed:None,last_confirmed:None})));
+            let handle=Arc::new(Mutex::new(Some(View{seen:s,watch:None,review:None,pending:None,notice:None,recovery_row:None,failed:None,confirmed:None,last_confirmed:None})));
             let key=handle_key(ctx);let book=book_key(ctx);
             ctx.data_mut(|d|{d.insert_temp(key,handle.clone());d.insert_temp(book,PaintBook{prior:None,current:Some(Painted{stamp:s,visible:true,visible_keys:vec![OPEN],hits:vec![]})});});
             hold=Some(handle);

@@ -4,7 +4,7 @@
 //! History persistence (`serverbrowser_hist.vdf`), LAN A2S discovery, Friends'
 //! active servers, and live A2S Info / Players / Rules inspection.
 
-use client::{Command, Event, a2s, game_servers::ServerRowKey};
+use client::{Command, Event, a2s, game_servers::{BrowserServerPart, ServerRowKey}};
 use egui::{Align, CornerRadius, Layout, Margin, Sense, Stroke, Ui, vec2};
 use extensions::{Action, Ctx, Extension, Manifest, PageSpec};
 use i18n::t;
@@ -42,6 +42,14 @@ enum DetailTab {
 }
 
 type BrowserRow = (ServerRowKey, GameServerEntry);
+
+#[derive(Default)]
+struct DetailReadback {
+    request: Option<u64>,
+    info: Option<a2s::ServerInfo>,
+    players: Option<Result<Vec<a2s::ServerPlayer>, String>>,
+    rules: Option<Result<Vec<(String, String)>, String>>,
+}
 
 fn server_column_widths(width: f32) -> [f32; 5] {
     let width = width.max(0.0);
@@ -110,16 +118,16 @@ pub struct Servers {
     saw_login: bool,
     details: Option<String>,
     detail_visit: Option<u64>,
-    players_seen: bool,
-    rules_seen: bool,
+    detail_readback: DetailReadback,
     detail_tab: DetailTab,
     connect_banner: Option<(String, Option<String>)>,
     pending_connect_query: Option<String>,
     add_dialog: Option<(String, String)>,
     add_error: Option<String>,
     local_lists: Option<(PathBuf, u32, ServerBrowserLists)>,
-    live_info: HashMap<String, a2s::ServerInfo>,
-    queried_saved: HashSet<String>,
+    live_info: HashMap<ServerRowKey, a2s::ServerInfo>,
+    queried_saved: HashSet<ServerRowKey>,
+    pending_saved: HashMap<u64, (String, ServerRowKey)>,
     initialized: bool,
 }
 
@@ -159,8 +167,7 @@ impl Default for Servers {
             saw_login: false,
             details: None,
             detail_visit: None,
-            players_seen: false,
-            rules_seen: false,
+            detail_readback: DetailReadback::default(),
             detail_tab: DetailTab::Players,
             connect_banner: None,
             pending_connect_query: None,
@@ -169,6 +176,7 @@ impl Default for Servers {
             local_lists: None,
             live_info: HashMap::new(),
             queried_saved: HashSet::new(),
+            pending_saved: HashMap::new(),
             initialized: false,
         }
     }
@@ -232,17 +240,81 @@ impl Servers {
         self.bind_scope(&ctx.local.steam_root, id, account)
     }
 
-    fn begin_details(&mut self, addr: &str, visit: Option<u64>) {
+    fn begin_details(&mut self, addr: &str, visit: Option<u64>) -> u64 {
         self.clear_details();
         self.details = Some(addr.to_string());
         self.detail_visit = visit;
+        self.request_seq += 1;
+        let request_id = self.request_seq;
+        self.detail_readback.request = Some(request_id);
+        if let Some(key) = self.saved_detail_key().cloned() {
+            // A fresh explicit read supersedes an automatic probe of this row.
+            self.pending_saved.retain(|_, (_, pending_key)| *pending_key != key);
+            self.queried_saved.insert(key);
+        }
+        request_id
+    }
+
+    fn saved_detail_key(&self) -> Option<&ServerRowKey> {
+        if matches!(self.tab, ServerTab::Internet | ServerTab::Lan) {
+            return None;
+        }
+        let visit = self.detail_visit?;
+        self.row_visits.iter().find_map(|(key, id)| (*id == visit).then_some(key))
     }
 
     fn clear_details(&mut self) {
         self.details = None;
         self.detail_visit = None;
-        self.players_seen = false;
-        self.rules_seen = false;
+        self.detail_readback = DetailReadback::default();
+    }
+
+    fn restart_saved_probes(&mut self) {
+        self.pending_saved.clear();
+        self.queried_saved.clear();
+    }
+
+    fn probe_saved_row(&mut self, row: &GameServerEntry) -> Option<u64> {
+        let key = ServerRowKey::from(row);
+        if self.queried_saved.len() >= 48 || !self.queried_saved.insert(key.clone()) {
+            return None;
+        }
+        Some(self.register_saved_probe(row, key))
+    }
+
+    fn register_saved_probe(&mut self, row: &GameServerEntry, key: ServerRowKey) -> u64 {
+        self.request_seq += 1;
+        self.pending_saved.insert(self.request_seq, (row.addr.clone(), key));
+        self.request_seq
+    }
+
+    fn apply_browser_part(&mut self, request_id: u64, addr: &str, part: &BrowserServerPart) {
+        if self.detail_readback.request == Some(request_id)
+            && self.details.as_deref() == Some(addr)
+            && self.row_visit_is_live(self.detail_visit)
+        {
+            match part {
+                BrowserServerPart::Info(Ok(info)) => {
+                    self.detail_readback.info = Some(info.clone());
+                    if let Some(key) = self.saved_detail_key().cloned() {
+                        self.live_info.insert(key, info.clone());
+                    }
+                }
+                BrowserServerPart::Info(Err(_)) => {}
+                BrowserServerPart::Players(result) => self.detail_readback.players = Some(result.clone()),
+                BrowserServerPart::Rules(result) => self.detail_readback.rules = Some(result.clone()),
+            }
+            return;
+        }
+        let BrowserServerPart::Info(result) = part else { return };
+        if self.pending_saved.get(&request_id).is_none_or(|(expected, _)| expected != addr) {
+            return;
+        }
+        if let Some((_, key)) = self.pending_saved.remove(&request_id) {
+            if let Ok(info) = result {
+                self.live_info.insert(key, info.clone());
+            }
+        }
     }
 
     fn set_tab(&mut self, tab: ServerTab) {
@@ -304,6 +376,7 @@ impl Servers {
     }
 
     fn retire_tab_rows(&mut self) {
+        self.restart_saved_probes();
         self.reset_rows = true;
         self.restore_selection = false;
         self.focus_after_unfavorite = None;
@@ -440,7 +513,10 @@ impl Servers {
                 ctx.send(Command::DiscoverLanServers { request_id: req });
             }
             ServerTab::Favorites | ServerTab::History | ServerTab::Friends => {
-                self.queried_saved.clear();
+                self.restart_saved_probes();
+                if self.detail_visit.is_some() {
+                    self.clear_details();
+                }
                 self.reload_lists(ctx);
             }
         }
@@ -467,20 +543,35 @@ impl Servers {
             ping_ms: 0,
             tags: String::new(),
         };
-        if let Some(live) = self.live_info.get(&s.addr) {
-            if !live.name.is_empty() {
-                entry.name = live.name.clone();
-            }
-            entry.map = live.map.clone();
-            entry.description = live.game.clone();
-            entry.players = u32::from(live.players);
-            entry.max_players = u32::from(live.max_players);
-            entry.bots = u32::from(live.bots);
-            entry.password = live.password;
-            entry.secure = live.vac;
-            entry.ping_ms = live.ping_ms;
+        if let Some(live) = self.live_info.get(&ServerRowKey::from(&entry)) {
+            Self::apply_live_info(&mut entry, live);
         }
         entry
+    }
+
+    fn apply_live_info(entry: &mut GameServerEntry, live: &a2s::ServerInfo) {
+        if !live.name.is_empty() {
+            entry.name = live.name.clone();
+        }
+        entry.map = live.map.clone();
+        entry.description = live.game.clone();
+        entry.players = u32::from(live.players);
+        entry.max_players = u32::from(live.max_players);
+        entry.bots = u32::from(live.bots);
+        entry.password = live.password;
+        entry.secure = live.vac;
+        entry.ping_ms = live.ping_ms;
+    }
+
+    fn matches_game(&self, entry: &GameServerEntry) -> bool {
+        self.filter_app.is_none_or(|app| entry.app_id == 0 || entry.app_id == app)
+    }
+
+    fn matches_status(&self, entry: &GameServerEntry, known_info: bool) -> bool {
+        (!self.has_players || entry.players != 0)
+            && (!self.not_full || (entry.max_players != 0 && entry.players < entry.max_players))
+            && (!self.no_password || (known_info && !entry.password))
+            && (!self.vac_secure || entry.secure)
     }
 
     fn current_rows(&mut self, ctx: &Ctx) -> Vec<BrowserRow> {
@@ -519,10 +610,12 @@ impl Servers {
             }
         };
 
-        if !matches!(self.tab, ServerTab::Internet | ServerTab::Lan) {
-            for r in &rows {
-                if self.queried_saved.len() < 48 && self.queried_saved.insert(r.addr.clone()) {
-                    ctx.send(Command::QueryServer { addr: r.addr.clone() });
+        rows.retain(|row| self.matches_game(row));
+        let saved_rows = !matches!(self.tab, ServerTab::Internet | ServerTab::Lan);
+        if saved_rows {
+            for row in &rows {
+                if let Some(request_id) = self.probe_saved_row(row) {
+                    ctx.send(Command::QueryBrowserServer { request_id, addr: row.addr.clone(), details: false });
                 }
             }
         }
@@ -530,11 +623,6 @@ impl Servers {
         let q = self.search.trim().to_ascii_lowercase();
         let m_q = self.map_filter.trim().to_ascii_lowercase();
         rows.retain(|s| {
-            if let Some(app) = self.filter_app {
-                if s.app_id != 0 && s.app_id != app {
-                    return false;
-                }
-            }
             if !q.is_empty()
                 && !s.name.to_ascii_lowercase().contains(&q)
                 && !s.addr.to_ascii_lowercase().contains(&q)
@@ -546,19 +634,8 @@ impl Servers {
             if !m_q.is_empty() && !s.map.to_ascii_lowercase().contains(&m_q) {
                 return false;
             }
-            if self.has_players && s.players == 0 {
-                return false;
-            }
-            if self.not_full && s.max_players > 0 && s.players >= s.max_players {
-                return false;
-            }
-            if self.no_password && s.password {
-                return false;
-            }
-            if self.vac_secure && !s.secure {
-                return false;
-            }
-            true
+            let known_info = !saved_rows || self.live_info.contains_key(&ServerRowKey::from(s));
+            self.matches_status(s, known_info)
         });
 
         self.sort_rows(rows)
@@ -596,6 +673,14 @@ impl Servers {
         if self.is_favorite(&entry.addr) {
             if let Ok(lists) = local::servers::remove_favorite(&root, acct, &entry.addr) {
                 self.local_lists = Some((root, acct, lists));
+                // Removal is a hard gap even if the same endpoint is added again.
+                if self.tab == ServerTab::Favorites {
+                    let key = ServerRowKey::from(entry);
+                    self.live_info.remove(&key);
+                    self.queried_saved.remove(&key);
+                    self.pending_saved.retain(|_, (_, pending_key)| *pending_key != key);
+                    self.clear_details();
+                }
                 return true;
             }
         } else {
@@ -705,8 +790,8 @@ impl Extension for Servers {
         match event {
             Event::LoggedOut { .. } | Event::LoginCancelled => self.saw_login = true,
             Event::LoggedIn { .. } | Event::LoginFailed(_) | Event::ConnectionError { .. }
-            | Event::GameServerList { .. } | Event::LanServerList { .. } | Event::ServerInfo { .. }
-            | Event::ServerPlayers { .. } | Event::ServerRules { .. } => {}
+            | Event::GameServerList { .. } | Event::LanServerList { .. }
+            | Event::BrowserServerPart { .. } => {}
             _ => return,
         }
         if !self.sync_scope(ctx) {
@@ -721,13 +806,7 @@ impl Extension for Servers {
                 self.lan_loading = false;
                 self.lan = servers.clone();
             }
-            Event::ServerPlayers { addr, .. } if self.details.as_ref() == Some(addr) => self.players_seen = true,
-            Event::ServerRules { addr, .. } if self.details.as_ref() == Some(addr) => self.rules_seen = true,
-            Event::ServerInfo { addr, result: Ok(info) }
-                if self.queried_saved.contains(addr) || self.details.as_ref() == Some(addr) || self.is_favorite(addr) =>
-            {
-                self.live_info.insert(addr.clone(), info.clone());
-            }
+            Event::BrowserServerPart { request_id, addr, part } => self.apply_browser_part(*request_id, addr, part),
             _ => {}
         }
     }
@@ -746,8 +825,8 @@ impl Servers {
         let t = ctx.theme.clone();
         let row_scope = ui.id().with("server-row-visit");
         if let Some(addr) = self.pending_connect_query.take() {
-            self.begin_details(&addr, None);
-            ctx.send(Command::QueryServerDetails { addr });
+            let request_id = self.begin_details(&addr, None);
+            ctx.send(Command::QueryBrowserServer { request_id, addr, details: true });
         }
         if !self.initialized {
             self.refresh_tab(ctx);
@@ -780,13 +859,18 @@ impl Servers {
                 ui.add_space(10.0);
 
                 if let Some((addr, pw)) = self.connect_banner.clone() {
-                    let banner_entry = self.merge_saved(&SavedServer {
+                    let mut banner_entry = self.merge_saved(&SavedServer {
                         addr: addr.clone(),
                         name: addr.clone(),
                         app_id: self.filter_app.unwrap_or(0),
                         game_dir: String::new(),
                         last_played: 0,
                     });
+                    if self.detail_visit.is_none() && self.details.as_ref() == Some(&addr) {
+                        if let Some(info) = &self.detail_readback.info {
+                            Self::apply_live_info(&mut banner_entry, info);
+                        }
+                    }
                     egui::Frame::new()
                         .fill(t.accent.gamma_multiply(0.14))
                         .stroke(Stroke::new(1.0, t.accent))
@@ -1049,11 +1133,16 @@ impl Servers {
                     let (addr, _) = self.connect_banner.as_ref().filter(|_| self.inspect_banner)?;
                     Some((self.merge_saved(&SavedServer { addr: addr.clone(), ..Default::default() }), None))
                 });
-                if let Some((entry, visit)) = inspect {
+                if let Some((mut entry, visit)) = inspect {
                     ui.add_space(8.0);
+                    let show_details = self.details.as_ref() == Some(&entry.addr) && self.detail_visit == visit;
+                    if show_details {
+                        if let Some(info) = &self.detail_readback.info {
+                            Self::apply_live_info(&mut entry, info);
+                        }
+                    }
                     let addr = &entry.addr;
                     let is_fav = self.is_favorite(addr);
-                    let show_details = self.details.as_ref() == Some(addr) && self.detail_visit == visit;
                     let inspector_id = ("server-inspector", visit, addr);
                     egui::Frame::new()
                         .fill(t.chrome)
@@ -1094,7 +1183,7 @@ impl Servers {
                             });
                             ui.add_space(4.0);
                             egui::ScrollArea::vertical().id_salt((inspector_id, self.detail_tab as u8)).max_height(105.0).show(ui, |ui| match self.detail_tab {
-                                DetailTab::Players => match ctx.state.server_players.get(addr).filter(|_| self.players_seen && show_details) {
+                                DetailTab::Players => match self.detail_readback.players.as_ref().filter(|_| show_details) {
                                     Some(Ok(players)) if players.is_empty() => {
                                         ui.label(w::text(t!("No player details reported."), 12.5, t.text_faint));
                                     }
@@ -1115,7 +1204,7 @@ impl Servers {
                                         ui.label(w::text(t!("Select Query to fetch player details."), 12.5, t.text_faint));
                                     }
                                 },
-                                DetailTab::Rules => match ctx.state.server_rules.get(addr).filter(|_| self.rules_seen && show_details) {
+                                DetailTab::Rules => match self.detail_readback.rules.as_ref().filter(|_| show_details) {
                                     Some(Ok(rules)) if rules.is_empty() => {
                                         ui.label(w::text(t!("No rules reported."), 12.5, t.text_faint));
                                     }
@@ -1173,11 +1262,18 @@ impl Servers {
                                 game_dir: String::new(),
                                 last_played: now,
                             };
-                            if let Ok(lists) = local::servers::add_favorite(&root, acct, saved) {
+                            if let Ok(lists) = local::servers::add_favorite(&root, acct, saved.clone()) {
                                 self.local_lists = Some((root, acct, lists));
+                                self.set_tab(ServerTab::Favorites);
+                                let row = self.merge_saved(&saved);
+                                if self.matches_game(&row) {
+                                    let key = ServerRowKey::from(&row);
+                                    if self.queried_saved.insert(key.clone()) {
+                                        let request_id = self.register_saved_probe(&row, key);
+                                        ctx.send(Command::QueryBrowserServer { request_id, addr: row.addr, details: false });
+                                    }
+                                }
                             }
-                            self.set_tab(ServerTab::Favorites);
-                            ctx.send(Command::QueryServer { addr: addr_in.trim().to_string() });
                             keep_open = false;
                         } else {
                             self.add_error = Some(t!("Enter a valid IPv4 address and port (a.b.c.d:port).").to_string());
@@ -1197,8 +1293,8 @@ impl Servers {
             self.last_primary_row = clicked_row.filter(|visit| self.row_visit_is_live(Some(*visit)));
         }
         if let Some((addr, visit)) = query_details.filter(|(_, visit)| self.row_visit_is_live(*visit)) {
-            self.begin_details(&addr, visit);
-            ctx.send(Command::QueryServerDetails { addr });
+            let request_id = self.begin_details(&addr, visit);
+            ctx.send(Command::QueryBrowserServer { request_id, addr, details: true });
         }
         if let Some((entry, visit)) = fav_toggle_entry.filter(|(_, visit)| self.row_visit_is_live(*visit)) {
             if self.toggle_favorite(ctx, &entry) && self.tab == ServerTab::Favorites {
@@ -1222,12 +1318,13 @@ mod tests {
         assert!(page.bind_scope(root, 0, 7));
         assert!(page.bind_scope(root, 7, 7));
         page.local_lists = Some((root.to_path_buf(), 7, ServerBrowserLists::default()));
-        page.request_seq = 23;
-        page.internet_req = Some(23);
+        page.request_seq = 21;
+        page.internet_req = Some(21);
         page.add_dialog = Some(("fixture".into(), "42".into()));
         page.on_navigate("servers", Some("connect:fixture|example"));
         page.begin_details("fixture", None);
-        page.queried_saved.insert("fixture".into());
+        let saved_fixture = GameServerEntry { addr: "fixture".into(), ..Default::default() };
+        assert_eq!(page.probe_saved_row(&saved_fixture), Some(23));
         assert!(page.bind_scope(root, 7, 7) && page.connect_banner.is_some());
         assert!(page.bind_scope(root, (1u64 << 32) + 7, 7));
         assert!(page.local_lists.is_none() && page.details.is_none() && page.queried_saved.is_empty());
@@ -1431,6 +1528,102 @@ mod tests {
         assert!(!Servers::take_list_reply(&mut page.internet_req, 18));
         assert!(!Servers::take_list_reply(&mut page.lan_req, 17));
         assert!(!Servers::take_list_reply(&mut page.internet_req, 16));
+    }
+
+    #[test]
+    fn favorite_info_is_bound_to_current_refresh_game_and_account_even_at_same_address() {
+        let root = std::path::Path::new("synthetic");
+        let mut page = Servers::default();
+        assert!(page.bind_scope(root, 7, 7));
+        page.set_tab(ServerTab::Favorites);
+        page.set_game_filter(Some(42));
+        let favorite = row(42, 27015, 0);
+        let other_game = row(43, 27015, 0);
+        let fixture = |players| BrowserServerPart::Info(Ok(a2s::ServerInfo {
+            players,
+            max_players: 32,
+            ..Default::default()
+        }));
+        let old = page.probe_saved_row(&favorite).unwrap();
+        page.restart_saved_probes();
+        let current = page.probe_saved_row(&favorite).unwrap();
+        page.apply_browser_part(current, "192.0.2.12:27015", &fixture(20));
+        page.apply_browser_part(old, &favorite.addr, &fixture(20));
+        assert!(page.live_info.is_empty());
+        page.apply_browser_part(current, &favorite.addr, &fixture(4));
+        page.apply_browser_part(current, &favorite.addr, &fixture(20));
+        assert_eq!(page.live_info[&ServerRowKey::from(&favorite)].players, 4);
+
+        page.restart_saved_probes();
+        let obsolete = page.probe_saved_row(&favorite).unwrap();
+        page.set_game_filter(Some(43));
+        assert!(!page.matches_game(&favorite));
+        let new_game = page.probe_saved_row(&other_game).unwrap();
+        page.apply_browser_part(obsolete, &favorite.addr, &fixture(20));
+        assert_eq!(page.live_info[&ServerRowKey::from(&favorite)].players, 4);
+        assert!(!page.live_info.contains_key(&ServerRowKey::from(&other_game)));
+        page.apply_browser_part(new_game, &other_game.addr, &fixture(11));
+        assert_eq!(page.live_info[&ServerRowKey::from(&other_game)].players, 11);
+
+        let saved = SavedServer { addr: other_game.addr.clone(), app_id: 43, ..Default::default() };
+        page.restart_saved_probes();
+        let timeout = page.probe_saved_row(&other_game).unwrap();
+        page.apply_browser_part(timeout, &other_game.addr, &BrowserServerPart::Info(Err("offline".into())));
+        assert_eq!(page.merge_saved(&saved).players, 11, "a failed refresh preserves the last exact cache");
+
+        page.restart_saved_probes();
+        let old_login = page.probe_saved_row(&other_game).unwrap();
+        assert!(page.bind_scope(root, (1u64 << 32) + 7, 7));
+        let new_login = page.probe_saved_row(&other_game).unwrap();
+        assert_ne!(old_login, new_login);
+        page.apply_browser_part(old_login, &other_game.addr, &fixture(20));
+        assert!(page.live_info.is_empty(), "old account cannot fill a replacement scope");
+    }
+
+    #[test]
+    fn favorite_detail_parts_do_not_restore_retired_selection_or_replace_current_cache() {
+        let mut page = Servers::default();
+        page.set_tab(ServerTab::Favorites);
+        let favorite = row(42, 27015, 0);
+        let key = ServerRowKey::from(&favorite);
+        let rows = page.sort_rows(vec![favorite.clone()]);
+        page.reconcile_rows(&rows);
+        let visit = page.row_visits[&key];
+        let auto = page.probe_saved_row(&favorite).unwrap();
+        let old = page.begin_details(&favorite.addr, Some(visit));
+        let current = page.begin_details(&favorite.addr, Some(visit));
+        let info = BrowserServerPart::Info(Ok(a2s::ServerInfo { name: "fresh".into(), ..Default::default() }));
+        let stale = BrowserServerPart::Info(Ok(a2s::ServerInfo { name: "retired".into(), ..Default::default() }));
+        page.apply_browser_part(current, &favorite.addr, &info);
+        page.apply_browser_part(auto, &favorite.addr, &stale);
+        page.apply_browser_part(old, &favorite.addr, &stale);
+        page.apply_browser_part(old, &favorite.addr, &BrowserServerPart::Players(Err("stale".into())));
+        assert_eq!(page.live_info[&key].name, "fresh");
+        assert!(page.detail_readback.players.is_none());
+        page.apply_browser_part(current, &favorite.addr, &BrowserServerPart::Players(Ok(Vec::new())));
+        assert!(matches!(page.detail_readback.players.as_ref(), Some(Ok(_))));
+
+        page.set_game_filter(Some(43));
+        page.reconcile_rows(&[]);
+        page.apply_browser_part(current, &favorite.addr, &BrowserServerPart::Rules(Ok(vec![("stale".into(), "value".into())])));
+        assert!(page.detail_readback.rules.is_none());
+        assert!(!page.row_visit_is_live(Some(visit)));
+    }
+
+    #[test]
+    fn favorite_offline_info_does_not_satisfy_unverified_status_filters() {
+        let mut page = Servers::default();
+        let saved = SavedServer { addr: "192.0.2.11:27015".into(), app_id: 42, ..Default::default() };
+        let offline = page.merge_saved(&saved);
+        assert!(page.matches_status(&offline, false), "unfiltered saved cache remains visible");
+        page.no_password = true;
+        assert!(!page.matches_status(&offline, false));
+        page.not_full = true;
+        page.has_players = true;
+        page.vac_secure = true;
+        let known = GameServerEntry { players: 7, max_players: 8, secure: true, ..offline };
+        assert!(page.matches_status(&known, true));
+        assert!(!page.matches_status(&GameServerEntry { players: 8, ..known }, true));
     }
 
     #[test]

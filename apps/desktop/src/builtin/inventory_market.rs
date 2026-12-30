@@ -404,14 +404,11 @@ pub(crate) struct StripSale {
 
 impl Inventory {
     pub(crate) fn strip_sale(&self, state: &client::State, owner: SteamId) -> Option<StripSale> {
-        let ((app, context), asset) = self.strip_selection(state.steam_id, owner)?;
-        let asset = asset?;
         if owner != state.steam_id || self.writes_locked() || self.sell.is_some() ||
             self.trade.is_some() || self.external_handoff.is_some() || self.confirm_cancel.is_some() { return None; }
-        let inv = state.inventories.get(&(owner, app, context))?;
-        let item = super::linked_inventory_item(inv, owner, app, context, asset)?;
-        if !item.marketable || item.amount == 0 || item.market_hash_name.trim().is_empty()
-            || !self.item_visible(item, context, &self.search.trim().to_lowercase()) { return None; }
+        let (app, context, item) = self.strip_selected_tile(state, owner)?;
+        let asset = item.asset_id;
+        if !item.marketable || item.amount == 0 || item.market_hash_name.trim().is_empty() { return None; }
         let key = (app, item.market_hash_name.clone());
         let kind = match sale_fee_gate(state, owner, &key, item.market_fee, self.full_in_flight.contains(&key), None) {
             MarketFeeGate::Missing { retry: true } => StripSaleKind::Retry,

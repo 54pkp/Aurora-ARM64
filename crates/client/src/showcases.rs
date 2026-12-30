@@ -5,11 +5,34 @@
 use model::{AppId, Showcase, ShowcaseAchievement, ShowcaseFile, ShowcaseGame, ShowcaseGroup, ShowcaseSlot, SteamId, showcase as kind};
 use net::Connection;
 use proto::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const CLAN_BASE: u64 = 103582791429521408;
 /// Games whose achievements are looked up per profile.
 const MAX_GAMES: usize = 8;
+
+// The numbered slot is scoped to one customization, not the whole profile.
+// A contradictory refresh gives us no authoritative item for that position.
+fn ordered_slots(slots: &[ProfileCustomizationSlot]) -> Vec<&ProfileCustomizationSlot> {
+    let mut numbered: BTreeMap<u32, Option<&ProfileCustomizationSlot>> = BTreeMap::new();
+    let mut unnumbered = Vec::new();
+    for row in slots {
+        if let Some(position) = row.slot {
+            numbered
+                .entry(position)
+                .and_modify(|existing| {
+                    if *existing != Some(row) {
+                        *existing = None;
+                    }
+                })
+                .or_insert(Some(row));
+        } else {
+            // Older unnumbered rows are not evidence of position zero.
+            unnumbered.push(row);
+        }
+    }
+    numbered.into_values().flatten().chain(unnumbered).collect()
+}
 
 pub async fn load(conn: &Connection, steam_id: SteamId, language: &str) -> Result<Vec<Showcase>, String> {
     let r: CPlayerGetProfileCustomizationResponse = conn
@@ -26,9 +49,8 @@ pub async fn load(conn: &Connection, steam_id: SteamId, language: &str) -> Resul
         .map(|c| Showcase {
             kind: c.customization_type.unwrap_or(0),
             style: c.customization_style.unwrap_or(0),
-            slots: c
-                .slots
-                .iter()
+            slots: ordered_slots(&c.slots)
+                .into_iter()
                 .map(|s| ShowcaseSlot {
                     app_id: s.appid(),
                     file: (s.publishedfileid() != 0).then(|| ShowcaseFile { id: s.publishedfileid(), ..Default::default() }),
@@ -208,6 +230,42 @@ fn parse_group(body: &str) -> Option<ShowcaseGroup> {
 
 #[cfg(test)]
 mod tests {
+    use super::{ProfileCustomizationSlot, ordered_slots};
+
+    fn slot(position: Option<u32>, file: u64) -> ProfileCustomizationSlot {
+        ProfileCustomizationSlot {
+            slot: position,
+            publishedfileid: Some(file),
+            ..Default::default()
+        }
+    }
+
+    fn files(rows: &[ProfileCustomizationSlot]) -> Vec<u64> {
+        ordered_slots(rows).into_iter().map(|row| row.publishedfileid()).collect()
+    }
+
+    #[test]
+    fn w53_m28v_numbered_slots_are_reordered_and_ambiguous_positions_are_not_rendered() {
+        let first = slot(Some(0), 10);
+        let repeated = slot(Some(2), 20);
+        let last = slot(Some(4), 40);
+        let conflict = slot(Some(0), 11);
+        let legacy = slot(None, 90);
+        assert_eq!(
+            files(&[last.clone(), repeated.clone(), first.clone(), repeated.clone(), legacy.clone()]),
+            vec![10, 20, 40, 90]
+        );
+        assert_eq!(
+            files(&[first.clone(), conflict.clone(), first.clone(), last.clone(), repeated.clone()]),
+            vec![20, 40]
+        );
+        assert_eq!(files(&[last, conflict, first.clone(), repeated]), vec![20, 40]);
+        // A later authoritative snapshot is independent; no retired slot
+        // from a previous customization or refresh remains in this one.
+        assert_eq!(files(&[legacy.clone(), first]), vec![10, 90]);
+        assert_eq!(files(&[legacy, slot(None, 80)]), vec![90, 80]);
+    }
+
     #[test]
     fn reads_group_xml() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><memberList><groupID64>103582791429521408</groupID64><groupDetails><groupName><![CDATA[yanna <3]]></groupName><groupURL><![CDATA[yannaa]]></groupURL><avatarFull><![CDATA[https://avatars.example/x_full.jpg]]></avatarFull><memberCount>2</memberCount><membersInChat>0</membersInChat><membersInGame>0</membersInGame><membersOnline>2</membersOnline></groupDetails></memberList>"#;

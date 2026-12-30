@@ -95,6 +95,15 @@ pub async fn browse(conn: &Connection, app_id: AppId, filter: &str, max: u32) ->
     Ok(servers(&r))
 }
 
+/// Incremental A2S readback for a single browser request. Each part is
+/// routed through the requesting browser rather than a global address cache.
+#[derive(Clone, Debug)]
+pub enum BrowserServerPart {
+    Info(Result<crate::a2s::ServerInfo, String>),
+    Players(Result<Vec<crate::a2s::ServerPlayer>, String>),
+    Rules(Result<Vec<(String, String)>, String>),
+}
+
 /// Identity of a local browser row, not a network request or a saved-list key.
 /// In particular, addr can use the query port for multiple distinct game ports.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
