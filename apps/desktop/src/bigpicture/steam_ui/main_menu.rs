@@ -442,7 +442,7 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
         use crate::app::client_lifecycle::RecentRecordingState as Recent;
         let label = match running.recording.and_then(|recording| recording.recent) {
             Some(Recent::Saving) => t!("Game Recording: Saving clip…").to_owned(),
-            Some(Recent::Saved { duration_ms }) => t!("Game Recording: Clip saved ({seconds}s)", seconds = format!("{:.1}", duration_ms as f64 / 1000.0)).to_owned(),
+            Some(Recent::Saved { duration_ms }) => t!("Game Recording: Clip saved ({seconds}s)", seconds = crate::bigpicture::system::recording::saved_clip_seconds(duration_ms)).to_owned(),
             Some(Recent::Failed { reason }) => {
                 if reason == crate::app::client_lifecycle::RecordingSaveFailure::Unknown {
                     t!("Game Recording: Unable to save clip").to_owned()
@@ -2568,6 +2568,8 @@ mod tests {
         assert!(row(&running).contains(Failure::Authorization.message()));
         running.recording.as_mut().unwrap().recent = Some(Recent::Saving);
         assert_eq!(row(&running), t!("Game Recording: Saving clip…"));
+        running.recording.as_mut().unwrap().recent = Some(Recent::Saved { duration_ms: 29_999 });
+        assert_eq!(row(&running), t!("Game Recording: Clip saved ({seconds}s)", seconds = "29.999"));
         running.recording.as_mut().unwrap().recent = None;
         assert_eq!(row(&running), t!("Game Recording"));
     }
