@@ -84,6 +84,7 @@ pub(crate) struct InputProcessor {
     hold: u8,
     gate_level: u32,
     auto_gain: f32,
+    trailing_agc_zeros: usize,
 }
 
 impl Default for InputProcessor {
@@ -94,6 +95,7 @@ impl Default for InputProcessor {
             hold: 0,
             gate_level: GATE_FULL,
             auto_gain: 1.0,
+            trailing_agc_zeros: 0,
         }
     }
 }
@@ -107,6 +109,7 @@ impl InputProcessor {
         }
         if self.config.auto_gain_control != config.auto_gain_control {
             self.auto_gain = 1.0;
+            self.trailing_agc_zeros = 0;
         }
         self.config = config;
     }
@@ -117,6 +120,7 @@ impl InputProcessor {
         self.hold = 0;
         self.gate_level = if self.config.noise_gate == NoiseGateLevel::Off { GATE_FULL } else { 0 };
         self.auto_gain = 1.0;
+        self.trailing_agc_zeros = 0;
     }
 
     /// In-place, no allocation or buffering. All authorized frames, including
@@ -155,10 +159,19 @@ impl InputProcessor {
             // the damaged frame to seed the next frame's gain or gate.
             self.reset();
         }
-        if peak == 0.0 {
-            // Keep the gate's normal hold/release, but never carry a speech
-            // boost across hard silence.
-            self.auto_gain = 1.0;
+        if self.config.auto_gain_control {
+            // A full 20 ms dropout may straddle two nonempty captures. Forget
+            // the former source's gain regardless of packet alignment, while
+            // leaving the gate's ordinary syllable hold/release untouched.
+            let leading = samples.iter().take_while(|&&x| x == 0.0).count();
+            if self.trailing_agc_zeros + leading >= FRAME {
+                self.auto_gain = 1.0;
+            }
+            self.trailing_agc_zeros = if leading == FRAME {
+                FRAME
+            } else {
+                samples.iter().rev().take_while(|&&x| x == 0.0).count()
+            };
         }
         let rms = (sum / FRAME as f32).sqrt();
         if let Some(open) = self.config.noise_gate.threshold() {
@@ -339,6 +352,34 @@ mod duplex_tests {
             DuplexFilters::default().echo(&mut fresh, &reference)
         );
         assert_eq!(actual, fresh);
+    }
+
+    #[test]
+    fn w53_echo_preserves_short_digital_gaps_across_capture_edges() {
+        let mut dsp = DuplexFilters::default();
+        for k in 0..8 {
+            let r = sequence(32_147 + 71 * k, 0.27);
+            assert!(dsp.echo(&mut echo_of(&r), &r));
+        }
+        // A 32-sample gap can have just one sample in either packet. Also
+        // protect interior short gaps without skipping surrounding echo.
+        for (tail, head) in [(1, 31), (16, 16), (31, 1)] {
+            let r = sequence(710_301, 0.27);
+            let mut left = echo_of(&r);
+            left[FRAME - tail..].fill(-0.0);
+            left[273..276].fill(0.0);
+            let left_power = pow(&left);
+            assert!(dsp.echo(&mut left, &r));
+            assert!(pow(&left) < left_power);
+            assert!(left[FRAME - tail..].iter().all(|x| x.to_bits() == (-0.0_f32).to_bits()));
+            assert!(left[273..276].iter().all(|x| x.to_bits() == 0));
+
+            let next = sequence(710_327, 0.27);
+            let mut right = echo_of(&next);
+            right[..head].fill(-0.0);
+            assert!(dsp.echo(&mut right, &next));
+            assert!(right[..head].iter().all(|x| x.to_bits() == (-0.0_f32).to_bits()));
+        }
     }
 
     #[test]
@@ -808,6 +849,33 @@ mod tests {
             let out = render(&mut p, impulse, 4.0);
             assert!((out[i] - 0.96 * level.signum()).abs() < 1e-6);
             assert!(out.iter().enumerate().all(|(j, x)| j == i || *x == 0.0));
+        }
+    }
+
+    #[test]
+    fn w53_agc_full_dropout_resets_gain_independently_of_packet_alignment() {
+        let make = || processor(NoiseGateLevel::Off, true);
+        for gap in [FRAME - 1, FRAME, FRAME + 1] {
+            let mut p = make();
+            let voice = [0.025; FRAME];
+            for _ in 0..40 {
+                render(&mut p, voice, 1.0);
+            }
+            let tail = FRAME / 2 + 19;
+            let head = gap - tail;
+            let mut first = voice;
+            first[FRAME - tail..].fill(-0.0);
+            render(&mut p, first, 1.0);
+            let mut next = voice;
+            next[..head].fill(-0.0);
+            let actual = render(&mut p, next, 1.0);
+            let fresh = render(&mut make(), next, 1.0);
+            assert!(actual[..head].iter().all(|x| x.to_bits() == (-0.0_f32).to_bits()));
+            if gap >= FRAME {
+                assert_eq!(actual, fresh, "old gain survived {gap} silent samples");
+            } else {
+                assert!(actual[head] > 2.0 * fresh[head], "short pause lost the gain");
+            }
         }
     }
 
