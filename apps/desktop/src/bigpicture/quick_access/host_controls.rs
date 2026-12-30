@@ -1334,7 +1334,7 @@ impl Panel {
             .filter(|r| self.app_volume.owns_receipt(&r.target));
         if let Some(intent) = intent {
             let target = intent.clone();
-            let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
+            let result = bp.system.set_qam_stream_volume_receipted(intent, bp.sys_status.controls.track_route_revision(), &ctx);
             if let Some(request) = result.accepted_request_id() {
                 self.game_mixer_request = Some(TrackReceipt::new(request, target));
                 play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
@@ -1413,7 +1413,7 @@ impl Panel {
             .filter(|r| self.mixer.owns_receipt(&r.target));
         if let Some(intent) = intent {
             let target = intent.clone();
-            let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
+            let result = bp.system.set_qam_stream_volume_receipted(intent, bp.sys_status.controls.track_route_revision(), &ctx);
             if let Some(request) = result.accepted_request_id() {
                 self.per_app_mixer_request = Some(TrackReceipt::new(request, target));
                 play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
@@ -2152,7 +2152,7 @@ impl Panel {
             let mut action_claimed = false;
             if let Some(intent) = intent {
                 let target = intent.clone();
-                let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
+                let result = bp.system.set_qam_stream_volume_receipted(intent, bp.sys_status.controls.track_route_revision(), &ctx);
                 if let Some(request) = result.accepted_request_id() {
                     self.game_mixer_request = Some(TrackReceipt::new(request, target));
                     action_claimed = true;

@@ -64,6 +64,10 @@ impl MixerRouteFence {
     fn current(&self, sample: Instant) -> bool {
         self.stable() && self.cutover.is_none_or(|at| sample >= at)
     }
+
+    fn settled_cutover(&self, sample: Instant) -> Option<Instant> {
+        self.cutover.filter(|_| self.current(sample))
+    }
 }
 
 // Native production has one session-owned MonoController. Test State fixtures
@@ -90,6 +94,15 @@ pub(in crate::bigpicture) fn mixer_read_current(sample: Instant) -> bool {
     { MIXER_ROUTE.lock().is_ok_and(|route| route.current(sample)) }
     #[cfg(not(all(target_os = "linux", not(test))))]
     { let _ = sample; true }
+}
+
+/// A worker sample can prove a settled transition even when the UI never
+/// painted the intermediate gap. This is not an authorization or device ID.
+pub(in crate::bigpicture) fn mixer_settled_cutover(sample: Instant) -> Option<Instant> {
+    #[cfg(all(target_os = "linux", not(test)))]
+    { MIXER_ROUTE.lock().ok()?.settled_cutover(sample) }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    { let _ = sample; None }
 }
 
 pub(in crate::bigpicture) fn mixer_stable() -> bool {
@@ -403,6 +416,25 @@ mod tests {
         fence.settle(2, off);
         assert!(!fence.current(gap));
         assert!(fence.current(off));
+    }
+
+    #[test]
+    fn w53_m28y_cutover_stamp_requires_a_settled_sample() {
+        let old = Instant::now();
+        let start = old + Duration::from_millis(1);
+        let settled = start + Duration::from_millis(1);
+        let recovered = settled + Duration::from_millis(1);
+        let mut fence = MixerRouteFence::default();
+        assert_eq!(fence.settled_cutover(old), None);
+        fence.begin(1, start);
+        fence.begin(2, start);
+        fence.settle(1, settled);
+        assert_eq!(fence.settled_cutover(settled), None);
+        fence.settle(2, recovered);
+        assert_eq!(fence.settled_cutover(settled), None);
+        assert_eq!(fence.settled_cutover(recovered), Some(recovered));
+        fence.settle(1, recovered + Duration::from_secs(1));
+        assert_eq!(fence.settled_cutover(recovered), Some(recovered));
     }
 
     #[test]
