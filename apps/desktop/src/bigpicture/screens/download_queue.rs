@@ -420,6 +420,14 @@ struct TransferMetrics {
     rate_eta_line: String,
 }
 
+impl TransferMetrics {
+    // This card is still an active review. Exact bytes can finish before
+    // the actor publishes a terminal outcome, so do not paint a full bar.
+    fn has_inflight_bar(&self) -> bool {
+        self.known_total && self.fraction < 1.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ConfirmLayout {
     card: egui::Rect,
@@ -589,6 +597,14 @@ fn reviewed_transfer_metrics_with_units(
     // Downloading with actual wire work before its final size is measured.
     // A transfer can keep a valid wire count while the same job checks or
     // writes files. In those stages, that count is history, not local progress.
+    if sample.phase == TransferActivity::Preparing {
+        // Planning has no current amount or rate window. A retained wire
+        // count from before this phase cannot serve as its progress.
+        return TransferMetrics {
+            fraction: 0.0, known_total: false, bytes_line: String::new(),
+            rate_eta_line: String::new(),
+        };
+    }
     let local_phase = matches!(
         sample.phase,
         TransferActivity::Checking | TransferActivity::LocalVerify | TransferActivity::DiskWrite
@@ -598,7 +614,8 @@ fn reviewed_transfer_metrics_with_units(
     // Pause/connection loss may arrive during a real disk phase. A completed
     // wire axis is history in that case; retain the same worker's unfinished
     // measured disk progress instead of jumping back to 100% network.
-    let held_local = matches!(sample.phase, TransferActivity::Paused(_) | TransferActivity::Offline)
+    let held_local = matches!(sample.phase,
+        TransferActivity::Paused(_) | TransferActivity::Offline | TransferActivity::Waiting)
         && sample.network.remaining() == Some(0)
         && (sample.disk.done > 0 || sample.disk.total.is_some())
         && sample.disk.remaining() != Some(0);
@@ -898,6 +915,8 @@ fn review_activity(observed: Option<TransferReadback>) -> &'static str {
         Some(Checking) => t!("Checking existing files…"),
         Some(Downloading) => t!("Downloading"),
         Some(DiskWrite | DiskReuse) => t!("Writing to disk"),
+        Some(LocalVerify) => t!("Verifying files…"),
+        Some(Finishing) => t!("Finishing…"),
         Some(Waiting) => t!("Waiting for content servers…"),
         _ => "",
     }
@@ -1534,7 +1553,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
             paint::line(&p, layout.badge_pos, egui::Align2::LEFT_TOP, &badge, w::font_medium(16.0 * s), badge_color, layout.text_w);
         }
         if let (Some(bar), Some(metrics)) = (layout.bar, current_metrics.as_ref()) {
-            if metrics.known_total {
+            if metrics.has_inflight_bar() {
                 let steam_t = super::super::steam_skin_modals::steam_surface_theme(&f.t);
                 paint::bar(ui, &steam_t, bar, metrics.fraction, review_progress_animates(state, observed));
             }
@@ -1643,7 +1662,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         paint::line(p, layout.badge_pos, egui::Align2::LEFT_TOP, &badge, w::font_medium(20.0 * s), badge_color, layout.text_w);
     }
     if let (Some(bar), Some(metrics)) = (layout.bar, current_metrics.as_ref()) {
-        if metrics.known_total {
+        if metrics.has_inflight_bar() {
             paint::bar(ui, &f.t, bar, metrics.fraction, review_progress_animates(state, observed));
         }
         if !metrics.bytes_line.is_empty() {
@@ -2587,6 +2606,56 @@ mod tests {
         let metrics = reviewed_transfer_metrics(beginning, QueueVisualState::Active, Some("wire-new"));
         assert!(!metrics.known_total && metrics.bytes_line.is_empty());
         assert!(metrics.rate_eta_line.contains("wire-new"));
+    }
+
+    #[test]
+    fn w52_review_handoffs_draw_only_the_current_incomplete_phase() {
+        let mut raw = DownloadStatus { app_id: 42, phase: Phase::Downloading,
+            downloaded: 30, download_total: 90, speed: 10, disk_done: 10,
+            disk_total: 40, disk_speed: 2, ..Default::default() };
+        let show = |d: &DownloadStatus, rates| {
+            let sample = qualify_transfer_rates(client::download::transfer_readback(d, true, None), rates);
+            (sample.phase, reviewed_transfer_metrics(sample, QueueVisualState::Active, Some("wire")))
+        };
+        let (phase, network) = show(&raw, Some((10, 2)));
+        assert_eq!(phase, TransferActivity::Downloading);
+        assert!(network.has_inflight_bar() && network.rate_eta_line.contains("wire"));
+
+        raw.downloaded = 90;
+        raw.speed = 10; // old rate must not survive Preparing or Checking
+        raw.phase = Phase::Preparing;
+        let (phase, preparing) = show(&raw, Some((10, 2)));
+        assert_eq!(phase, TransferActivity::Preparing);
+        assert!(!preparing.has_inflight_bar() && preparing.bytes_line.is_empty());
+        assert!(preparing.rate_eta_line.is_empty());
+
+        raw.phase = Phase::Checking;
+        let (phase, checking) = show(&raw, Some((10, 2)));
+        assert_eq!(phase, TransferActivity::Checking);
+        assert!(checking.bytes_line.starts_with(t!("Disk")));
+        assert!(!checking.has_inflight_bar() && checking.rate_eta_line.is_empty());
+
+        raw.phase = Phase::Downloading;
+        raw.disk_speed = 0;
+        let (phase, waiting) = show(&raw, Some((10, 2)));
+        assert_eq!(phase, TransferActivity::Waiting);
+        assert!(waiting.has_inflight_bar() && waiting.bytes_line.starts_with(t!("Disk")));
+        assert_eq!(waiting.fraction, 0.25);
+        assert!(waiting.rate_eta_line.is_empty());
+
+        raw.disk_done = 40;
+        let (_, settling) = show(&raw, Some((10, 2)));
+        assert!(settling.known_total && !settling.has_inflight_bar());
+        assert!(!settling.bytes_line.contains("100%") && settling.rate_eta_line.is_empty());
+
+        raw.downloaded = 2;
+        raw.download_total = 10;
+        raw.disk_done = 3;
+        raw.disk_total = 20;
+        raw.speed = 6;
+        let (_, new) = show(&raw, Some((6, 0)));
+        assert!(new.has_inflight_bar() && new.rate_eta_line.contains("wire"));
+        assert_eq!(new.fraction, 0.2);
     }
 
     #[test]
