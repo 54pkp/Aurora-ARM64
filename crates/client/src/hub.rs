@@ -1289,7 +1289,7 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
     match req {
         Request::WorkshopItem { ticket } => {
             let result = if ticket.valid_for(me) {
-                item_with_scope(&conn, me, ticket.file_id, &ticket.language, Some(ticket.app_id))
+                item_with_scope(&conn, me, ticket.file_id, &ticket.language, Some(&ticket))
                     .await
                     .map_err(|(reason, _)| reason)
             } else {
@@ -1791,9 +1791,46 @@ async fn item(conn: &Connection, me: SteamId, file_id: u64, language: &str) -> R
     item_with_scope(conn, me, file_id, language, None).await.map_err(|(_, error)| error)
 }
 
+const WORKSHOP_CHANGE_HISTORY_LIMIT: u32 = 10;
+
+fn workshop_change_history_request(ticket: &WorkshopItemTicket) -> CPublishedFileGetChangeHistoryRequest {
+    CPublishedFileGetChangeHistoryRequest {
+        publishedfileid: Some(ticket.file_id),
+        total_only: Some(false),
+        startindex: Some(0),
+        count: Some(WORKSHOP_CHANGE_HISTORY_LIMIT),
+        language: Some(language_id(&ticket.language)),
+    }
+}
+
+async fn workshop_change_history_within<F>(
+    deadline: tokio::time::Instant,
+    live: impl Fn() -> bool,
+    read: impl FnOnce() -> F,
+) -> Option<CPublishedFileGetChangeHistoryResponse>
+where
+    F: std::future::Future<Output = Option<CPublishedFileGetChangeHistoryResponse>>,
+{
+    if !live() || tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::time::timeout_at(deadline, read()).await.ok().flatten()
+        .filter(|_| live() && tokio::time::Instant::now() < deadline)
+}
+
+fn apply_workshop_change_history(it: &mut Item, history: Option<CPublishedFileGetChangeHistoryResponse>) {
+    if let Some(history) = history {
+        it.change_total = history.total();
+        it.change_notes = history.changes.into_iter().take(WORKSHOP_CHANGE_HISTORY_LIMIT as usize)
+            .map(|note| ChangeNote { time: note.timestamp() as u64, text: note.change_description.unwrap_or_default() })
+            .collect();
+    }
+}
+
 async fn item_with_scope(
-    conn: &Connection, me: SteamId, file_id: u64, language: &str, workshop_app: Option<AppId>,
+    conn: &Connection, me: SteamId, file_id: u64, language: &str, workshop_ticket: Option<&WorkshopItemTicket>,
 ) -> Result<Item, (WorkshopItemFailure, String)> {
+    let workshop_app = workshop_ticket.map(|ticket| ticket.app_id);
     let deadline = workshop_app.map(|_| tokio::time::Instant::now() + WORKSHOP_ITEM_READ_TIMEOUT);
     let parent = details(conn, vec![file_id], language, true);
     let parent = if let Some(deadline) = deadline {
@@ -1845,13 +1882,25 @@ async fn item_with_scope(
             it.previews.push(Preview { url, youtube: yt });
         }
     }
-    if let (Some(app), Some(deadline)) = (workshop_app, deadline) {
+    if let (Some(ticket), Some(deadline)) = (workshop_ticket, deadline) {
         let (ids, incomplete) = workshop_child_ids(&d);
-        let queried = if ids.is_empty() {
-            None
-        } else {
-            Some(tokio::time::timeout_at(deadline, details(conn, ids.clone(), language, false)).await)
+        let children = async {
+            if ids.is_empty() {
+                None
+            } else {
+                Some(tokio::time::timeout_at(deadline, details(conn, ids.clone(), language, false)).await)
+            }
         };
+        // Keep the authenticated connection, exact validated parent and visit.
+        // Optional history competes only for the remaining single detail budget,
+        // not a fresh timeout, and cannot turn available detail into a failure.
+        let live = || !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == ticket.owner;
+        let history = workshop_change_history_within(deadline, &live, || async {
+            let req = workshop_change_history_request(ticket);
+            conn.call::<_, CPublishedFileGetChangeHistoryResponse>("PublishedFile.GetChangeHistory#1", &req)
+                .await.ok()
+        });
+        let (queried, history) = tokio::join!(children, history);
         let reply = match &queried {
             None => WorkshopChildReply::Returned(&[]),
             Some(Ok(Ok(rows))) => WorkshopChildReply::Returned(rows),
@@ -1859,11 +1908,10 @@ async fn item_with_scope(
                 WorkshopChildReply::Denied,
             _ => WorkshopChildReply::Unavailable,
         };
-        let (required, coverage) = workshop_child_snapshot(app, &ids, incomplete, reply);
+        let (required, coverage) = workshop_child_snapshot(ticket.app_id, &ids, incomplete, reply);
         it.required = required;
         it.workshop_dependencies = Some(coverage);
-        // Native detail does not use legacy change notes or voting metadata.
-        // Neither can make an already authorized parent fail after the child lookup.
+        apply_workshop_change_history(&mut it, history.filter(|_| live()));
         return Ok(it);
     }
     // Legacy generic detail: one more lookup for required item names.
@@ -2670,6 +2718,65 @@ mod tests {
         let (ids, incomplete) = workshop_child_ids(&truncated);
         let (_, unknown_empty) = workshop_child_snapshot(11, &ids, incomplete, WorkshopChildReply::Returned(&[]));
         assert!(unknown_empty.incomplete);
+    }
+
+    #[tokio::test]
+    async fn m26t_workshop_optional_history_obeys_deadline_and_live_account() {
+        use std::{cell::Cell, future::{pending, ready}};
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let issued = Cell::new(false);
+        assert!(workshop_change_history_within(deadline, || false, || {
+            issued.set(true);
+            ready(Some(CPublishedFileGetChangeHistoryResponse::default()))
+        }).await.is_none());
+        assert!(workshop_change_history_within(tokio::time::Instant::now(), || true, || {
+            issued.set(true);
+            ready(Some(CPublishedFileGetChangeHistoryResponse::default()))
+        }).await.is_none());
+        assert!(!issued.get(), "stale account or spent budget must not start history");
+        let live = Cell::new(true);
+        assert!(workshop_change_history_within(deadline, || live.get(), || async {
+            live.set(false);
+            Some(CPublishedFileGetChangeHistoryResponse::default())
+        }).await.is_none());
+        assert!(workshop_change_history_within(deadline, || true, || ready(None)).await.is_none());
+        let near = tokio::time::Instant::now() + Duration::from_millis(20);
+        assert!(workshop_change_history_within(near, || true, pending).await.is_none());
+        assert!(workshop_change_history_within(
+            tokio::time::Instant::now() + Duration::from_secs(1), || true,
+            || ready(Some(CPublishedFileGetChangeHistoryResponse::default())),
+        ).await.is_some());
+    }
+
+    #[test]
+    fn m26t_workshop_history_uses_exact_visit_file_and_preserves_detail() {
+        let ticket = WorkshopItemTicket {
+            owner: 41, launch_epoch: 2, app_id: 11, file_id: 7,
+            language: "french".into(), attempt: 3,
+        };
+        let req = workshop_change_history_request(&ticket);
+        assert_eq!((req.publishedfileid, req.language), (Some(7), Some(language_id("french"))));
+        assert_eq!((req.total_only, req.startindex, req.count), (Some(false), Some(0), Some(10)));
+        let mut item = Item {
+            entry: FileEntry { id: 7, app_id: 11, ..Default::default() },
+            required: vec![FileEntry { id: 8, app_id: 11, ..Default::default() }],
+            change_total: 1,
+            change_notes: vec![ChangeNote { time: 1, text: "retained".into() }],
+            my_vote: Some(false),
+            ..Default::default()
+        };
+        apply_workshop_change_history(&mut item, None);
+        assert_eq!((item.change_total, item.change_notes[0].text.as_str()), (1, "retained"));
+        let mut history = CPublishedFileGetChangeHistoryResponse {
+            total: Some(21), ..Default::default()
+        };
+        history.changes.resize(11, Default::default());
+        history.changes[0].timestamp = Some(2);
+        history.changes[0].change_description = Some("current".into());
+        apply_workshop_change_history(&mut item, Some(history));
+        assert_eq!((item.change_total, item.change_notes.len()), (21, 10));
+        assert_eq!((item.change_notes[0].time, item.change_notes[0].text.as_str()), (2, "current"));
+        assert_eq!((item.entry.id, item.entry.app_id, item.required[0].id, item.my_vote), (7, 11, 8, Some(false)));
     }
 
     #[test]
