@@ -808,6 +808,79 @@ mod owned_analog_tests {
         assert_eq!(managed_output_capability(true, true), pads::GyroOutputCapability::RelativeOnly);
         assert!(!supported(config()));
     }
+
+    #[test]
+    fn m28c_guide_qam_rearm_rapid_activation_and_route_switch_stay_neutral_and_drift_free() {
+        let t = ticket();
+        let base = Instant::now();
+        let cfg = config();
+        let old_bias = pads::gyro::GyroBias { calibrated: true, offset_deg_s: [0., -20., 0.] };
+        let expected = |cfg: GyroConfig, bias: pads::gyro::GyroBias| {
+            let pads::gyro::GyroOutput::RightStick { x, y } =
+                pads::gyro::GyroProcessor::with_bias(cfg, bias, true).step(
+                    [0., -90., 0.],
+                    GyroTriggerState { button_hold: true, ..Default::default() },
+                    0.0,
+                )
+            else { panic!("right-stick projection"); };
+            [(x * 32767.).round() as i16, (y * 32767.).round() as i16]
+        };
+        let with_old_bias = expected(cfg, old_bias);
+        let mut c = OwnedAnalogConsumer::new_fixture(t.clone(), cfg, old_bias, base).unwrap();
+        assert_eq!(frame(&mut c, &t, base, 1, [0, 0], true), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 2, [0, 0], true), with_old_bias);
+
+        // Rapid activation taps: unactivated stays silent and each tap restarts neutrally.
+        assert_eq!(frame(&mut c, &t, base, 3, [0, 0], false), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 4, [0, 0], true), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 5, [0, 0], false), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 6, [0, 0], true), [0, 0]);
+        assert_eq!(frame(&mut c, &t, base, 7, [0, 0], true), with_old_bias);
+
+        // Guide/QAM opens: foreground drops and permanently revokes the old consumer.
+        assert_eq!(
+            c.consume_frame(None, axes(&t, base + Duration::from_millis(8), [0, 0]),
+                Some(report(&t, base, 8, true)), base + Duration::from_millis(8)),
+            Some([0, 0]),
+        );
+        assert_eq!(frame(&mut c, &t, base, 9, [0, 0], true), [0, 0]);
+
+        // Returning from Guide/QAM binds a new foreground epoch/arm with fresh bias and sensitivity.
+        let mut resumed_ticket = t.clone();
+        resumed_ticket.foreground_epoch += 1;
+        resumed_ticket.arm_generation += 1;
+        let resumed_cfg = GyroConfig { sensitivity: 1.5, ..cfg };
+        let fresh_bias = pads::gyro::GyroBias::default();
+        let without_old_drift = expected(resumed_cfg, fresh_bias);
+        assert_ne!(without_old_drift, with_old_bias);
+        let return_at = base + Duration::from_millis(10);
+        let mut resumed =
+            OwnedAnalogConsumer::new_fixture(resumed_ticket.clone(), resumed_cfg, fresh_bias, return_at).unwrap();
+        assert_eq!(frame(&mut resumed, &resumed_ticket, return_at, 1, [0, 0], true), [0, 0]);
+        assert_eq!(frame(&mut resumed, &resumed_ticket, return_at, 2, [0, 0], true), without_old_drift);
+
+        // Switching device or foreground game immediately silences and revokes the active route.
+        for switch in [0u8, 1, 2] {
+            let mut switched = resumed_ticket.clone();
+            match switch {
+                0 => switched.reader_generation += 1,
+                1 => switched.launch.2 += 1,
+                2 => switched.launch.3 += 1,
+                _ => unreachable!(),
+            }
+            let mut active =
+                OwnedAnalogConsumer::new_fixture(resumed_ticket.clone(), resumed_cfg, fresh_bias, return_at).unwrap();
+            assert_eq!(frame(&mut active, &resumed_ticket, return_at, 1, [0, 0], true), [0, 0]);
+            assert_eq!(frame(&mut active, &resumed_ticket, return_at, 2, [0, 0], true), without_old_drift);
+            assert_eq!(
+                active.consume_frame(Some(&switched), axes(&resumed_ticket, return_at + Duration::from_millis(3), [0, 0]),
+                    Some(report(&resumed_ticket, return_at, 3, true)), return_at + Duration::from_millis(3)),
+                Some([0, 0]),
+                "route switch {switch}",
+            );
+            assert_eq!(frame(&mut active, &resumed_ticket, return_at, 4, [0, 0], true), [0, 0]);
+        }
+    }
 }
 
 fn button(mask: u16) -> Option<u8> {
@@ -1144,7 +1217,17 @@ pub fn authorize_odin_gyro_game(
         Some(sink),
     )?;
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    arm.bias.lose_foreground();
+    {
+        let before = arm.bias.state();
+        arm.bias.lose_foreground();
+        if arm.bias.state() != before {
+            arm.source_revision = if arm.source_revision != 0 {
+                arm.source_revision.checked_add(1).unwrap_or(0)
+            } else {
+                0
+            };
+        }
+    }
     arm.target = Some((target.0.to_owned(), target.1, target.2));
     arm.live = Some(live);
     Some(lease)
@@ -1242,13 +1325,14 @@ pub(super) mod motion {
             // A held/repeated rate is not a fresh observation. Retire the
             // old request before prepare_aim_scope can accept its late ACK.
             self.expire_motion(out, now);
-            if let Some(observation) = raw {
-                self.changed = Some(observation.received_at);
-            }
             let Some(id) = out
                 .endpoint
                 .as_ref()
-                .filter(|(e, _)| e.device_generation == s.generation as u32 && e.app == s.key.2)
+                .filter(|(e, _)| {
+                    e.device_generation == s.generation as u32
+                        && e.app == s.key.2
+                        && out.target.as_ref().is_none_or(|t| t.session == s.key.3)
+                })
                 .map(|(e, _)| e.id.clone())
             else {
                 out.clear();
@@ -1267,6 +1351,11 @@ pub(super) mod motion {
                 Some(s.config),
                 t,
             );
+            if self.scope.is_none() {
+                self.changed = None;
+            } else if let Some(observation) = raw {
+                self.changed = Some(observation.received_at);
+            }
             let admitted =
                 self.aim
                     .admit_scoped_live(self.scope.is_some(), current, raw.is_some(), t);
@@ -1277,6 +1366,7 @@ pub(super) mod motion {
             });
             if !out.drive_relative(&mut self.aim, target.as_ref(), admitted, t, samples) {
                 self.scope = None;
+                self.changed = None;
             }
         }
 
@@ -1680,6 +1770,124 @@ pub(super) mod motion {
             tick(&mut out, true, 7, -105.);
             out.clear();
             tick(&mut out, true, 7, -105.);
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn m28c_guide_qam_return_rapid_taps_and_session_switch_never_reuse_drift_or_jump() {
+            let base = Instant::now();
+            let mut step = 0u64;
+            let (tx, rx) = mpsc::channel();
+            let make_sink = || {
+                let tx = tx.clone();
+                Arc::new(move |x: i32, y: i32| {
+                    tx.send((x, y)).unwrap();
+                    let (ack, proof) = mpsc::sync_channel(1);
+                    let now = Instant::now();
+                    ack.send(Some(now)).unwrap();
+                    Some(pads::GyroRelativePending::new(
+                        now + Duration::from_secs(2),
+                        proof,
+                        Arc::new(AtomicBool::new(true)),
+                    ))
+                })
+            };
+            let cfg_l1 = GyroConfig {
+                activation_button_mask: 0x0100,
+                ..config()
+            };
+            let s1 = Selection { config: cfg_l1, generation: 7, key: (1, 2, 42, 10) };
+            let old_bias = pads::gyro::GyroBias { calibrated: true, offset_deg_s: [0., -20., 0.] };
+            let mut lane = Lane::default();
+            let mut out = pads::GyroOutputState::default();
+            out.observe(42, 7, "odin-deck-motion:7", true);
+            out.target = Some(pads::GyroOutputTarget {
+                epoch: 1, session: 10, app: 42, device: 7, id: "odin-deck-motion:7".into(),
+                expires: base + Duration::from_secs(10), relative: Some(make_sink()),
+            });
+            assert!(lane.apply_bias(s1, &mut out, old_bias));
+
+            let mut tick = |lane: &mut Lane, out: &mut pads::GyroOutputState,
+                            sel: Selection, buttons: u8, generation: u64, y: f32| {
+                step += 1;
+                let at = base + Duration::from_millis(10 * step);
+                let sample = OdinGyroSample {
+                    generation, received_at: at, host_event_ns: 10_000_000 * step,
+                    degrees_per_second: [0., y, 0.],
+                };
+                let mut p = packet();
+                p[8] = buttons;
+                lane.consume(sel, out, at, gate(sel.config, &p), Some(sample));
+            };
+
+            // Cold start under L1 (bit 0x08) with calibrated old_bias:
+            // (125 - 20 - 5) * 2.0 * 3.0 * 0.01 = 6.
+            tick(&mut lane, &mut out, s1, 0x08, 7, -125.);
+            tick(&mut lane, &mut out, s1, 0x08, 7, -125.);
+            assert!(rx.try_recv().is_err());
+            tick(&mut lane, &mut out, s1, 0x08, 7, -125.);
+            assert_eq!(rx.try_recv().unwrap(), (6, 0));
+
+            // Rapid activation taps: release silences & clears scope/changed; single tap stays neutral.
+            tick(&mut lane, &mut out, s1, 0x00, 7, -125.);
+            assert!(lane.scope.is_none() && lane.changed.is_none());
+            tick(&mut lane, &mut out, s1, 0x08, 7, -125.);
+            tick(&mut lane, &mut out, s1, 0x00, 7, -125.);
+            assert!(lane.scope.is_none() && lane.changed.is_none());
+            tick(&mut lane, &mut out, s1, 0x08, 7, -125.);
+            tick(&mut lane, &mut out, s1, 0x08, 7, -125.);
+            assert!(rx.try_recv().is_err(), "taps must not integrate across inactive gaps");
+            tick(&mut lane, &mut out, s1, 0x08, 7, -125.);
+            assert_eq!(rx.try_recv().unwrap(), (6, 0));
+
+            // Guide/QAM opens: foreground lease drops and bound game bias is cleared.
+            let mut game_bias = GameBias::default();
+            assert_eq!(game_bias.control(BiasAction::Start, None, base), BiasState::Waiting);
+            game_bias.reconcile(Some(1), base, true);
+            out.clear();
+            game_bias.lose_foreground();
+            assert_eq!(game_bias.state(), BiasState::Idle);
+            assert!(!game_bias.bias().calibrated);
+            tick(&mut lane, &mut out, s1, 0x08, 7, -125.);
+            assert!(lane.scope.is_none() && lane.changed.is_none());
+            assert!(rx.try_recv().is_err());
+
+            // Return from Guide/QAM: new epoch, remapped activation R1 (0x0200 -> bit 0x04),
+            // new sensitivity 2.5, and cleared bias (no old drift).
+            let cfg_r1 = GyroConfig {
+                activation_button_mask: 0x0200,
+                sensitivity: 2.5,
+                ..config()
+            };
+            let s2 = Selection { config: cfg_r1, generation: 7, key: (1, 2, 42, 10) };
+            out.observe(42, 7, "odin-deck-motion:7", true);
+            out.target = Some(pads::GyroOutputTarget {
+                epoch: 2, session: 10, app: 42, device: 7, id: "odin-deck-motion:7".into(),
+                expires: base + Duration::from_secs(10), relative: Some(make_sink()),
+            });
+            assert!(lane.apply_bias(s2, &mut out, game_bias.bias()));
+            // Old activation button (L1, bit 0x08) must stay completely silent.
+            tick(&mut lane, &mut out, s2, 0x08, 7, -125.);
+            tick(&mut lane, &mut out, s2, 0x08, 7, -125.);
+            assert!(lane.scope.is_none() && lane.changed.is_none());
+            assert!(rx.try_recv().is_err());
+            // New activation button (R1, bit 0x04) restarts neutrally, then emits
+            // (125 - 5) * 2.5 * 3.0 * 0.01 = 9 with no old drift.
+            tick(&mut lane, &mut out, s2, 0x04, 7, -125.);
+            tick(&mut lane, &mut out, s2, 0x04, 7, -125.);
+            assert!(rx.try_recv().is_err());
+            tick(&mut lane, &mut out, s2, 0x04, 7, -125.);
+            assert_eq!(rx.try_recv().unwrap(), (9, 0));
+
+            // Switching device generation pauses motion without output.
+            tick(&mut lane, &mut out, s2, 0x04, 8, -125.);
+            assert!(lane.scope.is_none() && lane.changed.is_none());
+            assert!(rx.try_recv().is_err());
+
+            // Switching foreground launch session clears the stale target and lane.
+            out.target.as_mut().unwrap().session = 11;
+            tick(&mut lane, &mut out, s2, 0x04, 7, -125.);
+            assert!(out.target.is_none() && lane.scope.is_none() && lane.changed.is_none());
             assert!(rx.try_recv().is_err());
         }
     }
