@@ -1089,6 +1089,9 @@ impl ReviewSession {
     fn replace_presented_report(&mut self, report: CloudReport, frame: u64) {
         self.reading.replace_rows(&self.report, &report);
         self.report = report;
+        // Even an in-place report refresh on the same render frame and
+        // token must retire the old down contact before its release.
+        self.source_revision = self.source_revision.wrapping_add(1);
         self.reset_controls(frame);
     }
 
@@ -1386,16 +1389,26 @@ impl ReviewSession {
         self.route_review_press(presses, frame, ready, ReviewPresentation::Logical(visible), focus_moved)
     }
 
+    #[cfg(test)]
     fn route_review_press(
+        &mut self, presses: &[(Press, bool)], frame: u64, ready: bool,
+        presentation: ReviewPresentation<'_>, focus_moved: impl FnMut(),
+    ) -> Option<ConflictAction> {
+        self.route_review_press_in_presentation(presses, frame, self.armed(frame), ready,
+            presentation, focus_moved)
+    }
+
+    fn route_review_press_in_presentation(
         &mut self, presses: &[(Press, bool)], frame: u64,
-        ready: bool, presentation: ReviewPresentation<'_>, mut focus_moved: impl FnMut(),
+        owned_back: bool, ready: bool, presentation: ReviewPresentation<'_>,
+        mut focus_moved: impl FnMut(),
     ) -> Option<ConflictAction> {
         // Back vetoes A even when it is an inherited/repeated event. Only a
         // fresh Back on an already-owned review may cancel; an animation on
         // that review need not finish first.
         if presses.iter().any(|&(press, _)| press == Press::B) {
             return if presses.iter().any(|&(press, repeated)| press == Press::B && !repeated) {
-                self.handle_press(Press::B, frame)
+                self.handle_back(owned_back)
             } else { None };
         }
         if !ready { return None; } // consume, do not queue opener/held presses
@@ -1422,16 +1435,19 @@ impl ReviewSession {
         None
     }
 
+    fn handle_back(&mut self, owned: bool) -> Option<ConflictAction> {
+        if !owned || !self.control_enabled(ReviewControl::Action(ConflictAction::Cancel)) {
+            return None;
+        }
+        self.confirm_latched = false;
+        self.cancel_presented_choice()
+    }
+
     pub(crate) fn handle_press(&mut self, press: Press, frame: u64) -> Option<ConflictAction> {
         match press {
             // The opening/replacement frame may still contain the previous
             // card's Back. The input batch is consumed, not reinterpreted.
-            Press::B if self.armed(frame)
-                && self.control_enabled(ReviewControl::Action(ConflictAction::Cancel)) =>
-            {
-                self.confirm_latched = false;
-                self.cancel_presented_choice()
-            },
+            Press::B => self.handle_back(self.armed(frame)),
             Press::Move(dir) => {
                 if !self.retire_stale_source(frame) && self.armed(frame) { self.move_focus(dir); }
                 None
@@ -2075,11 +2091,19 @@ struct ReviewBody {
 /// Reserve the footer before sizing the reading viewport. If text and the
 /// first file row cannot both fit, keep the two source targets separately
 /// visible above the footer while the metadata scrolls.
+#[cfg(test)]
 fn review_body(inner: Rect, top: f32, footer_top: f32, gap: f32, min_reading_h: f32, source_h: f32) -> ReviewBody {
+    review_body_scroll(inner, top, footer_top, gap, min_reading_h, source_h, false)
+}
+
+fn review_body_scroll(
+    inner: Rect, top: f32, footer_top: f32, gap: f32, min_reading_h: f32,
+    source_h: f32, force_scroll: bool,
+) -> ReviewBody {
     let top = top.min(inner.bottom());
     let bottom = (footer_top - gap).max(top);
     let rect = |from, to| Rect::from_min_max(pos2(inner.left(), from), pos2(inner.right(), to));
-    if min_reading_h <= bottom - top {
+    if !force_scroll && min_reading_h <= bottom - top {
         ReviewBody { reading: rect(top, bottom), source_strip: None }
     } else {
         let source_top = (bottom - source_h).max(top);
@@ -2182,6 +2206,11 @@ impl ReviewGameName {
         let galley = p.layout_job(job);
         let header_h = (66.0 * s).max(offset.y + galley.size().y + 8.0 * s);
         Self { galley, offset, header_h }
+    }
+
+    fn full_reading(&self, p: &egui::Painter, width: f32, text_s: f32, color: Color32) -> Option<Arc<egui::Galley>> {
+        self.galley.elided.then(|| review_wrapped(p, &self.galley.job.text,
+            w::font_semibold(18.0 * text_s), color, width))
     }
 
     fn paint(&self, p: &egui::Painter, top_left: egui::Pos2, color: Color32) {
@@ -2342,6 +2371,10 @@ pub(crate) fn show(
     let block=crate::builtin::library::family_cloud_resume_block(&f.app.state,session.origin);
     session.observe_family_block(block,frame);
     let armed = session.armed(frame);
+    // Capture Back ownership after session/scope/actor fences but before
+    // the presentation can retire affirmative controls for clipping. A
+    // fresh physical B may still leave the same foreground review.
+    let owned_back = input_visible && input_pass && armed;
     if session.manual_retry.is_some() || session.active_held_retry().is_some_and(HeldRefresh::pending) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
@@ -2517,7 +2550,9 @@ pub(crate) fn show(
     let note_galley = review_wrapped(p, &note_text, w::font(15.5 * text_s), note_color, inner_w - 26.0 * s);
     let backup_note_h = if note_text.is_empty() { 0.0 } else { note_galley.size().y.max(20.0 * s) + 6.0 * s };
     let file_gap = if ideal_files > 0 { 6.0 * s } else { 0.0 };
-    let fixed_read_h = compare_h + 14.0 * s + backup_note_h;
+    let full_title_h = game_name.full_reading(p, inner_w, text_s, t.text_dim)
+        .map_or(0.0, |name| name.size().y + 8.0 * s + compact_source_h);
+    let fixed_read_h = compare_h + 14.0 * s + backup_note_h + full_title_h;
     let total_h = (inner_pad * 2.0 + header_h + fixed_read_h + files_block_h + file_gap
         + 16.0 * s + warning_h + needed_btn_h).min(max_card_h);
 
@@ -2559,8 +2594,9 @@ pub(crate) fn show(
     let inner = card.shrink(inner_pad);
     let buttons_top = (inner.bottom() - needed_btn_h).max(inner.top());
     let warning_rect = review_warning_rect(inner, buttons_top, &warning, s);
-    let body = review_body(inner, inner.top() + header_h, warning_rect.top(), 16.0 * s,
-        fixed_read_h + if ideal_files > 0 { file_row_h + file_gap } else { 0.0 }, compact_source_h);
+    let body = review_body_scroll(inner, inner.top() + header_h, warning_rect.top(), 16.0 * s,
+        fixed_read_h + if ideal_files > 0 { file_row_h + file_gap } else { 0.0 },
+        compact_source_h, game_name.galley.elided);
     let reading_id = session.reading_id();
     let control_identity = identity.with(body.source_strip.is_some());
     let modal_clip = card.intersect(screen).intersect(ui.clip_rect());
@@ -2646,12 +2682,18 @@ pub(crate) fn show(
             let cloud = ReviewMetaCard::measure(ui.painter(), t, s, text_s, columns, cloud_title, &cloud_metadata);
             let local = ReviewMetaCard::measure(ui.painter(), t, s, text_s, columns, local_title, &local_metadata);
             let compare = cloud.height.max(local.height);
-            let compare_y = if note_text.is_empty() { 0.0 } else { note.size().y.max(20.0 * s) + 14.0 * s };
+            let full_name = game_name.full_reading(ui.painter(), width, text_s, t.text_dim);
+            let note_y = full_name.as_ref().map_or(0.0, |name| name.size().y + 8.0 * s);
+            let compare_y = note_y + if note_text.is_empty() { 0.0 }
+                else { note.size().y.max(20.0 * s) + 14.0 * s };
             let prefix_h = compare_y + compare + 8.0 * s;
             let (_, rect) = ui.allocate_space(vec2(width, prefix_h));
             let p = ui.painter();
+            if let Some(name) = full_name {
+                p.galley(rect.min, name, t.text_dim);
+            }
             if !note_text.is_empty() {
-                paint_review_note(p, rect.min, s, note_icon, note, note_color);
+                paint_review_note(p, rect.min + vec2(0.0, note_y), s, note_icon, note, note_color);
             }
             let left = Rect::from_min_size(rect.min + vec2(0.0, compare_y), vec2(columns, compare));
             cloud.paint(p, t, s, steam_skin, left, icons::CLOUD_CHECK, cloud_accent);
@@ -2822,7 +2864,7 @@ pub(crate) fn show(
     if discarded { session.reset_controls(frame); }
     let ready = ready && !discarded;
     let hardware = if input_visible && input_pass && !discarded {
-        session.route_review_press(presses, frame, ready && page == 0,
+        session.route_review_press_in_presentation(presses, frame, owned_back, ready && page == 0,
             painted, || {
                 nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
             })
@@ -6355,6 +6397,132 @@ mod tests {
         assert_eq!(reading,session.reading_id());
         assert!(!session.admits_dispatch(KeepLocalUpload,7,true,Some(&original)));
         assert_eq!(session.click_control(Continue,15),None);
+    }
+
+    #[test]
+    fn w52_m24m_clipped_owned_review_back_vetoes_a_but_reentry_does_not_take_old_back() {
+        use ConflictAction::{Cancel, KeepLocalUpload};
+        use ReviewControl::{Action, Continue};
+        let mut modal = inert_launch_review();
+        let s = modal.session.as_mut().unwrap();
+        let (owner, epoch) = (s.owner, s.login_epoch);
+        let painted = [Continue, Action(Cancel)];
+        let batch = [(Press::A, false), (Press::B, false)];
+        s.observe_presentation(10, true);
+        s.observe_input_scope(10, 1, owner, epoch);
+        assert_eq!(s.route_review_press_in_presentation(&batch, 10, s.armed(10), false,
+            ReviewPresentation::Logical(Some(&painted)), || {}), None);
+        s.observe_presentation(11, true);
+        s.click_control(Action(KeepLocalUpload), 11);
+        s.set_focus(Continue);
+        assert_eq!(s.selected_source(), Some(KeepLocalUpload));
+        s.observe_presentation(12, true);
+        let owned_back = s.armed(12);
+        s.reset_controls(12); // layout clips after the foreground/owner checks
+        assert_eq!(s.route_review_press_in_presentation(&[(Press::A, false), (Press::B, true)], 12, owned_back, false,
+            ReviewPresentation::Logical(None), || {}), None);
+        assert_eq!(s.route_review_press_in_presentation(&batch, 12, owned_back, false,
+            ReviewPresentation::Logical(None), || {}), Some(Cancel));
+        assert_eq!(s.focused_control(), Action(Cancel));
+        assert!(s.selected_source().is_none());
+        s.observe_presentation(13, false); // another surface owns input
+        assert!(s.observe_presentation(14, true));
+        assert!(s.observe_input_scope(14, 2, owner, epoch));
+        assert_eq!(s.route_review_press_in_presentation(&batch, 14, s.armed(14), false,
+            ReviewPresentation::Logical(Some(&painted)), || {}), None);
+    }
+
+    #[test]
+    fn w52_m24m_same_token_new_rows_revoke_unreleased_source_contact() {
+        use ConflictAction::{Cancel, KeepLocalUpload, UseCloudWithBackup};
+        use ReviewControl::Action;
+        for (choice, count_changes) in [(Action(KeepLocalUpload), false), (Action(UseCloudWithBackup), true)] {
+            let mut modal = inert_launch_review();
+            let s = modal.session.as_mut().unwrap();
+            let prior = s.report.clone();
+            let mut fresh = prior.clone();
+            if count_changes {
+                fresh.conflicts.pop();
+                fresh.files.pop();
+            } else {
+                fresh.conflicts[0].local_time += 1;
+            }
+            assert!(report_ready(&fresh) && !same_live_report(&prior, &fresh));
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 500.0));
+            let target = Rect::from_center_size(screen.center(), vec2(160.0, 44.0));
+            let identity = s.presentation_identity(0, s.owner, s.login_epoch, screen, 1.0, true);
+            let old_id = s.pointer_control_id(identity, choice, target);
+            let ctx = egui::Context::default();
+            let render = |s: &ReviewSession, frame: u32, event| {
+                let mut clicked = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                    time: Some(f64::from(frame) / 60.0), events: event, ..Default::default()
+                }, |ui| {
+                    clicked = ui.interact(target, s.pointer_control_id(identity, choice, target),
+                        Sense::click()).clicked();
+                });
+                out.textures_delta.clear();
+                clicked
+            };
+            let at = target.center();
+            let edge = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE };
+            render(s, 1, vec![egui::Event::PointerMoved(at)]);
+            assert!(!render(s, 2, vec![edge(true)]));
+            s.replace_presented_report(fresh, 10);
+            assert_ne!(old_id, s.pointer_control_id(identity, choice, target));
+            assert!(!render(s, 3, vec![edge(false)]));
+            assert_eq!(s.focused_control(), Action(Cancel));
+            assert!(s.selected_source().is_none());
+            assert!(s.admits_dispatch(KeepLocalUpload, s.owner, true, Some(&s.report)));
+            assert!(!s.admits_dispatch(KeepLocalUpload, s.owner, true, Some(&prior)));
+        }
+    }
+
+    #[test]
+    fn w52_m24m_title_and_error_tail_remain_readable_at_expanded_text_sizes() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 680.0));
+        let inner = view.shrink(30.0);
+        let title = format!("{} END_GAME", "Synthetic comparison title ".repeat(16));
+        let note = format!("First line\n{}\nEND_REASON", "Synthetic check-only explanation ".repeat(48));
+        for scale in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut note_tail_seen = false;
+            let mut footer = None;
+            for frame in 0..20 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
+                    time: Some(f64::from(frame) / 60.0), ..Default::default() }, |ui| {
+                    let header = ReviewGameName::measure(ui.painter(), &title, inner.width(), 1.0, scale);
+                    assert!(header.galley.elided);
+                    let body = review_body_scroll(inner, inner.top() + header.header_h, 575.0, 16.0,
+                        25.0, 50.0, header.galley.elided);
+                    let strip = body.source_strip.expect("full heading uses the reading surface even if short rows fit");
+                    assert_eq!(*footer.get_or_insert(strip), strip);
+                    assert!(body.reading.bottom() < strip.top());
+                    review_scroller(ui, body.reading, Id::new("m24m-full-note"),
+                        if frame == 0 { 0 } else { 2 }, 0, 1.0, |ui| {
+                            let width = ui.available_width();
+                            let head = header.full_reading(ui.painter(), width, scale, Color32::WHITE).unwrap();
+                            let problem = review_wrapped(ui.painter(), &note, w::font(15.5 * scale),
+                                Color32::YELLOW, width - 26.0);
+                            assert!(!head.elided && !problem.elided);
+                            assert_eq!(head.job.text, title);
+                            assert_eq!(problem.job.text, note);
+                            let note_y = head.size().y + 8.0;
+                            let (_, r) = ui.allocate_space(vec2(width, note_y + problem.size().y));
+                            let tail = r.top() + note_y + problem.size().y;
+                            ui.painter().galley(r.min, head, Color32::WHITE);
+                            paint_review_note(ui.painter(), r.min + vec2(0.0, note_y), 1.0, "!", problem, Color32::YELLOW);
+                            if frame == 0 { assert!(tail > body.reading.bottom()); }
+                            note_tail_seen |= body.reading.top() < tail && tail <= body.reading.bottom();
+                        });
+                });
+                out.textures_delta.clear();
+                if note_tail_seen { break; }
+            }
+            assert!(note_tail_seen, "long error tail can enter viewport at text scale {scale}");
+        }
     }
 
     #[test]
