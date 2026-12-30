@@ -68,7 +68,7 @@ pub(in crate::bigpicture) fn draw_scoped(
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::bigpicture) fn draw_scoped_with_prefix(
-    bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, scope: Id, revision: u64,
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
     stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool,
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
@@ -82,7 +82,7 @@ pub(in crate::bigpicture) fn home_history_anchor(scope:Id)->Id {scope.with("home
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::bigpicture) fn draw_home_scoped_with_prefix(
-    bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, scope: Id, revision: u64,
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
     stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool,
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
@@ -92,7 +92,7 @@ pub(in crate::bigpicture) fn draw_home_scoped_with_prefix(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_with_prefix(
-    bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, scope: Id, revision: u64,
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
     stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool, home_anchor:bool,
     prefix: impl FnOnce(&mut BigPicture, &Ui, &Frame, f32, f32, f32, Rect) -> f32,
     mut activate: impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
