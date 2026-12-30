@@ -166,10 +166,10 @@ impl FullBatteryHit {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn current_qam_system_battery() -> Option<(FullBatterySource, BatteryTelemetry)> {
+fn current_qam_system_battery() -> Option<(Option<(FullBatterySource, BatteryTelemetry)>, Duration)> {
     use super::super::system::SystemStatus;
-    SystemStatus::latest_qam_battery_readback().map(|pack| (
-        FullBatterySource::NativeSystem(pack.ticket.0, pack.ticket.1), BatteryTelemetry {
+    let (_, pack, remaining) = SystemStatus::latest_ui_battery_readback()?;
+    let battery = pack.map(|pack| (FullBatterySource::NativeSystem(pack.ticket.0, pack.ticket.1), BatteryTelemetry {
         percent: pack.percent,
         state: match (pack.full, pack.stopped, pack.direction) {
             (true, _, _) => ChargeState::Full,
@@ -185,7 +185,21 @@ fn current_qam_system_battery() -> Option<(FullBatterySource, BatteryTelemetry)>
         fault: pack.fault,
         ac: pack.ac,
         low: pack.low,
-    }))
+    }));
+    Some((battery, remaining))
+}
+
+/// Use a complete accepted pack or a display-only percentage. In particular,
+/// an accepted absence/unknown result must not revive a previous pack.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn compatibility_qam_battery(
+    accepted: Option<Option<BatteryTelemetry>>,
+    percent: Option<u8>,
+) -> BatteryTelemetry {
+    accepted.map_or_else(
+        || BatteryTelemetry { percent, ..Default::default() },
+        |pack| pack.unwrap_or_default(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1368,7 +1382,8 @@ pub(super) fn scanout_from_counts(frames: u8, confirmed: u8) -> DirectScanoutSta
     }
 }
 
-/// Merge cached `SystemStatus` battery fallback when sysfs hasn't provided a reading yet.
+/// Non-Odin fallback when the platform collector hasn't provided a reading yet.
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
 fn merge_sys_battery(mut battery: BatteryTelemetry, percent: Option<u8>, charging: bool) -> BatteryTelemetry {
     if battery.percent.is_none() && percent.is_some() {
         battery.percent = percent;
@@ -1544,7 +1559,7 @@ fn format_battery_summary_for(battery: &BatteryTelemetry, steam: bool) -> String
     if battery.fault {
         parts.push(t!("Battery fault").to_owned());
     } else if let Some(secs) = battery.remaining_secs
-        && (!steam || matches!(battery.state, ChargeState::Charging | ChargeState::Discharging))
+        && matches!(battery.state, ChargeState::Charging | ChargeState::Discharging)
     {
         let compact = format_duration_compact(secs);
         let eta = match battery.state {
@@ -1914,7 +1929,7 @@ fn read_sysfs_readonly(path: &std::path::Path, max_bytes: usize) -> Option<Strin
     String::from_utf8(buf).ok()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn scan_linux_battery_uevents() -> Vec<(String, std::path::PathBuf)> {
     let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
         return Vec::new();
@@ -1938,7 +1953,7 @@ fn scan_linux_battery_uevents() -> Vec<(String, std::path::PathBuf)> {
         .collect()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn collect_linux_battery() -> BatteryTelemetry {
     static BATTERY_UEVENTS: std::sync::OnceLock<Vec<(String, std::path::PathBuf)>> =
         std::sync::OnceLock::new();
@@ -1956,26 +1971,6 @@ fn collect_linux_battery() -> BatteryTelemetry {
     let mut rows = Vec::with_capacity(paths.len());
     for (name, path) in paths {
         let content = read_sysfs_readonly(path, MAX_SYSFS_BYTES);
-        #[cfg(all(target_arch = "aarch64", not(test)))]
-        if name == "battery" {
-            // If one uevent property fails, the literal Odin battery's separate
-            // attributes may still be available. Stay in this background collector.
-            let mut row = format!("POWER_SUPPLY_NAME={name}\n");
-            if let Some(fields) = content.as_ref().filter(|s| s.lines().any(|l| l.starts_with("POWER_SUPPLY_TYPE="))) {
-                row.push_str(fields);
-            } else if let Some(dir) = path.parent() {
-                for key in ["type", "scope", "present", "status", "capacity", "health"] {
-                    if let Some(value) = read_sysfs_readonly(&dir.join(key), 64) {
-                        let value = value.trim();
-                        if !value.contains(['\n', '\r']) {
-                            row.push_str(&format!("POWER_SUPPLY_{}={value}\n", key.to_ascii_uppercase()));
-                        }
-                    }
-                }
-            }
-            rows.push(super::super::system::SystemStatus::supplement_odin_pack_row(&row).into_owned());
-            continue;
-        }
         use super::super::perf_hud_layout::ExternalInput;
         if let Some(dir) = path.parent() {
             let field = |key: &str| read_sysfs_readonly(&dir.join(key), 64);
@@ -2176,7 +2171,6 @@ fn collect_snapshot_blocking(
     isolated: bool,
     playing: Option<model::AppId>,
     scope: Option<((model::AppId, u64), std::time::SystemTime)>,
-    steam_skin: bool,
 ) -> TelemetrySnapshot {
     let compositor = detect_compositor_from_env();
     if isolated {
@@ -2213,13 +2207,12 @@ fn collect_snapshot_blocking(
             #[cfg(target_arch = "aarch64")]
             plane_observed_at: None,
             armada: read_armada_sample(),
-            // Native Steam QAM consumes the existing SystemStatus worker's
-            // battery ticket. Do not independently poll the pack here.
-            battery: if qam_uses_system_battery(steam_skin, compositor) {
-                BatteryTelemetry::default()
-            } else {
-                collect_linux_battery()
-            },
+            // Both Odin QAM skins consume the existing SystemStatus worker
+            // ticket. Do not start a second independent battery sample.
+            #[cfg(target_arch = "aarch64")]
+            battery: BatteryTelemetry::default(),
+            #[cfg(not(target_arch = "aarch64"))]
+            battery: collect_linux_battery(),
             thermals: collect_linux_thermals(),
             display: DisplayTelemetry {
                 topology,
@@ -2233,7 +2226,7 @@ fn collect_snapshot_blocking(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (playing, steam_skin);
+        let _ = playing;
         let topology = if virtual_env {
             DisplayTopology::Virtual
         } else {
@@ -2408,7 +2401,7 @@ impl Panel {
                 self.snapshot.as_ref()?.battery
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            FullBatterySource::NativeSystem(..) => exact_full_sample(source, current_qam_system_battery())?,
+            FullBatterySource::NativeSystem(..) => exact_full_sample(source, current_qam_system_battery()?.0)?,
             #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
             FullBatterySource::NativeSystem(..) => return None,
         };
@@ -2654,10 +2647,9 @@ impl Panel {
         let scope = self.framegen_visit.as_ref().map(|visit| (visit.key.launch, visit.since));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut evidence = self.framegen_visit.as_ref().map(|visit| visit.counter).unwrap_or_default();
-        let steam_skin = super::is_steam_skin(&ctx);
         let task = frame.app._rt.spawn(async move {
             #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(unused_mut))]
-            let Ok(mut snap) = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, playing, scope, steam_skin))
+            let Ok(mut snap) = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, playing, scope))
                 .await else {
                     // Dropping the sender selects the explicit failure path.
                     // A fabricated default would claim there was no request.
@@ -2777,24 +2769,29 @@ impl Panel {
         let steam_battery = qam_uses_system_battery(super::is_steam_skin(&ctx), view.compositor);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut native_full_source = None;
-        if steam_battery {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if active && diagnostic_allowed {
-                view.battery = current_qam_system_battery().map(|(ticket, battery)| {
-                    native_full_source = Some(ticket);
-                    battery
-                }).unwrap_or_default();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let accepted = if active && diagnostic_allowed {
+                current_qam_system_battery().map(|(pack, remaining)| {
+                    ctx.request_repaint_after(remaining);
+                    pack.map(|(ticket, battery)| {
+                        native_full_source = Some(ticket);
+                        battery
+                    })
+                })
             } else {
-                view.battery = BatteryTelemetry::default();
-            }
-        } else {
+                None
+            };
+            view.battery = if steam_battery {
+                // Preserve the native Steam drawer's no-fallback sample gate.
+                accepted.flatten().unwrap_or_default()
+            } else {
+                compatibility_qam_battery(accepted, bp.sys_status.battery_percent)
+            };
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
             view.battery = merge_sys_battery(view.battery, bp.sys_status.battery_percent, bp.sys_status.battery_charging);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !view.battery.fault
-                && let Some(eta_secs) = bp.sys_status.charging_eta_secs(Some(rows.ui.ctx()))
-            {
-                view.battery.remaining_secs = Some(eta_secs);
-            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -2880,17 +2877,17 @@ impl Panel {
         let decky_text = format_decky_summary(view.decky);
         let battery_source = if active && diagnostic_allowed && super::is_steam_skin(&ctx)
             && steam_battery_hero(&view.battery).shows_full() {
-            if steam_battery {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                { native_full_source }
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                { None }
-            } else if snapshot_current && self.snapshot.as_ref()
-                .is_some_and(|snap| steam_battery_hero(&snap.battery).shows_full())
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { native_full_source }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             {
-                self.last_updated.map(FullBatterySource::Snapshot)
-            } else {
-                None
+                if snapshot_current && self.snapshot.as_ref()
+                    .is_some_and(|snap| steam_battery_hero(&snap.battery).shows_full())
+                {
+                    self.last_updated.map(FullBatterySource::Snapshot)
+                } else {
+                    None
+                }
             }
         } else {
             None
@@ -3249,6 +3246,68 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
             assert_eq!(profile_calls, 0, "legacy profile is still rendered later by the host");
             assert!(y("perf-profile-overlay").is_none());
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m29j_compat_qam_renders_only_current_directional_battery_eta() {
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Id, Rangef, Rect};
+
+    fn contains(shape: &egui::Shape, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.text().contains(needle),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| contains(s, needle)),
+            _ => false,
+        }
+    }
+
+    let old = BatteryTelemetry { percent: Some(40), state: ChargeState::Discharging,
+        remaining_secs: Some(2280), ..Default::default() };
+    let charging = BatteryTelemetry { percent: Some(56), state: ChargeState::Charging,
+        remaining_secs: Some(1140), ..Default::default() };
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+    let mut focus = Focus::default();
+    let theme = ui::Theme::daylight();
+    let ctx = egui::Context::default();
+    let mut textures=crate::test_textures::FrameTextures::default();
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault));
+    let remaining = t!("Estimated battery remaining: {eta}", eta = "38m");
+    let to_full = t!("Estimated charging time: {eta}", eta = "19m");
+    let wrong = t!("{time} left", time = "19m");
+    for (ticket, percent, note) in [
+        (Some(Some(old)), "40%", Some(remaining.as_str())),
+        (Some(Some(charging)), "56%", Some(to_full.as_str())),
+        (Some(Some(BatteryTelemetry { remaining_secs: None, ..charging })), "56%", None),
+        (Some(Some(BatteryTelemetry { state: ChargeState::Unknown, ..charging })), "56%", None),
+        (Some(Some(BatteryTelemetry { state: ChargeState::NotCharging, ..charging })), "56%", None),
+        (None, "70%", None),
+        (Some(None), t!("Unavailable"), None),
+    ] {
+        let battery = compatibility_qam_battery(ticket, Some(70));
+        let summary = format_battery_summary(&battery);
+        let eta_note = format_battery_eta_note(&battery);
+        assert!(!summary.contains(&wrong), "{summary}");
+        if note.is_none() {
+            assert!(!summary.contains("19m") && !summary.contains("38m"), "{summary}");
+        }
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: Rangef::new(80.0, 630.0), y: 98.0, s: 1.35, active: true,
+                place: Place::Page, open_style: true };
+            render_performance_heading(&mut rows, &battery, &summary, eta_note.as_deref(), None,
+                |_| panic!("compatibility drawer does not use native heading callback"));
+        });
+        textures.with_frame(&mut out, |_, out| {
+            let paints = |needle: &str| out.shapes.iter().any(|s| contains(&s.shape, needle));
+            assert!(paints(percent), "expected {percent} for {summary}");
+            assert_eq!(paints(&remaining), note == Some(remaining.as_str()));
+            assert_eq!(paints(&to_full), note == Some(to_full.as_str()));
+            assert!(!paints(&wrong));
+        });
     }
 }
 
@@ -4936,7 +4995,7 @@ POWER_SUPPLY_HEALTH=Good";
         assert!(text.contains("34.2\u{00a0}°C"), "{text}");
 
         let eta_only = BatteryTelemetry { remaining_secs: Some(3600), ..Default::default() };
-        assert!(format_battery_summary(&eta_only).contains("1h"));
+        assert_eq!(format_battery_summary(&eta_only), t!("Unavailable"));
 
         let power_and_temp = BatteryTelemetry {
             power_mw: Some(5000),
@@ -5018,6 +5077,16 @@ POWER_SUPPLY_HEALTH=Good";
         let no_fallback = merge_sys_battery(BatteryTelemetry::default(), None, true);
         assert_eq!(no_fallback.percent, None);
         assert_eq!(no_fallback.state, ChargeState::Unknown);
+
+        let current = BatteryTelemetry {
+            percent: Some(56), state: ChargeState::Charging, remaining_secs: None,
+            ..Default::default()
+        };
+        assert_eq!(compatibility_qam_battery(Some(Some(current)), Some(70)), current);
+        assert_eq!(compatibility_qam_battery(Some(None), Some(70)), BatteryTelemetry::default());
+        let percent_only = compatibility_qam_battery(None, Some(70));
+        assert_eq!((percent_only.percent, percent_only.state, percent_only.remaining_secs),
+            (Some(70), ChargeState::Unknown, None));
     }
 
     #[test]
@@ -5685,7 +5754,7 @@ POWER_SUPPLY_POWER_NOW=72433729";
     #[test]
     fn telemetry_snapshot_integrates_readonly_framegen_status_and_direct_scanout_guard() {
         use super::super::framegen_status::{FrameGenEnv, FrameGenState, detect_framegen_from};
-        let isolated = collect_snapshot_blocking(true, None, None, false);
+        let isolated = collect_snapshot_blocking(true, None, None);
         assert_eq!(isolated.framegen, FrameGenSnapshot::default());
         assert_eq!(isolated.framegen.report, None);
         let cfg = FrameGenEnv { enable_lsfg_vk: Some("1".into()), ..Default::default() };

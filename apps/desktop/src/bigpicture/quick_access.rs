@@ -8143,6 +8143,12 @@ fn show_with_geometry(
         .then(|| Id::new((drawer.instance, drawer.visit, active_steam_tab.tab_id(), scope_login, scope_game_instance,
             preset_scope.owner, preset_scope.launch_epoch, preset_scope.playing, preset_scope.revision,
             preset_scope.wake_epoch, preset_scope.page_epoch, s.to_bits())));
+    // The painted viewport and the final scroll clamp must use the same
+    // aperture as the gesture. If the ancestor cuts its top, that content
+    // prefix is already above the aperture; don't add a blank tail for it.
+    let actual_aperture = viewport.intersect(body_ui.clip_rect()).intersect(body_ui.painter().clip_rect());
+    let stock_owner = stock_owner.filter(|_| actual_aperture.is_finite() && actual_aperture.is_positive());
+    let pan_viewport = if stock_owner.is_some() { actual_aperture } else { viewport };
     let (pan_manual, pan_blocked) = drawer.stock_pan.frame(&body_ui, &mut section.focus, &mut section.scroll, body_clip, stock_owner);
     let manual_scroll = !native_recalling && !settings_recalling && (pan_manual || input.stick != 0.0 || wheel_in_body);
     let mut pending_row_reveal = None;
@@ -8810,7 +8816,8 @@ fn show_with_geometry(
         drawer.steam_recording.cancel_review(f.app);
     }
     let height = rows.y - top + if steam_skin { STEAM_QAM_BOTTOM_SPACE * s } else { 16.0 * s };
-    if stock_owner.is_some() { drawer.stock_pan.measured(height); }
+    let pan_height = (height - (pan_viewport.top()-viewport.top()).max(0.0)).max(0.0);
+    if stock_owner.is_some() { drawer.stock_pan.measured(pan_height); }
     if !close && bp.active && bp.page_focus_epoch == motion_epoch && let Some(wait) = rail_icon_wake {
         ui.ctx().request_repaint_after(wait);
     }
@@ -9018,8 +9025,8 @@ fn show_with_geometry(
     }).flatten();
     if steam_skin && body_active && !close && !did_reveal && !native_recalling {
         section.reveal_steam_row_with_sticky_header(
-            viewport,
-            height,
+            pan_viewport,
+            pan_height,
             s,
             manual_scroll,
             footer,
@@ -9030,8 +9037,8 @@ fn show_with_geometry(
         &body_ui,
         &section.focus,
         &mut section.scroll,
-        viewport,
-        height,
+        pan_viewport,
+        pan_height,
         input.stick * 44.0 * s,
         body_active && !close && !native_recalling,
         !pan_manual && !did_reveal && !(steam_skin && sticky_header.is_some()),
