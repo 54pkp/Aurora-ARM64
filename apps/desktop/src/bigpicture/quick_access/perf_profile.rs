@@ -2477,13 +2477,15 @@ impl NativePerfUi {
     fn frame_limit_at(self, target: FpsLimit, now: Instant) -> (
         Option<LaunchFrameLimitSource>, NativePerfPhase, Option<Duration>,
     ) {
-        let expiry = |at| NATIVE_RENDER_FRESH.saturating_sub(now.saturating_duration_since(at));
-        let Some(sample) = self.frame_limit_launch.filter(|s| !expiry(s.published_at).is_zero())
+        let expiry = |at| now.checked_duration_since(at)
+            .and_then(|age| NATIVE_RENDER_FRESH.checked_sub(age))
+            .filter(|remaining| !remaining.is_zero());
+        let Some((sample, until)) = self.frame_limit_launch
+            .and_then(|sample| expiry(sample.published_at).map(|until| (sample, until)))
         else { return (None, NativePerfPhase::Unavailable, None) };
-        let until = expiry(sample.published_at);
-        let Some(at) = sample.receipt_at.filter(|at| !expiry(*at).is_zero())
+        let Some(receipt_until) = sample.receipt_at.and_then(expiry)
         else { return (sample.source, NativePerfPhase::Unavailable, Some(until)) };
-        (sample.source, self.frame_pacing.view_at(target, now).1, Some(until.min(expiry(at))))
+        (sample.source, self.frame_pacing.view_at(target, now).1, Some(until.min(receipt_until)))
     }
 }
 
@@ -5337,7 +5339,9 @@ impl Panel {
                         rows.ui.ctx().request_repaint();
                     }
                 }
-                if live_scope && native_context.is_some_and(|context| Some(context.app) == active_app) {
+                if !scope_changed && !scope_transition && live_scope
+                    && native_context.is_some_and(|context| Some(context.app) == active_app)
+                {
                     let target = self.store.active_profile(active_app).fps_limit;
                     let (source, phase, refresh) = native.frame_limit_at(target, Instant::now());
                     if let Some(delay) = refresh { rows.ui.ctx().request_repaint_after(delay); }
@@ -8018,6 +8022,31 @@ mod uiw07_native_performance_tests {
             phase: Applied { sequence: 8 }, ..applied };
         send(fresh, at(6), at(6));
         assert_eq!(view(cap, 6), fresh.phase);
+    }
+
+    #[test]
+    fn w52_fps_readback_cannot_predate_the_new_launch_publication() {
+        use LaunchFrameLimitSource::NoKnownProcessRequest;
+        use NativePerfPhase::{Applied, Unavailable};
+        let (context, scope) = w35_frame_limit_scope();
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        let published = start + Duration::from_millis(16);
+        let fps_limit = FpsLimit::Fps24;
+        begin_native_perf_drawer(&ctx, 3);
+        select_native_perf_scoped(&ctx, Some(context), Some(12),
+            Some(PerformanceProfile { fps_limit, ..Default::default() }));
+        let feedback = NativePerfFeedback {
+            ticket: w18_ticket(context, scope.output_generation, 1),
+            desired: fps_limit,
+            phase: Applied { sequence: 5 },
+        };
+        publish_native_frame_limit_with(&ctx, scope, 12, Some(3), Some((feedback, published)),
+            published, || Some(NoKnownProcessRequest));
+        let ui = native_perf_state(&ctx);
+        assert_eq!(ui.frame_limit_at(fps_limit, start), (None, Unavailable, None));
+        assert_eq!(ui.frame_limit_at(fps_limit, published).1, feedback.phase);
+        assert_eq!(ui.frame_limit_at(fps_limit, published + NATIVE_RENDER_FRESH), (None, Unavailable, None));
     }
 
     #[test]

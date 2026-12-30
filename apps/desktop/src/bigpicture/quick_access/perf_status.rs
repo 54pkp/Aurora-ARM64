@@ -318,15 +318,102 @@ impl ReadbackTier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProfileSource { Global, Override, Restored }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileReturn {
+    Waiting { after: std::time::SystemTime, deadline: Instant },
+    Unconfirmed { after: std::time::SystemTime },
+}
+
+impl ProfileReturn {
+    fn after(self) -> std::time::SystemTime {
+        match self {
+            Self::Waiting { after, .. } | Self::Unconfirmed { after } => after,
+        }
+    }
+
+    fn at(self, now: Instant) -> Self {
+        match self {
+            Self::Waiting { after, deadline } if now >= deadline => Self::Unconfirmed { after },
+            _ => self,
+        }
+    }
+
+    fn caption(self) -> &'static str {
+        match self {
+            Self::Waiting { .. } => t!("Waiting for a runtime receipt"),
+            Self::Unconfirmed { .. } => t!("Hardware did not confirm the requested performance settings."),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ProfileReadback {
     baseline: Option<client::armada_session::ArmadaPerfState>,
     distinct_override: bool,
     restored: bool,
     last_idle_sample: Option<std::time::SystemTime>,
+    last_override_write: Option<std::time::SystemTime>,
+    last_sample: Option<(std::time::SystemTime, client::armada_session::ArmadaPerfState)>,
+    returning: Option<ProfileReturn>,
 }
 
 impl ProfileReadback {
+    fn begin_return(&mut self, now: Instant) {
+        self.returning = self.last_override_write.take()
+            .filter(|_| self.distinct_override)
+            .map(|after| ProfileReturn::Waiting { after, deadline: now + STATUS_MAX_AGE });
+    }
+
+    fn accept(
+        &mut self,
+        game: Option<model::AppId>,
+        sample: Option<&(std::time::SystemTime, client::armada_session::ArmadaPerfState)>,
+        started: std::time::SystemTime,
+        now: Instant,
+        wall: std::time::SystemTime,
+    ) -> Option<(ProfileSource, ReadbackTier)> {
+        self.returning = self.returning.map(|phase| phase.at(now));
+        let (when, state) = sample?;
+        if *when > wall || self.last_sample.as_ref().is_some_and(|(last, prior)|
+            *when < *last || (*when == *last && state != prior)) {
+            return None;
+        }
+        if let Some(phase) = self.returning {
+            // The pre-game baseline file can be reread after exit. Require a
+            // strictly newer daemon write than the matching override, and do
+            // not adopt another game's override or an unrelated global value.
+            if game.is_some() || *when <= phase.after() || state.effective_override().is_some() {
+                return None;
+            }
+            if state.active == Some(true) || self.baseline.as_ref() != state.global.as_deref() {
+                self.last_sample = Some((*when, state.clone()));
+                self.returning = Some(ProfileReturn::Unconfirmed { after: *when });
+                return None;
+            }
+            let projection = self.observe(game, state)?;
+            self.returning = None;
+            self.last_sample = Some((*when, state.clone()));
+            self.last_idle_sample = Some(wall);
+            return Some(projection);
+        }
+        if game.is_some() {
+            // An unlabeled global sample can be a delayed launcher update.
+            // Only a new, explicitly matching override can prove this game.
+            let floor = self.last_idle_sample.map_or(started, |idle| idle.max(started));
+            if *when <= floor || state.effective_override().is_none() {
+                return None;
+            }
+        }
+        let projection = self.observe(game, state)?;
+        self.last_sample = Some((*when, state.clone()));
+        if projection.0 == ProfileSource::Override {
+            self.last_override_write = Some(*when);
+        } else if game.is_none() {
+            self.last_idle_sample = Some(wall);
+        }
+        Some(projection)
+    }
+
     fn observe(&mut self, game: Option<model::AppId>, state: &client::armada_session::ArmadaPerfState)
         -> Option<(ProfileSource, ReadbackTier)> {
         let global = state.global.as_deref().filter(|g| g.appid.is_none() && g.pid.is_none()
@@ -336,7 +423,10 @@ impl ProfileReadback {
             if game != Some(id) || active.active == Some(false) || state.active == Some(false)
                 || state.appid.as_deref().is_some_and(|v| v.parse().ok() != Some(id))
                 || (active.active != Some(true) && active.pid.is_none())
-                || active.pid.is_some_and(|v| v <= 1) { return None; }
+                || active.pid.is_some_and(|v| v <= 1)
+                || state.pid.zip(active.pid).is_some_and(|(top, nested)| top != nested) {
+                return None;
+            }
             let tier = ReadbackTier::parse(active.power_profile.as_deref())?;
             self.restored = false;
             // Do not invent the prior baseline from the override's nested global.
@@ -2436,10 +2526,20 @@ impl Panel {
         refresh.into_iter()
             .chain(framegen_expires.map(|deadline| deadline.saturating_duration_since(now)))
             .chain(status_expiry.map(|deadline| deadline.saturating_duration_since(now)))
+            .chain(self.profile_history.returning.and_then(|phase| match phase.at(now) {
+                ProfileReturn::Waiting { deadline, .. } => deadline.checked_duration_since(now),
+                _ => None,
+            }))
             .min()
     }
 
     fn observe_playing(&mut self, playing: Option<model::AppId>, revision: u64) {
+        self.observe_playing_at(playing, revision, Instant::now(), std::time::SystemTime::now());
+    }
+
+    fn observe_playing_at(&mut self, playing: Option<model::AppId>, revision: u64,
+        now: Instant, wall: std::time::SystemTime,
+    ) {
         let scope = (playing.filter(|id| *id != 0), revision);
         if self.playing_scope != Some(scope) {
             // Keep a baseline only across consecutive enter/exit events; a missed
@@ -2449,12 +2549,20 @@ impl Panel {
             if scope.0.is_some() {
                 history.restored = false;
                 history.distinct_override = false;
+                history.last_override_write = None;
+                if history.returning.take().is_some() {
+                    // The launcher did not verify A's restore before B began.
+                    history.baseline = None;
+                    history.last_idle_sample = None;
+                }
+            } else {
+                history.begin_return(now);
             }
             self.invalidate();
             if previous.is_some_and(|(prev, rev)| prev.is_none() != scope.0.is_none()
                 && rev.checked_add(1) == Some(revision)) { self.profile_history = history; }
             self.playing_scope = Some(scope);
-            self.scope_started = Some(std::time::SystemTime::now());
+            self.scope_started = Some(wall);
         }
     }
 
@@ -2468,21 +2576,13 @@ impl Panel {
                 {
                     self.last_planes_topology = Some(snapshot.display.topology.clone());
                 }
-                self.profile_readout = snapshot.armada.as_ref().and_then(|(when, state)| {
-                    let (game, _) = self.playing_scope?;
-                    // A file written by a previous run of this app must not
-                    // serve as a new override. Do not refresh its timestamp on read.
-                    if state.effective_override().is_some() {
-                        // QAM may have been closed at launch. When we observed
-                        // the preceding idle baseline, use that known lower bound.
-                        // A gap in playing_revision clears this history.
-                        let floor = self.profile_history.last_idle_sample.or(self.scope_started)?;
-                        if *when <= floor { return None; }
-                    }
-                    let projection = self.profile_history.observe(game, state)?;
-                    if game.is_none() { self.profile_history.last_idle_sample = Some(std::time::SystemTime::now()); }
-                    Some(projection)
-                });
+                let wall = std::time::SystemTime::now();
+                self.profile_readout = self.readback_owner
+                    .and(self.playing_scope)
+                    .zip(self.scope_started)
+                    .and_then(|((game, _), started)| self.profile_history.accept(
+                        game, snapshot.armada.as_ref(), started, now, wall,
+                    ));
                 self.snapshot = Some(snapshot);
                 self.last_updated = Some(now);
                 self.pending = None;
@@ -2494,7 +2594,9 @@ impl Panel {
                 // previous worker's snapshot becomes fresh after failure.
                 self.snapshot = None;
                 self.profile_readout = None;
-                self.profile_history = ProfileReadback::default();
+                if self.profile_history.returning.is_none() {
+                    self.profile_history = ProfileReadback::default();
+                }
                 if let Some(visit) = &mut self.framegen_visit {
                     visit.counter.observe(None);
                     let _ = visit.report_lifetime.read_qam(None,visit.key.launch,now,std::time::SystemTime::now());
@@ -2582,7 +2684,8 @@ impl Panel {
         }
         let state = &f.app.state;
         let owner = (state.phase == client::state::Phase::LoggedIn && state.steam_id != 0
-            && state.launch_epoch != 0 && !demo && !isolated)
+            && state.launch_epoch != 0 && !demo && !isolated
+            && !matches!(state.link, client::Link::Reconnecting { .. }))
             .then_some((state.steam_id,state.launch_epoch));
         self.observe_readback_owner(owner);
         self.observe_playing(state.playing, state.playing_revision);
@@ -2810,7 +2913,17 @@ impl Panel {
             let source = match source { ProfileSource::Global => t!("Global default"),
                 ProfileSource::Override => t!("Per-game override"), ProfileSource::Restored => t!("Baseline restored") };
             format!("{source} · {}", tier.label())
-        }).unwrap_or_else(|| t!("Not confirmed").to_owned());
+        }).unwrap_or_else(|| {
+            if diagnostic_allowed && self.readback_owner.is_some() {
+                if let Some(phase) = self.profile_history.returning {
+                    return phase.at(now).caption().to_owned();
+                }
+                if self.lifecycle == Lifecycle::Refreshing {
+                    return t!("Waiting for a runtime receipt").to_owned();
+                }
+            }
+            t!("Not confirmed").to_owned()
+        });
         status_row(rows, "perf-applied-source", icons::SLIDERS, t!("Armada profile readback"), &source, false);
         // Battery-terminal flow or charge input alone cannot be promoted to a
         // whole-device wattage; the existing pack rules allow only a labeled estimate.
@@ -5847,6 +5960,123 @@ mod w22_profile_projection {
             assert_eq!(h.observe(None, &global(after)).unwrap().0, S::Global);
         }
     }
+    #[test]
+    fn stamped_game_exit_cannot_replay_a_baseline_or_another_game() {
+        use std::time::{Duration, Instant, SystemTime};
+        use super::{ProfileReturn, STATUS_MAX_AGE};
+
+        let tick = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let now = Instant::now();
+        let mut panel = super::Panel::default();
+        panel.observe_readback_owner(Some((9, 21)));
+        panel.observe_playing_at(None, 30, now, tick(1));
+        let baseline = (tick(1), global("balanced"));
+        assert_eq!(panel.profile_history.accept(None, Some(&baseline), tick(1), now, tick(2)),
+            Some((S::Global, T::Balanced)));
+        panel.observe_playing_at(Some(7), 31, now, tick(3));
+        assert_eq!(panel.profile_history.accept(Some(7), Some(&baseline), tick(3), now, tick(3)), None);
+        let game_a = (tick(4), active("7", "performance"));
+        assert_eq!(panel.profile_history.accept(Some(7), Some(&game_a), tick(3), now, tick(4)),
+            Some((S::Override, T::Performance)));
+        panel.observe_playing_at(None, 32, now, tick(5));
+        assert_eq!(panel.profile_history.accept(None, Some(&baseline), tick(5), now, tick(5)), None);
+        let game_b = (tick(6), active("8", "eco"));
+        assert_eq!(panel.profile_history.accept(None, Some(&game_b), tick(5), now, tick(6)), None);
+        let phase = panel.profile_history.returning.unwrap();
+        assert!(matches!(phase.at(now), ProfileReturn::Waiting { .. }));
+        assert!(matches!(phase.at(now + STATUS_MAX_AGE), ProfileReturn::Unconfirmed { .. }));
+        let changed = (tick(7), global("eco"));
+        assert_eq!(panel.profile_history.accept(None, Some(&changed), tick(5), now, tick(7)), None);
+        assert!(matches!(panel.profile_history.returning, Some(ProfileReturn::Unconfirmed { .. })));
+        let older_matching = (tick(6), global("balanced"));
+        let same_stamp_matching = (tick(7), global("balanced"));
+        for sample in [&older_matching, &same_stamp_matching] {
+            assert_eq!(panel.profile_history.accept(None, Some(sample), tick(5), now, tick(7)), None);
+        }
+
+        let restored = (tick(8), global("balanced"));
+        assert_eq!(panel.profile_history.accept(None, Some(&restored), tick(5), now, tick(8)),
+            Some((S::Restored, T::Balanced)));
+        assert!(panel.profile_history.returning.is_none());
+        assert_eq!(panel.profile_history.accept(None, Some(&baseline), tick(5), now, tick(9)), None);
+    }
+
+    #[test]
+    fn game_switch_and_owner_loss_retire_scope_and_restore_intent() {
+        use std::time::{Duration, Instant, SystemTime};
+
+        let tick = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let now = Instant::now();
+        let mut panel = super::Panel::default();
+        panel.observe_readback_owner(Some((9, 21)));
+        panel.observe_playing_at(None, 30, now, tick(1));
+        let baseline = (tick(1), global("balanced"));
+        panel.profile_history.accept(None, Some(&baseline), tick(1), now, tick(2));
+        panel.observe_playing_at(Some(7), 31, now, tick(3));
+        let game_a = (tick(4), active("7", "performance"));
+        panel.profile_history.accept(Some(7), Some(&game_a), tick(3), now, tick(4));
+
+        panel.observe_playing_at(Some(8), 32, now, tick(5));
+        assert_eq!(panel.profile_history.accept(Some(8), Some(&game_a), tick(5), now, tick(5)), None);
+        assert_eq!(panel.profile_history.accept(Some(8), Some(&baseline), tick(5), now, tick(5)), None);
+        let game_b = (tick(6), active("8", "eco"));
+        assert_eq!(panel.profile_history.accept(Some(8), Some(&game_b), tick(5), now, tick(6)),
+            Some((S::Override, T::Eco)));
+        panel.observe_playing_at(None, 33, now, tick(7));
+        assert!(panel.profile_history.returning.is_none());
+        let new_global = (tick(8), global("balanced"));
+        assert_eq!(panel.profile_history.accept(None, Some(&new_global), tick(7), now, tick(8)),
+            Some((S::Global, T::Balanced)));
+        panel.observe_playing_at(Some(7), 34, now, tick(9));
+        let game_a2 = (tick(10), active("7", "performance"));
+        panel.profile_history.accept(Some(7), Some(&game_a2), tick(9), now, tick(10));
+        panel.observe_playing_at(None, 35, now, tick(11));
+        assert!(panel.profile_history.returning.is_some());
+        // The production readback owner becomes None while reconnecting.
+        panel.observe_readback_owner(None);
+        assert!(panel.profile_history.returning.is_none() && panel.profile_readout.is_none());
+        panel.observe_readback_owner(Some((9, 22)));
+        assert!(panel.profile_history.baseline.is_none());
+    }
+
+    #[test]
+    fn launcher_interlude_and_same_account_reconnect_never_promote_delayed_a_to_b() {
+        use std::time::{Duration, Instant, SystemTime};
+        let tick = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let now = Instant::now();
+        let mut panel = super::Panel::default();
+        panel.observe_readback_owner(Some((9, 21)));
+        panel.observe_playing_at(None, 30, now, tick(1));
+        let baseline = (tick(1), global("balanced"));
+        panel.profile_history.accept(None, Some(&baseline), tick(1), now, tick(2));
+        panel.observe_playing_at(Some(7), 31, now, tick(3));
+        let game_a = (tick(4), active("7", "performance"));
+        panel.profile_history.accept(Some(7), Some(&game_a), tick(3), now, tick(4));
+        panel.observe_playing_at(None, 32, now, tick(5));
+        assert!(panel.profile_history.returning.is_some());
+
+        panel.observe_playing_at(Some(8), 33, now, tick(6));
+        assert!(panel.profile_history.returning.is_none() && panel.profile_history.baseline.is_none());
+        let delayed_a = (tick(7), active("7", "performance"));
+        let unowned = (tick(8), global("balanced"));
+        for sample in [Some(&delayed_a), Some(&unowned), None] {
+            assert_eq!(panel.profile_history.accept(Some(8), sample, tick(6), now, tick(8)), None);
+        }
+
+        panel.observe_readback_owner(None);
+        panel.observe_readback_owner(Some((9, 22)));
+        panel.observe_playing_at(Some(8), 33, now, tick(9));
+        let delayed_a = (tick(10), active("7", "performance"));
+        let unowned = (tick(11), global("balanced"));
+        for sample in [Some(&delayed_a), Some(&unowned), None] {
+            assert_eq!(panel.profile_history.accept(Some(8), sample, tick(9), now, tick(11)), None);
+        }
+        panel.observe_playing_at(None, 34, now, tick(12));
+        assert!(panel.profile_history.returning.is_none());
+        assert_eq!(panel.profile_history.accept(None, Some(&unowned), tick(12), now, tick(12)),
+            Some((S::Global, T::Balanced)));
+    }
+
     #[test]
     fn other_app_inactive_missing_pid_and_bad_tier_are_unknown() {
         let mut h = ProfileReadback::default();
