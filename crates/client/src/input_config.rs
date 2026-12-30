@@ -5731,6 +5731,18 @@ impl ActionSetSummary {
                 s.revisions.get(&app).copied().unwrap_or(0)==revision && s.choices.get(&app)==Some(choice))
     }
 
+    /// Read-only scope for updating a separate personal copy. Unlike private
+    /// active-layout editing, an implicit Auto selection is valid here.
+    pub fn personal_copy_selection_current(
+        owner: u64, login: u64, app: AppId, revision: u64, choice: &BindingChoice,
+    ) -> bool {
+        owner != 0 && login != 0 && model::account_id(owner) != 0 && app != 0
+            && inspection_book().try_lock().is_ok_and(|book| book.display_session_not_retired(owner, login))
+            && bindings_lock().try_lock().is_ok_and(|s|
+                s.revisions.get(&app).copied().unwrap_or(0) == revision
+                    && s.choices.get(&app).unwrap_or(&BindingChoice::Auto) == choice)
+    }
+
     /// The same existing constrained base-add/base-rename operation, with a
     /// final publication guard for a retained launcher confirmation.
     pub fn guarded_private_set_title(
