@@ -281,11 +281,7 @@ pub(crate) fn available_actions(can_use_cloud: bool, held_launch: bool) -> Vec<C
 }
 
 pub(crate) fn file_count_label(count: usize) -> String {
-    if count == 1 {
-        t!("1 file").to_string()
-    } else {
-        t!("{n} files", n = count)
-    }
+    i18n::counts::FILES.format(count as u64)
 }
 
 pub(crate) fn timestamp_label(unix: u64) -> String {
@@ -390,7 +386,7 @@ pub(crate) fn extra_files_label(extra: usize) -> Option<String> {
     if extra == 0 {
         None
     } else {
-        Some(t!("and {n} more files", n = extra))
+        Some(i18n::counts::MORE_FILES.format(extra as u64))
     }
 }
 

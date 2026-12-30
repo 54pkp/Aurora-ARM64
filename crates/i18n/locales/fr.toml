@@ -7669,3 +7669,11 @@
 "Unverified" = "Non vérifié"
 "The required space is unknown" = "L’espace requis est inconnu"
 "Haptics" = "Retour haptique"
+
+# Integer count forms for relative time and cloud file labels.
+"{n} day ago" = "il y a {n} jour"
+"{n} month ago" = "il y a {n} mois"
+"{n} year ago" = "il y a {n} an"
+"{n} file" = "{n} fichier"
+"and {n} more file" = "et {n} autre fichier"
+"{n} conflicting file · Review before syncing" = "{n} fichier en conflit · Examiner avant de synchroniser"
