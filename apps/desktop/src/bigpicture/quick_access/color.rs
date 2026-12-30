@@ -15,6 +15,34 @@ fn current_color_labels(sampled: Option<LiveDisplayFeedback>) -> (String, String
     (observed.signaling_readout(), observed.mapping_readout())
 }
 
+// Color edits are scoped to the same passive, authenticated SDR output
+// revision that Settings uses. Keep unmanaged fallback distinct from a
+// managed sample which is missing, protected or no longer current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EditOutput {
+    Legacy { wake: u64 },
+    Sdr { wake: u64, identity: (u64, u64) },
+}
+
+pub(super) fn edit_output() -> Option<EditOutput> {
+    let wake_now = crate::odin_resume::recovery::global_wake_epoch;
+    let wake = wake_now();
+    let output = if let Some(identity) = crate::odin_sway::feedback::live_night_sdr_identity(wake) {
+        EditOutput::Sdr { wake, identity }
+    } else if scoped_color_feedback_for_wake(wake).is_some_and(|sample| !sample.managed) {
+        EditOutput::Legacy { wake }
+    } else {
+        return None;
+    };
+    (wake_now() == wake).then_some(output)
+}
+
+pub(super) fn matching_edit_output(
+    before: Option<EditOutput>, after: Option<EditOutput>,
+) -> Option<EditOutput> {
+    before.filter(|&output| after == Some(output))
+}
+
 // The read-only requests belong to the menu's captured wake and live/demo
 // surface. This is not a hardware/color application or connector lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
