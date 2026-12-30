@@ -1707,8 +1707,9 @@ fn start_client() {
                 while let Ok(msg) = rx.recv() {
                     // A shaded frame can wait in the transport queue past a scope
                     // change or revoke. Do not publish that retired receipt.
-                    if let FromGame::RenderReply(t, Reply::Shaded { .. }) = &msg
-                        && !shared().half_receipt_current(*t, writer_generation, crate::half_rate::permit_live) { continue; }
+                    if let FromGame::RenderReply(t, Reply::Shaded { submit_sequence, .. }) = &msg
+                        && !shared().half_receipt_current(*t, writer_generation,
+                            |p| crate::half_rate::sample_current(p, *submit_sequence)) { continue; }
                     if let FromGame::HalfRateReadback { connection, chain, ticket, reason } = &msg {
                         // The writer may lag behind a revoke or WSI replacement.
                         let current = shared().control.lock().is_ok_and(|s| s.half_rate_observer

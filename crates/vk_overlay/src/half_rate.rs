@@ -119,6 +119,14 @@ struct Submission {
     coverage: Coverage,
 }
 
+// Snapshot taken before entering the driver; no registry lock crosses a driver call.
+// Other queues can finish a present while an older submit callback is still in the driver.
+#[derive(Clone, Copy)]
+pub(super) struct FrameMark {
+    present_epoch: u64,
+    last_submit: u64,
+}
+
 #[derive(Default)]
 struct Command {
     pool: VkCommandPool,
@@ -177,10 +185,40 @@ struct State {
     retired_launches: HashSet<u64>,
     signals: HashMap<(usize, VkSemaphore), Submission>,
     evidence: VecDeque<HalfRateEvidence>,
+    // Keep the most recent proved frame for the transport's final scope check,
+    // even after the polling worker drains the outbound receipt.
+    current_samples: HashMap<u64, u64>,
     next_submit: u64,
+    present_epochs: HashMap<usize, u64>,
+    next_frame_epoch: u64,
 }
 
 impl State {
+    fn frame_mark(&self, dev: usize) -> Option<FrameMark> {
+        let epoch = self.present_epochs.get(&dev).copied().unwrap_or(0);
+        (self.rates.contains_key(&dev) && epoch != u64::MAX).then_some(FrameMark {
+            present_epoch: epoch, last_submit: self.next_submit,
+        })
+    }
+
+    fn same_frame_window(&self, dev: usize, mark: Option<FrameMark>) -> bool {
+        mark.zip(self.frame_mark(dev)).is_some_and(|(before, now)| before.present_epoch == now.present_epoch)
+    }
+
+    fn close_present_window(&mut self, dev: usize) {
+        // Allocate process-unique epochs. A recycled device/WSI handle cannot
+        // turn a delayed callback's old mark into a new valid window.
+        self.next_frame_epoch = self.next_frame_epoch.saturating_add(1);
+        self.present_epochs.insert(dev, self.next_frame_epoch);
+    }
+
+    fn install_chain(&mut self, dev: usize, swapchain: VkSwapchainKHR, new: Chain) {
+        // WSI handles may be reused. Retire all old targets/proofs, not just the map entry.
+        self.retire(dev, swapchain);
+        self.close_present_window(dev);
+        self.chains.insert((dev, swapchain), new);
+    }
+
     fn observe_pipeline(&mut self, dev: usize, original: VkPipeline, format: i32) {
         if self.observed.contains_key(&(dev, original)) || self.observed.len() < MAX_PIPELINE_OBSERVATIONS {
             self.observed.insert((dev, original), (format, None));
@@ -198,7 +236,14 @@ impl State {
         if rates.choose(SAMPLE_1).is_none() { return Reason::RateUnavailable; }
         if !c.targets_known { return Reason::TargetUnknown; }
         if let Some(p) = permit.filter(|p| p.chain_generation == chain && self.live(*p)) {
-            if self.started_recording.contains(&chain) { return Reason::WaitingForSubmit; }
+            // Irreversible-recording debt survives a reset or a one-shot submit;
+            // it must not impersonate a currently recordable/presentable sample.
+            if self.commands.iter().any(|(&(d, _), c)| d == dev && !c.mixed
+                && (c.recording || c.ready) && c.covered.is_some_and(|x| x.proof.permit == p))
+                || self.signals.values().any(|x| x.coverage.proof.permit == p)
+            {
+                return Reason::WaitingForSubmit;
+            }
             if self.variants.iter().any(|(&(d, _), v)| d == dev && v.format == c.format && v.permit == p) {
                 return Reason::WaitingForDraw;
             }
@@ -217,7 +262,18 @@ impl State {
         self.permits.get(&permit.chain_generation) == Some(&permit)
     }
 
+    fn sample_current(&self, permit: HalfRatePermit, sequence: u64) -> bool {
+        self.live(permit) && self.current_samples.get(&permit.chain_generation) == Some(&sequence)
+    }
+
+    fn forget_frame_sample(&mut self, chain: u64) {
+        self.current_samples.remove(&chain);
+        self.evidence.retain(|e| e.permit.chain_generation != chain);
+    }
+
     fn withdraw(&mut self, chain: u64) {
+        self.forget_frame_sample(chain);
+        self.signals.retain(|_, s| s.coverage.proof.target.chain != chain);
         for (_, failed) in self.observed.values_mut() {
             if failed.is_some_and(|p| p.chain_generation == chain) { *failed = None; }
         }
@@ -234,13 +290,11 @@ impl State {
             return;
         };
         let id = chain.generation;
+        self.close_present_window(dev);
         self.withdraw(id);
         self.retired_permits.remove(&id); // This WSI generation can never return.
         self.images.retain(|_, image| image.chain != id);
         self.views.retain(|_, target| target.chain != id);
-        self.signals
-            .retain(|_, submit| submit.coverage.proof.target.chain != id);
-        self.evidence.retain(|e| e.permit.chain_generation != id);
     }
 
     fn reserve_recording(&mut self, permit: HalfRatePermit, connection: u64) -> bool {
@@ -269,6 +323,7 @@ impl State {
         self.commands.retain(|&(d, _), _| d != dev);
         self.binaries.retain(|&(d, _)| d != dev);
         self.signals.retain(|&(d, _), _| d != dev);
+        self.present_epochs.remove(&dev);
         // Retain private pipeline handles until legal destruction.
     }
 
@@ -279,6 +334,9 @@ impl State {
             .filter_map(|(&id, p)| (p.connection_generation == connection).then_some(id))
             .collect();
         for id in ids {
+            if let Some((&(dev, _), _)) = self.chains.iter().find(|(_, chain)| chain.generation == id) {
+                self.close_present_window(dev);
+            }
             self.withdraw(id);
         }
         self.signals
@@ -352,32 +410,30 @@ impl State {
         for &sem in waits.iter().chain(signals) {
             self.take_submit_edge(dev, sem);
         }
-        if !eligible {
-            return;
-        }
+        // Injection is restricted to ONE_TIME_SUBMIT recordings. Consume every
+        // submitted recording even if another buffer or submit metadata prevents
+        // correlation. A handle reuse needs a fresh begin/end and a new draw.
+        let mut valid = eligible && queue != 0;
         let mut covered: Option<Coverage> = None;
         for &cb in commands {
-            let Some(rec) = self.commands.get(&(dev, cb as usize)) else {
-                // Only prove submits whose primary command buffers we observed.
-                return;
-            };
-            if !rec.ready || rec.mixed {
-                return;
-            }
-            let Some(observed) = rec.covered else {
+            let Some(rec) = self.commands.get_mut(&(dev, cb as usize)) else {
+                valid = false;
                 continue;
             };
-            if !self.live(observed.proof.permit) {
-                return;
-            }
+            let was_ready = std::mem::take(&mut rec.ready);
+            let observed = rec.covered.take();
+            valid &= was_ready && !rec.mixed;
+            let Some(observed) = observed else { continue };
+            valid &= self.live(observed.proof.permit);
             match covered.as_mut() {
                 Some(c) if c.proof == observed.proof => {
                     c.count = c.count.saturating_add(observed.count);
                 }
-                Some(_) => return,
+                Some(_) => valid = false,
                 None => covered = Some(observed),
             }
         }
+        if !valid { return; }
         if let Some(coverage) = covered {
             let Some(sequence) = self.next_submit.checked_add(1) else { return };
             self.next_submit = sequence;
@@ -413,7 +469,10 @@ impl State {
         image_index: u32,
         accepted: bool,
         connection_generation: u64,
+        mark: Option<FrameMark>,
     ) {
+        let ordered = self.same_frame_window(dev, mark);
+        self.close_present_window(dev);
         let chain = self.chains.get(&(dev, swapchain)).map(|c| c.generation);
         let mut chosen = None::<Submission>;
         let mut mixed = false;
@@ -421,7 +480,9 @@ impl State {
             let Some(s) = self.take_submit_edge(dev, sem) else {
                 continue;
             };
-            if s.queue != queue
+            // A local binary wait is the GPU dependency, including between
+            // queues on the same logical device. Queue identity alone is not.
+            if queue == 0 || s.queue == 0 || mark.is_none_or(|m| s.sequence > m.last_submit)
                 || Some(s.coverage.proof.target.chain) != chain
                 || s.coverage.proof.target.image_index != image_index
             {
@@ -433,7 +494,15 @@ impl State {
             }
             chosen = Some(s);
         }
-        let Some(s) = chosen.filter(|_| accepted && !mixed) else {
+        if let Some(id) = chain {
+            // An untouched signal for this same image belongs to the previous
+            // frame; it must not authenticate a later presentation of the image.
+            self.signals.retain(|&(d, _), s| d != dev || s.coverage.proof.target.chain != id
+                || s.coverage.proof.target.image_index != image_index);
+            // Readback is about the latest presentation, not an undrained old receipt.
+            self.forget_frame_sample(id);
+        }
+        let Some(s) = chosen.filter(|_| accepted && ordered && !mixed) else {
             return;
         };
         let coverage = s.coverage;
@@ -445,6 +514,7 @@ impl State {
         if self.evidence.len() == 128 {
             self.evidence.pop_front();
         }
+        self.current_samples.insert(coverage.proof.permit.chain_generation, s.sequence);
         self.evidence.push_back(HalfRateEvidence {
             permit: coverage.proof.permit,
             submit_sequence: s.sequence,
@@ -473,6 +543,10 @@ pub(crate) fn install_permit(permit: HalfRatePermit) -> HalfRateAdmission {
 
 pub(crate) fn permit_live(permit: HalfRatePermit) -> bool {
     state().live(permit)
+}
+
+pub(crate) fn sample_current(permit: HalfRatePermit, sequence: u64) -> bool {
+    state().sample_current(permit, sequence)
 }
 
 pub(crate) fn restart_required(launch: u64) -> bool {
@@ -519,6 +593,10 @@ pub(crate) fn drain_evidence(connection_generation: u64) -> Vec<HalfRateEvidence
         }
     });
     out
+}
+
+pub(super) fn frame_mark(dev: usize) -> Option<FrameMark> {
+    state().frame_mark(dev)
 }
 
 pub(super) fn instance_created(key: usize, instance: VkInstance) {
@@ -711,8 +789,8 @@ pub(super) unsafe fn chain_created(
 ) {
     {
         let mut s = state();
-        s.chains.insert(
-            (dev, swapchain),
+        s.install_chain(
+            dev, swapchain,
             Chain {
                 generation,
                 surface,
@@ -1517,6 +1595,7 @@ pub(super) unsafe fn submitted(
     count: u32,
     submits: *const VkSubmitInfo,
     result: VkResult,
+    mark: Option<FrameMark>,
 ) {
     device_result(dev, result);
     if result != VK_SUCCESS {
@@ -1546,13 +1625,14 @@ pub(super) unsafe fn submitted(
         else {
             continue;
         };
+        let ordered = s.same_frame_window(dev, mark);
         s.observe_submit(
             dev,
             queue as usize,
             waits,
             commands,
             signals,
-            info.pNext.is_null(),
+            info.pNext.is_null() && ordered,
         );
     }
 }
@@ -1563,6 +1643,7 @@ pub(super) unsafe fn submitted2(
     count: u32,
     submits: *const VkSubmitInfo2,
     result: VkResult,
+    mark: Option<FrameMark>,
 ) {
     device_result(dev, result);
     if result != VK_SUCCESS {
@@ -1579,11 +1660,12 @@ pub(super) unsafe fn submitted2(
         return;
     }
     for i in submits {
-        unsafe { observe_submit2_info(&mut s, dev, queue as usize, i) };
+        let ordered = s.same_frame_window(dev, mark);
+        unsafe { observe_submit2_info(&mut s, dev, queue as usize, i, ordered) };
     }
 }
 
-unsafe fn observe_submit2_info(s: &mut State, dev: usize, queue: usize, i: &VkSubmitInfo2) {
+unsafe fn observe_submit2_info(s: &mut State, dev: usize, queue: usize, i: &VkSubmitInfo2, ordered: bool) {
     let Some(w) = (unsafe { items(i.waitSemaphoreInfoCount, i.pWaitSemaphoreInfos) }) else {
         return;
     };
@@ -1597,7 +1679,7 @@ unsafe fn observe_submit2_info(s: &mut State, dev: usize, queue: usize, i: &VkSu
     let waits: Vec<_> = w.iter().map(|x| x.semaphore).collect();
     let signals: Vec<_> = g.iter().map(|x| x.semaphore).collect();
     let commands: Vec<_> = c.iter().map(|x| x.commandBuffer).collect();
-    let eligible = i.sType == VK_STRUCTURE_TYPE_SUBMIT_INFO_2 && i.flags == 0 && i.pNext.is_null()
+    let eligible = ordered && i.sType == VK_STRUCTURE_TYPE_SUBMIT_INFO_2 && i.flags == 0 && i.pNext.is_null()
         && w.iter().chain(g).all(|p| p.sType == VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO
             && p.pNext.is_null() && p.deviceIndex == 0
             // Submit2 ignores value for binary payloads. Widen this path only
@@ -1617,6 +1699,7 @@ pub(super) unsafe fn presented(
     info: &VkPresentInfoKHR,
     result: VkResult,
     proven_direct: bool,
+    mark: Option<FrameMark>,
 ) {
     device_result(dev, result);
     let Some(waits) = (unsafe { items(info.waitSemaphoreCount, info.pWaitSemaphores) }) else {
@@ -1627,9 +1710,12 @@ pub(super) unsafe fn presented(
         return;
     }
     if info.swapchainCount != 1 || info.pSwapchains.is_null() || info.pImageIndices.is_null() {
-        for sem in waits {
-            s.take_submit_edge(dev, *sem);
-        }
+        // A multi-chain/unknown present cannot be attributed. Conservatively
+        // discard device-local samples; do not alter application state or permits.
+        s.close_present_window(dev);
+        s.signals.retain(|&(d, _), _| d != dev);
+        let chains: HashSet<_> = s.chains.iter().filter_map(|(&(d, _), c)| (d == dev).then_some(c.generation)).collect();
+        for id in chains { s.forget_frame_sample(id); }
         return;
     }
     let swapchain = unsafe { *info.pSwapchains };
@@ -1655,6 +1741,7 @@ pub(super) unsafe fn presented(
         image,
         accepted,
         crate::net::shared().connection_generation(),
+        mark,
     );
 }
 
@@ -1850,6 +1937,13 @@ mod tests {
         (s, permit, proof)
     }
 
+    fn record(s: &mut State, proof: DrawProof) {
+        let c = s.commands.get_mut(&(1, 10)).unwrap();
+        c.reset();
+        c.stamp(proof);
+        c.ready = true;
+    }
+
     #[test]
     fn w52_observation_never_authorizes_or_proves_a_draw() {
         let (mut s, permit, _) = fixture();
@@ -1869,6 +1963,9 @@ mod tests {
             rate: Rate(2,1), permit });
         assert_eq!(s.readback(6, Some(permit)), Reason::WaitingForDraw);
         assert!(s.reserve_recording(permit, permit.connection_generation));
+        assert_eq!(s.readback(6, Some(permit)), Reason::WaitingForDraw); // rollback debt alone is not a recorded draw
+        let target = Target { chain: 6, image_index: 1, format: 44 };
+        record(&mut s, DrawProof { permit, target, rate: Rate(2, 1) });
         assert_eq!(s.readback(6, Some(permit)), Reason::WaitingForSubmit);
         assert!(s.evidence.is_empty()); // no submit/present was observed
         s.withdraw(6);
@@ -1883,6 +1980,133 @@ mod tests {
         s.disable_device(1);
         assert_eq!(s.readback(6, None), Reason::TargetUnknown);
         assert!(!s.observation_overflow.contains(&1));
+    }
+
+    #[test]
+    fn w52_split_present_queue_requires_a_current_device_local_wait() {
+        let (mut s, p, proof) = fixture();
+        let cb = 10 as VkCommandBuffer;
+        record(&mut s, proof);
+        s.observe_submit(1, 11, &[], &[cb], &[9], true);
+        s.observe_present(2, 22, &[9], 7, 1, true, 2, s.frame_mark(2));
+        assert!(s.evidence.is_empty());
+        s.observe_present(1, 22, &[9], 7, 1, true, 2, s.frame_mark(1));
+        let e = s.evidence.pop_front().unwrap();
+        assert_eq!((e.permit, e.covered_draws, e.image_index), (p, 1, 1));
+        assert!(s.sample_current(p, e.submit_sequence));
+        // Next present has no proved draw. Invalidate even the already-drained wire sample.
+        s.observe_present(1, 22, &[], 7, 0, true, 2, s.frame_mark(1));
+        assert!(!s.sample_current(p, e.submit_sequence));
+    }
+
+    #[test]
+    fn w52_unwaited_alias_and_already_consumed_recording_do_not_cross_image_reuse() {
+        let (mut s, _, proof) = fixture();
+        let cb = 10 as VkCommandBuffer;
+        s.binaries.insert((1, 12));
+        record(&mut s, proof);
+        s.observe_submit(1, 11, &[], &[cb], &[9, 12], true);
+        s.observe_present(1, 22, &[], 7, 1, true, 2, s.frame_mark(1));
+        assert!(s.signals.is_empty());
+        s.observe_present(1, 22, &[12], 7, 1, true, 2, s.frame_mark(1));
+        assert!(s.evidence.is_empty());
+        s.observe_submit(1, 11, &[], &[cb], &[9], true);
+        assert!(s.signals.is_empty());
+        // An eligible re-recording with the same raw handle can prove a new frame.
+        record(&mut s, proof);
+        s.observe_submit(1, 11, &[], &[cb], &[9], true);
+        s.observe_present(1, 22, &[9], 7, 1, true, 2, s.frame_mark(1));
+        assert_eq!(s.evidence.len(), 1);
+    }
+
+    #[test]
+    fn w52_late_callbacks_cannot_prove_a_present_already_in_flight() {
+        let (mut s, _, proof) = fixture();
+        let cb = 10 as VkCommandBuffer;
+        let before_present = s.frame_mark(1);
+        record(&mut s, proof);
+        s.observe_submit(1, 11, &[], &[cb], &[9], true);
+        s.observe_present(1, 22, &[9], 7, 1, true, 2, before_present);
+        assert!(s.evidence.is_empty());
+        // Producer that entered the driver before the crossed WSI boundary
+        // cannot arm a late semaphore for a subsequent frame.
+        let before_submit = before_present;
+        assert!(!s.same_frame_window(1, before_submit));
+        record(&mut s, proof);
+        s.observe_submit(1, 11, &[], &[cb], &[9], s.same_frame_window(1, before_submit));
+        assert!(s.signals.is_empty());
+    }
+
+    #[test]
+    fn w52_recreated_handle_needs_new_grant_and_rejects_old_commands_and_leases() {
+        let (mut s, old, proof) = fixture();
+        let cb = 10 as VkCommandBuffer;
+        let old_window = s.frame_mark(1);
+        assert!(s.reserve_recording(old, old.connection_generation));
+        record(&mut s, proof);
+        s.observe_submit(1, 11, &[], &[cb], &[9], true);
+        let new_chain = Chain { generation: 70, ..s.chains[&(1, 7)] };
+        s.install_chain(1, 7, new_chain);
+        assert!(!s.live(old) && s.signals.is_empty());
+        assert!(!s.same_frame_window(1, old_window));
+        assert_eq!(s.admit(old), HalfRateAdmission::NextLaunchRequired);
+        let resized = HalfRatePermit { chain_generation: 70, request_id: 71, ..old };
+        assert!(!s.live(resized)); // resize never grants on its own
+        assert_eq!(s.admit(resized), HalfRateAdmission::NextLaunchRequired);
+        let fresh = HalfRatePermit { launch_generation: 72, ..resized };
+        assert_eq!(s.admit(fresh), HalfRateAdmission::Armed);
+        record(&mut s, proof);
+        s.observe_submit(1, 11, &[], &[cb], &[9], true);
+        s.observe_present(1, 22, &[9], 7, 1, true, 2, s.frame_mark(1));
+        assert!(s.evidence.is_empty());
+        let fresh_draw = DrawProof { permit: fresh, target: Target {chain: 70, ..proof.target}, ..proof };
+        assert!(s.reserve_recording(fresh, fresh.connection_generation));
+        record(&mut s, fresh_draw);
+        s.observe_submit(1, 11, &[], &[cb], &[9], true);
+        s.observe_present(1, 22, &[9], 7, 1, true, 2, s.frame_mark(1));
+        let e = s.evidence.pop_front().unwrap();
+        assert!(s.sample_current(fresh, e.submit_sequence));
+        s.revoke(fresh.connection_generation);
+        assert!(!s.sample_current(fresh, e.submit_sequence));
+    }
+
+    #[test]
+    fn w52_undrawn_resize_can_rearm_but_a_disabled_feature_never_grants() {
+        let (mut s, old, _) = fixture();
+        let new = Chain { generation: 71, ..s.chains[&(1, 7)] };
+        s.install_chain(1, 7, new);
+        let fresh = HalfRatePermit { chain_generation: 71, request_id: 72, ..old };
+        assert!(!s.live(old) && !s.live(fresh));
+        assert_eq!(s.admit(old), HalfRateAdmission::StaleOrUnknownChain);
+        let actual = s.rates.remove(&1).unwrap();
+        s.feature_disabled.insert(1);
+        assert_eq!(s.readback(71, None), Reason::FeatureNotEnabled);
+        assert_eq!(s.admit(fresh), HalfRateAdmission::Unsupported);
+        s.feature_disabled.remove(&1);
+        s.rates.insert(1, Rates::default());
+        assert_eq!(s.readback(71, None), Reason::RateUnavailable);
+        assert_eq!(s.admit(fresh), HalfRateAdmission::Unsupported);
+        s.rates.insert(1, actual);
+        assert_eq!(s.admit(fresh), HalfRateAdmission::Armed);
+        let old_mark = s.frame_mark(1);
+        s.disable_device(1);
+        assert!(!s.live(fresh) && !s.same_frame_window(1, old_mark));
+        s.rates.insert(1, actual);
+        s.install_chain(1, 7, Chain { generation: 73, ..new });
+        assert!(!s.same_frame_window(1, old_mark) && s.evidence.is_empty());
+    }
+
+    #[test]
+    fn w52_reset_after_record_does_not_report_waiting_for_a_dead_submit() {
+        let (mut s, p, proof) = fixture();
+        s.variants.insert((1, 88), Variant { pipeline: 888, format: 44, rate: Rate(2, 1), permit: p });
+        assert!(s.reserve_recording(p, p.connection_generation));
+        record(&mut s, proof);
+        assert_eq!(s.readback(6, Some(p)), Reason::WaitingForSubmit);
+        s.commands.get_mut(&(1, 10)).unwrap().reset();
+        assert_eq!(s.readback(6, Some(p)), Reason::WaitingForDraw);
+        s.revoke(p.connection_generation);
+        assert_eq!(s.admit(p), HalfRateAdmission::NextLaunchRequired); // still never promise a GPU rollback
     }
 
     #[test]
@@ -1928,20 +2152,22 @@ mod tests {
     fn w38_rejected_present_or_intermediate_wait_consumes_all_submit_aliases() {
         let (mut s, _, proof) = fixture();
         s.binaries.insert((1, 12));
-        s.commands.get_mut(&(1, 10)).unwrap().stamp(proof);
         let cb = 10 as VkCommandBuffer;
         for (image, accepted) in [(1, false), (0, true)] {
+            record(&mut s, proof);
             s.observe_submit(1, 11, &[], &[cb], &[9, 12], true);
-            s.observe_present(1, 11, &[9], 7, image, accepted, 2);
-            s.observe_present(1, 11, &[12], 7, 1, true, 2);
+            s.observe_present(1, 11, &[9], 7, image, accepted, 2, s.frame_mark(1));
+            s.observe_present(1, 11, &[12], 7, 1, true, 2, s.frame_mark(1));
             assert!(s.evidence.is_empty());
         }
+        record(&mut s, proof);
         s.observe_submit(1, 11, &[], &[cb], &[9, 12], true);
         s.observe_submit(1, 11, &[9], &[], &[], false);
-        s.observe_present(1, 11, &[12], 7, 1, true, 2);
+        s.observe_present(1, 11, &[12], 7, 1, true, 2, s.frame_mark(1));
         assert!(s.evidence.is_empty());
+        record(&mut s, proof);
         s.observe_submit(1, 11, &[], &[cb], &[9, 12], true);
-        s.observe_present(1, 11, &[9,12], 7, 1, true, 2);
+        s.observe_present(1, 11, &[9,12], 7, 1, true, 2, s.frame_mark(1));
         assert_eq!(s.evidence.len(), 1);
     }
 
@@ -1950,28 +2176,31 @@ mod tests {
         let (mut s, _, proof) = fixture();
         let cb = 10 as VkCommandBuffer;
         s.observe_submit(1, 11, &[], &[cb], &[9], true);
-        s.observe_present(1, 11, &[9], 7, 1, true, 2);
+        s.observe_present(1, 11, &[9], 7, 1, true, 2, s.frame_mark(1));
         assert!(s.evidence.is_empty());
-        s.commands.get_mut(&(1, 10)).unwrap().stamp(proof);
         // A rejected/unknown submit must not promote a draw.
+        record(&mut s, proof);
         s.observe_submit(1, 11, &[], &[cb], &[9], false);
-        s.observe_present(1, 11, &[9], 7, 1, true, 2);
+        s.observe_present(1, 11, &[9], 7, 1, true, 2, s.frame_mark(1));
         assert!(s.evidence.is_empty());
+        record(&mut s, proof);
         s.observe_submit(1, 11, &[], &[cb], &[9], true);
-        s.observe_present(1, 11, &[9], 7, 0, true, 2);
+        s.observe_present(1, 11, &[9], 7, 0, true, 2, s.frame_mark(1));
         assert!(s.evidence.is_empty());
+        record(&mut s, proof);
         s.observe_submit(1, 11, &[], &[cb], &[9], true);
-        s.observe_present(1, 11, &[9], 7, 1, false, 2);
+        s.observe_present(1, 11, &[9], 7, 1, false, 2, s.frame_mark(1));
         assert!(s.evidence.is_empty());
+        record(&mut s, proof);
         s.observe_submit(1, 11, &[], &[cb], &[9], true);
-        s.observe_present(1, 11, &[9], 7, 1, true, 2);
+        s.observe_present(1, 11, &[9], 7, 1, true, 2, s.frame_mark(1));
         let e = s.evidence.pop_front().unwrap();
         assert_eq!(e.permit, proof.permit);
         assert_eq!(
             (e.fragment_width, e.fragment_height, e.covered_draws),
             (2, 1, 1)
         );
-        s.observe_present(1, 11, &[9], 7, 1, true, 2);
+        s.observe_present(1, 11, &[9], 7, 1, true, 2, s.frame_mark(1));
         assert!(s.evidence.is_empty());
     }
 
@@ -2023,8 +2252,9 @@ mod tests {
                 commandBufferInfoCount: 1, pCommandBufferInfos: &cmd,
                 signalSemaphoreInfoCount: 1, pSignalSemaphoreInfos: &signal,
             };
-            unsafe { observe_submit2_info(s, 1, 11, &info) };
-            s.observe_present(1, 11, &[9], 7, image, true, permit.connection_generation);
+            record(s, proof);
+            unsafe { observe_submit2_info(s, 1, 11, &info, true) };
+            s.observe_present(1, 11, &[9], 7, image, true, permit.connection_generation, s.frame_mark(1));
             s.evidence.pop_front()
         };
         s.commands.get_mut(&(1, 10)).unwrap().stamp(proof);
@@ -2067,11 +2297,11 @@ mod tests {
             signalSemaphoreCount: 1,
             pSignalSemaphores: &signal,
         };
-        unsafe { submitted(dev, queue, 1, &info, -3) };
+        unsafe { submitted(dev, queue, 1, &info, -3, frame_mark(dev)) };
         assert!(!state().signals.contains_key(&(dev, signal)));
-        unsafe { submitted(dev, queue, 1, &info, VK_SUCCESS) };
+        unsafe { submitted(dev, queue, 1, &info, VK_SUCCESS, frame_mark(dev)) };
         assert!(state().signals.contains_key(&(dev, signal)));
-        unsafe { submitted(dev, queue, 1, &info, VK_VRS_DEVICE_LOST) };
+        unsafe { submitted(dev, queue, 1, &info, VK_VRS_DEVICE_LOST, frame_mark(dev)) };
         let mut s = state();
         assert!(!s.signals.contains_key(&(dev, signal)));
         s.permits.remove(&proof.permit.chain_generation);
@@ -2087,7 +2317,7 @@ mod tests {
         s.observe_submit(1, 11, &[], &[cb], &[9], true);
         s.revoke(permit.connection_generation);
         assert_eq!(s.admit(permit), HalfRateAdmission::NextLaunchRequired);
-        s.observe_present(1, 11, &[9], 7, 1, true, 2);
+        s.observe_present(1, 11, &[9], 7, 1, true, 2, s.frame_mark(1));
         assert!(s.evidence.is_empty());
         s.retire(1, 7);
         s.chains.insert(
@@ -2112,7 +2342,7 @@ mod tests {
         };
         assert_eq!(s.admit(fresh), HalfRateAdmission::Armed);
         s.observe_submit(1, 11, &[], &[cb], &[9], true);
-        s.observe_present(1, 11, &[9], 7, 1, true, 2);
+        s.observe_present(1, 11, &[9], 7, 1, true, 2, s.frame_mark(1));
         assert!(s.evidence.is_empty());
         s.disable_device(1);
         assert!(!s.live(fresh));

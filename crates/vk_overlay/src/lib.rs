@@ -807,6 +807,7 @@ mod layer {
                 });
                 wayland_tearing::begin(source)
             });
+            let half_mark = net::is_enabled().then(|| half_rate::frame_mark(dev_key)).flatten();
             let r = present_fn(queue, provided);
             if let Some(wsi) = wsi {
                 // The driver need not initialize pResults on aggregate failure.
@@ -823,7 +824,7 @@ mod layer {
                 frame_pacing::after_present(call, after, r, per_chain, || !entry.retired.load(Ordering::Acquire));
             }
             if net::is_enabled() {
-                half_rate::presented(dev_key, queue, &pi, r, direct);
+                half_rate::presented(dev_key, queue, &pi, r, direct, half_mark);
             }
             r
         });
@@ -1743,10 +1744,11 @@ mod layer {
     unsafe extern "C" fn guarded_submit(queue: VkQueue, n: u32, p: *const VkSubmitInfo, fence: VkFence) -> VkResult {
         let Some((key, f)) = (unsafe { half_rate_next::<PFN_vkQueueSubmit>(queue, c"vkQueueSubmit") }) else { return -3 };
         with_queue(queue, || unsafe {
+            let half_mark = net::is_enabled().then(|| half_rate::frame_mark(key)).flatten();
             let result = f(queue, n, p, fence);
             record_pacing_device_result(key, result);
             if net::is_enabled() {
-                half_rate::submitted(key, queue, n, p, result);
+                half_rate::submitted(key, queue, n, p, result, half_mark);
             }
             result
         })
@@ -1756,10 +1758,11 @@ mod layer {
         type Submit = unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo2, VkFence) -> VkResult;
         let Some((key, f)) = (unsafe { half_rate_next::<Submit>(queue, name) }) else { return -3 };
         with_queue(queue, || unsafe {
+            let half_mark = net::is_enabled().then(|| half_rate::frame_mark(key)).flatten();
             let result = f(queue, n, p, fence);
             record_pacing_device_result(key, result);
             if net::is_enabled() {
-                half_rate::submitted2(key, queue, n, p, result);
+                half_rate::submitted2(key, queue, n, p, result, half_mark);
             }
             result
         })
