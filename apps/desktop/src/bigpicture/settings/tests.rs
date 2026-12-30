@@ -6018,7 +6018,7 @@ pub(super) fn run_root_controller_multiframe(registered_module: &str) {
 
 /// Keep the demo client, offline profile and process-wide preferences isolated
 /// just like the root-controller fixture. No manager or real account is needed.
-fn with_slim_settings_host(run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp)) {
+pub(super) fn with_slim_settings_host(run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp)) {
     const CHILD: &str = "AURORA_SLIM_SETTINGS_FIXTURE";
     const DONE: &str = "slim-settings-offline-fixture-finished";
     if std::env::var_os(CHILD).is_none() {

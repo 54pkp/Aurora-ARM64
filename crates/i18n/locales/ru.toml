@@ -4579,6 +4579,7 @@
 "Connect to hidden network" = "Подключиться к скрытой сети"
 "Disconnect Wi-Fi" = "Отключить Wi-Fi"
 "Saved" = "Сохранено"
+"Last saved" = "Последний сохранённый режим"
 "Auto-sleep on AC" = "Автосон от сети"
 "Automatically sleep after inactivity while plugged in." = "Автоматически переходить в сон при бездействии от сети."
 "Auto-sleep on battery" = "Автосон от батареи"
