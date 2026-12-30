@@ -309,4 +309,125 @@ mod tests {
         assert_eq!(finish_read([1,-1],at,at+d,d,Some([9,2])),None);
         assert_eq!(finish_read([0,0],at+d,at,d,None),None);
     }
+
+    #[test]
+    fn m29d_native_right_timestamp_regression_stream_resume_game_switch_and_recenter() {
+        use crate::pads::gyro::{
+            AimStream, CalibrationSampleOutcome, EvdevReports, FreshSdlRates, GyroActivation,
+            GyroBehavior, GyroCalibrator, GyroConfig, GyroOrientation, GyroOutput,
+            GyroTriggerState, MotionClock, TimedRate,
+        };
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let budget = Duration::from_millis(20);
+        let cfg = GyroConfig {
+            behavior: GyroBehavior::AsRightStick,
+            activation: GyroActivation::ButtonHold,
+            activation_button_mask: 0x1000,
+            orientation: GyroOrientation::HandheldLandscape,
+            sensitivity: 1.0,
+            deadzone_deg_s: 0.0,
+            stick_full_scale_deg_s: 100.0,
+            ..Default::default()
+        };
+        let held = GyroTriggerState { button_hold: true, ..Default::default() };
+        let released = GyroTriggerState::default();
+
+        // Stationary zero-rate calibration, spike rejection, cancel preserving prior bias, and recenter.
+        let mut cal = GyroCalibrator::with_params(true, 4, 15.0);
+        assert!(cal.start().is_ok());
+        for _ in 0..3 {
+            assert!(matches!(cal.push_sample([0.0, -1.0, 0.0]), Ok(CalibrationSampleOutcome::Accepted { .. })));
+        }
+        let Ok(CalibrationSampleOutcome::Completed(bias_a)) = cal.push_sample([0.0, -1.0, 0.0])
+        else { panic!("calibration should commit stationary bias_a"); };
+        assert!(cal.start().is_ok());
+        assert!(matches!(cal.push_sample([0.0, 40.0, 0.0]), Ok(CalibrationSampleOutcome::RejectedSpike { .. })));
+        assert_eq!(cal.cancel(), bias_a, "cancel must preserve committed bias");
+
+        let mut sdl = FreshSdlRates::default();
+        let mut aim = AimStream::default();
+        let mut floor = None;
+        let mut stick_released = true;
+        let mut arm = None;
+        assert!(same_source_arm(&mut arm, 7, 11, 1));
+        assert!(aim.configure(42, Some(cfg), bias_a));
+
+        let step_stick = |sdl: &mut FreshSdlRates, aim: &mut AimStream, floor: &mut Option<Instant>,
+                          stick_released: &mut bool, ms: u64, sample: Option<(u64, [f32; 3])>,
+                          trigger: GyroTriggerState, physical: [i16; 2], scope_same: bool| -> [i16; 2] {
+            let now = at(ms);
+            let expired = sdl.expire(now);
+            let mut fresh = false;
+            if let Some((ns, rate)) = sample {
+                fresh = sdl.accept(TimedRate { clock: MotionClock::SdlDevice, ns, degrees_per_second: rate }, now);
+            }
+            let discontinuity = sdl.take_discontinuity() | sdl.take_clock_change();
+            if expired || discontinuity {
+                aim.retire_live();
+            }
+            let live_report = sdl.current_report(now);
+            let live = aim.admit_scoped_live(live_report.is_some(), scope_same && !expired && !discontinuity, fresh, trigger);
+            let allow = allow_native_right(floor, stick_released, physical, physical,
+                live_report.map(|(_, received)| received), now);
+            let projection = (live && allow)
+                .then(|| aim.gamepad(live_report.map(|(r, _)| r.degrees_per_second), trigger))
+                .flatten()
+                .and_then(|out| match out {
+                    GyroOutput::RightStick { x, y } => Some([(x * 32767.0).round() as i16, (y * 32767.0).round() as i16]),
+                    _ => None,
+                });
+            finish_read(physical, now, now, budget, projection).unwrap()
+        };
+
+        let half_right = [(0.5_f32 * 32767.0).round() as i16, 0];
+        // Cold activation anchor stays neutral, then calibrated stick projects +0.5 X (and 0 at rest bias).
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 1, Some((1_000_000, [0.0, -51.0, 0.0])), held, [0, 0], false), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 2, Some((2_000_000, [0.0, -51.0, 0.0])), held, [0, 0], true), half_right);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 3, Some((3_000_000, [0.0, -1.0, 0.0])), held, [0, 0], true), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 4, Some((4_000_000, [0.0, -51.0, 0.0])), held, [0, 0], true), half_right);
+
+        // Physical IMU timestamp regression discards live pose immediately and keeps stick neutral until re-anchored.
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 5, Some((3_500_000, [0.0, -51.0, 0.0])), held, [0, 0], true), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 6, Some((4_000_000, [0.0, -51.0, 0.0])), held, [0, 0], true), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 7, Some((7_000_000, [0.0, -51.0, 0.0])), held, [0, 0], true), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 8, Some((8_000_000, [0.0, -51.0, 0.0])), held, [0, 0], true), half_right);
+
+        // Evdev physical IMU path also rejects regressed kernel timestamp and requires fresh seed.
+        let mut evdev = EvdevReports::default();
+        assert!(evdev.seed([(0, 0), (0, 0), (0, 0), (0, 10), (-510, 10), (0, 10)], 10));
+        assert!(evdev.event(0, 0, 0, Some(100), 105).unwrap().is_some());
+        assert!(evdev.event(0, 0, 0, Some(99), 106).is_err());
+        assert!(evdev.needs_seed());
+
+        // Short stream drop (> 20ms right-stick TTL) and full IMU discontinuity (>= 150ms)
+        // both keep stick neutral and require a fresh post-boundary anchor before resuming.
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 30, None, held, [0, 0], true), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 31, Some((31_000_000, [0.0, -51.0, 0.0])), held, [0, 0], false), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 32, Some((32_000_000, [0.0, -51.0, 0.0])), held, [0, 0], true), half_right);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 200, None, held, [0, 0], true), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 201, Some((201_000_000, [0.0, -51.0, 0.0])), held, [0, 0], true), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 202, Some((202_000_000, [0.0, -51.0, 0.0])), held, [0, 0], true), half_right);
+
+        // Release and reactivate gate: strictly neutral before reactivation and on activation edge.
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 203, Some((203_000_000, [0.0, -51.0, 0.0])), released, [0, 0], true), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 204, Some((204_000_000, [0.0, -51.0, 0.0])), held, [0, 0], true), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 205, Some((205_000_000, [0.0, -51.0, 0.0])), held, [0, 0], true), half_right);
+
+        // Game switch / settings change + recenter onto new bias_b ([0.0, 0.5, 0.0]).
+        assert!(!native_settings_match((1, 2), Some((2, 2))));
+        assert!(!same_source_arm(&mut arm, 7, 12, 1));
+        assert!(cal.start().is_ok());
+        for _ in 0..3 {
+            assert!(matches!(cal.push_sample([0.0, 0.5, 0.0]), Ok(CalibrationSampleOutcome::Accepted { .. })));
+        }
+        let Ok(CalibrationSampleOutcome::Completed(bias_b)) = cal.push_sample([0.0, 0.5, 0.0])
+        else { panic!("recenter should commit bias_b"); };
+        assert!(aim.configure(99, Some(cfg), bias_b));
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 206, Some((206_000_000, [0.0, -49.5, 0.0])), held, [0, 0], false), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 207, Some((207_000_000, [0.0, 0.5, 0.0])), held, [0, 0], true), [0, 0]);
+        assert_eq!(step_stick(&mut sdl, &mut aim, &mut floor, &mut stick_released, 208, Some((208_000_000, [0.0, -49.5, 0.0])), held, [0, 0], true), half_right);
+        assert_eq!(on_same_grant(|| Some(12), |_| Some(half_right)), Some(half_right));
+    }
 }

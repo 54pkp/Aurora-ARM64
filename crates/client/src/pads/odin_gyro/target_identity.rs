@@ -59,9 +59,12 @@ impl ReaderSource {
         if let Ok(mut slot) = self.game_report.lock() {
             report.expires = report.expires.min(owner_expires);
             let (owner, login, app, launch) = scope.launch;
+            let fields_valid = !report.fields.right.contains(&i16::MIN)
+                && report.fields.raw_degrees_per_second.iter().all(|v| v.is_finite());
             *slot = (self.is_live(scope.reader_generation) && owner != 0 && login != 0
                 && app != 0 && launch != 0 && scope.source_grant_epoch != 0 && scope.source_revision != 0
-                && report.current(scope.reader_generation, now)).then_some((scope, report, now));
+                && fields_valid && report.current(scope.reader_generation, now))
+                .then_some((scope, report, now));
         }
     }
 
@@ -129,12 +132,20 @@ impl ReaderMatch {
     pub(super) fn take_same_game_report(
         &self, current: &Arc<ReaderSource>, scope: GameReportScope, now: Instant,
     ) -> Option<StampedSameReport> {
+        self.take_same_game_report_with(current, scope, now, Instant::now)
+    }
+
+    fn take_same_game_report_with(
+        &self, current: &Arc<ReaderSource>, scope: GameReportScope, now: Instant,
+        after: impl FnOnce() -> Instant,
+    ) -> Option<StampedSameReport> {
         // The only production caller holds the independently resolved source
         // arm and foreground guard for the take, reduction and final check.
         if !self.current(current, scope.reader_generation, now) { return None; }
         let packet = current.take_game_report(scope, now)?;
-        let after = Instant::now();
-        (self.current(current, scope.reader_generation, after) && packet.current(scope.reader_generation, after))
+        let done = after();
+        (done >= now && self.current(current, scope.reader_generation, done)
+            && packet.current(scope.reader_generation, done))
             .then_some(packet)
     }
 
@@ -284,6 +295,80 @@ mod tests {
         proof.observe(Some((target(":1.8","Deck0"),now)),now,||32);
         let (bound,target,pad_generation,expires,tag)=proof.current_binding(now).unwrap();
         assert!(source.match_consumer(1,bound,target,pad_generation,tag,now,expires).is_none());
+    }
+
+    #[test]
+    fn m29d_same_report_handoff_rejects_game_switch_time_regression_and_revocation() {
+        use super::super::evidence::SameReportFields;
+        use crate::pads::gyro::{GyroBehavior, GyroTriggerState};
+
+        let now = Instant::now();
+        let b = binding();
+        let source = ReaderSource::new(1, b.raw.clone(), target(":1.7", "Deck0"));
+        let proof_tag = Arc::new(());
+        let matched = source
+            .match_consumer(1, &b, &target(":1.7", "Deck0"), 31, Arc::downgrade(&proof_tag),
+                now, now + Duration::from_millis(20))
+            .unwrap();
+        let scope = GameReportScope {
+            launch: (1, 2, 42, 10),
+            reader_generation: 1,
+            source_grant_epoch: 5,
+            source_revision: 1,
+            config: GyroConfig { behavior: GyroBehavior::AsMouse, ..Default::default() },
+        };
+        let make_report = |seq, right, raw| StampedSameReport {
+            generation: 1,
+            received_at: now + Duration::from_millis(1),
+            host_event_ns: seq * 1_000_000,
+            delivery_sequence: seq,
+            expires: now + Duration::from_millis(15),
+            fields: SameReportFields {
+                transport_sequence: seq as u32,
+                right,
+                raw_degrees_per_second: raw,
+                trigger: GyroTriggerState::default(),
+                motion_changed: true,
+            },
+        };
+        let publish_at = now + Duration::from_millis(2);
+        let owner_expires = now + Duration::from_millis(12);
+
+        // Malformed right-stick or non-finite IMU rate is rejected before publication.
+        source.publish_game_report(scope, make_report(1, [i16::MIN, 0], [1., 2., 3.]), owner_expires, publish_at);
+        assert!(matched.take_same_game_report_with(&source, scope, publish_at, || publish_at).is_none());
+        source.publish_game_report(scope, make_report(2, [0, 0], [f32::NAN, 0., 0.]), owner_expires, publish_at);
+        assert!(matched.take_same_game_report_with(&source, scope, publish_at, || publish_at).is_none());
+
+        // Game switch or revision/epoch mismatch neither receives nor consumes the current game's packet.
+        source.publish_game_report(scope, make_report(3, [0, 0], [10., -20., 5.]), owner_expires, publish_at);
+        for other in [
+            GameReportScope { launch: (1, 2, 99, 10), ..scope },
+            GameReportScope { launch: (1, 2, 42, 11), ..scope },
+            GameReportScope { source_grant_epoch: 6, ..scope },
+            GameReportScope { source_revision: 2, ..scope },
+        ] {
+            assert!(matched.take_same_game_report_with(&source, other, publish_at, || publish_at).is_none());
+        }
+        // Backdated read time cannot take the report; the live same-scope consumer still receives it once.
+        assert!(matched.take_same_game_report_with(&source, scope, now + Duration::from_millis(1), || publish_at).is_none());
+        let ok = matched.take_same_game_report_with(&source, scope, publish_at, || publish_at + Duration::from_millis(1)).unwrap();
+        assert_eq!(ok.delivery_sequence, 3);
+        assert!(matched.take_same_game_report_with(&source, scope, publish_at, || publish_at).is_none());
+
+        // Backwards completion clock or expiry between take and completion fails closed.
+        source.publish_game_report(scope, make_report(4, [0, 0], [1., 2., 3.]), owner_expires, publish_at);
+        assert!(matched.take_same_game_report_with(&source, scope, publish_at, || publish_at - Duration::from_millis(1)).is_none());
+        source.publish_game_report(scope, make_report(5, [0, 0], [1., 2., 3.]), owner_expires, publish_at);
+        assert!(matched.take_same_game_report_with(&source, scope, publish_at, || owner_expires).is_none());
+
+        // Witness drop (consumer proof loss) during handoff fails closed.
+        source.publish_game_report(scope, make_report(6, [0, 0], [1., 2., 3.]), owner_expires, publish_at);
+        let mut tag = Some(proof_tag);
+        assert!(matched.take_same_game_report_with(&source, scope, publish_at, || {
+            tag.take();
+            publish_at
+        }).is_none());
     }
 }
 
