@@ -880,6 +880,31 @@ impl ZipPicker {
     }
 }
 
+// The orange dot is a bounded, read-only receipt, not a permission to
+// install/update or to launch a catalogue request.
+const UPDATE_DOT_FRESHNESS: Duration = Duration::from_secs(60);
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct UpdateDotScope { owner:u64, login:u64, actor:u64 }
+
+impl UpdateDotScope {
+    fn current(f:&Frame<'_>)->Option<Self>{
+        let owner=owner_for(f)?;
+        let login=f.app.state.launch_epoch;
+        let actor=f.app.qam_identity_epochs().0;
+        (!f.app.exiting&&login!=0).then_some(Self{owner,login,actor})
+    }
+}
+
+#[derive(Clone,Copy)]
+struct UpdateDotReceipt { scope:UpdateDotScope, expires:Instant }
+
+impl UpdateDotReceipt {
+    fn remaining(self,scope:UpdateDotScope,now:Instant)->Option<Duration>{
+        (self.scope==scope&&now<self.expires).then(||self.expires.saturating_duration_since(now))
+    }
+}
+
 struct StorePending {
     task: JoinHandle<()>,
     rx: Receiver<Result<Vec<staging::StorePluginEntry>, staging::StageError>>,
@@ -946,6 +971,9 @@ struct StoreReturn {
 struct StoreBrowser {
     open: bool,
     updates_checked: bool,
+    // Only the actual explicit checked-update fetch may mint this receipt.
+    dot_in_flight: Option<UpdateDotScope>,
+    dot_checked: Option<(UpdateDotScope,Instant)>,
     updates_only_filter: bool,
     search: controls::PluginSearch,
     last_row: Option<StoreIdentity>,
@@ -981,6 +1009,8 @@ impl StoreBrowser {
     }
 
     fn abort(&mut self) {
+        self.dot_in_flight=None;
+        self.dot_checked=None;
         if let Some(pending) = self.pending.take() {
             pending.task.abort();
         }
@@ -992,6 +1022,8 @@ impl StoreBrowser {
         }
         // Keep the previous geometry visible while checking. Its rows are
         // fenced inputs until a fresh result replaces it or fails.
+        self.dot_checked=None;
+        self.dot_in_flight=if self.updates_checked&&!self.open {UpdateDotScope::current(f)} else {None};
         self.failed = false;
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
@@ -1009,6 +1041,7 @@ impl StoreBrowser {
 
     fn launch_update_check(&mut self, f: &Frame<'_>, ctx: egui::Context) {
         self.updates_checked = true;
+        self.dot_checked=None;
         if self.pending.is_some() || !available() {
             return;
         }
@@ -1025,8 +1058,12 @@ impl StoreBrowser {
             Ok(result) => result,
         };
         self.pending = None;
+        let dot_scope=self.dot_in_flight.take();
+        self.dot_checked=None;
         match result {
             Ok(entries) => {
+                self.dot_checked=dot_scope.filter(|_|self.updates_checked&&!self.open)
+                    .map(|scope|(scope,Instant::now()));
                 self.entries = Some(entries);
                 self.failed = false;
             }
@@ -1090,6 +1127,35 @@ fn store_update_candidates(
             installed_counts.get(&name) == Some(&1) && store_counts.get(&name) == Some(&1)
         })
         .collect()
+}
+
+// The existing candidate UI also suggests distinct non-semver labels.
+// That is not proof of a genuinely *newer* version for an indicator. Keep
+// the suggestion algorithm intact, and only admit unambiguous numeric
+// versions (the subset with clear order, no pre-release/build ambiguity).
+fn comparable_dot_version(raw:&str)->bool{
+    let clean=raw.trim().strip_prefix(['v','V']).unwrap_or(raw.trim());
+    let mut count=0;
+    for part in clean.split('.') {
+        count+=1;
+        if count>3||part.is_empty()||!part.bytes().all(|c|c.is_ascii_digit())
+            ||part.parse::<u64>().is_err(){return false;}
+    }
+    count>0
+}
+
+fn trusted_update_version(catalog:&Catalog,candidate:&staging::StoreUpdateCandidate)->bool{
+    let name=&candidate.plugin_name;
+    let version=&candidate.installed_version;
+    let mut local=catalog.local.plugins.iter().filter(|p|p.name.eq_ignore_ascii_case(name));
+    let mut reported=catalog.entries().iter().filter(|p|p.name.eq_ignore_ascii_case(name));
+    let (Some(local_row),Some(loader_row))=(local.next(),reported.next()) else{return false;};
+    local.next().is_none()&&reported.next().is_none()
+        &&local_row.name==*name&&loader_row.name==*name
+        &&comparable_dot_version(version)&&comparable_dot_version(&candidate.available.version)
+        &&local_row.version.as_ref()==Some(version)
+        &&loader_row.version.as_ref()==Some(version)
+        &&catalog.state.lists_consistent_version(name,version)
 }
 
 fn installed_plugin_versions(catalog: Option<&Catalog>) -> Vec<(String, String)> {
@@ -1397,6 +1463,10 @@ pub(super) struct Management {
     uninstall_origin: Option<ReviewParent>,
     zip_picker: Option<ZipPicker>,
     store: StoreBrowser,
+    dot_scope: Option<UpdateDotScope>,
+    dot_catalog_pending: Option<UpdateDotScope>,
+    dot_catalog_read: Option<(UpdateDotScope,Instant)>,
+    update_dot: Option<UpdateDotReceipt>,
     store_direct_entry: bool,
     store_return: Option<StoreReturn>,
     pending: Option<Pending>,
@@ -2559,6 +2629,7 @@ impl Management {
         if self.is_open() {
             return;
         }
+        self.retire_update_dot();
         self.retire_detail_stage();
         self.wine_cellar_default = None;
         self.parent = Some(std::mem::take(section));
@@ -2952,6 +3023,7 @@ impl Management {
     }
 
     pub(super) fn blur(&mut self) {
+        self.retire_update_dot();
         self.review = None;
         self.review_parent = None;
         self.stage_review = None;
@@ -2982,6 +3054,7 @@ impl Management {
     }
 
     pub(super) fn close(&mut self) {
+        self.retire_update_dot();
         if self.parent.take().is_some() {
             self.leave();
         } else {
@@ -2993,6 +3066,7 @@ impl Management {
     }
 
     fn leave(&mut self) {
+        self.retire_update_dot();
         self.review = None;
         self.review_parent = None;
         self.stage_review = None;
@@ -3008,6 +3082,7 @@ impl Management {
     }
 
     fn abort(&mut self) {
+        self.retire_update_dot();
         self.retire_detail_stage();
         self.wine_cellar_default = None;
         self.detail_refresh = None;
@@ -3042,6 +3117,56 @@ impl Management {
                 self.notice = Notice::Unknown;
             }
         }
+    }
+
+    fn retire_update_dot(&mut self) {
+        self.update_dot=None;
+        self.dot_catalog_pending=None;
+        self.dot_catalog_read=None;
+        self.store.dot_in_flight=None;
+        self.store.dot_checked=None;
+    }
+
+    fn sync_update_dot_scope(&mut self,scope:Option<UpdateDotScope>){
+        if self.dot_scope!=scope{
+            self.retire_update_dot();
+            self.dot_scope=scope;
+        }
+    }
+
+    fn dot_unblocked(&self)->bool{
+        self.is_open()&&self.store.updates_checked&&!self.store.failed
+            &&self.store.dot_checked.is_some()
+            &&self.store.pending.is_none()&&!self.has_in_flight()
+            &&self.catalog.is_some()&&matches!(self.notice,Notice::Ready|Notice::Verified)
+            &&self.refresh_error.is_none()
+    }
+
+    // This is the only place that scans candidate rows for the rail marker,
+    // called on a successful explicit store-check receipt, never from paint.
+    fn publish_update_dot(&mut self,now:Instant){
+        self.update_dot=None;
+        if !self.dot_unblocked(){return;}
+        let Some(scope)=self.dot_scope else{return;};
+        let Some((catalog_scope,catalog_at))=self.dot_catalog_read else{return;};
+        let Some((store_scope,store_at))=self.store.dot_checked else{return;};
+        if scope!=catalog_scope||scope!=store_scope{return;}
+        let expires=(catalog_at+UPDATE_DOT_FRESHNESS).min(store_at+UPDATE_DOT_FRESHNESS);
+        if now>=expires{return;}
+        let Some(catalog)=self.catalog.as_ref().filter(|c|c.complete()) else{return;};
+        let Some(entries)=self.store.entries.as_deref() else{return;};
+        let installed=installed_plugin_versions(Some(catalog));
+        let candidates=store_update_candidates(&installed,entries);
+        if candidates.iter().any(|candidate|trusted_update_version(catalog,candidate)){
+            self.update_dot=Some(UpdateDotReceipt{scope,expires});
+        }
+    }
+
+    pub(super) fn update_dot_remaining(&self,f:&Frame<'_>,now:Instant)->Option<Duration>{
+        if !self.dot_unblocked()||!available(){return None;}
+        let scope=UpdateDotScope::current(f)?;
+        if self.dot_scope!=Some(scope){return None;}
+        self.update_dot?.remaining(scope,now)
     }
 
     fn has_in_flight(&self) -> bool {
@@ -3199,6 +3324,9 @@ impl Management {
         self.review = None;
         self.stage_review = None;
         self.wine_cellar_default = None;
+        self.update_dot=None;
+        self.dot_catalog_read=None;
+        self.dot_catalog_pending=self.dot_scope;
         self.detail_refresh = self.selected.take().map(|selected| DetailRefresh {
             plugin: self.catalog.as_ref().and_then(|c| {
                 controls::RefreshPlugin::capture(c.entries(), &c.local, selected)
@@ -3944,6 +4072,9 @@ impl Management {
             }
         };
         let writing = pending.writing;
+        let dot_scope=self.dot_catalog_pending.take();
+        self.update_dot=None;
+        self.dot_catalog_read=None;
         self.pending = None;
         self.verified_entry = None;
         if !writing && let Some(name) = self.upgrade_refresh_target.as_deref() {
@@ -4000,6 +4131,10 @@ impl Management {
         };
         if !matches!(self.notice, Notice::Ready | Notice::Verified) {
             self.catalog = None;
+        }
+        if !writing&&self.catalog.as_ref().is_some_and(|c|c.complete()) {
+            self.dot_catalog_read=dot_scope.filter(|scope|Some(*scope)==self.dot_scope)
+                .map(|scope|(scope,Instant::now()));
         }
         true
     }
@@ -4335,7 +4470,18 @@ impl Management {
             return None;
         }
         let ctx = rows.ui.ctx().clone();
+        self.sync_update_dot_scope(UpdateDotScope::current(f));
         let nav = self.show_inner(rows, f);
+        // Requests, catalog replacement, failures, and all mutations retire
+        // the receipt even if the previous row geometry remains visible.
+        if self.stage_pending.is_some()||self.pending.as_ref().is_some_and(|p|p.writing){
+            self.dot_catalog_read=None;
+            self.dot_catalog_pending=None;
+            self.store.dot_checked=None;
+        }
+        if !self.dot_unblocked(){
+            if self.update_dot.take().is_some(){ctx.request_repaint();}
+        }
         self.publish_qa_telemetry(&ctx);
         nav
     }
@@ -4422,6 +4568,9 @@ impl Management {
             let stage_focus = self.collect_stage(ctx.cumulative_frame_nr());
             let grants_done = self.grants.collect(owner);
             let store_done = self.store.collect();
+            if store_done {
+                self.publish_update_dot(Instant::now());
+            }
             if let Some(target) = stage_focus {
                 self.suppress = true;
                 ctx.request_repaint();

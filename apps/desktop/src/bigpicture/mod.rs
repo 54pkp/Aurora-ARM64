@@ -53,6 +53,7 @@ pub(crate) mod pin_modal;
 mod pinyin;
 mod profile;
 pub(crate) mod quick_access;
+pub(crate) mod manual_clip_key;
 mod screens;
 pub(crate) use screens::library_search::Query as LibraryQuery;
 pub(crate) mod search_rank;
@@ -1486,6 +1487,11 @@ pub struct BigPicture {
     preferred: Option<Id>,
     // Identity of a page visit, even when reopening the same route.
     page_focus_epoch: u64,
+    // Inactive bookmarks are separate from page stack, drafts and history.
+    chat_tab_restore_view: Option<crate::app::chat_tab_restore::View>,
+    chat_tab_restore_request: u64,
+    chat_tab_restore_input: Option<(crate::app::chat_tab_restore::Scope, u64)>,
+    chat_tab_restore_open: Option<(crate::app::chat_tab_restore::Scope, u64, ChatTarget, u64)>,
     home_manage: Option<(SteamId, Id, AppId)>,
     scroll: HashMap<String, Scroller>,
     /// When the page changed, and from which side it slides in (-1, 0, 1).
@@ -2324,6 +2330,16 @@ impl BigPicture {
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
         self.bind_chat_account_with_notice(my_id, actions);
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::Connecting | client::Event::ConnectingScoped { .. }
+            | client::Event::LoginFailed(_) | client::Event::LoginCancelled
+            | client::Event::ConnectionError { .. } | client::Event::ConnectionErrorScoped { .. }
+            | client::Event::LaunchEpoch { .. })
+            || matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
+            self.chat_tab_restore_view = None;
+            self.chat_tab_restore_open = None;
+            self.chat_tab_restore_input = None;
+        }
         if matches!(event, client::Event::Link(link) if !matches!(link, client::Link::Online))
             || matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
                 | client::Event::LoginFailed(_) | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
@@ -3025,6 +3041,9 @@ impl BigPicture {
     }
 
     fn leave_unchecked(&mut self, ctx: &egui::Context) {
+        self.chat_tab_restore_view = None;
+        self.chat_tab_restore_open = None;
+        self.chat_tab_restore_input = None;
         self.settings.retire_chat_filter_visit();
         steam_ui::compat_feedback::retire(self);
         dispatch_accessibility_reader(focus::reader::revoke_frame(ctx));
@@ -3873,6 +3892,8 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        self.chat_tab_restore_view = None;
+        self.chat_tab_restore_open = None;
         self.settings.retire_chat_filter_visit();
         // A different page visit cannot retain even a local microphone test.
         client::voice::local_monitor::revoke_all();
@@ -4233,8 +4254,21 @@ impl BigPicture {
             self.memory.remove(&key);
             self.scroll.retain(|k, _| !k.starts_with(&key));
         }
+        let target = page.chat_target();
         self.stack.push(page);
         self.arrive(now, 1.0);
+        self.remember_explicit_chat_open(target);
+    }
+
+    // Only a successful push/replace from this native frame's actual
+    // activation batch can produce a receipt. Back, startup seeds, direct
+    // stack restoration and failed draft navigation never enter here.
+    fn remember_explicit_chat_open(&mut self, target: Option<ChatTarget>) {
+        if let (Some(target), Some((scope, revision))) = (target, self.chat_tab_restore_input) {
+            if self.page() == Page::Chat(target) {
+                self.chat_tab_restore_open = Some((scope, revision, target, self.page_focus_epoch));
+            }
+        }
     }
 
     /// Opening a fresh Properties visit clears old confirmations. Queue the
@@ -4258,6 +4292,7 @@ impl BigPicture {
         if matches!(page, Page::Settings) {
             self.settings.reset_for_reopen();
         }
+        let target = page.chat_target();
         let key = self.page_state_key_at(&page, self.stack.len().saturating_sub(1));
         self.memory.remove(&key);
         self.scroll.retain(|k, _| !k.starts_with(&key));
@@ -4271,6 +4306,7 @@ impl BigPicture {
             self.qam_bluetooth_return = None;
         }
         self.arrive(now, 0.0);
+        self.remember_explicit_chat_open(target);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6135,6 +6171,19 @@ pub(crate) struct ReplayQueueStamp {
     target: ReplayQueueTarget,
     generation: u64,
     queued_at: Instant,
+    sequence:u64,
+    intent:ReplayQueueIntent,
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum ReplayQueueIntent {
+    #[default]
+    Background,
+    Manual(manual_clip_key::Phase),
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ReplayQueueStamp {
+    pub(super) fn is_manual(&self)->bool{matches!(self.intent,ReplayQueueIntent::Manual(_))}
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -6142,31 +6191,54 @@ pub(crate) struct ReplayQueueStamp {
 struct ReplayQueueOwner {
     target: Option<ReplayQueueTarget>,
     generation: u64,
+    sequence:u64,
+    consumed:u64,
+    intent:ReplayQueueIntent,
     debounce: quick_access::chord_bridge::ChordDebouncer,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl ReplayQueueOwner {
-    fn publish(&mut self, target: Option<ReplayQueueTarget>) {
-        if self.target != target {
-            self.generation = self.generation.saturating_add(1);
-            self.target = if self.generation != u64::MAX { target } else { None };
-            self.debounce = Default::default();
+    fn publish(&mut self,target:Option<ReplayQueueTarget>){
+        self.publish_intent(target,ReplayQueueIntent::Background);
+    }
+
+    fn publish_intent(&mut self,target:Option<ReplayQueueTarget>,intent:ReplayQueueIntent) {
+        if self.target!=target || self.intent!=intent {
+            self.generation=self.generation.saturating_add(1);
+            self.target=if self.generation!=u64::MAX{target}else{None};
+            self.intent=intent;
+            self.debounce=Default::default();
         }
     }
 
-    fn stamp(&self, queued_at: Instant) -> Option<ReplayQueueStamp> {
-        let target = self.target.clone()?;
-        (self.generation != 0).then_some(ReplayQueueStamp { target, generation: self.generation, queued_at })
+    // The old unbridged PadEvent producer is Background-only. Only the original
+    // guard socket capture can stamp the explicitly armed Manual operation.
+    fn stamp(&mut self,queued_at:Instant)->Option<ReplayQueueStamp>{
+        self.stamp_guard(queued_at,false)
     }
 
-    fn admit(&mut self, queued: &ReplayQueueStamp, live: Option<&ReplayQueueTarget>, now: Instant) -> bool {
-        use quick_access::chord_bridge::{CAPTURE_ACK_LIMIT, ChordTrigger};
-        self.generation != 0 && queued.generation == self.generation
-            && self.target.as_ref() == Some(&queued.target) && live == Some(&queued.target)
-            && now.checked_duration_since(queued.queued_at).is_some_and(|age| age <= CAPTURE_ACK_LIMIT)
-            && self.debounce.try_accept(ChordTrigger::SaveClip, queued.queued_at)
+    fn stamp_guard(&mut self,queued_at:Instant,manual_capture:bool)->Option<ReplayQueueStamp>{
+        let target=self.target.clone()?;
+        if self.generation==0 || (matches!(self.intent,ReplayQueueIntent::Manual(_))&&!manual_capture){return None;}
+        self.sequence=self.sequence.checked_add(1)?;
+        Some(ReplayQueueStamp{target,generation:self.generation,queued_at,sequence:self.sequence,intent:self.intent})
     }
+
+    fn admit(&mut self,queued:&ReplayQueueStamp,live:Option<&ReplayQueueTarget>,now:Instant)->bool{
+        use quick_access::chord_bridge::{CAPTURE_ACK_LIMIT,ChordTrigger};
+        if !(self.generation!=0 && queued.generation==self.generation && queued.intent==self.intent
+            && queued.sequence>self.consumed && queued.sequence<=self.sequence
+            && self.target.as_ref()==Some(&queued.target) && live==Some(&queued.target)
+            && now.checked_duration_since(queued.queued_at).is_some_and(|age|age<=CAPTURE_ACK_LIMIT)
+            && self.debounce.try_accept(ChordTrigger::SaveClip,queued.queued_at)){return false;}
+        self.consumed=queued.sequence;
+        // A Manual phase is a capability to attempt exactly one action. Never
+        // publish it again from this queue while the handler is dispatching.
+        if queued.is_manual(){self.publish(None);}
+        true
+    }
+
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6199,6 +6271,85 @@ pub(super) fn capture_replay_queue_stamp() -> Option<ReplayQueueStamp> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn capture_guard_replay_queue_stamp(manual_capture:bool)->Option<ReplayQueueStamp>{
+    replay_queue_owner().lock().unwrap_or_else(|e|e.into_inner()).stamp_guard(Instant::now(),manual_capture)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn publish_manual_or_background_key(app:&SteamApp,manager:&RecordingManager,mode:RecordingMode,
+    uncovered:bool,now:Instant){
+    let Some(target)=uncovered.then(||replay_queue_target(app)).flatten() else{
+        publish_replay_queue_target(None);return;
+    };
+    if mode==RecordingMode::Background{
+        publish_replay_queue_target(Some(target));return;
+    }
+    if mode==RecordingMode::Manual {
+        let (start_ready,ready_attempt)=manual_key_readback(app,manager,&target.scope,now);
+        if let Some(phase)=app.recording_ui.manual_key.phase(&target.scope,now,start_ready,ready_attempt){
+            replay_queue_owner().lock().unwrap_or_else(|e|e.into_inner())
+                .publish_intent(Some(target),ReplayQueueIntent::Manual(phase));
+            return;
+        }
+    }
+    publish_replay_queue_target(None);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn manual_key_readback(app:&SteamApp,manager:&RecordingManager,scope:&RecordingScope,now:Instant)->(bool,Option<u64>){
+    let launch=Some(recording_scope_identity(scope));
+    if app.recording_ui.target(launch)!=Some(scope) || app.recording_ui.sealed(launch,now).is_some()
+        || app.recording_ui.recent_busy(launch) || property_recording_review().try_lock().map_or(true,|p|p.is_some())
+        || effective_recording_mode(launch,manager.config().mode)!=RecordingMode::Manual{
+        return (false,None);
+    }
+    let start_ready=app.recording_ui.manual_key.waiting() && manager.manual_key_start_ready(scope);
+    let ready_attempt=app.recording_ui.manual_key.attempt(scope)
+        .filter(|&attempt| !app.recording_ui.has_review()&&manager.manual_key_first_frame(scope,attempt));
+    (start_ready,ready_attempt)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn trigger_manual_key(app:&mut SteamApp,queued:&ReplayQueueStamp,phase:manual_clip_key::Phase)->Result<(),&'static str>{
+    let scope=&queued.target.scope;
+    let now=Instant::now();
+    let result=(||{
+        // Nonblocking manager admission for this precise producer edge.
+        let mut manager=RecordingManager::try_global().and_then(|m|m.try_lock().ok())
+            .ok_or("Recording state changed")?;
+        let (start_ready,ready_attempt)=manual_key_readback(app,&manager,scope,now);
+        let commit_now=Instant::now();
+        if replay_queue_target(app).as_ref()!=Some(&queued.target)
+            || commit_now.checked_duration_since(queued.queued_at).is_none_or(|age|age>quick_access::chord_bridge::CAPTURE_ACK_LIMIT)
+            || !app.recording_ui.manual_key.spend(scope,phase,queued.queued_at,commit_now,start_ready,ready_attempt){
+            return Err("Recording scope changed or expired");
+        }
+        match phase{
+            manual_clip_key::Phase::Start{segment}=>{
+                let started_unix_secs=system::recording::now_unix_secs();
+                let started=manager.start_manual_key(scope,started_unix_secs);
+                app.recording_ui.manual_key.start_result(scope,segment,started.as_ref().ok().copied());
+                let _attempt=started?;
+                manager.watch_manual_start(scope.clone(),app.state.launch_epoch,started_unix_secs);
+                Ok(())
+            }
+            manual_clip_key::Phase::Stop{attempt,..}=>{
+                let admission=manager.stop_manual_key(scope,attempt,app.state.launch_epoch)?
+                    .ok_or("No recording was admitted for saving")?;
+                app.recording_ui.record_recent_admission(admission.scope,admission.job_id,false);
+                Ok(())
+            }
+        }
+    })();
+    if result.is_err(){
+        // No generic Revoke, seal clearing or fallback start. Retire only
+        // this still-current phase; a different save/segment is untouched.
+        app.recording_ui.manual_key.retire_phase(scope,phase);
+    }
+    result
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn trigger_scoped_replay(app: &mut SteamApp, now: f64, uncovered: bool, queued: ReplayQueueStamp) {
     if !uncovered { return; }
     let live = replay_queue_target(app);
@@ -6207,11 +6358,46 @@ fn trigger_scoped_replay(app: &mut SteamApp, now: f64, uncovered: bool, queued: 
     if admitted {
         // Existing real authorization, active manager scope and 30s save
         // admission are still the sole authority. A stamp is not a grant.
-        if let Err(reason) = request_recording_control_inner(app, RecordingSurface::Hotkey,
-            RecordingUiAction::SaveRecent, Some((&queued.target.scope, queued.queued_at)), false) {
-            app.toast(now, t!("Recording"), i18n::tr(reason));
-        }
+        let result=match queued.intent{
+            ReplayQueueIntent::Background=>request_recording_control_inner(app, RecordingSurface::Hotkey,
+                RecordingUiAction::SaveRecent, Some((&queued.target.scope, queued.queued_at)), false),
+            ReplayQueueIntent::Manual(phase)=>trigger_manual_key(app,&queued,phase),
+        };
+        if let Err(reason)=result{app.toast(now,t!("Recording"),i18n::tr(reason));}
     }
+}
+
+#[test]
+fn w52_manual_clip_key_guard_source_stage_sequence_and_same_batch_cover(){
+    use std::time::Duration;
+    let now=Instant::now();
+    let t=ReplayQueueTarget{scope:RecordingScope{account:1,app_id:2,session:3,output:"synthetic".into()},
+        launch_epoch:4,login_generation:5,game_instance:6};
+    let mut q=ReplayQueueOwner::default();
+    let start=ReplayQueueIntent::Manual(manual_clip_key::Phase::Start{segment:7});
+    let stop=ReplayQueueIntent::Manual(manual_clip_key::Phase::Stop{segment:7,attempt:9});
+    q.publish_intent(Some(t.clone()),start);
+    assert!(q.stamp(now).is_none()); // generic input producer cannot arm manual
+    assert!(q.stamp_guard(now,false).is_none()); // no authenticated capture
+    let first=q.stamp_guard(now,true).unwrap();
+    let duplicate=q.stamp_guard(now,true).unwrap();
+    assert_eq!(first.intent,start);
+    assert!(q.admit(&first,Some(&t),now));
+    assert!(!q.admit(&duplicate,Some(&t),now));
+    q.publish_intent(Some(t.clone()),stop);
+    assert!(!q.admit(&first,Some(&t),now+Duration::from_millis(200)));
+    assert!(!q.admit(&duplicate,Some(&t),now+Duration::from_millis(200)));
+    let after=q.stamp_guard(now+Duration::from_millis(200),true).unwrap();
+    assert_eq!(after.intent,stop);
+    assert_ne!(after.sequence,first.sequence);
+    q.publish(None); // cover/Back/other game wins; old queued stop cannot run
+    assert!(!q.admit(&after,None,now+Duration::from_millis(201)));
+    q.publish_intent(Some(t.clone()),stop);
+    assert!(!q.admit(&after,Some(&t),now+Duration::from_millis(201)));
+    let stale=q.stamp_guard(now,true).unwrap();
+    assert!(!q.admit(&stale,Some(&t),now+Duration::from_millis(1001)));
+    q.publish(Some(t.clone()));
+    assert_eq!(q.stamp(now).unwrap().intent,ReplayQueueIntent::Background);
 }
 
 #[test]
@@ -6452,6 +6638,8 @@ pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
 /// Process boundary: immediately revoke grants, not just presentation state.
 /// Called for suspend, logout/game changes and exit, including no-draw paths.
 pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    publish_replay_queue_target(None);
     client::voice::local_monitor::revoke_all();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     retire_manual_transition_toast(app);
@@ -6468,7 +6656,7 @@ pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
 
 pub(crate) fn revoke_capture_for_mode_change(app: &mut SteamApp) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    retire_manual_transition_toast(app);
+    {retire_manual_transition_toast(app);publish_replay_queue_target(None);}
     app.replay_exit_notice = None;
     clear_property_recording_review();
     app.recording_ui.retire_pending_notice();
@@ -6487,6 +6675,7 @@ pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
     retire_manual_transition_toast(app);
     crate::overlay::revoke_pending_screenshot();
     publish_replay_queue_target(None);
+    app.recording_ui.retire_manual_key_cover();
     if app.demo || client::store::qa_transfers_active() { return; }
     let launch = recording_identity(app);
     let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
@@ -6803,7 +6992,8 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     { app.bigpicture.save30_witness = None; }
     if app.demo {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        retire_capture_failure_toast(app);
+        {retire_capture_failure_toast(app);publish_replay_queue_target(None);}
+        app.recording_ui.retire_manual_key_cover();
         return false;
     }
     let current_owner = signed_recording_owner(app);
@@ -6819,7 +7009,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (covered, private, uncovered, ordinary_menu) = (false, false, false, false);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    publish_replay_queue_target(uncovered.then(|| replay_queue_target(app)).flatten());
+    if !uncovered {publish_replay_queue_target(None);}
 
     let exit_blocked = private || current_owner.is_none() || launch.is_some();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6833,6 +7023,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         // Leaving the ordinary menu, expiry or a mode change burns only an
         // unspent offer. Previously admitted workers keep the old drain rules.
         let hard = boundary || private || launch.is_none() || mode == RecordingMode::Off || (!uncovered && !covered);
+        if hard || covered || mode!=RecordingMode::Manual {app.recording_ui.manual_key.retire();}
         if !hard && (mode != RecordingMode::Background || !covered || !ordinary_menu
             || app.recording_ui.sealed(launch, instant).is_none())
             && app.recording_ui.retire_replay_offer()
@@ -6891,7 +7082,15 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
             notices.push((t!("Recording"), t!("Recording authorization cancelled or expired").to_owned(), None));
         }
         let awaiting_return = app.recording_ui.awaiting_return();
-        if !covered && !private && let Some((scope, mode)) = app.recording_ui.consume_return(observed.as_ref(), instant) {
+        let manual_key_return=if !hard && !covered && !private && mode==RecordingMode::Manual{
+            app.recording_ui.consume_manual_key_return(observed.as_ref(),instant)
+        }else{None};
+        if let Some(armed)=manual_key_return{
+            // The user's alternate review is video-only and does not start
+            // on returning. Preserve the original absolute return deadline.
+            clear_property_recording_review();
+            if !armed{notices.push((t!("Recording"),t!("Recording scope changed or expired").to_owned(),None));}
+        }else if !covered && !private && let Some((scope, mode)) = app.recording_ui.consume_return(observed.as_ref(), instant) {
             // This is a one-shot, not a desired-state toggle. A failed grant or
             // early exit never resumes or retries capture without another review.
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6970,6 +7169,12 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = failure;
         let active_scope = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(scope)=app.recording_ui.target(launch).cloned()
+            && let Some(attempt)=app.recording_ui.manual_key.attempt(&scope)
+            && !manager.manual_key_attempt_current(&scope,attempt){
+            app.recording_ui.manual_key.retire();
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let epoch = app.state.launch_epoch;
@@ -7056,7 +7261,10 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
             });
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(notice) = capture_failure_notice { notices.push(notice); }
+        {
+            publish_manual_or_background_key(app,&manager,mode,uncovered&&!hard,instant);
+            if let Some(notice)=capture_failure_notice{notices.push(notice);}
+        }
         (notices, mode, saving_before_drain)
     };
     for (title, body, replay_key) in notices {
@@ -7510,7 +7718,7 @@ fn publication_matches(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecordingUiAction {
-    Review, Confirm, Cancel, Revoke, SaveRecent, SaveCoveredReplay(Instant),
+    Review, Confirm, ConfirmManualKey, Cancel, Revoke, SaveRecent, SaveCoveredReplay(Instant),
     SaveManual(u64), DiscardManual(u64),
 }
 
@@ -7731,6 +7939,25 @@ pub(super) fn request_qam_covered_replay(app: &mut SteamApp, bp: &BigPicture,
     { let _ = (app, bp, ctx, ticket); Err("No authorized saved replay is available") }
 }
 
+/// Only the current settled native QAM receipt may select the alternate
+/// video-only confirmation. Ordinary Settings/Properties/Hotkey cannot.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn request_qam_manual_key(app:&mut SteamApp,bp:&BigPicture,ctx:&egui::Context)->Result<(),&'static str>{
+    let (_,app_id,_)=recording_identity(app).ok_or("Recording scope changed or expired")?;
+    if !bp.active || !bp.in_game_normal_play() || bp.playback!=Playback::Steam(app_id)
+        || !bp.is_steam_skin() || bp.menu.is_some() || bp.chat_input_blocked
+        || bp.focus_arbitrator.active_layer()!=focus_arbitrator::ForegroundLayer::RightQam
+        || bp.recording_drawer_blocked() || recording_private_cover(app,bp)
+        || app.overlay.recording_covers_game() || app.demo || app.exiting
+        || !crate::odin_session::is_drm_session()
+        || qam_visible_configure_generation(ctx,true).is_none_or(|g|g==0)
+        || !handoff::focused(ctx) || ctx.will_discard() || ctx.current_pass_index()!=0
+        || settings::quick_chat_host::private_surface(bp,ctx){
+        return Err("Recording scope changed or expired");
+    }
+    request_recording_control_inner(app,RecordingSurface::QuickAccess,RecordingUiAction::ConfirmManualKey,None,true)
+}
+
 fn request_recording_control_inner(app: &mut SteamApp, surface: RecordingSurface,
     action: RecordingUiAction, replay: Option<(&RecordingScope, Instant)>,
     admitted_qam_scene: bool) -> Result<(), &'static str>
@@ -7775,7 +8002,7 @@ fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurf
     }
     let property_pending = property_recording_review().lock().unwrap_or_else(|e| e.into_inner()).is_some();
     if property_pending {
-        if action == RecordingUiAction::Confirm {
+        if matches!(action,RecordingUiAction::Confirm|RecordingUiAction::ConfirmManualKey) {
             // Settings/QAM cannot approve the Properties consent or its audio.
             return Err("Recording state changed");
         }
@@ -7798,6 +8025,13 @@ fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurf
             && !app.recording_ui.recent_busy(launch)
             && app.recording_ui.review(launch, mode, surface, instant) => Ok(()),
         RecordingUiAction::Confirm if app.recording_ui.confirm(launch, mode, surface, instant) => Ok(()),
+        RecordingUiAction::ConfirmManualKey if cfg!(all(target_os="linux",target_arch="aarch64"))
+            && surface==RecordingSurface::QuickAccess && admitted_qam_scene && mode==RecordingMode::Manual
+            && !property_pending && app.recording_ui.sealed(launch,instant).is_none()
+            && !app.recording_ui.recent_busy(launch) && manager.recording_review_ready()
+            && app.recording_ui.target(launch).is_some_and(|scope|
+                manager.try_qam_readback(scope).is_some_and(|(state,ready)|matches!(state,RecordingState::Idle)&&ready.is_ok()))
+            && app.recording_ui.confirm_manual_key(launch,instant)=>Ok(()),
         RecordingUiAction::SaveManual(ticket) | RecordingUiAction::DiscardManual(ticket)
             if mode == RecordingMode::Manual && matches!(surface, RecordingSurface::Media
                 | RecordingSurface::QuickAccess | RecordingSurface::Settings) =>
@@ -9131,6 +9365,9 @@ impl BigPicture {
     }
 }
 
+/// ROOT lifecycle retirement of only this saver-owned private source.
+pub(crate) fn retire_saver_shots(ctx:&egui::Context){screen_saver::retire_shots(ctx);}
+
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     install_accessibility_reader_retained_pass(ui.ctx());
@@ -9149,6 +9386,9 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     // reconciliation path below before a saver may own the frame.
     let saver_pin_scope=system::family_pin::PinSessionScope::new(
         crate::offline_ui::session_owner(&app.state),app.state.launch_epoch);
+    if app.bigpicture.pin_session_scope!=saver_pin_scope{
+        retire_saver_shots(ui.ctx());
+    }
     if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         app.bigpicture.system.retire_ambient_session();
@@ -10290,6 +10530,18 @@ impl BigPicture {
         matches!(page, Page::Voice(session, _) if steam_ui::voice_session(state) == Some(session))
     }
 
+    fn detail_reader_scope(&self,ctx:&egui::Context,app:&SteamApp)->Option<focus::reader::Scope>{
+        if ctx.viewport_id()!=egui::ViewportId::ROOT || !handoff::focused(ctx)
+            || !self.active || !self.is_steam_skin() || self.in_game() || app.demo || app.exiting
+            || !focus::reader::preference_read_known(ctx) || self.reader_private_owner(ctx,app)
+            || app.overlay.is_visible() || self.menu.is_some() || self.quick_access.is_some()
+            || self.focus_arbitrator.active_layer()!=focus_arbitrator::ForegroundLayer::LauncherBase
+            || !matches!(self.page(),Page::Game(id) if id!=0) || app.state.launch_epoch==0
+        {return None;}
+        Some(focus::reader::Scope{owner:crate::offline_ui::session_owner(&app.state)?,
+            login:app.state.launch_epoch,visit:self.page_focus_epoch,layer:focus::reader::Layer::Page})
+    }
+
     fn public_reader_scope(&self, ctx: &egui::Context, app: &SteamApp,
         layer: focus::reader::Layer) -> Option<focus::reader::Scope> {
         use focus::reader::Layer;
@@ -10322,6 +10574,24 @@ impl BigPicture {
     }
 
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let ctx = ui.ctx().clone();
+        self.chat_tab_restore_input = None;
+        self.chat_tab_restore_open = None;
+        self.frame_inner(app, ui, actions);
+        self.chat_tab_restore_input = None;
+        if let Some((scope, revision, target, visit)) = self.chat_tab_restore_open.take()
+            && self.active && !self.deck_preview && !ctx.will_discard()
+            && ctx.current_pass_index() == 0 && handoff::focused(&ctx)
+            && self.page_focus_epoch == visit && self.page() == Page::Chat(target)
+            && app.chat_tab_restore_scope() == Some(scope)
+        {
+            // A bookmark is only a typed identifier. No read/send is initiated.
+            app.chat_tab_restore_session.record(&app.state, &mut app.prefs.chat_tab_restore,
+                scope, revision, target.into());
+        }
+    }
+
+    fn frame_inner(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         // Early return, hidden body or a discarded pass cannot retain proof.
         self.retire_chat_notice();
         self.recording_fresh_a = false;
@@ -11195,6 +11465,11 @@ impl BigPicture {
             Self::storage_shortcut_batch(&mut presses, storage_shortcut_ready
                 && !settings_dropdown_frame.blocks_background && !view_layout_frame);
         }
+        // The accepted navigation path below still owns the actual hit.
+        // This separate receipt establishes a real current activation source,
+        // never an ordinary startup or a synthetic programmatic page change.
+        let chat_tab_restore_gesture = presses.iter().any(|(p, _)| matches!(p, Press::A | Press::Y))
+            || ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         let mut dir = None;
         let mut press = false;
         let mut deferred_settings_body_confirm = false;
@@ -12062,6 +12337,14 @@ impl BigPicture {
             x = false;
             y = false;
         }
+        if self.active && !self.deck_preview && self.is_steam_skin() && chat_tab_restore_gesture
+            && !root_return_replay && !ctx.will_discard() && ctx.current_pass_index() == 0
+            && !pin_open && !family_owns_input && handoff::focused(&ctx)
+            && let Some(scope) = app.chat_tab_restore_scope()
+            && app.prefs.chat_tab_restore.enabled(scope.owner)
+        {
+            self.chat_tab_restore_input = Some((scope, app.prefs.chat_tab_restore.revision()));
+        }
         let mut f = Frame { app, actions, t: t.clone(), s, view: page_view, pad, now, x, y, lt, rt, lb, rb, start, stick_scroll };
 
         self.background(ui, &f);
@@ -12075,6 +12358,9 @@ impl BigPicture {
         let speech_page_scope = (!speech_sensitive_at_start && !overlay_blocks_bg && !view_layout_frame)
             .then(|| self.public_reader_scope(&ctx, f.app, focus::reader::Layer::Page)).flatten();
         focus::reader::begin_layer(&ctx, speech_page_scope);
+        let detail_scope=(!speech_sensitive_at_start && !overlay_blocks_bg && !view_layout_frame)
+            .then(||self.detail_reader_scope(&ctx,f.app)).flatten();
+        focus::reader::begin_detail_selection(&ctx,detail_scope);
         let motion_layer=content.layer_id();
         let top_paint=self.top_level_motion.scope.is_some().then(||ctx.graphics_mut(|g| {
             let list=g.entry(motion_layer);
@@ -12689,9 +12975,23 @@ impl BigPicture {
                 .then(|| self.chat_osk_asset_scope(&f.app.state, &ctx, &page, input_page_epoch))
                 .flatten()
                 .map(|scope| osk::ChatOskAssets { scope, inventory: f.app.state.owned_osk_assets() });
+            let globe_owner = launcher_globe_scope(self, f.app, &page, &ctx, input_page_epoch,
+                !local_keyboard && ui.is_enabled() && ui.is_visible());
+            if globe_owner.is_some() { self.settings.sync_globe_context(&ctx, &ctx); }
             let (key_actions, owned_emoticon) = osk::draw_overlay_for_chat(
                 &mut self.osk, ui, &t, s, screen, now, go_label, osk_input, chat_assets,
             );
+            if let Some(receipt) = self.osk.take_globe_switch(&ctx) {
+                let current = launcher_globe_scope(self, f.app, &page, &ctx, input_page_epoch,
+                    !local_keyboard && ui.is_enabled() && ui.is_visible());
+                if globe_owner.as_ref().is_some_and(|(scope, _)| scope.target == receipt.target) {
+                    match self.settings.commit_globe_layout(&ctx, &ctx, globe_owner.as_ref(), current.as_ref(), &receipt) {
+                        Ok(Some(prefs)) => self.osk.accept_globe_confirmation(prefs),
+                        Ok(None) => {},
+                        Err(_) => f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
+                    }
+                }
+            }
             if let (Some(assets), Some(name)) = (chat_assets, owned_emoticon)
                 && ctx.current_pass_index() == 0 && !ctx.will_discard()
                 && self.chat_osk_asset_scope(&f.app.state, &ctx, &page, input_page_epoch) == Some(assets.scope)
@@ -12804,8 +13104,11 @@ impl BigPicture {
                 self, ui, &mut f, drawer_screen, &settings_dropdown_frame,
                 |bp| {
                     let pad_mode = bp.effective_pad_mode(hints);
+                    let items = if settings::layout_checklist_visible(bp) {
+                        vec![(Press::A, t!("Select").into()),(Press::B, t!("Done").into())]
+                    } else { vec![(Press::B, t!("Cancel").into())] };
                     steam_ui::chrome::draw_footer_items(
-                        bp, &mut hint_ui, s, screen, pad_mode, now, &[(Press::B, t!("Cancel").into())],
+                        bp, &mut hint_ui, s, screen, pad_mode, now, &items,
                     );
                 },
             ) {
@@ -12994,12 +13297,27 @@ impl BigPicture {
         } else {
             (self.public_reader_scope(&ctx, f.app, SpeechLayer::Page), Some(&self.focus))
         };
-        dispatch_accessibility_reader(focus::reader::select_public(
-            &ctx,
-            speech_scope,
-            public_focus.and_then(|focus| focus.current),
-            public_focus.and_then(|focus| focus.reader_visible_focus(&ctx)),
-        ));
+        // Do not impersonate the controller's focus when LB/RB switches a
+        // lower tab. Only a completed selected-label paint may compete on
+        // the same actual uncovered Detail visit. Menu/QAM/private owner
+        // remain the normal, strictly higher priority routes.
+        let detail=(!speech_sensitive_at_start && !modal_covers_drawers && !osk_active
+            && !view_layout_transition && !private_beta_fenced
+            && self.page_focus_frame_current(&painted_page,painted_focus_epoch)
+            && speech_scope.is_none())
+            .then(||self.detail_reader_scope(&ctx,f.app).zip(steam_ui::detail::current_presented_tab(self,f.app,&ctx)))
+            .flatten();
+        let effect=if let Some((scope,proof))=detail{
+            use focus::reader::DetailPresentation as P;
+            let presented=proof.switching_to.map_or(P::Painted(proof.selected.reader_selection()),|to|
+                P::Switching{from:proof.selected.reader_selection(),to:to.reader_selection()});
+            focus::reader::select_detail_selection(&ctx,Some(scope),proof.visit(),presented)
+        }else{
+            focus::reader::select_public(&ctx,speech_scope,
+                public_focus.and_then(|focus|focus.current),
+                public_focus.and_then(|focus|focus.reader_visible_focus(&ctx)))
+        };
+        dispatch_accessibility_reader(effect);
         if self.magnifier_active && let Some(scope)=lens_start
             && !speech_sensitive_at_start && !modal_covers_drawers && !osk_active
             && !view_layout_transition && !private_beta_fenced
@@ -14615,6 +14933,25 @@ fn launcher_paste_scope(
         visit: bp.page_focus_epoch, target: typing_target_id(bp, page)?,
         viewport: ctx.viewport_id(),
     })
+}
+
+// Reuse the existing real ordinary field/visit witness, but require a
+// current signed user and no sensitive/private cover for durable layout.
+fn launcher_globe_scope(
+    bp: &BigPicture, app: &SteamApp, page: &Page, ctx: &egui::Context, visit: u64, ordinary: bool,
+) -> Option<(osk::LauncherPasteScope, u64)> {
+    // Reader's privacy cover deliberately includes the ordinary keyboard
+    // itself. Reuse the real field-scoped guards, not that aggregate veto.
+    if app.demo || app.exiting || app.launch_popup.is_some() || bp.activate_product.is_open()
+        || bp.launch_modal_owns_input() || bp.chat_emoticon_picker || settings::settings_dropdown_visible(bp)
+        || settings::quick_chat_host::private_surface(bp, ctx) || input::menu_chords::modal_fenced(ctx)
+        || bp.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Settings)
+        || bp.in_game() || !bp.is_steam_skin() || qa_state::ui_enabled(ctx) { return None; }
+    let scope = launcher_paste_scope_for_action(bp, page, &app.state, ctx, visit, ordinary)?;
+    let login = app.qam_identity_epochs().0;
+    (scope.logged_in && scope.online && signed_recording_owner(app) == Some(scope.owner)
+        && scope.owner != 0 && scope.login != 0 && login != 0)
+        .then_some((scope, login))
 }
 
 fn launcher_paste_scope_for_action(
@@ -16345,6 +16682,51 @@ mod layout_tests {
         bp.active = true;
         bp.bind_chat_account(0);
         assert!(!bp.direct_chat_open(2));
+    }
+
+    #[test]
+    fn w52_remember_chat_requires_explicit_successful_navigation_not_back_or_blocked_draft() {
+        use crate::app::chat_tab_restore::{Saved, Session};
+        let mut state=client::State::default();
+        let mut saved=Saved::default();
+        let mut session=Session::default();
+        for event in [client::Event::LoggedIn{steam_id:11,account:"synthetic".into()},
+            client::Event::LaunchEpoch{owner:11,epoch:7}, client::Event::Link(client::Link::Online)] {
+            state.apply(&event);
+            session.observe(&state,&event,&mut saved);
+        }
+        let scope=session.current(&state).unwrap();
+        assert!(saved.set_enabled(11,0,true));
+        let mut bp=BigPicture{active:true,..Default::default()};
+        bp.bind_chat_account(11);
+        // Ordinary programmatic open (no actual frame activation witness) must
+        // not be treated as remembered user navigation.
+        bp.open(Page::Chat(ChatTarget::Friend(21)),1.0);
+        assert!(bp.chat_tab_restore_open.is_none());
+        bp.chat_tab_restore_input=Some((scope,saved.revision()));
+        bp.open(Page::Chat(ChatTarget::Friend(22)),2.0);
+        assert!(bp.chat_tab_restore_open.is_some_and(|(owner,rev,target,visit)|
+            owner==scope && rev==saved.revision() && target==ChatTarget::Friend(22)
+                && visit==bp.page_focus_epoch));
+        bp.chat_tab_restore_input=None;
+        bp.back(3.0);
+        assert!(bp.chat_tab_restore_open.is_none());
+        assert!(saved.enabled(11)); // ordinary Back has no close operation
+
+        // Fill actual session-only draft parking slots. cfg(test) disables
+        // the optional disk path; the blocked navigation must retain its owner.
+        let mut bp=BigPicture{active:true,..Default::default()};
+        bp.bind_chat_account(11);
+        for id in 100..117 {
+            bp.open(Page::Chat(ChatTarget::Friend(id)),id as f64);
+            assert_eq!(bp.page(),Page::Chat(ChatTarget::Friend(id)));
+            bp.drafts.text="synthetic draft".into();
+        }
+        bp.chat_tab_restore_input=Some((scope,saved.revision()));
+        bp.open(Page::Chat(ChatTarget::Friend(120)),120.0);
+        assert_eq!(bp.page(),Page::Chat(ChatTarget::Friend(116)));
+        assert_eq!(bp.drafts.text,"synthetic draft");
+        assert!(bp.chat_tab_restore_open.is_none());
     }
 
     #[test]
@@ -19241,6 +19623,10 @@ mod qa_state {
         }
     }
 
+    #[derive(Clone,Copy,PartialEq,Eq,Serialize)]
+    #[serde(rename_all="snake_case")]
+    pub(in crate::bigpicture) enum DetailTabSection {Activity,YourStuff,Community,GameInfo}
+
     #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
     #[serde(tag = "surface", rename_all = "snake_case")]
     pub(in crate::bigpicture) enum NativeVisit {
@@ -19257,6 +19643,7 @@ mod qa_state {
             selected_index: Option<usize>,
             total: usize,
         },
+        DetailTabs {selected:DetailTabSection},
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19267,7 +19654,9 @@ mod qa_state {
         visit: u64,
         owner: model::SteamId,
         login: u64,
-        focus: egui::Id,
+        // Focus-bound storage/editor reports retain their original exact
+        // witness. Detail uses its own typed current selected paint only.
+        focus: Option<egui::Id>,
         editor_epoch: Option<u64>,
     }
 
@@ -19303,7 +19692,7 @@ mod qa_state {
     }
 
     fn native_visit_stamp(bp: &BigPicture, state: &client::State, ctx: &egui::Context,
-        focus: egui::Id, editor_epoch: Option<u64>) -> NativeVisitStamp
+        focus: Option<egui::Id>, editor_epoch: Option<u64>) -> NativeVisitStamp
     {
         NativeVisitStamp { viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr(),
             pass: ctx.cumulative_pass_nr(), visit: bp.page_focus_epoch,
@@ -19328,7 +19717,7 @@ mod qa_state {
             || bp.focus.reader_visible_focus(ui.ctx()) != Some(focus)
         { return; }
         let candidate = NativeVisitReport {
-            stamp: native_visit_stamp(bp, &app.state, ui.ctx(), focus, editor_epoch), public,
+            stamp: native_visit_stamp(bp, &app.state, ui.ctx(), Some(focus), editor_epoch), public,
         };
         NATIVE_VISIT_CANDIDATE.set(match NATIVE_VISIT_CANDIDATE.get() {
             NativeVisitCandidate::None => NativeVisitCandidate::Painted(candidate),
@@ -19338,18 +19727,37 @@ mod qa_state {
 
     fn native_visit_matches(candidate: NativeVisitReport, observed: NativeVisitStamp,
         visible_focus: Option<egui::Id>) -> bool {
-        candidate.stamp == observed && visible_focus == Some(candidate.stamp.focus)
+        candidate.stamp == observed && candidate.stamp.focus.is_some() && visible_focus == candidate.stamp.focus
     }
 
     fn current_native_visit(bp: &BigPicture, app: &SteamApp, ctx: &egui::Context,
         capture: bool) -> Option<NativeVisitReport>
     {
-        let NativeVisitCandidate::Painted(candidate) =
-            NATIVE_VISIT_CANDIDATE.replace(NativeVisitCandidate::None) else { return None };
-        if !capture || app.demo || app.exiting || !native_visit_public_scope(bp, &app.state, ctx)
-            || !native_visit_matches(candidate, native_visit_stamp(bp, &app.state, ctx,
-                candidate.stamp.focus, candidate.stamp.editor_epoch), bp.focus.reader_visible_focus(ctx))
-        { return None; }
+        let candidate=NATIVE_VISIT_CANDIDATE.replace(NativeVisitCandidate::None);
+        if !capture || app.demo || app.exiting || !native_visit_public_scope(bp, &app.state, ctx) {return None;}
+        let candidate=match candidate {
+            NativeVisitCandidate::None=>{
+                // Detail selection is not inferred from logical/painted
+                // focus or the host enum alone. Reuse the same current
+                // completed label receipt the reader consumes.
+                let proof=super::steam_ui::detail::current_presented_tab(bp,app,ctx)?;
+                if proof.switching_to.is_some(){return None;}
+                use super::steam_ui::detail::DetailTab as T;
+                let selected=match proof.selected {
+                    T::Activity=>DetailTabSection::Activity,
+                    T::YourStuff=>DetailTabSection::YourStuff,
+                    T::Community=>DetailTabSection::Community,
+                    T::GameInfo=>DetailTabSection::GameInfo,
+                };
+                return Some(NativeVisitReport{stamp:native_visit_stamp(bp,&app.state,ctx,None,None),
+                    public:NativeVisit::DetailTabs{selected}});
+            }
+            NativeVisitCandidate::Painted(candidate)=>candidate,
+            NativeVisitCandidate::Ambiguous=>return None,
+        };
+        if !native_visit_matches(candidate, native_visit_stamp(bp, &app.state, ctx,
+            candidate.stamp.focus, candidate.stamp.editor_epoch), bp.focus.reader_visible_focus(ctx))
+        {return None;}
         let same_surface = match candidate.public {
             NativeVisit::StorageVolumes { .. } => candidate.stamp.editor_epoch.is_none()
                 && bp.storage_shortcut_page() && bp.w21_settings_body_confirm_scope(),
@@ -19360,6 +19768,7 @@ mod qa_state {
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 { let _ = section; false }
             }
+            NativeVisit::DetailTabs{..}=>false, // Never via focus-bound registration.
         };
         same_surface.then_some(candidate)
     }
@@ -19369,7 +19778,7 @@ mod qa_state {
     fn w52_json_visit_public_projection_and_retirement_never_export_private_stamp() {
         let stamp = NativeVisitStamp {
             viewport: egui::ViewportId::ROOT, frame: 123, pass: 456, visit: 789,
-            owner: 987654321, login: 23456789, focus: egui::Id::new("synthetic-private-device-path"),
+            owner: 987654321, login: 23456789, focus: Some(egui::Id::new("synthetic-private-device-path")),
             editor_epoch: Some(3456789),
         };
         let candidate = NativeVisitReport {
@@ -19380,15 +19789,24 @@ mod qa_state {
             "surface": "controller_editor", "section": "gyro", "section_index": 5,
             "section_count": 8, "focused_section": "buttons"
         }));
-        assert!(native_visit_matches(candidate, stamp, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { pass: 457, ..stamp }, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { frame: 124, ..stamp }, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { visit: 790, ..stamp }, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { login: 1, ..stamp }, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { owner: 1, ..stamp }, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { editor_epoch: Some(7), ..stamp }, Some(stamp.focus)));
+        assert!(native_visit_matches(candidate, stamp, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { pass: 457, ..stamp }, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { frame: 124, ..stamp }, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { visit: 790, ..stamp }, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { login: 1, ..stamp }, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { owner: 1, ..stamp }, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { editor_epoch: Some(7), ..stamp }, stamp.focus));
         assert!(!native_visit_matches(candidate, stamp, None));
         assert!(!native_visit_matches(candidate, stamp, Some(egui::Id::new("other-private-focus"))));
+        // The detail report is the same explicit painted enum, not an
+        // exported AppId, text, focus id, frame, visit or account.
+        for (selected,code) in [(DetailTabSection::Activity,"activity"),(DetailTabSection::YourStuff,"your_stuff"),
+            (DetailTabSection::Community,"community"),(DetailTabSection::GameInfo,"game_info")]{
+            let report=NativeVisitReport{stamp:NativeVisitStamp{focus:None,editor_epoch:None,..stamp},
+                public:NativeVisit::DetailTabs{selected}};
+            assert_eq!(serde_json::to_value(report).unwrap(),serde_json::json!({"surface":"detail_tabs","selected":code}));
+            assert!(!native_visit_matches(report,report.stamp,None),"detail is never a fabricated focus witness");
+        }
         let mut mailbox = Latest::default();
         update_running(&mut mailbox.root, None);
         mailbox.root.as_mut().unwrap().native_visit = Some(candidate);

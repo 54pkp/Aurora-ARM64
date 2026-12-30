@@ -10,6 +10,8 @@ use crate::bigpicture::steam_ui::settings_paint;
 
 #[path = "startup_movie_cards.rs"]
 mod startup_movie_cards;
+#[path = "recording_summary.rs"]
+mod recording_summary;
 #[path = "../settings/in_game.rs"]
 mod in_game;
 
@@ -1494,6 +1496,49 @@ mod tests {
     }
 
     #[test]
+    fn w52_theme_points_single_card_real_right_button_and_long_scale_geometry() {
+        use host::account::chat_filter::ManageCard;
+        assert!(host::theme_points_card_copy(host::KEYBOARD,"startup-movie-points-shop").is_none());
+        assert!(host::theme_points_card_copy(host::APPEARANCE,"osk-points-shop").is_none());
+        assert!(host::theme_points_card_copy(host::KEYBOARD,"unrelated").is_none());
+        for (section,key,label,has_note) in [
+            (host::KEYBOARD,"osk-points-shop","Find more keyboard themes for the current interface",true),
+            (host::APPEARANCE,"startup-movie-points-shop","Find more startup movies for the current interface",false),
+        ] {
+            let (note,caption)=host::theme_points_card_copy(section,key).unwrap();
+            assert_eq!(!note.is_empty(),has_note);
+            assert!(!caption.is_empty());
+            for u in [1.0,1.25,1.42,1.5] {
+                for width in [1429.9,370.0,180.0] {
+                    let ctx=egui::Context::default();
+                    let mut expected=None;
+                    let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+                        let face=ManageCard::measure(ui.painter(),width,u,label,&note,&caption,
+                            egui::FontId::proportional(16.0*u),egui::FontId::proportional(12.0*u));
+                        let row=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,face.height));
+                        let button=face.button(row);
+                        assert!(row.contains_rect(button) && button.is_positive());
+                        assert_eq!(face.paint(ui.painter(),row,true,u),button);
+                        expected=Some(button);
+                    });
+                    output.textures_delta.clear();
+                    let button=expected.unwrap();
+                    let clip=|text:&str|output.shapes.iter().find_map(|shape|match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text==text => Some(shape.clip_rect),
+                        _=>None,
+                    }).expect("actual card text");
+                    assert!(!clip(label).intersect(button).is_positive());
+                    if has_note {assert!(!clip(&note).intersect(button).is_positive());}
+                    assert!(button.contains_rect(clip(&caption)));
+                    if width>=336.0*u {
+                        assert!((button.width()-(160.0*u).min(width*0.42)).abs()<0.01);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w51_auto_hides_only_the_manual_slider_and_retargets_its_retired_focus() {
         let manual = egui::Id::unique(("bp-set-row", host::DISPLAY, "gen-scale"));
         let auto = egui::Id::unique(("bp-set-row", host::DISPLAY, "disp-auto-ui-scale"));
@@ -2023,6 +2068,60 @@ mod tests {
         assert!(!paint(old,vec![Event::PointerMoved(at)],false));
         assert!(!paint(old,vec![click(true)],false));
         assert!(!paint(new,vec![click(false)],true),"old contact cannot activate returned row's new lease");
+    }
+
+    #[test]
+    fn w52_recording_summary_actual_manage_target_reveals_then_accepts_only_button() {
+        use host::dropdowns::{W21BodyActivation as A,W21BodyInput};
+        use egui::{pos2,vec2,Rect,Id,Event,PointerButton,Modifiers,Sense};
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(pos2(0.,0.),vec2(1000.,700.));
+        let usage=recording_summary::Usage::from_snapshot(None);
+        let mut geometry=None;
+        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let layout=recording_summary::Layout::measure(ui.painter(),pos2(20.,20.),680.,1.5,&usage,
+                "Manage recordings",None,egui::FontId::proportional(24.),egui::FontId::proportional(21.));
+            geometry=Some((layout.card,layout.button));
+            layout.paint_background(ui.painter());layout.paint(ui.painter(),false,false);
+        }).textures_delta.clear();
+        let (card,button)=geometry.unwrap();
+        let id=Id::unique(("bp-set-row",host::GAME_RECORDING,RecordingSettingsButton::Manage.scoped_key(33).as_str()));
+        let other=Id::unique(("bp-set-row",host::GAME_RECORDING,RecordingSettingsButton::Manage.scoped_key(34).as_str()));
+        let hit=host::Hit{focused:true,activated:true,glow:1.,response:None};
+        let body=|clip|W21BodyInput{native:true,active:true,scrolling:false,direction:None,clip,
+            reveal:std::cell::Cell::new(None)};
+        let hidden=Rect::from_min_max(screen.min,pos2(screen.right(),button.top()));
+        ctx.run_ui(egui::RawInput::default(),|ui|{
+            let input=body(hidden);
+            assert!(input.activate(ui,id,&hit,button,Some(button))==A::None);
+            assert_eq!(input.reveal.get(),Some((id,button)));
+            assert!(body(screen).activate(ui,id,&hit,button,Some(button))==A::None);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(),|ui|{
+            assert!(body(screen).activate(ui,id,&hit,button,Some(button))==A::Confirm);
+            assert!(body(screen).activate(ui,id,&hit,button,Some(button))==A::None);
+        }).textures_delta.clear();
+
+        let click=|pos,pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        let paint=|id,events:Vec<Event>|{
+            let mut accepted=false;
+            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+                let response=ui.interact(button,id,Sense::click());
+                accepted=body(screen).pointer(ui,id,button,Some(&response),response.clicked_by(PointerButton::Primary));
+            }).textures_delta.clear();
+            accepted
+        };
+        let info=pos2(card.left()+20.,card.top()+20.);
+        assert!(card.contains(info)&&!button.contains(info));
+        assert!(!paint(id,vec![Event::PointerMoved(info)]));
+        assert!(!paint(id,vec![click(info,true)]));
+        assert!(!paint(id,vec![click(info,false)]));
+        let point=button.center();
+        assert!(!paint(id,vec![Event::PointerMoved(point),click(point,true)]));
+        assert!(!paint(other,vec![click(point,false)]),"retired old lease must not dispatch");
+        assert!(!paint(other,vec![]));
+        assert!(!paint(other,vec![click(point,true)]));
+        assert!(paint(other,vec![click(point,false)]),"fresh exact button is usable");
     }
 
     #[test]
@@ -2849,6 +2948,20 @@ impl SettingsPageLayout {
             ink, (field.button.width() - 16.0 * s).max(0.0));
     }
 
+    /// Only the Add Controller field is iconless and can need two lines in
+    /// its localized short button. One field and one painted action target.
+    fn paint_add_controller_field(
+        p:&Painter,field:SettingsActionField,title:&std::sync::Arc<egui::Galley>,
+        title_color:Color32,button:&str,focused:bool,s:f32,
+    ) {
+        Self::paint_settings_action_title(p,field,SettingsActionLead::Text(""),title,title_color,s);
+        let ink=settings_paint::paint_action_button_face(p,field.button,focused,s);
+        let p=p.with_clip_rect(field.button.intersect(p.clip_rect()));
+        let galley=Self::layout_wrapped(&p,button,w::font(16.0*s),ink,(field.button.width()-16.0*s).max(1.0),2);
+        let pos=pos2(field.button.center().x-galley.size().x*0.5,field.button.center().y-galley.size().y*0.5);
+        p.galley(pos,galley,ink);
+    }
+
     fn paint_settings_action_title(
         p: &Painter, field: SettingsActionField, lead: SettingsActionLead<'_>, title: &std::sync::Arc<egui::Galley>,
         title_color: Color32, s: f32,
@@ -2914,6 +3027,59 @@ mod w52_pad_device_glyph_tests {
             [16.45, 8.9], [12.0, 18.5],
         ] {
             assert!(!covers(pos2(x, y)), "transparent at {x},{y}");
+        }
+    }
+
+    #[test]
+    fn w52_pad_add_field_paints_distinct_title_and_short_cta_without_device_glyph() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(2400.0,1200.0));
+        let title=host::gap18_inventory::add_title();
+        let button=host::gap18_inventory::add_button_label();
+        assert!(!title.is_empty()&&!button.is_empty());
+        for scale in [1.0,1.25,1.42,1.5,1.42*1.5] {
+            for focused in [false,true] {
+                let row=Rect::from_min_size(pos2(80.0,100.0),vec2(420.0*scale,96.0*scale));
+                let baseline=host::gap18_inventory_field(row,scale,None).unwrap();
+                let field=host::gap3::gap18_add_inventory_field(row,scale,None,0.0).unwrap();
+                assert_eq!(field.button,baseline.button);
+                assert!(row.contains_rect(field.title)&&row.contains_rect(field.button));
+                assert!(field.title.left()<baseline.title.left());
+                assert!(field.title.right()<field.button.left());
+                let mut frame=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    let p=ui.painter().with_clip_rect(row);
+                    let label=SettingsPageLayout::layout_wrapped(&p,&title,w::font(19.0*scale),Color32::WHITE,
+                        field.title.width(),4);
+                    SettingsPageLayout::paint_add_controller_field(&p,field,&label,Color32::WHITE,&button,focused,scale);
+                    let long="Ajouter un nouveau contrôleur avec un nom très long";
+                    let long_button="Ajouter un contrôleur";
+                    let probe=row.translate(vec2(0.0,200.0*scale));
+                    let provisional=host::gap3::gap18_add_inventory_field(probe,scale,None,0.0).unwrap();
+                    let caption=SettingsPageLayout::layout_wrapped(ui.painter(),long_button,w::font(16.0*scale),
+                        Color32::WHITE,provisional.button.width()-16.0*scale,2);
+                    let long_title=SettingsPageLayout::layout_wrapped(ui.painter(),long,w::font(21.0*scale),
+                        Color32::WHITE,provisional.title.width(),4);
+                    let required=caption.size().y+6.0*scale;
+                    let growth=if required>provisional.button.height(){required}else{0.0};
+                    let h=host::settings_action_card_height(long_title.size().y.max(growth),scale);
+                    let long_row=Rect::from_min_size(probe.min,vec2(probe.width(),h));
+                    let expanded=host::gap3::gap18_add_inventory_field(long_row,scale,None,required).unwrap();
+                    assert!(expanded.title.right()<expanded.button.left()&&long_row.contains_rect(expanded.button));
+                    assert_eq!(expanded.button.left(),provisional.button.left());
+                    assert!(expanded.button.height()+0.01>=caption.size().y);
+                    assert!(expanded.title.height()+0.01>=long_title.size().y);
+                    SettingsPageLayout::paint_add_controller_field(ui.painter(),expanded,&long_title,Color32::WHITE,
+                        long_button,focused,scale);
+                });
+                frame.textures_delta.clear();
+                let clips=frame.shapes.iter().filter_map(|entry|if let egui::Shape::Text(t)=&entry.shape {
+                    Some((t.galley.job.text.as_str(),entry.clip_rect))
+                }else{None}).collect::<Vec<_>>();
+                assert!(clips.iter().any(|(text,clip)|*text==title.as_str()&&*clip==field.title));
+                assert!(clips.iter().any(|(text,clip)|*text==button.as_str()&&*clip==field.button));
+                assert!(frame.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Rect(r) if r.rect==field.button)));
+            }
         }
     }
 
@@ -4942,13 +5108,13 @@ mod row_renderer {
                         y += height;
                     }
                 }
-                // The Friends and Chat labels are paint-only; focus enters the
-                // real toggle below each heading without an extra stop.
+                // The native page starts with the nickname example card.
+                // Remaining section headings are paint-only (no focus stop).
                 if steam_skin && section == FRIENDS_CHAT
                     && let Row::Toggle { key, .. } = &row
                     && let Some(title) = match key.as_str() {
-                        "friends-nickname-parens" => Some(t!("Friends list")),
                         "friends-qam-compact" => Some(t!("Quick Access")),
+                        "friends-chat-disable-inline" => Some(t!("Chat")),
                         "notif-chat" => Some(t!("Chat notifications")),
                         _ => None,
                     }
@@ -5775,25 +5941,39 @@ mod row_renderer {
                         let brief = security_grouped && !security_more_open && enabled
                             && matches!(key.as_str(), "sec-pin-wake" | "sec-pin-desktop")
                             && bp.focus.current != Some(toggle_id);
-                        let note_geometry = !brief && !note.is_empty();
+                        let nickname_preview = steam_skin && steam_launcher && section == FRIENDS_CHAT
+                            && key == "friends-nickname-parens";
+                        let label = if nickname_preview {
+                            t!("Append nicknames to friends' names").to_owned()
+                        } else { label };
+                        let note_geometry = !nickname_preview && !brief && !note.is_empty();
                         let room = if steam_skin {
                             let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 44.0));
                             steam_skin_settings::settings_toggle_geometry(bounds, control_scale, note_geometry).label.width().max(1.0)
                         } else {
                             (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
                         };
-                        let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, settings_text_rows(steam_skin, 2));
+                        let label_rows = if nickname_preview || (steam_skin && section == FRIENDS_CHAT
+                            && (key == "friends-avatar-motion" || key.starts_with("friends-category-"))) {
+                            4
+                        } else { settings_text_rows(steam_skin, 2) };
+                        let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, label_rows);
                         let show_note = note_geometry && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
                         let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, settings_text_rows(steam_skin, 3)));
-                        let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
+                        let base_h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
+                        let preview_h = if nickname_preview { (44.0 * row_scale).max(36.0 * control_scale) } else { 0.0 };
+                        let h = base_h + preview_h;
                         let r = column.next(&mut y, h, row_gap);
                         let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
+                        let toggle_row = if nickname_preview {
+                            Rect::from_min_max(shown.min, pos2(shown.right(), (shown.top()+base_h).min(shown.bottom())))
+                        } else { shown };
                         if steam_skin && enabled && hit.focused != pre_focused {
                             label_col = toggle_label_col(hit.focused);
-                            label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, settings_text_rows(steam_skin, 2));
+                            label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, label_rows);
                         }
                         if steam_skin {
-                            let geom = steam_skin_settings::settings_toggle_geometry(shown, control_scale, note_geometry);
+                            let geom = steam_skin_settings::settings_toggle_geometry(toggle_row, control_scale, note_geometry);
                             // A locked row stays static and retires any in-flight visual
                             // phase, without changing its existing action/permission gate.
                             let switch_secs = if reduced_motion || !enabled { 0.0 } else { SpMotion::TOGGLE_SECS };
@@ -5824,6 +6004,36 @@ mod row_renderer {
                             steam_skin_settings::paint_settings_toggle_text(
                                 &q, geom.label, label_g, note_g, (label_col, note_col), s,
                             );
+                            if nickname_preview {
+                                let example = model::Persona {
+                                    name: t!("Example friend").into(),
+                                    nickname: Some(t!("Nickname").into()),
+                                    state: model::PersonaState::Online,
+                                    ..Default::default()
+                                };
+                                let name = crate::bigpicture::steam_skin_views::friend_display_name(&example, true, on);
+                                let preview = Rect::from_min_max(
+                                    pos2(geom.label.left(), toggle_row.bottom()),
+                                    pos2(shown.right()-((16.0*control_scale).min(shown.width()*0.12)), shown.bottom()),
+                                );
+                                if let Some((avatar, text_rect)) = nickname_example_geometry(preview, row_scale) {
+                                    let p = q.with_clip_rect(preview.intersect(q.clip_rect()));
+                                    let accent = crate::bigpicture::steam_skin_views::FriendStatus::Online.accent_color();
+                                    p.rect_filled(avatar, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+                                    p.rect_filled(Rect::from_min_max(
+                                        pos2(avatar.right()-(3.0*row_scale).min(avatar.width()),avatar.top()),avatar.max),
+                                        egui::CornerRadius::ZERO, accent);
+                                    // Anonymous silhouette, never actual profile art.
+                                    let mid=avatar.center();
+                                    p.circle_filled(pos2(mid.x,mid.y-avatar.height()*0.18),avatar.height()*0.15,SpPalette::GREYNEUTRAL_10);
+                                    p.circle_filled(pos2(mid.x,mid.y+avatar.height()*0.24),avatar.height()*0.25,SpPalette::GREYNEUTRAL_10);
+                                    let p=p.with_clip_rect(text_rect.intersect(p.clip_rect()));
+                                    paint::line(&p,pos2(text_rect.left(),text_rect.top()+text_rect.height()*0.26),
+                                        Align2::LEFT_CENTER,&name,w::font_semibold((14.0*row_scale).min(text_rect.height()*0.44)),if hit.focused {label_col} else {accent},text_rect.width());
+                                    paint::line(&p,pos2(text_rect.left(),text_rect.top()+text_rect.height()*0.73),
+                                        Align2::LEFT_CENTER,t!("Online"),w::font_medium((12.0*row_scale).min(text_rect.height()*0.40)),accent,text_rect.width());
+                                }
+                            }
                         } else {
                             let text_x = shown.left() + 24.0 * s;
                             let right = shown.right() - 24.0 * s;
@@ -5851,7 +6061,7 @@ mod row_renderer {
                             }
                         }
                         let primary = steam_skin.then(|| steam_skin_settings::settings_toggle_geometry(
-                            shown, control_scale, note_geometry).track);
+                            toggle_row, control_scale, note_geometry).track);
                         if steam_skin && steam_launcher && section == DISPLAY && key == "disp-auto-ui-scale"
                             && hit.focused && enabled
                             && let Some(target) = body_input.display_reveal_target(r, primary)
@@ -6169,6 +6379,27 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin && steam_launcher
+                            && let Some((note, caption))=host::theme_points_card_copy(section,&key)
+                        {
+                            // The two native theme entry rows are one official
+                            // card: title/optional description and actual CTA.
+                            let face=account::chat_filter::ManageCard::measure(&q,width,control_scale,
+                                &label,&note,&caption,field_label_font.clone(),field_note_font.clone());
+                            let r=column.next(&mut y,face.height,row_gap);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,
+                                &mut first_row,&mut reveal,&key,r,&label);
+                            if let Some(response)=&hit.response {
+                                response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,
+                                    child.is_enabled()&&!skin_overlay,format!("{label} · {caption}")));
+                            }
+                            steam_skin_settings::paint_settings_field_card(&q,shown,hit.focused,row_scale);
+                            let p=q.with_clip_rect(shown.intersect(row_clip));
+                            let button=face.paint(&p,shown,hit.focused&&!skin_overlay,control_scale);
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,button,Some(button),
+                                !skin_overlay&&child.is_enabled()&&row_clip.contains_rect(button),None,act);
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section==FRIENDS_CHAT
                             && key==account::chat_filter::MANAGE
                         {
@@ -6289,6 +6520,75 @@ mod row_renderer {
                             }
                             continue;
                         }
+                        if steam_skin && steam_launcher && section == KEYBOARD
+                            && key == dropdowns::keyboard_layout_picker::EDIT_KEY
+                        {
+                            let u=control_scale;
+                            let allowed=dropdowns::keyboard_layout_picker::can_edit(bp,f,child.ctx());
+                            let note=if !allowed { Some(t!("Unavailable")) }
+                                else if bp.settings.osk_prefs.enabled_languages.len()>1 {
+                                    Some(t!("Use the Globe key to switch among active keyboards."))
+                                } else { None };
+                            let pad=(12.0*u).min(width*0.08);
+                            let bw=(160.0*u).min(width*0.38);
+                            let tw=(width-3.0*pad-bw).max(1.0);
+                            let lg=q.layout(label.clone(),field_label_font.clone(),Color32::PLACEHOLDER,tw);
+                            let ng=note.map(|text|q.layout(text.to_owned(),field_note_font.clone(),Color32::PLACEHOLDER,tw));
+                            let th=lg.size().y+ng.as_ref().map_or(0.0,|g|g.size().y+3.0*u);
+                            let bh=(40.0*u).max(1.0);
+                            let h=(th+2.0*pad).max(bh+2.0*pad);
+                            let r=column.next(&mut y,h,row_gap);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,&label);
+                            let button=Rect::from_min_size(pos2(shown.right()-pad-bw,shown.center().y-bh*0.5),vec2(bw,bh));
+                            let p=q.with_clip_rect(shown.intersect(row_clip));
+                            let text=Rect::from_min_size(pos2(shown.left()+pad,shown.center().y-th*0.5),vec2(tw,th));
+                            let lp=p.with_clip_rect(text.intersect(row_clip));
+                            let ink=if hit.focused {SpPalette::HIGH_EMPHASIS}else{steam_skin_settings::COLOR_SETTING_LABEL};
+                            lp.galley(text.min,lg.clone(),ink);
+                            if let Some(g)=ng {lp.galley(text.min+vec2(0.0,lg.size().y+3.0*u),g,steam_skin_settings::COLOR_SETTING_SECONDARY);}
+                            let button_ink=settings_paint::paint_action_button_face(&p,button,hit.focused&&allowed&&!skin_overlay,u);
+                            let edit=i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards_Edit",t!("Edit"));
+                            paint::line(&p.with_clip_rect(button.intersect(row_clip)),button.center(),Align2::CENTER_CENTER,
+                                &edit,field_label_font.clone(),if allowed {button_ink}else{SpPalette::GREYNEUTRAL_11},
+                                (button.width()-2.0*pad).max(1.0));
+                            if let Some(response)=&hit.response {
+                                response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,allowed,&label));
+                            }
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,shown,Some(button),
+                                allowed&&!skin_overlay&&child.is_enabled()&&row_clip.contains_rect(button),None,act);
+                            continue;
+                        }
+                        if steam_skin && steam_launcher && section==KEYBOARD
+                            && dropdowns::keyboard_layout_picker::is_current_key(bp,child.ctx(),&key)
+                        {
+                            let u=control_scale;
+                            let pad=(12.0*u).min(width*0.08);
+                            let current=i18n::steam_loc_or("#Settings_Keyboard_CurrentLayout",t!("Current Layout"));
+                            let vw=if checked {(width*0.42).max(1.0)}else{0.0};
+                            let room=(width-2.0*pad-vw-if checked {pad}else{0.0}).max(1.0);
+                            let lg=q.layout(label.clone(),field_label_font.clone(),Color32::PLACEHOLDER,room);
+                            let vg=checked.then(||q.layout(current.to_string(),field_label_font.clone(),Color32::PLACEHOLDER,vw));
+                            let h=(lg.size().y.max(vg.as_ref().map_or(0.0,|g|g.size().y))+2.0*pad).max(48.0*u);
+                            let r=column.next(&mut y,h,row_gap);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,&label);
+                            let p=q.with_clip_rect(shown.intersect(row_clip));
+                            let left=Rect::from_min_size(pos2(shown.left()+pad,shown.top()),vec2(room,shown.height()));
+                            p.with_clip_rect(left.intersect(row_clip)).galley(pos2(left.left(),left.center().y-lg.size().y*0.5),lg,
+                                if hit.focused {SpPalette::HIGH_EMPHASIS}else{steam_skin_settings::COLOR_SETTING_LABEL});
+                            if let Some(g)=vg {
+                                let right=Rect::from_min_size(pos2(shown.right()-pad-vw,shown.top()),vec2(vw,shown.height()));
+                                p.with_clip_rect(right.intersect(row_clip)).galley(
+                                    pos2(right.right()-g.size().x,right.center().y-g.size().y*0.5),g,
+                                    steam_skin_settings::COLOR_SETTING_VALUE);
+                            }
+                            if let Some(response)=&hit.response {
+                                response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::RadioButton,true,checked,&label));
+                            }
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,shown,None,
+                                !skin_overlay&&child.is_enabled()&&row_clip.contains_rect(shown),None,act);
+                            continue;
+                        }
+
                         if steam_skin && steam_launcher && section==KEYBOARD && quick_chat::is_field_key(&key) {
                             let h=quick_chat_host::row_height(control_scale,field_label_font.size);
                             let r=column.next(&mut y,h,row_gap);
@@ -6421,6 +6721,36 @@ mod row_renderer {
                             let disabled = key.ends_with(".disabled");
                             let cta = kind.cta();
                             let u = control_scale;
+                            if kind==super::RecordingSettingsButton::Manage
+                                && let Some(usage)=super::recording_summary::current(child.ctx(),bp.page_focus_epoch,&key)
+                            {
+                                let layout=super::recording_summary::Layout::measure(&q,pos2(x,y),width,u,&usage,cta,
+                                    disabled.then_some(label.as_str()),field_label_font.clone(),field_note_font.clone());
+                                layout.paint_background(&q);
+                                // The same existing authenticated B return is
+                                // re-bound to the same Manage lease row,
+                                // now its actual button rather than the passive card.
+                                #[cfg(target_os="linux")]
+                                if crate::bigpicture::screens::media::take_recording_manage_return(bp,f.app,child.ctx()) && !disabled {
+                                    bp.focus.take_press(); bp.recording_fresh_a=false;
+                                    bp.focus.current=Some(Id::unique(("bp-set-row",section,key.as_str())));
+                                    bp.focus.by_pointer=false; bp.focus.moved=true;
+                                }
+                                let focused=if disabled {false} else {
+                                    let button=layout.button;
+                                    let (id,hit,_)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,
+                                        &key,button,&label);
+                                    if let Some(response)=&hit.response {
+                                        response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,child.is_enabled(),&label));
+                                    }
+                                    dispatch_body(&child,&mut picked,f.actions,id,&hit,button,Some(button),
+                                        !skin_overlay && child.is_enabled() && !child.ctx().will_discard(),None,act);
+                                    hit.focused
+                                };
+                                layout.paint(&q,focused,disabled);
+                                y=layout.card.bottom()+row_gap;
+                                continue;
+                            }
                             let inset = 12.0*u;
                             let button_w = (160.0*u).min(width*0.42).max(1.0);
                             let label_w = (width-button_w-3.0*inset).max(1.0);
@@ -6569,11 +6899,15 @@ mod row_renderer {
                                 y = heading.bottom();
                             }
                         }
+                        let add_controller_field=gap18_inventory && key==gap18_inventory::ADD;
+                        let add_button=add_controller_field.then(gap18_inventory::add_button_label);
                         let affordance: Option<(&str, &str)> = if controller_inventory && reference.is_some() && key == HUB_ENTRY {
                             // The real global route previews templates; do not promise a desktop editor.
                             Some((t!("Button layout"), t!("View")))
                         } else if controller_inventory {
-                            gap18_inventory::action(&key, &label).or_else(|| controller_action_field(&key, &label, &act))
+                            gap18_inventory::action(&key, &label)
+                                .map(|(title,button)|(title,add_button.as_deref().unwrap_or(button)))
+                                .or_else(|| controller_action_field(&key, &label, &act))
                         } else if steam_skin && section == APPEARANCE
                             && super::startup_movie_cards::preview_key(&key) {
                             Some((label.as_str(), t!("Preview")))
@@ -6595,9 +6929,11 @@ mod row_renderer {
                         } else { None };
                         let transport_font = w::font(16.0 * control_scale);
                         let transport_width = transport.map(|caption| q.layout_no_wrap(caption.to_owned(), transport_font.clone(), c).size().x);
-                        let action_field = |rect: Rect| {
-                            let mut field = gap18_inventory_field(rect, control_scale, gap18_unit)?;
-                            if gap18_inventory && icon.is_empty() && transport.is_none() {
+                        let action_field = |rect: Rect,button_min_height:f32| {
+                            let mut field = if add_controller_field {
+                                gap3::gap18_add_inventory_field(rect,control_scale,gap18_unit,button_min_height)?
+                            }else{gap18_inventory_field(rect, control_scale, gap18_unit)?};
+                            if !add_controller_field && gap18_inventory && icon.is_empty() && transport.is_none() {
                                 field.title.min.x = rect.left() + steam_skin_settings::settings_field_inset(rect.width(), control_scale);
                             }
                             let connection = transport_width.map(|width| {
@@ -6610,31 +6946,42 @@ mod row_renderer {
                         if let Some((title, button)) = affordance
                             && let Some((field, connection)) = action_field(Rect::from_min_size(
                                 pos2(x, y), vec2(width, settings_action_card_height(0.0, control_scale)),
-                            ))
+                            ),0.0)
                         {
-                            let mut label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), 2);
+                            let title_rows=if add_controller_field{4}else{2};
+                            let mut label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), title_rows);
                             let connection_height = connection.zip(transport).map_or(0.0, |(rect, caption)| {
                                 layout_wrapped(&q, caption, transport_font.clone(), c, rect.width().max(1.0), 2).size().y
                             });
-                            let h = settings_action_card_height(label_g.size().y.max(connection_height), control_scale);
+                            let button_min_height=if add_controller_field {
+                                let label=layout_wrapped(&q,button,w::font(16.0*control_scale),c,
+                                    (field.button.width()-16.0*control_scale).max(1.0),2);
+                                label.size().y+6.0*control_scale
+                            }else{0.0};
+                            let button_growth=if button_min_height>field.button.height(){button_min_height}else{0.0};
+                            let h = settings_action_card_height(label_g.size().y.max(connection_height).max(button_growth), control_scale);
                             let r = column.next(&mut y, h, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
-                            let field = action_field(shown);
+                            let field = action_field(shown,button_min_height);
                             let primary = field.as_ref().map(|(field, _)| field.button);
                             if let Some((field, connection)) = field {
                                 let title_col = if steam_skin && !danger && hit.focused {
-                                    label_g = layout_wrapped(&q, title, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, field.title.width(), 2);
+                                    label_g = layout_wrapped(&q, title, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, field.title.width(), title_rows);
                                     SpPalette::HIGH_EMPHASIS
                                 } else {
                                     c
                                 };
-                                match action_lead {
-                                    SettingsActionLead::Text(icon) => SettingsPageLayout::paint_settings_action_field(
-                                        &q, field, icon, &label_g, title_col, button, hit.focused, control_scale,
-                                    ),
-                                    lead @ SettingsActionLead::InventoryGamepad => SettingsPageLayout::paint_settings_action_field_with_lead(
-                                        &q, field, lead, &label_g, title_col, button, hit.focused, control_scale,
-                                    ),
+                                if add_controller_field {
+                                    SettingsPageLayout::paint_add_controller_field(&q,field,&label_g,title_col,button,hit.focused,control_scale);
+                                }else{
+                                    match action_lead {
+                                        SettingsActionLead::Text(icon) => SettingsPageLayout::paint_settings_action_field(
+                                            &q, field, icon, &label_g, title_col, button, hit.focused, control_scale,
+                                        ),
+                                        lead @ SettingsActionLead::InventoryGamepad => SettingsPageLayout::paint_settings_action_field_with_lead(
+                                            &q, field, lead, &label_g, title_col, button, hit.focused, control_scale,
+                                        ),
+                                    }
                                 }
                                 if let Some((rect, caption)) = connection.zip(transport) {
                                     let galley = layout_wrapped(&q, caption, transport_font.clone(), title_col, rect.width().max(1.0), 2);
@@ -7020,7 +7367,20 @@ mod categories {
             use recording::{RecordingManager, RecordingMode};
             // Keep the Steam layout, but share the authorization-sensitive
             // mode/status/session rows with the classic settings surface.
-            let (mut base, mode) = Self::scoped_recording_rows(bp, f, ctx);
+            let (mut base, mode, no_session, retained_index) = Self::scoped_recording_rows(bp, f, ctx);
+            let (usage,manager_quiet) = {
+                let mgr = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+                (mgr.recording_usage_snapshot(),mgr.confirmed_off_quiet())
+            };
+            // The exact retained-replay row was added by this same scoped
+            // projection. Any *other* session/status/exception row blocks
+            // consolidation, even when the global preference is Off.
+            let extra_session = base.iter().enumerate().skip(1)
+                .any(|(i,row)|i!=retained_index && super::steam_recording_session_row(row));
+            let quiet = mode==RecordingMode::Off && manager_quiet && no_session && !bp.in_game()
+                && !extra_session && matches!(base.get(retained_index),Some(Row::Info{..}))
+                && base.iter().any(|r|matches!(r,Row::Choice{key,..} if key=="rec-mode"));
+            if quiet { base.remove(retained_index); }
             // Remove only the shared *status* row. Preserve the remaining
             // game/override/review and actual session result readouts.
             let status = if matches!(base.first(), Some(Row::Info { .. })) {
@@ -7029,10 +7389,6 @@ mod categories {
                     _ => unreachable!(),
                 }
             } else { t!("No authorized game recording session").into() };
-            let usage = {
-                let mut mgr = RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
-                mgr.recording_usage_snapshot()
-            };
             ctx.request_repaint_after(Duration::from_secs(1));
             // Status belongs below the mode cards; retain existing actual parameter effects.
             let mode_row = base.iter().position(|r| matches!(r,Row::Choice {key,..} if key=="rec-mode"));
@@ -7056,12 +7412,18 @@ mod categories {
                 Some(Err(reason)) => reason.into(),
                 None => t!("Measuring local recording usage").into(),
             };
-            out.push(info(if mode == RecordingMode::Off { t!("Background recording is off") } else { t!("Recording status") },
-                format!("{status}\n{}",t!("Existing recordings remain on this device."))));
-            out.push(info(t!("Current total usage"), usage_text));
+            if !quiet {
+                out.push(info(if mode == RecordingMode::Off && manager_quiet && no_session {
+                    t!("Background recording is off")
+                } else { t!("Recording status") },
+                    format!("{status}\n{}",t!("Existing recordings remain on this device."))));
+                out.push(info(t!("Current total usage"), usage_text));
+            }
             let visit_key = super::recording_settings_visit_id(ctx);
             let lease = ctx.data(|data| data.get_temp::<super::SettingsRecordingVisit>(visit_key))
                 .map_or_else(super::next_recording_lease, |visit| visit.lease);
+            super::recording_summary::publish(ctx,bp.page_focus_epoch,lease,
+                quiet.then(||super::recording_summary::Usage::from_snapshot(usage)));
             let button = |kind: super::RecordingSettingsButton,label:&str,reason:Option<&str>,action:Act| Row::Button {
                 key: if reason.is_some() {format!("{}.disabled", kind.scoped_key(lease))} else {kind.scoped_key(lease)},
                 icon: icons::CAMERA, label: reason.map_or_else(||label.into(), |why|format!("{label} · {why}")),
@@ -7084,19 +7446,28 @@ mod categories {
                 })));
             }
             #[cfg(not(target_os = "linux"))]
-            out.push(info(t!("Manage recordings"),t!("Unavailable").into()));
+            if quiet {
+                // Keep the informational summary shape on an unavailable
+                // platform without registering any Manage activation.
+                out.push(button(super::RecordingSettingsButton::Manage,t!("Manage recordings"),
+                    Some(t!("Unavailable")),act(|_,_,_|{})));
+            } else {
+                out.push(info(t!("Manage recordings"),t!("Unavailable").into()));
+            }
             let help_id = Id::unique("bp-rec-local-help");
             let show_help = ctx.data(|d| d.get_temp::<bool>(help_id)).unwrap_or(false);
-            out.push(button(super::RecordingSettingsButton::Help,t!("View FAQ"),None,act(move|bp,_,ctx|{
+            let help_title=t!("Learn more about game recording");
+            let help_label=if show_help {
+                format!("{help_title}\n{}",t!("Choose a mode, then authorize recording for the current game. Background recording retains only that game for replay. Open Media to review saved clips."))
+            } else {help_title.to_owned()};
+            // The FAQ remains an independent complete wrapping card with
+            // its own existing button. No fake Guide+A shortcut or external link.
+            out.push(button(super::RecordingSettingsButton::Help,&help_label,None,act(move|bp,_,ctx|{
                 if Self::recording_navigation_current(bp, ctx, lease) {
                     ctx.data_mut(|d| d.insert_temp(help_id,!show_help));
                     ctx.request_repaint();
                 }
             })));
-            if show_help {
-                out.push(info(t!("Learn more about game recording"),
-                    t!("Choose a mode, then authorize recording for the current game. Background recording retains only that game for replay. Open Media to review saved clips.").into()));
-            }
             out
         }
 
@@ -7216,7 +7587,7 @@ mod categories {
             ctx.request_repaint();
         }
 
-        fn scoped_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> (Vec<Row>, recording::RecordingMode) {
+        fn scoped_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> (Vec<Row>, recording::RecordingMode,bool,usize) {
             use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
             use crate::bigpicture::{GameRecordingPolicy, game_recording_policy,
                 recording_controls, recording_identity};
@@ -7243,12 +7614,23 @@ mod categories {
                     retained_target.as_ref(), |scope| manager.scope_capability_readback(scope),
                 ))
             };
+            let no_session = super::recording_summary::no_session(&control,&visit.authority,
+                visit.discard_review.is_some() || visit.consent_started.is_some()
+                || f.app.recording_ui.has_review() || f.app.recording_ui.awaiting_return());
             let status = if control.awaiting_return {
-                t!("Return to the game to start recording")
+                t!("Return to the game to start recording").to_owned()
             } else if control.reviewing {
-                t!("Record only this game, without audio")
+                t!("Record only this game, without audio").to_owned()
+            } else if mode == RecordingMode::Off && !bp.is_steam_skin() {
+                t!("Off").to_owned()
             } else if mode == RecordingMode::Off {
-                t!("Off")
+                // The existing manager provider supplies its real safe status
+                // and save failures. Off preference is not evidence of a
+                // completed stop; never replace a transition with quiet text.
+                match rows.first() {
+                    Some(Row::Info{value,..})=>value.clone(),
+                    _=>t!("Unknown").into(),
+                }
             } else {
                 match &control.state {
                     Some(RecordingState::Recording { .. }) => t!("Recording"),
@@ -7256,10 +7638,10 @@ mod categories {
                     Some(RecordingState::Idle) => t!("Idle"),
                     Some(RecordingState::Unavailable { reason }) => i18n::tr(*reason),
                     None => t!("Recording requires the active game and exclusive output"),
-                }
+                }.to_owned()
             };
             if let Some(row) = rows.first_mut() {
-                *row = Row::Info { label: t!("Game Recording").into(), value: status.into() };
+                *row = Row::Info { label: t!("Game Recording").into(), value: status };
             }
             let modes = super::GLOBAL_RECORDING_MODES;
             for row in &mut rows {
@@ -7318,6 +7700,7 @@ mod categories {
                 // by the existing scoped control.
                 rows.push(Row::Info { label: t!("Game").into(), value: name.into() });
             }
+            let retained_index=rows.len();
             rows.push(retained_replay);
             if let Some(recent) = &control.recent {
                 let value = match recent {
@@ -7370,7 +7753,7 @@ mod categories {
             // it is never an extra confirmation or a delayed action.
             if visit.permits(B::Stop, frame) { add(B::Stop, icons::STOP, false); }
             else if visit.permits(B::RevokeSealed, frame) { add(B::RevokeSealed, icons::STOP, false); }
-            (rows, global_mode)
+            (rows, global_mode,no_session,retained_index)
         }
 
         pub(in crate::bigpicture::settings) fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool) -> Vec<Row> {
@@ -9648,5 +10031,31 @@ mod wave89_settings_parity_tests {
         assert!((layout.list.top() + downloads.top + downloads.height - 998.97).abs() < 0.1);
         assert!(layout.list.top() + cloud.top < layout.list.bottom());
         assert!(layout.list.top() + cloud.top + cloud.height > layout.list.bottom());
+    }
+}
+
+fn nickname_example_geometry(preview: Rect, scale: f32) -> Option<(Rect,Rect)> {
+    if !preview.is_positive() || !scale.is_finite() || scale<=0.0 { return None; }
+    let side=(36.0*scale).min(preview.height()*0.94).min(preview.width()*0.36);
+    let gap=(8.0*scale).min(preview.width()*0.10);
+    if side<=0.0 {return None;}
+    let avatar=Rect::from_min_size(pos2(preview.left(),preview.center().y-side*0.5),vec2(side,side));
+    let text=Rect::from_min_max(pos2(avatar.right()+gap,preview.top()),preview.max);
+    (text.is_positive() && preview.contains_rect(avatar) && preview.contains_rect(text)).then_some((avatar,text))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_nickname_example_stays_below_the_switch_in_narrow_scaled_rows() {
+    for scale in [1.0,1.25,1.42,1.5] {
+        for width in [100.0,240.0,800.0] {
+            let toggle=Rect::from_min_size(pos2(0.0,0.0),vec2(width,44.0*scale));
+            let preview=Rect::from_min_size(pos2(12.0,toggle.bottom()),vec2(width-24.0,44.0*scale));
+            let geom=steam_skin_settings::settings_toggle_geometry(toggle,scale,false);
+            let (avatar,text)=nickname_example_geometry(preview,scale).expect("positive native example");
+            assert!(preview.contains_rect(avatar) && preview.contains_rect(text));
+            assert!(avatar.right()<text.left() && avatar.top()>=geom.track.bottom());
+            assert!(text.top()>=geom.track.bottom());
+        }
     }
 }

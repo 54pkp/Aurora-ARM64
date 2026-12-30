@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::bigpicture::steam_skin::{SpPalette, SpTypography};
+#[path = "keyboard_layout_picker.rs"]
+pub(super) mod keyboard_layout_picker;
 
 #[cfg(test)]
 pub(super) use crate::bigpicture::steam_skin_switch::ACTIVE_SKIN_CTX_KEY;
@@ -1139,6 +1141,7 @@ pub(super) fn picker_pointer_active(ui: &Ui) -> bool {
 #[derive(Default)]
 pub(super) struct ListedDropdown {
     pub(super) opened: Option<(ListedChoiceOrigin, u64)>,
+    keyboard_layout: Option<keyboard_layout_picker::LayoutDraft>,
     pub(super) fresh: Option<(u64, StepAct)>,
     pub(super) context: Option<egui::Context>,
     pub(super) closed_frame: Option<u64>,
@@ -1187,7 +1190,7 @@ fn game_cap_visible_indices(origin:&ListedChoiceOrigin, expanded:bool) -> Option
 }
 
 impl ListedDropdown {
-    pub(super) fn is_open(&self) -> bool { self.opened.is_some() || self.mode_preview.as_ref().is_some_and(|p| !p.detached) }
+    pub(super) fn is_open(&self) -> bool { self.keyboard_layout.is_some() || self.opened.is_some() || self.mode_preview.as_ref().is_some_and(|p| !p.detached) }
 
     pub(super) fn closed_this_frame(&self, ctx: &egui::Context) -> bool {
         self.closed_frame == Some(ctx.cumulative_frame_nr())
@@ -1226,7 +1229,9 @@ impl ListedDropdown {
     }
 
     pub(super) fn close(&mut self, ctx: &egui::Context) -> Option<(usize, Id)> {
-        let (origin, _) = self.opened.take()?;
+        let (section, row) = if self.keyboard_layout.take().is_some() {
+            (KEYBOARD, Id::unique(("bp-set-row", KEYBOARD, keyboard_layout_picker::EDIT_KEY)))
+        } else { let (origin, _) = self.opened.take()?; (origin.section, origin.row) };
         self.context = None;
         self.fresh = None;
         self.resolution_more=false;
@@ -1236,7 +1241,7 @@ impl ListedDropdown {
         self.geometry = SettingsPickerGeometry::default();
         self.closed_frame = Some(ctx.cumulative_frame_nr());
         ctx.request_repaint();
-        Some((origin.section, origin.row))
+        Some((section, row))
     }
 
     // More is an explicit child opened from the compact list, not a saved
@@ -1439,6 +1444,11 @@ pub(super) fn consume_listed_back(bp: &mut BigPicture) -> bool {
     if let Some(preview)=bp.settings.listed_dropdown.mode_preview.as_mut().filter(|p|!p.detached) {
         preview.request_cancel(&dock_profile::mode_snapshot(),std::time::Instant::now());
         ctx.request_repaint(); return true;
+    }
+    if let Some(draft) = bp.settings.listed_dropdown.keyboard_layout.as_mut() {
+        draft.request_back(ctx.cumulative_frame_nr());
+        ctx.request_repaint();
+        return true;
     }
     if bp.settings.listed_dropdown.back_from_resolution_more(&ctx) {
         return true;
@@ -2721,6 +2731,7 @@ fn w52_closed_selector_values_use_settings_text_scale_and_keep_the_caret_clear()
     }
 }
 
+pub(super) fn layout_checklist_visible(bp: &BigPicture) -> bool { listed_dropdown_root(bp) && bp.settings.listed_dropdown.keyboard_layout.is_some() }
 pub(super) fn settings_dropdown_open(bp: &BigPicture) -> bool {
     bp.settings.osk_position_dropdown.is_open()
         || bp.settings.osk_theme_dropdown.is_open() || bp.settings.listed_dropdown.is_open()
@@ -2807,6 +2818,20 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
         bp.settings.listed_dropdown=ListedDropdown::default();
         bp.settings.listed_dropdown.mode_preview=preview;
         return SettingsDropdownFrame::default();
+    }
+    if let Some(draft) = bp.settings.listed_dropdown.keyboard_layout.as_ref() {
+        let live = listed_dropdown_root(bp) && focused && draft.visit_matches(bp, ctx);
+        if !live {
+            if let Some((section,row)) = bp.settings.listed_dropdown.close(ctx) {
+                restore_listed_choice(bp,section,row);
+            }
+            presses.clear();
+            return SettingsDropdownFrame { blocks_background: true, ..Default::default() };
+        }
+        let frame = keyboard_layout_picker::capture(
+            bp.settings.listed_dropdown.keyboard_layout.as_mut().expect("live checklist"),ctx,presses);
+        presses.clear();
+        return frame;
     }
     let mut frame = SettingsDropdownFrame { blocks_background: true, ..SettingsDropdownFrame::default() };
     let is_theme = bp.settings.osk_theme_dropdown.is_open();
@@ -2922,6 +2947,11 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
         && bp.settings.listed_dropdown.mode_preview.as_ref().is_some_and(|p|!p.detached) {
         draw_cancel_footer(bp);
         draw_mode_preview(bp,ui,screen,f.s,input);
+        return true;
+    }
+    if listed_dropdown_root(bp) && bp.settings.listed_dropdown.keyboard_layout.is_some() {
+        if keyboard_layout_picker::current_valid(bp,ui,f) { draw_cancel_footer(bp); }
+        keyboard_layout_picker::draw(bp,ui,f,screen,input);
         return true;
     }
     if listed_dropdown_root(bp) && bp.settings.listed_dropdown.is_open() {
@@ -3156,7 +3186,9 @@ fn recording_radio_text(
             t!("Record in background"),
             t!("Records only the game you authorize, not the desktop."),
             super::recording_property_input::recording_property_replay_retention(mode, saved_minutes)
-                .map(|min| t!("For the next authorization, retain up to {min} minutes for replay.", min = min)),
+                .map(|min| format!("{}\n{}",
+                    t!("For the next authorization, retain up to {min} minutes for replay.", min = min),
+                    t!("A saved replay clip contains up to 30 seconds of available footage."))),
         ),
         Manual => (
             t!("Record manually"),
@@ -3166,18 +3198,72 @@ fn recording_radio_text(
     }
 }
 
+// This describes a conditional control, not current readiness or a capture grant.
+fn recording_radio_manual_hint(mode: recording::RecordingMode, native_drm: bool) -> Option<&'static str> {
+    (native_drm && mode == recording::RecordingMode::Manual).then(||
+        t!("First allow this video segment in Quick Access. Return to the game within 20 seconds and press Guide + View to start. Once recording is active, press again to stop and save."))
+}
+
+struct RecordingManualHint {
+    keys: [Rect; 2],
+    plus: Rect,
+    action: std::sync::Arc<egui::Galley>,
+    action_at: egui::Pos2,
+    height: f32,
+}
+
+// One measured, non-interactive chord. Keep the two badges together even
+// when localized instructions must wrap below them in a narrow card.
+fn layout_recording_manual_hint(painter: &egui::Painter, action: &str,
+    font: &egui::FontId, room: f32, unit: f32) -> RecordingManualHint
+{
+    let h = (22.0 * unit).min(room / 3.43);
+    let gap = 0.30 * h;
+    let first = Rect::from_min_size(pos2(0.0, 0.0), vec2(h, h));
+    let plus = Rect::from_min_size(pos2(first.right() + gap, 0.0), vec2(0.48*h, h));
+    let last = Rect::from_min_size(pos2(plus.right() + gap, 0.0), vec2(1.35*h, h));
+    let action_gap = 8.0 * unit;
+    let inline = room - last.right() - action_gap >= 140.0 * unit;
+    let action_x = if inline { last.right() + action_gap } else { 0.0 };
+    let action = layout_wrapped(painter, action, font.clone(), SpPalette::GREYNEUTRAL_12,
+        (room-action_x).max(1.0), usize::MAX);
+    let action_y = if inline { (h-action.size().y).max(0.0)*0.5 } else { h+5.0*unit };
+    let height = h.max(action_y + action.size().y);
+    RecordingManualHint { keys: [first,last], plus, action, action_at: pos2(action_x, action_y), height }
+}
+
+fn paint_recording_manual_hint(p: &egui::Painter, origin: egui::Pos2,
+    text: &RecordingManualHint, unit: f32)
+{
+    use crate::bigpicture::steam_ui::glyphs::{GlyphStyle, SteamGlyph, paint_glyph};
+    let offset = origin.to_vec2();
+    for (rect,glyph) in text.keys.into_iter().zip([SteamGlyph::XboxGuide,SteamGlyph::View]) {
+        paint_glyph(p, rect.translate(offset), glyph, paint::GlyphFamily::Xbox, GlyphStyle::FooterLight, unit);
+    }
+    let plus = text.plus.translate(offset);
+    let c = plus.center();
+    let d = plus.width()*0.35;
+    let stroke = egui::Stroke::new(plus.width()*0.14, SpPalette::HIGH_EMPHASIS);
+    p.line_segment([c-vec2(d,0.0),c+vec2(d,0.0)],stroke);
+    p.line_segment([c-vec2(0.0,d),c+vec2(0.0,d)],stroke);
+    p.galley(origin + text.action_at.to_vec2(), text.action.clone(), SpPalette::GREYNEUTRAL_12);
+}
+
 struct RecordingRadioLayout {
     title: std::sync::Arc<egui::Galley>,
     description: std::sync::Arc<egui::Galley>,
     retention: Option<std::sync::Arc<egui::Galley>>,
+    manual_hint: Option<RecordingManualHint>,
     description_top: f32,
     retention_top: f32,
+    manual_hint_top: f32,
     height: f32,
 }
 
 fn layout_recording_radio_text(
     painter: &egui::Painter,
     (title, description, retention): (&str, &str, Option<&str>),
+    manual_action: Option<&str>,
     (title_font, note_font): (&egui::FontId, &egui::FontId),
     width: f32,
     unit: f32,
@@ -3195,8 +3281,13 @@ fn layout_recording_radio_text(
     let retention_top = description_bottom + 8.0 * unit;
     let text_bottom = retention.as_ref().map_or(description_bottom,
         |galley| retention_top + galley.size().y);
+    let manual_hint_top = text_bottom + 8.0 * unit;
+    let manual_hint = manual_action.map(|action|
+        layout_recording_manual_hint(painter, action, note_font, room, unit));
+    let text_bottom = manual_hint.as_ref().map_or(text_bottom, |hint| manual_hint_top + hint.height);
     let height = (text_bottom + inset).max(paint::MIN_HIT_TARGET_PX);
-    RecordingRadioLayout { title, description, retention, description_top, retention_top, height }
+    RecordingRadioLayout { title, description, retention, manual_hint, description_top, retention_top,
+        manual_hint_top, height }
 }
 
 // Only an oversized recording card uses this bounded header target: the
@@ -3219,7 +3310,9 @@ fn w52_recording_radios_keep_the_retention_preference_separate_and_wrapped() {
         for (mode, _) in recording_radio_indices() {
             let (_, description, retention) = recording_radio_text(mode, raw);
             let expectation = (mode == Background).then(||
-                t!("For the next authorization, retain up to {min} minutes for replay.", min = stored));
+                format!("{}\n{}",
+                    t!("For the next authorization, retain up to {min} minutes for replay.", min = stored),
+                    t!("A saved replay clip contains up to 30 seconds of available footage.")));
             assert_eq!(retention, expectation);
             assert_eq!(description, match mode {
                 Off => t!("Game recording is disabled for all games."),
@@ -3239,7 +3332,7 @@ fn w52_recording_radios_keep_the_retention_preference_separate_and_wrapped() {
             let title_font = egui::FontId::proportional(18.0 * unit);
             let note_font = egui::FontId::proportional(16.0 * unit);
             let card = layout_recording_radio_text(ui.painter(),
-                (title, description, Some(retention)), (&title_font, &note_font), width, unit);
+                (title, description, Some(retention)), None, (&title_font, &note_font), width, unit);
             let retained = card.retention.as_ref().expect("separate retention paragraph");
             assert_eq!(card.title.job.text, title);
             assert_eq!(card.description.job.text, description);
@@ -3255,6 +3348,76 @@ fn w52_recording_radios_keep_the_retention_preference_separate_and_wrapped() {
     });
     // Geometry-only fixture: there is no GPU texture consumer.
     out.textures_delta.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn w52_recording_manual_chord_is_native_only_and_wraps_in_one_card() {
+    use recording::RecordingMode::*;
+    assert!(recording_radio_manual_hint(Manual, false).is_none());
+    assert!(recording_radio_manual_hint(Off, true).is_none());
+    assert!(recording_radio_manual_hint(Background, true).is_none());
+    let action = recording_radio_manual_hint(Manual, true).unwrap();
+    assert_eq!(action, t!("First allow this video segment in Quick Access. Return to the game within 20 seconds and press Guide + View to start. Once recording is active, press again to stop and save."));
+    let (_, description, retention) = recording_radio_text(Manual, 45);
+    assert_eq!(description, t!("Start and stop recording the authorized game yourself. Saved clips stay on this device."));
+    assert!(retention.is_none());
+    let ctx = egui::Context::default();
+    let long = "Die Aufnahme dieses Abschnitts erst im Schnellzugriff ausdrücklich erlauben. Innerhalb von 20 Sekunden zum Spiel zurückkehren und Guide + View drücken; nach dem aktiven Beginn erneut drücken, um zu stoppen und zu speichern.";
+    for unit in [1.0,1.25,1.42,1.5] {
+        for width in [175.0,340.0,900.0] {
+            let mut layouts = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let fonts = (&egui::FontId::proportional(18.0*unit), &egui::FontId::proportional(16.0*unit));
+                let fields = ("Manual recording with a localized long title", description, None);
+                let plain = layout_recording_radio_text(ui.painter(),fields,None,fonts,width,unit);
+                let manual = layout_recording_radio_text(ui.painter(),fields,Some(long),fonts,width,unit);
+                if let Some(hint) = &manual.manual_hint {
+                    paint_recording_manual_hint(ui.painter(),pos2(52.0*unit,manual.manual_hint_top),hint,unit);
+                }
+                layouts = Some((plain,manual));
+            });
+            out.textures_delta.clear();
+            let (plain,manual) = layouts.unwrap();
+            let hint = manual.manual_hint.as_ref().unwrap();
+            let room = width-66.0*unit;
+            let [first,last] = hint.keys;
+            assert!(first.is_positive() && last.is_positive() && hint.plus.is_positive());
+            assert!(first.right() < hint.plus.left() && hint.plus.right() < last.left());
+            assert!(last.right() <= room+0.01);
+            assert_eq!(hint.action.job.text,long);
+            assert!(hint.action_at.x+hint.action.size().x <= room+1.0);
+            assert!(hint.action_at.x >= last.right() || hint.action_at.y >= last.bottom());
+            assert!(manual.manual_hint_top > manual.description_top+manual.description.size().y);
+            assert!(manual.height >= manual.manual_hint_top+hint.height+14.0*unit-0.01);
+            assert!(manual.height > plain.height && plain.manual_hint.is_none());
+            assert_eq!(manual.description.job.text,plain.description.job.text);
+            if width==175.0 { assert!(hint.action_at.y > 0.0 && hint.action.rows.len()>1); }
+            if width==900.0 { assert!(hint.action_at.x>last.right()); }
+            // Real vector glyph paint, not emoji or a fake second button.
+            let offset=vec2(52.0*unit,manual.manual_hint_top);
+            assert!(out.shapes.iter().any(|s|matches!(&s.shape,
+                egui::Shape::Circle(c) if c.center==first.translate(offset).center())));
+            assert!(out.shapes.iter().any(|s|matches!(&s.shape,
+                egui::Shape::Rect(r) if r.rect==last.translate(offset))));
+            assert!(out.shapes.iter().any(|s|matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.job.text==long)));
+            // The original oversized policy still targets the actual first line,
+            // never the decorative chord. A short card keeps its whole surface.
+            let card=Rect::from_min_size(pos2(0.,0.),vec2(width,manual.height));
+            let small_clip=Rect::from_min_size(pos2(0.,0.),vec2(width,90.));
+            if card.height()>small_clip.height() {
+                let height=manual.title.rows.first().map_or(0.,|row|row.size.y.max(row.visuals.mesh_bounds.bottom()));
+                let header=recording_radio_header_target(card,small_clip,unit,height);
+                assert_eq!(w21_body_target(card,Some(header),small_clip),Some(header));
+                assert!(header.bottom()<=manual.manual_hint_top);
+                assert!(!w21_body_visible(card.translate(vec2(0.,-header.top()-1.)),
+                    Some(header.translate(vec2(0.,-header.top()-1.))),small_clip));
+            }
+            let full_clip=card.expand(1.);
+            assert_eq!(w21_body_target(card,None,full_clip),Some(card));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3779,7 +3942,7 @@ mod w21_settings_body_tests {
                         ("An unusually long localized recording title",
                          "An extended description with multiple lines for the background recording mode.",
                          Some("An extended retention note whose extra height must not turn the text into a tiny radio-only target.")),
-                        (&egui::FontId::proportional(18.*scale), &egui::FontId::proportional(16.*scale)),
+                        None, (&egui::FontId::proportional(18.*scale), &egui::FontId::proportional(16.*scale)),
                         width, scale);
                     let card = r(0., 0., width, card_text.height);
                     let first = card_text.title.rows.first().map_or(0.0,
@@ -3831,16 +3994,28 @@ mod w21_settings_body_tests {
     #[test]
     fn w52_recording_header_old_scroll_release_cannot_activate_and_fresh_tap_can() {
         let clip = r(0., 0., 240., 150.);
-        let first = r(0., 25., 240., 350.);
+        let ctx = egui::Context::default();
+        let mut geometry = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let (title,description,retention)=recording_radio_text(recording::RecordingMode::Manual,45);
+            let card=layout_recording_radio_text(ui.painter(),(title,description,retention.as_deref()),
+                recording_radio_manual_hint(recording::RecordingMode::Manual,true),
+                (&egui::FontId::proportional(18.*1.25),&egui::FontId::proportional(16.*1.25)),240.,1.25);
+            geometry=Some((card.height,card.title.rows.first().map_or(0.,
+                |row|row.size.y.max(row.visuals.mesh_bounds.bottom()))));
+        });
+        out.textures_delta.clear();
+        let (height,first_line)=geometry.unwrap();
+        assert!(height>clip.height(), "actual manual card needs header reveal");
+        let first = r(0., 25., 240., height);
         let second = first.translate(vec2(0., 8.));
-        let header_a = recording_radio_header_target(first, clip, 1.25, 23.);
-        let header_b = recording_radio_header_target(second, clip, 1.25, 23.);
+        let header_a = recording_radio_header_target(first, clip, 1.25, first_line);
+        let header_b = recording_radio_header_target(second, clip, 1.25, first_line);
         let pos = header_a.intersect(header_b).center();
         assert!(header_a.contains(pos) && header_b.contains(pos) && header_a != header_b);
         let button = |pressed| egui::Event::PointerButton {
             pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
         };
-        let ctx = egui::Context::default();
         let id = Id::new("overheight-radio-title");
         let mut focus = Focus::default();
         let mut observed = Vec::new();
@@ -4311,12 +4486,18 @@ pub(super) fn draw_choice(
         y += heading.size().y + 6.0*u;
         let buffer = recording::RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().buffer_minutes;
         let mut chosen = None;
+        // Exactly the platform/session of request_qam_manual_key; this is
+        // conditional guidance only, not proof that a particular game is ready.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let native_drm = crate::odin_session::is_drm_session();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let native_drm = false;
         for (mode, index) in recording_radio_indices() {
             let (token, _) = &options.entries[index];
             let selected = options.selected == Some(index);
             let (title, description, retention) = recording_radio_text(mode, buffer);
             let text = layout_recording_radio_text(q, (title, description, retention.as_deref()),
-                (field_label_font, field_note_font), width, u);
+                recording_radio_manual_hint(mode,native_drm), (field_label_font, field_note_font), width, u);
             let inset = 14.0*u;
             let rect = Rect::from_min_size(pos2(x,y), vec2(width,text.height));
             let choice_key = format!("rec-mode-option-{token}");
@@ -4336,6 +4517,9 @@ pub(super) fn draw_choice(
             p.galley(pos2(tx, shown.top()+text.description_top), text.description, SpPalette::GREYNEUTRAL_12);
             if let Some(retention) = text.retention {
                 p.galley(pos2(tx, shown.top()+text.retention_top), retention, SpPalette::GREYNEUTRAL_12);
+            }
+            if let Some(hint) = text.manual_hint.as_ref() {
+                paint_recording_manual_hint(&p, pos2(tx,shown.top()+text.manual_hint_top), hint, u);
             }
             if hit.focused { bp.focus.ring_around_clipped(shown, 2.0*u, row_clip); }
             paint::qa_record_control(&p, shown.intersect(row_clip), title);
@@ -4518,7 +4702,8 @@ pub(super) fn draw_choice(
     let audio_full = (audio_route && note.is_empty()).then(||
         step.menu.as_ref().and_then(|menu| menu.selected
             .and_then(|index|menu.entries.get(index))).map(|(_,label)|label.clone())).flatten();
-    let unavailable_appearance_filter = section == ACCESSIBILITY && key == "disp-acc-colorblind"
+    let unavailable_appearance_filter = ((section == ACCESSIBILITY && key == "disp-acc-colorblind")
+        || (section==APPEARANCE&&key.ends_with("-saver-shots")))
         && at_start && at_end && step.menu.is_none();
     let dropdown = position_row || theme_row || listed_row || unavailable_mode || unavailable_appearance_filter || blocked_download_region;
     let launcher_theme_row = theme_row && steam_launcher;

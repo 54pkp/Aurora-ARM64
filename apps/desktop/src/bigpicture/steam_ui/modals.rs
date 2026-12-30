@@ -447,6 +447,7 @@ fn draw_context_menu_modal(
     rows: &[PowerModalRowSpec],
     default_id: Id,
     launcher_scale: Option<f32>,
+    launcher_root: Option<PowerRootGeometry>,
     system_review: bool,
 ) -> (Option<PowerModalItemAction>, bool) {
     let page_scale = primitives::sanitize_scale(scale);
@@ -470,10 +471,13 @@ fn draw_context_menu_modal(
         focus.take_press();
         return (None, false);
     }
+    let header_h = launcher_root.map_or_else(|| super::chrome::header_height(screen, page_scale),
+        |root| root.header_h);
     let flat_bounds = Rect::from_min_max(
-        pos2(screen.left(), screen.top() + super::chrome::header_height(screen, page_scale)), screen.max,
+        pos2(screen.left(), screen.top() + header_h), screen.max,
     ).intersect(layout_bounds);
-    let external_title = launcher_scale.is_some() && layout_bounds.height() >= 152.0 * page_scale
+    let external_title = launcher_scale.is_some()
+        && layout_bounds.height() >= 152.0 * launcher_root.map_or(page_scale, |root| root.scale)
         && flat_bounds.is_positive();
     // The launcher Power card uses the normal picture scale and stays below
     // Home's chrome. QA44 D01 measures the scrim and card viewport separately.
@@ -634,6 +638,34 @@ fn launcher_power_picture_scale(picture_scale: f32, in_game: bool) -> Option<f32
     (!in_game).then(|| primitives::sanitize_scale(picture_scale))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PowerRootGeometry {
+    scale: f32,
+    header_h: f32,
+}
+
+/// The caller supplies the known committed mode and actual reserved body.
+/// The ROOT scale getter itself is same-pass, ROOT-only, standard-text and
+/// absent for high contrast/in-game. Do not infer Auto from its numeric value.
+pub(crate) fn launcher_power_root_geometry(
+    ui: &Ui, drawer: Rect, body: Rect, auto: bool, standard_launcher: bool,
+) -> Option<PowerRootGeometry> {
+    let ctx = ui.ctx();
+    let full = ctx.content_rect();
+    let root = super::detail_body_paint::standard_auto_root_scale(
+        full, drawer, ctx.pixels_per_point(), standard_launcher, auto,
+        super::chrome::root_launcher_geometry_scale(ctx),
+    )?;
+    // The drawer starts at the full root top, and the body has already
+    // excluded ROOT chrome; never apply a translated or compact body's offset.
+    super::detail_body_paint::standard_auto_root_scale(
+        full, body, ctx.pixels_per_point(), standard_launcher, auto, Some(root),
+    )?;
+    if ((drawer.top() - full.top()) * ctx.pixels_per_point()).abs() > 1.0 { return None; }
+    let header_h = super::detail_body_paint::reserved_root_top(full, body, Some(root))?;
+    (header_h > 0.0 && header_h < drawer.height()).then_some(PowerRootGeometry { scale: root, header_h })
+}
+
 /// Render the centered SteamOS `Power` modal (`BasicContextMenuModal`).
 /// Returns `(Option<PowerModalItemAction>, dismissed_outside)`. Default
 /// focus is Sleep if available, otherwise Cancel (Return to game in a game).
@@ -667,11 +699,25 @@ pub(crate) fn draw_power_modal_for_client(
     model: &PowerModalModel,
     client_ready: [bool; 2],
 ) -> (Option<PowerModalItemAction>, bool) {
+    draw_power_modal_for_client_root(ui, focus, scroll, screen, page_scale, picture_scale,
+        extent, stick_delta, active, model, client_ready, None)
+}
+
+/// Native Power adapter; old callers and fixtures retain their fallback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_power_modal_for_client_root(
+    ui: &mut Ui, focus: &mut Focus, scroll: &mut Scroller, screen: Rect,
+    page_scale: f32, picture_scale: f32, extent: f32, stick_delta: f32,
+    active: bool, model: &PowerModalModel, client_ready: [bool; 2],
+    root: Option<PowerRootGeometry>,
+) -> (Option<PowerModalItemAction>, bool) {
+    let root = root.filter(|_| !model.in_game);
     let rows = power_rows_for_client(model, client_ready);
     let default = if focus.current.is_none() { model.entry_focus() }
         else if model.in_game { menu_id("leave") }
         else { menu_id("power-cancel") };
-    let launcher_scale = launcher_power_picture_scale(picture_scale, model.in_game);
+    let launcher_scale = root.map(|root| root.scale)
+        .or_else(|| launcher_power_picture_scale(picture_scale, model.in_game));
     let (action, dismissed) = draw_context_menu_modal(
         ui,
         focus,
@@ -686,6 +732,7 @@ pub(crate) fn draw_power_modal_for_client(
         &rows,
         default,
         launcher_scale,
+        root,
         false,
     );
     // Preserve the explicit navigation action separately from the scrim.
@@ -752,6 +799,7 @@ pub(crate) fn draw_system_power_modal(
         &model.notes,
         &rows,
         default_id,
+        None,
         None,
         true,
     )
@@ -5283,6 +5331,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_power_auto_root_actual_row_uses_142_and_same_top_without_action() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let drawer=Rect::from_min_max(screen.min,pos2(1920.0,1021.0));
+        let body=Rect::from_min_max(pos2(0.0,56.8),drawer.max);
+        let model=PowerModalModel {
+            in_game:false,power_supported:true,sleep_available:true,shutdown_available:true,
+            restart_available:true,show_exit_big_picture:false,show_unavailable_client_lifecycle:false,
+            desktop_switch_available:true,status_notes:Vec::new(),
+        };
+        let mut focus=Focus::default();
+        let mut scroll=Scroller::default();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            super::super::chrome::publish_root_launcher_geometry(ui.ctx(),screen,
+                Some(ViewScalePreference::Auto{restore:1.3}),1.38);
+            let root=launcher_power_root_geometry(ui,drawer,body,true,true).unwrap();
+            assert!((root.scale-1.42).abs()<0.001 && (root.header_h-56.8).abs()<0.01);
+            assert!(launcher_power_root_geometry(ui,drawer,body,false,true).is_none());
+            assert!(launcher_power_root_geometry(ui,drawer,body,true,false).is_none());
+            focus.current=Some(power_row_id(PowerAction::Sleep));
+            focus.begin(ui,None,false);
+            assert_eq!(draw_power_modal_for_client_root(ui,&mut focus,&mut scroll,drawer,
+                1.15,1.38,1.0,0.0,true,&model,[false;2],Some(root)),(None,false));
+            let row=ui.ctx().read_response(power_row_id(PowerAction::Sleep)).expect("native sleep").interact_rect;
+            assert!((row.width()-397.6).abs()<0.5 && (row.height()-68.16).abs()<0.5);
+            assert!(row.top()>=body.top() && !row.contains(row.right_center()+vec2(1.0,0.0)));
+        });
+        out.textures_delta.clear();
+        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            assert!(launcher_power_root_geometry(ui,drawer,body,true,true).is_none());
+        }).textures_delta.clear();
     }
 
     #[test]

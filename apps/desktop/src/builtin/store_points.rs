@@ -166,7 +166,7 @@ fn native_preview_key()->egui::Id {egui::Id::new("w49-points-native-preview")}
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct NativeThemeEntry {
     scope: NativeScope,
-    connection: u64,
+    connection_floor: u64,
     shelf: Shelf,
     frame: u64,
 }
@@ -184,7 +184,7 @@ fn advance_theme_entry(
 }
 
 fn take_theme_entry(
-    ctx: &egui::Context, native: NativeFrame, connection: Option<u64>, online: bool,
+    ctx: &egui::Context, native: NativeFrame, session: Option<(model::SteamId, u64, u64)>,
 ) -> Option<Shelf> {
     let id = theme_entry_key(native.scope.viewport);
     let entry = ctx.data_mut(|d| {
@@ -192,9 +192,10 @@ fn take_theme_entry(
         d.remove::<NativeThemeEntry>(id);
         entry
     })?;
-    (online && native.active && !native.restricted && !native.back
+    (native.active && !native.restricted && !native.back
         && entry.scope == native.scope && entry.frame == native.frame
-        && connection == Some(entry.connection)).then_some(entry.shelf)
+        && session == Some((entry.scope.owner, entry.scope.login, entry.connection_floor)))
+        .then_some(entry.shelf)
 }
 
 fn native_frame(ctx:&egui::Context)->Option<NativeFrame>{
@@ -431,12 +432,25 @@ impl Store {
         });
     }
 
+    /// Shared admission for the settings-origin ticket and its actual shelf
+    /// paint. LoggedIn clears the pre-auth attempt; the floor is only an
+    /// identity discriminator, never proof of authentication by itself.
+    pub(crate) fn native_theme_points_session(state: &client::State)
+        -> Option<(model::SteamId, u64, u64)>
+    {
+        let owner = crate::offline_ui::session_owner(state)?;
+        let login = state.launch_epoch;
+        (state.online() && state.connection_attempt.is_none() && login != 0
+            && state.catalog_license_epoch == login)
+            .then_some((owner, login, state.connection_attempt_floor))
+    }
+
     /// Call only after the original Settings row successfully opens the
     /// exact existing native Points route through BigPicture::open.
     pub(crate) fn route_native_theme_points_entry(ctx: &egui::Context, owner: model::SteamId,
-        login: u64, connection: u64, visit: u64, startup_movie: bool)
+        login: u64, connection_floor: u64, visit: u64, startup_movie: bool)
     {
-        if owner == 0 || login == 0 || connection == 0 || visit == 0
+        if owner == 0 || login == 0 || visit == 0
             || ctx.viewport_id() != egui::ViewportId::ROOT
             || ctx.current_pass_index() != 0 || ctx.will_discard()
         { return; }
@@ -446,7 +460,7 @@ impl Store {
         let frame = ctx.cumulative_frame_nr();
         let shelf = Shelf::Kind(if startup_movie { class::STARTUP_MOVIE } else { class::KEYBOARD });
         let id = theme_entry_key(scope.viewport);
-        ctx.data_mut(|d| d.insert_temp(id, NativeThemeEntry { scope, connection, shelf, frame }));
+        ctx.data_mut(|d| d.insert_temp(id, NativeThemeEntry { scope, connection_floor, shelf, frame }));
     }
 
     pub(crate) fn native_points_present(ctx:&egui::Context)->bool{native_frame(ctx).is_some()}
@@ -469,19 +483,34 @@ impl Store {
         if native.is_some_and(|n|!n.active){self.points.retire_view();return;}
         let owner=ctx.state.steam_id;let login=ctx.state.launch_epoch;
         let connection=ctx.state.connection_attempt;
+        let session=Self::native_theme_points_session(ctx.state);
+        let theme_visit=native.and_then(|n|session
+            .filter(|&(owner,login,_)|n.scope.owner==owner && n.scope.login==login)
+            .map(|(_,_,floor)|(n.scope,floor)));
+        let id=theme_entry_key(vp);
+        let pending_theme=ui.ctx().data(|d|d.get_temp::<NativeThemeEntry>(id)).is_some();
         if native.is_some_and(|n|n.scope.owner!=owner||n.scope.login!=login
             || owner == 0 || login == 0 || !ctx.state.online() || ctx.state.account == "demo")
+            || (native.is_some() && (pending_theme || self.points.theme_visit.is_some()) && theme_visit.is_none())
         {
-            let id = theme_entry_key(vp);
             ui.ctx().data_mut(|d| d.remove::<NativeThemeEntry>(id));
             self.points.retire_context(true);return;
         }
-        let entry = if active { native.and_then(|n| take_theme_entry(ui.ctx(), n, connection, ctx.state.online())) }
+        let entry = if active { native.and_then(|n| take_theme_entry(ui.ctx(),n,session)) }
             else { None };
+        // A rejected settings ticket cannot issue a catalog request in its
+        // stale category, nor silently substitute a Featured fetch that frame.
+        if active && native.is_some() && pending_theme && entry.is_none() {
+            self.points.retire_context(true);return;
+        }
         let selected_entry = if active {
-            self.points.choose_theme_entry(native.and_then(|n|
-                connection.filter(|c| *c != 0).map(|c| (n.scope, c))), entry)
+            self.points.choose_theme_entry(theme_visit,entry)
         } else { false };
+        // Keep ordinary Points reads on their existing connection model.
+        // A retained settings shelf is explicitly keyed to the admitted floor
+        // (including zero), so old async pages cannot reappear in its new lease.
+        let catalog_connection=self.points.theme_visit
+            .filter(|visit|Some(*visit)==theme_visit).map(|(_,floor)|floor).or(connection);
         let native = if selected_entry {
             native.map(|n| NativeFrame { dir:None, confirm:false, back:false, ..n })
         } else { native };
@@ -498,7 +527,7 @@ impl Store {
                 Shelf::YourGames=>canonical_apps(self.owned.iter().copied().collect()),
                 _=>Vec::new(),
             };
-            CatalogKey{shelf,apps,owner,login,connection,country:self.locale.0.clone(),language:self.locale.1.clone(),online:ctx.state.online(),native_visit:native.map(|n|n.scope.visit)}
+            CatalogKey{shelf,apps,owner,login,connection:catalog_connection,country:self.locale.0.clone(),language:self.locale.1.clone(),online:ctx.state.online(),native_visit:native.map(|n|n.scope.visit)}
         };
         let key=catalog_key(self.points.shelf);
         let empty=matches!(key.shelf,Shelf::Game(0))||key.shelf==Shelf::YourGames&&key.apps.is_empty();
@@ -791,30 +820,44 @@ mod tests {
         assert_ne!(points.generation,generation);
     }
 
+    fn theme_session_fixture(owner:model::SteamId,epoch:u64,floor:u64)->client::State {
+        let mut state=client::State::default();
+        if floor==0 { state.apply(&client::Event::Connecting); }
+        else { state.apply(&client::Event::ConnectingScoped{attempt:floor}); }
+        state.apply(&client::Event::LoggedIn{steam_id:owner,account:"fixture".into()});
+        assert_eq!(state.connection_attempt,None);
+        state.apply(&client::Event::LaunchEpoch{owner,epoch});
+        state.apply(&client::Event::Link(client::Link::Online));
+        assert_eq!(Store::native_theme_points_session(&state),Some((owner,epoch,floor)));
+        state
+    }
+
     #[test]
     fn w52_theme_entry_exact_scope_connection_and_one_shot_shelf() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0,480.0));
         let mut points = Points::default();
+        let legacy=theme_session_fixture(7,9,0);
+        let scoped=theme_session_fixture(7,9,13);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
             let ctx=ui.ctx();
-            Store::route_native_theme_points_entry(ctx,7,9,13,11,false);
+            Store::route_native_theme_points_entry(ctx,7,9,0,11,false);
             let native=native_frame(ctx).unwrap();
             assert!(!native.confirm && native.dir.is_none());
-            let entry=take_theme_entry(ctx,native,Some(13),true);
+            let entry=take_theme_entry(ctx,native,Store::native_theme_points_session(&legacy));
             assert_eq!(entry,Some(Shelf::Kind(class::KEYBOARD)));
-            assert!(points.choose_theme_entry(Some((native.scope,13)),entry));
+            assert!(points.choose_theme_entry(Some((native.scope,0)),entry));
             assert_eq!(points.shelf,Shelf::Kind(class::KEYBOARD));
-            assert_eq!(take_theme_entry(ctx,native,Some(13),true),None);
+            assert_eq!(take_theme_entry(ctx,native,Store::native_theme_points_session(&legacy)),None);
             points.shelf=Shelf::Kind(class::AVATAR);
-            assert!(!points.choose_theme_entry(Some((native.scope,13)),None));
+            assert!(!points.choose_theme_entry(Some((native.scope,0)),None));
             assert_eq!(points.shelf,Shelf::Kind(class::AVATAR),"do not reselect the entry after user navigation");
         });out.textures_delta.clear();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
             let ctx=ui.ctx();
             Store::route_native_points_input(ctx,7,9,12,true,false,&mut Vec::new());
             let ordinary=native_frame(ctx).unwrap();
-            assert!(!points.choose_theme_entry(Some((ordinary.scope,13)),None));
+            assert!(!points.choose_theme_entry(Some((ordinary.scope,0)),None));
             assert_eq!(points.shelf,Shelf::Featured,"ordinary Points visit does not inherit a Settings category");
             Store::route_native_theme_points_entry(ctx,7,9,13,14,true);
         });out.textures_delta.clear();
@@ -822,7 +865,7 @@ mod tests {
             let ctx=ui.ctx();
             Store::route_native_points_input(ctx,7,9,14,true,false,&mut Vec::new());
             let native=native_frame(ctx).unwrap();
-            let entry=take_theme_entry(ctx,native,Some(13),true);
+            let entry=take_theme_entry(ctx,native,Store::native_theme_points_session(&scoped));
             assert_eq!(entry,Some(Shelf::Kind(class::STARTUP_MOVIE)));
             assert!(points.choose_theme_entry(Some((native.scope,13)),entry));
             assert!(!points.choose_theme_entry(Some((native.scope,14)),None));
@@ -835,6 +878,7 @@ mod tests {
 
     #[test]
     fn w52_theme_entry_denial_reconnect_offline_back_and_generation_retire() {
+        let state=theme_session_fixture(7,9,13);
         let ctx=egui::Context::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,480.0));
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
@@ -843,25 +887,75 @@ mod tests {
             Store::route_native_points_input(ctx,7,9,11,true,true,&mut Vec::new());
             let blocked=native_frame(ctx).unwrap();
             assert!(blocked.restricted);
-            assert_eq!(take_theme_entry(ctx,blocked,Some(13),true),None);
+            assert_eq!(take_theme_entry(ctx,blocked,Store::native_theme_points_session(&state)),None);
             for (owner,login,visit) in [(8,9,11),(7,10,11),(7,9,12)] {
                 Store::route_native_theme_points_entry(ctx,7,9,13,11,false);
                 Store::route_native_points_input(ctx,owner,login,visit,true,false,&mut Vec::new());
-                assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),Some(13),true),None);
+                assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),Store::native_theme_points_session(&state)),None);
             }
             Store::route_native_theme_points_entry(ctx,7,9,13,11,false);
-            assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),Some(14),true),None);
+            assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),Some((7,9,14))),None);
             Store::route_native_theme_points_entry(ctx,7,9,13,11,false);
-            assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),Some(13),false),None);
+            assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),None),None);
             Store::route_native_theme_points_entry(ctx,7,9,13,11,false);
             let mut back=vec![(Press::B,false)];
             Store::route_native_points_input(ctx,7,9,11,true,false,&mut back);
             assert_eq!(back,[(Press::B,false)]);
-            assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),Some(13),true),None);
+            assert_eq!(take_theme_entry(ctx,native_frame(ctx).unwrap(),Store::native_theme_points_session(&state)),None);
             let native=native_frame(ctx).unwrap();
-            let entry=NativeThemeEntry{scope:native.scope,connection:13,shelf:Shelf::Kind(class::KEYBOARD),frame:1};
+            let entry=NativeThemeEntry{scope:native.scope,connection_floor:13,shelf:Shelf::Kind(class::KEYBOARD),frame:1};
             assert!(advance_theme_entry(entry,native.scope,3,true).is_none());
             assert!(advance_theme_entry(entry,native.scope,2,false).is_none());
+        });out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_theme_entry_real_reconnect_gap_and_late_shelf_reply_are_retired() {
+        use client::Event;
+        let ctx=egui::Context::default();
+        let mut state=theme_session_fixture(7,9,0);
+        let mut points=Points::default();
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            let ctx=ui.ctx();
+            Store::route_native_theme_points_entry(ctx,7,9,0,11,false);
+            let native=native_frame(ctx).unwrap();
+            let entry=take_theme_entry(ctx,native,Store::native_theme_points_session(&state));
+            assert!(points.choose_theme_entry(Some((native.scope,0)),entry));
+            assert_eq!(points.shelf,Shelf::Kind(class::KEYBOARD));
+            let first=CatalogKey{shelf:points.shelf,apps:vec![],owner:7,login:9,
+                connection:Some(0),country:"XX".into(),language:"fixture".into(),online:true,native_visit:Some(11)};
+            assert!(points.reconcile(first));
+            let generation=points.generation;
+            let old=std::sync::Arc::new(std::sync::Mutex::new(Load::Loading));
+            let stale=std::sync::Arc::downgrade(&old);
+            points.pages.push(old);
+            // Begin another genuine command receipt but invalidate the
+            // authenticated transport before it can paint or dispatch.
+            Store::route_native_theme_points_entry(ctx,7,9,0,12,true);
+            state.apply(&Event::LoggedIn{steam_id:7,account:"fixture".into()});
+            assert_eq!(state.connection_attempt,None);
+            assert!(Store::native_theme_points_session(&state).is_none());
+            state.apply(&Event::LaunchEpoch{owner:7,epoch:9}); // late old reply
+            state.apply(&Event::Link(client::Link::Online));
+            assert!(Store::native_theme_points_session(&state).is_none());
+            let native=native_frame(ctx).unwrap();
+            assert_eq!(take_theme_entry(ctx,native,Store::native_theme_points_session(&state)),None);
+            points.retire_context(true);
+            assert!(stale.upgrade().is_none() && points.pages.is_empty());
+            assert_ne!(points.generation,generation);
+            assert_eq!(points.shelf,Shelf::Featured);
+            state.apply(&Event::LaunchEpoch{owner:7,epoch:10});
+            assert_eq!(Store::native_theme_points_session(&state),Some((7,10,0)));
+            assert_eq!(take_theme_entry(ctx,native,Store::native_theme_points_session(&state)),None);
+            Store::route_native_theme_points_entry(ctx,7,10,0,13,true);
+            let current=native_frame(ctx).unwrap();
+            assert!(!current.confirm && current.dir.is_none());
+            let entry=take_theme_entry(ctx,current,Store::native_theme_points_session(&state));
+            assert!(points.choose_theme_entry(Some((current.scope,0)),entry));
+            assert_eq!(points.shelf,Shelf::Kind(class::STARTUP_MOVIE));
+            state.apply(&Event::Link(client::Link::Offline));
+            state.apply(&Event::Link(client::Link::Online));
+            assert!(Store::native_theme_points_session(&state).is_none());
         });out.textures_delta.clear();
     }
 

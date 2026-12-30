@@ -782,6 +782,25 @@ impl Store {
         self.details_result(id).and_then(Result::ok)
     }
 
+    // Native saver General source only: no provider/locale refresh, no
+    // allowed override, no use of the descriptor decoder's missing-as-empty
+    // fallback. A nonempty actual descriptor list is required and bound to
+    // this exact current account/transport/details generation.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn saver_shot_general_receipt(&self, state:&client::State, id:AppId)->Option<(u64,bool)>{
+        let owner=crate::offline_ui::session_owner(state)?;
+        if !self.online || !state.online() || state.connection_attempt.is_some()
+            || state.launch_epoch==0 || state.catalog_license_epoch!=state.launch_epoch
+            || self.detail_session!=(owner,state.launch_epoch) || !state.has_current_catalog_license(id){return None;}
+        let generation=*self.details_generations.get(&id)?;
+        if generation==0{return None;}
+        let slot=self.details.get(&id)?.try_lock().ok()?;
+        let Load::Ready(details)=&*slot else{return None;};
+        if details.app_id!=id || details.content_descriptors.is_empty()
+            || details.content_descriptors.iter().any(|id|!(1..=5).contains(id)){return None;}
+        Some((generation,!details.content_descriptors.iter().any(|id|matches!(*id,3|4))))
+    }
+
     pub(crate) fn cached_details(&self, id: AppId) -> Option<Arc<Details>> {
         let slot = self.details.get(&id)?;
         match &*slot.lock().unwrap() {
@@ -4179,6 +4198,53 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let store = super::Store::new(rt.handle().clone(), egui::Context::default());
         (rt, store)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w52_saver_shot_general_receipt_requires_current_nonempty_known_descriptors(){
+        use client::{Event,Link};
+        let (_rt,mut store)=offline_store();
+        let owner=76561197960265735;
+        let app=42;
+        let mut state=client::State::default();
+        state.apply(&Event::LoggedIn{steam_id:owner,account:"fixture".into()});
+        state.apply(&Event::LaunchEpoch{owner,epoch:11});
+        state.apply(&Event::Link(Link::Online));
+        state.apps=Some(std::collections::BTreeMap::from([(app,model::OwnedApp{
+            app_id:app,kind:"game".into(),..Default::default()
+        })]));
+        for apps in [None,Some(std::sync::Arc::new(std::collections::BTreeSet::from([app])))]{
+            state.apply(&Event::CurrentCatalogLicense(client::CurrentCatalogLicense{owner,epoch:11,turn:2,apps}));
+        }
+        store.online=true;store.detail_session=(owner,11);
+        let put=|store:&mut super::Store,id,ids:Vec<u32>|{
+            store.set_details_slot(app,std::sync::Arc::new(std::sync::Mutex::new(super::Load::Ready(
+                std::sync::Arc::new(super::Details{app_id:id,content_descriptors:ids,..Default::default()})
+            ))));
+        };
+        assert!(store.saver_shot_general_receipt(&state,app).is_none());
+        for ids in [vec![],vec![0,2],vec![2,999]]{
+            put(&mut store,app,ids);
+            assert!(store.saver_shot_general_receipt(&state,app).is_none());
+        }
+        put(&mut store,app,vec![2,5]);
+        let (generation,allowed)=store.saver_shot_general_receipt(&state,app).unwrap();
+        assert!(allowed);
+        for ids in [vec![3],vec![2,4]]{
+            put(&mut store,app,ids);
+            let (new,allowed)=store.saver_shot_general_receipt(&state,app).unwrap();
+            assert_ne!(new,generation);assert!(!allowed);
+        }
+        put(&mut store,app+1,vec![2]);
+        assert!(store.saver_shot_general_receipt(&state,app).is_none());
+        put(&mut store,app,vec![2]);
+        assert!(store.saver_shot_general_receipt(&state,app).is_some());
+        state.apply(&Event::LoggedIn{steam_id:owner,account:"fixture".into()});
+        assert!(store.saver_shot_general_receipt(&state,app).is_none());
+        state.apply(&Event::LaunchEpoch{owner,epoch:12});
+        state.apply(&Event::Link(Link::Online));
+        assert!(store.saver_shot_general_receipt(&state,app).is_none());
     }
 
     #[test]

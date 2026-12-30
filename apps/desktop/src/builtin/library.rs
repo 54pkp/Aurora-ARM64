@@ -628,12 +628,21 @@ fn visible_release<'a>(branches: &'a [model::Branch], branch: &str) -> Option<&'
     (found.next().is_none() && b.build_id != 0 && (!client::STANDALONE_ARM || !b.password)).then_some(b)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn pending_change_facts(
+    id: AppId, held: bool, queued: bool, status: Option<&model::DownloadStatus>,
+    worker: Option<(AppId,u64)>,
+) -> bool {
+    held || queued || status.is_some_and(|d| d.verifying())
+        || (worker.is_some_and(|(app, _)| app == id)
+            && status.is_none_or(|d| matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)))
+}
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn pending_change(state: &client::State, id: AppId) -> bool {
-    state.download_held(id) || state.download_queue.contains(&id)
-        || state.downloads.get(&id).is_some_and(|d| d.verifying())
-        || (state.held.worker().is_some_and(|(app, _)| app == id)
-            && state.downloads.get(&id).is_none_or(|d| matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)))
+    // Identical admission predicate; shared pure facts enable an offline
+    // worker-before-first-tick regression without creating a download.
+    pending_change_facts(id, state.download_held(id), state.download_queue.contains(&id),
+        state.downloads.get(&id), state.held.worker())
 }
 
 fn game_download_preferences(language: &str, branch: &str, installed: Option<&InstalledGame>, app: Option<&model::OwnedApp>) -> (String, String) {
@@ -2051,6 +2060,12 @@ pub(crate) enum MainAction {
     Busy { fraction: f32, verifying: bool, paused: bool },
     /// Download is on hold (paused / paused-failed) or failed in Downloads.
     DownloadIssue { paused: bool, failed: bool },
+    /// Detail-only navigation: an app-level pending operation blocks another
+    /// Update, but does not attest to a specific installation or progress.
+    ViewPendingDownloads,
+    /// Detail-only readout of scoped independent integrity work. Never a
+    /// download, copy percentage, launch, or cancellation action.
+    IntegrityVerification,
     /// Not owned: only the store page.
     StorePage,
 }
@@ -2314,6 +2329,53 @@ pub(crate) fn download_action_for_copy(
     status
         .filter(|d| d.phase == DownloadPhase::Failed && !is_cancelled_download_error(d.error.as_deref()))
         .map(|d| MainAction::DownloadIssue { paused: d.paused, failed: true })
+}
+
+/// Keep app admission separate from the copy-specific transfer view. This
+/// is only a presentation fallback for an Update that the existing native
+/// pending_change gate will reject; it never manufactures a queued copy.
+pub(crate) fn detail_pending_update(
+    state: &client::State, id: AppId, copy: Option<&InstalledGame>, action: MainAction,
+) -> MainAction {
+    if action != MainAction::Update || id == 0 || copy.is_none_or(|copy| copy.app_id != id)
+        || state.launch_epoch == 0 || crate::offline_ui::session_owner(state).is_none()
+        || download_action_for_copy(state, id, copy).is_some()
+    {
+        return action;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let pending = pending_change(state, id);
+    // Windows unit tests exercise the portable queue/phase part of the
+    // native predicate without synthesizing the ARM-only held worker.
+    #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+    let pending = pending_change_facts(id, false, state.download_queue.contains(&id),
+        state.downloads.get(&id), None);
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    let pending = false;
+    if pending { MainAction::ViewPendingDownloads } else { action }
+}
+
+/// A matching terminal receipt is still identity evidence for a subsequent
+/// Play press. Retain its worker/active bit in the detail presentation stamp.
+pub(crate) fn detail_integrity_stamp(state: &client::State, id: AppId) -> Option<(u64, bool)> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let owner = crate::offline_ui::session_owner(state)?;
+        if id == 0 || owner == 0 || state.launch_epoch == 0 { return None; }
+        let snapshot = state.integrity_verifies.get(&id)?;
+        (snapshot.ticket.app_id() == id && snapshot.ticket.matches_context(owner, state.launch_epoch))
+            .then(|| (snapshot.ticket.worker(), snapshot.phase.active()))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (state, id); None }
+}
+
+fn project_detail_integrity_action(action: MainAction, installed: bool, current_active: bool) -> MainAction {
+    if installed && current_active && matches!(action, MainAction::Play | MainAction::Update | MainAction::ViewPendingDownloads) {
+        MainAction::IntegrityVerification
+    } else {
+        action
+    }
 }
 
 /// The primary controls only show a cloud wait for an authenticated, current
@@ -3067,6 +3129,368 @@ impl AutoUpdateSchedule {
     }
 }
 
+// Ready filter reads build metadata only. This is deliberately separate from
+// the main-button cache and from Home's first-AppID build observation.
+mod ready_build_reads {
+    use super::{AppId,InstalledGame,SteamId};
+    use std::{collections::{HashMap,HashSet},path::Path,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}},
+        time::{Duration,Instant}};
+    const TTL:Duration=Duration::from_secs(10);
+    const REFRESH:Duration=Duration::from_secs(8);
+    const RETRY:Duration=Duration::from_secs(2);
+    const BATCH:usize=128;
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(super) type Volume=local::odin_storage::LibraryId;
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    pub(super) type Volume=();
+
+    pub(super) fn current_volume(root:&Path)->Option<Volume>{
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {local::odin_storage::scanned_library(root).ok()}
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        {let _=root;Some(())}
+    }
+
+    fn same_copy(a:&InstalledGame,b:&InstalledGame)->bool{
+        a.app_id==b.app_id && a.library==b.library && a.install_dir==b.install_dir
+            && a.state==b.state && a.last_updated==b.last_updated
+            && a.last_update_bytes==b.last_update_bytes && a.size_on_disk==b.size_on_disk
+    }
+    type Sample=(Instant,(u64,String));
+    struct Record<V>{
+        copy:Arc<InstalledGame>,volume:V,lease:Arc<AtomicBool>,pending:bool,
+        sample:Option<Sample>,retry:Option<Instant>,
+    }
+    impl<V> Record<V>{
+        fn revoke_pending(&mut self){
+            if self.pending{
+                self.lease.store(false,Ordering::Release);
+                self.lease=Arc::new(AtomicBool::new(true));
+                self.pending=false;
+            }
+        }
+        fn fresh(&self,now:Instant)->Option<&(u64,String)>{
+            let (at,value)=self.sample.as_ref()?;
+            (now.checked_duration_since(*at).is_some_and(|age|age<TTL)&&value.0!=0).then_some(value)
+        }
+    }
+    impl<V> Drop for Record<V>{
+        fn drop(&mut self){self.lease.store(false,Ordering::Release);}
+    }
+
+    struct Publication{app:AppId,lease:Arc<AtomicBool>,sample:Option<Sample>}
+    struct Flight{rx:mpsc::Receiver<Publication>,leases:Vec<(AppId,Arc<AtomicBool>)>}
+    struct Job<V>{copy:Arc<InstalledGame>,volume:V,lease:Arc<AtomicBool>}
+    pub(super) struct Request<V>{jobs:Vec<Job<V>>,tx:mpsc::Sender<Publication>}
+    impl<V> Request<V>{
+        pub(super) fn run(self,mut read:impl FnMut(&InstalledGame,&V,&AtomicBool)->Option<(u64,String)>,
+            mut now:impl FnMut()->Instant,mut repaint:impl FnMut())
+        {
+            for job in self.jobs{
+                if !job.lease.load(Ordering::Acquire){continue;}
+                let at=now();
+                let sample=read(&job.copy,&job.volume,&job.lease).filter(|(build,_)|*build!=0).map(|value|(at,value));
+                if !job.lease.load(Ordering::Acquire){continue;}
+                if self.tx.send(Publication{app:job.copy.app_id,lease:job.lease,sample}).is_err(){break;}
+                repaint();
+            }
+            // Wake after the final sender is dropped, including a wholly
+            // retired batch, so a current batch can acquire the same lane.
+            drop(self.tx);
+            repaint();
+        }
+    }
+    pub(super) fn read_build(copy:&InstalledGame,volume:&Volume,lease:&AtomicBool)->Option<(u64,String)>{
+        if !lease.load(Ordering::Acquire){return None;}
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {
+            if current_volume(&copy.library).as_ref()!=Some(volume)||volume.check_launch(&copy.install_dir).is_err(){return None;}
+        }
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        let _=volume;
+        if !lease.load(Ordering::Acquire){return None;}
+        let value=local::manage::installed_build_uncached_for_ready(copy)?;
+        if !lease.load(Ordering::Acquire){return None;}
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {
+            if current_volume(&copy.library).as_ref()!=Some(volume)||volume.check_launch(&copy.install_dir).is_err(){return None;}
+        }
+        (value.0!=0).then_some(value)
+    }
+
+    pub(super) struct Probe<V=Volume>{
+        scope:Option<(SteamId,u64)>,
+        scan:u64,
+        records:HashMap<AppId,Record<V>>,
+        flight:Option<Flight>,
+    }
+    impl<V> Default for Probe<V>{
+        fn default()->Self{Self{scope:None,scan:0,records:HashMap::new(),flight:None}}
+    }
+    impl<V:Clone+PartialEq> Probe<V>{
+        pub(super) fn retire(&mut self){
+            self.scope=None;self.records.clear();
+            // Never replace the receiver/start a second reader while an
+            // existing OS read is blocked; its dropped leases reject results.
+        }
+        pub(super) fn forget(&mut self,id:AppId){self.records.remove(&id);}
+        pub(super) fn retain_current(&mut self,mut eligible:impl FnMut(&InstalledGame)->bool){
+            self.records.retain(|_,record|eligible(&record.copy));
+        }
+        pub(super) fn forget_if(&mut self,id:AppId,eligible:impl FnOnce(&InstalledGame)->bool){
+            if self.records.get(&id).is_some_and(|record|eligible(&record.copy)){self.forget(id);}
+        }
+        pub(super) fn reconcile(&mut self,scope:(SteamId,u64),scan:u64,copies:&[&InstalledGame],
+            ready_folders:bool,mut volume:impl FnMut(&Path)->Option<V>){
+            if scope.0==0||scope.1==0{self.retire();return;}
+            if self.scope!=Some(scope){self.retire();self.scope=Some(scope);}
+            if self.scan!=scan||!ready_folders{
+                for record in self.records.values_mut(){record.revoke_pending();}
+            }
+            self.scan=scan;
+            let mut seen=HashSet::with_capacity(copies.len());
+            let mut keep=HashSet::with_capacity(copies.len());
+            let mut volumes:HashMap<&Path,Option<V>>=HashMap::new();
+            for &copy in copies{
+                if !seen.insert(copy.app_id){
+                    keep.remove(&copy.app_id);self.records.remove(&copy.app_id);continue;
+                }
+                if copy.app_id==0||!copy.library.is_absolute()||!copy.install_dir.is_absolute(){continue;}
+                let Some(volume)=volumes.entry(copy.library.as_path()).or_insert_with(||volume(&copy.library)).as_ref() else{continue;};
+                keep.insert(copy.app_id);
+                if self.records.get(&copy.app_id).is_some_and(|old|same_copy(&old.copy,copy) && &old.volume==volume){continue;}
+                self.records.insert(copy.app_id,Record{copy:Arc::new((*copy).clone()),volume:volume.clone(),
+                    lease:Arc::new(AtomicBool::new(true)),pending:false,sample:None,retry:None});
+            }
+            // Loss of current licence, family, folder, worker or selected
+            // copy removes its metadata lease. Reappearance is a new lease.
+            self.records.retain(|id,_|keep.contains(id));
+        }
+        pub(super) fn poll(&mut self,mut now:impl FnMut()->Instant){
+            let Some(flight)=&self.flight else{return;};
+            loop{
+                match flight.rx.try_recv(){
+                    Ok(item)=>{
+                        let Some(record)=self.records.get_mut(&item.app) else{continue;};
+                        if !Arc::ptr_eq(&record.lease,&item.lease)||!item.lease.load(Ordering::Acquire){continue;}
+                        record.pending=false;
+                        let received=now();
+                        // Start of the actual read, not queue/paint/end time.
+                        record.sample=item.sample.filter(|(at,value)|
+                            received.checked_duration_since(*at).is_some_and(|age|age<TTL)&&value.0!=0);
+                        record.retry=record.sample.is_none().then(||received+RETRY);
+                    }
+                    Err(mpsc::TryRecvError::Empty)=>return,
+                    Err(mpsc::TryRecvError::Disconnected)=>break,
+                }
+            }
+            for (app,lease) in &flight.leases{
+                if let Some(record)=self.records.get_mut(app).filter(|r|Arc::ptr_eq(&r.lease,lease)){
+                    if record.pending{record.pending=false;record.retry=Some(now()+RETRY);}
+                }
+            }
+            self.flight=None;
+        }
+        pub(super) fn start(&mut self,copies:&[&InstalledGame],now:Instant,submit:impl FnOnce(Request<V>)){
+            if self.scope.is_none()||self.flight.is_some(){return;}
+            let mut jobs=Vec::new();
+            // Cold/expired rows first. Earlier still-confirmed items refresh
+            // before TTL, not by replacing the whole page's samples at once.
+            for cold in [true,false]{
+                for copy in copies{
+                    let Some(record)=self.records.get_mut(&copy.app_id) else{continue;};
+                    if jobs.len()>=BATCH{break;}
+                    if record.pending||record.retry.is_some_and(|at|now<at)||!same_copy(&record.copy,copy){continue;}
+                    let is_cold=record.fresh(now).is_none();
+                    let warm_due=record.sample.as_ref().is_some_and(|(at,_)|now.saturating_duration_since(*at)>=REFRESH);
+                    if cold!=is_cold||(!is_cold&&!warm_due){continue;}
+                    record.pending=true;
+                    jobs.push(Job{copy:record.copy.clone(),volume:record.volume.clone(),lease:record.lease.clone()});
+                }
+            }
+            if jobs.is_empty(){return;}
+            let leases=jobs.iter().map(|job|(job.copy.app_id,job.lease.clone())).collect();
+            let(tx,rx)=mpsc::channel();
+            self.flight=Some(Flight{rx,leases});
+            submit(Request{jobs,tx});
+        }
+        pub(super) fn sample(&self,copy:&InstalledGame,now:Instant)->Option<&(u64,String)>{
+            let record=self.records.get(&copy.app_id)?;
+            if !same_copy(&record.copy,copy){return None;}
+            record.fresh(now)
+        }
+        pub(super) fn repaint_after(&self,now:Instant)->Option<Duration>{
+            let target=if self.flight.is_some(){TTL}else{REFRESH};
+            let metadata=self.records.values().flat_map(|record|{
+                let age=record.sample.as_ref().map(|(at,_)|now.saturating_duration_since(*at));
+                [age.and_then(|a|target.checked_sub(a)).filter(|d|!d.is_zero()),
+                    record.retry.and_then(|at|at.checked_duration_since(now)).filter(|d|!d.is_zero())]
+            }).flatten().min();
+            // While visible, a blocked/panicked worker cannot permanently
+            // strand cold cards if its normal completion wake was lost.
+            [metadata,self.flight.as_ref().map(|_|Duration::from_secs(1))].into_iter().flatten().min()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{cell::Cell,path::PathBuf};
+        fn game(id:AppId,slot:&str)->InstalledGame {
+            let root=PathBuf::from(if cfg!(windows){r"C:\synthetic"}else{"/synthetic"}).join(slot);
+            InstalledGame{app_id:id,name:"fixture".into(),install_dir:root.join("steamapps/common/fixture"),library:root,
+                size_on_disk:121,last_updated:Some(2),last_update_bytes:Some(3),last_played:None,
+                playtime_minutes:None,state:model::InstallState::Installed}
+        }
+        fn request(p:&mut Probe<u8>,rows:&[&InstalledGame],at:Instant)->Option<Request<u8>>{
+            let mut req=None;p.start(rows,at,|r|req=Some(r));req
+        }
+        fn finish(p:&mut Probe<u8>,req:Request<u8>,at:Instant,build:u64){
+            req.run(|_,_,lease|{assert!(lease.load(Ordering::Acquire));Some((build,"public".into()))},||at,||{});
+            p.poll(||at);
+        }
+
+        #[test]
+        fn w52_ready_read_cache_warms_unchanged_scan_and_expires_exactly(){
+            let a=game(1,"a");let b=game(2,"b");let rows=[&a,&b];
+            let t=Instant::now();let mut p=Probe::<u8>::default();
+            p.reconcile((7,4),1,&rows,true,|_|Some(1));
+            assert!(p.sample(&a,t).is_none());
+            let req=request(&mut p,&rows,t).unwrap();
+            assert!(request(&mut p,&rows,t).is_none(),"one reader");
+            finish(&mut p,req,t,17);
+            assert_eq!(p.sample(&a,t).unwrap().0,17);
+            // Same exact accepted build evidence survives an ordinary local
+            // rescan; pending folder evidence itself does not allow Ready.
+            p.reconcile((7,4),2,&rows,false,|_|Some(1));
+            assert_eq!(p.sample(&a,t+Duration::from_secs(1)).unwrap().0,17);
+            p.reconcile((7,4),2,&rows,true,|_|Some(1));
+            assert!(request(&mut p,&rows,t+Duration::from_secs(7)).is_none());
+            let refresh=request(&mut p,&rows,t+REFRESH).unwrap();
+            assert_eq!(p.sample(&a,t+REFRESH).unwrap().0,17);
+            assert!(p.sample(&a,t+TTL).is_none());
+            finish(&mut p,refresh,t+TTL,18);
+            assert_eq!(p.sample(&a,t+TTL).unwrap().0,18);
+            assert!(p.sample(&a,t+TTL+TTL).is_none());
+        }
+
+        #[test]
+        fn w52_ready_old_scan_or_owner_receipt_never_publishes_or_starts_second_flight(){
+            let a=game(1,"a");let rows=[&a];let t=Instant::now();let mut p=Probe::<u8>::default();
+            p.reconcile((7,4),1,&rows,true,|_|Some(1));
+            let old=request(&mut p,&rows,t).unwrap();
+            let old_lease=old.jobs[0].lease.clone();
+            p.reconcile((7,4),2,&rows,true,|_|Some(1));
+            assert!(!old_lease.load(Ordering::Acquire));
+            assert!(request(&mut p,&rows,t).is_none());
+            // Synthetic late completion from durable old reader.
+            old.tx.send(Publication{app:1,lease:old_lease,sample:Some((t,(99,"public".into())))}).unwrap();
+            drop(old);p.poll(||t);
+            assert!(p.sample(&a,t).is_none());
+            let old=request(&mut p,&rows,t).unwrap();
+            let old_lease=old.jobs[0].lease.clone();
+            p.reconcile((8,5),2,&rows,true,|_|Some(1));
+            assert!(!old_lease.load(Ordering::Acquire));
+            old.tx.send(Publication{app:1,lease:old_lease,sample:Some((t,(99,"public".into())))}).unwrap();
+            drop(old);p.poll(||t);
+            assert!(p.sample(&a,t).is_none());
+            let current=request(&mut p,&rows,t).unwrap();
+            finish(&mut p,current,t,19);
+            assert_eq!(p.sample(&a,t).unwrap().0,19);
+        }
+
+        #[test]
+        fn w52_ready_copy_volume_removal_duplicate_and_failed_read_fail_closed(){
+            let a=game(7,"a");let b=game(7,"b");let rows=[&a];let t=Instant::now();let mut p=Probe::<u8>::default();
+            p.reconcile((7,4),1,&rows,true,|_|Some(1));
+            let req=request(&mut p,&rows,t).unwrap();finish(&mut p,req,t,20);
+            assert!(p.sample(&b,t).is_none(),"different library/path");
+            p.reconcile((7,4),1,&rows,true,|_|Some(2));
+            assert!(p.sample(&a,t).is_none(),"same path and same manifest stamps/size replaced volume");
+            let replacement=request(&mut p,&rows,t).unwrap();finish(&mut p,replacement,t,21);
+            assert_eq!(p.sample(&a,t).unwrap().0,21,"new volume only after its fresh bytes");
+            p.reconcile((7,4),1,&rows,true,|_|Some(3));
+            let removed=request(&mut p,&rows,t).unwrap();
+            // Current entitlement/worker revocation can happen off-page.
+            p.retain_current(|_|false);
+            p.reconcile((7,4),1,&[],true,|_|Some(3));
+            let reads=Cell::new(0);
+            removed.run(|_,_,_|{reads.set(reads.get()+1);Some((31,"public".into()))},||t,||{});
+            p.poll(||t);
+            assert_eq!(reads.get(),0);
+            p.reconcile((7,4),1,&rows,true,|_|Some(3));
+            assert!(p.sample(&a,t).is_none());
+            let req=request(&mut p,&rows,t).unwrap();
+            req.run(|_,_,_|None,||t,||{});p.poll(||t);
+            assert!(p.sample(&a,t).is_none());
+            assert!(request(&mut p,&rows,t).is_none(),"failed read bounded retry");
+            p.reconcile((7,4),1,&[&a,&b],true,|_|Some(2));
+            assert!(p.sample(&a,t).is_none()&&p.sample(&b,t).is_none());
+            assert!(request(&mut p,&[&a,&b],t+RETRY).is_none(),"duplicate candidate rejected");
+        }
+
+        #[test]
+        fn w52_ready_reader_is_bounded_and_retires_only_exact_active_rows(){
+            let games:Vec<_>=(1..=1000).map(|id|game(id,"multi")).collect();
+            let rows:Vec<_>=games.iter().collect();
+            let t=Instant::now();let mut p=Probe::<u8>::default();
+            let probes=Cell::new(0);
+            p.reconcile((7,4),1,&rows,true,|_|{probes.set(probes.get()+1);Some(1)});
+            assert_eq!(probes.get(),1,"one current volume identity per root");
+            let first=p.records.get(&1).unwrap().copy.clone();
+            p.reconcile((7,4),1,&rows,true,|_|Some(1));
+            assert!(Arc::ptr_eq(&first,&p.records.get(&1).unwrap().copy),"unchanged draw retains exact referenced row");
+            let req=request(&mut p,&rows,t).unwrap();
+            assert_eq!(req.jobs.len(),BATCH);
+            finish(&mut p,req,t,22);
+            assert_eq!(rows.iter().filter(|g|p.sample(g,t).is_some()).count(),BATCH);
+            let next=request(&mut p,&rows,t).unwrap();
+            assert_eq!(next.jobs.len(),BATCH);
+            p.retire();
+            let reads=Cell::new(0);
+            next.run(|_,_,_|{reads.set(reads.get()+1);Some((22,"public".into()))},||t,||{});
+            p.poll(||t);
+            assert_eq!(reads.get(),0);
+            assert!(p.sample(rows[0],t).is_none());
+        }
+    }
+
+}
+
+fn copy_action_projection(
+    state:&client::State,id:AppId,copy:Option<&InstalledGame>,soundtrack:impl Fn()->bool,
+    uninstalling:bool,available:impl FnOnce(&InstalledGame)->bool,
+)->MainAction{
+    // Keep precisely the common real CTA priority; Ready uses the same
+    // predicates while supplying a frame-indexed soundtrack and readback.
+    if state.playing==Some(id)&&copy.is_some_and(|g|g.app_id==id)&&!soundtrack(){return MainAction::Running;}
+    if let Some(progress)=state.moving.get(&id){return MainAction::Moving(progress.fraction());}
+    if let Some(progress)=state.backing_up.get(&id){return MainAction::BackingUp(progress.fraction());}
+    if state.install_script.contains_key(&id)||state.shader_compiling.contains_key(&id){return MainAction::Preparing;}
+    if let Some(action)=download_action_for_copy(state,id,copy){return action;}
+    let soundtrack=soundtrack();
+    match copy{
+        Some(_) if uninstalling=>MainAction::Uninstalling,
+        Some(_) if soundtrack=>MainAction::StorePage,
+        Some(g)=>installed_action(state,g,||available(g)),
+        None if soundtrack=>MainAction::StorePage,
+        None if state.apps.as_ref().is_some_and(|a|a.contains_key(&id))=>MainAction::Install,
+        None=>MainAction::StorePage,
+    }
+}
+pub(crate) fn ready_family_permitted(state:&client::State,id:AppId)->bool{
+    use client::family::Availability;
+    let authority=client::family::inspect(state,id);
+    matches!(&authority.availability,Availability::Available{free_copies,..} if *free_copies>0)
+        || matches!(&authority.availability,Availability::NoFamily)
+        || (authority.is_owned_by_viewer()&&matches!(&authority.availability,Availability::Excluded))
+}
+fn observed_build_needs_update(state:&client::State,g:&InstalledGame,build:u64,branch:&str)->bool{
+    let latest=state.apps.as_ref().and_then(|a|a.get(&g.app_id)).and_then(|o|visible_release(&o.branches,branch));
+    build!=0&&latest.is_some_and(|b|b.build_id!=build)
+}
+
 #[derive(Default)]
 pub struct Library {
     pending_dlc: BTreeMap<u64,FrozenDlcReview>,
@@ -3124,6 +3548,7 @@ pub struct Library {
     uninstalling: HashMap<AppId, Uninstalling>,
     /// Installed build and branch per game, read from disk now and then.
     builds: HashMap<AppId, HashMap<std::path::PathBuf, (std::time::Instant, Option<u64>, u64, String)>>,
+    ready_builds: ready_build_reads::Probe,
     reports: HashMap<AppId, AppliedReport>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     qa_verify_request: QaCheckRequest,
@@ -3305,6 +3730,27 @@ impl Extension for Library {
             | client::Event::LoginCancelled | client::Event::LoginFailed(_))
         {
             self.initial_cloud_conflicts.retire(ctx.state);
+            self.ready_builds.retire();
+        }
+        if matches!(event,client::Event::ConnectingScoped{..}|client::Event::ConnectionErrorScoped{..}) {
+            self.ready_builds.retire();
+        }
+        if let client::Event::DownloadFinished{app_id,..}=event { self.ready_builds.forget(*app_id); }
+        if let client::Event::Download(status)=event {
+            self.ready_builds.forget_if(status.app_id,|copy|
+                download_action_for_copy(ctx.state,status.app_id,Some(copy)).is_some());
+        }
+        if matches!(event,client::Event::GameLaunching{..}|client::Event::GameStarted{..}){
+            self.ready_builds.retire();
+        }
+        if matches!(event,client::Event::Family{..}|client::Event::FamilyRunningApps{..}
+            |client::Event::Licenses{..}|client::Event::Apps(_)){
+            // The Ready reader has no standing authority after a receipt's
+            // real entitlement/family gate changes, even off the Ready page.
+            self.ready_builds.retain_current(|copy|
+                ctx.state.apps.as_ref().and_then(|apps|apps.get(&copy.app_id))
+                    .is_some_and(|app|!local::is_music_kind(&app.kind))
+                && ready_family_permitted(ctx.state,copy.app_id));
         }
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         {
@@ -9102,37 +9548,73 @@ impl Library {
     }
 
     pub(crate) fn action_for_copy(&mut self, ctx: &Ctx, id: AppId, copy: Option<&InstalledGame>) -> MainAction {
-        // A verified running game outranks stale preparation or download rows.
-        // Never project a different app's running signal into this CTA.
-        if ctx.state.playing == Some(id) && copy.is_some_and(|g| g.app_id == id)
-            && !is_soundtrack_app(ctx, id)
-        {
-            return MainAction::Running;
+        let uninstalling=self.uninstalling.contains_key(&id);
+        // Original click/detail paths still make their live build/copy checks.
+        copy_action_projection(ctx.state,id,copy,||is_soundtrack_app(ctx,id),uninstalling,
+            |game|self.needs_update(ctx,game))
+    }
+
+    pub(crate) fn retire_ready_build_reads(&mut self){self.ready_builds.retire();}
+
+    pub(crate) fn ready_apps_for_copies(
+        &mut self,ctx:&Ctx,owner:SteamId,login:u64,local_rev:u64,copies:&[&InstalledGame],ready_folders:bool,
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        expected:&HashMap<&std::path::Path,Option<&local::odin_storage::LibraryId>>,
+    )->BTreeSet<AppId>{
+        if owner==0||login==0||self.account!=Some(owner)||ctx.state.steam_id!=owner
+            ||ctx.state.launch_epoch!=login||ctx.state.account=="demo"||!ctx.state.online()
+            ||client::family::viewer(ctx.state)!=Some(owner){
+            self.ready_builds.retire();return Default::default();
         }
-        if let Some(progress) = ctx.state.moving.get(&id) {
-            return MainAction::Moving(progress.fraction());
+        // Only candidates whose actual common CTA has no non-build obstacle;
+        // no pending/update/running status is granted a speculative build read.
+        let candidates:Vec<_>=copies.iter().copied().filter(|copy|{
+            copy.state==model::InstallState::Installed && copy_action_projection(ctx.state,copy.app_id,Some(copy),
+                ||false,self.uninstalling.contains_key(&copy.app_id),|_|false)==MainAction::Play
+        }).collect();
+        self.ready_builds.reconcile((owner,login),local_rev,&candidates,ready_folders,|root|{
+            let current=ready_build_reads::current_volume(root)?;
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            if ready_folders&&expected.get(root).copied().flatten()!=Some(&current){return None;}
+            Some(current)
+        });
+        self.ready_builds.poll(std::time::Instant::now);
+        let now=std::time::Instant::now();
+        if !ready_folders{return Default::default();}
+        if let (Some(rt),Some(ui))=(self.rt.clone(),self.egui.clone()){
+            self.ready_builds.start(&candidates,now,move|request|{
+                rt.spawn_blocking(move||request.run(ready_build_reads::read_build,std::time::Instant::now,||ui.request_repaint()));
+            });
         }
-        if let Some(progress) = ctx.state.backing_up.get(&id) {
-            return MainAction::BackingUp(progress.fraction());
+        if let Some(ui)=&self.egui{
+            if let Some(delay)=self.ready_builds.repaint_after(now){ui.request_repaint_after(delay);}
         }
-        if ctx.state.install_script.contains_key(&id) || ctx.state.shader_compiling.contains_key(&id) {
-            return MainAction::Preparing;
-        }
-        if let Some(action) = download_action_for_copy(ctx.state, id, copy) {
-            return action;
-        }
-        let soundtrack = is_soundtrack_app(ctx, id);
-        let installed = copy.cloned();
-        match installed {
-            Some(_) if self.uninstalling.contains_key(&id) => MainAction::Uninstalling,
-            // Never offer Play for audio; the store page is the only safe action.
-            Some(_) if soundtrack => MainAction::StorePage,
-            Some(g) => installed_action(ctx.state, &g, || self.needs_update(ctx, &g)),
-            // Never route a not-yet-downloaded soundtrack into the game installer.
-            None if soundtrack => MainAction::StorePage,
-            None if ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) => MainAction::Install,
-            None => MainAction::StorePage,
-        }
+        candidates.into_iter().filter_map(|copy|{
+            let (build,branch)=self.ready_builds.sample(copy,now)?;
+            // An unknown build never becomes a Ready action. Known readback
+            // enters the shared CTA only, never the actual click authority.
+            let action=copy_action_projection(ctx.state,copy.app_id,Some(copy),||false,
+                self.uninstalling.contains_key(&copy.app_id),
+                |game|observed_build_needs_update(ctx.state,game,*build,branch));
+            (action==MainAction::Play).then_some(copy.app_id)
+        }).collect()
+    }
+
+    /// The detail/gear surfaces need app-level busy evidence even when the
+    /// selected copy has no matching progress tick. Ordinary library and
+    /// Ready projections, and the actual launcher/installer gates, are unchanged.
+    pub(crate) fn detail_action_for_copy(&mut self, ctx: &Ctx, id: AppId, copy: Option<&InstalledGame>) -> MainAction {
+        let action = self.action_for_copy(ctx, id, copy);
+        let action = detail_pending_update(ctx.state, id, copy, action);
+        let installed = id != 0 && copy.is_some_and(|copy| copy.app_id == id)
+            && !is_soundtrack_app(ctx, id);
+        let current_active = detail_integrity_stamp(ctx.state, id).is_some_and(|(_, active)| active);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let current_active = current_active || self.pending_integrity_verify.get(&id).is_some_and(|request|
+            request.app_id() == id && ctx.state.launch_epoch != 0
+                && crate::offline_ui::session_owner(ctx.state) == Some(request.owner())
+                && request.matches_context(ctx.state.steam_id, ctx.state.launch_epoch));
+        project_detail_integrity_action(action, installed, current_active)
     }
 
     /// Play, stop, update or change download state from Big Picture / Decky `RunGame`.
@@ -9339,8 +9821,7 @@ impl Library {
             return true;
         }
         let (build, branch) = self.cached_build(g);
-        let latest = ctx.state.apps.as_ref().and_then(|a| a.get(&g.app_id)).and_then(|o| visible_release(&o.branches, branch));
-        build != 0 && latest.is_some_and(|b| b.build_id != build)
+        observed_build_needs_update(ctx.state,g,build,branch)
     }
 
     pub(crate) fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
@@ -11988,6 +12469,73 @@ mod themed_library_tests {
         state.steam_id = 0;
         assert!(download_status_for_copy(&state, id, Some(&a)).is_none());
         assert!(commands.try_recv().is_err(), "presentation must not send commands");
+    }
+
+    #[test]
+    fn w52_detail_pending_update_remains_unattributed_until_current_copy_tick() {
+        let id = 420;
+        let fixture = |root: &str| InstalledGame {
+            app_id: id, name: "Fixture".into(), library: root.into(),
+            install_dir: std::path::Path::new(root).join("steamapps/common/Fixture"),
+            size_on_disk: 100, last_updated: None, last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: model::InstallState::UpdateRequired,
+        };
+        let a = fixture("/fixture/a");
+        let b = fixture("/fixture/b");
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7; state.launch_epoch = 13;
+        state.account = "fixture".into();
+        let idle = MainAction::Update;
+        let neutral = MainAction::ViewPendingDownloads;
+        assert_eq!(detail_pending_update(&state,id,Some(&a),idle), idle);
+        state.download_queue.push(id);
+        for copy in [&a,&b] {
+            assert_eq!(download_action_for_copy(&state,id,Some(copy)), None);
+            assert_eq!(detail_pending_update(&state,id,Some(copy),idle), neutral);
+        }
+        assert_eq!(detail_pending_update(&state,id+1,Some(&a),idle), idle);
+        assert_eq!(detail_pending_update(&state,id,None,idle), idle);
+        state.downloads.insert(id, model::DownloadStatus {
+            app_id:id, phase:model::DownloadPhase::Verifying,
+            install_dir:Some(a.install_dir.clone()), ..Default::default()
+        });
+        assert!(matches!(download_action_for_copy(&state,id,Some(&a)),Some(MainAction::Busy { verifying:true,.. })));
+        assert_eq!(detail_pending_update(&state,id,Some(&a),idle),idle);
+        assert_eq!(detail_pending_update(&state,id,Some(&b),idle),neutral);
+        state.download_queue.clear();
+        state.downloads.get_mut(&id).unwrap().phase=model::DownloadPhase::Done;
+        assert_eq!(detail_pending_update(&state,id,Some(&b),idle),idle);
+        // Dequeue before first real tick, including a retained terminal tick.
+        assert!(pending_change_facts(id,false,false,None,Some((id,11))));
+        assert!(pending_change_facts(id,false,false,state.downloads.get(&id),Some((id,11))));
+        assert!(!pending_change_facts(id,false,false,None,Some((id+1,11))));
+        assert!(!pending_change_facts(id,false,false,None,None));
+        assert!(!pending_change_facts(id,false,false,state.downloads.get(&id),None));
+        state.download_queue.push(id);
+        state.steam_id=0;
+        assert_eq!(detail_pending_update(&state,id,Some(&b),idle),idle);
+    }
+
+    #[test]
+    fn w52_detail_integrity_is_independent_read_only_and_running_has_priority() {
+        use MainAction::*;
+        for action in [Play, Update, ViewPendingDownloads] {
+            assert_eq!(project_detail_integrity_action(action,true,true), IntegrityVerification);
+            assert_eq!(project_detail_integrity_action(action,true,false), action);
+            assert_eq!(project_detail_integrity_action(action,false,true), action);
+        }
+        let progress = Busy { fraction:0.5, verifying:true, paused:false };
+        for action in [Running, Preparing, progress, Queued, DownloadIssue {paused:true,failed:true}, Install, StorePage] {
+            assert_eq!(project_detail_integrity_action(action,true,true),action);
+        }
+        use client::{IntegrityVerifyPhase as Phase, IntegrityVerifyOutcome as Outcome};
+        for (phase, expected) in [(Phase::Running, IntegrityVerification),
+            (Phase::CancelRequested, IntegrityVerification), (Phase::Terminal(Outcome::Cancelled), Play)]
+        {
+            assert_eq!(project_detail_integrity_action(Play,true,phase.active()),expected);
+        }
+        assert_eq!(detail_integrity_stamp(&client::State::default(),42),None);
     }
 
     #[test]

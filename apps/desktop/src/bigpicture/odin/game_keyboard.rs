@@ -862,6 +862,7 @@ impl Editor {
             self.cancel_touch = None;
             self.cancel_touch_frame = None;
             self.prefs_cache.last_applied = Some(prefs.clone());
+            self.osk.retire_globe_write_for_frame(ctx);
             self.osk.apply_preferences(prefs);
         }
         if allow_pinyin { self.osk.allow_pinyin(true); }
@@ -936,6 +937,26 @@ impl Editor {
     pub(super) fn qa_language(&self) -> &'static str { self.osk.qa_language() }
     pub(super) fn qa_preedit_len(&self) -> usize { self.osk.qa_preedit_len() }
     pub(super) fn qa_visible(&self) -> bool { !self.closed && self.status != Status::Lost }
+    // Fallback cannot prove the target field is ordinary. The host supplies
+    // the account/game/route authority separately; never infer it here.
+    pub(super) fn globe_write_ordinary(&self) -> bool {
+        self.qa_public_keys() && !self.fallback && self.exercise.is_none()
+            && self.osk.game_layer_back_cancels()
+            && (self.status == Status::Active || self.is_steamworks_modal())
+    }
+
+    pub(super) fn take_globe_switch(&mut self, ctx: &egui::Context) -> Option<osk::GlobeLayoutSwitch> {
+        let receipt = self.osk.take_globe_switch(ctx)?;
+        (self.globe_write_ordinary() && receipt.target == Id::unique("odin-native-draft"))
+            .then_some(receipt)
+    }
+
+    pub(super) fn accept_globe_confirmation(&mut self, prefs: OskPreferences) {
+        self.prefs_cache.cached = Some(prefs.clone());
+        self.prefs_cache.last_applied = Some(prefs.clone());
+        self.osk.accept_globe_confirmation(prefs);
+    }
+
     pub(super) fn qa_public_keys(&self) -> bool {
         !self.closed && self.can_edit() && !self.is_password() && self.status != Status::Protected
     }
@@ -1660,6 +1681,29 @@ impl Editor {
 mod tests {
     use crate::bigpicture::test_ui::TestUi;
     use super::*;
+
+    #[test]
+    fn w52_globe_game_ordinary_requires_native_or_known_nonpassword_owner() {
+        let mut editor=Editor::for_game_layer();
+        editor.status = Status::Waiting;
+        assert!(!editor.globe_write_ordinary());
+        editor.status = Status::Active;
+        assert!(editor.globe_write_ordinary());
+        editor.fallback = true;
+        assert!(!editor.globe_write_ordinary());
+        editor.fallback = false;
+        editor.status = Status::Protected;
+        assert!(!editor.globe_write_ordinary());
+        let password=Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id:10, token:"synthetic-only".into(), pid:20, request_id:30,
+            floating:false, password:true, multiline:false, description:String::new(),
+            char_max:12, existing_text:String::new(), rect:None,
+        });
+        assert!(!password.globe_write_ordinary());
+        editor.status=Status::Active;
+        editor.closed=true;
+        assert!(!editor.globe_write_ordinary());
+    }
 
     #[test]
     fn w120_g11_editor_focus_privacy_and_cancel() {

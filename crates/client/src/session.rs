@@ -1290,12 +1290,14 @@ mod prefix_cleanup_receipt_tests {
 pub(super) mod beta_access;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
+mod friend_groups;
 mod workshop_sync;
 pub(super) mod notifications;
 pub(super) mod private_apps;
 mod discovery_preferences;
 mod store_preferences;
 mod chat_policy;
+pub mod group_read_scope;
 mod workshop_search;
 pub use store_preferences::compat_feedback as compatibility_feedback;
 mod cart_scope;
@@ -7170,6 +7172,7 @@ struct Online {
     account: String,
     friends: HashMap<SteamId, Relationship>,
     friend_requests: friend_request::FriendRequestBook,
+    friend_groups: friend_groups::Book,
     personas: HashMap<SteamId, Persona>,
     apps: HashMap<AppId, OwnedApp>,
     playing: Option<AppId>,
@@ -7277,6 +7280,7 @@ struct Online {
     profile_read: Option<login_events::LoginEvents>,
     discovery_reads:crate::discovery::QueueReadLane,
     chat_policy_reads: crate::chat_policy::Lane,
+    group_read_scope: group_read_scope::Lane,
     // Revoke even same-account family replies at the connection boundary.
     family_events: login_events::LoginEvents,
     family_launch: crate::family::FamilyLaunchSnapshot,
@@ -9751,6 +9755,7 @@ async fn online(
         account: account.account_name.clone(),
         friends: HashMap::new(),
         friend_requests: Default::default(),
+        friend_groups: Default::default(),
         personas: HashMap::new(),
         apps: HashMap::new(),
         playing: None,
@@ -9838,6 +9843,7 @@ async fn online(
         profile_read: None,
         discovery_reads:Default::default(),
         chat_policy_reads: Default::default(),
+        group_read_scope: Default::default(),
         family_events: login_events::LoginEvents::new(sink),
         family_launch: Default::default(),
         home_thread_family: Default::default(),
@@ -10736,6 +10742,22 @@ async fn online(
                         st.legacy_link_floor = legacy_link_order();
                         st.from_offline = st.link == Link::Offline;
                         retry_at = Some(reconnect_backoff.manual_retry_at(tokio::time::Instant::now()));
+                    }
+                }
+                Some(Command::ResumeStoreOsCoverage(offer)) => {
+                    // The only continuation is the original admitted PICS
+                    // scope and the exact still-authenticated connection.
+                    if st.cache_refresh.can_publish(st.link==Link::Online)
+                        && st.conn.is_logged_on() && !st.conn.is_closed() && st.conn.steam_id()==st.me
+                    {
+                        let live=library::StoreOsScope{owner:st.me,generation:st.generation,
+                            epoch:st.launch_epoch,turn:st.catalog_retry.personal_turn};
+                        let proven=st.language_licenses.as_ref().is_some_and(|(generation,license)|
+                            *generation==live.generation&&license.owner==live.owner&&license.epoch==live.epoch
+                            &&license.turn==live.turn&&license.apps.is_some());
+                        if proven&&let Some(coverage)=st.store_os.resume(live,offer,st.conn.clone(),&st.apps,store_os_tx.clone()){
+                            sink(Event::StoreOsCoverage(live.publication(coverage)));
+                        }
                     }
                 }
                 Some(Command::GoOffline) => {
@@ -13119,7 +13141,11 @@ async fn online(
                         // Actual accepted rows display immediately; a no-row terminal still
                         // publishes its distinct coverage and never replaces the catalogue.
                         if let Some(view)=update.view{sink(Event::Apps(view));}
-                        sink(Event::StoreOsCoverage(live.publication(update.coverage)));
+                        let mut publication=live.publication(update.coverage);
+                        publication.resume=update.resume.filter(|_|st.language_licenses.as_ref().is_some_and(|(generation,license)|
+                            *generation==live.generation&&license.owner==live.owner&&license.epoch==live.epoch
+                            &&license.turn==live.turn&&license.apps.is_some()));
+                        sink(Event::StoreOsCoverage(publication));
                     }
                 }
             }
@@ -14342,8 +14368,26 @@ impl Online {
                     let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(result) });
                 });
             }
+            emsg::CLIENT_FRIENDS_GROUPS_LIST => {
+                let scope=self.friend_groups_scope();
+                if let Some(receipt)=self.friend_groups.receive(scope,&p) {
+                    sink(Event::FriendGroupsRead(receipt));
+                }
+            }
             emsg::CLIENT_FRIENDS_LIST => {
-                let list: CMsgClientFriendsList = p.body()?;
+                let category_scope=self.friend_groups_scope();
+                let list: CMsgClientFriendsList = match p.body() {
+                    Ok(list)=>list,
+                    Err(error)=>{
+                        // Preserve the old packet error path; only retire this
+                        // dependent category witness, never alter the roster.
+                        if let Some(receipt)=self.friend_groups.observe_roster(category_scope,false,false,
+                            &HashSet::new(),&self.friends) {
+                            sink(Event::FriendGroupsRead(receipt));
+                        }
+                        return Err(error.into());
+                    }
+                };
                 let prior_voice_friends: Vec<_> = self.friends.iter()
                     .filter_map(|(id, rel)| (*rel == Relationship::Friend).then_some(*id)).collect();
                 if !list.bincremental() {
@@ -14395,6 +14439,15 @@ impl Online {
                     }
                 }
                 sink(Event::Friends(self.friends.iter().map(|(k, v)| (*k, *v)).collect()));
+                let category_valid=friend_request_roster_valid
+                    && p.header.steamid.is_none_or(|id|id==0 || id==self.me)
+                    && p.header.eresult.is_none_or(|r|r==1)
+                    && list.friends.iter().filter(|f|is_individual(f.ulfriendid())).all(|f|
+                        f.ulfriendid() as u32!=0 && !matches!(Relationship::from_u32(f.efriendrelationship()),Relationship::Other(_)));
+                if let Some(receipt)=self.friend_groups.observe_roster(category_scope,!list.bincremental(),
+                    category_valid,&friend_request_touched,&self.friends) {
+                    sink(Event::FriendGroupsRead(receipt));
+                }
                 let scope = self.friend_request_scope().filter(|_| friend_request_roster_valid);
                 if let Some(roster) = self.friend_requests.observe(scope, !list.bincremental(),
                     &friend_request_touched, &self.friends, std::time::Instant::now())
@@ -14635,6 +14688,12 @@ impl Online {
                     // Same current authenticated transport; never consume the
                     // push's preferences or automatically requery on a hint.
                     self.chat_policy_reads.changed();
+                } else if self.live_social() && self.account != "demo" && !offline::is_ephemeral(self.me)
+                    && group_read_scope::changed_hint(&p, self.me)
+                {
+                    // Parental notifications only retire the current group
+                    // reading observation. Never inspect the body or requery.
+                    self.group_read_scope.changed();
                 } else if matches!(name.as_str(), "SteamNotificationClient.PreferencesUpdated#1" | "SteamNotificationClient.PreferencesUpdated") {
                     let scope = self.notification_preferences_scope();
                     self.notification_preferences.preferences_updated(&p, scope, &self.conn);
@@ -14773,8 +14832,21 @@ impl Online {
             self.live_social() && self.account != "demo")
     }
 
+    // Dormant, explicit-command-only integration seam. The next lane must
+    // bind a real UI gesture/command; no existing flow invokes this.
+    fn submit_group_read_scope(&self, request: group_read_scope::GroupReadRequest) {
+        group_read_scope::submit(self.conn.clone(), &self.group_read_scope, request,
+            self.me, self.launch_epoch, self.live_social(),
+            self.account != "demo" && !self.account.is_empty() && !offline::is_ephemeral(self.me));
+    }
+
     fn live_social(&self) -> bool {
         social_transport(self.link, self.me, self.conn.steam_id(), self.conn.is_logged_on() && !self.conn.is_closed())
+    }
+
+    fn friend_groups_scope(&self)->Option<crate::friend_groups::Scope> {
+        crate::friend_groups::Scope::current(self.me,self.launch_epoch,self.generation,
+            self.live_social() && self.account!="demo")
     }
 
     fn friend_request_scope(&self) -> Option<friend_request::FriendRequestScope> {
@@ -18357,12 +18429,14 @@ impl Online {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.friend_groups.retire();
                 self.home_thread_family.retire();
                 self.friend_requests.retire();
                 self.network_privacy_login.retire();
                 self.retire_store_os(sink);
                 self.discovery_reads.retire();
                 self.chat_policy_reads.retire();
+                self.group_read_scope.retire();
                 self.family_launch.retire();
                 self.family_launch = Default::default();
                 self.store_recs_attempt = 0;
@@ -18399,6 +18473,7 @@ impl Online {
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, next_link: Link) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
         let offline_mode = next_link == Link::Offline;
+        self.friend_groups.retire();
         self.friend_requests.retire();
         self.private_apps.retire();
         self.inspection_epoch.retire();
@@ -18421,6 +18496,7 @@ impl Online {
         self.profile_events = login_events::LoginEvents::new(sink);
         self.discovery_reads.retire();
         self.chat_policy_reads.retire();
+        self.group_read_scope.retire();
         self.family_events = login_events::LoginEvents::new(sink);
         self.family_launch.retire();
         self.family_launch = Default::default();
@@ -18512,6 +18588,7 @@ impl Online {
         self.profile_events = login_events::LoginEvents::new(sink);
         self.discovery_reads.retire();
         self.chat_policy_reads.retire();
+        self.group_read_scope.retire();
         self.set_link(Link::Online, sink);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = Some((crate::download::held::ticket(), login_events::LoginEvents::new(sink))); }
@@ -18549,6 +18626,12 @@ impl Online {
     /// and notifications. Steam sends licenses, friends and personas itself.
     fn connected(&mut self, sink: &Sink) {
         let live = self.live_social() && self.account != "demo";
+        // Actual current CM generation after the new login/LaunchEpoch/Online
+        // events. Binding is passive: it neither requests nor assumes a 5553.
+        let category_scope=self.friend_groups_scope();
+        if let Some(receipt)=self.friend_groups.bind(category_scope) {
+            sink(Event::FriendGroupsRead(receipt));
+        }
         let conn = &self.conn;
         self.osk_read.begin(self.me, self.launch_epoch, live, || {
             conn.send(GET_OSK_LIST, &CMsgClientGetEmoticonList::default()).is_ok()

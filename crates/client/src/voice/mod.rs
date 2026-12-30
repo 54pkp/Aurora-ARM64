@@ -2228,14 +2228,25 @@ impl Runner {
                         .call
                         .is_some_and(|call| call.phase == CallPhase::InCall);
                 if allowed {
-                    engine.grant_microphone_with_proof(InputCaptureContext {
+                    let context=InputCaptureContext {
                         call: Self::pad_call(*scope),
                         setup: self.engine_setup,
                         settings_revision: self.edits.capture_settings_revision(),
                         capture_revision: self.capture.ticket(),
-                    });
-                    engine.set_muted(false);
-                    engine.set_transmit(true);
+                    };
+                    if !self.edits.devices.contains_key(&SettingsField::Input)
+                        && engine.grant_microphone_with_preference(context,machine.settings.input.as_deref()) {
+                        engine.set_muted(false);
+                        engine.set_transmit(true);
+                    } else {
+                        stop_capture(engine);
+                        // Real pre-open admission denied; the existing scoped
+                        // fault reducer clears precisely this grant, not a
+                        // newer selection/consent. No capture was authorized.
+                        let _=self.tx.send(Msg::EngineEvent(*scope,self.engine_setup,
+                            voice::EngineEvent::InputCaptureFault { context,
+                                reason:"The selected microphone is not current; select and authorize it again".into() }));
+                    }
                 } else {
                     stop_capture(engine);
                 }
@@ -4465,6 +4476,60 @@ mod tests {
         assert!(machine.muted() && !machine.microphone_authorized());
         assert_eq!(runner.capture_ticket, None);
         assert_eq!(machine.state().call.unwrap().mic_problem.as_deref(), Some("Current grant"));
+    }
+
+    #[test]
+    fn w52_media_lost_settles_pending_device_tickets_before_back_and_late_receipts() {
+        let session=VoiceSessionScope{account:1,epoch:2};
+        let (mut runner,_rx,_seen)=offline_friend_runner(session.epoch);
+        let (mut machine,call)=w52_synthetic_voice_room(session);
+        w52_room_permission(&mut runner);
+        machine.settings.readback.session=Some(session);
+        machine.settings.input=Some("fixture-mic-A".into());
+        machine.settings.output=Some("fixture-speaker-A".into());
+        let revision=machine.settings.readback.revision;
+        let input=VoiceSettingsTicket{session,call:Some(call),request:701,revision};
+        let output=VoiceSettingsTicket{request:702,..input};
+        let b_in=Some("fixture-mic-B".to_owned());
+        let b_out=Some("fixture-speaker-B".to_owned());
+        runner.edits.devices.insert(SettingsField::Input,(input,VoiceSettingsChange::Input(b_in.clone())));
+        runner.edits.devices.insert(SettingsField::Output,(output,VoiceSettingsChange::Output(b_out.clone())));
+        machine.settings.readback.input_device.pending=Some((input,b_in.clone()));
+        machine.settings.readback.output_device.pending=Some((output,b_out.clone()));
+        runner.deliver(&mut machine,call,Input::Engine(voice::EngineEvent::MediaLost));
+        runner.deliver(&mut machine,call,Input::Engine(voice::EngineEvent::MediaBack));
+        assert!(runner.edits.devices.is_empty());
+        assert!(machine.settings.readback.input_device.pending.is_none());
+        assert!(machine.settings.readback.output_device.pending.is_none());
+        assert_eq!(machine.state().call.unwrap().phase,CallPhase::InCall);
+        assert!(!machine.microphone_authorized());
+        let in_receipt=machine.settings.readback.input_device.receipt.clone().unwrap();
+        let out_receipt=machine.settings.readback.output_device.receipt.clone().unwrap();
+        assert_eq!(in_receipt.ticket,input);
+        assert_eq!(out_receipt.ticket,output);
+        assert_eq!(in_receipt.outcome,VoiceSettingsOutcome::Unavailable);
+        assert_eq!(out_receipt.outcome,VoiceSettingsOutcome::Unavailable);
+        // New exact ticket after Back: an old B success can't settle it or
+        // change the currently committed preference, even when the name equals.
+        let fresh=VoiceSettingsTicket{request:703,..input};
+        runner.edits.devices.insert(SettingsField::Input,(fresh,VoiceSettingsChange::Input(b_in.clone())));
+        machine.settings.readback.input_device.pending=Some((fresh,b_in.clone()));
+        runner.deliver(&mut machine,call,Input::Engine(voice::EngineEvent::InputDeviceApplied{
+            request:701,selection:b_in.clone(),result:Ok(Some(voice::audio::DeviceRoute{
+                id:b_in.clone().unwrap(),serial:55,instance:7})),
+        }));
+        runner.deliver(&mut machine,call,Input::Engine(voice::EngineEvent::OutputDeviceApplied{
+            request:702,selection:b_out.clone(),result:Ok(Some(voice::audio::DeviceRoute{
+                id:b_out.unwrap(),serial:56,instance:7})),
+        }));
+        assert_eq!(machine.settings.input.as_deref(),Some("fixture-mic-A"));
+        assert_eq!(machine.settings.output.as_deref(),Some("fixture-speaker-A"));
+        assert_eq!(machine.settings.readback.input_device.pending,Some((fresh,b_in)));
+        assert_eq!(machine.settings.readback.input_device.receipt,Some(in_receipt));
+        assert_eq!(machine.settings.readback.output_device.receipt,Some(out_receipt));
+        assert_eq!(machine.settings.readback.revision,revision);
+        assert!(runner.settings_saves.dirty.is_none());
+        assert!(!machine.microphone_authorized());
     }
 
     // Pure reducer fixture: none of its actions start real network or audio.

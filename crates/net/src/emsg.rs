@@ -12,6 +12,8 @@ pub const CLIENT_LOGON_RESPONSE: u32 = 751;
 pub const CLIENT_LOGGED_OFF: u32 = 757;
 pub const CLIENT_PERSONA_STATE: u32 = 766;
 pub const CLIENT_FRIENDS_LIST: u32 = 767;
+/// ClientFriendsGroupsList, receive-only category observation.
+pub const CLIENT_FRIENDS_GROUPS_LIST: u32 = 5553;
 pub const CLIENT_ACCOUNT_INFO: u32 = 768;
 pub const CLIENT_LICENSE_LIST: u32 = 780;
 pub const CLIENT_REQUEST_FRIEND_DATA: u32 = 815;

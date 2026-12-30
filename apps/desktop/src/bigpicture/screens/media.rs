@@ -4,6 +4,7 @@ use super::*;
 mod clip_export;
 mod crop_review;
 mod player;
+pub(in crate::bigpicture) mod saver_shots;
 #[cfg(test)]
 use crate::bigpicture::steam_skin_switch::ActiveSkin;
 use crate::bigpicture::steam_skin_views::{

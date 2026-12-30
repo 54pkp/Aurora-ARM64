@@ -1,0 +1,554 @@
+/*! Explicit local, inactive chat bookmarks. No bootstrap origin is trusted;
+    neither this preference nor a roster reply can open/read a conversation. */
+use super::{VisibleChatScope, VisibleChatTarget};
+use crate::bigpicture::ChatTarget;
+use client::{Event, State};
+use model::SteamId;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_OWNERS: usize = 32;
+const MAX_TABS: usize = 16;
+const MAX_GROUP_EVIDENCE: usize = 512;
+
+/// Serialized content is only typed stable target IDs, never a draft, name,
+/// message, token, profile, media reference, or current navigation state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(crate) enum Target {
+    Friend(SteamId),
+    Group(model::GroupChatId, model::ChatRoomId),
+}
+
+impl From<ChatTarget> for Target {
+    fn from(value: ChatTarget) -> Self {
+        match value {
+            ChatTarget::Friend(id) => Self::Friend(id),
+            ChatTarget::Group(group, room) => Self::Group(group, room),
+        }
+    }
+}
+
+impl From<Target> for ChatTarget {
+    fn from(value: Target) -> Self {
+        match value {
+            Target::Friend(id) => Self::Friend(id),
+            Target::Group(group, room) => Self::Group(group, room),
+        }
+    }
+}
+
+impl Target {
+    fn valid(self, owner: SteamId) -> bool {
+        owner != 0 && match self {
+            Self::Friend(id) => id != 0 && id != owner,
+            Self::Group(group, room) => group != 0 && room != 0,
+        }
+    }
+    fn visible(self) -> VisibleChatTarget {
+        match self {
+            Self::Friend(id) => VisibleChatTarget::Friend(id),
+            Self::Group(group, room) => VisibleChatTarget::Group(group, room),
+        }
+    }
+}
+
+fn read_accounts<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<SteamId, Vec<Target>>, D::Error> {
+    let mut accounts = BTreeMap::<SteamId, Vec<Target>>::deserialize(d)?;
+    // An absent owner is OFF; a present empty list is explicit ON. Do not
+    // guess or truncate an over-limit stored owner's selection.
+    if accounts.len() > MAX_OWNERS { return Ok(BTreeMap::new()); }
+    accounts.retain(|owner, targets| {
+        if *owner == 0 || targets.len() > MAX_TABS { return false; }
+        let mut seen = BTreeSet::new();
+        targets.retain(|target| target.valid(*owner) && seen.insert(*target));
+        true
+    });
+    Ok(accounts)
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Saved {
+    #[serde(deserialize_with = "read_accounts")]
+    accounts: BTreeMap<SteamId, Vec<Target>>,
+    #[serde(skip)]
+    revision: u64,
+}
+
+impl Saved {
+    pub(crate) fn enabled(&self, owner: SteamId) -> bool {
+        owner != 0 && self.accounts.contains_key(&owner)
+    }
+    pub(crate) fn revision(&self) -> u64 { self.revision }
+    pub(crate) fn can_toggle(&self, owner: SteamId) -> bool {
+        owner != 0 && self.revision != u64::MAX
+            && (self.enabled(owner) || self.accounts.len() < MAX_OWNERS)
+    }
+    fn advance(&mut self) -> bool {
+        let Some(next) = self.revision.checked_add(1) else { return false; };
+        self.revision = next;
+        true
+    }
+    pub(crate) fn set_enabled(&mut self, owner: SteamId, before: u64, on: bool) -> bool {
+        if owner == 0 || before != self.revision || self.enabled(owner) == on
+            || on && self.accounts.len() >= MAX_OWNERS || !self.advance() {
+            return false;
+        }
+        if on { self.accounts.insert(owner, Vec::new()); }
+        else { self.accounts.remove(&owner); }
+        true
+    }
+    fn entries(&self, owner: SteamId) -> &[Target] {
+        self.accounts.get(&owner).map_or(&[], Vec::as_slice)
+    }
+    fn record(&mut self, owner: SteamId, before: u64, target: Target) -> bool {
+        if before != self.revision || !self.enabled(owner) || !target.valid(owner)
+            || self.entries(owner).first() == Some(&target) || !self.advance() {
+            return false;
+        }
+        let tabs = self.accounts.get_mut(&owner).expect("enabled owner");
+        tabs.retain(|old| *old != target);
+        tabs.insert(0, target);
+        tabs.truncate(MAX_TABS);
+        true
+    }
+    fn close(&mut self, owner: SteamId, before: u64, target: Target) -> bool {
+        if before != self.revision || !self.entries(owner).contains(&target) || !self.advance() {
+            return false;
+        }
+        self.accounts.get_mut(&owner).expect("remembered owner").retain(|old| *old != target);
+        true
+    }
+    fn prune(&mut self, owner: SteamId, keep: impl Fn(Target) -> bool) {
+        if self.entries(owner).iter().copied().all(&keep) || !self.advance() { return; }
+        if let Some(tabs) = self.accounts.get_mut(&owner) { tabs.retain(|target| keep(*target)); }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Scope {
+    pub(crate) owner: SteamId,
+    epoch: u64,
+    connection_floor: u64,
+    connection: Option<u64>,
+}
+
+impl Scope {
+    fn authenticated(state: &State) -> Option<Self> {
+        (state.phase == client::state::Phase::LoggedIn && state.account != "demo"
+            && state.steam_id != 0 && state.launch_epoch != 0 && state.connection_attempt != Some(0))
+            .then_some(Self { owner: state.steam_id, epoch: state.launch_epoch,
+                connection_floor: state.connection_attempt_floor, connection: state.connection_attempt })
+    }
+}
+
+// The existing state's group_text_roster proves raw unique text-room IDs;
+// its merged cosmetic group model can retain old membership/role fields.
+// Require strictly positive raw membership and read grant as an additional
+// *denial-only* condition (client/chat_groups.rs HistoryIdentity contract).
+fn definite_text_grant(g: &model::ChatGroup) -> Option<bool> {
+    if g.time_joined == 0 || g.my_rank == 0 { return None; }
+    if !matches!(g.my_rank, 20 | 30 | 40 | 50) { return Some(false); }
+    if g.my_rank == 50 { return Some(true); }
+    if g.role_actions.is_empty() { return None; }
+    let mut seen = BTreeSet::new();
+    if g.role_actions.iter().any(|role| !seen.insert(role.role_id)) { return Some(false); }
+    Some(g.role_actions.iter().any(|role| role.role_id != 0 && role.can_view_history
+        && (g.my_role_ids.contains(&role.role_id) ||
+            g.my_role_ids.is_empty() && g.default_role_id == role.role_id)))
+}
+
+#[derive(Clone, Copy)]
+struct GroupEvidence {
+    joined: u32,
+    grant: Option<bool>,
+}
+impl GroupEvidence {
+    fn raw(g: &model::ChatGroup) -> Self {
+        Self { joined: g.time_joined, grant: definite_text_grant(g) }
+    }
+}
+
+/// The reducer can retain group presentation across a same-account reconnect.
+/// A fresh full group list for this observed login is required independently.
+#[derive(Default)]
+pub(crate) struct Session {
+    scope: Option<Scope>,
+    epoch_floor: u64,
+    groups: Option<Scope>,
+    members: BTreeMap<model::GroupChatId, GroupEvidence>,
+    friend_ready_seen: bool,
+    roster_revision: u64,
+}
+
+impl Session {
+    pub(crate) fn current(&self, state: &State) -> Option<Scope> {
+        let scope = Scope::authenticated(state)?;
+        (state.online() && self.scope == Some(scope)).then_some(scope)
+    }
+    pub(crate) fn observe(&mut self, state: &State, event: &Event, saved: &mut Saved) {
+        if matches!(event, Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::Connecting | Event::ConnectingScoped { .. } | Event::LoginCancelled
+            | Event::LoginFailed(_) | Event::ConnectionError { .. } | Event::ConnectionErrorScoped { .. })
+            || matches!(event, Event::Link(link) if *link != client::Link::Online) {
+            self.scope = None;
+            self.groups = None;
+            self.members.clear();
+            self.friend_ready_seen = false;
+            self.epoch_floor = self.epoch_floor.max(state.launch_epoch);
+        }
+        if let Event::LaunchEpoch { owner, epoch } = event {
+            // Initial online login emits its epoch before Link::Online.
+            // A retired epoch or an unrelated owner can never rearm this session.
+            if *epoch > self.epoch_floor && Scope::authenticated(state)
+                .is_some_and(|s| s.owner == *owner && s.epoch == *epoch) {
+                self.epoch_floor = *epoch;
+                self.scope = Scope::authenticated(state);
+                self.groups = None;
+                self.members.clear();
+                self.friend_ready_seen = false;
+            }
+        }
+        let Some(scope) = self.current(state) else { return; };
+        let roster_boundary = matches!(event, Event::Friends(_) | Event::FriendRequestRoster(_)
+            | Event::ChatGroups(_) | Event::ChatGroupUpdated(_) | Event::ChatGroupRemoved(_)
+            | Event::GroupHeaderUpdated(_) | Event::GroupRoomsChanged { .. })
+            || matches!(event, Event::GroupMemberChanged { member, .. } if member.steam_id == scope.owner);
+        if roster_boundary {
+            // A previously shown list cannot be rearmed by a lost-then-new
+            // roster even if several events are drained before the next UI pass.
+            self.roster_revision = self.roster_revision.saturating_add(1);
+        }
+        if self.friend_ready_seen && matches!(event, Event::Friends(_)) {
+            // The current actor publishes its complete updated map before
+            // the new typed roster receipt. A known live friend removed
+            // in that interval must not be revived by an immediate re-add.
+            saved.prune(scope.owner, |target| !matches!(target, Target::Friend(peer)
+                if state.friends.get(&peer) != Some(&model::Relationship::Friend)));
+        }
+        self.friend_ready_seen |= state.friend_request_roster_ready();
+        match event {
+            Event::ChatGroups(list) if list.len() > MAX_GROUP_EVIDENCE => {
+                // Do not retain an unbounded copy of the actor's roster.
+                // Unknown/oversize evidence grants no view and prunes nothing.
+                self.groups = None;
+                self.members.clear();
+            }
+            Event::ChatGroups(list) => {
+                let previous = std::mem::take(&mut self.members);
+                let mut seen = BTreeSet::new();
+                for raw in list.iter().filter(|g| g.id != 0) {
+                    if !seen.insert(raw.id) {
+                        self.members.insert(raw.id, GroupEvidence { joined: 0, grant: None });
+                        continue;
+                    }
+                    if raw.time_joined != 0 && previous.get(&raw.id).is_some_and(|old|
+                        old.joined != 0 && old.joined != raw.time_joined) {
+                        saved.prune(scope.owner, |target| !matches!(target, Target::Group(g, _) if g == raw.id));
+                    }
+                    self.members.insert(raw.id, GroupEvidence::raw(raw));
+                }
+                self.groups = Some(scope);
+            }
+            Event::ChatGroupRemoved(group) => {
+                self.members.remove(group);
+                saved.prune(scope.owner, |target| !matches!(target, Target::Group(g, _) if g == *group));
+            }
+            Event::ChatGroupUpdated(raw) if self.groups == Some(scope) => {
+                if let Some(old) = self.members.get_mut(&raw.id) {
+                    if raw.time_joined != 0 && old.joined != 0 && raw.time_joined != old.joined {
+                        // State also retires its room roster on this change;
+                        // wait for a new authenticated complete list.
+                        *old = GroupEvidence { joined: 0, grant: None };
+                        saved.prune(scope.owner, |target| !matches!(target, Target::Group(g, _) if g == raw.id));
+                    } else if raw.full_loaded && raw.time_joined != 0 && old.joined == raw.time_joined {
+                        *old = GroupEvidence::raw(raw);
+                    } else if raw.my_rank != 0 && !matches!(raw.my_rank, 20 | 30 | 40 | 50) {
+                        old.grant = Some(false);
+                    } else if !raw.role_actions.is_empty() {
+                        // A partial assignment can retire a prior grant,
+                        // never fill in missing member identity from cache.
+                        if let Some(current) = state.chat_groups.get(&raw.id)
+                            && old.joined != 0 && current.time_joined == old.joined
+                        {
+                            if definite_text_grant(current) != Some(true) {
+                                old.grant = definite_text_grant(current);
+                            }
+                        } else { old.grant = None; }
+                    }
+                }
+            }
+            Event::GroupHeaderUpdated(raw) if self.groups == Some(scope) => {
+                if !raw.role_actions.is_empty() {
+                    if let Some(old) = self.members.get_mut(&raw.id) {
+                        // The existing State owns the header merge. Only deny
+                        // or preserve our earlier raw grant; never rearm one
+                        // from the cosmetic merged model.
+                        if let Some(current) = state.chat_groups.get(&raw.id) {
+                            if definite_text_grant(current) != Some(true) {
+                                old.grant = definite_text_grant(current);
+                            }
+                        } else { old.grant = None; }
+                    }
+                }
+            }
+            _ => {}
+        }
+        // Unknown roster is not a denial or permission: keep stored IDs
+        // dormant until an authoritative current roster arrives.
+        if saved.enabled(scope.owner) {
+            saved.prune(scope.owner, |target| {
+                !self.known(state, scope, target) || self.witness(state, scope, target).is_some()
+            });
+        }
+    }
+    fn known(&self, state: &State, scope: Scope, target: Target) -> bool {
+        self.current(state) == Some(scope) && match target {
+            Target::Friend(_) => state.friend_request_roster_ready(),
+            Target::Group(group, _) => self.groups == Some(scope)
+                && self.members.get(&group).is_none_or(|evidence| evidence.grant.is_some()),
+        }
+    }
+    fn witness(&self, state: &State, scope: Scope, target: Target) -> Option<Witness> {
+        if !target.valid(scope.owner) || !self.known(state, scope, target) { return None; }
+        if let Target::Group(group, _) = target {
+            let raw = self.members.get(&group)?;
+            let current = state.chat_groups.get(&group)?;
+            if raw.grant != Some(true) || raw.joined == 0 || raw.joined != current.time_joined
+                || definite_text_grant(current) != Some(true) { return None; }
+        }
+        let proof = VisibleChatScope::current(state, target.visible())?;
+        Some(Witness { target, proof })
+    }
+    pub(crate) fn record(&self, state: &State, saved: &mut Saved, scope: Scope,
+        before: u64, target: Target) -> bool {
+        self.witness(state, scope, target).is_some() && saved.record(scope.owner, before, target)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Witness {
+    pub(crate) target: Target,
+    proof: VisibleChatScope,
+}
+
+/// Ephemeral listing for one explicit Friends visit. It cannot be serialized,
+/// carry new late entries, or execute a chat command itself.
+pub(crate) struct View {
+    scope: Scope,
+    visit: u64,
+    request: u64,
+    revision: u64,
+    roster_revision: u64,
+    items: Vec<Witness>,
+}
+
+impl View {
+    pub(crate) fn request(session: &Session, state: &State, saved: &Saved, scope: Scope, visit: u64,
+        request: u64) -> Option<Self> {
+        if visit == 0 || request == 0 || session.current(state) != Some(scope) || !saved.enabled(scope.owner)
+            || session.roster_revision == u64::MAX {
+            return None;
+        }
+        let items = saved.entries(scope.owner).iter().filter_map(|&target|
+            session.witness(state, scope, target)).collect();
+        Some(Self { scope, visit, request, revision: saved.revision(),
+            roster_revision: session.roster_revision, items })
+    }
+    pub(crate) fn request_id(&self) -> u64 { self.request }
+    pub(crate) fn current(&self, session: &Session, state: &State, saved: &Saved, scope: Scope, visit: u64) -> bool {
+        self.scope == scope && self.visit == visit && session.current(state) == Some(scope)
+            && saved.enabled(scope.owner) && saved.revision() == self.revision
+            && session.roster_revision == self.roster_revision && self.roster_revision != u64::MAX
+    }
+    pub(crate) fn items(&self, session: &Session, state: &State, saved: &Saved, scope: Scope, visit: u64) -> Vec<Witness> {
+        if !self.current(session, state, saved, scope, visit) { return Vec::new(); }
+        self.items.iter().copied().filter(|item| saved.entries(scope.owner).contains(&item.target)
+            && session.witness(state, scope, item.target) == Some(*item)).collect()
+    }
+    pub(crate) fn permits(&self, session: &Session, state: &State, saved: &Saved, scope: Scope,
+        visit: u64, item: Witness) -> bool {
+        self.current(session, state, saved, scope, visit) && self.items.contains(&item)
+            && saved.entries(scope.owner).contains(&item.target)
+            && session.witness(state, scope, item.target) == Some(item)
+    }
+    pub(crate) fn close(&mut self, session: &Session, state: &State, saved: &mut Saved, scope: Scope,
+        visit: u64, item: Witness) -> bool {
+        if !self.permits(session, state, saved, scope, visit, item)
+            || !saved.close(scope.owner, self.revision, item.target) { return false; }
+        self.items.retain(|old| *old != item);
+        self.revision = saved.revision();
+        true
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use client::Link;
+
+    fn step(session: &mut Session, state: &mut State, saved: &mut Saved, event: Event) {
+        state.apply(&event);
+        session.observe(state, &event, saved);
+    }
+
+    fn login(session: &mut Session, state: &mut State, saved: &mut Saved, owner: u64, epoch: u64) -> Scope {
+        step(session,state,saved,Event::LoggedIn { steam_id:owner, account:"synthetic".into() });
+        step(session,state,saved,Event::LaunchEpoch { owner, epoch });
+        step(session,state,saved,Event::Link(Link::Online));
+        session.current(state).unwrap()
+    }
+
+    fn enable(saved: &mut Saved, owner: u64) {
+        let rev=saved.revision();
+        assert!(saved.set_enabled(owner,rev,true));
+    }
+
+    fn group(joined: u32, rooms: &[u64]) -> model::ChatGroup {
+        model::ChatGroup {
+            id: 50, name: "fixture".into(), time_joined: joined, my_rank: 20,
+            my_role_ids: vec![1],
+            role_actions: vec![model::ChatRoleActions { role_id: 1, can_view_history: true, ..Default::default() }],
+            rooms: rooms.iter().map(|&id| model::ChatRoomChannel { id, name: "fixture".into(), ..Default::default() }).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[derive(Default)]
+    struct Memory(BTreeMap<String,String>);
+    impl eframe::Storage for Memory {
+        fn get_string(&self,key:&str)->Option<String>{self.0.get(key).cloned()}
+        fn set_string(&mut self,key:&str,value:String){self.0.insert(key.into(),value);}
+        fn remove_string(&mut self,key:&str){self.0.remove(key);}
+        fn flush(&mut self){}
+    }
+
+    #[test]
+    fn w52_chat_restore_pref_is_opt_in_typed_bounded_and_only_clears_owner() {
+        let mut prefs = super::super::Prefs::default();
+        let saved = &mut prefs.chat_tab_restore;
+        assert!(!saved.enabled(11) && !saved.enabled(0));
+        assert!(!saved.set_enabled(0,0,true));
+        enable(saved,11); enable(saved,12);
+        for id in 100..140 {
+            assert!(saved.record(11,saved.revision(),Target::Friend(id)));
+        }
+        assert_eq!(saved.entries(11).len(),MAX_TABS);
+        assert_eq!(saved.entries(11).first(),Some(&Target::Friend(139)));
+        assert!(!saved.record(11,saved.revision(),Target::Friend(11)));
+        assert!(!saved.record(11,saved.revision(),Target::Group(50,0)));
+        assert!(saved.record(12,saved.revision(),Target::Group(60,70)));
+        let old=saved.revision();
+        assert!(saved.set_enabled(11,old,false));
+        assert!(!saved.set_enabled(11,old,true)); // stale settings gesture
+        assert!(!saved.enabled(11) && saved.entries(11).is_empty());
+        assert_eq!(saved.entries(12), &[Target::Group(60,70)]);
+        let mut memory=Memory::default();
+        eframe::set_value(&mut memory,"prefs",&prefs);
+        let roundtrip:super::super::Prefs=eframe::get_value(&memory,"prefs").unwrap();
+        assert!(!roundtrip.chat_tab_restore.enabled(11));
+        assert_eq!(roundtrip.chat_tab_restore.entries(12), &[Target::Group(60,70)]);
+        assert_eq!(roundtrip.chat_tab_restore.revision(),0); // no runtime authority serialized
+        assert!(!serde_json::from_value::<super::super::Prefs>(serde_json::json!({}))
+            .unwrap().chat_tab_restore.enabled(11)); // absent old field is OFF
+    }
+
+    #[test]
+    fn w52_chat_restore_request_is_inert_until_fresh_roster_and_explicit_close() {
+        let (mut state,mut session,mut saved)=(State::default(),Session::default(),Saved::default());
+        enable(&mut saved,11);
+        let target=Target::Group(50,51);
+        assert!(saved.record(11,saved.revision(),target)); // persisted prior explicit bookmark only
+        assert!(session.current(&state).is_none()); // boot/unknown cannot restore
+        let scope=login(&mut session,&mut state,&mut saved,11,7);
+        let before=View::request(&session,&state,&saved,scope,1,1).unwrap();
+        assert!(before.items(&session,&state,&saved,scope,1).is_empty());
+        // Neither raw friend data nor a remembered numeric target attests a fresh friend roster.
+        step(&mut session,&mut state,&mut saved,Event::Friends(vec![(99,model::Relationship::Friend)]));
+        let revision=saved.revision();
+        assert!(!session.record(&state,&mut saved,scope,revision,Target::Friend(99)));
+        step(&mut session,&mut state,&mut saved,Event::ChatGroups(vec![group(9,&[51,52])]));
+        assert!(before.items(&session,&state,&saved,scope,1).is_empty()); // no late auto-reveal
+        let mut view=View::request(&session,&state,&saved,scope,1,2).unwrap();
+        let items=view.items(&session,&state,&saved,scope,1);
+        assert_eq!(items.len(),1);
+        assert_eq!(items[0].target,target);
+        assert!(view.items(&session,&state,&saved,scope,2).is_empty()); // Back/new visit
+        assert_eq!(saved.entries(11), &[target]); // ordinary Back never deletes
+        assert!(state.group_messages.is_empty()); // listing never fetches or reads
+        assert!(view.close(&session,&state,&mut saved,scope,1,items[0]));
+        assert!(!view.close(&session,&state,&mut saved,scope,1,items[0]));
+        assert!(saved.entries(11).is_empty());
+        assert!(View::request(&session,&state,&saved,scope,1,3).unwrap().items(
+            &session,&state,&saved,scope,1).is_empty());
+    }
+
+    #[test]
+    fn w52_chat_restore_friend_removal_between_roster_receipts_retires_local_bookmark() {
+        let (mut state,mut session,mut saved)=(State::default(),Session::default(),Saved::default());
+        enable(&mut saved,11);
+        let scope=login(&mut session,&mut state,&mut saved,11,7);
+        let target=Target::Friend(99);
+        assert!(saved.record(11,saved.revision(),target));
+        step(&mut session,&mut state,&mut saved,Event::Friends(vec![(99,model::Relationship::Friend)]));
+        // The real actor-only typed roster producer is crate-private. Seed
+        // only the earlier-observation marker for this local removal branch,
+        // never a fake state permission: even now no item can be offered.
+        session.friend_ready_seen=true;
+        assert!(session.witness(&state,scope,target).is_none());
+        step(&mut session,&mut state,&mut saved,Event::Friends(Vec::new()));
+        assert!(saved.entries(11).is_empty());
+        step(&mut session,&mut state,&mut saved,Event::Friends(vec![(99,model::Relationship::Friend)]));
+        assert!(saved.entries(11).is_empty());
+        assert!(session.witness(&state,scope,target).is_none());
+    }
+
+    #[test]
+    fn w52_chat_restore_relogin_raw_group_merge_and_permission_loss_do_not_revive() {
+        let (mut state,mut session,mut saved)=(State::default(),Session::default(),Saved::default());
+        enable(&mut saved,11);enable(&mut saved,12);
+        let scope=login(&mut session,&mut state,&mut saved,11,7);
+        let target=Target::Group(50,51);
+        step(&mut session,&mut state,&mut saved,Event::ChatGroups(vec![group(9,&[51])]));
+        let rev=saved.revision();
+        assert!(session.record(&state,&mut saved,scope,rev,target)); // actual exact positive
+        let view=View::request(&session,&state,&saved,scope,1,1).unwrap();
+        let item=view.items(&session,&state,&saved,scope,1)[0];
+        step(&mut session,&mut state,&mut saved,Event::LoggedIn {steam_id:11,account:"synthetic".into()});
+        step(&mut session,&mut state,&mut saved,Event::LaunchEpoch {owner:11,epoch:7});
+        assert!(session.current(&state).is_none());
+        step(&mut session,&mut state,&mut saved,Event::ChatGroups(vec![group(9,&[51])]));
+        assert!(session.current(&state).is_none()); // delayed raw roster before new authority
+        let fresh=login(&mut session,&mut state,&mut saved,11,8);
+        assert!(!view.permits(&session,&state,&saved,fresh,1,item));
+        assert!(View::request(&session,&state,&saved,fresh,2,2).unwrap().items(
+            &session,&state,&saved,fresh,2).is_empty()); // stale merged old group is not a roster
+        let mut incomplete=group(9,&[51]);
+        incomplete.role_actions.clear(); // model merge fills from old, raw does not
+        step(&mut session,&mut state,&mut saved,Event::ChatGroups(vec![incomplete]));
+        assert!(!state.chat_groups[&50].role_actions.is_empty());
+        assert!(session.witness(&state,fresh,target).is_none());
+        assert_eq!(saved.entries(11), &[target]); // unknown is dormant, not a fabricated denial
+        step(&mut session,&mut state,&mut saved,Event::ChatGroups(vec![group(9,&[51])]));
+        assert!(session.witness(&state,fresh,target).is_some());
+        let mut denied=group(9,&[51]);
+        denied.role_actions[0].can_view_history=false;
+        step(&mut session,&mut state,&mut saved,Event::GroupHeaderUpdated(denied));
+        assert!(session.witness(&state,fresh,target).is_none());
+        assert!(saved.entries(11).is_empty());
+        step(&mut session,&mut state,&mut saved,Event::ChatGroups(vec![group(9,&[51])]));
+        assert!(saved.entries(11).is_empty()); // permission return doesn't restore removed item
+        let rev=saved.revision();
+        assert!(session.record(&state,&mut saved,fresh,rev,target));
+        step(&mut session,&mut state,&mut saved,Event::ChatGroupRemoved(50));
+        assert!(saved.entries(11).is_empty());
+        let other=login(&mut session,&mut state,&mut saved,12,9);
+        assert_ne!(other.owner,fresh.owner);
+        assert!(View::request(&session,&state,&saved,fresh,3,3).is_none());
+        assert!(saved.entries(12).is_empty());
+        step(&mut session,&mut state,&mut saved,Event::Link(Link::Offline));
+        step(&mut session,&mut state,&mut saved,Event::Link(Link::Online));
+        assert!(session.current(&state).is_none());
+    }
+}

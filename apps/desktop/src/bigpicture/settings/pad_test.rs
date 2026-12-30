@@ -1555,6 +1555,7 @@ fn visible(live: &LiveInput) -> LiveInput {
     let mut v = live.clone();
     // The rounded display sample must never advertise authority for its values.
     v.raw_gyro_report = None;
+    v.fallback_quicktest = None; // rounded display values are not producer evidence
     for x in [
         &mut v.raw_lx,
         &mut v.raw_ly,
@@ -1830,6 +1831,7 @@ struct View {
     disconnected: bool,
     armed: Vec<Arc<ProbeAddress>>,
     generation: Option<u32>,
+    fallback: Option<client::pads::FallbackQuickTestStamp>,
     rebound_focus: Option<Id>,
     host: Option<TestOrigin>,
     wizard_visit: Option<super::controller_wizard::WizardVisit>,
@@ -1960,6 +1962,17 @@ impl View {
         generation: impl Fn(&str) -> Option<u32>,
     ) -> Option<(&'a DetectedController, bool)> {
         if self.disconnected { return None; }
+        if let Some(expected) = self.fallback {
+            let mut exact = pads.iter().filter(|pad| initial.matches(pad) && self.transport == Some(pad.connection)
+                && initial.has_gyro == pad.has_gyro && wizard_generation_current(self.host,self.generation,generation(&pad.id))
+                && pad.live.fallback_quicktest.is_some_and(|stamp| stamp.at_or_after(expected)));
+            let pad = exact.next()?;
+            if exact.next().is_some() || !addressable(pads, pad) { return None; }
+            if let Some(visit) = &self.detail_visit {
+                if !visit.resolve(pads, &generation).is_some_and(|selected| std::ptr::eq(selected, pad)) { return None; }
+            }
+            return Some((pad, false));
+        }
         if let Some(visit) = &self.detail_visit {
             // The detail card is a physical visit, not a generic observer that
             // can follow a replacement Odin composite or reusable input slot.
@@ -1995,6 +2008,7 @@ impl View {
         self.live = None;
         self.stick_observed_at = None;
         self.transport = None;
+        self.fallback = None;
         self.armed.clear();
         self.held = None;
         self.motion_capture.stop();
@@ -2057,6 +2071,7 @@ impl View {
                 }
             }
             self.transport = Some(pad.connection);
+            if self.fallback.is_some() { self.fallback = pad.live.fallback_quicktest; }
             self.has_rumble = pad.has_rumble;
             if !pad.has_rumble {
                 self.retire_probe();
@@ -2120,6 +2135,7 @@ impl View {
             self.stale = false;
         } else if !chosen_id.is_empty()
             && match_count == 0
+            && self.fallback.is_none()
             && !self.exact_gyro_instance
             && !self.host.is_some_and(TestOrigin::pins_instance)
             && self.detail_visit.is_none()
@@ -2138,6 +2154,13 @@ impl View {
             self.disconnected = true;
             self.bound = None;
             self.generation = None;
+            // Retain the historical stamp only for negative retirement of
+            // its own old held state; disconnected views never resolve again.
+            if self.fallback.is_some() {
+                self.armed.clear();
+                self.held = None;
+                self.motion_back = false;
+            }
             self.rebound_focus = None;
             self.transport = None;
             self.has_rumble = false;
@@ -2215,6 +2238,9 @@ impl View {
         // Refresh the expiry deadline without repainting unchanged axes on
         // every input publication.
         previous.stick_observed_at = self.stick_observed_at;
+        if previous.fallback.zip(self.fallback).is_some_and(|(old,new)| old.same_source(new)) {
+            previous.fallback = self.fallback; // raw subpixel changes alone do not wake the UI
+        }
         renewed || stick_resumed || *self != previous
     }
 }
@@ -2240,11 +2266,11 @@ impl Test {
         swap: bool,
         rt: &tokio::runtime::Handle,
     ) -> Self {
-        let TestRequest { mut pad, transport, generation, display_name: label, origin,
+        let TestRequest { mut pad, transport, generation, fallback, display_name: label, origin,
             detail_visit, wizard_visit, .. } = request;
         let read_only = origin.read_only();
         let shared = Arc::new(Mutex::new(View { transport: Some(transport), selected_back_only: read_only,
-            host: Some(origin), generation,
+            host: Some(origin), generation, fallback,
             details: (origin == TestOrigin::CalibrationReadOnly).then(details::Tracking::default),
             detail_visit, wizard_visit, ..View::default() }));
         let data = shared.clone();
@@ -2275,9 +2301,17 @@ impl Test {
         #[cfg(not(target_os = "linux"))]
         let _ = rt;
         let observe = move |next: &DetectionSnapshot| {
+            // Never hold the tester lock while reading the producer snapshot.
+            let observed = fallback.and_then(|expected| next.controllers.iter().find(|p| watch.matches(p))
+                .and_then(client::pads::fallback_quicktest_source)
+                .filter(|stamp| stamp.at_or_after(expected)));
             let changed = {
                 let mut view = data.lock().unwrap_or_else(|e| e.into_inner());
-                view.ingest(&watch, next, swap, Instant::now())
+                if fallback.is_some() && observed.is_none() {
+                    view.ingest_pads(&watch, &[], swap, Instant::now())
+                } else {
+                    view.ingest(&watch, next, swap, Instant::now())
+                }
             };
             if changed {
                 wake.request_repaint_after_for(Duration::from_millis(16), egui::ViewportId::ROOT);
@@ -2407,6 +2441,7 @@ pub(super) struct TestRequest {
     pad: Device,
     transport: client::ConnectionKind,
     generation: Option<u32>,
+    fallback: Option<client::pads::FallbackQuickTestStamp>,
     display_name: String,
     row_id: Id,
     origin: TestOrigin,
@@ -2428,6 +2463,7 @@ impl TestRequest {
             pad: Device::from(item),
             transport: item.connection,
             generation: reader_generation(&item.id),
+            fallback: fallback_test_source(origin, item),
             display_name: controller_label(item),
             row_id: Id::unique(("bp-set-row", CONTROLLER, key.as_str())),
             origin,
@@ -2461,6 +2497,28 @@ impl TestRequest {
     }
 }
 
+fn fallback_test_required(origin: TestOrigin, backend: &str) -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && origin == TestOrigin::CalibrationReadOnly && matches!(backend, "evdev" | "js")
+}
+
+fn fallback_test_source(origin: TestOrigin, pad: &DetectedController) -> Option<client::pads::FallbackQuickTestStamp> {
+    if !fallback_test_required(origin, pad.backend) { return None; }
+    client::pads::fallback_quicktest_source(pad)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_fallback_quicktest_does_not_admit_unsupported_backend_or_formal_calibration() {
+    assert!(!fallback_test_required(TestOrigin::ExistingRoot, "evdev"));
+    assert!(!fallback_test_required(TestOrigin::WizardObserve, "evdev"));
+    assert!(!fallback_test_required(TestOrigin::WizardGyro, "js"));
+    assert!(!fallback_test_required(TestOrigin::CalibrationReadOnly, "SDL3"));
+    assert!(!fallback_test_required(TestOrigin::CalibrationReadOnly, "sysfs"));
+    assert_eq!(fallback_test_required(TestOrigin::CalibrationReadOnly, "evdev"),
+        cfg!(all(target_os = "linux", target_arch = "aarch64")));
+}
+
 fn activate_with(
     bp: &mut BigPicture,
     ctx: &Context,
@@ -2486,7 +2544,11 @@ fn activate_with(
         visit.resolve(&snapshot.controllers, client::ActionSetSummary::input_action_device_generation)
             .is_some_and(|pad| request.pad.matches(pad) && pad.connection == request.transport)
     });
-    if !exact || !request.pad.available(&snapshot.controllers)
+    let fallback_current = !fallback_test_required(request.origin, request.pad.backend)
+        || request.fallback.is_some_and(|expected| snapshot.controllers.iter().any(|p|
+            request.pad.matches(p) && p.connection == request.transport
+                && fallback_test_source(request.origin, p).is_some_and(|stamp| stamp.at_or_after(expected))));
+    if !exact || !fallback_current || !request.pad.available(&snapshot.controllers)
         || request.generation != reader_generation(&request.pad.id)
         || !snapshot.controllers.iter().any(|p| request.pad.matches(p) && p.connection == request.transport
             && request.pad.has_gyro == p.has_gyro)
@@ -3051,7 +3113,13 @@ impl BigPicture {
         let source = { let _ = test; None };
         // The shared observer lock is no longer held before retiring the
         // producer batch or dropping the original subscription.
-        super::super::input::retire_quicktest_batch(self, ctx, source);
+        let fallback = if test.read_only {
+            let view = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+            view.fallback
+        } else { None };
+        // Only the input producer can verify fresh data. A historical stamp
+        // may cancel its exact old held state, never authenticate replacement.
+        super::super::input::retire_quicktest_batch(self, ctx, source, fallback);
         self.settings.controller_cache = None;
         self.settings.stop_input_test();
         true
@@ -3101,7 +3169,13 @@ fn input_test_at_with_clock(
         && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings);
     let (mut view, pad_probe, pad_back, observation_now) = {
         let test = bp.settings.input_test.as_ref().unwrap();
+        let fallback = test.shared.lock().unwrap_or_else(|e| e.into_inner()).fallback;
+        let fallback_current = fallback.is_none_or(|stamp| client::pads::fallback_quicktest_current(stamp).is_some());
+        if fallback.is_some() { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if !fallback_current && reader.fallback == fallback {
+            reader.ingest_pads(&test.pad, &[], swap, observation_clock());
+        }
         // A publication may arrive after the frame's action clock. Sample its
         // clock inside this acquisition and do not draw an expired generation
         // even when no controller observation has woken the reader yet.

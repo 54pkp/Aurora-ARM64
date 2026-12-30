@@ -1136,6 +1136,24 @@ struct LauncherPaste {
     ticket: eframe::scoped_text_paste::Ticket,
 }
 
+/// One accepted visible layout switch; never durable by itself.
+pub(super) struct GlobeLayoutSwitch {
+    pub(super) before: OskPreferences,
+    pub(super) from: OskInputLanguage,
+    pub(super) to: OskInputLanguage,
+    pass: (egui::ViewportId, u64, u64),
+    pub(super) target: Id,
+    revision: u64,
+}
+
+#[cfg(test)]
+impl GlobeLayoutSwitch {
+    pub(super) fn fixture(before: OskPreferences, from: OskInputLanguage, to: OskInputLanguage) -> Self {
+        Self { before, from, to, pass: (egui::ViewportId::ROOT, 1, 1),
+            target: Id::unique("synthetic-globe-only"), revision: 1 }
+    }
+}
+
 /// Keyboard mode, caret, focus, and touchpad state shared across Big Picture screens.
 pub struct OskState {
     pub cyrillic: bool,
@@ -1186,6 +1204,8 @@ pub struct OskState {
     position_surface: OskPositionSurface,
     prefs_initialized: bool,
     last_ctx_prefs: Option<OskPreferences>,
+    globe_switch: Option<GlobeLayoutSwitch>,
+    globe_last_frame: Option<(egui::ViewportId, u64)>,
     pub ctrl: bool,
     pub alt: bool,
     pub master_bar: bool,
@@ -1304,6 +1324,8 @@ impl Default for OskState {
             position_surface: OskPositionSurface::Desktop,
             prefs_initialized: false,
             last_ctx_prefs: None,
+            globe_switch: None,
+            globe_last_frame: None,
             ctrl: false,
             alt: false,
             master_bar: false,
@@ -1822,8 +1844,9 @@ impl OskState {
         self.prefs.position_for(self.position_surface)
     }
 
-    // The saved default belongs to a fresh visit. Globe is local to the
-    // active visit and is never written back by a sensitive field.
+    // Saved default belongs to a fresh visit. The existing local-only
+    // switch API remains local. Only a scoped ordinary host may consume the
+    // visible Globe receipt and confirm a new saved default.
     fn apply_saved_visit_layout(&mut self) -> bool {
         if let Some(layout) = self.prefs.selected_layout_for_field(self.chinese_layout) {
             self.set_active_layout(layout);
@@ -1847,6 +1870,7 @@ impl OskState {
         if let Some(updated) = ctx_prefs {
             if !self.prefs_initialized || self.last_ctx_prefs.as_ref() != Some(&updated) {
                 self.last_ctx_prefs = Some(updated.clone());
+                self.retire_globe_write_for_frame(ctx);
                 self.apply_preferences(updated);
             }
         } else if !self.prefs_initialized {
@@ -1856,6 +1880,7 @@ impl OskState {
             {
                 startup.theme = self.theme_preset;
             }
+            self.retire_globe_write_for_frame(ctx);
             self.apply_preferences(startup);
         }
     }
@@ -1883,6 +1908,10 @@ impl OskState {
             OskInputLanguage::DeDeQwertz => "DeDeQwertz",
             OskInputLanguage::FrFrAzerty => "FrFrAzerty",
             OskInputLanguage::EsEsQwerty => "EsEsQwerty",
+            OskInputLanguage::DaDkQwerty => "DaDkQwerty",
+            OskInputLanguage::NbNoQwerty => "NbNoQwerty",
+            OskInputLanguage::SvSeQwerty => "SvSeQwerty",
+            OskInputLanguage::FiFiQwerty => "FiFiQwerty",
         }
     }
 
@@ -1908,7 +1937,9 @@ impl OskState {
             }
             OskInputLanguage::EnUsQwerty | OskInputLanguage::ZhCnPinyin
             | OskInputLanguage::DeDeQwertz | OskInputLanguage::FrFrAzerty
-            | OskInputLanguage::EsEsQwerty => {
+            | OskInputLanguage::EsEsQwerty | OskInputLanguage::DaDkQwerty
+            | OskInputLanguage::NbNoQwerty | OskInputLanguage::SvSeQwerty
+            | OskInputLanguage::FiFiQwerty => {
                 // Sensitive fields (`chinese_layout == false`) strictly block Pinyin.
                 self.pinyin_enabled = false;
                 self.cyrillic = false;
@@ -2034,10 +2065,58 @@ impl OskState {
         self.reanchor_layout_navigation(anchor);
     }
 
+    // A preference/route refresh may change what the visible Globe means.
+    // Retire only durable admission for this frame, not existing local keys.
+    pub(super) fn retire_globe_write_for_frame(&mut self, ctx: &egui::Context) {
+        self.globe_switch = None;
+        self.globe_last_frame = Some((ctx.viewport_id(), ctx.cumulative_frame_nr()));
+    }
+
+    // Only actual accepted KeyOp::ToggleLang invokes this. Automatic layout
+    // fallback, direct switch_layout callers, filtered composition and
+    // stale input cannot create a durable receipt.
+    fn switch_layout_from_globe(&mut self, ctx: &egui::Context) {
+        let frame = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+        let pass = (frame.0, frame.1, ctx.cumulative_pass_nr());
+        let from = self.current_language();
+        let cycle = self.allowed_layout_cycle();
+        let target = self.active_target;
+        let candidate = self.prefs_initialized && !self.composing()
+            && !self.physical_draft_frame(ctx) && self.preedit_edit_frame != Some(frame.1)
+            && cycle == self.prefs.enabled_languages && cycle.len() > 1
+            && cycle.contains(&from) && target.is_some()
+            && self.globe_last_frame != Some(frame)
+            && ctx.current_pass_index() == 0 && !ctx.will_discard()
+            && super::handoff::focused(ctx);
+        let before = candidate.then(|| self.prefs.clone());
+        self.globe_last_frame = Some(frame);
+        self.switch_layout();
+        self.globe_switch = before.and_then(|before| {
+            let to = self.current_language();
+            (to != from && before.enabled_languages.contains(&to)).then(|| GlobeLayoutSwitch {
+                before, from, to, pass, target: target.unwrap(), revision: self.native_layout_revision,
+            })
+        });
+    }
+
+    pub(super) fn take_globe_switch(&mut self, ctx: &egui::Context) -> Option<GlobeLayoutSwitch> {
+        let receipt = self.globe_switch.take()?;
+        (receipt.pass == (ctx.viewport_id(), ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr())
+            && ctx.current_pass_index() == 0 && !ctx.will_discard()
+            && super::handoff::focused(ctx) && self.active_target == Some(receipt.target)
+            && self.native_layout_revision == receipt.revision && self.current_language() == receipt.to
+            && self.prefs == receipt.before && !self.composing()).then_some(receipt)
+    }
+
+    pub(super) fn accept_globe_confirmation(&mut self, prefs: OskPreferences) {
+        self.last_ctx_prefs = Some(prefs.clone());
+        self.apply_preferences(prefs);
+    }
+
     pub fn rows(&self) -> [std::borrow::Cow<'static, str>; 4] {
         use std::borrow::Cow;
         if let Some(matrix) = direct_layouts::matrix(self.current_language()) {
-            return if self.symbols { direct_layouts::compact_symbols() }
+            return if self.symbols { direct_layouts::compact_symbols(self.current_language()) }
                 else { matrix.compact_rows(self.shift, self.caps) }.map(Cow::Owned);
         }
         let rows = if self.symbols {
@@ -4910,6 +4989,7 @@ fn draw_overlay_pass(
     let _own_cues = super::nav_sound::mute_generic_focus_cues(ui.ctx());
     // Never acknowledge unconsumed input in a later render/owner.
     state.pending_emoji_edit = None;
+    state.globe_switch = None;
     if !state.accepts_input(ui.ctx()) {
         return Vec::new();
     }
@@ -5859,7 +5939,7 @@ fn draw_panel(
                             KeyOp::EmojiItem(item), tint, tint.map(|_| "Tone"));
                     }
                 } else {
-                    let ch = if native_matrix.is_some() { direct_layouts::SYMBOLS[ri][ci] }
+                    let ch = if native_matrix.is_some() { direct_layouts::symbols(language)[ri][ci] }
                         else { STEAM_SYMBOL_KEYS[ri][ci] };
                     let mut utf8 = [0; 4];
                     push_cap(extra_page.key_id(ri, ci), rect, ch.encode_utf8(&mut utf8), None, None,
@@ -7384,7 +7464,7 @@ fn draw_panel(
         return actions;
     }
     if operations.iter().any(|(_, op)| matches!(op, KeyOp::ToggleLang)) {
-        state.switch_layout();
+        state.switch_layout_from_globe(ui.ctx());
         ui.ctx().request_repaint();
         return actions;
     }
@@ -7569,7 +7649,7 @@ fn draw_panel(
             KeyOp::Candidate(index) => commit_candidate(state, index, &mut actions),
             KeyOp::ToggleShift => state.toggle_screen_shift(screen_shift_cycle),
             KeyOp::ToggleCaps => state.caps = !state.caps,
-            KeyOp::ToggleLang => state.switch_layout(),
+            KeyOp::ToggleLang => state.switch_layout_from_globe(ui.ctx()),
             KeyOp::ToggleEmoji => {
                 state.emoji_mode = !state.emoji_mode;
                 state.cancel_preedit();
@@ -15097,6 +15177,14 @@ mod tests {
             (FrFrAzerty, 1, 0, 1, 'a', 'A'),
             (EsEsQwerty, 2, 9, 10, 'ñ', 'Ñ'),
             (EsEsQwerty, 0, 12, 12, '¡', '¿'),
+            (DaDkQwerty, 2, 9, 10, 'æ', 'Æ'),
+            (DaDkQwerty, 2, 10, 11, 'ø', 'Ø'),
+            (NbNoQwerty, 2, 9, 10, 'ø', 'Ø'),
+            (NbNoQwerty, 2, 10, 11, 'æ', 'Æ'),
+            (SvSeQwerty, 2, 9, 10, 'ö', 'Ö'),
+            (FiFiQwerty, 2, 10, 11, 'ä', 'Ä'),
+            (DaDkQwerty, 1, 10, 11, 'å', 'Å'),
+            (FiFiQwerty, 0, 4, 4, '4', '¤'),
         ] {
             for scale in [1.0, 1.25, 1.42, 1.5] {
                 for (shift, expected) in [(false, plain), (true, shifted)] {
@@ -15162,7 +15250,7 @@ mod tests {
     #[test]
     fn w52_native_catalog_symbol_page_emits_shared_bracket_and_currency() {
         use OskInputLanguage::*;
-        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty] {
+        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty, DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty] {
             let ctx = m5_steam_context();
             let mut state = w41_steam_fixture();
             state.apply_preferences(OskPreferences {
@@ -15171,6 +15259,8 @@ mod tests {
             state.symbols = true;
             assert!(state.rows().iter().any(|row| row.contains('[')));
             assert!(state.rows().iter().any(|row| row.contains('€')));
+            let nordic = matches!(lang, DaDkQwerty | NbNoQwerty | SvSeQwerty | FiFiQwerty);
+            if nordic { assert!(state.rows().iter().any(|row| row.contains('$'))); }
             state.symbols = false;
             state.set_steam_extra_page(SteamExtraPage::Symbols);
             let frame = |state: &mut OskState, at, events| {
@@ -15178,7 +15268,9 @@ mod tests {
             };
             frame(&mut state, 1.0, vec![]);
             frame(&mut state, 1.1, vec![]);
-            for (i, (row, col, expected)) in [(0, 6, '['), (2, 6, '€')].into_iter().enumerate() {
+            let mut cases = vec![(0, 6, '['), (2, 6, '€')];
+            if nordic { cases.push((2, 3, '$')); }
+            for (i, (row, col, expected)) in cases.into_iter().enumerate() {
                 let at = 1.2 + i as f64 * 0.2;
                 let hit = w41_cap_rect(&state, SteamExtraPage::Symbols.key_id(row, col)).center();
                 assert!(frame(&mut state, at, w18_osk_pointer_edge(hit, true)).is_empty());
@@ -15221,6 +15313,44 @@ mod tests {
         state.sync_target(Id::unique("native-catalog-replacement-owner"), "");
         assert_eq!(state.current_language(), DeDeQwertz);
         assert_eq!(state.prefs.current_layout, Some(DeDeQwertz));
+    }
+
+    #[test]
+    fn w52_nordic_layout_retires_touch_across_different_and_shared_matrices() {
+        use OskInputLanguage::*;
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        let prefs = OskPreferences {
+            enabled_languages: vec![DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty],
+            current_layout: Some(DaDkQwerty), ..Default::default()
+        };
+        state.apply_preferences(prefs.clone());
+        state.sync_target(Id::unique("nordic-original-owner"), "");
+        let frame = |state: &mut OskState, time, events| {
+            w41_steam_synthetic_frame(&ctx, state, 1.5, time, events, OskInput::default()).0
+        };
+        frame(&mut state, 1.0, vec![]);
+        frame(&mut state, 1.1, vec![]);
+        let id = Id::unique(("bp-osk-k", 2usize, 10usize));
+        for (i, (to, expected)) in [(NbNoQwerty, 'ø'), (SvSeQwerty, 'ö'), (FiFiQwerty, 'ö'), (DaDkQwerty, 'æ')].into_iter().enumerate() {
+            let at = 2.0+i as f64;
+            let old = w41_cap_rect(&state, id);
+            assert!(frame(&mut state, at, w18_osk_pointer_edge(old.center(), true)).is_empty());
+            let revision = state.native_layout_revision;
+            state.switch_layout();
+            assert_eq!(state.current_language(), to);
+            assert_ne!(state.native_layout_revision, revision);
+            frame(&mut state, at+0.1, vec![]);
+            assert_eq!(old, w41_cap_rect(&state, id));
+            assert!(frame(&mut state, at+0.2, w18_osk_pointer_edge(old.center(), false)).is_empty());
+            assert!(frame(&mut state, at+0.3, w18_osk_pointer_edge(old.center(), true)).is_empty());
+            assert_eq!(frame(&mut state, at+0.4, w18_osk_pointer_edge(old.center(), false)), [OverlayAction::Char(expected)]);
+            assert!(!state.composing());
+        }
+        state.reset_focus();
+        state.sync_target(Id::unique("nordic-replacement-owner"), "");
+        assert_eq!(state.current_language(), DaDkQwerty);
+        assert_eq!(state.prefs,prefs);
     }
 
     #[test]
@@ -16528,6 +16658,147 @@ fn w19_nav_policy_osk_same_frame_and_local_silence() {
 #[cfg(test)]
 mod w52_osk_position_visit_tests {
     use super::*;
+
+    fn w52_globe_receipt_frame(ctx: &egui::Context, state: &mut OskState, now: f64,
+        input: OskInput, events: Vec<egui::Event>, replace_target: bool) -> (Vec<OverlayAction>, Option<GlobeLayoutSwitch>) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut input = Some(input);
+        let mut actions = Vec::new();
+        let mut receipt = None;
+        let mut second = false;
+        let mut output = ctx.run_ui(egui::RawInput {screen_rect: Some(screen), time: Some(now),
+            events, ..Default::default()}, |ui| {
+            if let Some(input) = input.take() {
+                actions = draw_overlay(state, ui, &Theme::default(), 1.0, screen, now, "Done", input);
+                if replace_target { state.sync_target(Id::unique("different-ordinary-owner"), ""); }
+                receipt = state.take_globe_switch(ui.ctx());
+                second = state.take_globe_switch(ui.ctx()).is_some();
+            }
+        });
+        output.textures_delta.clear();
+        assert!(!second);
+        (actions, receipt)
+    }
+
+    #[test]
+    fn w52_actual_globe_cap_emits_once_and_only_confirmed_default_reaches_next_field() {
+        use OskInputLanguage::{EnUsQwerty as En, RuRu as Ru, ZhCnPinyin as Zh};
+        let ctx = m5_steam_context();
+        let saved = OskPreferences { enabled_languages: vec![Ru, Zh, En], current_layout: Some(Ru),
+            ..Default::default() };
+        let mut state = w41_steam_fixture();
+        state.allow_pinyin(true);
+        state.apply_preferences(saved.clone());
+        state.sync_target(Id::unique("first-ordinary-globe"), "");
+        assert!(w52_globe_receipt_frame(&ctx, &mut state, 1.0, OskInput::default(), vec![], false).1.is_none());
+        let globe = Id::unique(("bp-osk-k", 4usize, 1usize));
+        assert!(state.last_caps.iter().any(|(id, rect)| *id == globe && rect.is_positive()));
+        state.focus.current = Some(globe);
+        state.set_confirm_down(true);
+        let (actions, receipt) = w52_globe_receipt_frame(&ctx, &mut state, 1.1,
+            OskInput { confirm: true, ..Default::default() }, vec![], false);
+        assert!(actions.is_empty());
+        let receipt = receipt.expect("actual retained Globe activation");
+        assert_eq!((receipt.from, receipt.to), (Ru, Zh));
+        assert_eq!(receipt.before, saved);
+        assert_eq!(state.current_language(), Zh);
+        assert_eq!(state.prefs.current_layout, Some(Ru)); // not durable yet
+        assert!(w52_globe_receipt_frame(&ctx, &mut state, 1.2, OskInput::default(), vec![], false).1.is_none());
+        let mut confirmed = saved;
+        assert!(confirmed.select_layout(receipt.to));
+        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), confirmed.clone()));
+        state.accept_globe_confirmation(confirmed);
+        state.sync_target(Id::unique("next-ordinary-globe"), "");
+        assert_eq!(state.current_language(), Zh);
+        assert_eq!(state.prefs.current_layout, Some(Zh));
+        assert!(w52_globe_receipt_frame(&ctx,&mut state,1.3,OskInput::default(),vec![],false).1.is_none());
+        state.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 3usize)));
+        let (actions, receipt) = w52_globe_receipt_frame(&ctx,&mut state,1.4,
+            OskInput {confirm:true,..Default::default()},vec![],false);
+        assert!(actions.is_empty() && receipt.is_none() && state.composing());
+    }
+
+    #[test]
+    fn w52_globe_real_touch_click_uses_same_receipt() {
+        use OskInputLanguage::{EnUsQwerty as En, RuRu as Ru};
+        let ctx = m5_steam_context();
+        let saved=OskPreferences {enabled_languages:vec![Ru,En],current_layout:Some(Ru),..Default::default()};
+        let mut state=w41_steam_fixture();
+        state.apply_preferences(saved.clone());
+        state.sync_target(Id::unique("touch-globe"),"");
+        assert!(w52_globe_receipt_frame(&ctx,&mut state,1.0,OskInput::default(),vec![],false).1.is_none());
+        let pos=w41_cap_rect(&state,Id::unique(("bp-osk-k",4usize,1usize))).center();
+        assert!(w52_globe_receipt_frame(&ctx,&mut state,1.1,OskInput::default(),w18_osk_pointer_edge(pos,true),false).1.is_none());
+        let (actions, receipt)=w52_globe_receipt_frame(&ctx,&mut state,1.2,OskInput::default(),w18_osk_pointer_edge(pos,false),false);
+        assert!(actions.is_empty());
+        let receipt=receipt.expect("current real globe touch release");
+        assert_eq!((receipt.from,receipt.to),(Ru,En));
+        assert_eq!(state.prefs,saved);
+        assert!(w52_globe_receipt_frame(&ctx,&mut state,1.3,OskInput::default(),vec![],false).1.is_none());
+    }
+
+    #[test]
+    fn w52_nordic_globe_touch_receipts_keep_four_independent_layout_identities() {
+        use OskInputLanguage::*;
+        let ctx = m5_steam_context();
+        let mut saved = OskPreferences {
+            enabled_languages: vec![DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty],
+            current_layout: Some(DaDkQwerty), ..Default::default()
+        };
+        let mut state = w41_steam_fixture();
+        state.apply_preferences(saved.clone());
+        state.sync_target(Id::unique("nordic-globe"), "");
+        let frame = |state: &mut OskState, now, events| {
+            w52_globe_receipt_frame(&ctx,state,now,OskInput::default(),events,false)
+        };
+        assert!(frame(&mut state,1.0,vec![]).1.is_none());
+        for (i,to) in [NbNoQwerty,SvSeQwerty,FiFiQwerty,DaDkQwerty].into_iter().enumerate() {
+            let at=2.0+i as f64;
+            assert!(frame(&mut state,at,vec![]).1.is_none());
+            let pos=w41_cap_rect(&state,Id::unique(("bp-osk-k",4usize,1usize))).center();
+            assert!(frame(&mut state,at+0.1,w18_osk_pointer_edge(pos,true)).1.is_none());
+            let (actions,receipt)=frame(&mut state,at+0.2,w18_osk_pointer_edge(pos,false));
+            assert!(actions.is_empty());
+            let receipt=receipt.expect("actual Nordic Globe touch");
+            assert_eq!((receipt.from,receipt.to),(saved.current_layout.unwrap(),to));
+            assert_eq!(receipt.before,saved);
+            assert_eq!(state.prefs,saved);
+            assert_eq!(state.current_language(),to);
+            assert!(saved.select_layout(to));
+            ctx.data_mut(|d|d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY),saved.clone()));
+            state.accept_globe_confirmation(saved.clone());
+            state.sync_target(Id::unique(("next-nordic-globe",i)),"");
+            assert_eq!(state.current_language(),to);
+            assert_eq!(state.prefs,saved);
+            assert!(frame(&mut state,at+0.3,vec![]).1.is_none());
+        }
+    }
+
+    #[test]
+    fn w52_globe_filtered_preedit_and_retarget_are_never_durable() {
+        use OskInputLanguage::{EnUsQwerty as En, RuRu as Ru, ZhCnPinyin as Zh};
+        let globe = Id::unique(("bp-osk-k", 4usize, 1usize));
+        for mode in 0..3 {
+            let ctx = m5_steam_context();
+            let saved = OskPreferences { enabled_languages: vec![Ru, Zh, En],
+                current_layout: Some(if mode == 1 { Zh } else { Ru }), ..Default::default() };
+            let mut state = w41_steam_fixture();
+            state.allow_pinyin(mode != 0);
+            state.apply_preferences(saved.clone());
+            state.sync_target(Id::unique("unconfirmed-globe"), "");
+            assert!(w52_globe_receipt_frame(&ctx, &mut state, 1.0, OskInput::default(), vec![], false).1.is_none());
+            if mode == 1 { preedit(&mut state, "ni"); assert!(state.composing()); }
+            state.focus.current = Some(globe);
+            let (actions, receipt) = w52_globe_receipt_frame(&ctx, &mut state, 1.1,
+                OskInput { confirm: true, ..Default::default() }, vec![], mode == 2);
+            assert!(actions.is_empty() && receipt.is_none());
+            assert_eq!(state.prefs, saved);
+            assert!(!state.composing());
+            if mode == 0 { assert_eq!(state.current_language(), En); }
+            if mode == 1 { assert_eq!(state.current_language(), En); }
+            if mode == 2 { assert_eq!(state.current_language(), Ru); }
+        }
+    }
 
     #[test]
     fn w52_saved_layout_is_each_new_owner_default_not_a_per_frame_override() {

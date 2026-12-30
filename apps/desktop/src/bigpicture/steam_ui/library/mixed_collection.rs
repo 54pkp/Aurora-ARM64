@@ -1,0 +1,372 @@
+//! One ordered and sparsely registered plan for an authenticated LocalGroup.
+//! The typed member, not a title, numeric cross-source ID or row ordinal,
+//! owns its focus/action. Geometry is computed from the immutable sorted plan.
+use std::{collections::HashMap, hash::Hash, ops::Range};
+use egui::Id;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Source { Steam(usize), Shortcut(usize) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rank {
+    Title,
+    Recent(u64),
+    SteamOrder(usize),
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Candidate<K> {
+    pub key: K,
+    pub source: Source,
+    pub focus: Id,
+    /// The real shortcut route can be restored by the existing detail host.
+    /// It is never used as the mixed focus identity or a fallback action.
+    pub return_route: Option<Id>,
+    pub sort_name: String,
+    pub rank: Rank,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Plan<K> {
+    pub rows: Vec<Candidate<K>>,
+    pub ranked: usize,
+    index: HashMap<Id, usize>,
+}
+
+impl<K> Default for Plan<K> {
+    fn default() -> Self {
+        Self { rows: Vec::new(), ranked: 0, index: HashMap::new() }
+    }
+}
+impl<K: Clone + Eq + Ord + Hash> Plan<K> {
+    pub(crate) fn build(mut rows: Vec<Candidate<K>>) -> Self {
+        // An ambiguous logical key, route source, or focus hash fails closed.
+        let mut keys = HashMap::new();
+        let mut ids = HashMap::new();
+        let mut sources = HashMap::new();
+        for r in &rows {
+            *keys.entry(r.key.clone()).or_insert(0u32) += 1;
+            *ids.entry(r.focus).or_insert(0u32) += 1;
+            *sources.entry(r.source).or_insert(0u32) += 1;
+        }
+        rows.retain(|r| keys[&r.key] == 1 && ids[&r.focus] == 1 && sources[&r.source] == 1);
+        use std::cmp::Ordering;
+        let rank_kind = |r| match r { Rank::Title=>0,Rank::Recent(_)=>1,Rank::SteamOrder(_)=>2,Rank::Unknown=>3 };
+        rows.sort_by(|a,b| {
+            let primary = match (a.rank,b.rank) {
+                (Rank::Recent(a),Rank::Recent(b))=>b.cmp(&a),
+                (Rank::SteamOrder(a),Rank::SteamOrder(b))=>a.cmp(&b),
+                _=>rank_kind(a.rank).cmp(&rank_kind(b.rank)),
+            };
+            if primary != Ordering::Equal { return primary; }
+            crate::bigpicture::search_rank::cmp_normalized(&a.sort_name,&b.sort_name)
+                .then_with(||a.sort_name.cmp(&b.sort_name)).then_with(||a.key.cmp(&b.key))
+        });
+        let ranked=rows.partition_point(|r|r.rank!=Rank::Unknown);
+        let index=rows.iter().enumerate().map(|(i,r)|(r.focus,i)).collect();
+        Self { rows, ranked, index }
+    }
+    pub(crate) fn index(&self,id:Id)->Option<usize>{self.index.get(&id).copied()}
+    pub(crate) fn by_focus(&self,id:Id)->Option<&Candidate<K>>{self.rows.get(self.index(id)?)}
+}
+
+/// Row breaks are arithmetic (two regions), not a per-frame scan or a second
+/// list. The unranked region always begins on a new row with its own heading.
+#[derive(Clone,Copy,Debug)]
+pub(super) struct Packed {
+    count:usize, ranked:usize, cols:usize, stride:f32, head:f32,
+}
+impl Packed {
+    pub(super) fn new(count:usize,ranked:usize,cols:usize,stride:f32,head:f32)->Self {
+        Self { count,ranked:ranked.min(count),cols:cols.max(1),stride:stride.max(1.0),head:head.max(0.0) }
+    }
+    fn ranked_rows(self)->usize {self.ranked.div_ceil(self.cols)}
+    pub(super) fn rows(self)->usize {self.ranked_rows()+(self.count-self.ranked).div_ceil(self.cols)}
+    pub(super) fn heading(self)->Option<f32> {
+        (self.ranked<self.count).then_some(self.ranked_rows() as f32*self.stride)
+    }
+    pub(super) fn row_of(self,index:usize)->usize {
+        if index<self.ranked {index/self.cols} else {self.ranked_rows()+(index-self.ranked)/self.cols}
+    }
+    pub(super) fn col(self,index:usize)->usize {
+        if index<self.ranked {index%self.cols} else {(index-self.ranked)%self.cols}
+    }
+    pub(super) fn row_top(self,row:usize)->f32 {
+        row as f32*self.stride+if row>=self.ranked_rows(){self.head}else{0.0}
+    }
+    pub(super) fn top(self,index:usize)->f32 {self.row_top(self.row_of(index))}
+    pub(super) fn start(self,row:usize)->usize {
+        if row<self.ranked_rows(){(row*self.cols).min(self.ranked)}
+        else{(self.ranked+(row-self.ranked_rows())*self.cols).min(self.count)}
+    }
+    pub(super) fn end(self,row:usize)->usize {self.start(row.saturating_add(1))}
+    pub(super) fn range(self,start:usize,end:usize)->Range<usize>{self.start(start)..self.start(end)}
+    fn lower_bound(self, pred:impl Fn(f32)->bool)->usize {
+        let(mut low,mut high)=(0,self.rows());
+        while low<high {let mid=low+(high-low)/2;if pred(self.row_top(mid)){low=mid+1}else{high=mid}}
+        low
+    }
+    pub(super) fn registration(self,top:f32,clip:egui::Rect,focus:Option<usize>,jump:Option<usize>)->[Range<usize>;4] {
+        let first=self.lower_bound(|y| top+y+2.0*self.stride<=clip.top());
+        let last=self.lower_bound(|y| top+y-self.stride<clip.bottom());
+        [self.range(first.min(last),last),self.range(0,1),
+            focus.map_or(0..0,|i|{let r=self.row_of(i);self.range(r.saturating_sub(1),r+2)}),
+            jump.map_or(0..0,|i|i..i+1)]
+    }
+    pub(super) fn jump(self,current:Option<usize>,forward:bool,page_rows:usize)->Option<usize> {
+        if self.count==0{return None;}
+        let Some(i)=current else{return forward.then_some(0)};
+        let r=self.row_of(i);
+        let r=if forward {r.saturating_add(page_rows).min(self.rows()-1)} else {r.saturating_sub(page_rows)};
+        Some((self.start(r)+self.col(i)).min(self.end(r)-1))
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod native {
+    use super::{Candidate, Plan, Packed, Source, Rank};
+    use super::super::*;
+    use std::collections::HashMap;
+    use client::collections::local::Member;
+
+    /// Preserve the existing map ABI for non-grid compatibility/test callers.
+    /// The mixed production grid consumes only the immutable typed plan.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct MixedMembers {
+        routes: HashMap<Id,Member>,
+        pub(super) plan: Plan<Member>,
+    }
+    impl MixedMembers {
+        pub(crate) fn insert(&mut self,id:Id,member:Member){self.routes.insert(id,member);}
+        pub(crate) fn get(&self,id:&Id)->Option<&Member>{self.routes.get(id)}
+        pub(crate) fn set_plan(&mut self,rows:Vec<Candidate<Member>>) {self.plan=Plan::build(rows);}
+        pub(crate) fn len(&self)->usize{self.plan.rows.len()}
+        pub(crate) fn steam_target(&self, focus: Id, games: &[LibraryCapsuleItem]) -> Option<AppId> {
+            let row = self.plan.by_focus(focus)?;
+            let Source::Steam(i) = row.source else { return None; };
+            let game = games.get(i)?;
+            match &row.key {
+                Member::Steam(id) | Member::Legacy(id) if *id == game.app_id => Some(*id),
+                _ => None,
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct ReturnRoute {
+        scope:LibraryGridFocusScope,
+        collection:CollectionKey,
+        typed:Id,
+        member:Member,
+        raw:Id,
+    }
+
+    pub(crate) fn draw(bp:&mut BigPicture,ui:&Ui,left:f32,top:f32,width:f32,clip:Rect,input:&LibraryDrawInput<'_>,
+        metrics:&LibraryGridMetrics,model:&LibraryModel,s:f32)->(f32,Option<LibraryAction>)
+    {
+        let Some((collection,_))=model.drilled_collection.as_ref() else{return (top,None)};
+        let Some(scope)=library_grid_focus_scope(input,model).filter(|scope|scope.parent.owner==collection.owner()) else{return (top,None)};
+        let plan=&model.typed_members.plan;
+        let body=clip.intersect(input.view);
+        let observation_key=Id::unique(("bp-steam-library-repacked-focus",bp.in_game()));
+        let return_key=Id::unique(("bp-mixed-collection-return",ui.ctx().viewport_id(),bp.in_game()));
+        let interactive=bp.library_filter_drawer.is_none()&&grid_focus_interactive(ui,model,body);
+        let old_return=ui.data(|d|d.get_temp::<ReturnRoute>(return_key));
+        let mut restored=false;
+        if let Some(ticket)=old_return {
+            if interactive && ticket.scope.login==scope.login && ticket.scope.parent.owner==scope.parent.owner
+                && ticket.collection==*collection && ticket.scope.parent.epoch.wrapping_add(2)==scope.parent.epoch
+                && bp.focus.current==Some(ticket.raw)
+            {
+                ui.data_mut(|d|d.remove::<ReturnRoute>(return_key));
+                bp.focus.take_press();bp.focus.suppress_drawer_pointer();
+                // Only the still-present exact member and same raw route can
+                // rebind the host's return. Removed/replaced members go Back.
+                let current=plan.by_focus(ticket.typed).filter(|r|r.key==ticket.member && r.return_route==Some(ticket.raw));
+                bp.focus.current=Some(current.map_or_else(||collection_back_id(collection,Some(scope)),|r|r.focus));
+                bp.focus.by_pointer=false;bp.focus.moved=false;restored=true;
+            } else {
+                // If still on the same parent at its next paint, dispatch
+                // never opened this detail. Do not keep a speculative ticket.
+                ui.data_mut(|d|d.remove::<ReturnRoute>(return_key));
+            }
+        }
+        let cached=ui.data(|d|d.get_temp::<LibraryGridFocusObservation>(observation_key));
+        let returning=interactive&&cached.as_ref().is_some_and(|old|
+            old.is_detail_return(Some(scope),model.active_tab,Some(collection),bp.focus.current));
+        let old=cached.filter(|old|returning||old.matches(Some(scope),model.active_tab,Some(collection)));
+        if returning {bp.focus.take_press();bp.focus.suppress_drawer_pointer();}
+        if plan.rows.is_empty() {
+            if interactive {
+                bp.focus.take_press();
+                if bp.focus.current.is_some_and(|id|old.as_ref().is_some_and(|old|old.focused.is_some_and(|(prior,_)|prior==id))) {
+                    bp.focus.current=Some(collection_back_id(collection,Some(scope)));
+                    bp.focus.by_pointer=false;
+                }
+                ui.data_mut(|d|d.remove::<LibraryGridFocusObservation>(observation_key));
+            }
+            let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-empty",false);
+            let result=draw_empty_state(bp,ui,left,top,width,body,model,s,&mut activation);
+            activation.finish(ui);return result;
+        }
+        let size=vec2(metrics.card_w,metrics.card_h);
+        let caption=(48.0*s).max(32.0);
+        let stride=size.y+caption+metrics.row_gap.max(8.0*s);
+        let head=42.0*s;
+        let packed=Packed::new(plan.rows.len(),plan.ranked,metrics.cols,stride,head);
+        let rect=|i|Rect::from_min_size(pos2(left+packed.col(i) as f32*(size.x+metrics.gap),top+packed.top(i)),size);
+        let tile=|i|{let r=rect(i);Rect::from_min_max(r.min,pos2(r.right(),r.bottom()+caption))};
+        if let Some(y)=packed.heading() {
+            let r=Rect::from_min_size(pos2(left,top+y),vec2(width,head));
+            if r.intersects(body) {
+                let label=format!("{} · {}", model.current_sort().localized_label(),t!("Unknown"));
+                paint_library_section_header(&ui.painter().with_clip_rect(body),r,&label,is_high_contrast_ctx(ui.ctx()),s,None);
+            }
+        }
+        let pointer_in_view=ui.rect_contains_pointer(input.view);
+        let reported_scroll=input.stick_scroll!=0.0||ui.input(|i|i.is_scrolling()
+            ||(pointer_in_view&&(i.smooth_scroll_delta.y!=0.0||library_vertical_wheel_active(i))));
+        let manual_tail=!bp.focus.moved&&old.as_ref().is_some_and(|old|old.manual_owner.is_some())
+            &&{let sc=bp.scroller("page");(sc.pos-sc.target).abs()>0.5};
+        let manual=reported_scroll||manual_tail;
+        let mut focused=bp.focus.current.and_then(|id|plan.index(id).map(|i|(id,i)));
+        let old_removed=interactive&&focused.is_none()&&old.as_ref().and_then(|old|old.focused)
+            .is_some_and(|(id,_)|bp.focus.current==Some(id));
+        if old_removed {
+            bp.focus.take_press();bp.focus.suppress_drawer_pointer();
+            bp.focus.current=Some(collection_back_id(collection,Some(scope)));
+            bp.focus.by_pointer=false;bp.focus.moved=false;
+            focused=None;
+        }
+        let jump=if !model.search_open&&input.lt!=input.rt&&!restored&&!returning {
+            packed.jump(focused.map(|(_,i)|i),input.rt,(body.height()/stride).floor().max(1.0) as usize)
+        }else{None};
+        let (recovering,manual_owner)=if interactive {
+            recover_repacked_game_focus(bp,ui,old.as_ref(),focused,tile,top,body,manual,jump.is_some(),returning||restored)
+        }else{(None,None)};
+        if !model.search_open&&bp.focus.current.is_none(){bp.preferred=Some(plan.rows[0].focus);}
+        let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-collection-mixed",jump.is_some());
+        let mut action=None;let mut visible=Vec::new();
+        for i in sparse_library_indices(packed.registration(top,body,focused.map(|(_,i)|i),jump)) {
+            let r=&plan.rows[i];let hit_rect=tile(i);
+            let hit=bp.focus.item(ui,r.focus,hit_rect,body,Place::Page);
+            let name=match r.source{Source::Steam(i)=>&model.games[i].title,Source::Shortcut(i)=>&model.shortcuts[i].name};
+            if let Some(resp)=&hit.response {resp.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,ui.is_enabled(),name));}
+            let qa=hit_rect.intersect(body);
+            if qa.is_positive(){crate::bigpicture::qa_state::record_focus_label(r.focus,qa,name);}
+            if recovering==Some(r.focus)&&manual&&hit.focused{bp.focus.moved=false;}
+            let allowed=activation.allow(bp,ui,r.focus.with((&r.key,r.return_route)),hit_rect,body,&hit);
+            if allowed&&!restored&&!returning&&!old_removed&&recovering!=Some(r.focus)&&action.is_none()&&r.key.valid(collection.owner()){
+                action=Some(LibraryAction::OpenCollectionMember{collection:collection.clone(),member:r.key.clone()});
+                if let Some(raw)=r.return_route {
+                    ui.data_mut(|d|d.insert_temp(return_key,ReturnRoute{scope,collection:collection.clone(),typed:r.focus,member:r.key.clone(),raw}));
+                }
+            }
+            if hit_rect.intersects(body){visible.push((i,rect(i),hit));}
+        }
+        if action.is_none()&&let Some(i)=jump&&bp.focus.exists(plan.rows[i].focus){
+            bp.focus.current=Some(plan.rows[i].focus);bp.focus.by_pointer=false;bp.focus.moved=true;
+        }
+        let focus=bp.focus.current;
+        if interactive {
+            let index=focus.and_then(|id|plan.index(id));
+            ui.data_mut(|d|d.insert_temp(observation_key,LibraryGridFocusObservation{
+                scope:Some(scope),tab:model.active_tab,collection:Some(collection.clone()),
+                focused:focus.zip(index.map(|i|tile(i).top()-top)),geometry:index.map(|i|(tile(i),body)),
+                anchor:index.and_then(|i|crate::bigpicture::screens::library_search::GridAnchor::at(i,plan.rows.len(),|n|plan.rows[n].focus)),
+                revealing:recovering.filter(|id|Some(*id)==focus),manual_owner:manual_owner.filter(|id|Some(*id)==focus),
+                opened_detail:action.is_some(),empty:false,
+            }));
+        }
+        activation.finish(ui);
+        visible.sort_by_key(|(i,_,_)|Some(plan.rows[*i].focus)==focus);
+        let today=input.wall_unix.and_then(local_recent_context).map(|(day,_)|day);
+        for(i,cover,mut hit)in visible{
+            let r=&plan.rows[i];hit.focused=focus==Some(r.focus);
+            if paint::is_reduced_motion_ctx(ui.ctx()) {hit.glow=if hit.focused{1.0}else{0.0};}
+            let paint=ui.painter().with_clip_rect(body);
+            let style=SpCapsuleStyle{glow_alpha:if hit.focused{0.35}else{0.0},sheen_e:0.0,ring_sample:None};
+            let(name,shown)=match r.source{
+                Source::Steam(i)=>{
+                    let item=&model.games[i];
+                    let shown=paint_shelf_or_capsule(None,input.game_art,ui,cover,cover,item,&hit,
+                        LibraryPosterPaint{spread:0.0,quiet_portrait_edge:false},style,s,false,None);
+                    let unit=input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
+                    let badges=live_card_badges(input.family_state,item);
+                    gallery_paint::paint_library_card_decorations(&paint,shown,unit,
+                        gallery_paint::RecentCardDecor {focused:hit.focused,rim:None,badges:badges.standard,
+                            date:None,reserve_date_strip:false},None,badges.demo,false);
+                    (&item.title,shown)
+                },
+                Source::Shortcut(i)=>{
+                    let item=&model.shortcuts[i];
+                    let resolved=resolve_shortcut_cover_url(item.cover_path.as_deref());
+                    let urls:Vec<&str>=resolved.as_deref().into_iter().collect();
+                    let shown=primitives::sp_capsule_card(ui,cover,&urls,&hit,style,s);
+                    (&item.name,shown)
+                }
+            };
+            let label_y=cover.bottom()+6.0*s;
+            paint::line(&paint,pos2(cover.left(),label_y),Align2::LEFT_TOP,name,w::font_semibold(SpTypography::ACTIVITY_META*s),SpPalette::HIGH_EMPHASIS,cover.width());
+            if model.current_sort()==LibrarySortMode::Recent {
+                let label=match r.rank{Rank::Recent(unix)=>format_recent_card_date(unix,today),_=>t!("Unknown").into()};
+                paint::line(&paint,pos2(cover.left(),label_y+21.0*s),Align2::LEFT_TOP,label.as_ref(),w::font(SpTypography::ACTIVITY_META*s),SpPalette::LABEL_SUBTEXT,cover.width());
+            }
+            if hit.focused {bp.focus.ring_around(shown,SpMetrics::RADIUS_SM*s);}
+        }
+        (tile(plan.rows.len()-1).bottom(),action)
+    }
+}
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) use native::MixedMembers;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) use native::draw;
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn row(source:Source,id:u32,title:&str,rank:Rank)->Candidate<(u8,u32)>{
+        let key=(u8::from(matches!(source,Source::Shortcut(_))),id);
+        Candidate{key,source,focus:Id::unique(key),return_route:None,sort_name:title.into(),rank}
+    }
+    #[test]
+    fn w52_mixed_plan_common_sort_and_unranked_are_typed(){
+        let p=Plan::build(vec![row(Source::Steam(0),1,"Z",Rank::Title),row(Source::Shortcut(0),1,"A",Rank::Title),row(Source::Steam(1),2,"B",Rank::Title)]);
+        assert_eq!(p.rows.iter().map(|r|r.key).collect::<Vec<_>>(),[(1,1),(0,2),(0,1)]);
+        assert_eq!(p.ranked,3);assert_ne!(p.rows[0].focus,p.rows[2].focus);
+        let p=Plan::build(vec![row(Source::Steam(0),1,"Z",Rank::Recent(30)),row(Source::Shortcut(0),1,"A",Rank::Recent(40)),
+            row(Source::Steam(1),2,"B",Rank::Recent(20)),row(Source::Shortcut(1),2,"A",Rank::Unknown)]);
+        assert_eq!(p.rows.iter().map(|r|r.key).collect::<Vec<_>>(),[(1,1),(0,1),(0,2),(1,2)]);assert_eq!(p.ranked,3);
+        let duplicate=row(Source::Shortcut(0),1,"A",Rank::Title);
+        assert_eq!(Plan::build(vec![duplicate.clone(),duplicate]).rows.len(),0);
+
+        let before=Plan::build(vec![row(Source::Steam(0),1,"Same",Rank::Title),
+            row(Source::Shortcut(0),1,"Same",Rank::Title)]);
+        let old=before.rows.iter().find(|r|r.key==(1,1)).unwrap();
+        let mut moved=row(Source::Shortcut(2),1,"Same",Rank::Recent(90));
+        moved.return_route=Some(Id::new("route"));
+        let after=Plan::build(vec![moved,row(Source::Steam(0),1,"Same",Rank::Unknown)]);
+        assert_eq!(after.by_focus(old.focus).map(|r|r.key),Some((1,1)));
+        assert_eq!(after.by_focus(old.focus).unwrap().source,Source::Shortcut(2));
+        assert!(Plan::build(vec![row(Source::Steam(0),1,"Same",Rank::Unknown)]).by_focus(old.focus).is_none());
+        let mut same_source=row(Source::Shortcut(2),2,"Different entity",Rank::Title);
+        same_source.return_route=Some(Id::new("route"));
+        assert!(Plan::build(vec![after.rows[0].clone(),same_source]).rows.is_empty());
+    }
+    #[test]
+    fn w52_mixed_plan_sparse_pack_exact_last_row_and_unranked_heading(){
+        let p=Plan::build((0..12288).map(|i|row(if i%2==0{Source::Steam(i)}else{Source::Shortcut(i)},i as u32,"Same",
+            if i<8001{Rank::Recent(i as u64+1)}else{Rank::Unknown})).collect());
+        for cols in [3,4,6,8]{
+            let g=Packed::new(p.rows.len(),p.ranked,cols,240.0,40.0);
+            assert_eq!(g.col(p.ranked),0);assert_eq!(g.start(g.row_of(p.ranked)),p.ranked);
+            assert_eq!(g.end(g.rows()-1),p.rows.len());
+            let clip=egui::Rect::from_min_size(egui::pos2(0.0,0.0),egui::vec2(1000.0,800.0));
+            let ranges=g.registration(-12000.0,clip,Some(p.rows.len()-1),None);
+            let hits:usize=ranges.iter().map(|r|r.len()).sum();
+            assert!(hits<cols*20);assert!(ranges[2].contains(&(p.rows.len()-1)));
+            assert!(g.jump(Some(0),true,3).unwrap()>0);
+        }
+    }
+}

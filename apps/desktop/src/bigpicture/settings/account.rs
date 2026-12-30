@@ -718,12 +718,90 @@ pub(super) fn friends_chat_rows(prefs: &crate::app::Prefs, flags: AppFlags) -> V
     rows
 }
 
+fn remember_open_chats_row(f: &Frame) -> Row {
+    let label = t!("Remember open chats");
+    let Some(scope) = f.app.chat_tab_restore_scope() else {
+        return Row::Info { label: label.into(), value: t!("Unavailable").into() };
+    };
+    let before = f.app.prefs.chat_tab_restore.revision();
+    let on = f.app.prefs.chat_tab_restore.enabled(scope.owner);
+    let can_toggle = f.app.prefs.chat_tab_restore.can_toggle(scope.owner);
+    let note = if can_toggle {
+        t!("Restore remembered chats from Friends when requested. Chats never open automatically.")
+    } else { t!("Remembered chat preference is unavailable for this account.") };
+    toggle_enabled("friends-chat-remember-open", label, note,
+        on, can_toggle, act(move |bp, f, ctx| {
+            if matches!(bp.page(), Page::Settings) && bp.settings.section == FRIENDS_CHAT
+                && !f.app.exiting && !ctx.will_discard() && ctx.current_pass_index() == 0
+                && super::super::handoff::focused(ctx)
+                && f.app.chat_tab_restore_scope() == Some(scope)
+                && f.app.prefs.chat_tab_restore.set_enabled(scope.owner, before, !on)
+            {
+                bp.chat_tab_restore_view = None;
+                ctx.request_repaint();
+            }
+        }))
+}
+
+/// The row key contains an opaque hash of its authenticated settings visit,
+/// not a displayed account identifier. Stale releases cannot be retargeted.
+pub(super) fn friend_category_preference_rows(prefs:&crate::app::Prefs, scope:Option<(u64,u64,u64)>) -> Vec<Row> {
+    let before = prefs.friend_category_prefs(scope.map(|(owner,_,_)|owner));
+    let suffix = egui::Id::new(("friend-category-settings",scope)).value();
+    [
+        ("friends-category-offline", t!("Hide offline friends in custom categories"), true, before.hide_offline_in_categories),
+        ("friends-category-main", t!("Hide categorized friends in the main list"), false, before.hide_categorized_in_main),
+    ].into_iter().map(|(key,label,offline,on)| {
+        toggle_enabled(format!("{key}-{suffix:016x}"),label,
+            if scope.is_some() { "" } else { t!("Login required") },on,scope.is_some(),
+            act(move |bp,f,ctx| {
+                let Some((owner,login,visit))=scope else { return; };
+                if matches!(bp.page(),Page::Settings) && bp.settings.section==FRIENDS_CHAT
+                    && bp.page_focus_epoch==visit && !f.app.demo && !f.app.exiting
+                    && !ctx.will_discard() && ctx.current_pass_index()==0
+                    && crate::offline_ui::session_owner(&f.app.state)==Some(owner)
+                    && f.app.state.launch_epoch==login
+                    && f.app.prefs.set_friend_category_pref(owner,offline,on,!on)
+                { ctx.request_repaint(); }
+            }))
+    }).collect()
+}
+
 pub(super) fn native_friends_chat_rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,
     flags:AppFlags,steam_launcher:bool)->Vec<Row>
 {
     if steam_launcher {
         if let Some(review)=chat_filter::rows(bp,f,ctx){return review;}
         let mut rows=friends_chat_rows(&f.app.prefs,flags);
+        let scope=(!f.app.demo && !f.app.exiting && f.app.state.launch_epoch!=0)
+            .then(||crate::offline_ui::session_owner(&f.app.state)).flatten()
+            .filter(|owner|*owner!=0).map(|owner|(owner,f.app.state.launch_epoch,bp.page_focus_epoch));
+        let category_index=rows.iter().position(|row| matches!(row,Row::Toggle{key,..} if key=="friends-compact"))
+            .unwrap_or(rows.len());
+        rows.splice(category_index..category_index,friend_category_preference_rows(&f.app.prefs,scope));
+        let (on, pending, failed) = f.app.prefs.friend_avatar_motion();
+        // The existing native autosave supplies the verified readback; while
+        // this visible row is awaiting it, avoid leaving stale pending chrome
+        // on an otherwise idle viewport.
+        if pending { ctx.request_repaint_after(std::time::Duration::from_secs(1)); }
+        let feedback = if pending { t!("Saving…") }
+            else if failed { t!("Could not save the preference. Try again.") } else { "" };
+        let motion = toggle_enabled("friends-avatar-motion",
+            t!("Enable Animated Avatars & Animated Avatar Frames in your Friends List and Chat"),
+            feedback, on, !pending, act(move |bp, f, ctx| {
+                if matches!(bp.page(), Page::Settings) && bp.settings.section == FRIENDS_CHAT
+                    && !f.app.demo && !f.app.exiting && !ctx.will_discard()
+                    && ctx.current_pass_index() == 0
+                    && f.app.prefs.queue_friend_avatar_motion(on) {
+                    ctx.request_repaint();
+                }
+            }));
+        let index = rows.iter().position(|row| matches!(row,Row::Toggle{key,..} if key=="friends-compact"))
+            .unwrap_or(rows.len());
+        rows.insert(index,motion);
+        let remember = rows.iter().position(|row| matches!(row, Row::Toggle{key,..} if key == "friends-chat-disable-inline"))
+            .map_or(rows.len(), |index| index + 1);
+        rows.insert(remember, remember_open_chats_row(f));
         let manage=chat_filter::manage_row(bp,f,ctx);
         insert_chat_filter_before_font(&mut rows,manage);
         rows

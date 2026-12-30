@@ -11,6 +11,7 @@ use ui::Theme;
 use crate::bigpicture::handoff;
 
 pub(crate) mod client_lifecycle;
+pub(crate) mod chat_tab_restore;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_protocol;
@@ -1067,6 +1068,15 @@ pub(crate) struct ChatInlinePolicy {
     pub(crate) revision: u64,
 }
 
+/// Local account-scoped friend-list presentation choices. These are not
+/// Steam friend/group mutations and never carry a roster or category name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct FriendCategoryPrefs {
+    pub(crate) hide_offline_in_categories: bool,
+    pub(crate) hide_categorized_in_main: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -1083,12 +1093,21 @@ pub struct Prefs {
     /// Older preferences retain their original status ordering.
     pub friends_ignore_away_sort: bool,
     pub friends_group_by_game: bool,
+    #[serde(default)]
+    friend_category_prefs: std::collections::BTreeMap<u64, FriendCategoryPrefs>,
     pub friends_nickname_parens: bool,
+    // Missing older fields keep the original static avatar behavior.
+    friends_animated_avatars: bool,
+    #[serde(skip)]
+    friends_avatar_motion_pending: Option<bool>,
+    #[serde(skip)]
+    friends_avatar_motion_failed: bool,
     pub qam_friends_compact: bool,
     pub(crate) chat_font_size: ChatFontSize,
     chat_disable_inline_media: bool,
     #[serde(skip)]
     chat_inline_policy_revision: u64,
+    pub(crate) chat_tab_restore: chat_tab_restore::Saved,
     pub overlay_enabled: bool,
     #[serde(default)]
     pub fps_counter: crate::builtin::settings::FpsCorner,
@@ -1443,6 +1462,97 @@ impl Prefs {
     }
 }
 
+
+impl Prefs {
+    /// The effective saved intention and the real transaction feedback. Never
+    /// expose a tentative enable as a successful preference or start motion.
+    pub(crate) fn friend_avatar_motion(&self) -> (bool, bool, bool) {
+        (self.friends_animated_avatars, self.friends_avatar_motion_pending.is_some(),
+            self.friends_avatar_motion_failed)
+    }
+
+    pub(crate) fn queue_friend_avatar_motion(&mut self, before: bool) -> bool {
+        if self.friends_avatar_motion_pending.is_some() || self.friends_animated_avatars != before {
+            return false;
+        }
+        self.friends_avatar_motion_failed = false;
+        self.friends_avatar_motion_pending = Some(!before);
+        true
+    }
+
+    fn save_friend_avatar_motion_transaction(
+        &mut self, mut write_read: impl FnMut(&mut Self) -> Option<bool>,
+    ) {
+        let Some(desired) = self.friends_avatar_motion_pending.take() else { return; };
+        let before = self.friends_animated_avatars;
+        self.friends_animated_avatars = desired;
+        if write_read(self) == Some(desired) {
+            self.friends_avatar_motion_failed = false;
+        } else {
+            self.friends_animated_avatars = before;
+            self.friends_avatar_motion_failed = true;
+            // One rollback to the previous value, not a durable persistence
+            // claim when the storage readback itself is unavailable.
+            let _ = write_read(self);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_friend_avatar_motion_save_readback_keeps_previous_on_failure() {
+    let mut prefs: Prefs = serde_json::from_str("{}").expect("legacy missing field");
+    assert_eq!(prefs.friend_avatar_motion(), (false, false, false));
+    assert!(prefs.queue_friend_avatar_motion(false));
+    assert_eq!(prefs.friend_avatar_motion(), (false, true, false));
+    assert!(!prefs.queue_friend_avatar_motion(false));
+    let mut writes = Vec::new();
+    prefs.save_friend_avatar_motion_transaction(|p| {
+        writes.push(p.friends_animated_avatars);
+        None
+    });
+    assert_eq!(writes, [true, false]);
+    assert_eq!(prefs.friend_avatar_motion(), (false, false, true));
+    assert!(prefs.queue_friend_avatar_motion(false));
+    prefs.save_friend_avatar_motion_transaction(|p| Some(p.friends_animated_avatars));
+    assert_eq!(prefs.friend_avatar_motion(), (true, false, false));
+    assert!(!prefs.queue_friend_avatar_motion(false));
+    assert!(prefs.queue_friend_avatar_motion(true));
+    prefs.save_friend_avatar_motion_transaction(|_| Some(true));
+    assert_eq!(prefs.friend_avatar_motion(), (true, false, true));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_friend_avatar_motion_exact_eframe_storage_readback() {
+    #[derive(Default)]
+    struct MotionStorage(Option<String>, bool);
+    impl eframe::Storage for MotionStorage {
+        fn get_string(&self, _: &str) -> Option<String> { self.0.clone() }
+        fn set_string(&mut self, _: &str, value: String) { if !self.1 { self.0=Some(value); } }
+        fn remove_string(&mut self, _: &str) { self.0=None; }
+        fn flush(&mut self) {}
+    }
+    let mut storage=MotionStorage::default();
+    let mut prefs=Prefs::default();
+    assert!(prefs.queue_friend_avatar_motion(false));
+    let mut write=|p:&mut Prefs| {
+        eframe::set_value(&mut storage,"prefs",p);
+        eframe::get_value::<Prefs>(&storage,"prefs").map(|observed| observed.friends_animated_avatars)
+    };
+    prefs.save_friend_avatar_motion_transaction(&mut write);
+    assert_eq!(prefs.friend_avatar_motion(),(true,false,false));
+    drop(write);
+    assert_eq!(eframe::get_value::<Prefs>(&storage,"prefs").unwrap().friend_avatar_motion(),(true,false,false));
+    storage.1=true;
+    assert!(prefs.queue_friend_avatar_motion(true));
+    prefs.save_friend_avatar_motion_transaction(|p| {
+        eframe::set_value(&mut storage,"prefs",p);
+        eframe::get_value::<Prefs>(&storage,"prefs").map(|observed| observed.friends_animated_avatars)
+    });
+    assert_eq!(prefs.friend_avatar_motion(),(true,false,true));
+    assert!(eframe::get_value::<Prefs>(&storage,"prefs").unwrap().friend_avatar_motion().0);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NetworkShareEdit {
@@ -2027,6 +2137,25 @@ impl Prefs {
         self.bp_library_sort_revisions.get(&owner).copied().unwrap_or(0)
     }
 
+    /// No global migration/fallback: another or unknown account starts Off.
+    pub(crate) fn friend_category_prefs(&self, owner: Option<u64>) -> FriendCategoryPrefs {
+        owner.filter(|&id| id != 0).and_then(|id| self.friend_category_prefs.get(&id).copied())
+            .unwrap_or_default()
+    }
+
+    /// Compare the displayed individual choice before updating just that field.
+    /// The settings presenter separately revalidates owner/login/visit.
+    pub(crate) fn set_friend_category_pref(&mut self, owner:u64, offline:bool, before:bool, next:bool) -> bool {
+        if owner == 0 || before == next { return false; }
+        let mut prefs = self.friend_category_prefs(Some(owner));
+        let value = if offline { &mut prefs.hide_offline_in_categories } else { &mut prefs.hide_categorized_in_main };
+        if *value != before { return false; }
+        *value = next;
+        if prefs == FriendCategoryPrefs::default() { self.friend_category_prefs.remove(&owner); }
+        else { self.friend_category_prefs.insert(owner,prefs); }
+        true
+    }
+
     /// Migrate any legacy global `favorite_friends` entries into the signed-in account's
     /// scoped bucket once so other accounts never inherit them.
     pub fn migrate_legacy_favorite_friends(&mut self, account: u64) {
@@ -2107,11 +2236,16 @@ impl Default for Prefs {
             friends_sort_status: true,
             friends_ignore_away_sort: false,
             friends_group_by_game: false,
+            friend_category_prefs: Default::default(),
             friends_nickname_parens: false,
+            friends_animated_avatars: false,
+            friends_avatar_motion_pending: None,
+            friends_avatar_motion_failed: false,
             qam_friends_compact: false,
             chat_font_size: ChatFontSize::default(),
             chat_disable_inline_media: false,
             chat_inline_policy_revision: 0,
+            chat_tab_restore: Default::default(),
             overlay_enabled: true,
             fps_counter: crate::builtin::settings::FpsCorner::Off,
             fps_high_contrast: false,
@@ -5720,6 +5854,7 @@ pub struct SteamApp {
     boot_media_started: bool,
     pub registry: Registry,
     pub prefs: Prefs,
+    pub(crate) chat_tab_restore_session: chat_tab_restore::Session,
     #[cfg(target_os = "linux")]
     compatibility_preferences: CompatibilityPreferences,
     pub saved: Vec<SavedAccount>,
@@ -6438,6 +6573,7 @@ impl SteamApp {
             local_rx,
             registry,
             prefs,
+            chat_tab_restore_session: Default::default(),
             #[cfg(target_os = "linux")]
             compatibility_preferences,
             saved,
@@ -6801,6 +6937,11 @@ impl SteamApp {
                 && (!proof.key.native_target(state, covered) || !self.replay_popup_allowed(proof))) {
             self.clear_replay_navigation();
         }
+    }
+
+    pub(crate) fn chat_tab_restore_scope(&self) -> Option<chat_tab_restore::Scope> {
+        let owner = self.notification_app_owner()?;
+        self.chat_tab_restore_session.current(&self.state).filter(|scope| scope.owner == owner)
     }
 
     pub(crate) fn notification_app_owner(&self) -> Option<model::SteamId> {
@@ -7296,6 +7437,11 @@ impl SteamApp {
                 _ => None,
             };
             self.state.apply(admitted);
+            // Local inactive chat bookmarks only: observe the admitted FIFO
+            // event and actual post-state, never start a read or navigation.
+            if !self.demo && !self.exiting {
+                self.chat_tab_restore_session.observe(&self.state, admitted, &mut self.prefs.chat_tab_restore);
+            }
             // Revoke a claimed pending worker in this very account/game event,
             // before the subsequent native layer or Gallery paint.
             if self.replay_navigation.as_ref().is_some_and(|proof|
@@ -8069,6 +8215,14 @@ impl SteamApp {
             && !ctx.input(|i|i.viewport().minimized==Some(true))
             && handoff::focused(ctx) && !self.login.cancelling && self.login.signing_in.is_none()
             && !self.resume.as_ref().is_some_and(|m|m.has_pending())
+    }
+
+    /// An explicit presented launcher action may consume only the actual
+    /// current State offer; the session actor revalidates again before work.
+    pub(crate) fn request_store_os_resume(&mut self,offer:client::StoreOsResumeOffer)->bool{
+        if self.demo||self.exiting||!self.state.consume_store_os_resume_offer(offer){return false;}
+        self.client.send(client::Command::ResumeStoreOsCoverage(offer));
+        true
     }
 
     pub(crate) fn qam_identity_epochs(&self) -> (u64, u64) {
@@ -11185,6 +11339,7 @@ impl eframe::App for SteamApp {
             self.sync_network_share();
             self.handle_tray(&ctx, frame, &mut actions);
             if self.exiting && self.hidden {
+                crate::bigpicture::retire_saver_shots(&ctx);
                 return;
             }
             self.handle_links(&ctx, frame, &mut actions);
@@ -11214,6 +11369,7 @@ impl eframe::App for SteamApp {
         self.exit_dialog(&ctx);
         let visible = !self.hidden && frame.is_window_attached();
         if !visible {
+            crate::bigpicture::retire_saver_shots(&ctx);
             self.retire_root_chat_notice();
             // Keep the friends window, overlay and notifications alive while hidden.
             if !self.tray.wayland() {
@@ -11476,6 +11632,9 @@ impl eframe::App for SteamApp {
             });
         }
         let root_chat_was_covered = !self.root_chat_notice_clear();
+        if !big_picture||!signed_in||self.exiting||self.hidden{
+            crate::bigpicture::retire_saver_shots(&ctx);
+        }
         if big_picture && signed_in {
             crate::bigpicture::show(self, ui, &mut actions);
             crate::friends_window::show(self, &ctx, &mut actions);
@@ -11710,6 +11869,17 @@ impl eframe::App for SteamApp {
                 eframe::get_value::<Prefs>(storage, "prefs")
                     .and_then(|observed| observed.bp_steam_networking_share_ip.get(&owner).copied())
             } else { None }
+        });
+        // Global native avatar motion intent uses the same eframe storage
+        // serialize/readback; no separate config write, no network request.
+        self.prefs.save_friend_avatar_motion_transaction(|prefs| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            prefs.with_save_snapshot(flags, precompile, |snapshot| {
+                eframe::set_value(storage, "prefs", snapshot);
+            });
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            eframe::set_value(storage, "prefs", prefs);
+            eframe::get_value::<Prefs>(storage, "prefs").map(|observed| observed.friends_animated_avatars)
         });
         self.sync_network_share(); // only confirmed relaxation can change live publication
         // eframe restores its own "window" entry even with persist_window
@@ -12437,7 +12607,7 @@ mod tests {
         super::bump_state_revs(&Event::Apps(Vec::new()), 42, &mut apps_rev, &mut pg_rev);
         assert_eq!((apps_rev, pg_rev), (1, 0));
         let coverage=Event::StoreOsCoverage(client::StoreOsCoveragePublication{
-            owner:42,epoch:7,generation:2,turn:1,status:client::StoreOsCoverage::Incomplete});
+            owner:42,epoch:7,generation:2,turn:1,status:client::StoreOsCoverage::Incomplete,resume:None});
         super::bump_state_revs(&coverage,42,&mut apps_rev,&mut pg_rev);
         assert_eq!((apps_rev,pg_rev),(1,0)); // only the Library coverage fingerprint changes
 

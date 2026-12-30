@@ -1,6 +1,7 @@
 //! Notification, overlay, appearance, compatibility and keyboard settings.
 
 use super::*;
+use super::super::osk;
 use osk_prefs::OskPositionSurface;
 
 #[path = "notification_provider.rs"]
@@ -352,7 +353,7 @@ fn defer_osk_dropdown_feedback(action: Action) {
     }
 }
 
-fn publish_osk_prefs(ctx: &egui::Context, prefs: &OskPreferences) {
+pub(super) fn publish_osk_prefs(ctx: &egui::Context, prefs: &OskPreferences) {
     let warning = OSK_DROPDOWN_FEEDBACK.take();
     ctx.data_mut(|d| {
         d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone());
@@ -2109,8 +2110,6 @@ fn save_trigger_clicks_confirmed(next: &OskPreferences) -> std::io::Result<()> {
 enum NativeKeyboardChoice {
     OverlayPosition(OskPositionMode),
     Current(OskInputLanguage),
-    Toggle(OskInputLanguage),
-    MoveEarlier(OskInputLanguage),
 }
 
 impl NativeKeyboardChoice {
@@ -2118,8 +2117,6 @@ impl NativeKeyboardChoice {
         match self {
             Self::OverlayPosition(mode) => prefs.set_position_for(OskPositionSurface::GameOverlay, mode),
             Self::Current(lang) => prefs.select_layout(lang),
-            Self::Toggle(lang) => prefs.toggle_language(lang),
-            Self::MoveEarlier(lang) => prefs.move_layout_earlier(lang),
         }
     }
 }
@@ -2135,6 +2132,55 @@ fn commit_native_keyboard_choice(
     save(&next)?;
     *prefs = next;
     Ok(true)
+}
+
+impl SettingsState {
+    // Only a live ordinary host calls this. Share the already loaded root
+    // preference with an isolated editor context; no new unowned disk read.
+    pub(in crate::bigpicture) fn sync_globe_context(&self, root: &egui::Context, surface: &egui::Context) {
+        let known = root.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY)));
+        if self.osk_prefs_loaded && known.as_ref().is_some_and(|p| p != &self.osk_prefs) { return; }
+        if let Some(prefs) = known.or_else(|| self.osk_prefs_loaded.then(|| self.osk_prefs.clone())) {
+            surface.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs));
+        }
+    }
+
+    pub(in crate::bigpicture) fn commit_globe_layout<T: Eq>(
+        &mut self, root: &egui::Context, surface: &egui::Context,
+        origin: Option<&T>, current: Option<&T>, receipt: &osk::GlobeLayoutSwitch,
+    ) -> std::io::Result<Option<OskPreferences>> {
+        self.commit_globe_layout_with(root, surface, origin, current, receipt, OskPreferences::save_globe_layout_confirmed)
+    }
+
+    fn commit_globe_layout_with<T: Eq>(
+        &mut self, root: &egui::Context, surface: &egui::Context,
+        origin: Option<&T>, current: Option<&T>, receipt: &osk::GlobeLayoutSwitch,
+        save: impl FnOnce(&OskPreferences, OskInputLanguage) -> std::io::Result<OskPreferences>,
+    ) -> std::io::Result<Option<OskPreferences>> {
+        use std::io::ErrorKind;
+        if origin.is_none() || origin != current { return Ok(None); }
+        let before = &receipt.before;
+        let cycle = &before.enabled_languages;
+        let exact_next = cycle.len() > 1 && cycle.iter().position(|&l| l == receipt.from)
+            .is_some_and(|i| cycle[(i+1) % cycle.len()] == receipt.to);
+        if !exact_next || receipt.from == receipt.to { return Ok(None); }
+        if self.osk_prefs_loaded && &self.osk_prefs != before { return Err(ErrorKind::WouldBlock.into()); }
+        for ctx in [root, surface] {
+            if ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY)))
+                .is_some_and(|p| &p != before) { return Err(ErrorKind::WouldBlock.into()); }
+        }
+        let mut expected = before.clone();
+        if !expected.select_layout(receipt.to) { return Ok(None); }
+        let saved = save(before, receipt.to)?;
+        if saved != expected { return Err(ErrorKind::InvalidData.into()); }
+        // One confirmed preference object, shared by Settings and both
+        // window contexts. Failed/retired/local switches never publish it.
+        self.osk_prefs_loaded = true;
+        self.osk_prefs = saved.clone();
+        publish_osk_prefs(root, &saved);
+        surface.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), saved.clone()));
+        Ok(Some(saved))
+    }
 }
 
 fn apply_native_keyboard_choice(
@@ -2176,50 +2222,26 @@ fn osk_overlay_location_row(
 fn osk_layout_rows(
     prefs: &OskPreferences, lang: i18n::Lang, visit: osk_position_dropdown::KeyboardPrefsVisit,
 ) -> Vec<Row> {
-    let mut actions = Vec::new();
-    let mut entries = Vec::new();
-    for input in OskInputLanguage::ALL {
-        let enabled = prefs.enabled_languages.contains(&input);
-        if enabled && prefs.enabled_languages.len() == 1 { continue; }
-        let name = input.display_name(lang);
-        let label = if enabled { t!("Disable {layout}", layout=name) } else { t!("Enable {layout}", layout=name) };
-        entries.push((visit.option_key(&format!("toggle:{}", input.bcp47())), label.to_owned()));
-        actions.push(NativeKeyboardChoice::Toggle(input));
-    }
-    for &input in prefs.enabled_languages.iter().skip(1) {
-        let name = input.display_name(lang);
-        entries.push((visit.option_key(&format!("earlier:{}", input.bcp47())),
-            t!("Move {layout} earlier", layout=name).to_owned()));
-        actions.push(NativeKeyboardChoice::MoveEarlier(input));
-    }
     let before = prefs.clone();
     let mut rows = vec![
         Row::Info {
             label: i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards", t!("Active Keyboards")).into(),
             value: String::new(),
         },
-        choice("osk-edit-layouts",
-            &i18n::steam_loc_or("#Settings_Keyboard_SelectKeyboards", t!("Select Available Keyboards")),
-            t!("Use the Globe key to switch among active keyboards."),
-            i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards_Edit", t!("Edit")).into(), false, false,
-            keyed_menu_step(entries, None, move |bp, f, ctx, change| {
-                let ChoiceChange::Pick(index) = change else { return; };
-                if let Some(&action) = actions.get(index) {
-                    apply_native_keyboard_choice(bp, f, ctx, visit, &before, action);
-                }
-            })),
+        Row::Button {
+            key: dropdowns::keyboard_layout_picker::EDIT_KEY.into(),
+            icon: icons::KEYBOARD,
+            label: i18n::steam_loc_or("#Settings_Keyboard_SelectKeyboards", t!("Select Available Keyboards")).into(),
+            danger: false, checked: false,
+            act: act(move |bp,f,ctx| dropdowns::keyboard_layout_picker::open(bp,f,ctx,visit,&before)),
+        },
     ];
     for &input in &prefs.enabled_languages {
         let selected = prefs.current_layout == Some(input);
-        let name = input.display_name(lang);
-        let label = if selected {
-            let current = i18n::steam_loc_or("#Settings_Keyboard_CurrentLayout", t!("Current Layout"));
-            format!("{name} · {current}")
-        } else { name.to_owned() };
         let before = prefs.clone();
         rows.push(Row::Button {
             key: visit.option_key(&format!("osk-current:{}", input.bcp47())),
-            icon: icons::KEYBOARD, label, danger: false, checked: selected,
+            icon: icons::KEYBOARD, label: input.display_name(lang).to_owned(), danger: false, checked: selected,
             act: act(move |bp, f, ctx| apply_native_keyboard_choice(
                 bp, f, ctx, visit, &before, NativeKeyboardChoice::Current(input))),
         });
@@ -2255,7 +2277,7 @@ struct ThemePointsOrigin {
     kind: ThemePointsKind,
     owner: u64,
     login: u64,
-    connection: u64,
+    connection_floor: u64,
     visit: u64,
     entered_at: u64,
     painted_at: u64,
@@ -2271,13 +2293,11 @@ impl ThemePointsOrigin {
     {
         if bp.page() != Page::Settings || bp.settings.section != kind.section()
             || !bp.active || !bp.is_steam_skin() || bp.in_game()
-            || demo || exiting || state.account == "demo"
-            || state.phase != client::state::Phase::LoggedIn || !state.online()
-            || state.steam_id == 0 || state.launch_epoch == 0 || bp.page_focus_epoch == 0
-            || !now.is_finite()
+            || demo || exiting || bp.page_focus_epoch == 0 || !now.is_finite()
         { return None; }
-        Some(Self { kind, owner: state.steam_id, login: state.launch_epoch,
-            connection: state.connection_attempt.filter(|n| *n != 0)?,
+        let (owner, login, connection_floor) =
+            crate::builtin::store::Store::native_theme_points_session(state)?;
+        Some(Self { kind, owner, login, connection_floor,
             visit: bp.page_focus_epoch, entered_at: bp.page_since.to_bits(),
             painted_at: now.to_bits() })
     }
@@ -2388,11 +2408,24 @@ fn open_theme_points(origin: ThemePointsOrigin, bp: &mut BigPicture, ctx: &egui:
         && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store)
     {
         crate::builtin::store::Store::route_native_theme_points_entry(
-            ctx, origin.owner, origin.login, origin.connection, bp.page_focus_epoch,
+            ctx, origin.owner, origin.login, origin.connection_floor, bp.page_focus_epoch,
             origin.kind == ThemePointsKind::StartupMovie);
         ctx.request_repaint();
         true
     } else { false }
+}
+
+// The two exclusive host rows use the existing measured right-button card.
+// Do not add a shared Row variant or change any other Settings layout.
+pub(super) fn theme_points_card_copy(section: usize, key: &str) -> Option<(String, String)> {
+    let kind = [ThemePointsKind::Keyboard, ThemePointsKind::StartupMovie]
+        .into_iter().find(|kind| kind.section() == section && kind.key() == key)?;
+    let note = if kind == ThemePointsKind::Keyboard {
+        i18n::steam_loc_or("#Settings_Keyboard_PointsShop_Desc",
+            "Use your Steam Points to acquire more Keyboard Themes to customize your Steam experience.").into()
+    } else { String::new() };
+    let caption = i18n::steam_loc_or("#Settings_Customization_StartupVideo_PointsShop_Visit", "Visit the Points Shop").into();
+    Some((note, caption))
 }
 
 fn append_theme_points_rows(out: &mut Vec<Row>, kind: ThemePointsKind, bp: &BigPicture,
@@ -2401,16 +2434,10 @@ fn append_theme_points_rows(out: &mut Vec<Row>, kind: ThemePointsKind, bp: &BigP
     let origin = ThemePointsOrigin::capture(kind, bp, f);
     observe_theme_points_witness(kind, origin, bp, f, ctx);
     let title = kind.title();
-    let note = if origin.is_none() {
-        t!("This page needs a connection to Steam.").to_owned()
-    } else if kind == ThemePointsKind::Keyboard {
-        i18n::steam_loc_or("#Settings_Keyboard_PointsShop_Desc",
-            "Use your Steam Points to acquire more Keyboard Themes to customize your Steam experience.").into()
-    } else { String::new() };
-    out.push(Row::Info { label: title, value: note });
     if let Some(origin) = origin {
-        let label = i18n::steam_loc_or("#Settings_Customization_StartupVideo_PointsShop_Visit", "Visit the Points Shop");
-        out.push(action_row(kind.key(), icons::STOREFRONT, &label, theme_points_action(origin)));
+        out.push(action_row(kind.key(), icons::STOREFRONT, &title, theme_points_action(origin)));
+    } else {
+        out.push(Row::Info { label: title, value: t!("This page needs a connection to Steam.").to_owned() });
     }
 }
 
@@ -2425,34 +2452,64 @@ mod theme_points_tests {
         bp.open(Page::Settings, 1.0);
         bp.settings.section = kind.section();
         let mut state = client::State::default();
-        state.phase = client::state::Phase::LoggedIn;
-        state.link = client::Link::Online;
-        state.account = "synthetic".into();
-        state.steam_id = 17;
-        state.launch_epoch = 3;
-        state.connection_attempt = Some(9);
+        state.apply(&client::Event::ConnectingScoped { attempt: 9 });
+        assert_eq!(state.connection_attempt, Some(9));
+        state.apply(&client::Event::LoggedIn { steam_id: 17, account: "synthetic".into() });
+        assert_eq!(state.connection_attempt, None);
+        state.apply(&client::Event::LaunchEpoch { owner: 17, epoch: 3 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        assert_eq!(state.connection_attempt_floor, 9);
+        assert_eq!(state.catalog_license_epoch, 3);
         (bp, state)
     }
 
     #[test]
     fn w52_theme_points_origin_is_current_account_connection_visit_and_frame() {
-        let kind=ThemePointsKind::Keyboard;
-        let (mut bp,mut state)=fixture(kind);
-        let original=ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0).unwrap();
-        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,3.0),Some(original));
-        state.steam_id=18;
-        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0),Some(original));
-        state.steam_id=17;state.launch_epoch=4;
-        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0),Some(original));
-        state.launch_epoch=3;state.connection_attempt=Some(10);
-        assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0),Some(original));
-        state.connection_attempt=None;
-        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0).is_none());
-        state.connection_attempt=Some(9);
-        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,true,false,2.0).is_none());
-        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,true,2.0).is_none());
-        bp.settings.section=APPEARANCE;
-        assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,2.0).is_none());
+        use client::Event;
+        for kind in [ThemePointsKind::Keyboard, ThemePointsKind::StartupMovie] {
+            let (mut bp,mut state)=fixture(kind);
+            let capture=|bp:&BigPicture,state:&client::State|ThemePointsOrigin::capture_state(kind,bp,state,false,false,2.0);
+            let original=capture(&bp,&state).unwrap();
+            assert_eq!((original.owner,original.login,original.connection_floor),(17,3,9));
+            assert_ne!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,false,3.0),Some(original));
+            // A late old attempt cannot alter the currently established session.
+            state.apply(&Event::ConnectingScoped { attempt: 9 });
+            assert_eq!(capture(&bp,&state),Some(original));
+            // Same-account LoggedIn clears the catalog epoch before LaunchEpoch;
+            // a late old publication or Online alone cannot re-arm the old scope.
+            state.apply(&Event::LoggedIn { steam_id:17,account:"synthetic".into() });
+            assert_eq!(state.connection_attempt,None);
+            assert_eq!(state.catalog_license_epoch,0);
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::LaunchEpoch { owner:17,epoch:3 });
+            state.apply(&Event::Link(client::Link::Online));
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::LaunchEpoch { owner:17,epoch:4 });
+            let fresh=capture(&bp,&state).unwrap();
+            assert_ne!(fresh,original);
+            assert_eq!((fresh.login,fresh.connection_floor),(4,9));
+            state.apply(&Event::Link(client::Link::Offline));
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::Link(client::Link::Online));
+            assert!(capture(&bp,&state).is_none());
+            // A new pre-auth attempt is not a logged-in authorization.
+            state.apply(&Event::ConnectingScoped { attempt:10 });
+            assert_eq!(state.connection_attempt,Some(10));
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::LoggedIn { steam_id:18,account:"synthetic-other".into() });
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::LaunchEpoch { owner:17,epoch:6 });
+            state.apply(&Event::Link(client::Link::Online));
+            assert!(capture(&bp,&state).is_none());
+            state.apply(&Event::LaunchEpoch { owner:18,epoch:7 });
+            let switched=capture(&bp,&state).unwrap();
+            assert_eq!((switched.owner,switched.login,switched.connection_floor),(18,7,10));
+            assert_ne!(switched,original);
+            assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,true,false,2.0).is_none());
+            assert!(ThemePointsOrigin::capture_state(kind,&bp,&state,false,true,2.0).is_none());
+            bp.settings.section=if kind==ThemePointsKind::Keyboard{APPEARANCE}else{KEYBOARD};
+            assert!(capture(&bp,&state).is_none());
+        }
     }
 
     #[test]
@@ -2460,7 +2517,7 @@ mod theme_points_tests {
         let ctx=egui::Context::default();
         let (bp,state)=fixture(ThemePointsKind::Keyboard);
         let a=ThemePointsOrigin::capture_state(ThemePointsKind::Keyboard,&bp,&state,false,false,2.0).unwrap();
-        let b=ThemePointsOrigin{connection:10,..a};
+        let b=ThemePointsOrigin{connection_floor:10,..a};
         let first=next_theme_points_witness(None,a,1,true);
         assert!(!first.armed);
         let pressed=next_theme_points_witness(Some(first),a,2,false);
@@ -3671,6 +3728,48 @@ mod notif_persist_tests {
 #[cfg(test)]
 mod w52_osk_position_settings_tests {
     use super::*;
+
+    #[test]
+    fn w52_globe_root_commit_requires_same_owner_and_exact_confirmed_delta() {
+        use OskInputLanguage::{EnUsQwerty as En, RuRu as Ru, ZhCnPinyin as Zh};
+        let root = egui::Context::default();
+        let game = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let saved = OskPreferences { enabled_languages: vec![Ru, Zh, En],
+            current_layout: Some(Ru), opacity_pct:88, ..Default::default() };
+        bp.settings.osk_prefs_loaded = true;
+        bp.settings.osk_prefs = saved.clone();
+        publish_osk_prefs(&root, &saved);
+        bp.settings.sync_globe_context(&root, &game);
+        let receipt = osk::GlobeLayoutSwitch::fixture(saved.clone(), Ru, Zh);
+        let a = (5u64, 19u64, 3u64); let b=(5u64,20u64,3u64);
+        for (origin, current) in [(None, Some(&a)), (Some(&a),None), (Some(&a),Some(&b))] {
+            assert!(bp.settings.commit_globe_layout_with(&root,&game,origin,current,&receipt,
+                |_,_| panic!("unowned or retired receipt must not access preferences")).unwrap().is_none());
+        }
+        bp.settings.osk_prefs.opacity_pct = 89;
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |_,_| panic!("newer settings cannot be overwritten")).is_err());
+        bp.settings.osk_prefs = saved.clone();
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |_,_| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |before,_| Ok(before.clone())).is_err());
+        assert_eq!(bp.settings.osk_prefs,saved);
+        for ctx in [&root,&game] {
+            assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),Some(saved.clone()));
+        }
+        let verified = bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |before,to| { let mut next=before.clone(); assert!(next.select_layout(to)); Ok(next) }).unwrap().unwrap();
+        assert_eq!(verified.current_layout,Some(Zh));
+        assert_eq!(verified.opacity_pct,88);
+        assert_eq!(bp.settings.osk_prefs,verified);
+        for ctx in [&root,&game] {
+            assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),Some(verified.clone()));
+        }
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |_,_| panic!("old duplicate receipt cannot write again")).is_err());
+    }
 
     #[test]
     fn w52_osk_choice_requires_current_before_image_and_verified_write() {

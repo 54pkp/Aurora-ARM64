@@ -2793,7 +2793,43 @@ impl Drawer {
                 }
                 let s = bp.compute_scale(ui.ctx(), screen, view_multiplier);
                 let editor_theme = super::steam_skin_switch::resolved_frame_theme(&app.prefs.theme, drawer_skin);
+                // ctl_8b209bc6b71fcc6404: only this ordinary native keyboard
+                // host can bind a same-frame Globe receipt to the current
+                // authenticated root settings owner and actual game route.
+                let globe_scope = |editor: &game_keyboard::Editor, closing: bool, keyboard_owner,
+                    game_birth, native_instance: u64, input_epoch: u64, playback: Playback,
+                    settings_locked: bool| {
+                    let id = app.state.playing?;
+                    let login = app.qam_identity_epochs().0;
+                    (editor_owned && sound_front && drawer_focus && !closing && !settings_locked && bp.is_steam_skin()
+                        && super::signed_recording_owner(app) == Some(app.state.steam_id)
+                        && app.state.steam_id != 0 && login != 0 && app.state.launch_epoch != 0
+                        && app.state.playing_revision != 0 && native_instance != 0 && input_epoch != 0
+                        && keyboard_owner == Some(Self::keyboard_epoch(app))
+                        && game_birth == Some((app.state.steam_id, app.state.launch_epoch, id, app.state.playing_revision))
+                        && playback == Playback::Steam(id) && editor.globe_write_ordinary()
+                        && !probe && !app.demo && !app.exiting && !qa_state::ui_enabled(ui.ctx())
+                        && ui.is_visible() && ui.is_enabled() && super::handoff::focused(ui.ctx()) && ui.ctx().current_pass_index() == 0
+                        && !ui.ctx().will_discard())
+                        .then_some((app.state.steam_id, login, app.state.launch_epoch,
+                            app.state.connection_attempt, app.state.connection_attempt_floor,
+                            id, app.state.playing_revision, native_instance, input_epoch))
+                };
+                let globe_owner = globe_scope(editor, self.closing, self.keyboard_owner,
+                    self.native_perf_birth, self.native_instance, self.input_epoch, root.playback,
+                    root.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings));
+                if globe_owner.is_some() { root.settings.sync_globe_context(main, ui.ctx()); }
                 editor.frame(ui, screen, s, &editor_theme, now, &mut self.keys);
+                if let Some(receipt) = editor.take_globe_switch(ui.ctx()) {
+                    let current = globe_scope(editor, self.closing, self.keyboard_owner,
+                        self.native_perf_birth, self.native_instance, self.input_epoch, root.playback,
+                        root.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings));
+                    match root.settings.commit_globe_layout(main, ui.ctx(), globe_owner.as_ref(), current.as_ref(), &receipt) {
+                        Ok(Some(prefs)) => editor.accept_globe_confirmation(prefs),
+                        Ok(None) => {},
+                        Err(_) => actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
+                    }
+                }
                 root.level_hud.paint_frame(ui.ctx(), &overlay_hud_theme(&app.prefs.theme, drawer_skin),
                     hud_now, merged_rm, !show_hud, bp.is_steam_skin());
                 if qa_front && editor.qa_visible() && qa_state::LayerLabels::enabled(ui.ctx()) {
@@ -5246,7 +5282,13 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             let native_visible = odin_session && recording_visible && !opening && layer.drawer.is_none()
                 && layer.toast_layer.is_none() && !layer.paused;
             if let Some(queued) = replay {
-                super::trigger_scoped_replay(app, main_now, native_visible, queued);
+                // Manual only: an actual live authenticated guard capture and
+                // no cover/Back/force-quit anywhere in this batch. Background
+                // retains its prior native/unbridged behavior.
+                let exact_manual=!queued.is_manual() || (from_bridge && !probe && !shot_cover_edge
+                    && capture.as_ref().is_some_and(|epoch|
+                        layer.controller.as_ref().is_some_and(|bridge|bridge.accepts_capture(epoch))));
+                super::trigger_scoped_replay(app, main_now, native_visible&&exact_manual, queued);
             }
             if from_bridge {
                 bridge_instant_action = true;

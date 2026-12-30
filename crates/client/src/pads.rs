@@ -22,8 +22,9 @@ pub use crate::input_config::{NativeActivator, NativeCommand, NativeCommandBank,
     NativeCommandProgram, MAX_NATIVE_COMMANDS, MAX_NATIVE_SUBCOMMANDS};
 mod native_commands;
 mod trigger_stages;
+mod stick_ring;
 mod axis_controls;
-pub use crate::input_config::{NativeStickMode, NativeStickOptions, NativeStickSide};
+pub use crate::input_config::{NativeStickMode, NativeStickOptions, NativeStickSide, NativeTouchMode};
 /// Exact single connection, supplied by the native SDL producer. A slot/name
 /// alone is not an address; a new hot-plug generation must be selected again.
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -51,6 +52,39 @@ pub(crate) fn cursor_fixture_endpoint(generation:u32)->NativeEndpoint {
 }
 type NativeEndpointSnapshot=(ActionDeviceInstant,Vec<NativeEndpoint>);
 static NATIVE_ENDPOINTS:OnceLock<Mutex<NativeEndpointSnapshot>>=OnceLock::new();
+/// Producer evidence, not a VID/PID-only inference. Indices 0/1 denote a
+/// proved side-addressed pair; index 2 denotes one independently named surface.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct NativeTouchCapabilities { pub paired:bool, pub single:bool, pub contact:[bool;3], pub click:[bool;3] }
+impl NativeTouchCapabilities {
+    pub fn supports(self,source:NativeSource)->bool {
+        let n=source as usize;
+        if n<8{return true;}
+        let side=(n-8)/6;
+        if side>=3{return false;}
+        if side==2 && !self.single || side<2 && !self.paired{return false;}
+        if (n-8)%6==0{self.click[side]}else{self.contact[side]}
+    }
+    pub fn supports_mode(self,side:usize)->bool {
+        self.contact.get(side).copied().unwrap_or(false)
+            && if side==2{self.single}else{self.paired}
+    }
+}
+type NativeTouchSnapshot=(ActionDeviceInstant,Vec<(NativeEndpoint,NativeTouchCapabilities)>);
+static NATIVE_TOUCH_ENDPOINTS:OnceLock<Mutex<NativeTouchSnapshot>>=OnceLock::new();
+fn publish_native_touch_endpoints(now:ActionDeviceInstant,devices:Vec<(NativeEndpoint,NativeTouchCapabilities)>){
+    *NATIVE_TOUCH_ENDPOINTS.get_or_init(||Mutex::new((now,vec![]))).lock().unwrap_or_else(|e|e.into_inner())=(now,devices);
+}
+pub fn native_touch_capabilities(endpoint:&NativeEndpoint)->Option<NativeTouchCapabilities>{
+    let roster=NATIVE_ENDPOINTS.get()?.try_lock().ok()?;
+    if roster.0.elapsed()>ActionDeviceDuration::from_millis(250)
+        || unique_native_endpoint(&roster.1,endpoint.id(),Some(endpoint.generation()))!=Some(endpoint){return None;}
+    let proof=NATIVE_TOUCH_ENDPOINTS.get()?.try_lock().ok()?;
+    if proof.0!=roster.0 || proof.0.elapsed()>ActionDeviceDuration::from_millis(250){return None;}
+    let mut matches=proof.1.iter().filter(|(e,_)|e.id()==endpoint.id() || e.generation()==endpoint.generation());
+    let (one,caps)=matches.next()?;
+    (one==endpoint && matches.next().is_none()).then_some(*caps)
+}
 // Capability facts are parallel to the existing exact IMU roster, not
 // additional identity fields. A capability change cannot invalidate W29's
 // scoped gyro identity or make an InputPlumber companion a binding target.
@@ -185,9 +219,10 @@ fn unique_native_endpoint<'a>(devices:&'a [NativeEndpoint],id:&str,generation:Op
         || devices.iter().filter(|e|e.generation==one.generation).count()!=1 {return None;}
     Some(one)
 }
-fn publish_native_endpoints(devices:Vec<NativeEndpoint>){
+fn publish_native_endpoints(devices:Vec<NativeEndpoint>)->ActionDeviceInstant{
     let now=ActionDeviceInstant::now();
     *NATIVE_ENDPOINTS.get_or_init(||Mutex::new((now,vec![]))).lock().unwrap_or_else(|e|e.into_inner())=(now,devices);
+    now
 }
 /// Read only the latest producer roster, not a model-key or synthetic probe.
 pub fn native_edit_endpoint(pad:&DetectedController)->Option<NativeEndpoint>{
@@ -893,6 +928,7 @@ pub struct LiveInput {
     /// Display-only transport observation from this exact open input
     /// instance, never an input permission or binding/slot identity.
     pub transport_origin: Option<transport_origin::Observation>,
+    pub fallback_quicktest: Option<FallbackQuickTestStamp>,
 }
 
 impl LiveInput {
@@ -972,6 +1008,7 @@ pub struct LauncherPadSample {
     pub id: u32,
     /// A live device classification for hints; absent on synthetic release samples.
     pub glyph_family: Option<LauncherGlyphFamily>,
+    pub fallback_quicktest: Option<FallbackQuickTestStamp>,
     /// XInput button bitmask (plus `0x0400` for Guide).
     pub buttons: u16,
     /// Dedicated misc / Share / Steam Deck Quick Access (`⋯`) button.
@@ -995,6 +1032,210 @@ impl LauncherPadSample {
         self
     }
 }
+
+/// Read-only Quick Test provenance: the sampled fallback reader and exact
+/// continuously observed connection, never an action/gyro/haptic authority.
+/// The sample sequence advances only when the existing launcher sample changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FallbackQuickTestStamp {
+    producer: u64,
+    incarnation: u64,
+    launcher: u32,
+    observation: u64,
+}
+
+impl FallbackQuickTestStamp {
+    pub fn launcher_id(self)->u32 { self.launcher }
+    pub fn same_source(self,other:Self)->bool {
+        (self.producer,self.incarnation,self.launcher)==(other.producer,other.incarnation,other.launcher)
+    }
+    pub fn at_or_after(self,other:Self)->bool {
+        self.same_source(other) && self.observation>=other.observation
+    }
+}
+
+const FALLBACK_QUICKTEST_TTL: ActionDeviceDuration=ActionDeviceDuration::from_millis(250);
+const FALLBACK_QUICKTEST_MAX:usize=64;
+
+#[derive(Clone)]
+struct FallbackQuickTestCandidate {
+    connection:String,
+    backend:&'static str,
+    transport:ConnectionKind,
+    sample:Option<LauncherPadSample>,
+}
+struct FallbackQuickTestEntry {
+    connection:String,
+    backend:&'static str,
+    transport:ConnectionKind,
+    sample:LauncherPadSample,
+}
+#[derive(Default)]
+struct FallbackQuickTestSnapshot {
+    producer:u64,
+    sequence:u64,
+    at:Option<ActionDeviceInstant>,
+    entries:Vec<FallbackQuickTestEntry>,
+}
+impl FallbackQuickTestSnapshot {
+    fn begin(&mut self)->u64 {
+        self.entries.clear();self.at=None;
+        let Some(next)=self.producer.checked_add(1) else {return 0;}; self.producer=next;
+        self.sequence=0;
+        self.producer
+    }
+    fn retire(&mut self,producer:u64) {
+        if self.producer==producer {self.entries.clear();self.at=None;}
+    }
+    fn retain_live(&mut self,producer:u64,live:impl Fn(u32)->bool) {
+        if self.producer==producer {self.entries.retain(|entry|live(entry.sample.id));}
+    }
+    fn fresh(&self,now:ActionDeviceInstant)->bool {
+        self.at.and_then(|at|now.checked_duration_since(at)).is_some_and(|age|age<FALLBACK_QUICKTEST_TTL)
+    }
+    fn publish(&mut self,producer:u64,candidates:&[FallbackQuickTestCandidate],now:ActionDeviceInstant)
+        ->Vec<Option<FallbackQuickTestStamp>> {
+        let mut result=vec![None;candidates.len()];
+        if producer==0 || self.producer!=producer {return result;}
+        if candidates.len()>FALLBACK_QUICKTEST_MAX || !self.fresh(now) {self.entries.clear();}
+        let Some(sequence)=self.sequence.checked_add(1) else {self.retire(producer);return result;};
+        self.sequence=sequence;
+        let mut entries=Vec::new();
+        if candidates.len()<=FALLBACK_QUICKTEST_MAX {
+            for (i,candidate) in candidates.iter().enumerate() {
+                let Some(mut sample)=candidate.sample else {continue;};
+                if sample.id==0 || candidate.connection.is_empty()
+                    || !matches!(candidate.backend,"evdev"|"js")
+                    || candidates.iter().filter(|other|other.connection==candidate.connection
+                        || other.sample.is_some_and(|p|p.id==sample.id)).count()!=1 {continue;}
+                let previous=self.entries.iter().find(|old|old.connection==candidate.connection
+                    && old.backend==candidate.backend && old.transport==candidate.transport
+                    && old.sample.id==sample.id);
+                let mut stamp=FallbackQuickTestStamp{producer,incarnation:sequence,launcher:sample.id,observation:sequence};
+                sample.fallback_quicktest=None;
+                if let Some(old)=previous {
+                    if let Some(prior)=old.sample.fallback_quicktest {
+                        stamp.incarnation=prior.incarnation;
+                        let mut previous_sample=old.sample;previous_sample.fallback_quicktest=None;
+                        if previous_sample==sample {stamp.observation=prior.observation;}
+                    }
+                }
+                sample.fallback_quicktest=Some(stamp);
+                result[i]=Some(stamp);
+                entries.push(FallbackQuickTestEntry{connection:candidate.connection.clone(),
+                    backend:candidate.backend,transport:candidate.transport,sample});
+            }
+        }
+        self.entries=entries;self.at=Some(now);result
+    }
+    fn source(&self,pad:&DetectedController,now:ActionDeviceInstant)->Option<FallbackQuickTestStamp>{
+        if !self.fresh(now){return None;}
+        let proof=pad.live.fallback_quicktest?;
+        self.entries.iter().find(|entry|entry.connection==pad.id && entry.backend==pad.backend
+            && entry.transport==pad.connection && entry.sample.fallback_quicktest.is_some_and(|stamp|stamp.at_or_after(proof)))
+            .map(|_|proof)
+    }
+    fn current(&self,proof:FallbackQuickTestStamp,now:ActionDeviceInstant)->Option<LauncherPadSample>{
+        if !self.fresh(now){return None;}
+        self.entries.iter().find(|entry|entry.sample.fallback_quicktest.is_some_and(|stamp|stamp.at_or_after(proof)))
+            .map(|entry|entry.sample)
+    }
+}
+#[cfg(test)]
+mod fallback_quicktest_tests {
+    use super::*;
+
+    fn candidate(connection:&str,id:u32,buttons:u16)->FallbackQuickTestCandidate {
+        FallbackQuickTestCandidate { connection:connection.into(),backend:"evdev",
+            transport:ConnectionKind::Wired,
+            sample:Some(LauncherPadSample{id,buttons,..Default::default()}) }
+    }
+    fn detected(row:&FallbackQuickTestCandidate,proof:Option<FallbackQuickTestStamp>)->DetectedController {
+        DetectedController{id:row.connection.clone(),name:"synthetic twin".into(),
+            family:ControllerFamily::Generic,vendor_id:1,product_id:2,connection:row.transport,
+            slot:None,battery_percent:None,backend:row.backend,has_rumble:false,has_gyro:false,
+            live:LiveInput{fallback_quicktest:proof,..Default::default()}}
+    }
+
+    #[test]
+    fn w52_fallback_quicktest_exact_roster_current_hold_release_and_expiry() {
+        let mut roster=FallbackQuickTestSnapshot::default();
+        let producer=roster.begin();
+        let now=ActionDeviceInstant::now();
+        let first=candidate("a#observed",11,0x2000);
+        let peer=candidate("b#observed",22,0x1000);
+        let tokens=roster.publish(producer,&[first.clone(),peer.clone()],now);
+        let a=tokens[0].unwrap();let b=tokens[1].unwrap();
+        assert!(!a.same_source(b));
+        assert_eq!(roster.source(&detected(&first,Some(a)),now),Some(a));
+        assert!(roster.source(&detected(&peer,Some(a)),now).is_none());
+        assert!(roster.source(&detected(&first,None),now).is_none());
+        let mut wrong=detected(&first,Some(a));wrong.connection=ConnectionKind::Wireless;
+        assert!(roster.source(&wrong,now).is_none());
+        let tick=now+ActionDeviceDuration::from_millis(50);
+        assert_eq!(roster.publish(producer,&[first.clone(),peer.clone()],tick),tokens);
+        assert_eq!(roster.current(a,tick).unwrap().buttons,0x2000);
+        let released=candidate("a#observed",11,0);
+        let next=roster.publish(producer,&[released,peer.clone()],tick);
+        let new=next[0].unwrap();
+        assert!(new.at_or_after(a) && !a.at_or_after(new));
+        assert_eq!(next[1],Some(b));
+        assert_eq!(roster.current(a,tick).unwrap().buttons,0);
+        assert_eq!(roster.current(b,tick).unwrap().buttons,0x1000);
+        assert_eq!(roster.source(&detected(&first,Some(a)),tick),Some(a));
+        assert!(roster.current(a,tick+FALLBACK_QUICKTEST_TTL).is_none());
+        assert!(roster.current(a,now).is_none(),"clock rollback is unknown");
+        let replacement=roster.publish(producer,&[first.clone(),peer.clone()],tick+FALLBACK_QUICKTEST_TTL);
+        assert!(!replacement[0].unwrap().same_source(a));
+        assert!(roster.current(a,tick+FALLBACK_QUICKTEST_TTL).is_none());
+    }
+
+    #[test]
+    fn w52_fallback_quicktest_missing_ambiguous_disconnect_and_reopen_revoke() {
+        let mut roster=FallbackQuickTestSnapshot::default();
+        let producer=roster.begin();let now=ActionDeviceInstant::now();
+        let a=candidate("exact-a",11,0x2000);let b=candidate("exact-b",22,0);
+        let first=roster.publish(producer,&[a.clone(),b.clone()],now);
+        let old=first[0].unwrap();let peer=first[1].unwrap();
+        let missing=FallbackQuickTestCandidate{sample:None,..a.clone()};
+        let duplicate=roster.publish(producer,&[a.clone(),missing,b.clone()],now);
+        assert_eq!(duplicate,[None,None,Some(peer)]);
+        assert!(roster.current(old,now).is_none());
+        let new=roster.publish(producer,&[a.clone(),b.clone()],now)[0].unwrap();
+        assert!(!new.same_source(old));
+        let duplicate_id=candidate("exact-c",11,0);
+        assert_eq!(roster.publish(producer,&[a.clone(),duplicate_id,b.clone()],now),[None,None,Some(peer)]);
+        let unsupported=FallbackQuickTestCandidate{backend:"sysfs",..a.clone()};
+        assert_eq!(roster.publish(producer,&[unsupported,b.clone()],now),[None,Some(peer)]);
+        let no_id=candidate("",11,0);
+        assert_eq!(roster.publish(producer,&[no_id,b.clone()],now),[None,Some(peer)]);
+        let selected=roster.publish(producer,&[a.clone(),b.clone()],now)[0].unwrap();
+        roster.retain_live(producer,|id|id==22);
+        assert!(roster.current(selected,now).is_none());
+        assert!(roster.current(peer,now).is_some());
+        roster.retire(producer);
+        assert!(roster.current(peer,now).is_none());
+        let restarted=roster.begin();
+        assert!(roster.publish(producer,&[a.clone()],now)[0].is_none());
+        let next=roster.publish(restarted,&[a],now)[0].unwrap();
+        assert!(!next.same_source(selected));
+    }
+}
+
+static FALLBACK_QUICKTEST:OnceLock<Mutex<FallbackQuickTestSnapshot>>=OnceLock::new();
+fn fallback_quicktest_snapshot()->&'static Mutex<FallbackQuickTestSnapshot>{
+    FALLBACK_QUICKTEST.get_or_init(||Mutex::new(FallbackQuickTestSnapshot::default()))
+}
+/// A current read-only binding for the exact producer-tagged detection row.
+pub fn fallback_quicktest_source(pad:&DetectedController)->Option<FallbackQuickTestStamp>{
+    FALLBACK_QUICKTEST.get()?.lock().ok()?.source(pad,ActionDeviceInstant::now())
+}
+/// Recheck and copy the current already-sampled launcher state. Unlock before
+/// handing the value to any input gate; no callback or device read in this lock.
+pub fn fallback_quicktest_current(proof:FallbackQuickTestStamp)->Option<LauncherPadSample>{
+    FALLBACK_QUICKTEST.get()?.lock().ok()?.current(proof,ActionDeviceInstant::now())
+}
+
 
 /// One controller state frame emitted by Aurora's unified SDL3 host reader.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1073,6 +1314,7 @@ fn build_launcher_sample(
     LauncherPadSample {
         id,
         glyph_family: None,
+        fallback_quicktest: None,
         buttons,
         misc,
         lx,
@@ -1158,6 +1400,7 @@ fn build_live_input(
         raw_gyro,
         raw_gyro_report: None,
         transport_origin: None,
+        fallback_quicktest: None,
     }
 }
 
@@ -1735,6 +1978,7 @@ fn build_live_input_runtime_with_deadzone(
         raw_gyro,
         raw_gyro_report: None,
         transport_origin: None,
+        fallback_quicktest: None,
     }
 }
 
@@ -2789,6 +3033,7 @@ impl NativeMenuGate {
 struct NativeSourceGate {
     menu:NativeMenuGate,
     trigger_stages: trigger_stages::TriggerStages,
+    ring_gate: stick_ring::RingGate,
     lease: Option<((u64,u64,u64,u64),Option<u32>)>,
     scopes: Option<(serde_json::Value,Option<serde_json::Value>)>,
     admitted_sources: u32,
@@ -2796,8 +3041,8 @@ struct NativeSourceGate {
     previous:Option<crate::vpad::VirtualPadState>,
     reset_receipts:bool,
     last_sample: Option<ActionDeviceInstant>,
-    clocks: [native_commands::SourceClock; 20],
-    contributions: [native_commands::Targets; 20],
+    clocks: [native_commands::SourceClock; NativeSource::COUNT],
+    contributions: [native_commands::Targets; NativeSource::COUNT],
 }
 #[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
 struct NativeProjection {
@@ -2820,8 +3065,8 @@ impl NativeSourceGate {
     /// newly introduced actual kernel edge unique to one source, never an
     /// existing physical/paddle/gyro/menu or other native source contribution.
     fn introduced_targets(&self, unmapped:crate::vpad::VirtualPadState,
-        written:crate::vpad::VirtualPadState)->[Option<NativeTarget>;20] {
-        let mut witnesses = [None;20];
+        written:crate::vpad::VirtualPadState)->[Option<NativeTarget>;NativeSource::COUNT] {
+        let mut witnesses = [None;NativeSource::COUNT];
         let Some(previous)=self.previous else{return witnesses;};
         for (i, &outputs) in self.contributions.iter().enumerate() {
             for target in NativeTarget::CHOICES {
@@ -2875,6 +3120,21 @@ impl NativeSourceGate {
         (native_source_sample(buttons,sample.outputs,pads,stick_touch),blocked)
     }
 
+    fn sample_stick_rings(&mut self, route:Option<NativeProgramRoute<'_>>, raw:[i16;4],
+        effective:crate::vpad::VirtualPadState, menu:u8, now:ActionDeviceInstant)->(u32,u32) {
+        let Some((generation,device,scopes,entries,commands))=route else {
+            self.ring_gate=Default::default();
+            return (0,0);
+        };
+        let mapped=NativeSource::RINGS.into_iter()
+            .filter(|s|entries.contains_key(s)||commands.contains_key(s))
+            .fold(0,|bits,s|bits|s.bit());
+        let gap=self.last_sample.is_some_and(|at| now.checked_duration_since(at)
+            .is_none_or(|age| age > ActionDeviceDuration::from_millis(250)));
+        let boundary=self.route_identity_changed((generation,device),scopes) || gap;
+        self.ring_gate.sample(raw,[[effective.lx,effective.ly],[effective.rx,effective.ry]],mapped,menu,boundary)
+    }
+
     fn project_programs(&mut self, route:Option<NativeProgramRoute<'_>>, physical:u32, reserved:u32,
         now:ActionDeviceInstant)->NativeProjection {
         let Some((generation,device,scopes,entries,commands))=route else {
@@ -2910,7 +3170,7 @@ impl NativeSourceGate {
         self.contributions=Default::default();
         let mut out=NativeProjection::default();
         let mut all=native_commands::Targets::default();
-        for source in NativeSource::ROWS {
+        for source in NativeSource::all() {
             let entry=entries.get(&source);
             let program=commands.get(&source);
             let idx=source as usize;
@@ -2969,6 +3229,213 @@ fn native_source_sample(buttons:u16,triggers:[haptics::TriggerOutput;2],pads:[To
     bits
 }
 
+// A missing/failed sample is not a physical lift, even for hold/release or
+// toggle programs. Arm contact and click independently only after a real
+// released report on this exact route. Retire on capability or lease loss.
+#[derive(Default)]
+struct NativeTouchGate {
+    lease:Option<((u64,u64,u64,u64),u32)>,
+    scopes:Option<(serde_json::Value,Option<serde_json::Value>)>,
+    contact_armed:[bool;3],click_armed:[bool;3],
+    last:Option<ActionDeviceInstant>,
+}
+fn touch_sources(side:usize)->[NativeSource;6] {
+    if side==2{NativeSource::SINGLE}else{
+        std::array::from_fn(|i|NativeSource::ROWS[8+6*side+i])
+    }
+}
+fn touch_direction(p:TouchpadFinger)->Option<usize>{
+    if !p.down || !p.x.is_finite() || !p.y.is_finite()
+        || !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y){return None;}
+    let(x,y)=(p.x-0.5,p.y-0.5);
+    (x.abs().max(y.abs())>=0.25).then(||if y.abs()>=x.abs(){if y<0.0{2}else{3}}else if x<0.0{4}else{5})
+}
+fn touch_bits(side:usize,p:TouchpadFinger)->u32{
+    let rows=touch_sources(side);
+    (if p.click{rows[0].bit()}else{0}) | (if p.down{rows[1].bit()}else{0})
+        | touch_direction(p).map_or(0,|i|rows[i].bit())
+}
+impl NativeTouchGate {
+    fn revoke(&mut self){*self=Self::default();}
+    fn sample(&mut self,lease:Option<((u64,u64,u64,u64),u32)>,
+        scopes:Option<(&serde_json::Value,Option<&serde_json::Value>)>,caps:NativeTouchCapabilities,
+        physical:[TouchpadFinger;3],now:ActionDeviceInstant)->([TouchpadFinger;3],u32){
+        let changed=match (&self.scopes,scopes){
+            (Some((a,b)),Some((x,y)))=>a!=x || b.as_ref()!=y,
+            (None,None)=>false,_=>true,
+        };
+        if lease.is_none() || self.lease!=lease || changed || self.last.is_none_or(|at|
+            now.checked_duration_since(at).is_none_or(|age|age>ActionDeviceDuration::from_millis(250))){
+            self.contact_armed=[false;3];self.click_armed=[false;3];
+            self.scopes=scopes.map(|(a,b)|(a.clone(),b.cloned()));
+        }
+        self.lease=lease;self.last=Some(now);
+        let mut out=[TouchpadFinger::default();3];let mut blocked=0;
+        for i in 0..3 {
+            let rows=touch_sources(i);
+            let contact=lease.is_some() && caps.supports_mode(i);
+            let click=lease.is_some() && caps.supports(rows[0]);
+            if !contact{self.contact_armed[i]=false;}
+            if !click{self.click_armed[i]=false;}
+            if contact && self.contact_armed[i] {
+                out[i]=TouchpadFinger{click:false,..physical[i]};
+            }else{
+                blocked|=rows[1..].iter().fold(0,|m,s|m|s.bit());
+                if contact && !physical[i].down{self.contact_armed[i]=true;}
+            }
+            if click && self.click_armed[i]{out[i].click=physical[i].click;}
+            else{
+                blocked|=rows[0].bit();
+                if click && !physical[i].click{self.click_armed[i]=true;}
+            }
+        }
+        (out,blocked)
+    }
+    /// Manual source bindings/programs and menus always precede new mode
+    /// fallback. Physical right-axis output wins; no output beyond native pad.
+    fn project_modes(&mut self,tuning:Option<ScopedAxisTuning>,pads:[TouchpadFinger;3],
+        reserved:u32,mapped:u32,sticks_reserved:u8,physical_neutral:bool,
+        base:&mut crate::vpad::VirtualPadState)->u16 {
+        let mut fallback_buttons=0;
+        if let Some(tuning)=tuning {
+            for (i,mode) in tuning.touch_modes.into_iter().enumerate(){
+                let rows=touch_sources(i);
+                let mask=rows[1..].iter().fold(0,|m,s|m|s.bit());
+                if mode==NativeTouchMode::Directions {
+                    if let Some(dir)=touch_direction(pads[i]) {
+                        // Direction-specific explicit mapping (including Unbound)
+                        // shadows the fallback; a menu reservation owns the pad.
+                        if (reserved&mask)==0 && (mapped&rows[dir].bit())==0{
+                            let button=[0,0,1,2,4,8][dir];
+                            let oppose=[0,0,2,1,8,4][dir];
+                            if base.buttons&oppose==0{fallback_buttons|=button;}
+                        }
+                    }
+                }else if i==1 && mode==NativeTouchMode::RightStick
+                    && (reserved&mask)==0 && (mapped&mask)==0
+                    && sticks_reserved&0b10==0 && physical_neutral && pads[i].down
+                    && (0.0..=1.0).contains(&pads[i].x) && (0.0..=1.0).contains(&pads[i].y){
+                    // The real right-pad gain/inversion was already applied by
+                    // NativeAxisGate; never apply physical-stick tuning again.
+                    base.rx=((pads[i].x-0.5)*65534.0).round() as i16;
+                    base.ry=(-(pads[i].y-0.5)*65534.0).round() as i16;
+                }
+            }
+        }
+        // A lost/lifted/revoked virtual analog hold has no retained value.
+        // Base is freshly rebuilt from physical input every frame.
+        if fallback_buttons&3==3{fallback_buttons&=!3;}
+        if fallback_buttons&12==12{fallback_buttons&=!12;}
+        base.buttons|=fallback_buttons;
+        fallback_buttons
+    }
+}
+
+#[test]
+fn w52_touch_sources_probe_count_click_slots_and_failed_sample(){
+    use NativeSource as S;
+    let (mut single,slots)=sdl_dyn::native_touch_layout(Some(1),false);
+    assert_eq!(slots,&[(2,0,20)]);
+    single.contact[2]=true;
+    assert!(single.supports(S::SinglePadUp) && single.supports(S::SinglePadTouch));
+    assert!(!single.supports(S::SinglePadClick) && !single.supports(S::LeftPadTouch));
+    single.click[2]=true;assert!(single.supports(S::SinglePadClick));
+    assert_eq!(sdl_dyn::native_touch_layout(Some(2),true).1,&[(0,0,20),(1,1,21)]);
+    for count in [None,Some(-1),Some(0),Some(2),Some(3)]{
+        assert!(sdl_dyn::native_touch_layout(count,false).1.is_empty());
+    }
+    assert!(sdl_dyn::native_touch_contact(0,|_|Some((false,0.0,0.0))).is_none());
+    assert!(sdl_dyn::native_touch_contact(2,|i|(i==0).then_some((true,0.1,0.5))).is_none());
+    assert!(sdl_dyn::native_touch_contact(1,|_|Some((true,f32::NAN,0.5))).is_none());
+    let sample=sdl_dyn::native_touch_contact(2,|i|Some((i==1,0.5,0.5))).unwrap();
+    assert_eq!(touch_bits(2,sample),S::SinglePadTouch.bit());
+    for (x,y,source) in [(0.5,0.0,S::SinglePadUp),(0.5,1.0,S::SinglePadDown),
+        (0.0,0.5,S::SinglePadLeft),(1.0,0.5,S::SinglePadRight)]{
+        let p=TouchpadFinger{down:true,click:true,x,y};
+        assert_eq!(touch_bits(2,p),source.bit()|S::SinglePadTouch.bit()|S::SinglePadClick.bit());
+    }
+}
+
+#[test]
+fn w52_touch_sources_independent_release_failure_generation_and_program_slots(){
+    use NativeSource as S;
+    let now=ActionDeviceInstant::now();
+    let mut gate=NativeTouchGate::default();
+    let mut caps=NativeTouchCapabilities{single:true,contact:[false,false,true],click:[false,false,true],..Default::default()};
+    let mut p=[TouchpadFinger::default();3];let lease=Some(((1,2,3,4),5));
+    let scope=serde_json::json!({"fixture":1});let other=serde_json::json!({"fixture":2});
+    let scopes=Some((&scope,None));
+    let (_,blocked)=gate.sample(lease,scopes,caps,p,now);
+    assert_ne!(blocked&S::SinglePadTouch.bit(),0);
+    p[2]=TouchpadFinger{down:true,click:true,x:1.0,y:0.5};
+    let (armed,b)=gate.sample(lease,scopes,caps,p,now);
+    assert_eq!(b&S::SinglePadClick.bit(),0);
+    let bits=touch_bits(2,armed[2]);assert_ne!(bits&S::SinglePadRight.bit(),0);
+    let targets=std::collections::BTreeMap::from([(S::SinglePadClick,NativeTarget::R3),(S::LeftPadClick,NativeTarget::A)]);
+    let mut sources=NativeSourceGate::default();
+    let program=Some(((1,2,3,4),&targets));
+    assert_eq!(sources.project(program,0).buttons,0);
+    assert_eq!(sources.project(program,bits).buttons,NativeTarget::R3.mask());
+    caps.contact[2]=false;
+    let (failed,blocked)=gate.sample(lease,scopes,caps,p,now);
+    assert_eq!(touch_bits(2,failed[2]),S::SinglePadClick.bit()); // independent proved button only
+    assert_ne!(blocked&S::SinglePadRight.bit(),0);
+    caps.contact[2]=true;
+    assert!(!gate.sample(lease,scopes,caps,p,now).0[2].down);
+    p[2]=TouchpadFinger::default();gate.sample(lease,scopes,caps,p,now);
+    p[2].down=true;p[2].x=1.0;p[2].y=0.5;
+    assert!(gate.sample(lease,scopes,caps,p,now).0[2].down);
+    assert!(!gate.sample(lease,Some((&other,None)),caps,p,now).0[2].down);
+    assert!(!gate.sample(Some(((1,2,3,4),6)),scopes,caps,p,now).0[2].down);
+    assert!(!gate.sample(None,None,caps,p,now).0[2].down);
+    p[2]=TouchpadFinger::default();gate.sample(lease,scopes,caps,p,now);
+    p[2].down=true;p[2].x=0.8;p[2].y=0.5;
+    assert!(gate.sample(lease,scopes,caps,p,now).0[2].down);
+    assert!(!gate.sample(lease,scopes,caps,p,now+ActionDeviceDuration::from_millis(251)).0[2].down);
+}
+
+#[test]
+fn w52_touch_sources_explicit_dual_modes_continuous_gain_manual_priority_and_lift(){
+    use NativeTouchMode::*;use NativeSource as S;
+    let mut gate=NativeTouchGate::default();
+    let now=ActionDeviceInstant::now();
+    let lease=(1,2,3,4);
+    let mut axis=NativeAxisGate::default();
+    let t=ScopedAxisTuning{right_pad_gain_pct:50,right_pad_invert_y:true,
+        touch_modes:[Directions,RightStick,Inherit],..Default::default()};
+    let mut pair=[TouchpadFinger::default();2];
+    let mut out=crate::vpad::VirtualPadState::default();
+    axis.project(Some((lease,t)),&mut out,&mut pair); // real neutral sample
+    pair=[TouchpadFinger{down:true,x:0.0,y:0.5,..Default::default()},
+        TouchpadFinger{down:true,click:true,x:1.0,y:0.0}];
+    axis.project(Some((lease,t)),&mut out,&mut pair);
+    let pads=[pair[0],pair[1],TouchpadFinger::default()];
+    let b=gate.project_modes(Some(t),pads,0,S::RightPadClick.bit(),0,true,&mut out);
+    assert_eq!(b,4);assert_eq!(out.buttons&4,4);
+    assert_eq!((out.rx,out.ry),(16384,-16384)); // once, continuous nonbinary
+    let mut physical=crate::vpad::VirtualPadState{rx:7000,ry:-4000,..Default::default()};
+    gate.project_modes(Some(t),pads,0,0,0,false,&mut physical);
+    assert_eq!((physical.rx,physical.ry),(7000,-4000));
+    let mut manual=crate::vpad::VirtualPadState::default();
+    gate.project_modes(Some(t),pads,0,S::LeftPadLeft.bit()|S::RightPadTouch.bit(),0,true,&mut manual);
+    assert_eq!(manual,Default::default());
+    let mut reserved=crate::vpad::VirtualPadState::default();
+    gate.project_modes(Some(t),pads,S::LeftPadTouch.bit()|S::RightPadTouch.bit(),0,0,true,&mut reserved);
+    assert_eq!(reserved,Default::default());
+    let mut lifted=crate::vpad::VirtualPadState::default();
+    gate.project_modes(Some(t),[TouchpadFinger::default();3],0,0,0,true,&mut lifted);
+    assert_eq!(lifted,Default::default());
+    let mut old=crate::vpad::VirtualPadState::default();
+    gate.project_modes(Some(ScopedAxisTuning{right_pad_gain_pct:50,..Default::default()}),pads,0,0,0,true,&mut old);
+    assert_eq!(old,Default::default());
+    // A missing click capability must not block independently proved contact.
+    let caps=NativeTouchCapabilities{paired:true,contact:[true,true,false],..Default::default()};
+    let _=gate.sample(Some((lease,5)),None,caps,[TouchpadFinger::default();3],now);
+    let (gated,blocked)=gate.sample(Some((lease,5)),None,caps,pads,now);
+    let mut contact_only=crate::vpad::VirtualPadState::default();
+    gate.project_modes(Some(t),gated,blocked,0,0,true,&mut contact_only);
+    assert_eq!(contact_only.buttons&4,4);assert_ne!(contact_only.rx,0);
+}
 /// Build a [`crate::vpad::VirtualPadState`] applying calibration, ergonomics stick curves,
 /// dual-stage triggers, and per-game back-paddle remapping.
 #[cfg(test)]
@@ -3569,14 +4036,50 @@ mod sdl_dyn {
         out
     }
 
-    /// Source bindings require two actual side-addressed pads. Never infer a
-    /// right click from a generic touchpad button plus current finger location.
-    pub fn paired_native_touchpads(sdl:&Sdl,gp:Gp,left_click:bool,deck_buttons:bool,mut pads:[super::TouchpadFinger;2])->[super::TouchpadFinger;2] {
-        if !deck_buttons || !sdl.num_touchpads.is_some_and(|n| unsafe {n(gp)}==2) ||
-            sdl.num_touchpad_fingers.is_none() || sdl.touchpad_finger.is_none(){return Default::default();}
-        pads[0].click=left_click;
-        pads[1].click=unsafe{(sdl.button)(gp,21)};
-        pads
+    pub(super) fn native_touch_layout(count:Option<i32>,deck_buttons:bool)->(super::NativeTouchCapabilities,&'static [(usize,i32,i32)]){
+        let mut caps=super::NativeTouchCapabilities::default();
+        let sides:&[(usize,i32,i32)]=match count{
+            Some(1)=>{caps.single=true;&[(2,0,20)]},
+            Some(2) if deck_buttons=>{caps.paired=true;&[(0,0,20),(1,1,21)]},
+            _=>&[],
+        };
+        (caps,sides)
+    }
+    pub(super) fn native_touch_contact(slots:i32,mut query:impl FnMut(i32)->Option<(bool,f32,f32)>)
+        ->Option<super::TouchpadFinger>{
+        if !(1..=32).contains(&slots){return None;}
+        let mut out=super::TouchpadFinger::default();
+        for f in 0..slots{
+            let (down,x,y)=query(f)?;
+            if down && (!(0.0..=1.0).contains(&x)||!(0.0..=1.0).contains(&y)){return None;}
+            if down && !out.down{out.down=true;out.x=x;out.y=y;}
+        }
+        Some(out)
+    }
+    /// Sample only actual SDL-reported surfaces. A single surface has no side.
+    /// Two are admitted only with the established Deck driver side proof.
+    pub fn native_touch_sample(sdl:&Sdl,gp:Gp,deck_buttons:bool)
+        ->(super::NativeTouchCapabilities,[super::TouchpadFinger;3]) {
+        let mut out=[super::TouchpadFinger::default();3];
+        if !unsafe{(sdl.connected)(gp)}{return Default::default();}
+        let (mut caps,sides)=native_touch_layout(sdl.num_touchpads.map(|n|unsafe{n(gp)}),deck_buttons);
+        for &(side,pad,button) in sides {
+            caps.click[side]=sdl.has_button.is_some_and(|has|unsafe{has(gp,button)});
+            if caps.click[side]{out[side].click=unsafe{(sdl.button)(gp,button)};}
+            let (Some(fingers),Some(get))=(sdl.num_touchpad_fingers,sdl.touchpad_finger)else{continue;};
+            let slots=unsafe{fingers(gp,pad)};
+            // Do not mistake zero/failed or unbounded slot reports for valid
+            // contact input. All actual queries must succeed, not just finger 0.
+            if let Some(contact)=native_touch_contact(slots,|f|{
+                let(mut down,mut x,mut y,mut pressure)=(false,0.0,0.0,0.0);
+                unsafe{get(gp,pad,f,&mut down,&mut x,&mut y,&mut pressure)}.then_some((down,x,y))
+            }){
+                caps.contact[side]=true;
+                out[side]=super::TouchpadFinger{click:out[side].click,..contact};
+            }
+        }
+        if !unsafe{(sdl.connected)(gp)}{return Default::default();}
+        (caps,out)
     }
 
     pub fn enable_sensors(sdl: &Sdl, gp: Gp) -> bool {
@@ -6587,6 +7090,7 @@ mod platform {
         native_receipt_owner: super::NativeReceiptOwner,
         native_axis_gate: super::NativeAxisGate,
         native_dpad_gate: super::NativeDpadGate,
+        native_touch_gate: super::NativeTouchGate,
         gp: Gp,
         name: String,
         cal_key: String,
@@ -7172,6 +7676,7 @@ mod platform {
                 for o in &mut pads {
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     o.native_source_gate=Default::default();
+                    o.native_touch_gate.revoke();
                     o.gyro_endpoint.revoke();
                     o.r5 = Default::default();
                     o.aim.retire_live();
@@ -7339,6 +7844,7 @@ mod platform {
                         native_receipt_owner: Default::default(),
                         native_axis_gate: Default::default(),
                         native_dpad_gate: Default::default(),
+                        native_touch_gate: Default::default(),
                         gp,
                         name,
                         cal_key,
@@ -7442,6 +7948,7 @@ mod platform {
                     vendor:p.vendor,product:p.product,epoch:super::native_endpoint_epoch()?.to_owned(),gyro_source:None})).collect();
             let mut gyro_devices=Vec::new();
             let mut native_devices=Vec::new();
+            let mut native_touch_devices=Vec::new();
             let mut action_devices = Vec::new();
             gyro_events.clear();
             let gyro_stream_ok = timed_gyro && sdl_dyn::gyro_events(sdl,&mut gyro_events);
@@ -7521,7 +8028,7 @@ mod platform {
                     o.gyro_mode_ticket=None;
                     super::revoke_gyro_device(o.launcher_id);
                     o.native_source_gate=Default::default();
-                    o.native_axis_gate.revoke();
+                    o.native_axis_gate.revoke();o.native_touch_gate.revoke();
                     o.native_dpad_gate.revoke();
                     return true; // Keep the verified output handle for rumble, not input.
                 }
@@ -7564,7 +8071,7 @@ mod platform {
                         super::revoke_gyro_device(o.launcher_id);
                     }
                 }
-                if deck_changed {o.native_source_gate=Default::default();o.native_dpad_gate.revoke();o.r5=Default::default();o.r5_scope=None;}
+                if deck_changed {o.native_source_gate=Default::default();o.native_touch_gate.revoke();o.native_dpad_gate.revoke();o.r5=Default::default();o.r5_scope=None;}
                 let pad_cal = cfg.calibration_for(&o.cal_key);
                 if let Some(stamp) = rumble_targets.remove(o.scoped_id(&pair).as_ref()) {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
@@ -7602,7 +8109,13 @@ mod platform {
                 // before any current route/receipt can be produced.
                 o.native_receipt_owner.rebind(&device_id,crate::input_config::revoke_native_source_receipts);
                 let native_endpoint=super::unique_native_endpoint(&native_candidates,&device_id,Some(o.launcher_id));
-                if let Some(endpoint)=native_endpoint{native_devices.push(endpoint.clone());}
+                let (native_touch_caps,native_touch_physical)=if native_endpoint.is_some(){
+                    sdl_dyn::native_touch_sample(sdl,o.gp,o.vendor==0x28de && matches!(o.product,0x1205|0x12f0))
+                }else{Default::default()};
+                if let Some(endpoint)=native_endpoint{
+                    native_devices.push(endpoint.clone());
+                    native_touch_devices.push((endpoint.clone(),native_touch_caps));
+                }
                 let device = sole_input.then(|| serde_json::json!({
                     "id": &device_id,
                     "backend": "SDL3", "vendor": o.vendor, "product": o.product,
@@ -7897,8 +8410,12 @@ mod platform {
                         let dpad_route=v2.as_ref().filter(|r|r.tuning.is_some_and(|t|t.dpad_mode!=super::NativeDpadMode::Unchanged));
                         // Only this independently matched vpad receives the
                         // new route. Legacy selection and gyro retain the old sole gate.
-                        let mut native_pads=if native_route.is_some() || tune_route.is_some(){sdl_dyn::paired_native_touchpads(sdl,o.gp,touchpad,
-                            o.vendor==0x28de && matches!(o.product,0x1205|0x12f0),touchpads)}else{[super::TouchpadFinger::default();2]};
+                        let touch_lease=native_route.or(tune_route)
+                            .and_then(|r|native_endpoint.map(|e|(r.generation,e.generation())));
+                        let (mut gated_touch,touch_blocked)=o.native_touch_gate.sample(touch_lease,
+                            native_route.or(tune_route).map(|r|r.command_scopes()),native_touch_caps,
+                            native_touch_physical,Instant::now());
+                        let mut native_pads=[gated_touch[0],gated_touch[1]];
                         // Suppress just the admitted advanced sources at legacy/reorder
                         // projection. Physical button bits and other paddles remain intact.
                         let paddles = super::PaddleSample {
@@ -7913,7 +8430,13 @@ mod platform {
                             build_virtual_pad_state_with_deadzone(physical_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
                                 game_cfg.as_ref(),game_deadzone,paddle_mapping,None)
                         };
-                        let menu_held=super::NativeMenuGate::physical_held(physical_buttons,native_pads);
+                        // Missing contact evidence is not a physical lift for a
+                        // retained menu. Keep that trigger held but never pressed.
+                        let mut menu_held=super::NativeMenuGate::physical_held(physical_buttons,
+                            [native_touch_physical[0],native_touch_physical[1]]);
+                        for side in 0..2{
+                            if !native_touch_caps.contact[side]{menu_held|=super::touch_sources(side)[1].bit();}
+                        }
                         o.native_axis_gate.project(tune_route.and_then(|r|r.tuning.map(|t|(r.generation,t))),
                             &mut physical_base,&mut native_pads);
                         // SDL3 standard controls carry no independent stick-capacitive channels.
@@ -7923,6 +8446,16 @@ mod platform {
                         let (raw,trigger_blocked)=o.native_source_gate.sample_native_sources(program_route,
                             physical_buttons,triggers,[ergo.left_trigger,ergo.right_trigger],
                             pad_cal.trigger_threshold,native_pads,[None,None],source_now);
+                        gated_touch[0]=native_pads[0];gated_touch[1]=native_pads[1];
+                        let raw=raw|super::touch_bits(2,gated_touch[2]);
+                        // A capability loss cannot leave a fresh prior edge
+                        // looking current to the editor; retire this endpoint's
+                        // recorded edges at the established route boundary.
+                        if let Some(r)=native_route{
+                            let affected=touch_blocked & r.entries.keys().chain(r.commands.keys())
+                                .fold(0,|bits,s|bits|s.bit());
+                            crate::input_config::revoke_native_source_receipts_mask(&device_id,affected);
+                        }
                         // A legacy-only route cannot retain a V2 menu reservation.
                         let menu_route=native_route.filter(|r|v2.is_some()
                             && (!r.menus.is_empty() || o.native_source_gate.menu.claimed!=0))
@@ -7930,8 +8463,16 @@ mod platform {
                         let menu=o.native_source_gate.menu.project(menu_route,raw,menu_held,sticks,native_pads);
                         o.native_axis_gate.sticks.project(tune_route.and_then(|r|r.tuning.map(|t|(r.generation,t))),
                             sticks,&pad_cal,&ergo,game_deadzone,menu.sticks,&untuned_physical_base,&mut physical_base);
+                        // Use the same calibrated physical side before swapped, disabled,
+                        // touch or gyro output axes. A menu consumes that physical side
+                        // and its retired ring gesture cannot replay on menu release.
+                        let (rings,ring_blocked)=o.native_source_gate.sample_stick_rings(
+                            program_route,sticks,untuned_physical_base,menu.sticks,source_now);
+                        if ring_blocked!=0 {
+                            crate::input_config::revoke_native_source_receipts_mask(&device_id,ring_blocked);
+                        }
                         let mut native=o.native_source_gate.project_programs(program_route,
-                            raw,menu.reserved | trigger_blocked,source_now);
+                            raw|rings,menu.reserved | trigger_blocked | touch_blocked | ring_blocked,source_now);
                         native.consumed_buttons|=menu.consumed;
                         let mut base=if native.consumed_buttons!=0 {
                             build_virtual_pad_state_with_deadzone(physical_buttons & !native.consumed_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
@@ -7942,6 +8483,12 @@ mod platform {
                         menu.neutralize_sticks(&mut base);
                         native.apply(&mut base);
                         menu.input.apply(&mut base);
+                        let mapped=native_route.map_or(0,|r|r.entries.keys().chain(r.commands.keys())
+                            .fold(0,|bits,s|bits|s.bit()));
+                        let physical_neutral=base.rx==0 && base.ry==0
+                            && untuned_physical_base.rx==0 && untuned_physical_base.ry==0;
+                        let touch_fallback=o.native_touch_gate.project_modes(tune_route.and_then(|r|r.tuning),gated_touch,
+                            menu.reserved|touch_blocked,mapped,menu.sticks,physical_neutral,&mut base);
                         let mut scope_guard = super::gyro_output_state()
                             .lock().unwrap_or_else(|e| e.into_inner());
                         let ready = sole_input && !flush_neutral && !super::inspection::active()
@@ -7971,7 +8518,7 @@ mod platform {
                             let tuned=tune_route.is_some();
                             let neutral_dpad=o.native_dpad_gate.has_boundary();
                             let dual=o.native_axis_gate.sticks.has_boundary();
-                            native_route=None;o.native_source_gate=Default::default();o.native_axis_gate.revoke();
+                            native_route=None;o.native_source_gate=Default::default();o.native_axis_gate.revoke();o.native_touch_gate.revoke();
                             o.native_dpad_gate.revoke();
                             vstate=if !unsafe{(sdl.connected)(o.gp)}{Default::default()}else if neutral_dpad{
                                 build_virtual_pad_state_with_deadzone(buttons & !super::NATIVE_DPAD_MASK,paddles,sticks,triggers,&pad_cal,&ergo,
@@ -8019,7 +8566,7 @@ mod platform {
                         // Never treat L4/R4/L5 or a same-bit collision as a legacy R5 receipt.
                         let new_r5_buttons=if r5_live { rear_frame.exclusive_r5() & !vstate.buttons } else { 0 };
                         vstate.buttons|=r5_mask;
-                        let mut witness_base=physical_base; witness_base.buttons|=r5_mask;menu.input.apply(&mut witness_base);
+                        let mut witness_base=physical_base; witness_base.buttons|=r5_mask|touch_fallback;menu.input.apply(&mut witness_base);
                         // Kernel write receipt is distinct from native game consumption.
                         let introduced = o.last_action_vpad_buttons
                             .filter(|_| !revoked && !flush_neutral && !super::inspection::active())
@@ -8107,7 +8654,7 @@ mod platform {
                                 if !projected && matches!(written,Ok(true)) {
                                     // A simultaneous gyro transition is not evidence for this binding.
                                     let edges=o.native_source_gate.introduced_targets(witness_base,vstate);
-                                    route.receipt(super::NativeSource::ROWS.into_iter().zip(edges)
+                                    route.receipt(super::NativeSource::all().zip(edges)
                                         .filter_map(|(source,target)| target.map(|target|(source,target))));
                                 }
                                 o.native_source_gate.previous=written.as_ref().ok().map(|_|vstate);
@@ -8146,7 +8693,7 @@ mod platform {
                         o.r5_scope=None;
                         o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                         o.native_source_gate=Default::default();
-                        o.native_axis_gate.revoke();
+                        o.native_axis_gate.revoke();o.native_touch_gate.revoke();
                         o.native_dpad_gate.revoke();
                         o.last_action_vpad_buttons = None;
                         super::revoke_gyro_device(o.launcher_id);
@@ -8159,7 +8706,7 @@ mod platform {
                     o.r5_scope=None;
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     o.native_source_gate=Default::default();
-                    o.native_axis_gate.revoke();
+                    o.native_axis_gate.revoke();o.native_touch_gate.revoke();
                     o.native_dpad_gate.revoke();
                     o.last_action_vpad_buttons = None;
                     if o.vpad_link.disabled() {
@@ -8276,7 +8823,8 @@ mod platform {
                 true
             });
             super::publish_action_input_devices(action_devices);
-            super::publish_native_endpoints(native_devices);
+            let native_publication=super::publish_native_endpoints(native_devices);
+            super::publish_native_touch_endpoints(native_publication,native_touch_devices);
             super::publish_native_gyro_endpoints(gyro_devices);
             // Dispatch after retiring disconnected handles. Never send to a same-model
             // replacement or a purported companion that wasn't verified with this composite.
@@ -9064,6 +9612,11 @@ mod platform {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut gyro_monitor = super::odin_gyro::managed::Monitor::default();
         let mut launcher_serial = 0;
+        let fallback_producer=super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).begin();
+        // A synthetic sleep-neutral raw reset is not a physical release.
+        // Do not publish a new identity on that old handle until its existing
+        // native reopen or actual removal; no extra device sampling.
+        let mut fallback_blocked=HashSet::<u32>::new();
         let mut pair = OdinPair::default();
         let mut companion_ff: Option<(PathBuf, u16, u16)> = None;
         let mut ff_capable: HashSet<PathBuf> = HashSet::new();
@@ -9094,6 +9647,7 @@ mod platform {
                     for (_, owner) in motor_owners.drain() {
                         owner.lock().unwrap_or_else(|e| e.into_inner()).retire();
                     }
+                    super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retire(fallback_producer);
                     *running = false;
                     return;
                 }
@@ -9102,6 +9656,8 @@ mod platform {
                 | SOFT_REPROBE.swap(false, Ordering::AcqRel);
             let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
             if flush_neutral {
+                super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retire(fallback_producer);
+                fallback_blocked.extend(nodes.iter().map(|(pad,_)|pad.launcher_id));
                 for (aim, endpoint) in native_aim.values_mut() {
                     aim.retire_live();
                     endpoint.revoke();
@@ -9115,6 +9671,10 @@ mod platform {
                 emit_launcher_frame(&mut last_launcher, LauncherPadFrame::default());
             }
             if force || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(800)) {
+                if force {
+                    super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retire(fallback_producer);
+                    fallback_blocked.clear(); // actual existing forced native reopen below
+                }
                 scanned = Some(Instant::now());
                 let mut found = discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input"));
                 let old_motor_route = (pair.primary.clone(), pair.xb.clone(), pair.source_bound,
@@ -9136,6 +9696,9 @@ mod platform {
                 }
                 found.retain(|p| !pair.defer_input(p.kernel_path.as_deref()));
                 reconcile_nodes(&mut nodes, found, &mut launcher_serial, force);
+                super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retain_live(
+                    fallback_producer,|id|nodes.iter().any(|(pad,_)|pad.launcher_id==id));
+                fallback_blocked.retain(|id|nodes.iter().any(|(pad,_)|pad.launcher_id==*id));
                 sync_native_pad_keys(&nodes, &mut pad_keys);
                 motor_owners.retain(|id, owner| {
                     let live = pad_keys.contains_key(id);
@@ -9168,6 +9731,8 @@ mod platform {
             }
             let mut list = if ui_on { Vec::with_capacity(nodes.len()) } else { Vec::new() };
             let mut launcher_pads = Vec::with_capacity(nodes.len());
+            let mut fallback_rows=Vec::new();
+            let mut fallback_indices=Vec::new();
             let mut haptic_targets = Vec::new();
             let mut rumble_targets = take_test_rumble();
             let mut any_readonly = false;
@@ -9176,6 +9741,9 @@ mod platform {
             let before_len = nodes.len();
             nodes.retain_mut(|(_, node)| poll_open_node(node).is_ok());
             if nodes.len() != before_len {
+                super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retain_live(
+                    fallback_producer,|id|nodes.iter().any(|(pad,_)|pad.launcher_id==id));
+                fallback_blocked.retain(|id|nodes.iter().any(|(pad,_)|pad.launcher_id==*id));
                 sync_native_pad_keys(&nodes, &mut pad_keys);
                 motor_owners.retain(|id, owner| {
                     let live = pad_keys.contains_key(id);
@@ -9219,6 +9787,7 @@ mod platform {
                         evdev_rumble_fallback(pad.kernel_path.as_deref(), pad.vendor_id, pad.product_id, low, high, pulse_stamp, None, owner);
                     }
                 }
+                let mut launcher_index=None;
                 let mut paddles = super::PaddleSample::from([false; 4]);
                 if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
                     // Always observe the actual release, including during an OFF period
@@ -9232,6 +9801,7 @@ mod platform {
                     let physical = pair.paddles(pad.kernel_path.as_deref(), raw.paddles);
                     paddles = super::PaddleSample::gated(extended_gates.entry(pad.launcher_id).or_default(),
                         game_cfg.as_ref(), physical);
+                    launcher_index=Some(launcher_pads.len());
                     launcher_pads.push(build_launcher_sample(
                         pad.launcher_id,
                         super::runtime_configured_paddles(game_cfg.as_ref(), paddle_mapping, raw.buttons, paddles.effective),
@@ -9263,6 +9833,19 @@ mod platform {
                 let gyro_bias = gyro_endpoint.observe(bound.as_deref(),
                     gyro_source.filter(|_| pad_cal.gyro_enabled && !flush_neutral));
                 if !ui_on { aim.retire_live(); }
+                // Keep the same roster proof alive across a passive observer's
+                // teardown while the existing launcher consumer still reads.
+                // No extra scan, input read or guessed connection identifier.
+                let has_exact_connection=bound.is_some();
+                let detected_id=bound.map(|id|id.into_owned())
+                    .unwrap_or_else(||format!("{}-{}",pad.id,pad.launcher_id));
+                fallback_rows.push(super::FallbackQuickTestCandidate {
+                    connection:detected_id.clone(),backend,transport:pad.connection,
+                    sample:launcher_index.filter(|_|has_exact_connection&&!flush_neutral
+                        && !fallback_blocked.contains(&pad.launcher_id))
+                        .map(|i|launcher_pads[i]),
+                });
+                fallback_indices.push((ui_on.then_some(list.len()),launcher_index));
                 if ui_on {
                     let (accel, degrees) = motion.map_or(([0.; 3], [0.; 3]), |m| (m.accel, m.rate_deg_s));
                     let mut live = match node {
@@ -9311,9 +9894,7 @@ mod platform {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     { live.transport_origin = pad.transport_origin.observation(); }
                     list.push(DetectedController {
-                        id: bound
-                            .map(|id| id.into_owned())
-                            .unwrap_or_else(|| format!("{}-{}", pad.id, pad.launcher_id)),
+                        id: detected_id,
                         name: pad.name.clone(),
                         family: pad.family,
                         vendor_id: pad.vendor_id,
@@ -9348,6 +9929,17 @@ mod platform {
                 summary_dirty = false;
                 let summary = build_native_linux_summary(&nodes, &cfg.families, &pair);
                 publish_summary_if_changed(&mut last_summary, summary);
+            }
+            // Only the continuously observed, non-exclusive fallback reader
+            // can arm passive Quick Test. No new I/O or action roster writes.
+            if super::inspection::active() {
+                for row in &mut fallback_rows {row.sample=None;}
+            }
+            let tags=super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).publish(
+                fallback_producer,&fallback_rows,Instant::now());
+            for ((row,launcher),tag) in fallback_indices.into_iter().zip(tags) {
+                if let Some(row)=row {list[row].live.fallback_quicktest=tag;}
+                if let Some(i)=launcher {launcher_pads[i].fallback_quicktest=tag;}
             }
             emit_launcher_frame(&mut last_launcher, LauncherPadFrame { connected: launcher_pads.len(), pads: launcher_pads });
             if ui_on {
@@ -9424,6 +10016,9 @@ mod platform {
                         for idx in dead_nodes.into_iter().rev() {
                             nodes.remove(idx);
                         }
+                        super::fallback_quicktest_snapshot().lock().unwrap_or_else(|e|e.into_inner()).retain_live(
+                            fallback_producer,|id|nodes.iter().any(|(pad,_)|pad.launcher_id==id));
+                        fallback_blocked.retain(|id|nodes.iter().any(|(pad,_)|pad.launcher_id==*id));
                         sync_native_pad_keys(&nodes, &mut pad_keys);
                         summary_dirty = true;
                         scanned = None;
@@ -11374,4 +11969,64 @@ mod tests {
             }
         }
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_stick_ring_live_route_menu_gap_collision_and_receipt_gate(){
+    use NativeSource as S;
+    use NativeTarget as T;
+    let start=ActionDeviceInstant::now();
+    let at=|ms|start+ActionDeviceDuration::from_millis(ms);
+    let entries=std::collections::BTreeMap::from([(S::LeftStickRing,T::A)]);
+    let commands=NativeCommandBank::from([(S::RightStickRing,NativeCommandProgram{
+        commands:vec![NativeCommand{id:1,target:T::A,activator:NativeActivator::Press,subcommands:vec![]}],
+    })]);
+    let scope=serde_json::json!({"fixture":1});
+    let route=|generation|Some(((1,2,3,4),Some(generation),Some((&scope,None)),&entries,&commands));
+    let mut gate=NativeSourceGate::default();
+    let sample=|gate:&mut NativeSourceGate, route, raw:[i16;4], menu, ms|{
+        let [lx,ly,rx,ry]=raw;
+        let original=crate::vpad::VirtualPadState{lx,ly,rx,ry,..Default::default()};
+        let (levels,blocked)=gate.sample_stick_rings(route,raw,original,menu,at(ms));
+        let projected=gate.project_programs(route,levels,blocked,at(ms));
+        let mut actual=original;
+        projected.apply(&mut actual);
+        assert_eq!([actual.lx,actual.ly,actual.rx,actual.ry],raw);
+        actual
+    };
+    let pair=[30000,0,0,-30000];
+    assert_eq!(sample(&mut gate,route(7),pair,0,0).buttons,0); // held on entry
+    sample(&mut gate,route(7),[0;4],0,10);
+    gate.previous=Some(Default::default());
+    let both=sample(&mut gate,route(7),pair,0,20);
+    assert_eq!(both.buttons,T::A.mask());
+    let witnesses=gate.introduced_targets(Default::default(),both);
+    assert!(witnesses.iter().all(Option::is_none)); // shared target, no false receipt
+    gate.previous=Some(both);
+    assert_eq!(sample(&mut gate,route(7),pair,1,30).buttons,T::A.mask());
+    assert_eq!(sample(&mut gate,route(7),[30000,0,0,0],0,40).buttons,0);
+    sample(&mut gate,route(7),[0;4],0,50);
+    gate.previous=Some(Default::default());
+    let one=sample(&mut gate,route(7),[30000,0,0,0],0,60);
+    assert_eq!(one.buttons,T::A.mask());
+    assert_eq!(gate.introduced_targets(Default::default(),one)[S::LeftStickRing as usize],Some(T::A));
+    assert_eq!(gate.introduced_targets(one,one)[S::LeftStickRing as usize],None); // physical target already down
+    assert_eq!(sample(&mut gate,route(7),pair,0,400).buttons,0); // stale clock
+    assert_eq!(sample(&mut gate,route(8),pair,0,410).buttons,0);
+    assert_eq!(sample(&mut gate,None,pair,0,420).buttons,0);
+    assert_eq!(sample(&mut gate,route(8),pair,0,430).buttons,0);
+    sample(&mut gate,route(8),[0;4],0,440);
+    assert_eq!(sample(&mut gate,route(8),pair,0,450).buttons,T::A.mask());
+    // Existing production post-write failure retires the gate/receipt owner.
+    // Here a failed delivery cannot become a successful witness on re-entry.
+    gate=NativeSourceGate::default();
+    assert_eq!(sample(&mut gate,route(8),pair,0,460).buttons,0);
+    assert!(gate.introduced_targets(Default::default(),Default::default()).iter().all(Option::is_none));
+    let empty_entries=std::collections::BTreeMap::new();
+    let empty_commands=NativeCommandBank::new();
+    let unbound=Some(((1,2,3,4),Some(8),Some((&scope,None)),&empty_entries,&empty_commands));
+    assert_eq!(sample(&mut gate,unbound,[0;4],0,470).buttons,0);
+    assert_eq!(sample(&mut gate,unbound,pair,0,480).buttons,0);
 }

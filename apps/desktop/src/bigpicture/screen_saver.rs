@@ -4,6 +4,8 @@ use egui::{Context, Event, Id, Ui, ViewportId};
 use std::time::{Duration, Instant};
 use super::input::Press;
 mod slideshow;
+mod shot_policy;
+pub(crate) use shot_policy::{ShotMode,ShotOwner,ShotView,view as shot_view,request as request_shot_mode};
 
 const PREVIEW_LIMIT: Duration = Duration::from_secs(30);
 const SAFETY_RECHECK: Duration = Duration::from_secs(5);
@@ -259,6 +261,8 @@ struct Scope {
     minutes: u16,
     recent_art: Option<bool>,
     recent_revision:u64,
+    shot_mode:Option<ShotMode>,
+    shot_revision:u64,
     kind: Kind,
 }
 
@@ -268,7 +272,14 @@ struct Saver {
     eligible_since: Option<Instant>,
     last_auto_sample: Option<(Instant, u64)>,
     started: Option<Instant>,
+    // An actual, undiscarded fullscreen automatic paint, independent of
+    // armed/loading/preview/start timers and input ownership.
+    settled_draw_frame: Option<u64>,
     slides: Option<slideshow::Slideshow>,
+    prefer_shots:bool,
+    source_switch_at:Option<Instant>,
+    shot_wait_since:Option<Instant>,
+    preview_first_draw:Option<Instant>,
     exhausted: bool,
     preview_armed: Option<Instant>,
     preview_ticket: Option<PreviewRequest>,
@@ -312,6 +323,7 @@ impl Saver {
     }
 
     fn start_scope(&mut self, current: Option<Scope>, now: Instant) {
+        retire_shot_media();
         *self = Self { scope: current, eligible_since: Some(now), ..Self::default() };
     }
 
@@ -328,8 +340,30 @@ impl Saver {
                 && !automatic_due(minutes, idle, self.stable_for(now)))
     }
 
+    fn full_cover(rect:egui::Rect,clip:egui::Rect)->bool {
+        // The art painter can return true for a partial intersection. Only
+        // the actual whole root paint region permits a quiet link sample.
+        slideshow::paint_clip(rect,clip)==Some(rect)
+    }
+
+    fn can_sample_power_only(&self, frame:u64, now:Instant, idle:u64, kind:Kind, wake_epoch:u64,
+        ordinary_clear:bool, live_root:bool) -> bool
+    {
+        ordinary_clear && live_root && !self.fence.active && self.started.is_some()
+            && self.settled_draw_frame.is_some_and(|previous|previous.checked_add(1)==Some(frame))
+            && kind==Kind::Automatic
+            && self.scope.is_some_and(|scope|scope.kind==kind && scope.wake_epoch==wake_epoch
+                && !self.automatic_interval_lost(now,idle,scope.minutes))
+    }
+
     fn retire_cover(&mut self, now: Instant) {
+        retire_shot_media();
+        self.source_switch_at=None;
+        self.shot_wait_since=None;
+        self.preview_first_draw=None;
+        self.prefer_shots=false;
         self.started = None;
+        self.settled_draw_frame = None;
         self.slides = None;
         self.eligible_since = Some(now);
         self.last_auto_sample = None;
@@ -378,7 +412,7 @@ impl PreviewRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PreviewStatus { Queued, Loading, Started, NotAllowed, NoArt, SourceUnavailable, Revoked, Finished, Cancelled }
+pub(crate) enum PreviewStatus { Queued, Loading, Started, NotAllowed, NoArt, SourceUnavailable, NoShots, ShotsUnavailable, Revoked, Finished, Cancelled }
 impl PreviewStatus {
     fn pending(self) -> bool { matches!(self, Self::Queued | Self::Loading | Self::Started) }
 }
@@ -466,7 +500,12 @@ pub(super) fn consume_pad_wake(ctx: &Context, press: Press) -> bool {
         d.insert_temp(state_id(), saver);
         ordinary(press)
     });
-    if owned { ctx.request_repaint(); }
+    // System/safety presses retain original delivery; nevertheless stop
+    // the private media lease on their actual wake edge, outside egui data.
+    if ctx.data(|d|d.get_temp::<Saver>(state_id()).is_some_and(|s|s.wake)){
+        retire_shot_media();
+    }
+    if owned {ctx.request_repaint();}
     owned
 }
 
@@ -584,10 +623,12 @@ fn scope(app: &crate::app::SteamApp, ctx: &Context, kind: Kind) -> Option<Scope>
     // play revision prevents an old eligible_since from spanning that gap.
     // A full wake/reconnect cycle may finish before another ROOT draw.
     let recent=recent_art_view(RecentArtOwner::current(&app.state));
+    let shots=shot_view(ShotOwner::current(&app.state));
     Some(Scope { owner, login: app.state.launch_epoch, playing_revision: app.state.playing_revision,
         wake_epoch, visit: bp.page_focus_epoch,
         apps: app.apps_rev, local: app.local_rev, library: bp.library_cache_rev, on_ac, power_generation,
-        minutes, recent_art:recent.confirmed, recent_revision:recent.revision, kind })
+        minutes, recent_art:recent.confirmed, recent_revision:recent.revision,
+        shot_mode:shots.confirmed,shot_revision:shots.revision,kind })
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -636,6 +677,130 @@ fn sources(app: &mut crate::app::SteamApp, ctx: &Context, scope: Scope, rect: eg
     if out.is_empty() { Err(PreviewStatus::NoArt) } else { Ok(out) }
 }
 
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+use super::screens::media::saver_shots as owned_shots;
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[derive(Default)]
+struct ShotRuntime{
+    authorization:Option<owned_shots::ShotAuthorization>,
+    source:owned_shots::SaverShotSource,
+    slides:slideshow::ShotSlides,
+}
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+thread_local!{static SHOT_RUNTIME:std::cell::RefCell<ShotRuntime>=std::cell::RefCell::new(ShotRuntime::default());}
+
+fn retire_shot_media(){
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    SHOT_RUNTIME.with(|runtime|{
+        let mut runtime=runtime.borrow_mut();
+        runtime.source.revoke();runtime.authorization=None;
+        runtime.slides=slideshow::ShotSlides::default();
+    });
+}
+
+// Actual ROOT no-show/PIN short circuit: retire source lease, pixels and
+// outstanding preference work without touching the rest of the launcher.
+pub(crate) fn retire_shots(ctx:&Context){
+    if ctx.viewport_id()!=ViewportId::ROOT{return;}
+    retire_shot_media();
+    shot_policy::drive(ctx,None,false);
+    // Abandon only a visit which could show private screenshots. A hidden
+    // ROOT cannot keep a prior eligible clock or pending preview ticket.
+    let revoked=ctx.data_mut(|d|{
+        let queued=d.get_temp::<PreviewRequest>(preview_id());
+        d.remove::<PreviewRequest>(preview_id());
+        if let Some(old)=d.get_temp::<Saver>(state_id())
+            &&old.scope.is_some_and(|s|shots_enabled(s.shot_mode)){
+            d.remove::<Saver>(state_id());
+            return old.preview_ticket.or(queued);
+        }
+        queued
+    });
+    if let Some(ticket)=revoked{report_preview(ticket,PreviewStatus::Revoked);}
+}
+
+fn shots_enabled(mode:Option<ShotMode>)->bool{
+    matches!(mode,Some(ShotMode::All|ShotMode::General))
+}
+
+// Bounded initial or revalidation wait without retaining stale pixels.
+const SHOT_WAIT_LIMIT:Duration=Duration::from_secs(12);
+fn shot_wait_expired(start:Instant,now:Instant)->bool{
+    now.checked_duration_since(start).is_none_or(|age|age>=SHOT_WAIT_LIMIT)
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn shot_authorization(app:&mut crate::app::SteamApp,ctx:&Context,current:Scope)
+    ->Option<owned_shots::ShotAuthorization>{
+    if !shots_enabled(current.shot_mode)||scope(app,ctx,current.kind)!=Some(current)
+        ||app.exiting
+        ||app.bigpicture.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings){
+        return None;
+    }
+    // No separately verified parental app allowlist exists. Fail closed for
+    // children/unknown family status rather than assuming that an owned game
+    // or a cached library row can authorize showing private media.
+    let family=app.state.family.as_ref()?.as_ref().ok()?;
+    if !client::family::status_matches_viewer(current.owner,family)
+        ||(family.family.is_some()&&family.role!=model::FamilyRole::Adult){return None;}
+    let mode=match current.shot_mode?{
+        ShotMode::All=>owned_shots::ShotMode::All,
+        ShotMode::General=>owned_shots::ShotMode::General,
+        ShotMode::None=>return None,
+    };
+    let mut actions=Vec::new();
+    let hidden=super::screens::with_library(app,&mut actions,|lib,cx|{
+        (crate::offline_ui::session_owner(cx.state)==Some(current.owner)
+            &&lib.bp_shortcut_count_for(current.owner).is_some()
+            &&lib.running_shortcuts().is_empty()).then(||lib.hidden_set())
+    }).flatten()?;
+    if !actions.is_empty(){return None;}
+    let visible:std::collections::BTreeSet<_>=app.state.apps.as_ref()?.values()
+        .filter(|game|game.kind.eq_ignore_ascii_case("game")&&!hidden.contains(&game.app_id))
+        .filter(|game|app.state.has_current_catalog_license(game.app_id))
+        .map(|game|game.app_id).collect();
+    let choice=owned_shots::ConfirmedShotChoice{owner:current.owner,revision:current.shot_revision,mode};
+    let shot_context=owned_shots::ShotContext{normal:true,qa:false,locked:false,wake:current.wake_epoch,visit:current.visit};
+    if scope(app,ctx,current.kind)!=Some(current){return None;}
+    // Use the existing extension's current cache; never enqueue a store
+    // request or substitute a network source. All needs no Store cache.
+    let result=if mode==owned_shots::ShotMode::General{
+        super::screens::with_store(app,&mut actions,|store,cx|
+            owned_shots::ShotAuthorization::current(cx.state,&cx.local.steam_root,Some(choice),shot_context,&visible,Some(store))).flatten()
+    }else{
+        owned_shots::ShotAuthorization::current(&app.state,&app.local.steam_root,Some(choice),shot_context,&visible,None)
+    };
+    if !actions.is_empty()||scope(app,ctx,current.kind)!=Some(current){None}else{result}
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum ShotPaint{Off,Pending,Empty,Unavailable,Ready,Drawn}
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn poll_owned_shots(app:&mut crate::app::SteamApp,ui:&Ui,current:Scope,rect:egui::Rect,now:Instant,paint:bool)->ShotPaint{
+    if !shots_enabled(current.shot_mode){retire_shot_media();return ShotPaint::Off;}
+    let authorization=shot_authorization(app,ui.ctx(),current);
+    SHOT_RUNTIME.with(|runtime|{
+        let mut runtime=runtime.borrow_mut();
+        if runtime.authorization!=authorization{
+            runtime.source.revoke();runtime.slides=slideshow::ShotSlides::default();
+            runtime.authorization=authorization.clone();
+        }
+        let ShotRuntime{source,slides,..}=&mut *runtime;
+        if authorization.is_none(){source.revoke();slides.clear_pixels();return ShotPaint::Unavailable;}
+        match source.poll(authorization,ui.ctx()){
+            owned_shots::ShotReadout::Ready(images)=>{
+                if slides.update_and_paint(ui,rect,now,images,paint){ShotPaint::Drawn}
+                else if paint{ShotPaint::Unavailable}else{ShotPaint::Ready}
+            }
+            owned_shots::ShotReadout::Pending=>{slides.clear_pixels();ShotPaint::Pending}
+            owned_shots::ShotReadout::Empty=>{slides.clear_pixels();ShotPaint::Empty}
+            owned_shots::ShotReadout::Unavailable=>{slides.clear_pixels();ShotPaint::Unavailable}
+        }
+    })
+}
+
 /// Only the ordinary ROOT launcher can be covered. Every early return gives
 /// the existing UI its normal draw path; a missing cached image never makes
 /// a black screen.
@@ -655,6 +820,12 @@ pub(super) fn intercept(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
             // submenu/B return, but no new read when not a relevant live view.
             let allow_read=relevant && !bp.in_game() && super::handoff::focused(ui.ctx());
             drive_recent_art(ui.ctx(),current,allow_read);
+            // The screenshot choice is a distinct, explicit, fail-closed
+            // account preference; the artwork toggle cannot authorize it.
+            let shot_owner=if current.is_some()&&!bp.is_lock_screen_active()
+                &&!bp.pin_modal_open()&&super::handoff::focused(ui.ctx())
+                {ShotOwner::current(&app.state)}else{None};
+            shot_policy::drive(ui.ctx(),shot_owner,allow_read&&shot_owner.is_some());
         }
         let origin = preview_visit(app, ui.ctx());
         PREVIEW_RECEIPT.with(|slot| {
@@ -662,13 +833,24 @@ pub(super) fn intercept(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         });
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    { return intercept_native(app, ui); }
+    {
+        let mut sampled_quiet = false;
+        let painted = intercept_native(app, ui,&mut sampled_quiet);
+        if !painted && sampled_quiet {
+            // An art or authority loss after a power-only poll returns to
+            // normal sampling before any next visible page can use it.
+            if let Some(status)=app.bigpicture.system.finish_saver_power_snapshot(ui.ctx()) {
+                app.bigpicture.sys_status=status;
+            }
+        }
+        return painted;
+    }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { let _ = (app, ui); false }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
+fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&mut bool) -> bool {
     let ctx = ui.ctx().clone();
     if ctx.viewport_id() != ViewportId::ROOT { return false; }
     let now = Instant::now();
@@ -692,10 +874,26 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
 
     // Preserve original launcher PIN wake bookkeeping before we can skip
     // normal drawing. The existing monitor cache owns power observations.
-    if was_active || saver.slides.is_some() || preview.is_some() {
-        app.bigpicture.poll_resume_pin_lock();
-        app.bigpicture.sys_status = app.bigpicture.system.snapshot(false, Some(&ctx));
+    let needs_sample = was_active || saver.slides.is_some() || preview.is_some();
+    if needs_sample { app.bigpicture.poll_resume_pin_lock(); }
+    let queued = app.bigpicture.queued.iter().any(|p| ordinary(*p));
+    let interaction = edge || held || queued || saver.wake;
+    if needs_sample {
+        let hud_time=ctx.input(|i|i.time);
+        let visible_hud=app.bigpicture.level_hud.alive(app.bigpicture.level_hud.presentation_time(hud_time));
+        let quiet = saver.can_sample_power_only(frame,now,idle,kind,wake_epoch,
+            !interaction && preview.is_none() && !visible_hud,
+            ui.is_enabled() && !ctx.will_discard() && Saver::full_cover(ui.max_rect(),ui.clip_rect()))
+            && !saver.scope_lost(scope(app,&ctx,kind));
+        app.bigpicture.sys_status = if quiet {
+            *sampled_quiet=true;
+            app.bigpicture.system.snapshot_saver_power(&ctx).into_status()
+        } else {
+            app.bigpicture.system.snapshot(false,Some(&ctx))
+        };
     }
+    // Recheck all authority, including the newly projected power state,
+    // before painting. Suppressing link polls never changes cover policy.
     let current = if ui.is_enabled() {
         scope(app, &ctx, kind).filter(|s| s.wake_epoch == wake_epoch
             && (s.kind != Kind::Preview || preview.or(saver.preview_ticket)
@@ -704,15 +902,13 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         super::system::SystemStatus::retire_saver_power_origin(&ctx);
         None
     };
-    let queued = app.bigpicture.queued.iter().any(|p| ordinary(*p));
-    let interaction = edge || held || queued || saver.wake;
-    let timeout = saver.started.is_some_and(|t| kind == Kind::Preview
+    let timeout = saver.preview_first_draw.or(saver.started).is_some_and(|t| kind == Kind::Preview
         && now.checked_duration_since(t).is_none_or(|elapsed| elapsed >= PREVIEW_LIMIT));
     let scope_lost = saver.scope_lost(current);
     let automatic_reset = !scope_lost && current.is_some_and(|s| s.kind == Kind::Automatic
         && saver.automatic_interval_lost(now, idle, s.minutes));
 
-    if automatic_reset || (was_active && (scope_lost || interaction || timeout)) {
+    if automatic_reset || timeout || (was_active && (scope_lost || interaction)) {
         // Pending art has the same idle authority as a painted cover, but
         // only a cover that actually drew may consume a wake gesture.
         // Focus remains on the original page; there is nothing to restore.
@@ -724,6 +920,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         }
     }
     if saver.fence.active {
+        retire_shot_media();
         if let Some(ticket) = preview { report_preview(ticket, PreviewStatus::NotAllowed); }
         let busy = edge || held || queued || saver.wake;
         let swallow = saver.drain_wake(frame, now, busy);
@@ -756,11 +953,15 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         return false;
     }
     if interaction && saver.started.is_none() {
+        retire_shot_media();
         saver.eligible_since = Some(now);
         saver.exhausted = false;
         if preview.is_none() && saver.preview_armed.is_none() { saver.slides = None; }
     }
     if let Some(ticket) = preview {
+        retire_shot_media();
+        saver.source_switch_at=None;saver.prefer_shots=shots_enabled(current.shot_mode);
+        saver.shot_wait_since=None;saver.preview_first_draw=None;
         saver.preview_ticket = Some(ticket);
         saver.exhausted = false;
         saver.slides = None;
@@ -784,13 +985,15 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
     }
     if !ready && (current.kind == Kind::Automatic
         || (saver.started.is_none() && saver.slides.is_none())) {
+        retire_shot_media();
         if saver.preview_armed.is_some() { ctx.request_repaint_after(Duration::from_millis(50)); }
         ctx.data_mut(|d| d.insert_temp(state_id(), saver));
         return false;
     }
     if saver.exhausted {
+        retire_shot_media();
         saver.preview_armed = None;
-        terminal_preview(&mut saver, PreviewStatus::NoArt);
+        terminal_preview(&mut saver,if shots_enabled(current.shot_mode){PreviewStatus::NoShots}else{PreviewStatus::NoArt});
         ctx.data_mut(|d| d.insert_temp(state_id(), saver));
         return false;
     }
@@ -803,7 +1006,14 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         ctx.data_mut(|d| d.insert_temp(state_id(), saver));
         return false;
     }
-    let next = sources(app, &ctx, current, rect);
+    let next = sources(app,&ctx,current,rect);
+    let next=if shots_enabled(current.shot_mode){
+        // A disabled/missing art source is not a no-screenshots verdict.
+        match next{
+            Err(PreviewStatus::NoArt|PreviewStatus::SourceUnavailable)=>Ok(Vec::new()),
+            other=>other,
+        }
+    }else{next};
     let invalid = if let Err(reason) = &next { Some(*reason) }
         else if scope(app, &ctx, kind) != Some(current)
             || (current.kind == Kind::Preview && preview_visit(app, &ctx) != origin)
@@ -812,6 +1022,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         } else { None };
     if let Some(reason) = invalid {
         terminal_preview(&mut saver, reason);
+        retire_shot_media();
         saver.started = None;
         saver.slides = None;
         saver.exhausted = true;
@@ -825,17 +1036,36 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         if let Some(ticket) = saver.preview_ticket { report_preview(ticket, PreviewStatus::Loading); }
     }
     let reduced = super::is_reduced_motion_ctx(&ctx);
-    let drawn = saver.slides.as_mut().is_some_and(|slides| {
-        slides.tick(&ctx, now, reduced);
-        slides.paint(ui, rect, now, reduced)
+    // Keep artwork's original cached-source behavior. If both sources
+    // really have content, alternate source groups on the existing hold;
+    // if art is absent, screenshots can own the first real painted frame.
+    if shots_enabled(current.shot_mode)&&saver.source_switch_at.is_some_and(|at|now>=at){
+        saver.prefer_shots=!saver.prefer_shots;saver.source_switch_at=Some(now+slideshow::HOLD);
+    }
+    let art_ready=saver.slides.as_mut().is_some_and(|slides|{
+        slides.tick(&ctx,now,reduced);slides.has_art()
     });
+    let paint_shots=(saver.prefer_shots||!art_ready)&&!ctx.will_discard();
+    let shot=poll_owned_shots(app,ui,current,rect,now,paint_shots);
+    let drawn=shot==ShotPaint::Drawn||
+        saver.slides.as_ref().is_some_and(|slides|slides.paint(ui,rect,now,reduced));
+    if drawn&&shots_enabled(current.shot_mode)&&saver.source_switch_at.is_none(){
+        saver.source_switch_at=Some(now+slideshow::HOLD);
+    }
+    if let Some(at)=saver.source_switch_at{ctx.request_repaint_after(at.saturating_duration_since(now));}
     if drawn {
         // An already-discarded preview pass cannot own a wake edge or
         // its playback receipt. Preserve the automatic saver timing.
-        if current.kind != Kind::Preview || !ctx.will_discard() {
+        if (shot!=ShotPaint::Drawn&&current.kind!=Kind::Preview)||!ctx.will_discard() {
             saver.started.get_or_insert(now);
         }
         if !ctx.will_discard() {
+            if current.kind==Kind::Preview&&shots_enabled(current.shot_mode){
+                saver.preview_first_draw.get_or_insert(now);
+            }
+            saver.shot_wait_since=None;
+            saver.settled_draw_frame = (current.kind==Kind::Automatic
+                && Saver::full_cover(rect,ui.clip_rect())).then_some(frame);
             if let Some(ticket) = saver.preview_ticket { report_preview(ticket, PreviewStatus::Started); }
         }
         // A caller skipping normal drawing must not postpone security/power
@@ -843,13 +1073,33 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         ctx.request_repaint_after(SAFETY_RECHECK);
     } else {
         saver.started = None;
-        if saver.slides.as_ref().is_some_and(|s| s.exhausted_without_art()) {
+        saver.settled_draw_frame = None;
+        if saver.slides.as_ref().is_some_and(|s| s.exhausted_without_art())
+            &&matches!(shot,ShotPaint::Off|ShotPaint::Empty|ShotPaint::Unavailable) {
             saver.exhausted = true;
             saver.slides = None;
-            terminal_preview(&mut saver, PreviewStatus::NoArt);
+            retire_shot_media();
+            terminal_preview(&mut saver,match shot{
+                ShotPaint::Unavailable=>PreviewStatus::ShotsUnavailable,
+                ShotPaint::Empty=>PreviewStatus::NoShots,
+                _=>PreviewStatus::NoArt,
+            });
+        } else if matches!(shot,ShotPaint::Pending|ShotPaint::Ready) {
+            // A revalidation gap restores the ordinary UI, never old pixels.
+            // The exact active request may still finish if no scope/input edge
+            // was observed. "Started" is not fabricated before actual paint.
+            let waiting=*saver.shot_wait_since.get_or_insert(now);
+            if shot_wait_expired(waiting,now){
+                terminal_preview(&mut saver,PreviewStatus::ShotsUnavailable);
+                saver.retire_cover(now);saver.exhausted=true;
+            }else{
+                if let Some(ticket)=saver.preview_ticket{report_preview(ticket,PreviewStatus::Loading);}
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
         } else if current.kind == Kind::Preview && (was_active
             || saver.slides.as_ref().is_some_and(|slides| slides.has_art())) {
             saver.slides = None;
+            retire_shot_media();
             terminal_preview(&mut saver, PreviewStatus::Revoked);
         }
     }
@@ -860,6 +1110,19 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_saver_shot_only_wait_is_bounded_and_never_equates_pending_to_no_art(){
+        let start=Instant::now();
+        assert!(shots_enabled(Some(ShotMode::All)));
+        assert!(shots_enabled(Some(ShotMode::General)));
+        assert!(!shots_enabled(None)&&!shots_enabled(Some(ShotMode::None)));
+        assert!(!shot_wait_expired(start,start+SHOT_WAIT_LIMIT-Duration::from_millis(1)));
+        assert!(shot_wait_expired(start,start+SHOT_WAIT_LIMIT));
+        assert!(shot_wait_expired(start+Duration::from_secs(1),start));
+        assert_ne!(PreviewStatus::Loading,PreviewStatus::NoArt);
+        assert_ne!(PreviewStatus::ShotsUnavailable,PreviewStatus::NoShots);
+    }
+
     #[test]
     fn w52_saver_recent_pref_keeps_old_value_on_failure_and_rejects_cross_owner_receipts() {
         let now=Instant::now();
@@ -928,7 +1191,7 @@ mod tests {
     fn w49_saver_scope_changes_revoke_previous_session_and_policy() {
         let a = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 1, visit: 1,
             apps: 1, local: 1, library: 1,
-            on_ac: true, power_generation: 1, minutes: 5, recent_art:Some(true),recent_revision:1,kind: Kind::Automatic };
+            on_ac: true, power_generation: 1, minutes: 5, recent_art:Some(true),recent_revision:1,shot_mode:Some(ShotMode::None),shot_revision:1,kind: Kind::Automatic };
         assert_ne!(a, Scope { owner: 43, ..a });
         assert_ne!(a, Scope { login: 2, ..a });
         // GameStarted followed by GameStopped even if no in-game UI drew.
@@ -942,7 +1205,47 @@ mod tests {
         assert_ne!(a, Scope { recent_art:Some(false), ..a });
         assert_ne!(a, Scope { recent_art:None, ..a });
         assert_ne!(a, Scope { recent_revision:2, ..a });
+        assert_ne!(a, Scope { shot_mode:Some(ShotMode::All),..a });
+        assert_ne!(a, Scope { shot_revision:2,..a });
+        assert_ne!(a, Scope { shot_mode:None,..a });
         assert_ne!(a, Scope { kind: Kind::Preview, ..a });
+    }
+
+    #[test]
+    fn w52_saver_power_lite_requires_prior_settled_automatic_paint_and_live_scope() {
+        let now=Instant::now()+Duration::from_secs(301);
+        let scope=Scope{owner:42,login:1,playing_revision:10,wake_epoch:4,visit:1,
+            apps:1,local:1,library:1,on_ac:true,power_generation:1,minutes:5,
+            recent_art:Some(true),recent_revision:1,shot_mode:Some(ShotMode::None),shot_revision:1,kind:Kind::Automatic};
+        let full=egui::Rect::from_min_size(egui::pos2(0.,0.),egui::vec2(960.,540.));
+        assert!(Saver::full_cover(full,full));
+        assert!(!Saver::full_cover(full,full.shrink(1.)));
+        assert!(!Saver::full_cover(full,egui::Rect::NOTHING));
+        let mut saver=Saver::default();
+        saver.start_scope(Some(scope),now-Duration::from_secs(301));
+        saver.last_auto_sample=Some((now-Duration::from_secs(1),301));
+        saver.started=Some(now-Duration::from_secs(1));
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,4,true,true),
+            "a timer alone or discarded/loading pass is not a painted cover");
+        saver.settled_draw_frame=Some(10);
+        assert!(saver.can_sample_power_only(11,now,302,Kind::Automatic,4,true,true));
+        assert!(!saver.can_sample_power_only(10,now,302,Kind::Automatic,4,true,true));
+        assert!(!saver.can_sample_power_only(12,now,302,Kind::Automatic,4,true,true));
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Preview,4,true,true));
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,5,true,true));
+        assert!(!saver.can_sample_power_only(11,now,2,Kind::Automatic,4,true,true));
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,4,false,true),
+            "wake input or visible HUD");
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,4,true,false),
+            "disabled or discarded pass");
+        assert!(saver.scope_lost(None));
+        assert!(saver.scope_lost(Some(Scope{on_ac:false,power_generation:2,..scope})));
+        assert!(saver.scope_lost(Some(Scope{login:2,..scope})));
+        saver.fence.begin();
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,4,true,true));
+        saver.retire_cover(now);
+        assert!(saver.settled_draw_frame.is_none());
+        assert!(!saver.can_sample_power_only(11,now,302,Kind::Automatic,4,true,true));
     }
 
     #[test]
@@ -957,7 +1260,7 @@ mod tests {
         let a = automatic_power_policy(Some((Ac, 1)), off_on_battery).unwrap();
         let now = Instant::now();
         let scope = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 4, visit: 1,
-            apps: 1, local: 1, library: 1, on_ac: a.0, power_generation: a.1, minutes: a.2, recent_art:Some(true),recent_revision:1,kind: Kind::Automatic };
+            apps: 1, local: 1, library: 1, on_ac: a.0, power_generation: a.1, minutes: a.2, recent_art:Some(true),recent_revision:1,shot_mode:Some(ShotMode::None),shot_revision:1,kind: Kind::Automatic };
         let mut saver = Saver::default();
         saver.start_scope(Some(scope), now);
         let due = now + Duration::from_secs(300);
@@ -982,7 +1285,7 @@ mod tests {
     fn w52_saver_game_roundtrip_before_next_draw_restarts_real_eligible_window() {
         let now = Instant::now();
         let a = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 1, visit: 1,
-            apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1, minutes: 5, recent_art:Some(true),recent_revision:1,kind: Kind::Automatic };
+            apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1, minutes: 5, recent_art:Some(true),recent_revision:1,shot_mode:Some(ShotMode::None),shot_revision:1,kind: Kind::Automatic };
         let mut saver = Saver::default();
         saver.start_scope(Some(a), now);
         let returned = now + Duration::from_secs(600);
@@ -1023,7 +1326,7 @@ mod tests {
         let later = start + Duration::from_secs(80);
         let earlier = start + Duration::from_secs(70);
         let scope = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 4,
-            visit: 1, apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1, minutes: 1, recent_art:Some(true),recent_revision:1,kind: Kind::Automatic };
+            visit: 1, apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1, minutes: 1, recent_art:Some(true),recent_revision:1,shot_mode:Some(ShotMode::None),shot_revision:1,kind: Kind::Automatic };
         let mut saver = Saver::default();
         saver.start_scope(Some(scope), start);
         saver.last_auto_sample = Some((later, 70));

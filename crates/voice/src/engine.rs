@@ -429,6 +429,8 @@ struct Gate {
     input_selection: u64,
     input_pending: bool,
     capture_context: Option<InputCaptureContext>,
+    lost_capture_context: Option<InputCaptureContext>,
+    last_capture_context: Option<InputCaptureContext>,
     live_capture: Option<LiveCapture>,
     duplex: std::cell::RefCell<LiveDuplex>,
     duplex_call: Option<ptt::PadCall>,
@@ -439,7 +441,7 @@ impl Gate {
             muted: config.muted, generation: 1, consent_generation: 0,
             key: config.push_to_talk.clone(), input: config.input.clone(),
             input_route: None, input_checked: false, input_selection: 0, input_pending: false,
-            capture_context: None, live_capture: None, duplex: Default::default(), duplex_call: None }
+            capture_context: None, lost_capture_context: None, last_capture_context: None, live_capture: None, duplex: Default::default(), duplex_call: None }
     }
     fn cut(&mut self) {
         let dsp = self.duplex.get_mut();
@@ -457,6 +459,14 @@ impl Gate {
     }
     fn current(&self) -> Option<Permit> {
         ptt::with_key(self.key.as_deref(), |key| self.permit(key))
+    }
+    fn retire_input_selection(&mut self) {
+        if self.input_pending {
+            self.input_pending=false;
+            // A cancelled pending selection cannot be mistaken for the
+            // committed device; even if the next request arrives immediately.
+            if let Some(next)=self.input_selection.checked_add(1) { self.input_selection=next; }
+        }
     }
     fn revoke(&mut self) {
         self.consent = false;
@@ -937,20 +947,33 @@ impl Engine {
     /// Only after V1/V3 validated a fresh explicit user grant for THIS engine's
     /// current account, call target and generation. Never call from prefs,
     /// device enumeration, an unscoped unmute, or a transport callback.
-    pub fn grant_microphone(&self) {self.grant_for(None, None);}
+    pub fn grant_microphone(&self) {self.grant_for(None, None, None);}
     /// Called by the same actor ONLY after checking its real capture ticket,
     /// exact call and consent. Generic grants do not admit physical-pad input.
     pub fn grant_microphone_scoped(&self,call:ptt::PadCall) {
         if !call.valid(){self.revoke_microphone();return;}
-        self.grant_for(Some(call), None);
+        self.grant_for(Some(call), None, None);
     }
 
     /// The client captures this immutable context at renewed explicit consent.
     /// The worker still requires the current joined scope and live PTT permit.
     pub fn grant_microphone_with_proof(&self, context: InputCaptureContext) {
         if !context.call.valid() || context.setup == 0 { self.revoke_microphone(); return; }
-        self.grant_for(Some(context.call), Some(context));
+        self.grant_for(Some(context.call), Some(context), None);
     }
+
+    /// The client supplies the exact currently committed preference at fresh
+    /// explicit consent. Resolve/pin is still required; a worker selection
+    /// that the client never accepted may not grant capture for another device.
+    pub fn grant_microphone_with_preference(&self, context: InputCaptureContext,
+        expected: Option<&str>) -> bool {
+        if !context.call.valid() || context.setup == 0 {
+            self.revoke_microphone();
+            return false;
+        }
+        self.grant_for(Some(context.call), Some(context), Some(expected))
+    }
+
 
     /// Recheck a queued open against the current engine and key generation.
     /// Even before the worker publishes Closed, a release/revocation is false.
@@ -987,12 +1010,27 @@ impl Engine {
         }).flatten()
     }
 
-    fn grant_for(&self,scope:Option<ptt::PadCall>, context: Option<InputCaptureContext>) {
+    fn grant_for(&self,scope:Option<ptt::PadCall>, context: Option<InputCaptureContext>, expected: Option<Option<&str>>) -> bool {
         let _serial = self.transitions.lock().unwrap_or_else(|p| p.into_inner());
         let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
-        if !gate.stop && (!gate.consent || gate.pad_scope!=scope || gate.capture_context != context) {
+        if gate.stop || self.shared.retired.load(Ordering::Acquire) { return false; }
+        if let Some(expected)=expected {
+            if !gate.connected || gate.input_pending || gate.input.as_deref()!=expected
+                || gate.duplex_call.is_some_and(|call|scope!=Some(call))
+                || context.is_some_and(|current|gate.lost_capture_context.is_some_and(|old|
+                    old.call==current.call && old.setup==current.setup
+                        && current.capture_revision<=old.capture_revision))
+                || gate.input_route.as_ref().is_some_and(|pin|
+                    !input_route_matches(expected,Some(pin))) {
+                gate.revoke();
+                self.shared.reset_key();
+                return false;
+            }
+        }
+        if !gate.consent || gate.pad_scope!=scope || gate.capture_context != context {
             gate.pad_scope=scope;
             gate.capture_context = context;
+            if context.is_some() { gate.last_capture_context=context; }
             // Rejoin/renewed consent must verify the saved pin again. This
             // does not silently select a different default or replacement.
             gate.input_checked = false;
@@ -1001,6 +1039,7 @@ impl Engine {
             gate.consent_generation = gate.generation;
             self.shared.reset_key();
         }
+        true
     }
 
     /// Stop media authority now, including committed input and queued audio.
@@ -1249,7 +1288,10 @@ impl Engine {
             self.shared.reset_key();
             let Some(selection) = gate.input_selection.checked_add(1) else { return; };
             gate.input_selection = selection;
-            gate.input_pending = true; // No grant can use a not-yet-resolved choice.
+            // A scoped choice arriving after Lost but before the actor sees
+            // that edge is also unadmitted. Deliver its tagged failure from
+            // the worker; a later Back cannot revive this selection.
+            gate.input_pending = gate.connected || request.is_none();
             selection
         };
         self.barrier(); // purge old committed media before resolution
@@ -1278,8 +1320,13 @@ impl Engine {
     fn select_output(&self, request: Option<u64>, device: Option<String>) {
         let mut output = self.shared.output.lock().unwrap_or_else(|p| p.into_inner());
         if output.stopped { return; }
-        output.latest_request = output.latest_request.wrapping_add(1);
-        let generation = output.latest_request;
+        if output.media_online {
+            output.latest_request=output.latest_request.wrapping_add(1);
+            output.pending_selection=Some(output.latest_request);
+        }
+        // Offline ordinary proposals carry no pending lease. Even if Back
+        // precedes dequeue, the worker's exact pending check rejects them.
+        let generation=output.latest_request;
         let _ = self.control.send(Control::Output(OutputRequest { generation, request, device, recovery: false }));
     }
 }
@@ -1396,6 +1443,11 @@ struct InputLease {
     pin: Option<DeviceRoute>,
 }
 
+fn input_route_matches(expected:Option<&str>, route:Option<&DeviceRoute>)->bool {
+    route.is_some_and(|route| !route.id.is_empty() && route.serial!=0 && route.instance!=0
+        && expected.is_none_or(|id|id==route.id.as_str()))
+}
+
 impl InputLease {
     fn from_gate(gate: &Gate) -> Self {
         Self { selection: gate.input_selection, consent: gate.consent_generation,
@@ -1465,13 +1517,16 @@ impl OpeningInput {
                         backend.resolve_input_candidate(device.as_deref(), &cancel)?),
                     InputJob::Resolve(lease) => {
                         let route = backend.resolve_input_candidate(lease.device.as_deref(), &cancel)?;
+                        if lease.context.is_some() && !input_route_matches(lease.device.as_deref(),route.as_ref()) {
+                            return Err("The selected microphone route was not verified".into());
+                        }
                         if lease.pin.as_ref().is_some_and(|pin| route.as_ref() != Some(pin)) {
                             return Err("The microphone route changed; select and authorize it again".into());
                         }
                         PreparedInput::Route(route)
                     }
                     InputJob::Open(lease, permit) => {
-                        if lease.context.is_some() && lease.pin.is_none() {
+                        if lease.context.is_some() && !input_route_matches(lease.device.as_deref(),lease.pin.as_ref()) {
                             return Err("No service-verified microphone route is available".into());
                         }
                         PreparedInput::Capture(open_mic(backend.as_ref(), lease.device.as_deref(),
@@ -1577,6 +1632,7 @@ fn refresh_presented_origin(shared: &Shared) {
 struct OutputGate {
     media_online: bool,
     latest_request: u64,
+    pending_selection: Option<u64>,
     active: Option<ActiveOutput>,
     stopped: bool,
 }
@@ -1712,6 +1768,7 @@ struct OutputRecovery {
     attempts: usize,
     not_before: Option<Instant>,
     active_since: Option<Instant>,
+    active_generation: Option<u64>,
 }
 
 impl OutputRecovery {
@@ -1723,6 +1780,7 @@ impl OutputRecovery {
             attempts: 0,
             not_before: None,
             active_since: Some(now),
+            active_generation: Some(request.generation),
         }
     }
 
@@ -1731,6 +1789,7 @@ impl OutputRecovery {
         if self.active_since.take().is_some_and(|at| now.saturating_duration_since(at) >= OUTPUT_RETRY_REARM) {
             self.attempts = 0;
         }
+        self.active_generation=None;
         self.not_before = OUTPUT_RETRY_DELAYS.get(self.attempts).map(|delay| now + *delay);
     }
 
@@ -1761,9 +1820,14 @@ struct OutputSwitch {
 
 impl OutputSwitch {
     fn enqueue(&mut self, request: OutputRequest, on_event: &OnEvent) {
-        // A newer user choice supersedes this old selection's retry plan,
-        // even if the new proposal ultimately cannot be opened.
-        self.recovery = None;
+        // Keep a dormant plan only for an actually surviving old activation.
+        // The newer generation blocks reserve. Ordinary terminal failure
+        // still supersedes it; transport loss can retire the uncommitted
+        // proposal without forgetting the confirmed old route's budget.
+        if self.active.as_ref().is_none_or(|active|self.recovery.as_ref()
+            .is_none_or(|plan|plan.active_generation!=Some(active.generation))) {
+            self.recovery=None;
+        }
         if let Some(previous) = self.pending.replace(request) {
             previous.report(Err("speaker selection superseded".into()), on_event);
         }
@@ -1791,7 +1855,7 @@ impl OutputSwitch {
     }
 
     fn schedule_recovery(&mut self, generation: u64) {
-        if let Some(recovery) = &mut self.recovery && recovery.generation == generation {
+        if let Some(recovery) = &mut self.recovery && (recovery.generation == generation || recovery.active_generation==Some(generation)) {
             recovery.schedule(Instant::now());
         }
     }
@@ -1813,6 +1877,53 @@ impl OutputSwitch {
         drop(old);
     }
 
+    fn transport_lost(&mut self, shared:&Shared) {
+        let retired = {
+            let mut gate=shared.output.lock().unwrap_or_else(|p|p.into_inner());
+            gate.media_online=false;
+            let retired=gate.pending_selection.take().filter(|&generation|generation==gate.latest_request);
+            if retired.is_some() {
+                // No ordinary uncommitted candidate may cross Lost+Back.
+                gate.latest_request=gate.latest_request.wrapping_add(1);
+                if let Some(plan)=self.recovery.as_mut()
+                    && gate.active.as_ref().is_some_and(|active|
+                        active.retirement.is_live() && plan.active_generation==Some(active.generation)) {
+                    // Retain the old confirmed route, prior active_since and
+                    // spent attempts. Future retries reserve a new generation.
+                    plan.generation=gate.latest_request;
+                } else {
+                    self.recovery=None;
+                }
+            }
+            retired
+        };
+        if let Some(opening)=&self.opening && opening.request.as_ref().is_some_and(|request|
+            request.recovery || retired==Some(request.generation)) {
+            opening.cancelled.store(true,Ordering::Release);
+        }
+    }
+
+    fn unready(&mut self, request:&OutputRequest, error:String, shared:&Shared, on_event:&OnEvent)
+        -> Result<Option<DeviceRoute>,String> {
+        // A failed candidate never owns the mixer. A live old activation
+        // suppresses NoSpeakers; a lost recovery consumes its existing slot
+        // and schedules the remaining budget with the original delay.
+        self.retire_if_invalid(shared,on_event);
+        // Recheck before scheduling: a newer selection or retirement can
+        // arrive just after the candidate's gate was released.
+        {
+            let gate=shared.output.lock().unwrap_or_else(|p|p.into_inner());
+            if shared.retired.load(Ordering::Acquire) || gate.stopped
+                || gate.latest_request!=request.generation {
+                return Err("speaker selection superseded".into());
+            }
+            if request.recovery { self.schedule_recovery(request.generation); }
+            else { self.recovery=None; }
+        }
+        self.no_speakers(error.clone(),on_event);
+        Err(error)
+    }
+
     fn finish(&mut self, request: OutputRequest, prepared: Result<Speakers, String>, shared: &Shared, on_event: &OnEvent) {
         self.retire_if_invalid(shared, on_event);
         let mut gate = shared.output.lock().unwrap_or_else(|p| p.into_inner());
@@ -1823,19 +1934,26 @@ impl OutputSwitch {
             return;
         }
         if request.recovery && !gate.media_online {
+            self.schedule_recovery(request.generation);
             drop(gate);
             drop(prepared);
-            self.schedule_recovery(request.generation);
             return;
         }
+        if gate.pending_selection==Some(request.generation) { gate.pending_selection=None; }
         let result = match prepared {
             Ok(candidate) if candidate.generation==request.generation
                 && candidate.stream.failure().is_none() && candidate.stream.route().as_ref() == Some(&candidate.route) => {
                 let route = candidate.route.clone();
                 if !gate.activate(request.generation,request.request,route.clone(),candidate.retirement.clone()){
+                    let lost = !shared.retired.load(Ordering::Acquire) && !gate.stopped
+                        && gate.latest_request==request.generation
+                        && gate.active_generation()!=Some(request.generation);
                     drop(gate);
                     drop(candidate);
-                    request.report(Err("speaker selection superseded".into()),on_event);
+                    let failure=if lost {
+                        self.unready(&request,"confirmed speaker route was lost before activation".into(),shared,on_event)
+                    } else { Err("speaker selection superseded".into()) };
+                    request.report(failure,on_event);
                     return;
                 }
                 // A valid replacement owns a new receiving epoch even when
@@ -1849,6 +1967,7 @@ impl OutputSwitch {
                 if request.recovery {
                     if let Some(recovery) = &mut self.recovery {
                         recovery.active_since = Some(now);
+                        recovery.active_generation = Some(request.generation);
                     }
                 } else if self.recovers_output {
                     self.recovery = Some(OutputRecovery::new(&request, now));
@@ -1863,14 +1982,7 @@ impl OutputSwitch {
                     Err(error) => error,
                     Ok(_) => "confirmed speaker route was lost before activation".into(),
                 };
-                // Failed candidates never alter the mixer owner. Report lack of
-                // audio only when the active stream is really absent/invalid.
-                self.retire_if_invalid(shared, on_event);
-                self.no_speakers(error.clone(), on_event);
-                if request.recovery {
-                    self.schedule_recovery(request.generation);
-                }
-                Err(error)
+                self.unready(&request,error,shared,on_event)
             }
         };
         request.report(result, on_event);
@@ -2079,7 +2191,15 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                         old.report_superseded(&on_event);
                     }
                 }
-                Control::Output(request) => speakers.enqueue(request, &on_event),
+                Control::Output(request) => {
+                    let current={
+                        let gate=shared.output.lock().unwrap_or_else(|p|p.into_inner());
+                        !gate.stopped && gate.latest_request==request.generation
+                            && gate.pending_selection==Some(request.generation)
+                    };
+                    if current { speakers.enqueue(request,&on_event); }
+                    else {request.report(Err("speaker selection superseded".into()),&on_event);}
+                }
                 Control::Barrier(ack) => barriers.push(ack),
             }
         }
@@ -2372,20 +2492,22 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                 LinkEvent::Lost => {
                     if lost_at.is_some() { continue; }
                     lost_at = Some(Instant::now());
-                    shared.output.lock().unwrap_or_else(|p| p.into_inner()).media_online = false;
-                    // Lost and Back can be delivered together, before the next
-                    // output poll sees the offline gate. Cancel at the edge.
-                    if let Some(opening) = &speakers.opening
-                        && opening.request.as_ref().is_some_and(|request| request.recovery) {
-                        opening.cancelled.store(true, Ordering::Release);
-                    }
+                    speakers.transport_lost(&shared);
                     // No implicit consent survives a transport loss, even if ICE
                     // later recovers. Release input + queued speech at this edge.
                     let was_granted = {
                         let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
                         let granted = gate.consent;
-                        gate.connected = false; gate.revoke(); shared.reset_key(); granted
+                        gate.connected = false;
+                        gate.retire_input_selection();
+                        if gate.last_capture_context.is_some() { gate.lost_capture_context=gate.last_capture_context; }
+                        gate.revoke(); shared.reset_key(); granted
                     };
+                    // Cancel at Lost itself, before a Back in the same batch.
+                    // Queued results also fail the exact selection/grant gate.
+                    if let Some(opening)=&opening_input {
+                        opening.cancelled.store(true,Ordering::Release);
+                    }
                     let cleared = clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut());
                     // The whole transport boundary batch was retired above.
                     on_event(EngineEvent::MediaLost);
@@ -4594,6 +4716,219 @@ mod tests {
         assert!(ptt::is_down("PadL3"));
         assert_eq!(f.opens.load(Ordering::SeqCst), 0);
         assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+    }
+
+    // Deterministic seam: route() returns the exact snapshot, then the
+    // candidate's native retirement handle becomes false before activate().
+    struct RetiresAfterSnapshot {
+        route: DeviceRoute,
+        live: Arc<AtomicBool>,
+        retire_on_read: bool,
+    }
+    impl Stream for RetiresAfterSnapshot {
+        fn route(&self)->Option<DeviceRoute>{
+            if !self.live.load(Ordering::Acquire){return None;}
+            let route=self.route.clone();
+            if self.retire_on_read {self.live.store(false,Ordering::Release);}
+            Some(route)
+        }
+    }
+    fn candidate(generation:u64,retire_on_read:bool)->(Speakers,Arc<AtomicBool>){
+        let route=DeviceRoute{id:"fixture-speaker".into(),serial:generation+81,instance:7};
+        let live=Arc::new(AtomicBool::new(true));
+        let read=live.clone();let retire=live.clone();
+        let retirement=OutputRetirement::with_frame_control(
+            move||retire.store(false,Ordering::Release),move||read.load(Ordering::Acquire),||{});
+        (Speakers{generation,route:route.clone(),stream:Box::new(RetiresAfterSnapshot{
+            route,live:live.clone(),retire_on_read}),retirement},live)
+    }
+    fn rearm_fixture()->Shared {
+        Shared{
+            gate:Mutex::new(Gate::new(&EngineConfig::default())),
+            receive:Mutex::new(ReceivePolicy{scope:None,version:0,receive_epochs:HashMap::new(),
+                members:Vec::new(),output_ready:false,mix:Mixer::new(1.0)}),
+            output:Mutex::new(OutputGate{media_online:true,..OutputGate::default()}),
+            retired:AtomicBool::new(false),life:Mutex::new(()),
+        }
+    }
+    #[test]
+    fn w52_route_snapshot_retirement_rearms_only_current_recovery_and_remaining_budget() {
+        let shared=rearm_fixture();
+        let (tx,rx)=mpsc::channel();
+        let event:OnEvent=Box::new(move|e|{let _=tx.send(e);});
+        let mut switch=OutputSwitch{recovers_output:true,..Default::default()};
+        let (initial,live)=candidate(0,false);
+        switch.finish(OutputRequest{generation:0,request:None,device:None,recovery:false},
+            Ok(initial),&shared,&event);
+        assert_eq!(shared.output.lock().unwrap().active_generation(),Some(0));
+        live.store(false,Ordering::Release);
+        switch.retire_if_invalid(&shared,&event);
+        assert!(matches!(rx.try_recv(),Ok(EngineEvent::NoSpeakers(_))));
+        let due=switch.recovery.as_ref().unwrap().not_before.unwrap();
+        let first=switch.recovery.as_mut().unwrap().reserve(&mut shared.output.lock().unwrap(),due).unwrap();
+        assert_eq!(first.generation,1);
+        // Native candidate returns its valid route, then retires. It never owns
+        // mixer; the old implementation returned before rearming not_before.
+        let (race,retired)=candidate(1,true);
+        switch.finish(first,Ok(race),&shared,&event);
+        assert!(!retired.load(Ordering::Acquire));
+        assert_eq!(shared.output.lock().unwrap().active_generation(),None);
+        assert!(rx.try_recv().is_err(),"NoSpeakers once during continuous outage");
+        let plan=switch.recovery.as_ref().unwrap();
+        assert_eq!(plan.attempts,1);
+        let due=plan.not_before.expect("same current recovery must rearm");
+        assert!(switch.recovery.as_mut().unwrap().reserve(&mut shared.output.lock().unwrap(),
+            due-Duration::from_millis(1)).is_none());
+        let next=switch.recovery.as_mut().unwrap().reserve(&mut shared.output.lock().unwrap(),due).unwrap();
+        assert_eq!(next.generation,2);
+        assert_eq!(switch.recovery.as_ref().unwrap().attempts,2);
+        let (good,live)=candidate(2,false);
+        switch.finish(next,Ok(good),&shared,&event);
+        assert!(live.load(Ordering::Acquire));
+        assert_eq!(shared.output.lock().unwrap().active_generation(),Some(2));
+        assert!(switch.recovery.as_ref().unwrap().not_before.is_none());
+        // Same-generation retirement of a new ordinary candidate cannot
+        // steal or silence a previously activated route.
+        {
+            let mut gate=shared.output.lock().unwrap();gate.latest_request=3;gate.pending_selection=Some(3);
+        }
+        switch.enqueue(OutputRequest{generation:3,request:Some(33),device:None,recovery:false},&event);
+        let pending=switch.pending.take().unwrap();
+        let (race,_)=candidate(3,true);
+        switch.finish(pending,Ok(race),&shared,&event);
+        assert!(matches!(rx.try_recv(),Ok(EngineEvent::OutputDeviceApplied{request:33,result:Err(_),..})));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(shared.output.lock().unwrap().active_generation(),Some(2));
+        assert!(live.load(Ordering::Acquire));
+    }
+    #[test]
+    fn w52_route_snapshot_initial_failure_reports_once_and_stale_or_stopped_never_rearms() {
+        let shared=rearm_fixture();
+        let (tx,rx)=mpsc::channel();
+        let event:OnEvent=Box::new(move|e|{let _=tx.send(e);});
+        let mut switch=OutputSwitch{recovers_output:true,..Default::default()};
+        for _ in 0..2 {
+            let (race,_)=candidate(0,true);
+            switch.finish(OutputRequest{generation:0,request:None,device:None,recovery:false},Ok(race),&shared,&event);
+        }
+        assert!(matches!(rx.try_recv(),Ok(EngineEvent::NoSpeakers(_))));
+        assert!(rx.try_recv().is_err());
+        assert!(switch.recovery.is_none());
+        let initial=OutputRequest{generation:0,request:None,device:None,recovery:false};
+        for stopped in [false,true] {
+            let mut plan=OutputRecovery::new(&initial,Instant::now());
+            plan.attempts=1;plan.active_since=None;plan.active_generation=None;
+            switch.recovery=Some(plan);
+            {let mut gate=shared.output.lock().unwrap();gate.latest_request=1;gate.stopped=stopped;}
+            let (race,_)=candidate(0,true);
+            switch.finish(OutputRequest{generation:0,request:None,device:None,recovery:true},Ok(race),&shared,&event);
+            assert!(switch.recovery.as_ref().unwrap().not_before.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn w52_lost_output_proposal_keeps_confirmed_old_plan_without_resetting_attempts() {
+        let shared=rearm_fixture();
+        let (tx,rx)=mpsc::channel();
+        let event:OnEvent=Box::new(move|e|{let _=tx.send(e);});
+        let mut switch=OutputSwitch{recovers_output:true,..Default::default()};
+        let (first,live)=candidate(0,false);
+        switch.finish(OutputRequest{generation:0,request:None,device:None,recovery:false},
+            Ok(first),&shared,&event);
+        switch.recovery.as_mut().unwrap().attempts=1; // already spent on prior brief activation
+        {
+            let mut gate=shared.output.lock().unwrap();gate.latest_request=1;gate.pending_selection=Some(1);
+        }
+        switch.enqueue(OutputRequest{generation:1,request:Some(31),device:None,recovery:false},&event);
+        switch.transport_lost(&shared);
+        assert!(live.load(Ordering::Acquire));
+        assert_eq!(shared.output.lock().unwrap().active_generation(),Some(0));
+        assert_eq!(switch.recovery.as_ref().unwrap().generation,2);
+        assert_eq!(switch.recovery.as_ref().unwrap().attempts,1);
+        shared.output.lock().unwrap().media_online=true; // Back
+        let pending=switch.pending.take().unwrap();
+        let (late,_)=candidate(1,false);
+        switch.finish(pending,Ok(late),&shared,&event);
+        assert!(matches!(rx.try_recv(),Ok(EngineEvent::OutputDeviceApplied{request:31,result:Err(_),..})));
+        assert_eq!(shared.output.lock().unwrap().active_generation(),Some(0));
+        live.store(false,Ordering::Release);
+        switch.retire_if_invalid(&shared,&event);
+        assert!(matches!(rx.try_recv(),Ok(EngineEvent::NoSpeakers(_))));
+        let plan=switch.recovery.as_mut().unwrap();
+        let due=plan.not_before.unwrap();
+        let retry=plan.reserve(&mut shared.output.lock().unwrap(),due).unwrap();
+        assert_eq!(retry.generation,3);
+        assert_eq!(plan.attempts,2);
+    }
+
+    #[test]
+    fn w52_lost_back_retires_pending_devices_and_only_fresh_preference_grant_can_open() {
+        let _serial=SERIAL.lock().unwrap_or_else(|p|p.into_inner());
+        let old=proof_context(100);
+        let (e,f,events)=engine_bound(EngineConfig{input:Some("mic-A".into()),
+            output:Some("speaker-A".into()),..Default::default()},Some(old.call));
+        wait_for(|| w17_active(&e)==Some(0));
+        f.input_serial.store(77,Ordering::SeqCst);
+        assert!(e.grant_microphone_with_preference(old,Some("mic-A")));
+        e.set_transmit(true);e.set_muted(false);
+        assert_eq!(next_opened(&events).route.id,"mic-A");
+        f.block_input_resolve.store(true,Ordering::SeqCst);
+        e.set_input_device_scoped(501,Some("mic-B".into()));
+        wait_for(||f.resolve_entered.load(Ordering::SeqCst));
+        e.set_output_device_scoped(502,Some("old-output".into()));
+        wait_for(||f.old_output_entered.load(Ordering::SeqCst));
+        f.events.lock().unwrap().extend([LinkEvent::Lost,LinkEvent::Back]);
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EngineEvent::MediaBack=>break,
+                EngineEvent::InputDeviceApplied{request:501,result:Ok(_),..}
+                | EngineEvent::OutputDeviceApplied{request:502,result:Ok(_),..}=>panic!("uncommitted candidate applied"),
+                _=>{}
+            }
+        }
+        f.release_input_resolve.store(true,Ordering::SeqCst);
+        f.release_old_output.store(true,Ordering::SeqCst);
+        let mut input_retired=false;let mut output_retired=false;
+        while !input_retired || !output_retired {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EngineEvent::InputDeviceApplied{request:501,result:Err(_),..}=>input_retired=true,
+                EngineEvent::OutputDeviceApplied{request:502,result:Err(_),..}=>output_retired=true,
+                EngineEvent::InputDeviceApplied{request:501,result:Ok(_),..}
+                | EngineEvent::OutputDeviceApplied{request:502,result:Ok(_),..}=>panic!("late selection installed"),
+                _=>{}
+            }
+        }
+        assert_eq!(e.shared.gate.lock().unwrap().input.as_deref(),Some("mic-A"));
+        assert_eq!(e.with_active_output(|_,route|route.id.clone()),Some("speaker-A".into()));
+        assert_eq!(w17_sample_output(&f,1),[0.0;FRAME]);
+        assert!(!e.grant_microphone_with_preference(old,Some("mic-A")));
+        let fresh=proof_context(101);
+        assert!(!e.grant_microphone_with_preference(fresh,Some("mic-B")));
+        e.set_transmit(true);e.set_muted(false);
+        inject(&f,0);settle();
+        assert_eq!(f.opens.load(Ordering::SeqCst),1);
+        assert_eq!(f.wire.load(Ordering::SeqCst),0);
+        assert!(e.grant_microphone_with_preference(fresh,Some("mic-A")));
+        e.set_transmit(true);e.set_muted(false);
+        let reopened=next_opened(&events);
+        assert_eq!(reopened.route.id,"mic-A");
+        assert_ne!(reopened.context,old);
+        e.set_input_device_scoped(503,Some("mic-B".into()));
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EngineEvent::InputDeviceApplied{request:503,result:Ok(Some(route)),..}=>{assert_eq!(route.id,"mic-B");break;}
+                EngineEvent::InputDeviceApplied{request:503,..}=>panic!("fresh explicit choice failed"),
+                _=>{}
+            }
+        }
+        let renewed=proof_context(102);
+        // A delayed client still holding the old committed preference must
+        // not open the B which was physically selected in the meantime.
+        assert!(!e.grant_microphone_with_preference(renewed,Some("mic-A")));
+        assert!(e.grant_microphone_with_preference(renewed,Some("mic-B")));
+        e.set_transmit(true);e.set_muted(false);
+        assert_eq!(next_opened(&events).route.id,"mic-B");
     }
 
     fn fake_output_route()->DeviceRoute { DeviceRoute { id:"fake".into(), serial:81, instance:7 } }

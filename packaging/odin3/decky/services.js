@@ -76,6 +76,33 @@ function sameSnapshot(a, b) {
   }
 }
 
+// Audio updates are complete snapshots (not partial truthy flags). Legacy
+// muted and native bMuted describe the same observed fact. Unknown is absent.
+function sanitizeAudioState(raw) {
+  const out = raw && typeof raw === "object" && !Array.isArray(raw) ? {...raw} : {};
+  const canonical = typeof out.bMuted === "boolean" ? out.bMuted : undefined;
+  const legacy = typeof out.muted === "boolean" ? out.muted : undefined;
+  const muted = canonical !== undefined && legacy !== undefined && canonical !== legacy
+    ? undefined : canonical ?? legacy;
+  delete out.bMuted;
+  delete out.muted;
+  if (muted !== undefined) {
+    out.bMuted = muted;
+    out.muted = muted;
+  }
+  return Object.freeze(out);
+}
+
+function sanitizeLivePerfState(raw) {
+  const perf = sanitizePerfState(raw);
+  if (!perf || !Object.hasOwn(perf, "nOverlayLevel")) return perf;
+  const level = perf.nOverlayLevel;
+  if (Number.isInteger(level) && level >= 0 && level <= 4) return perf;
+  const out = {...perf};
+  delete out.nOverlayLevel;
+  return Object.freeze(out);
+}
+
 function validateDialogStartPath(raw) {
   if (raw === undefined || raw === null || raw === "") return "";
   if (typeof raw !== "string" || DIALOG_INVISIBLE.test(raw)) {
@@ -323,7 +350,8 @@ export function installServices({context, router, send, on, off, toasts, changed
           : Object.freeze([]);
       },
       get volume() { return typeof audioState?.volume === "number" ? audioState.volume : undefined; },
-      get muted() { return Boolean(audioState?.muted); },
+      get muted() { return audioState?.muted; },
+      get bMuted() { return audioState?.bMuted; },
       get audioState() { return audioState; },
     }),
     NotificationStore: bridge.api("NotificationStore", {
@@ -445,17 +473,20 @@ export function installServices({context, router, send, on, off, toasts, changed
       }
     }
     if ("perfState" in data) {
-      const nextPerf = sanitizePerfState(data.perfState);
+      const nextPerf = sanitizeLivePerfState(data.perfState);
       if (!sameSnapshot(perfState, nextPerf)) {
         perfState = nextPerf;
         stateChanged = true;
         if (perfState) perfEvents.emit(perfState);
       }
     }
-    if ("audioState" in data && !sameSnapshot(audioState, data.audioState)) {
-      audioState = data.audioState;
-      stateChanged = true;
-      if (audioState) audioEvents.emit(audioState);
+    if ("audioState" in data) {
+      const nextAudio = sanitizeAudioState(data.audioState);
+      if (!sameSnapshot(audioState, nextAudio)) {
+        audioState = nextAudio;
+        stateChanged = true;
+        audioEvents.emit(audioState);
+      }
     }
     if ("networkState" in data && !sameSnapshot(networkState, data.networkState)) {
       networkState = data.networkState;

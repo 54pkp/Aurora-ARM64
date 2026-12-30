@@ -103,6 +103,11 @@ pub struct State {
     /// Confirmed on this connection. A retained balance is not a fresh quote.
     pub quote_currency: Option<i32>,
     pub profiles: crate::read_cache::ReadCache<SteamId, ProfileInfo, 64>,
+    // Profile pages keep their original cache across transport reconnects.
+    // Animation is allowed only for metadata witnessed from this transport.
+    avatar_motion_identity: Option<(SteamId, u64)>,
+    avatar_motion_epoch_floor: u64,
+    avatar_motion_profiles: crate::read_cache::ReadCache<SteamId, (Option<String>, Option<String>), 64>,
     /// Loaded inventories by (account, app, context).
     pub inventories: crate::read_cache::ReadCache<(SteamId, AppId, u64), model::Inventory, 32>,
     /// Market prices by (app, market hash name).
@@ -245,7 +250,9 @@ pub struct State {
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
     // Ephemeral coverage of the exact admitted catalogue; cached Apps never grant it.
     store_os_coverage: Option<crate::StoreOsCoveragePublication>,
+    store_os_resume_retired:Option<crate::StoreOsResumeOffer>,
     pub friends: HashMap<SteamId, Relationship>,
+    friend_groups: crate::friend_groups::ReadState,
     // Cached/raw Friends cannot authorize scoped decisions.
     friend_request_epoch: Option<(SteamId, u64)>,
     friend_request_epoch_floor: u64,
@@ -738,6 +745,32 @@ impl State {
         pending
     }
 
+    fn retire_avatar_motion(&mut self) {
+        self.avatar_motion_identity = None;
+        self.avatar_motion_profiles.clear();
+    }
+
+    fn avatar_motion_current(&self) -> bool {
+        self.phase == Phase::LoggedIn && self.online() && self.account != "demo"
+            && self.steam_id != 0 && self.launch_epoch != 0
+            && self.avatar_motion_identity == Some((self.steam_id, self.launch_epoch))
+    }
+
+    /// Only the existing, exact subject's animation metadata, received on
+    /// this authenticated transport. No lookup or request is initiated.
+    pub fn current_profile_avatar_motion(&self, subject: SteamId) -> Option<(Option<&str>, Option<&str>)> {
+        if subject == 0 || !self.avatar_motion_current() {
+            return None;
+        }
+        let proof = self.avatar_motion_profiles.get(&subject)?;
+        let profile = self.profiles.get(&subject)?;
+        if profile.steam_id != subject
+            || profile.animated_avatar != proof.0 || profile.avatar_frame != proof.1 {
+            return None;
+        }
+        Some((proof.0.as_deref(), proof.1.as_deref()))
+    }
+
     fn retire_startup_movies(&mut self) {
         self.startup_movies_identity = None;
         if let Some(Ok(edit)) = self.profile_edit.as_mut() {
@@ -1049,11 +1082,15 @@ impl State {
         let Some(projected) = self.project_login_event(e) else { return; };
         let floor = self.connection_attempt_floor;
         let startup_floor = self.startup_movies_epoch_floor;
+        let friend_groups_floor = self.friend_groups.epoch_floor();
+        let avatar_motion_floor = self.avatar_motion_epoch_floor;
         let friend_request_floor = self.friend_request_epoch_floor;
         let notification_floor = self.notification_read_epoch_floor;
         let prior = self.connection_attempt;
         self.apply_projected(&projected);
         self.startup_movies_epoch_floor = self.startup_movies_epoch_floor.max(startup_floor);
+        self.friend_groups.preserve_floor(friend_groups_floor);
+        self.avatar_motion_epoch_floor = self.avatar_motion_epoch_floor.max(avatar_motion_floor);
         self.friend_request_epoch_floor = self.friend_request_epoch_floor.max(friend_request_floor);
         self.notification_read_epoch_floor = self.notification_read_epoch_floor.max(notification_floor);
         // Reducer resets use State::default(); never reset the attempt floor.
@@ -1084,6 +1121,8 @@ impl State {
             self.card_sets.clear();
             self.retire_store_recs();
             self.retire_startup_movies();
+            self.friend_groups.retire();
+            self.retire_avatar_motion();
             // Same-account login and loss of transport revoke the old Home
             // authority immediately. Online alone cannot rearm an old epoch.
             self.hub.retire_home_activity();
@@ -1244,6 +1283,14 @@ impl State {
                 }
             }
             Event::Profile(p) => {
+                // The sole production emitter is load_profile's captured
+                // transport LoginEvents::chat sink. Its read guard covers FIFO
+                // enqueue; replacing/dropping the transport closes that sink
+                // before the next LoggedIn/LaunchEpoch can be enqueued.
+                if self.avatar_motion_current() && p.steam_id != 0 {
+                    self.avatar_motion_profiles.insert(p.steam_id,
+                        (p.animated_avatar.clone(), p.avatar_frame.clone()));
+                }
                 self.profiles.insert(p.steam_id, p.clone());
             }
             Event::Inventory(inv) => {
@@ -1702,6 +1749,10 @@ impl State {
                 }
             }
             Event::FriendRequestRoster(_) => {} // scoped witness applied above
+            Event::FriendGroupsRead(receipt) => {
+                let live=self.online() && self.phase==Phase::LoggedIn && self.account!="demo";
+                self.friend_groups.receive(receipt,self.steam_id,self.launch_epoch,live,&self.friends);
+            }
             Event::Friends(list) => {
                 let next=list.iter().copied().collect();
                 if self.friends!=next {
@@ -1710,6 +1761,7 @@ impl State {
                     self.hub.invalidate_home_activity();
                 }
                 self.friends=next;
+                self.friend_groups.prune(&self.friends);
             }
             Event::Personas(list) => {
                 for p in list {
@@ -2110,6 +2162,12 @@ impl State {
                     self.retire_properties_quota();
                     self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
+                    self.friend_groups.retire();
+                    self.retire_avatar_motion();
+                    if *owner != 0 && self.account != "demo" && *epoch > self.avatar_motion_epoch_floor {
+                        self.avatar_motion_epoch_floor = *epoch;
+                        self.avatar_motion_identity = Some((*owner, *epoch));
+                    }
                     // A new actor transport invalidates only this read cache,
                     // even if the owner and app/language are unchanged.
                     self.retire_detail_news();
@@ -3093,7 +3151,12 @@ impl State {
                     && (old.generation!=p.generation || (old.status==Coverage::Complete && p.status!=Coverage::Complete))){
                     return;
                 }
-                self.store_os_coverage=Some(*p);
+                if p.resume.is_some_and(|offer|Some(offer)==self.store_os_resume_retired){return;}
+                let mut current=*p;
+                current.resume=current.resume.filter(|offer|p.status==Coverage::Incomplete
+                    && offer.matches_scope(p.owner,p.epoch,p.generation,p.turn)
+                    && offer.valid_at(std::time::Instant::now()));
+                self.store_os_coverage=Some(current);
             }
             _=>{}
         }
@@ -3114,6 +3177,23 @@ impl State {
         if let Some(c)=self.current_catalog_license.as_ref().filter(|c|c.owner==self.steam_id && c.epoch==self.launch_epoch){
             if c.turn==self.catalog_license_retired_turn{Coverage::Stale}else{Coverage::Loading}
         }else{Coverage::Unknown}
+    }
+
+    /// Only a fresh actor-issued offer belonging to this exact current
+    /// incomplete scope is visible. Local consumption cannot create success.
+    pub fn store_os_resume_offer(&self)->Option<crate::StoreOsResumeOffer>{
+        let p=self.store_os_coverage.filter(|p|self.store_os_scope_current(*p)
+            &&p.status==crate::StoreOsCoverage::Incomplete
+            &&self.current_catalog_license.as_ref().is_some_and(|license|license.apps.is_some()))?;
+        p.resume.filter(|offer|Some(*offer)!=self.store_os_resume_retired
+            &&offer.matches_scope(p.owner,p.epoch,p.generation,p.turn)
+            &&offer.valid_at(std::time::Instant::now()))
+    }
+    pub fn consume_store_os_resume_offer(&mut self,offer:crate::StoreOsResumeOffer)->bool{
+        if self.store_os_resume_offer()!=Some(offer){return false;}
+        self.store_os_resume_retired=Some(offer);
+        if let Some(p)=self.store_os_coverage.as_mut(){p.resume=None;}
+        true
     }
 
     /// Membership for this exact owner, authenticated epoch, and accepted
@@ -3144,6 +3224,16 @@ impl State {
     /// matches. Recheck the live personal owner, login and exact DLC selection.
     pub fn private_app_readback_current(&self, readback: &crate::PrivateAppReadback) -> bool {
         self.private_app_selection(readback.app_id()).is_some_and(|selection| readback.matches_selection(&selection))
+    }
+
+    /// Confirmed received category table for this authenticated transport,
+    /// intersected with current accepted friends. None means unknown; callers
+    /// must keep the ordinary friend list visible, not substitute empty.
+    pub fn friend_groups_snapshot(&self)->Option<&crate::FriendGroupsSnapshot> {
+        self.friend_groups.current(self.steam_id,self.launch_epoch,
+            self.online() && self.phase==Phase::LoggedIn && self.account!="demo")
+            .filter(|snapshot|snapshot.classified_members().iter().all(|id|
+                self.friends.get(id)==Some(&Relationship::Friend)))
     }
 
     /// Connected to Steam (not offline mode, not reconnecting).
@@ -4863,7 +4953,7 @@ mod group_tests {
         s.apply(&Event::Apps(vec![app(1,0),app(2,0)]));
         assert_eq!(s.store_os_coverage(),C::Unknown);
         let begin=|owner,epoch,turn|Event::CurrentCatalogLicense(crate::CurrentCatalogLicense{owner,epoch,turn,apps:None});
-        let report=|owner,epoch,generation,turn,status|Event::StoreOsCoverage(crate::StoreOsCoveragePublication{owner,epoch,generation,turn,status});
+        let report=|owner,epoch,generation,turn,status|Event::StoreOsCoverage(crate::StoreOsCoveragePublication{owner,epoch,generation,turn,status,resume:None});
         s.apply(&report(7,1,0,1,C::Complete));assert_eq!(s.store_os_coverage(),C::Unknown);
         s.apply(&begin(7,1,1));assert_eq!(s.store_os_coverage(),C::Loading);
         s.apply(&report(7,1,0,1,C::Incomplete));assert_eq!(s.store_os_coverage(),C::Incomplete);
@@ -4885,6 +4975,45 @@ mod group_tests {
         s.apply(&Event::Link(crate::Link::Online));
         s.apply(&Event::LaunchEpoch{owner:8,epoch:2});
         s.apply(&report(7,1,0,2,C::Complete));assert_eq!(s.store_os_coverage(),C::Unknown);
+    }
+
+    #[test]
+    fn w52_store_os_resume_offer_is_current_and_consumed_once(){
+        use crate::{StoreOsCoverage as C,StoreOsResumeOffer};
+        let mut s=State::default();
+        s.apply(&Event::LoggedIn{steam_id:7,account:"fixture".into()});
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&Event::LaunchEpoch{owner:7,epoch:1});
+        s.apply(&Event::Apps(vec![model::OwnedApp{app_id:1,kind:"game".into(),..Default::default()}]));
+        let begin=|turn|Event::CurrentCatalogLicense(crate::CurrentCatalogLicense{owner:7,epoch:1,turn,apps:None});
+        let licensed=|turn|Event::CurrentCatalogLicense(crate::CurrentCatalogLicense{owner:7,epoch:1,turn,
+            apps:Some(std::sync::Arc::new([1].into_iter().collect()))});
+        s.apply(&begin(1));s.apply(&licensed(1));
+        let offer=StoreOsResumeOffer{owner:7,epoch:1,generation:0,turn:1,serial:1,
+            expires:std::time::Instant::now()+std::time::Duration::from_secs(30)};
+        let report=|o:StoreOsResumeOffer,status|Event::StoreOsCoverage(crate::StoreOsCoveragePublication{
+            owner:7,epoch:1,generation:0,turn:o.turn,status,resume:Some(o)});
+        s.apply(&report(StoreOsResumeOffer{epoch:2,..offer},C::Incomplete));
+        assert!(s.store_os_resume_offer().is_none());
+        s.apply(&report(offer,C::Incomplete));
+        assert_eq!(s.store_os_resume_offer(),Some(offer));
+        assert!(!s.consume_store_os_resume_offer(StoreOsResumeOffer{serial:2,..offer}));
+        assert!(s.consume_store_os_resume_offer(offer));
+        assert!(!s.consume_store_os_resume_offer(offer));
+        s.apply(&report(offer,C::Incomplete));
+        assert!(s.store_os_resume_offer().is_none());
+        s.apply(&begin(2));
+        let fresh=StoreOsResumeOffer{turn:2,serial:2,..offer};
+        s.apply(&report(fresh,C::Incomplete));
+        assert!(s.store_os_resume_offer().is_none()); // no complete current catalog witness
+        s.apply(&licensed(2));
+        s.apply(&report(StoreOsResumeOffer{expires:std::time::Instant::now(),..fresh},C::Incomplete));
+        assert!(s.store_os_resume_offer().is_none());
+        s.apply(&report(fresh,C::Incomplete));
+        assert_eq!(s.store_os_resume_offer(),Some(fresh));
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert!(s.store_os_resume_offer().is_none());
+        assert!(!s.consume_store_os_resume_offer(fresh));
     }
 
     #[test]
@@ -6993,4 +7122,66 @@ mod w50_current_cloud_presentation_tests {
         s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         assert_eq!(s.header_cloud_presentation(), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_profile_avatar_motion_witness_retires_on_same_account_and_transport_loss() {
+    let mut state=State::default();
+    let profile=Event::Profile(ProfileInfo {
+        steam_id: 22, animated_avatar: Some("fixture-avatar".into()), avatar_frame: Some("fixture-frame".into()),
+        ..Default::default()
+    });
+    state.apply(&Event::LoggedIn{steam_id: 11,account:"fixture".into()});
+    state.apply(&Event::LaunchEpoch{owner:11,epoch:7});
+    state.apply(&Event::Link(crate::Link::Online));
+    state.apply(&profile);
+    assert!(state.profiles.get(&22).is_some());
+    assert_eq!(state.current_profile_avatar_motion(22),Some((Some("fixture-avatar"),Some("fixture-frame"))));
+    assert!(state.current_profile_avatar_motion(23).is_none());
+    state.apply(&Event::Link(crate::Link::Offline));
+    assert!(state.profiles.get(&22).is_none()); // retire_private_social clears the ordinary cache
+    assert!(state.avatar_motion_identity.is_none());
+    assert!(state.avatar_motion_profiles.is_empty());
+    assert!(state.current_profile_avatar_motion(22).is_none());
+
+    // A retired production transport cannot enqueue its old Profile event
+    // after Offline (the LoginEvents sink is closed before that Link event).
+    // With no new read, Online alone revives neither ordinary cache nor motion.
+    state.apply(&Event::Link(crate::Link::Online));
+    assert!(state.profiles.get(&22).is_none());
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&Event::Link(crate::Link::Offline));
+
+    // Deliberately bypass that actor gate with a raw reducer event. The
+    // legacy cache accepts it; its metadata must never become a motion proof.
+    state.apply(&profile);
+    assert!(state.profiles.get(&22).is_some());
+    assert!(state.avatar_motion_profiles.is_empty());
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&Event::Link(crate::Link::Online));
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&Event::LaunchEpoch{owner:11,epoch:7}); // retired/duplicate epoch
+    assert!(state.avatar_motion_identity.is_none());
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&Event::LoggedIn{steam_id:11,account:"fixture".into()});
+    state.apply(&profile); // no fresh epoch, even the same account
+    assert!(state.avatar_motion_profiles.is_empty());
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&Event::LaunchEpoch{owner:11,epoch:8});
+    assert_eq!(state.avatar_motion_identity,Some((11,8)));
+    assert!(state.avatar_motion_profiles.is_empty());
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    let fresh_profile=Event::Profile(ProfileInfo {
+        steam_id: 22, animated_avatar: Some("fresh-avatar".into()), avatar_frame: Some("fresh-frame".into()),
+        ..Default::default()
+    });
+    state.apply(&fresh_profile);
+    assert_eq!(state.current_profile_avatar_motion(22),Some((Some("fresh-avatar"),Some("fresh-frame"))));
+    assert!(state.current_profile_avatar_motion(23).is_none());
+    state.apply(&Event::LoggedIn{steam_id:33,account:"other".into()});
+    assert!(state.profiles.get(&22).is_none());
+    assert!(state.avatar_motion_identity.is_none());
+    assert!(state.avatar_motion_profiles.is_empty());
+    assert!(state.current_profile_avatar_motion(22).is_none());
 }

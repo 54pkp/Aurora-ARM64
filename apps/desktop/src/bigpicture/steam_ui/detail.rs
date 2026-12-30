@@ -120,6 +120,20 @@ impl DetailTab {
         }
     }
 
+    pub(in crate::bigpicture) fn reader_selection(self)->super::super::focus::reader::DetailSelection{
+        use super::super::focus::reader::DetailSelection as T;
+        match self {
+            Self::Activity=>T::Activity,
+            Self::YourStuff=>T::YourStuff,
+            Self::Community=>T::Community,
+            Self::GameInfo=>T::GameInfo,
+        }
+    }
+
+    pub(crate) fn official_label(self) -> String {
+        self.reader_selection().label()
+    }
+
     pub(crate) fn id(self) -> Id {
         match self {
             Self::Activity => Id::unique("bp-steam-detail-tab-activity"),
@@ -1194,6 +1208,7 @@ pub(crate) fn draw(
     top: f32,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
+    ui.ctx().data_mut(|d|d.remove::<PresentedDetailTab>(detail_tab_presented_key()));
     // A real scoped comments visit owns the whole detail body, not a fake
     // Home post or a drawer over actionable underlying rows.
     if let Some(height) = status_thread::page(bp, ui, f, top, model) {
@@ -1217,6 +1232,8 @@ pub(crate) fn draw(
     let steam_surface = bp.is_steam_skin();
     let steam_launcher = steam_surface && !bp.in_game();
     let standard_text_scale = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct == 100;
+    let auto_view = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale)
+        .is_some_and(|mode| mode.is_auto());
     let interface_high_contrast = super::chrome::launcher_detail_high_contrast(bp, ui, steam_surface);
     // The existing age-filtered store gallery is shown as store media only;
     // the account's typed UserNews stream belongs to the separate Activity tab.
@@ -1336,7 +1353,7 @@ pub(crate) fn draw(
     if social.is_none() || friend_overflow_scope(navigation, model.app_id).is_none() {
         revoke_friend_overflow(ui.ctx());
     }
-    let (height, mut action, auxiliary) = draw_inner_observed(
+    let (height, mut action, auxiliary, selected_label_painted) = draw_inner_observed(
         bp,
         ui,
         DetailDrawInput {
@@ -1365,6 +1382,7 @@ pub(crate) fn draw(
         achievement,
         notes.as_ref().map(|notes| (notes, notes_interact)),
         navigation,
+        auto_view,
     );
 
     // Revoke the primary row receipt if its final presentation no longer owns input.
@@ -1538,6 +1556,25 @@ pub(crate) fn draw(
             _ => {}
         }
     }
+    // Record the actual selected label only after all return-time checks.
+    // A genuine accepted input changes the host after this paint; it is a
+    // switching witness, deliberately not a newly painted selection.
+    if super::detail_body_paint::presented_detail_label(selected_label_painted,ui)
+        && detail_tab_public_surface(bp,f.app,ui.ctx())
+        && steam_launcher && !model.is_soundtrack && model.app_id!=0
+        && bp.page()==Page::Game(model.app_id) && bp.steam_detail_tab==model.active_tab
+        && !open_share && auxiliary.is_none()
+        && (action.is_none() || matches!(action,Some(GameDetailAction::SelectTab(_))))
+    {
+        let switching_to=match action {
+            Some(GameDetailAction::SelectTab(tab)) if tab!=model.active_tab=>Some(tab),
+            _=>None,
+        };
+        let proof=PresentedDetailTab{viewport:ui.ctx().viewport_id(),frame:ui.ctx().cumulative_frame_nr(),
+            pass:ui.ctx().cumulative_pass_nr(),visit:detail_tab_view_key(bp,f.app,model.app_id,DetailTab::Activity),
+            selected:model.active_tab,switching_to};
+        ui.ctx().data_mut(|d|d.insert_temp(detail_tab_presented_key(),proof));
+    }
     (height, action)
 }
 
@@ -1608,6 +1645,46 @@ fn detail_tab_view_key(bp: &BigPicture, app: &SteamApp, id: AppId, tab: DetailTa
     private_ui_id((state.steam_id, state.launch_epoch, app.qam_identity_epochs().0,
         std::mem::discriminant(&state.phase), app.demo, id, bp.page_since.to_bits(),
         bp.page_focus_epoch, tab, bp.in_game()))
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(in crate::bigpicture) struct PresentedDetailTab {
+    viewport:egui::ViewportId,
+    frame:u64,
+    pass:u64,
+    visit:Id,
+    pub(in crate::bigpicture) selected:DetailTab,
+    pub(in crate::bigpicture) switching_to:Option<DetailTab>,
+}
+impl PresentedDetailTab {
+    pub(in crate::bigpicture) fn visit(self)->Id {self.visit}
+    fn current(self,viewport:egui::ViewportId,frame:u64,pass:u64,visit:Id,selected:DetailTab)->bool{
+        self.viewport==viewport && self.frame==frame && self.pass==pass && self.visit==visit
+            && selected==self.switching_to.unwrap_or(self.selected)
+    }
+}
+
+fn detail_tab_presented_key()->Id{Id::new("w52-detail-tab-presented-root")}
+
+fn detail_tab_public_surface(bp:&BigPicture, app:&SteamApp,ctx:&egui::Context)->bool {
+    ctx.viewport_id()==egui::ViewportId::ROOT && !ctx.will_discard()
+        && super::super::handoff::focused(ctx)
+        && bp.active && bp.is_steam_skin() && !bp.in_game() && !app.demo && !app.exiting
+        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+        && !bp.reader_private_owner(ctx,app) && !app.overlay.is_visible()
+        && bp.focus_arbitrator.active_layer()==super::super::focus_arbitrator::ForegroundLayer::LauncherBase
+        && crate::offline_ui::session_owner(&app.state).is_some()
+        && app.state.launch_epoch!=0
+}
+
+pub(in crate::bigpicture) fn current_presented_tab(bp:&BigPicture,app:&SteamApp,
+    ctx:&egui::Context)->Option<PresentedDetailTab>{
+    if !detail_tab_public_surface(bp,app,ctx){return None;}
+    let Page::Game(id)=bp.page() else{return None;};
+    if id==0{return None;}
+    let proof=ctx.data(|d|d.get_temp::<PresentedDetailTab>(detail_tab_presented_key()))?;
+    proof.current(ctx.viewport_id(),ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr(),
+        detail_tab_view_key(bp,app,id,DetailTab::Activity),bp.steam_detail_tab).then_some(proof)
 }
 
 fn detail_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
@@ -2763,7 +2840,7 @@ fn draw_inner(
     input: DetailDrawInput<'_>,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
-    let (height, action, _) = draw_inner_observed(bp, ui, input, model, None, None, None, None, DetailNavView::default());
+    let (height, action, _, _) = draw_inner_observed(bp, ui, input, model, None, None, None, None, DetailNavView::default(), false);
     (height, action)
 }
 
@@ -2777,7 +2854,8 @@ fn draw_inner_observed(
     achievement: Option<AchievementView>,
     notes: Option<(&GameNotesSnapshot, bool)>,
     navigation: DetailNavView,
-) -> (f32, Option<GameDetailAction>, Option<DetailAuxiliary>) {
+    auto_view: bool,
+) -> (f32, Option<GameDetailAction>, Option<DetailAuxiliary>, bool) {
     // A disabled background still draws egui controls. Keep its logical opener
     // for Back, but never paint or consume the detail focus behind the Gear drawer.
     let gear_owns_input = bp.game_gear_menu.as_ref().is_some_and(|g| g.app_id == model.app_id);
@@ -2792,7 +2870,12 @@ fn draw_inner_observed(
         && primitives::rect_is_finite(view)
         && view.width() >= 760.0 * frame_scale.min(1.42)
         && view.height() >= 330.0 * frame_scale.min(1.42);
-    let s = detail_reference_scale(screen, view, frame_scale, ui.ctx().pixels_per_point(), standard_142);
+    let root = super::detail_body_paint::standard_auto_root_scale(
+        screen, view, ui.ctx().pixels_per_point(), standard_142, auto_view,
+        super::chrome::root_launcher_geometry_scale(ui.ctx()),
+    );
+    let s = root.unwrap_or_else(||
+        detail_reference_scale(screen, view, frame_scale, ui.ctx().pixels_per_point(), standard_142));
     let style = DetailPaintStyle::for_frame(ui, s, input.interface_high_contrast)
         .with_odin_rail(input.steam_launcher, model.is_soundtrack, view, input.interface_high_contrast);
     let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
@@ -2823,7 +2906,8 @@ fn draw_inner_observed(
     // Anchor to the reserved header, leaving the existing page scroll offset
     // in input.top. The fallback keeps the old overlay/accessibility geometry.
     let calibrated = standard_142 && style.native_rail;
-    let header_h = detail_action_header_height(ui.max_rect(), view, frame_scale, calibrated);
+    let header_h = super::detail_body_paint::reserved_root_top(screen, view, root)
+        .unwrap_or_else(|| detail_action_header_height(ui.max_rect(), view, frame_scale, calibrated));
     let show_stop_square =
         !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Running { .. });
     let layout = if calibrated {
@@ -3202,7 +3286,7 @@ fn draw_inner_observed(
         inhibit: action.is_some() || auxiliary.is_some() || gear_owns_input
             || input.lb || input.rb || input.start || bp.focus.last_dir.is_some(),
     });
-    if let Some(idx) = detail_tab_strip_scoped(
+    let (tab_intent,selected_label_painted)=detail_tab_strip_observed(
         ui,
         &mut bp.focus,
         tab_bar_rect,
@@ -3213,9 +3297,9 @@ fn draw_inner_observed(
         style,
         compat_addon,
         tab_admission,
-    ) && action.is_none()
-    {
-        action = Some(GameDetailAction::SelectTab(DetailTab::from_index(idx)));
+    );
+    if let Some(idx)=tab_intent && action.is_none() {
+        action=Some(GameDetailAction::SelectTab(DetailTab::from_index(idx)));
     }
     if let (Some(q), Some(first)) = (qa_detail.as_deref_mut(), qa_tab_start) {
         q.tabs(ui, first, tab_bar_rect);
@@ -3342,12 +3426,12 @@ fn draw_inner_observed(
     if gear_owns_input {
         bp.focus.current = opener;
         bp.focus.hide_ring();
-        (total_height, None, None)
+        (total_height, None, None, false)
     } else if auxiliary.is_some() && !gear_owns_input
         && (!matches!(auxiliary, Some(DetailAuxiliary::Navigate(_))) || action.is_none()) {
-        (total_height, None, auxiliary)
+        (total_height, None, auxiliary, false)
     } else {
-        (total_height, action, None)
+        (total_height, action, None, selected_label_painted)
     }
 }
 
@@ -3361,12 +3445,7 @@ fn detail_tab_items(
     let reference = native_rail && !model.is_soundtrack;
     DetailTab::ALL.map(|tab| {
         let label = if reference {
-            match tab {
-                DetailTab::Activity => i18n::steam_loc_or("#AppDetails_Tab_Activity", tab.label()),
-                DetailTab::YourStuff => i18n::steam_loc_or("#AppDetails_Tab_YourStuff", tab.label()),
-                DetailTab::Community => i18n::steam_loc_or("#AppDetails_Tab_Community", tab.label()),
-                DetailTab::GameInfo => i18n::steam_loc_or("#AppDetails_Tab_GameInfo", tab.label()),
-            }
+            tab.official_label()
         } else {
             tab.label().to_owned()
         };
@@ -3416,15 +3495,25 @@ fn detail_tab_strip(
     detail_tab_strip_scoped(ui, focus, strip, clip, tabs, active_idx, family, style, addon, None)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn detail_tab_strip_scoped(
     ui: &Ui, focus: &mut super::super::focus::Focus, strip: Rect, clip: Rect,
     tabs: &[SpTabItem<'_>; 4], active_idx: usize, family: GlyphFamily, style: DetailPaintStyle,
     addon: Option<SpTabAddon>, admission: Option<DetailTabAdmission>,
 ) -> Option<usize> {
+    detail_tab_strip_observed(ui,focus,strip,clip,tabs,active_idx,family,style,addon,admission).0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detail_tab_strip_observed(
+    ui: &Ui, focus: &mut super::super::focus::Focus, strip: Rect, clip: Rect,
+    tabs: &[SpTabItem<'_>; 4], active_idx: usize, family: GlyphFamily, style: DetailPaintStyle,
+    addon: Option<SpTabAddon>, admission: Option<DetailTabAdmission>,
+) -> (Option<usize>,bool) {
     use super::super::focus::Place;
     let mut activated = None;
-    super::tab_band_paint::paint_detail_tab_strip(
+    let selected_label_painted=super::tab_band_paint::paint_detail_tab_strip(
         ui.painter(),
         strip,
         clip.intersect(ui.clip_rect()),
@@ -3451,6 +3540,11 @@ fn detail_tab_strip_scoped(
             };
             if accepted { activated = Some(i); }
             if let Some(response) = hit.response {
+                if clipped.contains_rect(hit_rect) && ui.is_visible()
+                    && ui.opacity()>=0.99 && ui.is_enabled() {
+                    response.widget_info(||egui::WidgetInfo::selected(
+                        egui::WidgetType::Button,true,i==active_idx,tabs[i].label));
+                }
                 response.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
             if hit.focused {
@@ -3459,7 +3553,7 @@ fn detail_tab_strip_scoped(
             super::tab_band_paint::TabState { focused: hit.focused, glow: hit.glow }
         },
     );
-    activated
+    (activated,selected_label_painted)
 }
 
 // ---------- Hero & Action Row Painting Helpers ----------
@@ -8177,7 +8271,7 @@ mod tests {
                     assert_eq!((fresh, rb), (press, switch));
                     bp.recording_fresh_a = fresh;
                     bp.focus.begin(ui, None, fresh);
-                    let (height, action, _) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
+                    let (height, action, _, _) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
                         view, top: view.top() - scroll, scale, lb: false, rb, start: false,
                         glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                         interface_high_contrast: Some(false), steam_launcher: true,
@@ -8185,7 +8279,7 @@ mod tests {
                         share: (active == tab).then_some(&mut share), family: None,
                         primary_scope: None, secondary_scope: None,
                     }, &model, None, None, None, None,
-                        DetailNavView { scope: Some(nav), interactive: true, ..Default::default() });
+                        DetailNavView { scope: Some(nav), interactive: true, ..Default::default() }, false);
                     assert!(bp.status_intent.is_none() && !share);
                     if active == tab {
                         let (rect, Place::Page) = bp.focus.focused().expect("real review row") else {
@@ -8248,6 +8342,44 @@ mod tests {
                 assert!(gesture.observe(6, Some(original), false, true, false, true, true, true));
             }
         }
+    }
+
+    #[test]
+    fn w52_detail_auto_root_real_frame_uses_142_for_action_hits_not_raw_138() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let view=Rect::from_min_max(pos2(0.0,56.8),pos2(1920.0,1021.0));
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut bp=BigPicture::default();
+        let model=sample_game_model(DetailTab::Activity);
+        let id=detail_gear_id(model.app_id);
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            super::super::chrome::publish_root_launcher_geometry(ui.ctx(),screen,
+                Some(ViewScalePreference::Auto{restore:1.3}),1.38);
+            ui.set_clip_rect(screen);
+            bp.focus.current=Some(id);
+            bp.focus.begin(ui,None,false);
+            let (_,action,_,_)=draw_inner_observed(&mut bp,ui,DetailDrawInput{
+                view,top:view.top(),scale:1.38,lb:false,rb:false,start:false,
+                glyph_family:GlyphFamily::SteamDeck,logo_anchor:None,
+                interface_high_contrast:Some(false),steam_launcher:true,
+                standard_text_scale:true,steam_art:None,store_shots:Vec::new(),social:None,
+                share:None,family:None,primary_scope:None,secondary_scope:None,
+            },&model,None,None,None,None,DetailNavView::default(),true);
+            assert!(action.is_none());
+            let expected=detail_hero_layout_golden(view,view.top(),56.8,false,false,1.42)
+                .icon_btn_rects[1].unwrap();
+            let actual=ui.ctx().read_response(id).expect("real gear target").interact_rect;
+            assert!((actual.width()-68.16).abs()<0.5 && (actual.height()-68.16).abs()<0.5);
+            assert!((actual.center()-expected.center()).length()<0.5);
+            assert!(actual.contains(expected.center()));
+            assert!(!actual.contains(actual.right_center()+vec2(1.0,0.0)));
+        });
+        out.textures_delta.clear();
+        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            assert!(super::super::chrome::root_launcher_geometry_scale(ui.ctx()).is_none());
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -11527,13 +11659,13 @@ mod tests {
                 let retired_play_focus = bp.focus.current == Some(play);
                 let evidence = FamilyDetail { source: "Family fixture".into(), occupancy: "Synthetic report".into(),
                     remedy, needs_family: true, review_available: available };
-                let (_, action, auxiliary) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
+                let (_, action, auxiliary, _) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
                     view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
                     steam_art: None, store_shots: Vec::new(), social: None, share: None, family: Some(&evidence), primary_scope: None,
                     secondary_scope: Some(Id::new(("w10-family-secondary", model.app_id))),
-                }, &model, None, None, None, None, DetailNavView::default());
+                }, &model, None, None, None, None, DetailNavView::default(), false);
                 result = (action, auxiliary);
                 let blocked = remedy == Some(FamilyRemedy::NoAction)
                     || (remedy == Some(FamilyRemedy::ReviewCopies) && !available);
@@ -12182,6 +12314,56 @@ mod tests {
     }
 
     #[test]
+    fn w52_detail_shoulder_intent_preserves_main_focus_and_old_painted_selection(){
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let view=Rect::from_min_max(pos2(0.0,72.0),pos2(1920.0,1008.0));
+        for tab in DetailTab::ALL{
+            for delta in [-1,1] {
+                let ctx=egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut bp=BigPicture::default();
+                let mut model=sample_game_model(tab);
+                model.friends_playing.clear();
+                model.activities.clear();
+                let play=detail_play_id(model.app_id);
+                bp.focus.current=Some(play);
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui,None,false);
+                    let (_,action,_,painted)=draw_inner_observed(&mut bp,ui,DetailDrawInput{
+                        view,top:view.top(),scale:1.42,lb:delta<0,rb:delta>0,start:false,
+                        glyph_family:GlyphFamily::SteamDeck,logo_anchor:None,interface_high_contrast:Some(false),
+                        steam_launcher:true,standard_text_scale:true,steam_art:None,store_shots:Vec::new(),
+                        social:None,share:None,family:None,primary_scope:None,secondary_scope:None,
+                    },&model,None,None,None,None,DetailNavView::default(),false);
+                    assert_eq!(action,Some(GameDetailAction::SelectTab(tab.step(delta))));
+                    assert!(painted,"old selected label, not the requested target, has actually painted");
+                    assert_eq!(model.active_tab,tab);
+                    assert_eq!(bp.focus.current,Some(play));
+                });
+                out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w52_detail_presented_stamp_rejects_same_frame_old_tab_and_old_visit(){
+        let scope=Id::new("synthetic-detail-visit");
+        let proof=PresentedDetailTab{viewport:egui::ViewportId::ROOT,frame:10,pass:20,visit:scope,
+            selected:DetailTab::Activity,switching_to:None};
+        assert!(proof.current(egui::ViewportId::ROOT,10,20,scope,DetailTab::Activity));
+        assert!(!proof.current(egui::ViewportId::ROOT,10,21,scope,DetailTab::Activity));
+        assert!(!proof.current(egui::ViewportId::ROOT,11,20,scope,DetailTab::Activity));
+        assert!(!proof.current(egui::ViewportId::ROOT,10,20,scope,DetailTab::Community));
+        assert!(!proof.current(egui::ViewportId::ROOT,10,20,Id::new("new-owner-visit"),DetailTab::Activity));
+        let switching=PresentedDetailTab{switching_to:Some(DetailTab::Community),..proof};
+        assert!(switching.current(egui::ViewportId::ROOT,10,20,scope,DetailTab::Community));
+        assert!(switching.switching_to.is_some(),"transition is never a new selected paint");
+        let next=PresentedDetailTab{selected:DetailTab::Community,switching_to:None,frame:11,pass:21,..proof};
+        assert!(next.current(egui::ViewportId::ROOT,11,21,scope,DetailTab::Community));
+    }
+
+    #[test]
     fn w51_active_detail_tab_contact_does_not_follow_a_new_game_or_relayout() {
         use super::super::super::focus::Focus;
         let ctx = egui::Context::default();
@@ -12203,9 +12385,11 @@ mod tests {
                     focus.begin(ui, None, false);
                     let strip = Rect::from_min_size(pos2(60.0, 280.0 + offset), vec2(960.0, 64.0 * scale));
                     let style = DetailPaintStyle::for_frame(ui, scale, Some(false));
-                    result.0 = detail_tab_strip_scoped(ui, &mut focus, strip, screen, &tabs,
-                        0, GlyphFamily::Keyboard, style, None,
-                        Some(DetailTabAdmission { scope: Some(scope), fresh_a: false, inhibit }));
+                    let (intent,painted)=detail_tab_strip_observed(ui,&mut focus,strip,screen,&tabs,
+                        0,GlyphFamily::Keyboard,style,None,
+                        Some(DetailTabAdmission{scope:Some(scope),fresh_a:false,inhibit}));
+                    assert!(painted,"the old actual selected tab remains painted even when a different pointer intent is accepted");
+                    result.0=intent;
                     result.1 = ui.ctx().read_response(DetailTab::Community.id()).unwrap().interact_rect;
                     focus.end(&[DetailTab::Activity.id()], DetailTab::Activity.id());
                 });
@@ -12928,7 +13112,7 @@ mod tests {
                     assert_eq!(fresh, press);
                     bp.recording_fresh_a = fresh;
                     bp.focus.begin(ui, dir, fresh);
-                    let (height, action, auxiliary) = draw_inner_observed(bp, ui, DetailDrawInput {
+                    let (height, action, auxiliary, _) = draw_inner_observed(bp, ui, DetailDrawInput {
                         view, top: view.top() - scroll, scale: 1.76, lb: false, rb: false, start: false,
                         glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                         interface_high_contrast: Some(false), steam_launcher: true,
@@ -12938,7 +13122,7 @@ mod tests {
                         primary_scope: None, secondary_scope: None,
                     }, &model, None, None, None, None, DetailNavView {
                         scope, tab_scope: Some(Id::new(navigation)), interactive: true, ..Default::default()
-                    });
+                    }, false);
                     assert!(action.is_none() && auxiliary.is_none(), "movement or composing is not a news action");
                     assert_eq!(bp.focus.exists(composer), scope.is_some(), "only a scoped status field takes focus");
                     if bp.focus.current == Some(composer) && scope.is_some() {

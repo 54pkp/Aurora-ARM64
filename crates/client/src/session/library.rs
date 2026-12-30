@@ -2,7 +2,7 @@
 //! StoreBrowse HTTPS path is not a route for private owned-library AppIDs.
 use model::{AppId, OwnedApp, SteamId};
 use net::Connection;
-use crate::{StoreOsCoverage, StoreOsCoveragePublication};
+use crate::{StoreOsCoverage, StoreOsCoveragePublication, StoreOsResumeOffer};
 use proto::{CMsgProtoBufHeader, CStoreBrowseGetItemsRequest, CStoreBrowseGetItemsResponse, StoreBrowseItemDataRequest, StoreItemId};
 use std::{
     collections::{HashMap, HashSet},
@@ -31,7 +31,7 @@ pub(super) struct StoreOsScope {
 
 impl StoreOsScope {
     pub(super) fn publication(self,status:StoreOsCoverage)->StoreOsCoveragePublication {
-        StoreOsCoveragePublication{owner:self.owner,epoch:self.epoch,generation:self.generation,turn:self.turn,status}
+        StoreOsCoveragePublication{owner:self.owner,epoch:self.epoch,generation:self.generation,turn:self.turn,status,resume:None}
     }
     fn owns(self, conn: &Connection) -> bool {
         self.owner != 0 && self.turn != 0 && conn.is_logged_on()
@@ -42,12 +42,17 @@ impl StoreOsScope {
 pub(super) struct StoreOsUpdate {
     pub view: Option<Vec<OwnedApp>>,
     pub coverage: StoreOsCoverage,
+    pub resume:Option<StoreOsResumeOffer>,
 }
 
 pub(super) struct StoreOsReceipt {
     scope: StoreOsScope,
+    leg:u8,
     rows: HashMap<AppId, u8>,
     finished: bool,
+    // Only an exhausted automatic transient attempt may return this exact
+    // still-lawful suffix. It never carries a new catalog.
+    remainder:Option<SweepWork>,
 }
 
 /// The separate, ephemeral view cannot become a PICS checkpoint or offline
@@ -61,6 +66,9 @@ pub(super) struct StoreOsLane {
     order: Vec<AppId>,
     rows: HashMap<AppId, u8>,
     projected: bool,
+    leg:u8,
+    offer:Option<(StoreOsResumeOffer,SweepWork)>,
+    serial:u64,
 }
 
 impl Drop for StoreOsLane {
@@ -83,14 +91,17 @@ impl StoreOsLane {
         let ids = candidate_ids(apps, priority);
         self.order = apps.iter().map(|a| a.app_id).collect();
         self.requested = Some(scope);
+        self.leg=0;
+        self.offer=None;
         // A complete current PICS list with no unknown game is a real
         // terminal result, including a truly empty library or all category 1.
         if ids.is_empty() {
             return Some(coverage(apps.iter(), &self.rows, true));
         }
         self.pending = Some(scope);
+        let work=SweepWork::initial(ids,Instant::now());
         self.task = Some(tokio::spawn(async move {
-            resolve(&conn, scope, &ids, tx).await;
+            resolve(&conn, scope, 0, work, tx).await;
         }));
         Some(StoreOsCoverage::Loading)
     }
@@ -104,7 +115,7 @@ impl StoreOsLane {
         &mut self, live: StoreOsScope, receipt: StoreOsReceipt,
         apps: &HashMap<AppId, OwnedApp>,
     ) -> Option<StoreOsUpdate> {
-        if self.pending != Some(live) || receipt.scope != live {
+        if self.pending != Some(live) || receipt.scope != live || receipt.leg!=self.leg {
             return None;
         }
         if receipt.finished {
@@ -132,7 +143,52 @@ impl StoreOsLane {
         }
         let view=if changed {projection(&self.order,apps,&self.rows)}else{None};
         self.projected |= view.is_some();
-        Some(StoreOsUpdate {view,coverage:coverage(apps.values(),&self.rows,receipt.finished)})
+        let coverage=coverage(apps.values(),&self.rows,receipt.finished);
+        // Terminal-only one-use offer. A manual leg never offers another.
+        let resume=if receipt.finished&&self.leg==0&&coverage==StoreOsCoverage::Incomplete {
+            receipt.remainder.and_then(|work|self.offer_remainder(live,apps,work,Instant::now()))
+        }else{None};
+        Some(StoreOsUpdate {view,coverage,resume})
+    }
+
+    fn offer_remainder(&mut self,scope:StoreOsScope,apps:&HashMap<AppId,OwnedApp>,mut work:SweepWork,now:Instant)->Option<StoreOsResumeOffer>{
+        if self.requested!=Some(scope)||self.pending.is_some()||self.leg!=0||self.offer.is_some(){return None;}
+        // Same exact accepted catalogue only; remove independently verified
+        // entries rather than re-requesting them. Any missing/non-game ID
+        // is a changed catalog, not permission to look up a new target.
+        if work.ids.iter().any(|id| *id==0 || !apps.get(id).is_some_and(|a|a.kind=="game")){return None;}
+        work.ids.retain(|id| apps.get(id).is_some_and(|a|a.steamos_compat==0)&&!self.rows.contains_key(id));
+        work.trim_remaining(now)?;
+        let serial=self.serial.checked_add(1)?;
+        let offer=StoreOsResumeOffer{owner:scope.owner,epoch:scope.epoch,generation:scope.generation,turn:scope.turn,
+            serial,expires:(work.deadline-MIN_GAP).into_std()};
+        self.serial=serial;
+        self.offer=Some((offer,work));
+        Some(offer)
+    }
+
+    fn take_resume(&mut self,scope:StoreOsScope,offer:StoreOsResumeOffer,apps:&HashMap<AppId,OwnedApp>,now:Instant)->Option<SweepWork>{
+        if self.requested!=Some(scope)||self.pending.is_some()||self.leg!=0
+            ||!offer.matches_scope(scope.owner,scope.epoch,scope.generation,scope.turn)
+            ||self.offer.as_ref().is_none_or(|(expected,_)|*expected!=offer){return None;}
+        let (_,mut work)=self.offer.take()?;
+        // Consume even if a matching late attempt has lost its time or proof.
+        if !offer.valid_at(now.into_std())
+            ||work.ids.iter().any(|id| *id==0||!apps.get(id).is_some_and(|a|a.kind=="game")){return None;}
+        work.ids.retain(|id|apps.get(id).is_some_and(|a|a.steamos_compat==0)&&!self.rows.contains_key(id));
+        work.trim_remaining(now)?;
+        work.next=now+MIN_GAP;
+        self.leg=1;
+        self.pending=Some(scope);
+        Some(work)
+    }
+
+    pub(super) fn resume(&mut self,scope:StoreOsScope,offer:StoreOsResumeOffer,conn:Connection,
+        apps:&HashMap<AppId,OwnedApp>,tx:mpsc::UnboundedSender<StoreOsReceipt>)->Option<StoreOsCoverage>{
+        if !scope.owns(&conn){return None;}
+        let work=self.take_resume(scope,offer,apps,Instant::now())?;
+        self.task=Some(tokio::spawn(async move {resolve(&conn,scope,1,work,tx).await;}));
+        Some(StoreOsCoverage::Loading)
     }
 
     pub(super) fn retire_exact(&mut self,scope:StoreOsScope,apps:&HashMap<AppId,OwnedApp>)->Option<Vec<OwnedApp>>{
@@ -149,6 +205,8 @@ impl StoreOsLane {
         }
         self.pending = None;
         self.requested = None;
+        self.offer=None;
+        self.leg=0;
         self.rows.clear();
         let order = std::mem::take(&mut self.order);
         std::mem::take(&mut self.projected).then(|| {
@@ -263,12 +321,23 @@ fn next_batch_at(now: Instant, deadline: Instant) -> Option<Instant> {
 /// 64/16k bounds. A transient error or a successful empty reply may re-enter
 /// the identical batch after a bounded backoff; never retry an auth/protocol
 /// denial, and never issue a different lookup.
-#[derive(Default)]
-struct RetryBudget { used: usize, attempted:usize }
+#[derive(Clone,Copy)]
+struct RetryBudget { used: usize, attempted:usize, requests:usize, max_requests:usize }
+impl Default for RetryBudget {
+    fn default()->Self{
+        // This is the original global maximum number of full-batch requests
+        // plus its two bounded retries, not a fresh per-manual budget.
+        Self{used:0,attempted:0,requests:0,max_requests:MAX_SWEEP.div_ceil(MAX_BATCH)+RETRY_DELAYS.len()}
+    }
+}
 impl RetryBudget {
+    fn remaining(&self)->usize{
+        MAX_SWEEP.saturating_sub(self.attempted)
+            .min(self.max_requests.saturating_sub(self.requests).saturating_mul(MAX_BATCH))
+    }
     fn take_batch(&mut self,len:usize)->bool{
-        if len==0 || len>MAX_BATCH || self.attempted.saturating_add(len)>MAX_SWEEP{return false;}
-        self.attempted+=len;true
+        if len==0 || len>MAX_BATCH || len>self.remaining(){return false;}
+        self.attempted+=len;self.requests+=1;true
     }
     fn next(&mut self, now:Instant, deadline:Instant)->Option<Instant>{
         let delay=*RETRY_DELAYS.get(self.used)?;
@@ -282,15 +351,41 @@ fn temporary(err:&net::Error)->bool{
     matches!(err.classify(),net::ErrorClass::Timeout|net::ErrorClass::ServiceTransient)
 }
 
+struct SweepWork {ids:Vec<AppId>,retry:RetryBudget,next:Instant,deadline:Instant}
+impl SweepWork {
+    fn initial(ids:Vec<AppId>,now:Instant)->Self{
+        let retry=RetryBudget::default();
+        Self{ids,retry,next:now,deadline:now+SWEEP_BUDGET}
+    }
+    fn trim_remaining(&mut self,now:Instant)->Option<()>{
+        if now+MIN_GAP>=self.deadline{return None;}
+        self.ids.truncate(self.retry.remaining());
+        (!self.ids.is_empty()).then_some(())
+    }
+}
+// A successful but omitted/duplicate/denied/mismatched item is not a new
+// entitlement. The old auto sweep still parses exact valid rows; such an
+// observation permanently disables a later explicit continuation. On the
+// explicit leg any such worsening is terminal, retaining older proofs.
+fn reply_allows_resume(ids:&[AppId],reply:&CStoreBrowseGetItemsResponse)->bool {
+    if ids.len()>MAX_BATCH||reply.store_items.len()!=ids.len(){return false;}
+    let expected:HashSet<_>=ids.iter().copied().collect();
+    let mut seen=HashSet::new();
+    reply.store_items.iter().all(|item|
+        item.id.is_some_and(|id|id!=0&&item.appid==Some(id)&&expected.contains(&id)&&seen.insert(id))
+        &&item.item_type==Some(0)&&item.success==Some(1)
+        &&item.unvailable_for_country_restriction!=Some(true))
+}
+
 async fn resolve(
-    conn: &Connection, scope: StoreOsScope, ids: &[AppId],
+    conn: &Connection, scope: StoreOsScope, leg:u8, work:SweepWork,
     tx: mpsc::UnboundedSender<StoreOsReceipt>,
 ) {
+    let SweepWork{ids,mut retry,mut next,deadline}=work;
     let mut updates= SweepUpdates::default();
-    let mut retry=RetryBudget::default();
-    let mut next=Instant::now();
-    let deadline=next+SWEEP_BUDGET;
-    'sweep: for chunk in ids.chunks(MAX_BATCH) {
+    let mut clean=true;
+    let mut transient_from=None;
+    'sweep: for (index,chunk) in ids.chunks(MAX_BATCH).enumerate() {
         loop {
             if next>Instant::now(){tokio::time::sleep_until(next).await;}
             if tx.is_closed() || !scope.owns(conn) || Instant::now()>=deadline{break 'sweep;}
@@ -302,8 +397,14 @@ async fn resolve(
                 net::emsg::SERVICE_METHOD_CALL_FROM_CLIENT,header,&ask)).await;
             let packet=match response {
                 Ok(Ok(packet))=>packet,
-                Err(_) => { if let Some(at)=retry.next(Instant::now(),deadline){next=at;continue;}break 'sweep; }
-                Ok(Err(err)) if temporary(&err) => {if let Some(at)=retry.next(Instant::now(),deadline){next=at;continue;}break 'sweep;}
+                Err(_) => {
+                    if let Some(at)=retry.next(Instant::now(),deadline){next=at;continue;}
+                    transient_from=Some(index*MAX_BATCH);break 'sweep;
+                }
+                Ok(Err(err)) if temporary(&err) => {
+                    if let Some(at)=retry.next(Instant::now(),deadline){next=at;continue;}
+                    transient_from=Some(index*MAX_BATCH);break 'sweep;
+                }
                 Ok(Err(_))=>break 'sweep,
             };
             if !scope.owns(conn) || packet.emsg!=net::emsg::SERVICE_METHOD_RESPONSE
@@ -311,7 +412,10 @@ async fn resolve(
                 || packet.header.steamid.is_some_and(|owner|owner!=0 && owner!=scope.owner){break 'sweep;}
             let reply=match packet.check().and_then(|p|p.body::<CStoreBrowseGetItemsResponse>()){
                 Ok(reply)=>reply,
-                Err(err) if temporary(&err)=>{if let Some(at)=retry.next(Instant::now(),deadline){next=at;continue;}break 'sweep;}
+                Err(err) if temporary(&err)=>{
+                    if let Some(at)=retry.next(Instant::now(),deadline){next=at;continue;}
+                    transient_from=Some(index*MAX_BATCH);break 'sweep;
+                }
                 Err(_)=>break 'sweep,
             };
             // Only a structurally successful empty response can retry;
@@ -319,15 +423,29 @@ async fn resolve(
             if reply.store_items.is_empty(){
                 if let Some(at)=retry.next(Instant::now(),deadline){next=at;continue;}
             }
+            if !reply_allows_resume(chunk,&reply){
+                clean=false;
+                if leg!=0{break 'sweep;}
+            }
             let rows=parse(chunk,reply);
             if let Some(rows)=updates.record(rows,Instant::now()){
-                if !scope.owns(conn) || tx.send(StoreOsReceipt{scope,rows,finished:false}).is_err(){return;}
+                if !scope.owns(conn) || tx.send(StoreOsReceipt{scope,leg,rows,finished:false,remainder:None}).is_err(){return;}
             }
             let Some(slot)=next_batch_at(Instant::now(),deadline)else{break 'sweep;};
             next=slot;break;
         }
     }
-    if scope.owns(conn){let _=tx.send(StoreOsReceipt{scope,rows:updates.pending,finished:true});}
+    if scope.owns(conn){
+        let remainder=if clean&&leg==0{
+            transient_from.and_then(|index|{
+                let now=Instant::now();
+                let mut remaining=SweepWork{ids:ids[index..].to_vec(),retry,next:now+MIN_GAP,deadline};
+                remaining.trim_remaining(now)?;
+                Some(remaining)
+            })
+        }else{None};
+        let _=tx.send(StoreOsReceipt{scope,leg,rows:updates.pending,finished:true,remainder});
+    }
 }
 
 fn projection(
@@ -425,7 +543,7 @@ mod tests {
         lane.requested = Some(current);
         lane.order = vec![9];
         assert!(lane.task.is_none() && lane.rows.is_empty() && !lane.projected);
-        let receipt = |scope| StoreOsReceipt { scope, rows: HashMap::from([(9, 2)]), finished: true };
+        let receipt = |scope| StoreOsReceipt { scope, rows: HashMap::from([(9, 2)]), finished: true,leg:0,remainder:None};
         for stale in [
             StoreOsScope { owner: 1, ..current }, StoreOsScope { generation: 1, ..current },
             StoreOsScope { epoch: 9, ..current }, StoreOsScope { turn: 19, ..current },
@@ -459,7 +577,7 @@ mod tests {
         lane.requested = Some(live);
         lane.order = order;
         assert!(lane.task.is_none() && lane.rows.is_empty() && !lane.projected);
-        let delta = |scope, rows, finished| StoreOsReceipt { scope, rows, finished };
+        let delta = |scope, rows, finished| StoreOsReceipt { scope, rows, finished,leg:0,remainder:None };
         let values = |view: Vec<OwnedApp>| view.into_iter().map(|a| a.steamos_compat).collect::<Vec<_>>();
         let first = lane.accept(live, delta(live, HashMap::from([(8, 2), (2, 1)]), false), &apps).unwrap();
         assert_eq!(values(first), [2, 2, 0, 0, 0]); // not just this batch's apps
@@ -472,6 +590,78 @@ mod tests {
         assert_eq!(values(lane.retire(&apps).unwrap()), [0, 2, 0, 0, 0]);
         assert!(lane.rows.is_empty());
         assert!(lane.requested.is_none());
+    }
+
+    #[test]
+    fn w52_store_os_manual_resume_preserves_deadline_budget_projection_and_one_use() {
+        let live=scope();let now=Instant::now();
+        let apps:HashMap<_,_>=(1..=66).map(|id|(id,game(id,0))).collect();
+        let mut lane=StoreOsLane::default();
+        lane.pending=Some(live);lane.requested=Some(live);lane.order=(1..=66).collect();
+        // Exact first batch is already accepted; only the second batch fails.
+        let first=lane.accept_update(live,StoreOsReceipt{scope:live,leg:0,
+            rows:(1..=64).map(|id|(id,if id==1{2}else{1})).collect(),finished:false,remainder:None},&apps).unwrap();
+        assert_eq!(first.coverage,StoreOsCoverage::Loading);
+        let mut work=SweepWork::initial((1..=66).collect(),now);
+        assert!(work.retry.take_batch(64));
+        for _ in 0..3{assert!(work.retry.take_batch(2));}
+        assert!(work.retry.next(now,work.deadline).is_some());
+        assert!(work.retry.next(now,work.deadline).is_some());
+        assert!(work.retry.next(now,work.deadline).is_none());
+        work.ids=vec![65,66];
+        let original_end=work.deadline;
+        let terminal=lane.accept_update(live,StoreOsReceipt{scope:live,leg:0,rows:HashMap::new(),finished:true,remainder:Some(work)},&apps).unwrap();
+        assert_eq!(terminal.coverage,StoreOsCoverage::Incomplete);
+        let offer=terminal.resume.expect("legal remaining work");
+        assert!(lane.pending.is_none());
+        for stale in [StoreOsScope{owner:8,..live},StoreOsScope{generation:3,..live},StoreOsScope{epoch:9,..live},StoreOsScope{turn:21,..live}]{
+            assert!(lane.take_resume(stale,offer,&apps,now).is_none());
+        }
+        let mut forged=offer;forged.serial+=1;
+        assert!(lane.take_resume(live,forged,&apps,now).is_none());
+        let resume=lane.take_resume(live,offer,&apps,now).unwrap();
+        assert_eq!(resume.ids,[65,66]);
+        assert_eq!(resume.deadline,original_end);
+        assert_eq!((resume.retry.attempted,resume.retry.used,resume.retry.requests),(70,2,4));
+        assert!(resume.next>=now+MIN_GAP);
+        assert!(lane.take_resume(live,offer,&apps,now).is_none());
+        assert!(lane.accept_update(live,StoreOsReceipt{scope:live,leg:0,rows:HashMap::new(),finished:true,remainder:None},&apps).is_none());
+        // Manual terminal completes only its verified remaining verdicts.
+        let result=lane.accept_update(live,StoreOsReceipt{scope:live,leg:1,rows:HashMap::from([(65,1),(66,2)]),finished:true,remainder:None},&apps).unwrap();
+        assert_eq!(result.coverage,StoreOsCoverage::Complete);
+        assert_eq!(result.resume,None);
+        let view=result.view.unwrap();
+        assert_eq!(view.len(),66);
+        assert_eq!((view[0].steamos_compat,view[64].steamos_compat,view[65].steamos_compat),(2,1,2));
+        assert!(lane.take_resume(live,offer,&apps,now).is_none());
+    }
+
+    #[test]
+    fn w52_store_os_manual_resume_denials_expiry_and_exhausted_budget_are_terminal() {
+        let live=scope();let now=Instant::now();
+        let apps=HashMap::from([(1,game(1,0)),(2,game(2,0))]);
+        let setup=||{
+            let mut lane=StoreOsLane::default();lane.requested=Some(live);lane.order=vec![1,2];lane
+        };
+        let mut lane=setup();
+        let mut exhausted=SweepWork::initial(vec![1,2],now);
+        exhausted.retry.attempted=MAX_SWEEP;
+        assert!(lane.offer_remainder(live,&apps,exhausted,now).is_none());
+        assert!(lane.offer_remainder(live,&apps,SweepWork::initial(vec![999],now),now).is_none());
+        let mut lane=setup();
+        let offer=lane.offer_remainder(live,&apps,SweepWork::initial(vec![1,2],now),now).unwrap();
+        assert!(lane.take_resume(live,offer,&apps,now+SWEEP_BUDGET).is_none());
+        assert!(lane.take_resume(live,offer,&apps,now).is_none()); // expired offer consumed
+        let mut lane=setup();
+        let offer=lane.offer_remainder(live,&apps,SweepWork::initial(vec![1,2],now),now).unwrap();
+        lane.retire_exact(live,&apps);
+        assert!(lane.take_resume(live,offer,&apps,now).is_none());
+        let ids=[1,2];
+        let mut refused=row(2,Some(2));refused.success=Some(15);
+        assert!(!reply_allows_resume(&ids,&CStoreBrowseGetItemsResponse{store_items:vec![row(1,Some(1)),refused]}));
+        assert!(!reply_allows_resume(&ids,&CStoreBrowseGetItemsResponse{store_items:vec![row(1,Some(1)),row(1,Some(2))]}));
+        assert!(!reply_allows_resume(&ids,&CStoreBrowseGetItemsResponse{store_items:vec![row(1,Some(1))]}));
+        assert!(reply_allows_resume(&ids,&CStoreBrowseGetItemsResponse{store_items:vec![row(1,Some(1)),row(2,None)]}));
     }
 
     #[test]
@@ -491,16 +681,16 @@ mod tests {
         let live=scope();let mut lane=StoreOsLane::default();
         let apps=HashMap::from([(1,game(1,0)),(2,game(2,0))]);
         lane.order=vec![1,2];lane.pending=Some(live);lane.requested=Some(live);
-        let pending=StoreOsReceipt{scope:live,rows:HashMap::new(),finished:false};
+        let pending=StoreOsReceipt {scope:live,rows:HashMap::new(),finished:false,leg:0,remainder:None};
         assert!(lane.accept_update(live,pending,&apps).is_none());
-        let first=lane.accept_update(live,StoreOsReceipt{scope:live,rows:HashMap::from([(1,2)]),finished:false},&apps).unwrap();
+        let first=lane.accept_update(live,StoreOsReceipt {scope:live,rows:HashMap::from([(1,2)]),finished:false,leg:0,remainder:None},&apps).unwrap();
         assert_eq!(first.coverage,StoreOsCoverage::Loading);
         assert_eq!(first.view.unwrap().len(),2);
-        let tail=lane.accept_update(live,StoreOsReceipt{scope:live,rows:HashMap::from([(2,2)]),finished:true},&apps).unwrap();
+        let tail=lane.accept_update(live,StoreOsReceipt {scope:live,rows:HashMap::from([(2,2)]),finished:true,leg:0,remainder:None},&apps).unwrap();
         assert_eq!(tail.coverage,StoreOsCoverage::Complete);
         assert_eq!(tail.view.unwrap().iter().filter(|a|a.steamos_compat==2).count(),2);
         let mut lane=StoreOsLane::default();lane.pending=Some(live);lane.order=vec![1,2];
-        let terminal=lane.accept_update(live,StoreOsReceipt{scope:live,rows:HashMap::new(),finished:true},&apps).unwrap();
+        let terminal=lane.accept_update(live,StoreOsReceipt {scope:live,rows:HashMap::new(),finished:true,leg:0,remainder:None},&apps).unwrap();
         assert!(terminal.view.is_none());assert_eq!(terminal.coverage,StoreOsCoverage::Incomplete);
         assert_eq!(coverage([&game(1,1),&game(2,1)],&HashMap::new(),true),StoreOsCoverage::Complete);
         assert_eq!(coverage(std::iter::empty(),&HashMap::new(),true),StoreOsCoverage::Complete);

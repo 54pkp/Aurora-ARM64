@@ -1397,6 +1397,7 @@ mod tests {
         let held = LauncherPadSample {
             id: 7,
             glyph_family: None,
+            fallback_quicktest: None,
             buttons: 0x1000,
             misc: true,
             lx: 0.95,

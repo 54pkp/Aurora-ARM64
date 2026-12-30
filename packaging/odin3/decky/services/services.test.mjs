@@ -732,6 +732,54 @@ test("B2 Router, appStore, collectionStore RemoveApps and read-only system shims
   assert.equal(window.NotificationStore, undefined);
 });
 
+test("W52 Decky native mute and configured HUD snapshots agree through change and revoke", async t => {
+  const {services, System, SystemAudioStore: store, calls} = setup(t, {
+    accountScope: "acct_live",
+    audioState: {bMuted: true, bUiNavSounds: true},
+    perfState: {nOverlayLevel: 4, bAllowTearing: false, nRefreshRateHz: 60},
+  });
+  const audio = [], hud = [];
+  const a = System.Audio.RegisterForStateChanges(s => audio.push([s.bMuted, s.muted]));
+  const p = System.Perf.RegisterForStateChanges(s => hud.push(s.nOverlayLevel));
+  await flush(); // Initial subscription delivery is intentionally deferred.
+  assert.equal(store.muted, true);
+  assert.equal(store.bMuted, true);
+  assert.deepEqual(audio, [[true, true]]);
+  assert.deepEqual(hud, [4]);
+  services.update({audioState: {bUiNavSounds: true, muted: false},
+    perfState: {nOverlayLevel: 0, bAllowTearing: false, nRefreshRateHz: 60}});
+  assert.equal(store.muted, false);
+  assert.equal(store.bMuted, false);
+  // Alias-only spelling of the same accepted observation is not a change.
+  services.update({audioState: {bMuted: false, bUiNavSounds: true}});
+  assert.deepEqual(audio, [[true, true], [false, false]]);
+  assert.deepEqual(hud, [4, 0]);
+  services.update({game: shortcut, audioState: {bUiNavSounds: true},
+    perfState: {bAllowTearing: false, nRefreshRateHz: 60}});
+  assert.equal(store.muted, undefined);
+  assert.equal(store.bMuted, undefined);
+  assert.deepEqual(audio, [[true,true], [false,false], [undefined,undefined]]);
+  assert.deepEqual(hud, [4, 0, undefined]);
+  services.update({audioState: {bUiNavSounds: true, bMuted: "false"},
+    perfState: {nOverlayLevel: 5, bAllowTearing: false, nRefreshRateHz: 60}});
+  assert.equal(audio.length, 3);
+  assert.equal(hud.length, 3);
+  // Current fresh native observation can be false or true, but not inferred.
+  services.update({audioState: {bUiNavSounds: true, bMuted: true},
+    perfState: {nOverlayLevel: 2, bAllowTearing: false, nRefreshRateHz: 60}});
+  assert.deepEqual(audio.at(-1), [true, true]);
+  assert.equal(hud.at(-1), 2);
+  a.unregister(); p.unregister();
+  services.update({audioState: {bMuted: false}, perfState: {nOverlayLevel: 3}});
+  assert.deepEqual(audio.at(-1), [true, true]);
+  assert.equal(hud.at(-1), 2);
+  services.dispose();
+  services.update({audioState: {bMuted: true}});
+  assert.equal(store.muted, undefined);
+  assert.equal(window.SystemAudioStore, undefined);
+  assert.deepEqual(calls, []);
+});
+
 test("W26 SteamGridDB artwork, ProtonDB/HLTB metadata, TabMaster local removal/delete and OpenFileDialog", async t => {
   const {services, SteamClient, appStore, collectionStore, calls} = setup(t, {
     accountScope: "acct_w26",

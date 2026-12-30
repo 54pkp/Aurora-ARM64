@@ -1,0 +1,322 @@
+//! Recording Off summary layout. This module owns only presentation and
+//! the proof to collapse duplicate passive rows, never recording actions.
+use egui::{Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use std::sync::Arc;
+use i18n::t;
+use crate::bigpicture::system::recording::{self,RecordingMode,RecordingState,RecordingUsage};
+use crate::bigpicture::RecordingControlSnapshot;
+use super::{RecordingSettingsAuthority,RecordingSettingsButton};
+
+pub(super) fn no_session(control:&RecordingControlSnapshot,authority:&RecordingSettingsAuthority,
+    review_or_discard:bool)->bool {
+    control.mode==RecordingMode::Off && authority.mode==RecordingMode::Off
+        && authority.launch.is_none() && authority.target.is_none() && authority.sealed_scope.is_none()
+        && authority.sealed_ticket.is_none() && authority.manual_ticket.is_none() && authority.active.is_none()
+        && !authority.review_open() && !review_or_discard && !control.reviewing
+        && !control.awaiting_return && !control.review_elsewhere && !control.can_review
+        && !control.can_save && !control.can_revoke && control.sealed_ticket.is_none()
+        && control.manual_ticket.is_none() && control.savable_ms.is_none() && control.recent.is_none()
+        && control.app_id.is_none() && control.elapsed==0
+        // None is allowed only without any scoped session witness and with
+        // the separate positive manager confirmed_off_quiet proof.
+        && control.state.as_ref().is_none_or(|state|matches!(state,RecordingState::Idle))
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(super) struct Usage {
+    value:String,
+    detail:Option<String>,
+}
+
+impl Usage {
+    pub(super) fn from_snapshot(snapshot:Option<Result<RecordingUsage,&'static str>>)->Self {
+        match snapshot {
+            Some(Ok(readout))=>Self {
+                value:recording::format_size_bytes(readout.saved_bytes.saturating_add(readout.ring_bytes)),
+                detail:Some(format!("{}: {}",t!("Saved recordings"),readout.saved_count)),
+            },
+            Some(Err(reason))=>Self{value:i18n::tr(reason).into(),detail:None},
+            None=>Self{value:t!("Measuring local recording usage").into(),detail:None},
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SummaryReceipt { frame:u64,pass:u64,visit:u64,lease:u64,usage:Usage }
+
+fn summary_key(ctx:&egui::Context)->egui::Id {
+    egui::Id::unique(("recording-off-summary",ctx.viewport_id()))
+}
+
+pub(super) fn publish(ctx:&egui::Context,visit:u64,lease:u64,usage:Option<Usage>) {
+    let key=summary_key(ctx);
+    let frame=ctx.cumulative_frame_nr();
+    let pass=ctx.cumulative_pass_nr();
+    ctx.data_mut(|d|{
+        if let Some(usage)=usage { d.insert_temp(key,SummaryReceipt{frame,pass,visit,lease,usage}); }
+        else { d.remove::<SummaryReceipt>(key); }
+    });
+}
+
+pub(super) fn current(ctx:&egui::Context,visit:u64,key:&str)->Option<Usage> {
+    let stamp=summary_key(ctx);
+    let frame=ctx.cumulative_frame_nr();
+    let pass=ctx.cumulative_pass_nr();
+    let receipt=ctx.data(|d|d.get_temp::<SummaryReceipt>(stamp))?;
+    let expected=RecordingSettingsButton::Manage.scoped_key(receipt.lease);
+    (receipt.frame==frame && receipt.pass==pass && receipt.visit==visit
+        && key.strip_suffix(".disabled").unwrap_or(key)==expected).then_some(receipt.usage)
+}
+
+const INK:Color32=Color32::from_rgb(145,191,223);
+const DIM:Color32=Color32::from_rgb(134,177,206);
+
+fn wrap(p:&Painter,text:&str,font:FontId,ink:Color32,width:f32)->Arc<egui::Galley>{
+    let mut job=egui::text::LayoutJob::simple(text.into(),font,ink,width.max(1.0));
+    job.wrap.break_anywhere=true;
+    p.layout_job(job)
+}
+
+struct Block { galley:Arc<egui::Galley>,at:Pos2,area:Rect,ink:Color32 }
+impl Block {
+    fn new(galley:Arc<egui::Galley>,origin:Pos2,width:f32,right:bool,ink:Color32)->Self{
+        let at=if right {pos2(origin.x+(width-galley.size().x).max(0.0),origin.y)} else {origin};
+        let area=Rect::from_min_size(origin,vec2(width,galley.size().y));
+        Self{galley,at,area,ink}
+    }
+    fn paint(&self,p:&Painter){p.with_clip_rect(self.area.intersect(p.clip_rect())).galley(self.at,self.galley.clone(),self.ink);}
+}
+
+pub(super) struct Layout {
+    pub(super) card:Rect,
+    pub(super) button:Rect,
+    icon:Rect,
+    blocks:Vec<Block>,
+    action:Arc<egui::Galley>,
+    scale:f32,
+}
+
+impl Layout {
+    pub(super) fn measure(p:&Painter,at:Pos2,width:f32,scale:f32,usage:&Usage,action:&str,disabled_reason:Option<&str>,
+        label_font:FontId,note_font:FontId)->Self {
+        Self::measure_text(p,at,width,scale,t!("Background recording is off"),
+            t!("Existing recordings remain on this device."),t!("Current total usage"),
+            usage,action,disabled_reason,label_font,note_font)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn measure_text(p:&Painter,at:Pos2,width:f32,scale:f32,title:&str,notice:&str,usage_title:&str,
+        usage:&Usage,action:&str,disabled_reason:Option<&str>,label_font:FontId,note_font:FontId)->Self {
+        let u=if scale.is_finite()&&scale>0.0{scale}else{1.0};
+        let width=if width.is_finite(){width.max(1.0)}else{1.0};
+        let pad=(16.0*u).min(width*0.07);
+        let gap=(14.0*u).min(width*0.06);
+        let icon_size=(28.0*u).min(width*0.12);
+        let inner=(width-2.0*pad).max(1.0);
+        let action_width=p.layout_no_wrap(action.into(),label_font.clone(),INK).size().x+2.0*gap;
+        let right_width=(160.0*u).max(action_width).min(inner*0.45);
+        let side_by_side=inner-icon_size-2.0*gap-right_width>=180.0*u;
+        let left_x=at.x+pad+icon_size+gap;
+        let left_width=if side_by_side {inner-icon_size-2.0*gap-right_width}
+            else {(inner-icon_size-gap).max(1.)};
+        let title_g=wrap(p,title,label_font.clone(),INK,left_width);
+        let note_g=wrap(p,notice,note_font.clone(),DIM,left_width);
+        let title_y=at.y+pad;
+        let note_y=title_y+title_g.size().y+4.0*u;
+        let left_bottom=(note_y+note_g.size().y).max(title_y+icon_size);
+        let icon=Rect::from_min_size(pos2(at.x+pad,title_y),vec2(icon_size,icon_size));
+        let mut blocks=vec![Block::new(title_g,pos2(left_x,title_y),left_width,false,INK),
+            Block::new(note_g,pos2(left_x,note_y),left_width,false,DIM)];
+        let right_width=if side_by_side {right_width}else{inner};
+        let right_x=at.x+width-pad-right_width;
+        let right_y=if side_by_side{title_y}else{left_bottom+gap};
+        let mut cursor=right_y;
+        for (text,font,ink) in [(usage_title,note_font.clone(),DIM),
+            (usage.value.as_str(),label_font.clone(),INK)] {
+            let g=wrap(p,text,font,ink,right_width);
+            let h=g.size().y;
+            blocks.push(Block::new(g,pos2(right_x,cursor),right_width,true,ink));
+            cursor+=h+3.0*u;
+        }
+        if let Some(detail)=&usage.detail {
+            let g=wrap(p,detail,note_font.clone(),DIM,right_width);
+            let h=g.size().y;
+            blocks.push(Block::new(g,pos2(right_x,cursor),right_width,true,DIM));
+            cursor+=h+3.0*u;
+        }
+        if let Some(reason)=disabled_reason {
+            let g=wrap(p,reason,note_font,DIM,right_width);
+            let h=g.size().y;
+            blocks.push(Block::new(g,pos2(right_x,cursor),right_width,true,DIM));
+            cursor+=h+3.0*u;
+        }
+        let btn_w=(160.0*u).max(action_width).min(right_width).max(1.0);
+        let action_g=wrap(p,action,label_font,Color32::PLACEHOLDER,(btn_w-2.0*gap).max(1.));
+        let btn_h=(40.0*u).max(action_g.size().y+12.0*u)
+            .max(crate::bigpicture::paint::MIN_HIT_TARGET_PX);
+        let y=(cursor+gap).max(at.y+137.0*u-pad-btn_h);
+        let button=Rect::from_min_size(pos2(at.x+width-pad-btn_w,y),vec2(btn_w,btn_h));
+        let card=Rect::from_min_size(at,vec2(width,(button.bottom().max(left_bottom)+pad-at.y).max(137.0*u)));
+        Self{card,button,icon,blocks,action:action_g,scale:u}
+    }
+
+    pub(super) fn paint_background(&self,p:&Painter){
+        let p=p.with_clip_rect(self.card.intersect(p.clip_rect()));
+        p.rect_filled(self.card,egui::CornerRadius::same(3),Color32::from_rgb(18,25,32));
+        let interior=self.card.shrink(self.scale.max(1.));
+        if interior.is_positive(){
+            let mut mesh=egui::Mesh::default();
+            mesh.colored_vertex(interior.left_top(),Color32::from_rgb(38,54,65));
+            mesh.colored_vertex(interior.right_top(),Color32::from_rgb(19,27,34));
+            mesh.colored_vertex(interior.left_bottom(),Color32::from_rgb(22,32,41));
+            mesh.colored_vertex(interior.right_bottom(),Color32::from_rgb(17,24,31));
+            mesh.add_triangle(0,1,2);mesh.add_triangle(1,3,2);
+            p.add(egui::Shape::mesh(mesh));
+        }
+        p.rect_stroke(self.card,egui::CornerRadius::same(3),Stroke::new(self.scale.max(1.0),
+            Color32::from_rgb(66,104,133)),StrokeKind::Inside);
+    }
+
+    pub(super) fn paint(&self,p:&Painter,focused:bool,disabled:bool){
+        let p=p.with_clip_rect(self.card.intersect(p.clip_rect()));
+        let center=self.icon.center();
+        let rad=self.icon.width()*0.42;
+        if rad>0.0 {
+            p.circle_filled(center,rad,INK);
+            p.circle_filled(center-vec2(0.,rad*0.48),rad*0.15,Color32::from_rgb(25,40,52));
+            p.rect_filled(Rect::from_center_size(center+vec2(0.,rad*0.22),vec2(rad*0.30,rad*0.84)),
+                egui::CornerRadius::same(1),Color32::from_rgb(25,40,52));
+        }
+        for block in &self.blocks {block.paint(&p);}
+        let ink=if disabled {
+            p.rect_filled(self.button,egui::CornerRadius::same(2),Color32::from_rgb(30,33,38));
+            DIM
+        }else{
+            crate::bigpicture::steam_ui::settings_paint::paint_action_button_face(&p,self.button,focused,self.scale)
+        };
+        // Full wrapped CTA, centered inside its exact hit target.
+        let g=&self.action;
+        let pos=self.button.center()-g.size()*0.5;
+        p.with_clip_rect(self.button.intersect(p.clip_rect())).galley(pos,g.clone(),ink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::client_lifecycle::RecentRecordingState;
+
+    fn idle_control()->RecordingControlSnapshot {
+        RecordingControlSnapshot{mode:RecordingMode::Off,state:None,reviewing:false,awaiting_return:false,
+            review_elsewhere:false,can_review:false,can_save:false,sealed_ticket:None,manual_ticket:None,
+            savable_ms:None,recent:None,can_revoke:false,elapsed:0,app_id:None}
+    }
+
+    #[test]
+    fn w52_quiet_recording_summary_never_hides_a_real_session_or_feedback() {
+        let check=|control:&RecordingControlSnapshot,local_review| {
+            let authority=RecordingSettingsAuthority::from_control(3,None,None,None,None,control);
+            no_session(control,&authority,local_review)
+        };
+        assert!(check(&idle_control(),false));
+        assert!(!check(&idle_control(),true));
+        for state in [RecordingState::Recording{started_unix_secs:1,app_id:Some(42)},RecordingState::Saving,
+            RecordingState::Unavailable{reason:"fixture unknown"}] {
+            let mut control=idle_control();control.state=Some(state);
+            assert!(!check(&control,false));
+        }
+        for modify in [
+            (|control:&mut RecordingControlSnapshot|control.mode=RecordingMode::Manual) as fn(&mut RecordingControlSnapshot),
+            |control|control.reviewing=true, |control|control.awaiting_return=true,
+            |control|control.review_elsewhere=true,|control|control.can_review=true,
+            |control|control.can_save=true,|control|control.can_revoke=true,
+            |control|control.manual_ticket=Some(1),|control|control.savable_ms=Some(10),
+            |control|control.recent=Some(RecentRecordingState::Saving),
+            |control|control.recent=Some(RecentRecordingState::Saved{duration_ms:3000}),
+            |control|control.app_id=Some(42),|control|control.elapsed=1,
+        ] {
+            let mut control=idle_control();modify(&mut control);
+            assert!(!check(&control,false));
+        }
+        let control=idle_control();
+        let scope=recording::RecordingScope{account:7,app_id:42,session:9,output:"fixture".into()};
+        let authority=RecordingSettingsAuthority::from_control(3,Some((7,42,9)),None,Some(scope),Some(std::time::Instant::now()),&control);
+        assert!(!no_session(&control,&authority,false),"sealed target survives even with no visible control state");
+    }
+
+    #[test]
+    fn w52_recording_off_usage_and_receipt_are_real_current_and_not_fake_zero() {
+        let measured=Usage::from_snapshot(Some(Ok(RecordingUsage{saved_count:3,saved_bytes:4096,ring_bytes:1024})));
+        assert_eq!(measured.value,recording::format_size_bytes(5120));
+        assert!(measured.detail.as_ref().unwrap().contains('3'));
+        let loading=Usage::from_snapshot(None);
+        let failed=Usage::from_snapshot(Some(Err("Unable to read local recording usage")));
+        assert!(loading.detail.is_none()&&failed.detail.is_none());
+        assert_ne!(loading.value,recording::format_size_bytes(0));
+        assert_ne!(failed.value,recording::format_size_bytes(0));
+        let ctx=egui::Context::default();
+        let key=RecordingSettingsButton::Manage.scoped_key(11);
+        let earlier=RecordingSettingsButton::Manage.scoped_key(10);
+        ctx.run_ui(Default::default(),|ui|{
+            publish(ui.ctx(),7,11,Some(measured.clone()));
+            assert_eq!(current(ui.ctx(),7,&key),Some(measured.clone()));
+            assert_eq!(current(ui.ctx(),7,&format!("{key}.disabled")),Some(measured.clone()));
+            assert!(current(ui.ctx(),8,&key).is_none());
+            assert!(current(ui.ctx(),7,&earlier).is_none());
+            publish(ui.ctx(),7,11,None);
+            assert!(current(ui.ctx(),7,&key).is_none());
+            publish(ui.ctx(),7,11,Some(loading.clone()));
+        }).textures_delta.clear();
+        ctx.run_ui(Default::default(),|ui|{
+            assert!(current(ui.ctx(),7,&key).is_none(),"old receipt not repainted");
+            publish(ui.ctx(),7,11,Some(failed.clone()));
+            assert_eq!(current(ui.ctx(),7,&key),Some(failed.clone()));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_recording_summary_layout_keeps_complete_copy_separate_button_and_scroll_target() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let texts=[
+            ("Background recording is off","Existing recordings remain on this device.","Current total usage","Manage recordings"),
+            ("后台录制已关闭","现有录像仍保留在此设备上。","当前总使用量","管理录像"),
+            ("Enregistrement en arrière-plan désactivé","Les enregistrements existants restent sur cet appareil.","Utilisation totale actuelle","Gérer les enregistrements"),
+            ("Hintergrundaufzeichnung deaktiviert","Vorhandene Aufzeichnungen bleiben auf diesem Gerät.","Aktuelle Gesamtauslastung","Aufzeichnungen verwalten"),
+            ("Фоновая запись отключена","Существующие записи остаются на этом устройстве.","Текущее использование","Управление записями"),
+        ];
+        ctx.run_ui(Default::default(),|ui|{
+            for u in [1.,1.25,1.42,1.5] {
+                for width in [320.*u,604.*u,1007.*u] {
+                    for (title,note,usage_title,action) in texts {
+                        for usage in [Usage::from_snapshot(None),Usage::from_snapshot(Some(Err("Unable to read local recording usage"))),
+                            Usage::from_snapshot(Some(Ok(RecordingUsage{saved_bytes:123456,ring_bytes:1234,saved_count:42})))] {
+                            let layout=Layout::measure_text(ui.painter(),pos2(16.,20.),width,u,title,note,usage_title,&usage,action,
+                                Some("Available in the launcher"),FontId::proportional(16.*u),FontId::proportional(14.*u));
+                            assert!(layout.card.contains_rect(layout.icon)&&layout.card.contains_rect(layout.button));
+                            assert!(layout.button.height()>=crate::bigpicture::paint::MIN_HIT_TARGET_PX);
+                            assert_eq!(layout.blocks[0].galley.job.text,title);
+                            assert_eq!(layout.blocks[1].galley.job.text,note);
+                            assert_eq!(layout.blocks[2].galley.job.text,usage_title);
+                            assert_eq!(layout.blocks[3].galley.job.text,usage.value);
+                            assert_eq!(layout.action.job.text,action);
+                            assert!(!layout.action.elided&&layout.action.size().x<=layout.button.width()+1.0
+                                && layout.action.size().y<=layout.button.height());
+                            for (index,block) in layout.blocks.iter().enumerate() {
+                                assert!(!block.galley.elided&&layout.card.contains_rect(block.area)
+                                    && !block.area.intersects(layout.button));
+                                assert!(block.galley.size().x<=block.area.width()+1.0);
+                                for other in &layout.blocks[..index] {assert!(!block.area.intersects(other.area));}
+                            }
+                            let clip=Rect::from_min_size(layout.card.min,vec2(layout.card.width(),layout.button.top()-layout.card.top()));
+                            assert!(!clip.contains_rect(layout.button));
+                            assert!(clip.translate(vec2(0.,layout.button.bottom()-clip.bottom())).contains_rect(layout.button));
+                            layout.paint_background(ui.painter());
+                            layout.paint(ui.painter(),false,true);
+                        }
+                    }
+                }
+            }
+        }).textures_delta.clear();
+    }
+}

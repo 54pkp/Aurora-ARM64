@@ -3,6 +3,13 @@
 use super::{SpMetrics, SpPalette, SpTypography, icons, paint, primitives, w};
 use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
+// The tab painter returned a witness for its real, complete selected galley.
+// An invisible/disabled/discarded owner cannot promote that paint.
+pub(super) fn presented_detail_label(painted:bool,ui:&egui::Ui)->bool{
+    painted && ui.is_visible() && ui.is_enabled() && ui.opacity()>=0.99
+        && ui.ctx().viewport_id()==egui::ViewportId::ROOT && !ui.ctx().will_discard()
+}
+
 /// Wrap the detail soundtrack advice without creating a click/focus target.
 /// The returned height also keeps the real track list below the text at zoom.
 pub(super) fn paint_detail_soundtrack_notice(
@@ -59,6 +66,39 @@ pub(super) const DETAIL_GOLDEN_ROW_LEADING_PAD_CSS: f32 = 16.0;
 pub(super) const DETAIL_GOLDEN_ROW_TRAILING_PAD_CSS: f32 = 75.0;
 pub(super) const DETAIL_GOLDEN_ICON_GAP_CSS: f32 = 10.0;
 pub(super) const DETAIL_GOLDEN_STATS_GAP_CSS: f32 = 16.0;
+
+/// Select the actual same-pass ROOT geometry only for the measured full-width
+/// 1080p Auto launcher at normal text/contrast. The caller supplies the
+/// committed mode and same-pass ROOT stamp independently; neither a numeric
+/// page scale nor the mere existence of a root stamp identifies Auto.
+/// Pure geometry is also included by the headless painter.
+pub(super) fn standard_auto_root_scale(
+    screen: Rect, view: Rect, ppp: f32, standard: bool, auto: bool, root: Option<f32>,
+) -> Option<f32> {
+    if !standard || !auto || !primitives::rect_is_finite(screen)
+        || !primitives::rect_is_finite(view) || !screen.is_positive() || !view.is_positive()
+        || !ppp.is_finite() || ppp <= 0.0
+        || (screen.width() * ppp - 1920.0).abs() > 1.0
+        || (screen.height() * ppp - 1080.0).abs() > 1.0
+        || ((view.left() - screen.left()) * ppp).abs() > 1.0
+        || ((view.right() - screen.right()) * ppp).abs() > 1.0
+        || view.height() * ppp < 480.0
+        || !screen.intersect(view).is_positive()
+    {
+        return None;
+    }
+    root.filter(|s| s.is_finite() && *s > 0.0
+        && (*s * ppp - DETAIL_REFERENCE_DPR).abs() <= 0.002)
+}
+
+/// Actual top already reserved by that same ROOT frame, not a second guess
+/// from a page multiplier. Reject invalid/translated/empty geometry upstream.
+pub(super) fn reserved_root_top(screen: Rect, view: Rect, root: Option<f32>) -> Option<f32> {
+    let reserved = view.top() - screen.top();
+    root.filter(|s| s.is_finite() && *s > 0.0)
+        .and_then(|_| (reserved.is_finite() && reserved >= 0.0 && reserved < screen.height())
+            .then_some(reserved))
+}
 
 /// Single logical CSS scale (`1.42×` at 1920×1080, `ppp = 1.0`) for the
 /// standard uncovered SteamOS launcher (`ui_text_scale_pct == 100`, non-HC).
@@ -1793,6 +1833,40 @@ mod detail_material_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w52_standard_auto_root_scale_raises_only_exact_physical_reference_with_live_stamp() {
+        for ppp in [1.0, 2.0] {
+            let screen=Rect::from_min_size(pos2(23.0,17.0),vec2(1920.0/ppp,1080.0/ppp));
+            let view=Rect::from_min_max(pos2(screen.left(),screen.top()+56.8/ppp),
+                pos2(screen.right(),screen.bottom()-59.0/ppp));
+            let old=1.38/ppp;
+            let root=1.42/ppp;
+            let selected=standard_auto_root_scale(screen,view,ppp,true,true,Some(root)).unwrap();
+            assert!((selected-root).abs()<0.001 && selected>old);
+            let header=reserved_root_top(screen,view,Some(selected)).unwrap();
+            let layout=detail_hero_layout_golden(view,view.top(),header,false,false,selected);
+            assert!(((layout.hero_rect.bottom()-screen.top())*ppp-497.71).abs()<0.05);
+            assert!((layout.play_btn_rect.height()*ppp-68.16).abs()<0.05);
+            let gear=layout.icon_btn_rects[1].unwrap();
+            assert!((gear.width()*ppp-68.16).abs()<0.05);
+            assert!(gear.contains(gear.center()) && !gear.contains(gear.right_center()+vec2(1.0/ppp,0.0)));
+            let scrolled=detail_hero_layout_golden(view,view.top()-23.0/ppp,header,false,false,selected);
+            assert!(((layout.play_btn_rect.top()-scrolled.play_btn_rect.top())*ppp-23.0).abs()<0.05);
+            for (standard,auto,stamp) in [(true,false,Some(root)),(false,true,Some(root)),
+                (true,true,None),(true,true,Some(old)),(true,true,Some(f32::NAN))] {
+                assert!(standard_auto_root_scale(screen,view,ppp,standard,auto,stamp).is_none());
+            }
+            let narrow=Rect::from_min_max(view.min,pos2(view.right()-50.0/ppp,view.bottom()));
+            let shifted=view.translate(vec2(2.0/ppp,0.0));
+            let cropped=Rect::from_min_size(view.min,vec2(view.width(),450.0/ppp));
+            for v in [narrow,shifted,cropped] {
+                assert!(standard_auto_root_scale(screen,v,ppp,true,true,Some(root)).is_none());
+            }
+            assert!((detail_reference_scale(screen,view,old,ppp,true)-old).abs()<0.001);
+            assert!(reserved_root_top(screen,view,None).is_none());
         }
     }
 

@@ -48,6 +48,7 @@ pub(super) fn consume_home_thread_back(bp:&mut BigPicture, ctx:&egui::Context, a
 pub(super) mod hub_reader;
 pub(super) mod library_search;
 mod library_sort_prefs;
+mod library_ready_projection;
 mod library_search_entry;
 mod store_editions;
 mod store_shelf;
@@ -1585,6 +1586,10 @@ fn launch_action_id(
         base.with("waiting-launch")
     } else if target == GameButton::Normal && action == MainAction::Play {
         base.with("play")
+    } else if target == GameButton::Normal && action == MainAction::ViewPendingDownloads {
+        base.with("view-pending-downloads")
+    } else if target == GameButton::Normal && action == MainAction::IntegrityVerification {
+        base.with("independent-integrity")
     } else {
         base
     }
@@ -1682,6 +1687,8 @@ fn main_button(a: MainAction, target: GameButton, waiting_for_steam: bool) -> (S
             };
             (label.into(), icons::DOWNLOAD, Kind::Secondary, None)
         }
+        MainAction::ViewPendingDownloads => (t!("View Downloads").into(), icons::DOWNLOAD, Kind::Secondary, None),
+        MainAction::IntegrityVerification => (t!("File integrity verification").into(), icons::CLOCK, Kind::Muted, None),
         MainAction::StorePage => (t!("Store page").into(), icons::STORE, Kind::Primary, None),
     }
 }
@@ -1708,7 +1715,8 @@ fn reconcile_detail_download_action(
 ) -> MainAction {
     match action {
         MainAction::Install | MainAction::Update | MainAction::StorePage =>
-            crate::builtin::library::download_action_for_copy(state, id, copy).unwrap_or(action),
+            crate::builtin::library::download_action_for_copy(state, id, copy)
+                .unwrap_or_else(|| crate::builtin::library::detail_pending_update(state, id, copy, action)),
         _ => action,
     }
 }
@@ -5998,6 +6006,8 @@ struct FolderCheck {
     fingerprint: u64,
     ready: std::sync::Arc<std::sync::OnceLock<InstalledRows>>,
     all_ready: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeSet<usize>>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    ready_volumes: std::sync::Arc<std::sync::OnceLock<std::collections::HashMap<usize,local::odin_storage::LibraryId>>>,
     home_builds: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeMap<AppId, (u64, String)>>>,
 }
 
@@ -6085,7 +6095,10 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     {
         return check;
     }
-    let check = FolderCheck { fingerprint, ready: Default::default(), all_ready: Default::default(), home_builds: Default::default() };
+    let check = FolderCheck { fingerprint, ready: Default::default(), all_ready: Default::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        ready_volumes:Default::default(),
+        home_builds: Default::default() };
     let paths: Vec<_> = folder_rows(app)
         .iter()
         .enumerate()
@@ -6102,6 +6115,8 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     } else {
         let ready = check.ready.clone();
         let all_ready=check.all_ready.clone();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let ready_volumes=check.ready_volumes.clone();
         let home_builds = check.home_builds.clone();
         let manifests = folder_rows(app).to_vec();
         let ctx = ui.ctx().clone();
@@ -6109,12 +6124,18 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
             // One probe per exact row; retain every reachable copy for Ready
             // while preserving first-live per-AppID Installed behavior.
             let valid:Vec<_>=paths.into_iter().filter(|(_,_,path)|path.is_absolute()&&path.is_dir()).collect();
-            let _=all_ready.set(valid.iter().filter(|(_,i,_)|{
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                { scanned_volumes.get(i).is_some_and(|(volume,dir)|volume.check_launch(dir).is_ok()) }
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                { let _=i;true }
-            }).map(|(_,i,_)|*i).collect());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                // Ready-only exact row/volume receipt from the same original
+                // worker check. Keep Home's first-AppId projection unchanged.
+                let verified:std::collections::HashMap<_,_>=valid.iter().filter_map(|(_,i,_)|
+                    scanned_volumes.get(i).and_then(|(volume,dir)|volume.check_launch(dir).is_ok().then(||(*i,volume.clone())))).collect();
+                let indices=verified.keys().copied().collect();
+                let _=ready_volumes.set(verified);
+                let _=all_ready.set(indices);
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let _=all_ready.set(valid.iter().map(|(_,i,_)|*i).collect());
             let rows = reachable_rows(valid, |_| true);
             // A new account or recheck uses a different cell. A late result
             // cannot overwrite it, even if the same app IDs are present.
@@ -6643,6 +6664,8 @@ struct LibrarySortRow {
     achievements: Option<(u32,u32)>,
     item: super::steam_ui::library::LibraryCapsuleItem,
     playtime_mins: u32,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    playtime_known: bool,
     sort_now: Option<u64>,
 }
 
@@ -6742,7 +6765,10 @@ mod w22_library_search_sort {
                 full_controller: false, deck_badge: CapsuleDeckBadge::None,
             },
             meta: model::LibrarySortMetadata { release, review_percent: review, ..Default::default() },
-            friends: None, achievements: None, playtime_mins: 0, sort_now: Some(u64::MAX),
+            friends: None, achievements: None, playtime_mins: 0,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            playtime_known: false,
+            sort_now: Some(u64::MAX),
         }
     }
 
@@ -7230,7 +7256,16 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
         root_revision: f.app.local_rev, imported, import_revision,
     });
     let discovered = observe_shortcut_discovery(ui, f, scope);
-    let (shortcut_rows, shortcut_sort_names) = if imported.is_some() && bp.steam_library_tab == super::steam_ui::library::LibraryTab::NonSteam {
+    // Only a typed, current-owner LocalGroup drill needs the same raw/display
+    // split as NonSteam. Other collection root/collage paths are unchanged.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let typed_drill = matches!(bp.steam_library_collection.as_ref(),
+        Some((super::steam_ui::library::CollectionKey::LocalGroup { owner: current, .. }, _)) if *current == owner);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let typed_drill = false;
+    let (shortcut_rows, shortcut_sort_names) = if imported.is_some()
+        && (bp.steam_library_tab == super::steam_ui::library::LibraryTab::NonSteam
+            || (typed_drill && bp.steam_library_tab == super::steam_ui::library::LibraryTab::Collections)) {
         let (rows, _, names) = super::shortcuts::matching_rows_with_sort_names(bp, f);
         (rows, names)
     } else if imported.is_some() && bp.steam_library_tab == super::steam_ui::library::LibraryTab::Collections {
@@ -7397,8 +7432,8 @@ fn steam_library_inputs(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> SteamLib
     let sources=steam_library_sources(bp,ui,f);
     let shortcut_revision=shortcut_revision(f,&sources);
     let ready_apps=if steam_filter.ready_only && super::steam_ui::library::uses_steam_facets(bp.steam_library_tab) {
-        actual_ready_apps(bp,f,&folders)
-    }else{Default::default()};
+        actual_ready_apps(bp,ui,f,&folders)
+    }else{retire_library_ready_reads(f);Default::default()};
     let sort_now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs());
     SteamLibraryInputs { folders,sources,draw_deck_badges,steam_filter,explicit_search_sort,ready_apps,shortcut_view,shortcut_revision,sort_now }
 }
@@ -7413,43 +7448,101 @@ fn shortcut_revision(f:&Frame,sources:&SteamLibrarySources)->u64 {
     h.finish()
 }
 
-fn actual_ready_apps(bp:&BigPicture,f:&mut Frame,folders:&FolderCheck)->std::collections::BTreeSet<AppId>{
-    use client::family::Availability;
+fn retire_library_ready_reads(f:&mut Frame){
+    let _=with_library(f.app,f.actions,|lib,_|lib.retire_ready_build_reads());
+}
+
+fn actual_ready_apps(bp:&BigPicture,ui:&Ui,f:&mut Frame,folders:&FolderCheck)->std::collections::BTreeSet<AppId>{
+    let Some(owner)=super::identity::viewer(&f.app.state) else {
+        retire_library_ready_reads(f);return Default::default();
+    };
     if !f.app.state.online() || f.app.state.launch_epoch==0 || f.app.demo || f.app.exiting || bp.in_game()
-        || f.app.state.playing.is_some() || f.app.state.launching.is_some() {return Default::default();}
-    let Some(ready)=folders.all_ready.get() else{return Default::default();};
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if !f.app.local.incomplete_scans.is_empty(){return Default::default();}
-    let rows=folder_rows(f.app);
-    let mut row_counts=std::collections::HashMap::new();
-    for row in rows{*row_counts.entry((row.app_id,row.library.as_path(),row.install_dir.as_path())).or_insert(0usize)+=1;}
-    let mut candidates=Vec::new();
-    let mut seen=std::collections::BTreeSet::new();
-    for (idx,row) in rows.iter().enumerate() {
-        if !ready.contains(&idx) || row.state!=model::InstallState::Installed
-            || !detail_catalog_license(&f.app.state,row.app_id)
-            || is_soundtrack_app(&f.app.state,&f.app.local,row.app_id) {continue;}
-        let Some(selected)=bp.installation(f.app,row.app_id) else{continue;};
-        // Unknown/stale selection and duplicate rows are never resolved to a
-        // different default volume. Installed remains independent of Ready.
-        if selected.library!=row.library || selected.install_dir!=row.install_dir
-            || selected.state!=model::InstallState::Installed
-            || row_counts.get(&(row.app_id,row.library.as_path(),row.install_dir.as_path()))!=Some(&1) {continue;}
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if bp.slot.volume_for_action(f.app,row.app_id,MainAction::Play).is_err(){continue;}
-        let authority=client::family::inspect(&f.app.state,row.app_id);
-        let permitted=matches!(&authority.availability,Availability::Available{free_copies,..} if *free_copies>0)
-            || matches!(&authority.availability,Availability::NoFamily)
-            || (authority.is_owned_by_viewer()&&matches!(&authority.availability,Availability::Excluded));
-        if permitted && seen.insert(row.app_id){candidates.push(row.clone());}
+        || f.app.state.playing.is_some() || f.app.state.launching.is_some() {
+        retire_library_ready_reads(f);return Default::default();
     }
-    // Re-evaluate actual worker/license/copy readiness before Arc lookup,
-    // so changing a worker or family scope cannot reuse a stale Ready grid.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !f.app.local.incomplete_scans.is_empty(){retire_library_ready_reads(f);return Default::default();}
+    let ready=folders.all_ready.get();
+    let local_rev=f.app.local_rev;
+    let login=f.app.state.launch_epoch;
+    let (index,candidates)={
+        let rows=folder_rows(f.app);
+        let games=&f.app.local.games;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let all_copies=&f.app.local.installations[..];
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let all_copies:&[model::InstalledGame]=&[];
+        let stamp=library_ready_projection::Stamp {
+            frame:ui.ctx().cumulative_frame_nr(),owner,login,local_rev,apps_rev:f.app.apps_rev,
+            games:games.len(),rows:rows.len(),
+        };
+        // The context lock never covers app iteration or another context API.
+        // Only raw, order-preserving data indexes are reused within this frame.
+        let key=Id::unique(("bp-ready-raw-index",ui.ctx().viewport_id()));
+        let cached=ui.ctx().data(|d|d.get_temp::<library_ready_projection::Cached>(key));
+        let index=cached.filter(|c|c.stamp==stamp).map(|c|c.index).unwrap_or_else(||{
+            let index=std::sync::Arc::new(library_ready_projection::Index::new(games,all_copies,rows,|id|
+                f.app.state.apps.as_ref().and_then(|apps|apps.get(&id)).is_some_and(|app|local::is_music_kind(&app.kind))));
+            ui.ctx().data_mut(|d|d.insert_temp(key,library_ready_projection::Cached{stamp,index:index.clone()}));
+            index
+        });
+        let mut candidates=Vec::new();
+        let mut seen=std::collections::BTreeSet::new();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut explicit=None;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut explicit_launch_ok=None;
+        for (idx,row) in rows.iter().enumerate(){
+            // A pending folder probe yields no Ready verdict. Keep only still
+            // exact candidate identities for warm *build metadata* revalidation.
+            if ready.is_some_and(|set|!set.contains(&idx)) || row.state!=model::InstallState::Installed
+                || !f.app.state.apps.as_ref().is_some_and(|apps|apps.contains_key(&row.app_id))
+                || index.is_music(row.app_id) {continue;}
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let selected=if bp.slot.active(row.app_id){
+                // There is at most one explicit slot. Its original same-owner
+                // current volume gate stays live, but not once per duplicate.
+                if explicit.is_none(){
+                    explicit=Some(bp.slot.selected(f.app,row.app_id));
+                }
+                explicit.flatten()
+            }else{index.default_copy(games,row.app_id)};
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let selected=index.default_copy(games,row.app_id);
+            if !index.matches_row(idx,row,selected){continue;}
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if ready.is_some()&&bp.slot.active(row.app_id)
+                && !*explicit_launch_ok.get_or_insert_with(||bp.slot.volume_for_action(f.app,row.app_id,MainAction::Play).is_ok()){
+                continue;
+            }
+            if crate::builtin::library::ready_family_permitted(&f.app.state,row.app_id)
+                && seen.insert(row.app_id){candidates.push(idx);}
+        }
+        (index,candidates)
+    };
+    // Borrow through the same extension frame: no cloned InstalledGame vector.
+    // Family, worker and CTA readiness are recalculated on every model lookup.
     with_library(f.app,f.actions,|lib,cx|{
-        candidates.iter().filter_map(|copy|{
-            let action=lib.action_for_copy(cx,copy.app_id,Some(copy));
-            (reconcile_detail_download_action(action,cx.state,copy.app_id,Some(copy))==MainAction::Play).then_some(copy.app_id)
-        }).collect()
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let rows=if cx.local.installations.is_empty(){&cx.local.games[..]}else{&cx.local.installations[..]};
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let rows=&cx.local.games[..];
+        let copies:Vec<_>=candidates.iter().filter_map(|idx|rows.get(*idx)).filter(|copy|!index.is_music(copy.app_id)).collect();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let expected={
+            let mut expected=std::collections::HashMap::<&std::path::Path,Option<&local::odin_storage::LibraryId>>::new();
+            if let Some(volumes)=folders.ready_volumes.get(){
+                for idx in &candidates{
+                    if let Some(row)=rows.get(*idx){
+                        let proof=volumes.get(idx);
+                        expected.entry(row.library.as_path()).and_modify(|old|if *old!=proof{*old=None;}).or_insert(proof);
+                    }
+                }
+            }
+            expected
+        };
+        lib.ready_apps_for_copies(cx,owner,login,local_rev,&copies,ready.is_some(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] &expected)
     }).unwrap_or_default()
 }
 
@@ -7488,6 +7581,7 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     // Coverage can change even with an identical catalogue length and Apps
     // revision. Only this Library presentation cache depends on the status.
     f.app.state.store_os_coverage().hash(&mut h);
+    f.app.state.store_os_resume_offer().hash(&mut h);
     hash_steam_filter(&inputs.steam_filter, &mut h);
     hash_library_search_sort(inputs.explicit_search_sort, f.app.state.launch_epoch, &mut h);
     // The owning Prefs supplies one monotonic owner-local revision. No map or
@@ -7929,6 +8023,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     // Counts, top genre tags, and active tab items.
     let mut counts = LibraryTabCounts {
         steamos_coverage:f.app.state.store_os_coverage(),
+        steamos_resume:if !f.app.demo&&!f.app.exiting {f.app.state.store_os_resume_offer()} else {None},
         collections: collections.len(),
         non_steam: non_steam_count,
         ..Default::default()
@@ -8076,12 +8171,14 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                 },
             },
             playtime_mins: minutes,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            playtime_known: played.minutes.is_some(),
             sort_now,
         });
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let mut typed_members = HashMap::new();
+    let mut typed_members = super::steam_ui::library::MixedMembers::default();
     // This catalogue was captured from the current owner/login and verified
     // hidden visibility in steam_library_inputs, not from raw archived IDs.
     // Unknown game kinds/local-only rows are not proof of a denominator.
@@ -8157,17 +8254,24 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         counts.collections=collections.len();
         if let Some((key, _)) = drilled.as_ref() {
             if let Some(rows) = typed_groups.get(key) {
+                let mut current_shortcuts = HashMap::new();
+                for shortcut in &shortcut_rows {
+                    current_shortcuts.entry(shortcut.key).and_modify(|entry| *entry = None)
+                        .or_insert(Some(shortcut));
+                }
                 for row in rows {
                     match row.route {
                         CollectionMemberRoute::Steam(id) => {
                             typed_members.insert(Id::unique(("bp-lib", id)), row.member.clone());
                         }
                         CollectionMemberRoute::Shortcut(id) if shortcut_allowed(row) => {
-                            let cover = shortcut_rows.iter().find(|r| r.key == id).and_then(|r| r.custom_cover.clone());
+                            let Some(actual) = current_shortcuts.get(&id).copied().flatten() else { continue; };
+                            let Some(raw_name) = shortcut_sort_names.get(&id) else { continue; };
+                            let cover = actual.custom_cover.clone();
                             typed_members.insert(id, row.member.clone());
                             shortcuts.push(LibraryShortcutItem {
                                 index: shortcuts.len(), owner, needs_import:false, import_source:None,
-                                focus_id:id, name:row.title.clone(), sort_name:row.title.clone(), has_custom_cover:cover.is_some(),
+                                focus_id:id, name:actual.name.clone(), sort_name:raw_name.clone(), has_custom_cover:cover.is_some(),
                                 cover_path:cover, stop:None, history:shortcut_history.get(&id).copied(),
                             });
                         }
@@ -8183,8 +8287,90 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         library_sort_name_owner(&f.app.state, f.app.demo, f.app.exiting)
             .and_then(|owner| f.app.prefs.bp_library_sort_names(owner))
     } else { None };
-    order_steam_library_rows(&mut raw_games, raw_query, sort_mode, explicit_search_sort,
-        aliases.as_ref(), sort_names);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mixed_drill = matches!(drilled.as_ref(), Some((CollectionKey::LocalGroup { owner: current, .. }, _)) if *current == owner);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let mixed_drill = false;
+    if mixed_drill {
+        // Search still filters the actual member set; a Steam-only relevance
+        // order is not a comparable shortcut rank. Keep the selected metric.
+        let effective = super::steam_ui::library::effective_sort(explicit_search_sort.unwrap_or(sort_mode));
+        raw_games.sort_by(|a,b| effective.cmp_entries_with_sort_names(&a.sort_key(),&b.sort_key(),sort_names));
+    } else {
+        order_steam_library_rows(&mut raw_games, raw_query, sort_mode, explicit_search_sort, aliases.as_ref(), sort_names);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some((collection, _)) = drilled.as_ref() {
+        use super::steam_ui::library::{MixedCollectionCandidate as Candidate, MixedCollectionRank as Rank,
+            MixedCollectionSource as Source};
+        use super::collections::CollectionMemberRoute;
+        use library_search::LibrarySortMode as Sort;
+        if matches!(collection, CollectionKey::LocalGroup { owner: current, .. } if *current == owner)
+            && super::identity::viewer(&f.app.state) == Some(owner)
+            && let Some(members) = typed_groups.get(collection)
+        {
+            let mode = super::steam_ui::library::effective_sort(explicit_search_sort.unwrap_or(sort_mode));
+            let mut steam_indices = HashMap::new();
+            for (i, row) in raw_games.iter().enumerate() {
+                steam_indices.entry(row.item.app_id).and_modify(|entry| *entry = None).or_insert(Some(i));
+            }
+            let mut shortcut_indices = HashMap::new();
+            for (i, row) in shortcuts.iter().enumerate() {
+                shortcut_indices.entry(row.focus_id).and_modify(|entry| *entry = None).or_insert(Some(i));
+            }
+            let mut candidates = Vec::with_capacity(members.len());
+            for member in members {
+                if !member.member.valid(owner) { continue; }
+                let (source, return_route, sort_name, rank) = match member.route {
+                    CollectionMemberRoute::Steam(id) => {
+                        let Some(i) = steam_indices.get(&id).copied().flatten() else { continue; };
+                        let row = &raw_games[i];
+                        let name = sort_names.and_then(|names|names.get(&id)).filter(|name|!name.trim().is_empty())
+                            .cloned().unwrap_or_else(|| member.title.clone());
+                        let rank = match mode {
+                            Sort::Title if !name.trim().is_empty() => Rank::Title,
+                            Sort::Recent => library_search::validated_past_timestamp(row.item.last_played_unix, row.sort_now)
+                                .map_or(Rank::Unknown, Rank::Recent),
+                            Sort::Playtime if row.playtime_known => Rank::SteamOrder(i),
+                            Sort::Size if matches!(row.item.size_fact, library_search::LibrarySizeFact::Known(_)) => Rank::SteamOrder(i),
+                            Sort::ReleaseDate if row.meta.release.is_some_and(|v| v != 0) => Rank::SteamOrder(i),
+                            Sort::ReviewScore if row.meta.review_percent.is_some() => Rank::SteamOrder(i),
+                            Sort::Metacritic if row.meta.metacritic.is_some() => Rank::SteamOrder(i),
+                            Sort::FriendsPlaying if row.friends.is_some() => Rank::SteamOrder(i),
+                            Sort::AchievementCompletion if row.achievements.is_some_and(|(n,d)| d > 0 && n <= d) => Rank::SteamOrder(i),
+                            Sort::AddedDate if row.sort_key().acquired.is_some() => Rank::SteamOrder(i),
+                            _ => Rank::Unknown,
+                        };
+                        (Source::Steam(i), None, name, rank)
+                    },
+                    CollectionMemberRoute::Shortcut(id) => {
+                        let Some(i) = shortcut_indices.get(&id).copied().flatten() else { continue; };
+                        let row = &shortcuts[i];
+                        if row.owner != owner || row.needs_import { continue; }
+                        let rank = match mode {
+                            Sort::Title if !row.sort_name.trim().is_empty() => Rank::Title,
+                            Sort::Recent => match row.history {
+                                Some(super::shortcuts::NonSteamLaunchHistory::LastLaunch(unix)) =>
+                                    library_search::validated_past_timestamp(Some(unix), sort_now).map_or(Rank::Unknown, Rank::Recent),
+                                _ => Rank::Unknown,
+                            },
+                            // There is no common observed value for these other
+                            // metrics in the shortcut catalogue. Never compare
+                            // a display name, fabricated zero, or local ID.
+                            _ => Rank::Unknown,
+                        };
+                        (Source::Shortcut(i), Some(id), row.sort_name.clone(), rank)
+                    },
+                };
+                candidates.push(Candidate {
+                    key: member.member.clone(), source,
+                    focus: Id::unique(("bp-lib-mixed-catalog-card", collection, &member.member)),
+                    return_route, sort_name, rank,
+                });
+            }
+            typed_members.set_plan(candidates);
+        }
+    }
     let games: Vec<LibraryCapsuleItem> = raw_games.into_iter().map(|r| r.item).collect();
 
     let available_tags = ranked_steam_library_genres(genre_counts, steam_filter.genre_tag.as_deref());
@@ -8698,6 +8884,16 @@ pub(crate) fn apply_library_action(
     let nonsteam=bp.steam_library_tab==super::steam_ui::library::LibraryTab::NonSteam;
     let scoped = matches!(&action, LibraryAction::ScopedFilter{..});
     let action=match action {
+        LibraryAction::ResumeStoreOs{scope,offer}=>{
+            if !super::steam_ui::library::take_store_os_resume_press(ui,scope,offer)
+                ||library_filter_scope(bp,f)!=Some(scope)||!ui.is_enabled()
+                || !super::handoff::focused(ui.ctx())||bp.library_filter_drawer.is_some()
+                ||f.app.demo||f.app.exiting{return;}
+            let model=cached_library_model(bp,ui,f,false);
+            if super::steam_ui::library::store_os_resume_action(&model)==Some((scope,offer))
+                &&f.app.request_store_os_resume(offer){ui.ctx().request_repaint();}
+            return;
+        }
         LibraryAction::ScopedFilter{scope,change}=>{
             if library_filter_scope(bp,f)!=Some(scope){return;}
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8967,7 +9163,7 @@ pub(crate) fn apply_library_action(
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         LibraryAction::SaveDynamic { .. } => return, // An unscoped request cannot write.
-        LibraryAction::ScopedFilter{..}=>return,
+        LibraryAction::ScopedFilter{..}|LibraryAction::ResumeStoreOs{..}=>return,
     }
 
     if dirty_view {
@@ -10028,7 +10224,7 @@ pub(crate) fn build_game_detail_model(
         PrimaryCtaKind::Status { label: t!("Unavailable").into(), icon: icons::INFO }
     } else {
         let action = with_library(f.app, f.actions, |lib, cx| {
-            lib.action_for_copy(cx, id, installed.as_ref())
+            lib.detail_action_for_copy(cx, id, installed.as_ref())
         })
         .unwrap_or(MainAction::StorePage);
         let action = reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref());
@@ -10353,6 +10549,16 @@ fn detail_cancel_scope(
     None
 }
 
+// This exact sub-key changes when the CTA changes, and when an independent
+// verification finishes between paints of the same Play-labelled button.
+fn detail_operation_receipt(action: MainAction, worker: Option<(AppId,u64)>, integrity: Option<(u64,bool)>) -> Id {
+    Id::new((std::mem::discriminant(&action), worker, integrity))
+}
+
+fn detail_primary_release_matches(receipt: Option<Id>, current: Id, actionable: bool) -> bool {
+    actionable && receipt == Some(current)
+}
+
 pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId) -> DetailPrimaryScope {
     let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
     let copy = if soundtrack {
@@ -10363,7 +10569,7 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     let action = if soundtrack {
         MainAction::StorePage
     } else {
-        with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, copy.as_ref()))
+        with_library(f.app, f.actions, |lib, cx| lib.detail_action_for_copy(cx, id, copy.as_ref()))
             .unwrap_or(MainAction::StorePage)
     };
     let action = reconcile_detail_download_action(action, &f.app.state, id, copy.as_ref());
@@ -10398,7 +10604,8 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
             || (!preparing && match action {
                 MainAction::Play | MainAction::Install | MainAction::Update => licensed,
                 MainAction::StorePage | MainAction::Queued | MainAction::Busy { .. }
-                | MainAction::DownloadIssue { .. } => true,
+                | MainAction::DownloadIssue { .. } | MainAction::ViewPendingDownloads => true,
+                MainAction::IntegrityVerification => false,
                 _ => false,
             }));
     let download = download_status_for_copy(state, id, copy.as_ref()).map(|d|
@@ -10407,6 +10614,13 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     let worker = download.as_ref().and(state.held.worker()).filter(|(app, _)| *app == id);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let worker: Option<(AppId, u64)> = None;
+    // App-level worker is scope evidence only, not a selected-copy job.
+    // A terminal independent verify still changes the old Play receipt.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let pending_worker = state.held.worker().filter(|(app, _)| *app == id);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let pending_worker: Option<(AppId, u64)> = None;
+    let integrity = crate::builtin::library::detail_integrity_stamp(state, id);
     let key = Id::unique((
         ("bp-detail-primary", id, owner, state.steam_id, state.account.as_str(),
             std::mem::discriminant(&state.phase), state.online(), f.app.demo, login_epoch, state.launch_epoch),
@@ -10417,7 +10631,8 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
             licensed, soundtrack, std::mem::discriminant(&action), action_flags,
             std::mem::discriminant(&target), cancel, shared_job),
         (download, worker, native_job, state.download_queue.contains(&id),
-            cancel_scope.map(client::LaunchScope::turn_key)),
+            cancel_scope.map(client::LaunchScope::turn_key),
+            detail_operation_receipt(action,pending_worker,integrity)),
     ));
     DetailPrimaryScope { key, actionable: allowed, cancel_scope }
 }
@@ -10596,7 +10811,8 @@ pub(crate) fn apply_game_detail_action(
     let original_cancel = if matches!(action, GameDetailAction::PrimaryCta | GameDetailAction::OpenStorePage) {
         let receipt = super::steam_ui::detail::take_primary_release(ui);
         let current = detail_primary_scope(bp, f, id);
-        if receipt != Some(current.key) || (action == GameDetailAction::PrimaryCta && !current.actionable) {
+        if !detail_primary_release_matches(receipt,current.key,
+            action != GameDetailAction::PrimaryCta || current.actionable) {
             return;
         }
         current.cancel_scope
@@ -10637,7 +10853,7 @@ fn dispatch_game_detail_action(
             }
             if detail_copy_unavailable(bp, id, installed.as_ref()) { return; }
             let main_act = with_library(f.app, f.actions, |lib, cx| {
-                lib.action_for_copy(cx, id, installed.as_ref())
+                lib.detail_action_for_copy(cx, id, installed.as_ref())
             })
             .unwrap_or(MainAction::StorePage);
             let main_act = reconcile_detail_download_action(main_act, &f.app.state, id, installed.as_ref());
@@ -10670,6 +10886,14 @@ fn dispatch_game_detail_action(
                 bp.leave(ui.ctx());
             } else if target == GameButton::CurrentGameMenu {
                 bp.open_menu(f.now);
+            } else if main_act == MainAction::ViewPendingDownloads {
+                // This is the general Downloads destination, not a claim on
+                // any copy's hero row, pause, resume, cancel, or install.
+                open_detail_downloads(bp, ui, f, id, None);
+            } else if main_act == MainAction::IntegrityVerification {
+                // Independent verification is presented below the detail; its
+                // controls own their own receipt. No launch or download route.
+                return;
             } else if matches!(
                 main_act,
                 MainAction::DownloadIssue { .. } | MainAction::Busy { .. } | MainAction::Queued
@@ -10834,7 +11058,8 @@ fn gear_host_state(
     if launching == Some(id) || action == Some(MainAction::Preparing) { return S::Launching; }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if action == Some(MainAction::Finishing) { return S::Downloading; }
-    if matches!(action, Some(MainAction::Busy { .. } | MainAction::Queued | MainAction::DownloadIssue { .. })) {
+    if matches!(action, Some(MainAction::Busy { .. } | MainAction::Queued | MainAction::DownloadIssue { .. }
+        | MainAction::ViewPendingDownloads)) {
         return S::Downloading;
     }
     if has_copy { S::Installed } else { S::Absent }
@@ -10863,7 +11088,7 @@ fn gear_host_model(
     use super::steam_ui::game_menus::{GearHostModel, GearHostReceipt, GearHostState};
     let copy = copy.filter(|copy| copy.app_id == id);
     let library = with_library(f.app, f.actions, |lib, cx| (
-        lib.action_for_copy(cx, id, copy), lib.is_app_busy(cx, id), lib.launch_dialog_pending(),
+        lib.detail_action_for_copy(cx, id, copy), lib.is_app_busy(cx, id), lib.launch_dialog_pending(),
     ));
     let action = library.map(|(action, _, _)| reconcile_detail_download_action(action, &f.app.state, id, copy));
     let state = &f.app.state;
@@ -11205,7 +11430,14 @@ pub(crate) fn apply_gear_menu_action(
             match action {
                 A::Play | A::Install | A::Update => dispatch_game_detail_action(bp, ui, f, id,
                     super::steam_ui::detail::GameDetailAction::PrimaryCta, None),
-                A::Downloads => open_detail_downloads(bp, ui, f, id, copy.as_ref()),
+                A::Downloads => {
+                    // Re-use the live scoped action, not the previously
+                    // painted copy, to distinguish the neutral entry.
+                    let neutral = with_library(f.app, f.actions, |lib,cx|
+                        lib.detail_action_for_copy(cx,id,copy.as_ref()) == MainAction::ViewPendingDownloads)
+                        .unwrap_or(false);
+                    open_detail_downloads(bp, ui, f, id, if neutral { None } else { copy.as_ref() });
+                },
                 A::Resume => bp.leave(ui.ctx()),
                 A::RunningDetails => bp.open(Page::Game(id), f.now),
                 A::CancelLaunch => {
@@ -11832,7 +12064,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let action = if copy_unavailable {
         MainAction::StorePage
     } else {
-        let action = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, installed.as_ref()))
+        let action = with_library(f.app, f.actions, |lib, cx| lib.detail_action_for_copy(cx, id, installed.as_ref()))
             .unwrap_or(MainAction::StorePage);
         reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref())
     };
@@ -11865,7 +12097,8 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     } else { main_id };
     bp.preferred = Some(main_id);
     let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), &label, kind, progress);
-    if main.activated && !copy_unavailable && (!preparing || cancel_launch) {
+    if main.activated && !copy_unavailable && (!preparing || cancel_launch)
+        && (action != MainAction::IntegrityVerification || target != GameButton::Normal) {
         if shared_job {
             open_detail_downloads(bp, ui, f, id, installed.as_ref());
             return y - top + 100.0 * s;
@@ -11881,6 +12114,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             bp.leave(ui.ctx());
         } else if target == GameButton::CurrentGameMenu {
             bp.open_menu(f.now);
+        } else if action == MainAction::ViewPendingDownloads {
+            open_detail_downloads(bp, ui, f, id, None);
+            return y - top + 100.0 * s;
         } else if matches!(action, MainAction::DownloadIssue { .. }) {
             open_detail_downloads(bp, ui, f, id, installed.as_ref());
             return y - top + 100.0 * s;
@@ -23991,6 +24227,9 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 
 // ---------- Friends ----------
 
+#[path = "screens/friend_categories.rs"]
+mod friend_categories;
+
 /// Steam Game Mode friend sections on `Tab::Friends`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -24078,6 +24317,8 @@ fn group_friends<'a>(friends: &'a [model::Persona]) -> Vec<FriendSection<'a>> {
 struct FriendSectionOrder {
     // A flat name-sorted list has no status header, even with game headings.
     group: Option<FriendGroup>,
+    category: Option<(i32,String)>,
+    revision: Option<friend_categories::Revision>,
     members: Vec<model::SteamId>,
     row_by_focus: std::collections::HashMap<Id, usize>,
     game_headings: Vec<(usize, String)>,
@@ -24088,7 +24329,35 @@ impl FriendSectionOrder {
     fn from_members(group: Option<FriendGroup>, members: Vec<model::SteamId>,
                     game_headings: Vec<(usize, String)>, headings_before: Vec<usize>) -> Self {
         let row_by_focus = members.iter().enumerate().map(|(i, &id)| (friend_row_id(id), i)).collect();
-        Self { group, members, row_by_focus, game_headings, headings_before }
+        Self { group, category:None, revision:None, members, row_by_focus, game_headings, headings_before }
+    }
+
+    fn partition(&self)->friend_categories::Partition {
+        self.category.as_ref().map_or(friend_categories::Partition::Ordinary(self.group.map(FriendGroup::key)),
+            |(id,_)|friend_categories::Partition::Category(*id))
+    }
+    fn row_id(&self,sid:model::SteamId)->Id {
+        self.revision.map_or_else(||friend_row_id(sid),|revision|
+            friend_categories::row_id(revision,self.partition(),sid))
+    }
+    fn header_id(&self)->Option<Id>{
+        if let Some((id,_))=self.category.as_ref(){self.revision.map(|r|friend_categories::header_id(r,*id))}
+        else{self.group.map(FriendGroup::header_id)}
+    }
+    fn bind_revision(&mut self,revision:friend_categories::Revision) {
+        self.revision=Some(revision);
+        self.row_by_focus=self.members.iter().enumerate().map(|(i,&sid)|(self.row_id(sid),i)).collect();
+    }
+    fn collapsed(&self,ordinary:&std::collections::BTreeSet<u8>,custom:&friend_categories::Collapse)->bool{
+        if let Some((id,_))=self.category.as_ref(){custom.ids.contains(id)}
+        else{self.group.is_some_and(|group|ordinary.contains(&group.key()))}
+    }
+    fn still_live(&self,state:&client::State,sid:model::SteamId)->bool {
+        if sid==0||state.friends.get(&sid)!=Some(&model::Relationship::Friend){return false;}
+        let Some(revision)=self.revision else{return true;};
+        state.friend_groups_snapshot().is_some_and(|snapshot|snapshot.revision_key()==revision
+            && self.category.as_ref().is_none_or(|(id,_)|snapshot.groups().iter()
+                .any(|g|g.id()==*id&&g.members().contains(&sid))))
     }
 
     fn row_y(&self, row: usize, start: f32, pitch: f32, game_pitch: f32) -> f32 {
@@ -24234,6 +24503,9 @@ fn native_friend_sections(
 
 struct FriendRoster {
     stamp: u64,
+    owner_login:(u64,u64),
+    revision:Option<friend_categories::Revision>,
+    category_prefs:crate::app::FriendCategoryPrefs,
     sections: Vec<FriendSectionOrder>,
     online: usize,
     total: usize,
@@ -24244,11 +24516,30 @@ fn friend_row_id(sid: model::SteamId) -> Id {
     Id::unique(("bp-friend", sid))
 }
 
+#[cfg(test)]
 fn friend_roster(
     ctx: &egui::Context, state: &client::State, drafts: &super::chat_drafts::Drafts,
     collapsed: &std::collections::BTreeSet<u8>, native: Option<NativeFriendOrder>,
 ) -> std::sync::Arc<FriendRoster> {
+    friend_roster_with_categories(ctx,state,drafts,collapsed,native,None,Default::default(),&Default::default())
+}
+
+fn current_friend_category_snapshot(state:&client::State,owner:Option<u64>)->Option<&client::FriendGroupsSnapshot>{
+    let owner=owner.filter(|id|*id!=0)?;
+    let snapshot=state.friend_groups_snapshot()?;
+    let (current,login,connection,revision)=snapshot.revision_key();
+    (owner==current&&state.steam_id==owner&&state.launch_epoch==login&&login!=0&&connection!=0&&revision!=0)
+        .then_some(snapshot)
+}
+
+fn friend_roster_with_categories(
+    ctx: &egui::Context, state: &client::State, drafts: &super::chat_drafts::Drafts,
+    collapsed: &std::collections::BTreeSet<u8>, native: Option<NativeFriendOrder>,
+    category_owner:Option<u64>, category_prefs:crate::app::FriendCategoryPrefs,custom:&friend_categories::Collapse,
+) -> std::sync::Arc<FriendRoster> {
     use std::hash::{DefaultHasher, Hash, Hasher};
+    let snapshot=native.and_then(|_|current_friend_category_snapshot(state,category_owner));
+    let revision=snapshot.map(|s|s.revision_key());
     let mut h = DefaultHasher::new();
     state.steam_id.hash(&mut h);
     state.launch_epoch.hash(&mut h);
@@ -24256,6 +24547,9 @@ fn friend_roster(
     i18n::language().code().hash(&mut h);
     collapsed.hash(&mut h);
     native.hash(&mut h);
+    revision.hash(&mut h);
+    category_prefs.hash(&mut h);
+    custom.ids.hash(&mut h);
     let mut total = 0usize;
     for (&id, rel) in &state.friends {
         if *rel != model::Relationship::Friend { continue; }
@@ -24279,11 +24573,51 @@ fn friend_roster(
     // friend_list clones and sorts; never call it on a cache hit.
     let list = state.friend_list();
     let (first, online, sections) = if let Some(options) = native {
-        let sections = native_friend_sections(state, &list, options);
         let online = list.iter().filter(|p| native_friend_status(p) != FriendGroup::Offline).count();
-        let first = sections.iter().filter(|section| {
-            section.group.is_none_or(|group| !collapsed.contains(&group.key()))
-        }).find_map(|section| section.members.first().copied()).map(friend_row_id);
+        let sections=if let Some(snapshot)=snapshot {
+            let groups:Vec<_>=snapshot.groups().iter().map(|g|friend_categories::Group{
+                id:g.id(),name:g.name().to_owned(),members:g.members().to_vec(),
+            }).collect();
+            let members:Vec<_>=list.iter().filter(|p|state.friends.get(&p.steam_id)==Some(&model::Relationship::Friend))
+                .map(|p|{
+                    let real=state.personas.get(&p.steam_id).filter(|q|q.steam_id==p.steam_id);
+                    let offline=real.and_then(|q|match q.state {
+                        PersonaState::Offline|PersonaState::Invisible=>Some(true),
+                        _ if (1..=6).contains(&q.state.as_u32())=>Some(false),
+                        _=>None,
+                    });
+                    let game_block=options.group_by_game&&real.and_then(native_friend_app).is_some_and(|id|
+                        state.app_name(id).is_some_and(|n|!n.trim().is_empty())
+                        ||real.is_some_and(|q|q.game_name.as_deref().is_some_and(|n|!n.trim().is_empty())));
+                    friend_categories::Member{sid:p.steam_id,offline,game_block}
+                }).collect();
+            let plan=friend_categories::project(revision,&groups,&members,category_prefs,options.sort_status,false);
+            let ordinary:Vec<_>=list.iter().filter(|p|plan.ordinary.contains(&p.steam_id)).cloned().collect();
+            let mut sections=native_friend_sections(state,&ordinary,options);
+            // Category membership never depends on expansion or display names.
+            let people:std::collections::BTreeMap<_,_>=list.iter().map(|p|(p.steam_id,p)).collect();
+            let mut custom_sections=Vec::new();
+            for mut group in plan.groups {
+                group.members.sort_by_cached_key(|id| {
+                    let p=people[id];
+                    let rank=if !options.sort_status {0} else {match native_friend_status(p) {
+                        FriendGroup::InGame=>0,FriendGroup::Offline=>3,
+                        FriendGroup::Online if !options.ignore_away_sort
+                            &&matches!(p.state,PersonaState::Away|PersonaState::Snooze|PersonaState::Busy)=>2,
+                        FriendGroup::Online=>1,
+                    }};
+                    (rank,super::steam_skin_views::friend_display_name(p,true,options.nickname_parens).to_lowercase(),*id)
+                });
+                let mut section=FriendSectionOrder::from_members(None,group.members,Vec::new(),Vec::new());
+                section.category=Some((group.id,group.name));
+                custom_sections.push(section);
+            }
+            custom_sections.append(&mut sections);
+            for section in &mut custom_sections{section.bind_revision(snapshot.revision_key());}
+            custom_sections
+        }else{native_friend_sections(state,&list,options)};
+        let first=sections.iter().filter(|section|!section.collapsed(collapsed,custom))
+            .find_map(|section|section.members.first().map(|&sid|section.row_id(sid)));
         (first, online, sections)
     } else {
         let first = chat_history::default_friend_focus_target(&list, collapsed).map(friend_row_id);
@@ -24295,7 +24629,7 @@ fn friend_roster(
         }).collect();
         (first, online, sections)
     };
-    let roster = std::sync::Arc::new(FriendRoster { stamp, sections, online, total, first });
+    let roster = std::sync::Arc::new(FriendRoster { stamp, owner_login:(state.steam_id,state.launch_epoch), revision, category_prefs, sections, online, total, first });
     ctx.data_mut(|d| d.insert_temp(key, roster.clone()));
     roster
 }
@@ -24421,6 +24755,123 @@ fn voice_entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect,
     false
 }
 
+fn remembered_chat_label(state: &client::State, target: crate::app::chat_tab_restore::Target) -> Option<String> {
+    use crate::app::chat_tab_restore::Target;
+    match target {
+        Target::Friend(peer) => {
+            let persona = state.personas.get(&peer).filter(|p| p.steam_id == peer)?;
+            let name = persona.display_name();
+            (!name.trim().is_empty()).then_some(name)
+        }
+        Target::Group(group, room) => {
+            let g = state.chat_groups.get(&group).filter(|g| g.id == group)?;
+            let name = state.group_display_name(g);
+            let channel = g.channel(room).filter(|c| !c.voice_allowed)?;
+            (!name.trim().is_empty() && !channel.name.trim().is_empty()).then(||
+                format!("{name} · {}", channel.name))
+        }
+    }
+}
+
+fn remembered_chat_row_ready(bp: &BigPicture, ui: &Ui, f: &Frame,
+    scope: crate::app::chat_tab_restore::Scope, visit: u64, rect: Rect, clip: Rect) -> bool {
+    bp.active && bp.page() == Page::Tab(Tab::Friends) && bp.page_focus_epoch == visit
+        && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
+        && super::handoff::focused(ui.ctx()) && !bp.pin_modal_open()
+        && rect.is_positive() && rect.width() >= paint::MIN_HIT_TARGET_PX
+        && clip.contains(rect.min) && clip.contains(rect.max)
+        && f.app.chat_tab_restore_scope() == Some(scope)
+}
+
+fn remembered_chats(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
+    left: f32, mut y: f32, width: f32, s: f32) -> (f32, bool) {
+    use crate::app::chat_tab_restore::View;
+    use super::steam_ui::primitives::sp_row_action;
+    let Some(scope) = f.app.chat_tab_restore_scope().filter(|scope|
+        f.app.prefs.chat_tab_restore.enabled(scope.owner)) else {
+        bp.chat_tab_restore_view = None;
+        return (y, false);
+    };
+    if !bp.active || bp.page() != Page::Tab(Tab::Friends) || !ui.is_enabled()
+        || !ui.is_visible() || !super::handoff::focused(ui.ctx()) || bp.pin_modal_open() {
+        bp.chat_tab_restore_view = None;
+        return (y, false);
+    }
+    let visit = bp.page_focus_epoch;
+    let revision = f.app.prefs.chat_tab_restore.revision();
+    let clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
+    if bp.chat_tab_restore_view.as_ref().is_some_and(|view| !view.current(
+        &f.app.chat_tab_restore_session, &f.app.state, &f.app.prefs.chat_tab_restore, scope, visit)) {
+        bp.chat_tab_restore_view = None;
+    }
+    let row_h = (52.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let action_h = (68.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let gap = 4.0 * s;
+    let row = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+    let key = private_ui_id(("remember-chats-request", scope, visit, revision));
+    let hit = sp_row_action(ui, &mut bp.focus, key, row, clip,
+        t!("Restore remembered chats"), None, None, false, s);
+    y = row.bottom() + gap;
+    let requested = hit.activated && remembered_chat_row_ready(bp, ui, f, scope, visit, row, clip);
+    if requested {
+        // Explicit request ONLY snapshots currently permitted inactive IDs.
+        // This same edge cannot open or close a newly shown candidate.
+        bp.chat_tab_restore_view = bp.chat_tab_restore_request.checked_add(1).and_then(|request| {
+            bp.chat_tab_restore_request = request;
+            View::request(&f.app.chat_tab_restore_session, &f.app.state,
+                &f.app.prefs.chat_tab_restore, scope, visit, request)
+        });
+        ui.ctx().request_repaint();
+    }
+    let Some(view) = bp.chat_tab_restore_view.as_ref() else { return (y, false); };
+    let request = view.request_id();
+    let items = view.items(&f.app.chat_tab_restore_session, &f.app.state,
+        &f.app.prefs.chat_tab_restore, scope, visit);
+    let rows: Vec<_> = items.into_iter().filter_map(|item|
+        remembered_chat_label(&f.app.state, item.target).map(|label| (item,label))).collect();
+    if rows.is_empty() {
+        paint::line(ui.painter(), pos2(left+14.0*s,y+12.0*s), Align2::LEFT_TOP,
+            t!("No remembered chats are currently available."),
+            w::font_medium(16.0*s), super::steam_skin::SpPalette::GREYNEUTRAL_11,
+            (width-28.0*s).max(1.0));
+        return (y+row_h+gap,false);
+    }
+    let mut action_taken = requested;
+    for (item, label) in rows {
+        let open_row = Rect::from_min_size(pos2(left,y), vec2(width,action_h));
+        let open_key = private_ui_id(("remember-chats-open",scope,visit,request,item.target));
+        let hit = sp_row_action(ui, &mut bp.focus, open_key, open_row, clip, &label,
+            Some(t!("Open chat")), None, false, s);
+        y = open_row.bottom()+gap;
+        if !action_taken && hit.activated && remembered_chat_row_ready(bp,ui,f,scope,visit,open_row,clip)
+            && bp.chat_tab_restore_view.as_ref().is_some_and(|view| view.permits(
+                &f.app.chat_tab_restore_session,&f.app.state,&f.app.prefs.chat_tab_restore,scope,visit,item))
+        {
+            // The existing reviewed navigation owns draft admission; the
+            // normal transcript only starts if its actual page opens.
+            open_chat_reviewed(bp,f,item.target.into());
+            if bp.page() != Page::Tab(Tab::Friends) { return (y,true); }
+            action_taken = true; // draft blocked: keep normal scroll/focus ownership
+        }
+        let close_row=Rect::from_min_size(pos2(left,y),vec2(width,action_h));
+        let close_key=private_ui_id(("remember-chats-close",scope,visit,request,item.target));
+        let hit=sp_row_action(ui,&mut bp.focus,close_key,close_row,clip,
+            t!("Close remembered chat"),Some(&label),None,false,s);
+        y=close_row.bottom()+gap;
+        if !action_taken && hit.activated && remembered_chat_row_ready(bp,ui,f,scope,visit,close_row,clip)
+            && bp.chat_tab_restore_view.as_mut().is_some_and(|view| view.close(
+                &f.app.chat_tab_restore_session,&f.app.state,&mut f.app.prefs.chat_tab_restore,scope,visit,item))
+        {
+            // Keep the rest of the layout registered for this pass;
+            // the removed item is inert, and the next pass prunes it.
+            action_taken = true;
+            ui.ctx().request_repaint();
+        }
+    }
+    (y,false)
+}
+
 fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
@@ -24433,7 +24884,22 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         group_by_game: f.app.prefs.friends_group_by_game,
         nickname_parens: f.app.prefs.friends_nickname_parens,
     });
-    let roster = friend_roster(ui.ctx(), &f.app.state, &bp.drafts, &bp.friends_collapsed, native_order);
+    let category_owner=(!f.app.demo&&!f.app.exiting).then(||crate::offline_ui::session_owner(&f.app.state)).flatten();
+    let prefs=f.app.prefs.friend_category_prefs(category_owner);
+    let snapshot=native_order.and_then(|_|current_friend_category_snapshot(&f.app.state,category_owner));
+    let revision=snapshot.map(|s|s.revision_key());
+    let collapse_key=Id::unique(("bp-friend-category-collapse",ui.ctx().viewport_id()));
+    let mut custom=ui.data(|d|d.get_temp::<friend_categories::Collapse>(collapse_key)).unwrap_or_default();
+    if custom.scope!=revision {
+        let ids=snapshot.map(|s|s.groups().iter().map(|g|friend_categories::Group{
+            id:g.id(),name:String::new(),members:Vec::new()
+        }).collect::<Vec<_>>()).unwrap_or_default();
+        custom.observe(revision,&ids);
+    }
+    ui.data_mut(|d|d.insert_temp(collapse_key,custom.clone()));
+    let previous=ui.data(|d|d.get_temp::<std::sync::Arc<FriendRoster>>(Id::unique("bp-friends-roster-order")));
+    let roster = friend_roster_with_categories(ui.ctx(), &f.app.state, &bp.drafts, &bp.friends_collapsed,
+        native_order,category_owner,prefs,&custom);
     // mod.rs pairs focus.pause_frame() with content.disable() for QAM, menus and OSK.
     let active = ui.is_enabled();
     let clip = ui.clip_rect();
@@ -24504,6 +24970,11 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         ui.ctx().data_mut(|d| d.insert_temp(tab_key, active_tab));
         sy = tab_rect.bottom() + 14.0 * vs;
+        // Both Friends and Group chats can explicitly reveal the same owner's
+        // inactive bookmarks; switching the native tab never requests them.
+        let (next, acted) = remembered_chats(bp,ui,f,f_left,sy,f_width,vs);
+        sy = next;
+        if acted { return (sy - top + 20.0 * vs).max(f.view.height()); }
 
         if active_tab == 1 {
             let (next, expanded) = chat_invites::group_management(bp, ui, f,
@@ -24566,23 +25037,67 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             return (sy - top + 300.0 * vs).max(f.view.height());
         }
 
-        // `X` toggles the focused collapsible friend group (or collapses/expands all groups).
-        if f.app.prefs.friends_sort_status && active && f.x && !bp.focus.moved {
-            let focused_group = bp.focus.current.and_then(|cur| {
-                roster.sections.iter().find_map(|sec| {
-                    let group = sec.group?;
-                    (group.header_id() == cur || sec.row_by_focus.contains_key(&cur)).then_some(group)
+        // A changed revision/settings projection retires the original painted
+        // action. Restore only the same live category/ordinary partition and
+        // friend, never a different row at the old coordinate or ordinal.
+        let retired=active&&previous.as_ref().is_some_and(|old|
+            (old.revision!=roster.revision||old.category_prefs!=roster.category_prefs||old.owner_login!=roster.owner_login)
+            && (old.revision.is_some()||roster.revision.is_some()));
+        if retired {
+            let current=bp.focus.current;
+            let original=previous.as_ref().and_then(|old|{
+                let same=old.owner_login==roster.owner_login&&old.revision.zip(roster.revision)
+                    .is_some_and(|(a,b)|friend_categories::same_session(a,b));
+                if !same{return None;}
+                let key=current?;
+                old.sections.iter().find_map(|section|{
+                    if section.header_id()==Some(key){Some((section.partition(),None))}
+                    else{section.row_by_focus.get(&key).and_then(|&i|section.members.get(i).copied())
+                        .map(|sid|(section.partition(),Some(sid)))}
                 })
             });
-            if let Some(group) = focused_group {
-                toggle_friend_group(bp, group);
-            } else {
-                let groups = roster.sections.iter().filter_map(|sec| sec.group);
-                let all_collapsed = groups.clone().all(|group| bp.friends_collapsed.contains(&group.key()));
-                if all_collapsed {
-                    bp.friends_collapsed.clear();
-                } else {
-                    bp.friends_collapsed.extend(groups.map(FriendGroup::key));
+            let belonged=previous.as_ref().is_some_and(|old|current.is_some_and(|key|old.sections.iter()
+                .any(|sec|sec.header_id()==Some(key)||sec.row_by_focus.contains_key(&key))));
+            if belonged{
+                bp.focus.current=original.and_then(|(partition,sid)|roster.sections.iter()
+                    .find(|sec|sec.partition()==partition).and_then(|sec|{
+                        if let Some(sid)=sid.filter(|sid|sec.members.contains(sid)&&sec.still_live(&f.app.state,*sid)){
+                            if !sec.collapsed(&bp.friends_collapsed,&custom){return Some(sec.row_id(sid));}
+                        }
+                        sec.header_id()
+                    }));
+                bp.focus.by_pointer=false;bp.focus.moved=false;
+            }
+            bp.focus.take_press();bp.focus.suppress_drawer_pointer();
+        }
+
+        let input_scope=Id::new(("native-friends-category-visit",category_owner,f.app.state.launch_epoch,
+            revision,prefs,bp.page_focus_epoch,active_tab));
+        let mut gate=(revision.is_some()).then(||friend_categories::InputGate::begin(ui,input_scope,
+            active&&super::handoff::focused(ui.ctx())&&!ui.ctx().will_discard(),!retired));
+
+        // X toggles the focused collapsible section, maintaining separate
+        // full i32 custom category identity and ordinary u8 status collapses.
+        if active && f.x && !bp.focus.moved && !retired
+            && roster.sections.iter().any(|sec|sec.header_id().is_some())
+        {
+            let focused=bp.focus.current.and_then(|cur|roster.sections.iter()
+                .find(|sec|sec.header_id().is_some()&&(sec.header_id()==Some(cur)||sec.row_by_focus.contains_key(&cur))));
+            if let Some(section)=focused{
+                if let Some((id,_))=section.category.as_ref(){
+                    custom.toggle(*id);bp.focus.current=section.header_id();
+                }else if let Some(group)=section.group{
+                    toggle_friend_group(bp,group);
+                }
+            }else{
+                let all_collapsed=roster.sections.iter().filter(|sec|sec.header_id().is_some())
+                    .all(|sec|sec.collapsed(&bp.friends_collapsed,&custom));
+                for sec in &roster.sections{
+                    if let Some((id,_))=sec.category.as_ref(){
+                        if all_collapsed{custom.ids.remove(id);}else{custom.ids.insert(*id);}
+                    }else if let Some(group)=sec.group{
+                        if all_collapsed{bp.friends_collapsed.remove(&group.key());}else{bp.friends_collapsed.insert(group.key());}
+                    }
                 }
             }
             ui.ctx().request_repaint();
@@ -24595,9 +25110,8 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let pitch = row_h + row_gap;
         let game_pitch = 30.0 * vs;
         for section in &roster.sections {
-            let mut collapsed = section.group.is_some_and(|group| bp.friends_collapsed.contains(&group.key()));
-            if let Some(group) = section.group {
-                let header_id = group.header_id();
+            let mut collapsed = section.collapsed(&bp.friends_collapsed,&custom);
+            if let Some(header_id) = section.header_id() {
                 first_header = first_header.or(Some(header_id));
                 let header_h = (44.0 * vs).max(paint::MIN_HIT_TARGET_PX);
                 let header_rect = Rect::from_min_size(pos2(f_left, sy), vec2(f_width, header_h));
@@ -24607,20 +25121,54 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     Hit { focused: bp.focus.current == Some(header_id), activated: false, glow: 0.0, response: None }
                 };
                 if header_hit.focused { bp.focus.hide_ring(); }
-                if header_hit.activated {
-                    collapsed = toggle_friend_group(bp, group);
+                let permitted=if let Some(gate)=gate.as_mut(){
+                    gate.allow(header_id,header_rect,clip,&header_hit)
+                }else{header_hit.activated};
+                if permitted && !retired {
+                    if let Some((id,_))=section.category.as_ref(){
+                        if f.app.state.friend_groups_snapshot().is_some_and(|s|Some(s.revision_key())==section.revision
+                            && s.groups().iter().any(|g|g.id()==*id)){
+                            collapsed=custom.toggle(*id);bp.focus.current=Some(header_id);
+                        }
+                    }else if let Some(group)=section.group{
+                        collapsed=toggle_friend_group(bp,group);
+                    }
                     ui.ctx().request_repaint();
                 }
                 if header_rect.intersect(clip).is_positive() {
-                    ssv::paint_collapsable_friend_group_row(
-                        ui.painter(), header_rect, group.steam_status(), section.members.len(),
-                        collapsed, header_hit.focused, vs,
-                    );
+                    if let Some((_,name))=section.category.as_ref(){
+                        let p=ui.painter().with_clip_rect(header_rect.intersect(clip));
+                        let ink=if header_hit.focused{SpPalette::FOCUS_INK}else{SpPalette::HIGH_EMPHASIS};
+                        if header_hit.focused{p.rect_filled(header_rect,egui::CornerRadius::ZERO,SpPalette::FOCUS_BG);}
+                        let glyph=pos2(header_rect.left()+14.0*vs,header_rect.center().y);
+                        let d=4.5*vs;
+                        let (a,b,c)=if collapsed{
+                            (glyph+vec2(-d,-d),glyph+vec2(d,0.0),glyph+vec2(-d,d))
+                        }else{(glyph+vec2(-d,-d),glyph+vec2(0.0,d),glyph+vec2(d,-d))};
+                        let stroke=egui::Stroke::new((1.7*vs).max(1.0),ink);
+                        p.line_segment([a,b],stroke);p.line_segment([b,c],stroke);
+                        let count=format!("({})",section.members.len());
+                        let font=w::font_semibold(17.0*vs);
+                        let count_width=paint::text_width(&p,&count,font.clone());
+                        let (label_rect,count_rect)=friend_categories::header_text_rects(header_rect,vs,count_width);
+                        paint::line(&p,label_rect.left_center(),Align2::LEFT_CENTER,
+                            name,font.clone(),ink,label_rect.width().max(1.0));
+                        paint::line(&p,count_rect.right_center(),Align2::RIGHT_CENTER,
+                            &count,font,ink,count_rect.width().max(1.0));
+                        if let Some(response)=&header_hit.response{
+                            response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,active,name));
+                        }
+                    }else if let Some(group)=section.group{
+                        ssv::paint_collapsable_friend_group_row(
+                            ui.painter(), header_rect, group.steam_status(), section.members.len(),
+                            collapsed, header_hit.focused, vs,
+                        );
+                    }
                 }
                 sy += header_h + 4.0 * vs;
             }
             if !collapsed {
-                first_row = first_row.or_else(|| section.members.first().copied().map(friend_row_id));
+                first_row = first_row.or_else(|| section.members.first().map(|&sid|section.row_id(sid)));
                 for (i, (member, title)) in section.game_headings.iter().enumerate() {
                     let y = sy + *member as f32 * pitch + i as f32 * game_pitch;
                     let rect = Rect::from_min_size(pos2(f_left, y), vec2(f_width, game_pitch));
@@ -24647,11 +25195,17 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     let sid = section.members[k];
                     let ry = section.row_y(k, sy, pitch, game_pitch);
                     let container = Rect::from_min_size(pos2(f_left, ry), vec2(f_width, row_h));
-                    let card_id = friend_row_id(sid);
+                    let card_id = section.row_id(sid);
                     let on_screen = container.intersect(clip).is_positive();
                     let focused = if active {
                         let hit = bp.focus.item(ui, card_id, container, clip, Place::Page);
-                        if hit.activated { bp.open(Page::Friend(sid), f.now); }
+                        let permitted=if let Some(gate)=gate.as_mut(){gate.allow(card_id,container,clip,&hit)}
+                            else{hit.activated};
+                        if permitted && !retired && on_screen && section.still_live(&f.app.state,sid) {
+                            // The existing parent Page::Friend return remembers
+                            // the exact typed focus key; no alternate contact.
+                            bp.open(Page::Friend(sid), f.now);
+                        }
                         if hit.focused {
                             bp.focus.hide_ring();
                             if let Some(g) = f.app.state.personas.get(&sid).and_then(native_friend_app) {
@@ -24712,7 +25266,10 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     let fr = f.app.state.personas.get(&sid);
                     let url = art::avatar_full(fr.and_then(|p| p.avatar_hash.as_deref()));
                     let inset = (2.5 * vs).max(1.5);
-                    let _ = w::paint_cover(ui, row.avatar_rect.shrink(inset), &url, egui::CornerRadius::ZERO);
+                    let rect = row.avatar_rect.shrink(inset);
+                    let current = bp.page() == Page::Tab(Tab::Friends) && active_tab == 0;
+                    let _ = paint_native_friend_avatar(bp, ui, f, Some(sid), rect, &url,
+                        egui::CornerRadius::ZERO, current);
                 }
                 sy += section.members.len() as f32 * pitch
                     + section.game_headings.len() as f32 * game_pitch + 12.0 * vs;
@@ -24720,6 +25277,8 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 sy += 6.0 * vs;
             }
         }
+        if let Some(gate)=gate{gate.finish(ui);}
+        ui.data_mut(|d|d.insert_temp(collapse_key,custom));
         if let Some(first) = first_row.or(first_header) {
             bp.preferred = Some(first);
         }
@@ -25195,6 +25754,86 @@ fn friend_offline_status(persona: &model::Persona, now: u64) -> String {
     } else {
         t!("Offline").to_owned()
     }
+}
+
+// Only item paths produced by the existing profile loader, and only from
+// the established cache-only loader: a missing GIF/WebP/APNG must not initiate
+// a bulk fetch while visiting Friends. Static art retains its original path.
+fn cached_friend_motion_uri(raw: &str) -> Option<String> {
+    let path = raw.strip_prefix("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/")?;
+    if path.is_empty() || path.len() > 1024
+        || path.split('/').any(|part| part.is_empty() || part == "." || part == ".."
+            || !part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    {
+        return None;
+    }
+    let (_, suffix) = path.rsplit_once('.')?;
+    if !["gif", "webp", "png", "apng"].iter().any(|ext| suffix.eq_ignore_ascii_case(ext)) {
+        return None;
+    }
+    Some(format!("{}{}", crate::image_cache::CACHED_ART_PREFIX, raw))
+}
+
+fn friend_motion_sources(
+    active: bool, reduced: bool, committed: bool, pending: bool, visible: bool,
+    subject: Option<model::SteamId>, profile: Option<(Option<&str>, Option<&str>)>,
+) -> (Option<String>, Option<String>) {
+    if !active || reduced || !committed || pending || !visible || !subject.is_some_and(|id| id != 0) {
+        return (None, None);
+    }
+    let (avatar, frame) = profile.unwrap_or((None, None));
+    (avatar.and_then(cached_friend_motion_uri), frame.and_then(cached_friend_motion_uri))
+}
+
+fn paint_native_friend_avatar(
+    bp: &BigPicture, ui: &Ui, f: &Frame, subject: Option<model::SteamId>,
+    rect: Rect, static_url: &str, radius: egui::CornerRadius, current: bool,
+) -> bool {
+    let (committed, pending, _) = f.app.prefs.friend_avatar_motion();
+    let active = current && bp.active && !bp.in_game() && ui.is_enabled()
+        && !f.app.demo && !f.app.exiting && super::handoff::focused(ui.ctx());
+    let visible = rect.is_positive() && ui.is_rect_visible(rect)
+        && ui.clip_rect().contains_rect(rect) && f.view.contains_rect(rect);
+    let reduced = f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
+    let subject = subject.filter(|id| active && visible && committed && !pending && !reduced
+        && live_friend_owner(&f.app.state, *id).is_some()
+        && f.app.state.personas.get(id).is_some_and(|p| !chat_history::presence_hidden(p)));
+    let profile = subject.and_then(|id| f.app.state.current_profile_avatar_motion(id));
+    let (avatar, frame) = friend_motion_sources(active, reduced, committed, pending, visible, subject, profile);
+    let painted = avatar.as_deref().is_some_and(|url| w::paint_cover_animated(ui, rect, url, radius, 24.0))
+        || w::paint_cover(ui, rect, static_url, radius);
+    // Frame art is independent of animated avatar availability, but never
+    // overlays a missing base, a group icon, or another person's placeholder.
+    if painted && let Some(frame) = frame.as_deref() {
+        let _ = w::paint_contain_animated(ui, rect, frame, Align2::CENTER_CENTER, 24.0);
+    }
+    painted
+}
+
+#[cfg(test)]
+#[test]
+fn w52_native_friend_motion_cache_urls_and_visibility_fail_closed() {
+    let avatar = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/1/avatar.gif";
+    let frame = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/1/frame.png";
+    let both = friend_motion_sources(true, false, true, false, true, Some(2), Some((Some(avatar), Some(frame))));
+    assert_eq!(both.0, Some(format!("{}{}", crate::image_cache::CACHED_ART_PREFIX, avatar)));
+    assert!(both.1.is_some());
+    assert_eq!(friend_motion_sources(true,false,true,false,true,Some(2),Some((None,Some(frame)))), (None,both.1.clone()));
+    assert_eq!(friend_motion_sources(true,false,true,false,true,Some(2),Some((Some(avatar),None))), (both.0.clone(),None));
+    for (active,reduced,on,pending,visible,subject) in [
+        (false,false,true,false,true,Some(2)),
+        (true,true,true,false,true,Some(2)),
+        (true,false,false,false,true,Some(2)),
+        (true,false,true,true,true,Some(2)),
+        (true,false,true,false,false,Some(2)),
+        (true,false,true,false,true,None),
+    ] {
+        assert_eq!(friend_motion_sources(active,reduced,on,pending,visible,subject,Some((Some(avatar),Some(frame)))), (None,None));
+    }
+    assert_eq!(friend_motion_sources(true,false,true,false,true,Some(2),None),(None,None));
+    assert!(cached_friend_motion_uri("https://other.invalid/avatar.gif").is_none());
+    assert!(cached_friend_motion_uri("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/../avatar.gif").is_none());
+    assert!(cached_friend_motion_uri("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/avatar.gif?secret=x").is_none());
 }
 
 fn live_friend_owner(state: &client::State, recipient: model::SteamId) -> Option<model::SteamId> {
@@ -26328,7 +26967,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             egui::Stroke::new((1.0 * s).max(1.0), super::steam_skin::SpPalette::FIELD_SEPARATOR),
         );
         let av_r = paint::radius(2.0 * s);
-        if !w::paint_cover(ui, av, &avatar, av_r) {
+        let subject = match target { ChatTarget::Friend(id) => Some(id), ChatTarget::Group(..) => None };
+        let current = bp.page() == Page::Chat(target) && notice_uncovered_at_start;
+        if !paint_native_friend_avatar(bp, ui, f, subject, av, &avatar, av_r, current) {
             p.rect_filled(av, av_r, super::steam_skin::SpPalette::GREYNEUTRAL_6);
         }
         p.rect_stroke(av, av_r, egui::Stroke::new((2.5 * s).max(1.5), color), egui::StrokeKind::Inside);
@@ -29217,6 +29858,8 @@ mod steam_skin_screens_tests {
                 full_controller: false,
             },
             playtime_mins: 0,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            playtime_known: false,
             sort_now: Some(u64::MAX),
         };
 
@@ -29736,6 +30379,55 @@ mod steam_skin_screens_tests {
             );
             assert!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)).is_some());
         }
+    }
+
+    #[test]
+    fn w52_detail_app_pending_and_integrity_faces_have_distinct_fresh_receipts() {
+        use crate::bigpicture::steam_ui::game_menus::{GearHostAction as A, GearHostState as S};
+        let pending = MainAction::ViewPendingDownloads;
+        let verifying = MainAction::IntegrityVerification;
+        let (label, icon, _, progress) = detail_transfer_button(pending, GameButton::Normal, None, false);
+        assert_eq!(label, t!("View Downloads"));
+        assert_eq!(icon, icons::DOWNLOAD);
+        assert_eq!(progress, None);
+        assert_eq!(detail_download_issue_subtitle(pending), None);
+        let (label, icon, _, progress) = detail_transfer_button(verifying, GameButton::Normal, None, false);
+        assert_eq!(label, t!("File integrity verification"));
+        assert_eq!(icon, icons::CLOCK);
+        assert_eq!(progress, None);
+        assert_eq!(detail_download_issue_subtitle(verifying), None);
+        assert_eq!(gear_host_state(42,true,false,None,None,Some(pending)),S::Downloading);
+        assert_eq!(gear_host_primary(S::Downloading,false,Some(pending),false,false),Some(A::Downloads));
+        assert_eq!(gear_host_state(42,true,false,None,None,Some(verifying)),S::Installed);
+        assert_eq!(gear_host_primary(S::Installed,true,Some(verifying),false,false),None);
+        assert_eq!(game_button(true,Some(42),42,verifying),GameButton::Resume);
+        assert_eq!(gear_host_state(42,true,false,Some(42),None,Some(verifying)),S::Running);
+        let base = Id::new("detail-fixture");
+        let old = launch_action_id(base, MainAction::Update, GameButton::Normal, None);
+        let view = launch_action_id(base, pending, GameButton::Normal, None);
+        let verify = launch_action_id(base, verifying, GameButton::Normal, None);
+        let play = launch_action_id(base, MainAction::Play, GameButton::Normal, None);
+        assert_ne!(old,view);
+        assert_ne!(verify,view);
+        assert_ne!(verify,play);
+        assert_ne!(old,play);
+        // Exercise the same release comparator the real controller/touch
+        // dispatch calls, including same label before/after terminal verify.
+        let update = detail_operation_receipt(MainAction::Update,None,None);
+        let first = detail_operation_receipt(pending,None,None);
+        let worker = detail_operation_receipt(pending,Some((42,11)),None);
+        let verify_active = detail_operation_receipt(verifying,None,Some((12,true)));
+        let old_play = detail_operation_receipt(MainAction::Play,None,None);
+        let new_play = detail_operation_receipt(MainAction::Play,None,Some((12,false)));
+        assert!(!detail_primary_release_matches(Some(update),first,true));
+        assert!(!detail_primary_release_matches(Some(first),worker,true));
+        assert!(detail_primary_release_matches(Some(worker),worker,true));
+        assert!(!detail_primary_release_matches(Some(old_play),verify_active,false));
+        assert!(!detail_primary_release_matches(Some(verify_active),verify_active,false));
+        assert!(!detail_primary_release_matches(Some(verify_active),new_play,true));
+        assert!(!detail_primary_release_matches(Some(old_play),new_play,true));
+        assert!(detail_primary_release_matches(Some(new_play),new_play,true));
+        assert!(!detail_primary_release_matches(None,new_play,true));
     }
 
     #[test]

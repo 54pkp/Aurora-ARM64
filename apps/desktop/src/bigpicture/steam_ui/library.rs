@@ -24,6 +24,13 @@
 pub(super) mod gap15;
 #[path = "gap16_filter.rs"]
 mod gap16_filter;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[path = "library/mixed_collection.rs"]
+mod mixed_collection;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) use mixed_collection::{
+    Candidate as MixedCollectionCandidate, MixedMembers, Rank as MixedCollectionRank, Source as MixedCollectionSource,
+};
 
 use egui::epaint::Shadow;
 use egui::text::{LayoutJob, TextFormat};
@@ -487,6 +494,7 @@ impl ShortcutView {
 pub(crate) struct LibraryTabCounts {
     pub great_on_deck: usize,
     pub steamos_coverage:client::StoreOsCoverage,
+    pub steamos_resume:Option<client::StoreOsResumeOffer>,
     pub all_games: usize,
     pub installed: usize,
     pub favorites: usize,
@@ -565,7 +573,7 @@ pub(crate) struct LibraryModel {
     /// Active drilled-in collection name when browsing inside a specific collection.
     pub drilled_collection: Option<(CollectionKey, String)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub typed_members: std::collections::HashMap<Id, client::collections::local::Member>,
+    pub typed_members: MixedMembers,
     pub games: Vec<LibraryCapsuleItem>,
     pub collections: Vec<LibraryCollectionCard>,
     pub shortcuts: Vec<LibraryShortcutItem>,
@@ -1058,6 +1066,7 @@ pub(crate) struct DynamicFilterReturn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryAction {
     SelectTab(LibraryTab),
+    ResumeStoreOs {scope:FilterScope,offer:client::StoreOsResumeOffer},
     OpenGame(AppId),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     OpenCollectionMember { collection: CollectionKey, member: client::collections::local::Member },
@@ -1996,6 +2005,10 @@ impl<'a> LibraryDrawInput<'a> {
 /// cards have their own focus IDs and must not open a different game's menu.
 fn options_card(model: &LibraryModel, focused: Option<Id>) -> Option<AppId> {
     let focused = focused?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if is_typed_collection(model) {
+        return model.typed_members.steam_target(focused, &model.games);
+    }
     model.games.iter().find(|item| item.focus_id == focused).map(|item| item.app_id)
 }
 
@@ -3084,6 +3097,10 @@ fn draw_inner(
         }
     }
 
+    let (next_y,resume_action)=draw_store_os_resume(bp,ui,content_left,y,content_w,clip,&input,model,s,action.is_none());
+    y=next_y;
+    if action.is_none(){action=resume_action;}
+
     // 6. Tab-specific content (`RemotePlay` notice, `Collections`, `NonSteam`, or `2:3` game/soundtrack grid).
     if model.active_tab == LibraryTab::RemotePlay
         && let Some(notice) = model.remote_play_notice
@@ -3105,17 +3122,27 @@ fn draw_inner(
                     clip,
                     crumb,
                     col_name,
-                    model.games.len() + if is_typed_collection(model) { model.shortcuts.len() } else { 0 },
+                    {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        { if is_typed_collection(model) { model.typed_members.len() } else { model.games.len() } }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        { model.games.len() }
+                    },
                     s,
                 );
-                let (bottom, grid_action) = draw_capsule_grid(
-                    bp, ui, cover_left, grid_top, cover_width, clip, &input, &metrics, model, s,
-                );
-                if is_typed_collection(model) && !model.shortcuts.is_empty() {
-                    let (end, shortcut_action) = draw_typed_collection_shortcuts(bp, ui, cover_left, bottom, cover_width,
-                        clip, &input, model, s);
-                    (end, crumb_action.or(grid_action).or(shortcut_action))
-                } else { (bottom, crumb_action.or(grid_action)) }
+                let (bottom, grid_action) = {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        if is_typed_collection(model) {
+                            mixed_collection::draw(bp, ui, cover_left, grid_top, cover_width, clip, &input, &metrics, model, s)
+                        } else {
+                            draw_capsule_grid(bp, ui, cover_left, grid_top, cover_width, clip, &input, &metrics, model, s)
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    { draw_capsule_grid(bp, ui, cover_left, grid_top, cover_width, clip, &input, &metrics, model, s) }
+                };
+                (bottom, crumb_action.or(grid_action))
 
             } else {
                 let cards = root_collections.expect("collection root has a projection");
@@ -3234,6 +3261,77 @@ fn paint_library_backplate(p: &Painter, view: Rect, tabs: Rect, high_contrast: b
 }
 
 // ---------- Filter Header & Inline Search ----------
+
+fn compatibility_view(model:&LibraryModel)->bool{
+    model.active_tab==LibraryTab::GreatOnDeck
+        || (ordinary_game_gallery(model.active_tab)&&model.steamos_filter==SteamOsFilter::Compatible)
+}
+
+/// Only the exact incomplete current compatible view offers a continuation.
+pub(crate) fn store_os_resume_action(model:&LibraryModel)->Option<(FilterScope,client::StoreOsResumeOffer)>{
+    if !compatibility_view(model)||model.counts.steamos_coverage!=client::StoreOsCoverage::Incomplete
+        ||model.drilled_collection.is_some(){return None;}
+    let scope=model.filter_scope.filter(|s|s.owner!=0)?;
+    let offer=model.counts.steamos_resume?;
+    offer.valid_at(std::time::Instant::now()).then_some((scope,offer))
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct StoreOsResumePress{
+    scope:FilterScope, offer:client::StoreOsResumeOffer, frame:u64, viewport:egui::ViewportId,
+}
+
+pub(crate) fn take_store_os_resume_press(ui:&Ui,scope:FilterScope,offer:client::StoreOsResumeOffer)->bool{
+    let frame=ui.ctx().cumulative_frame_nr();
+    let viewport=ui.ctx().viewport_id();
+    let key=Id::unique(("bp-store-os-resume-press",viewport));
+    ui.data_mut(|d|{
+        let actual=d.get_temp::<StoreOsResumePress>(key);
+        d.remove::<StoreOsResumePress>(key);
+        actual==Some(StoreOsResumePress{scope,offer,frame,viewport})
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_store_os_resume(bp:&mut BigPicture,ui:&Ui,left:f32,top:f32,width:f32,clip:Rect,
+    input:&LibraryDrawInput<'_>,model:&LibraryModel,s:f32,can_activate:bool)->(f32,Option<LibraryAction>){
+    let frame=ui.ctx().cumulative_frame_nr();
+    let viewport=ui.ctx().viewport_id();
+    let key=Id::unique(("bp-store-os-resume-press",viewport));
+    ui.data_mut(|d|d.remove::<StoreOsResumePress>(key));
+    if !compatibility_view(model)||model.counts.steamos_coverage!=client::StoreOsCoverage::Incomplete
+        ||model.drilled_collection.is_some(){return(top,None);}
+    let Some((scope,offer))=store_os_resume_action(model) else {
+        let h=paint::row_height(40.0,s);
+        paint::line(ui.painter(),pos2(left,top+h*0.5),Align2::LEFT_CENTER,
+            t!("This compatibility check cannot be resumed."),w::font(SpTypography::FIELD_LABEL*s),
+            SpPalette::GREYNEUTRAL_11,width.max(1.0));
+        return(top+h+8.0*s,None);
+    };
+    let label=t!("Resume compatibility check");
+    let h=paint::row_height(44.0,s);
+    let bw=(paint::text_width(ui.painter(),label,w::font_semibold(15.0*s))+52.0*s).max(168.0*s).min(width);
+    let rect=Rect::from_min_size(pos2(left,top),vec2(bw,h));
+    let id=Id::unique(("bp-steamos-resume",scope,offer));
+    let mut gate=LibraryCardActivation::begin(bp,ui,input,model,"store-os-resume",!can_activate);
+    let previous=(bp.focus.current,bp.focus.by_pointer);
+    let hit=primitives::sp_button(ui,&mut bp.focus,id,rect,clip,None,label,SpButtonKind::Neutral,None,s);
+    let allowed=gate.allow(bp,ui,id,rect,clip,&hit)&&can_activate&&!ui.ctx().will_discard();
+    if model.games.is_empty()&&clip.contains_rect(rect)&&gate.active&&can_activate {
+        bp.preferred=Some(id);
+    }
+    if !allowed&&hit.response.as_ref().is_some_and(|r|r.clicked())&&previous.0!=Some(id){
+        bp.focus.current=previous.0;bp.focus.by_pointer=previous.1;
+        ui.ctx().request_repaint();
+    }
+    gate.finish(ui);
+    ui.ctx().request_repaint_after(offer.remaining(std::time::Instant::now()));
+    let action=allowed.then(||{
+        ui.data_mut(|d|d.insert_temp(key,StoreOsResumePress{scope,offer,frame,viewport}));
+        LibraryAction::ResumeStoreOs{scope,offer}
+    });
+    (rect.bottom()+16.0*s,action)
+}
 
 fn ordinary_game_gallery(tab: LibraryTab) -> bool {
     matches!(tab, LibraryTab::GreatOnDeck | LibraryTab::AllGames | LibraryTab::Installed | LibraryTab::Favorites)
@@ -3656,7 +3754,7 @@ impl LibraryCardActivation {
         bp: &mut BigPicture, ui: &Ui, input: &LibraryDrawInput<'_>,
         model: &LibraryModel, source: &'static str, paging: bool,
     ) -> Self {
-        let key = Id::unique(("bp-library-card-input", bp.in_game(), ui.ctx().viewport_id()));
+        let key = Id::unique((if source=="store-os-resume" {"bp-store-os-resume-input"} else {"bp-library-card-input"}, bp.in_game(), ui.ctx().viewport_id()));
         let scope = Id::new((
             source, model.filter_scope, bp.page_since.to_bits(), bp.page_focus_epoch,
             (model.active_tab, input.shelf.is_some()), model.drilled_collection.as_ref().map(|(key, _)| key),
@@ -4511,6 +4609,11 @@ fn draw_capsule_grid(
     // changes the card's input rectangle, focus clock or 550 ms capsule settle.
     let ready = material.as_ref().map(|(_, unit, _, owner, glow, rect)| (*owner, glow.id(), *rect, *unit));
     paint_ready_library_glow(ui.painter(), ready, input.now, input.motion.is_some() && !input.reduced_motion);
+    // Source evidence is borrowed once from the current album grid's actual
+    // near-screen registration. Use input.shelf (not layout_shelf) so narrow
+    // or searched albums keep their real disk route. Both paint passes share
+    // this index; ordinary game/collection paint never builds one.
+    let album_index=album_index_for_visible(input.shelf,&model.games,visible_cells.iter().map(|(i,_,_)|*i));
     // Pass 1: Paint ALL unfocused `2:3` capsules first.
     let mut focused_entry: Option<usize> = None;
     for (entry_idx, &(item_idx, rect, ref hit)) in visible_cells.iter().enumerate() {
@@ -4521,7 +4624,7 @@ fn draw_capsule_grid(
         let item = &model.games[item_idx];
         let spread = backdrop.for_card(rect, clip);
         let shown = paint_shelf_or_capsule(
-            input.shelf, input.game_art, ui, rect, rect, item, hit,
+            input.shelf, album_index.as_ref(), input.game_art, ui, rect, rect, item, hit,
             LibraryPosterPaint {
                 spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack,
             },
@@ -4594,7 +4697,7 @@ fn draw_capsule_grid(
                 inside_pixel_cover_input(resting, clip, hit.glow, reduced_motion, ppp)
             } else { resting };
             paint_shelf_or_capsule(
-                input.shelf, input.game_art, ui, resting, rect, item, hit,
+                input.shelf, album_index.as_ref(), input.game_art, ui, resting, rect, item, hit,
                 LibraryPosterPaint {
                     spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack,
                 },
@@ -5069,15 +5172,22 @@ struct LibraryPosterPaint {
     quiet_portrait_edge: bool,
 }
 
+fn album_index_for_visible<'a>(scene:Option<gap15::Reference<'a>>,games:&[LibraryCapsuleItem],
+    visible:impl IntoIterator<Item=usize>)->Option<gap15::AlbumInstallIndex<'a>>{
+    let scene=scene.filter(|r|r.grid.album)?;
+    Some(gap15::AlbumInstallIndex::for_grid(scene,visible.into_iter().filter_map(|index|
+        games.get(index).filter(|item|item.soundtrack).map(|item|item.app_id))))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_shelf_or_capsule(
-    scene: Option<gap15::Reference<'_>>, game_art: Option<gap15::PortraitArt<'_>>, ui: &Ui,
+    scene: Option<gap15::Reference<'_>>, album_index:Option<&gap15::AlbumInstallIndex<'_>>, game_art: Option<gap15::PortraitArt<'_>>, ui: &Ui,
     base_rect: Rect, paint_rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
     poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, idle: bool,
     portrait_lookup: Option<&gap15::CardArtLookup>,
 ) -> Rect {
     if let Some(scene) = scene.filter(|r| r.grid.album && item.soundtrack) {
-        let lookup = gap15::album_cover_lookup(ui, scene, item.app_id, base_rect);
+        let lookup = gap15::album_cover_lookup(ui, scene, album_index, item.app_id, base_rect);
         let urls: Vec<&str> = lookup.urls.iter().map(String::as_str).collect();
         let account = game_art.map_or(0, |(_, _, acc)| acc);
         let meta = primitives::CapsuleCoverMeta {
@@ -5205,13 +5315,13 @@ fn soundtrack_fallback_urls(app_id: AppId, px: egui::Vec2) -> [String; 2] {
     })
 }
 
-fn missing_title_job(p: &Painter, title: &str, s: f32, width: f32, ink: Color32, soundtrack: bool) -> LayoutJob {
+fn missing_title_job(_p: &Painter, title: &str, s: f32, width: f32, ink: Color32, soundtrack: bool) -> LayoutJob {
     let font = w::font_bold(18.0 * s);
-    let oversize_word = title.split_whitespace()
-        .any(|word| paint::text_width(p, word, font.clone()) > width);
     let mut job = LayoutJob::simple(title.to_owned(), font, ink, width);
     job.wrap.max_rows = if soundtrack { 3 } else { 2 };
-    job.wrap.break_anywhere = !soundtrack || oversize_word;
+    // The layout engine already falls back to a character boundary for a
+    // truly overwide word. Do not globally split its ordinary neighbours.
+    job.wrap.break_anywhere = !soundtrack;
     job.wrap.overflow_character = Some('\u{2026}');
     job.halign = egui::Align::Center;
     job
@@ -5681,43 +5791,6 @@ fn collection_member_action(model: &LibraryModel, id: Id, fallback: LibraryActio
     let _ = (model,id);
     Some(fallback)
 }
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn draw_typed_collection_shortcuts(bp: &mut BigPicture, ui: &Ui, left:f32, mut y:f32, width:f32,
-    clip:Rect, input:&LibraryDrawInput<'_>, model:&LibraryModel, s:f32) -> (f32,Option<LibraryAction>) {
-    let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-collection-shortcuts",false);
-    let mut action=None;
-    let body_clip=clip.intersect(input.view);
-    let row_h=(74.0*s).max(paint::MIN_HIT_TARGET_PX);
-    for sc in &model.shortcuts {
-        let Some(member)=model.typed_members.get(&sc.focus_id) else {continue;};
-        let rect=Rect::from_min_size(pos2(left,y),vec2(width,row_h));
-        let hit=bp.focus.item(ui,sc.focus_id,rect,body_clip,Place::Page);
-        if activation.allow(bp,ui,sc.focus_id.with(member),rect,body_clip,&hit) && action.is_none() {
-            action=collection_member_action(model,sc.focus_id,LibraryAction::OpenShortcut {owner:sc.owner,key:sc.focus_id});
-        }
-        if rect.intersects(body_clip) {
-            let p=ui.painter_at(body_clip.intersect(rect));
-            p.rect_filled(rect,CornerRadius::ZERO,if hit.focused{SpPalette::FOCUS_BG}else{SpPalette::GREYNEUTRAL_6});
-            let cover=Rect::from_min_size(rect.min+vec2(10.0*s,8.0*s),vec2(43.0*s,(row_h-16.0*s).max(1.0)));
-            if !resolve_shortcut_cover_url(sc.cover_path.as_deref()).is_some_and(|url|
-                w::paint_cover_first(ui,cover,&[url.as_str()],CornerRadius::ZERO)) {
-                p.rect_filled(cover,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_3);
-            }
-            let color=if hit.focused{SpPalette::FOCUS_INK}else{SpPalette::HIGH_EMPHASIS};
-            paint::line(&p,pos2(cover.right()+12.0*s,rect.center().y),Align2::LEFT_CENTER,&sc.name,w::font(18.0*s),color,
-                (rect.right()-cover.right()-24.0*s).max(1.0));
-            if hit.focused {bp.focus.hide_ring();}
-        }
-        y+=row_h+8.0*s;
-    }
-    activation.finish(ui);
-    (y,action)
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-fn draw_typed_collection_shortcuts(_bp: &mut BigPicture, _ui: &Ui, _left:f32, y:f32, _width:f32,
-    _clip:Rect, _input:&LibraryDrawInput<'_>, _model:&LibraryModel, _s:f32) -> (f32,Option<LibraryAction>) { (y,None) }
 
 fn resolve_shortcut_cover_url(raw: Option<&str>) -> Option<String> {
     let path = raw?.trim();
@@ -10976,6 +11049,7 @@ mod tests {
             counts: LibraryTabCounts {
                 great_on_deck: 2,
                 steamos_coverage:client::StoreOsCoverage::Complete,
+                steamos_resume:None,
                 all_games: 4,
                 installed: 3,
                 favorites: 1,
@@ -11037,6 +11111,26 @@ mod tests {
             remote_play_notice: None,
             loading_library: false,
             offline_library_empty: false,
+        }
+    }
+
+    #[test]
+    fn w52_store_os_resume_view_does_not_manufacture_an_offer_from_incomplete_coverage(){
+        let mut model=sample_model(LibraryTab::GreatOnDeck);
+        model.counts.steamos_coverage=client::StoreOsCoverage::Incomplete;
+        assert!(compatibility_view(&model));
+        assert!(store_os_resume_action(&model).is_none());
+        model.games.clear();
+        assert!(store_os_resume_action(&model).is_none());
+        model.active_tab=LibraryTab::AllGames;
+        assert!(!compatibility_view(&model));
+        model.steamos_filter=SteamOsFilter::Compatible;
+        assert!(compatibility_view(&model));
+        assert!(store_os_resume_action(&model).is_none());
+        for tab in [LibraryTab::Collections,LibraryTab::NonSteam,LibraryTab::Soundtracks]{
+            model.active_tab=tab;
+            assert!(!compatibility_view(&model));
+            assert!(store_os_resume_action(&model).is_none());
         }
     }
 
@@ -12243,6 +12337,47 @@ mod tests {
     }
 
     #[test]
+    fn w52_album_install_index_only_current_visible_soundtracks_not_ordinary_grid(){
+        let rt=tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let model=sample_model(LibraryTab::Soundtracks);
+        let proto=model.games[0].clone();
+        let games=vec![
+            LibraryCapsuleItem{app_id:44,soundtrack:true,..proto.clone()},
+            LibraryCapsuleItem{app_id:55,soundtrack:true,..proto.clone()},
+            LibraryCapsuleItem{app_id:77,soundtrack:false,..proto.clone()},
+            LibraryCapsuleItem{app_id:88,soundtrack:true,..proto},
+        ];
+        let grid=gap15::Gallery::fit(1920.,1.,true).unwrap();
+        let scene=gap15::Reference{grid,steam_root:std::path::Path::new("synthetic"),runtime:rt.handle(),installed:&[]};
+        let index=album_index_for_visible(Some(scene),&games,[0,1,2,0]).unwrap();
+        assert_eq!(index.indexed_ids(),vec![44,55],"exclude ordinary, duplicate, and offscreen rows");
+        let ordinary=gap15::Reference{grid:gap15::Gallery::fit(1920.,1.,false).unwrap(),..scene};
+        let inspected=std::cell::Cell::new(0);
+        assert!(album_index_for_visible(Some(ordinary),&games,[0,1].into_iter().inspect(|_|inspected.set(inspected.get()+1))).is_none());
+        assert!(album_index_for_visible(None,&games,[0,1].into_iter().inspect(|_|inspected.set(inspected.get()+1))).is_none());
+        assert_eq!(inspected.get(),0,"ordinary gallery must not build or enumerate needed album IDs");
+    }
+
+    #[test]
+    fn mixed_album_title_keeps_normal_word_boundaries_with_one_overwide_word() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            let width = p.layout_no_wrap("WWWWWW".to_owned(), w::font_bold(18.0), Color32::WHITE).size().x.ceil() + 1.0;
+            let title = "One WWWWWWWW Go";
+            let job = missing_title_job(p, title, 1.0, width, Color32::WHITE, true);
+            assert!(!job.wrap.break_anywhere);
+            let layout = p.layout_job(job);
+            let lines: Vec<_> = layout.rows.iter().map(|r| r.text().trim().to_owned()).collect();
+            assert_eq!(lines.first().map(String::as_str), Some("One"));
+            assert!(lines.get(1).is_some_and(|r| !r.is_empty() && r.chars().all(|c| c == 'W')));
+            assert!(lines.last().is_some_and(|r| r.ends_with("Go")));
+            assert!(lines.len() <= 3);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
     fn w196_gap15_renderer_row_eight_preserves_real_focus_and_activation() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
         let view = Rect::from_min_max(pos2(0.,76.),pos2(1920.,1002.));
@@ -12323,6 +12458,7 @@ mod tests {
         let full = LibraryTabCounts {
             great_on_deck: 1,
             steamos_coverage:client::StoreOsCoverage::Complete,
+            steamos_resume:None,
             all_games: 10,
             installed: 4,
             favorites: 2,

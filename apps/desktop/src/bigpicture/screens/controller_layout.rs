@@ -32,7 +32,7 @@ use client::pads::action_layers::{
     ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind, R5BankOverride, R5Button, R5Press, R5Program, RearPrograms,
 };
 use client::pads::emulation::FaceButtonLayout;
-use client::pads::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,ScopedGyroMode};
+use client::pads::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,ScopedGyroMode,NativeTouchMode};
 use client::pads::{NativeCommandEdit, NativeCommandProgram};
 mod command_editor;
 use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout, PersonalScope,
@@ -453,6 +453,11 @@ impl PersonalProof {
     fn read(bp: &BigPicture, f: &Frame, visit: Visit, saved: &BindingChoice,
         endpoint: Option<&NativeEndpoint>) -> Option<Self> {
         let source = ActionSetContext::read_for(bp, f, visit, saved, endpoint)?;
+        Self::from_context(visit, saved, source)
+    }
+    // Same scope qualification as the strict action-side read. A projection
+    // of the worker result is only a display witness, not write authority.
+    fn from_context(visit: Visit, saved: &BindingChoice, source: ActionSetContext) -> Option<Self> {
         let device = source.device.as_ref()?;
         if source.scope.get("device").is_none() || (client::STANDALONE_ARM && source.endpoint.is_none())
             || !editable_key_source(saved) { return None; }
@@ -467,7 +472,10 @@ impl PersonalProof {
         PersonalOrigin { choice: self.choice.clone(), revision: self.revision, document: self.document.write() }
     }
     fn current(&self, bp: &BigPicture, f: &Frame, endpoint: Option<&NativeEndpoint>) -> bool {
-        Self::read(bp, f, self.visit, &self.choice, endpoint).as_ref() == Some(self)
+        self.current_with(||Self::read(bp, f, self.visit, &self.choice, endpoint))
+    }
+    fn current_with(&self, reread:impl FnOnce()->Option<Self>)->bool {
+        reread().as_ref()==Some(self)
     }
 }
 // A descriptor can be saved as a personal snapshot, never as proof of an
@@ -947,12 +955,35 @@ struct DisplayKey {
     choice:BindingChoice, selected:Option<NativeEndpoint>, endpoint:Option<NativeEndpoint>,
     roster:Vec<CalDevice>,
     auto_source:Option<(u8,u64,u64,String)>,
+    // None is the ordinary display/Inspect domain. A personal turn is never
+    // allowed to consume its fallback or a publication from an earlier visit.
+    personal_turn:Option<u64>,
+}
+impl DisplayKey {
+    // A same-page record/review transition gets a new worker turn, but it
+    // must not silently accept a different source/domain across that turn.
+    fn same_personal_domain(&self,next:&Self)->bool{
+        if self.personal_turn==next.personal_turn{return self==next;}
+        if self.personal_turn.is_none()||next.personal_turn.is_none(){return false;}
+        let mut next=next.clone();
+        next.personal_turn=self.personal_turn;
+        self==&next
+    }
 }
 fn display_key(bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>)->Option<DisplayKey>{
-    if visit(bp,f,scope.game)!=Some(scope) || !f.app.state.online() || client::app_binding(scope.game)!=*saved {return None;}
-    let actor_login=f.app.state.launch_epoch; let ui_login=f.app.qam_identity_epochs().0;
+    display_key_for(bp,f,scope,saved,selected,None)
+}
+fn display_key_for(bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>,
+    personal_turn:Option<u64>)->Option<DisplayKey>{
+    let online=f.app.state.online();
+    if visit(bp,f,scope.game)!=Some(scope) || (!online && personal_turn.is_none())
+        || client::app_binding(scope.game)!=*saved {return None;}
+    let actor_login=if online{f.app.state.launch_epoch}else{0}; let ui_login=f.app.qam_identity_epochs().0;
     let revision=client::ActionSetSummary::selection_revision(scope.game);
-    if actor_login==0 || ui_login==0{return None;}
+    if (online && actor_login==0) || ui_login==0{return None;}
+    // Old personal local reads also worked in a verified LoggedIn offline
+    // visit. Login zero never admits an authenticated actor publication.
+    if personal_turn.is_some() && !editable_key_source(saved){return None;}
     let copy=super::controller_view::selected_installation(bp,f,scope.game);
     if copy.is_none() && *saved==BindingChoice::Auto
         && f.app.local.games.iter().filter(|g|g.app_id==scope.game).take(2).count()>1{return None;}
@@ -964,17 +995,18 @@ fn display_key(bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,selected
     }).flatten();
     Some(DisplayKey{visit:scope,actor_login,ui_login,preferences:client::preferences_revision(),revision,
         root:f.app.local.steam_root.clone(),copy,choice:saved.clone(),selected:selected.cloned(),
-        endpoint:selected_endpoint(&snap,selected),roster,auto_source})
+        endpoint:selected_endpoint(&snap,selected),roster,auto_source,personal_turn})
 }
 struct DisplaySnapshot {
     context:ActionSetContext, shared_document:std::sync::Arc<LayoutDocument>, browse_default:bool,
+    personal:Option<std::sync::Arc<PersonalProof>>,
 }
 impl std::ops::Deref for DisplaySnapshot {
     type Target=ActionSetContext;
     fn deref(&self)->&Self::Target{&self.context}
 }
 type DisplayRead=Result<Option<(LayoutDocument,Vec<client::ActionSetSummary>,String,bool)>,String>;
-type DisplayResult=std::sync::Arc<Mutex<Option<DisplayRead>>>;
+type DisplayResult=std::sync::Arc<Mutex<Option<(DisplayRead,std::time::Instant)>>>;
 #[derive(Clone)]
 enum DisplayState { Checking, Missing, Failed, Ready(std::sync::Arc<DisplaySnapshot>) }
 impl DisplayState {
@@ -1003,8 +1035,40 @@ impl DisplayState {
 }
 #[derive(Clone)]
 struct DisplayEntry{key:DisplayKey,state:DisplayState,at:std::time::Instant}
+impl DisplayEntry {
+    fn retry_after(&self)->Option<std::time::Duration>{
+        if self.key.personal_turn.is_some(){Some(TEMPLATE_READBACK_INTERVAL)}
+        else{self.state.retry_after()}
+    }
+    // A same-key positive may remain visible during its early refresh, but
+    // never past this hard deadline or after a failed completion. This keeps
+    // the real rows/scroll steady during normal worker latency.
+    fn personal_fresh_for(&self,now:std::time::Instant)->Option<std::time::Duration>{
+        (self.key.personal_turn.is_some() && matches!(&self.state,DisplayState::Ready(_)))
+            .then(||TEMPLATE_READBACK_INTERVAL.saturating_mul(2).saturating_sub(now.saturating_duration_since(self.at)))
+    }
+}
 #[derive(Clone,Default)]
 struct DisplayLane { running:Option<(DisplayKey,DisplayResult)>, cached:Option<DisplayEntry> }
+impl DisplayLane {
+    fn needs_read(&self,key:&DisplayKey,now:std::time::Instant)->bool{
+        self.running.is_none() && self.cached.as_ref().is_none_or(|entry|
+            &entry.key!=key || entry.retry_after().is_some_and(|age|now.saturating_duration_since(entry.at)>=age))
+    }
+    fn accepts(&self,key:&DisplayKey,job:&DisplayKey)->bool{
+        key==job && self.running.as_ref().is_some_and(|(running,_)|running==job)
+    }
+    fn observation_current(job:&DisplayKey,observed:std::time::Instant,now:std::time::Instant)->bool{
+        job.personal_turn.is_none() || now.saturating_duration_since(observed)<TEMPLATE_READBACK_INTERVAL.saturating_mul(2)
+    }
+}
+fn next_personal_display_turn(ctx:&egui::Context)->u64 {
+    ctx.data_mut(|data|{
+        let serial=data.get_temp_mut_or_default::<u64>(Id::unique("controller-personal-display-turn"));
+        *serial=serial.wrapping_add(1).max(1);
+        *serial
+    })
+}
 
 // Rechecking an empty disk result, repainting, editing a preference, or
 // returning to the first pad after a device change must not poll the actor.
@@ -1059,7 +1123,7 @@ fn w52_missing_auto_inspection_is_once_per_visit_login_and_installation_domain()
     let mut seen = AutoInspections::default();
     let mut key = DisplayKey { visit: Visit { owner: 1, game: 2, opened: 3 }, actor_login: 4,
         ui_login: 5, preferences: 6, revision: 7, root: PathBuf::from("root-a"), copy: None,
-        choice: BindingChoice::Auto, selected: None, endpoint: None, roster: vec![], auto_source: None };
+        choice: BindingChoice::Auto, selected: None, endpoint: None, roster: vec![], auto_source: None, personal_turn:None };
     assert!(seen.claim(&key));
     key.preferences += 1;
     assert!(!seen.claim(&key));
@@ -1086,27 +1150,46 @@ fn displayed_rear_identity(
     display_context(bp, ui, f, scope, saved, selected).ready()?.rear_identity(scope.game, cfg)
 }
 fn display_context(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>)->DisplayState{
+    display_context_for(bp,ui,f,scope,saved,selected,None,None)
+}
+fn display_context_for(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>,
+    personal_turn:Option<u64>,observed_key:Option<DisplayKey>)->DisplayState{
     let id=Id::unique("w33-controller-display-lane");
     let mut lane=ui.ctx().data(|d|d.get_temp::<DisplayLane>(id)).unwrap_or_default();
-    let exposed=interactive(bp,ui) && !bp.pin_modal_open() && !bp.osk_open()
-        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open();
-    let key=exposed.then(||display_key(bp,f,scope,saved,selected)).flatten();
+    let exposed=if personal_turn.is_some(){personal_template_surface(bp,ui,f,scope)}
+       else{interactive(bp,ui) && !bp.pin_modal_open() && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()};
+    let key=if personal_turn.is_some(){
+        observed_key.filter(|key|exposed && key.personal_turn==personal_turn)
+    }else{exposed.then(||display_key(bp,f,scope,saved,selected)).flatten()};
     if let Some((job,result))=lane.running.as_ref() {
         let complete=result.lock().unwrap_or_else(|e|e.into_inner()).take();
-        if let Some(result)=complete {
-            if key.as_ref()==Some(job) {
-                let state=match result {
+        if let Some((result,observed))=complete {
+            if key.as_ref().is_some_and(|key|lane.accepts(key,job)) {
+                let now=std::time::Instant::now();
+                let timely=DisplayLane::observation_current(job,observed,now);
+                let state=if !timely{DisplayState::Failed}else{match result {
                     Ok(Some((doc,sets,digest,browse_default)))=>{
                         let shared_document=std::sync::Arc::new(doc.clone());
                         ActionSetContext::from_display(bp,f,scope,saved,selected,doc,sets,digest,browse_default)
-                            .filter(|_|display_key(bp,f,scope,saved,selected).as_ref()==Some(job))
-                            .map(|context|DisplayState::Ready(std::sync::Arc::new(DisplaySnapshot{context,shared_document,browse_default})))
+                            .filter(|_|display_key_for(bp,f,scope,saved,selected,personal_turn).as_ref()==Some(job))
+                            .and_then(|context|{
+                                let personal=if personal_turn.is_some(){
+                                    if browse_default{return None;}
+                                    Some(std::sync::Arc::new(PersonalProof::from_context(scope,saved,context.clone())?))
+                                }else{None};
+                                Some(DisplayState::Ready(std::sync::Arc::new(DisplaySnapshot{context,shared_document,browse_default,personal})))
+                            })
                             .unwrap_or(DisplayState::Failed)
                     },
                     Ok(None)=>DisplayState::absent(&job.choice, job.auto_source.is_some()),
                     Err(_)=>DisplayState::Failed,
-                };
-                lane.cached=Some(DisplayEntry{key:job.clone(),state,at:std::time::Instant::now()});
+                }};
+                // A personal result cannot gain new freshness merely by
+                // waiting in the worker mailbox. A rejected/expired read is
+                // negatively cached from now, not immediately requeued.
+                let at=if job.personal_turn.is_some() && matches!(&state,DisplayState::Ready(_)){observed}else{now};
+                lane.cached=Some(DisplayEntry{key:job.clone(),state,at});
             }
             lane.running=None;
         }
@@ -1115,12 +1198,33 @@ fn display_context(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoi
         lane.cached=None; ui.ctx().data_mut(|d|d.insert_temp(id,lane));return DisplayState::Failed;
     };
     lane.cached=lane.cached.take().filter(|c|c.key==key);
-    let retry=lane.cached.as_ref().is_none_or(|c|c.state.retry_after().is_some_and(|age|c.at.elapsed()>=age));
-    if retry && lane.running.is_none(){
+    let now=std::time::Instant::now();
+    if lane.needs_read(&key,now){
         let task=key.clone();let result:DisplayResult=Default::default();let output=result.clone();let wake=ui.ctx().clone();
         if std::thread::Builder::new().name("controller-display".into()).spawn(move||{
+            let observed=std::time::Instant::now();
             let install=task.copy.as_ref().map(|copy|copy.path.as_path()).unwrap_or(Path::new(""));
             let read=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> DisplayRead {
+                if task.personal_turn.is_none() {
+                    // The overview observes only the in-memory store. Cold
+                    // initialization belongs to this already bounded reader,
+                    // with the same strict read-only path (no mkdir, no save).
+                    CONTROLLER_CONFIG_STORE.get_or_init(|| Mutex::new(load_controller_config_from_path(
+                        &client::store::config_dir_for_read().join(CONTROLLER_CONFIG_FILENAME))));
+                }
+                if task.personal_turn.is_some(){
+                    // Keep the exact old PersonalProof selected source (incl.
+                    // scoped offline local choices); no generic Auto default,
+                    // no summary reparse and no Inspect request. Only digest
+                    // needed for the identical live_scope qualification.
+                    use sha2::{Digest,Sha256};
+                    return client::ActionSetSummary::selected_document_scoped(
+                        &task.choice,&task.root,task.visit.owner,task.actor_login,task.visit.game,install)
+                        .map(|doc|{
+                            let digest=format!("{:x}",Sha256::digest(doc.write().as_bytes()));
+                            Some((doc,Vec::new(),digest,false))
+                        }).ok_or_else(||"Layout read failed".to_owned());
+                }
                 let display=client::ActionSetSummary::selected_display_scoped(
                     &task.choice,&task.root,task.visit.owner,task.actor_login,task.visit.game,install)?;
                 if let Some((doc,sets,digest))=display { return Ok(Some((doc,sets,digest,false))); }
@@ -1129,16 +1233,22 @@ fn display_context(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoi
                     &task.root,task.visit.owner,task.actor_login,task.visit.game,install)
                     .map(|v|v.map(|(doc,sets,digest)|(doc,sets,digest,true)))
             })).unwrap_or_else(|_|Err("Layout read failed".into()));
-            *output.lock().unwrap_or_else(|e|e.into_inner())=Some(read);
+            *output.lock().unwrap_or_else(|e|e.into_inner())=Some((read,observed));
             wake.request_repaint();
         }).is_ok(){
             lane.running=Some((key.clone(),result));
-            lane.cached=None;
+            // Keep only a still-fresh same-key positive during early refresh.
+            lane.cached=lane.cached.take().filter(|c|c.personal_fresh_for(now).is_some_and(|age|!age.is_zero()));
         }else{lane.cached=Some(DisplayEntry{key:key.clone(),state:DisplayState::Failed,at:std::time::Instant::now()});}
     }
-    let state=lane.cached.as_ref().map(|c|c.state.clone()).unwrap_or(DisplayState::Checking);
+    let now=std::time::Instant::now();
+    let state=lane.cached.as_ref().filter(|c|c.personal_fresh_for(now).is_none_or(|age|!age.is_zero()))
+        .map(|c|c.state.clone()).unwrap_or(DisplayState::Checking);
     if lane.running.is_none() && let Some(delay)=lane.cached.as_ref()
-        .and_then(|c|c.state.retry_after().map(|age|age.saturating_sub(c.at.elapsed()))) {
+        .and_then(|c|c.retry_after().map(|age|age.saturating_sub(now.saturating_duration_since(c.at)))) {
+        ui.ctx().request_repaint_after(delay);
+    }else if lane.running.is_some() && let Some(delay)=lane.cached.as_ref()
+        .and_then(|c|c.personal_fresh_for(now)).filter(|age|!age.is_zero()){
         ui.ctx().request_repaint_after(delay);
     }
     ui.ctx().data_mut(|d|d.insert_temp(id,lane));
@@ -1200,7 +1310,7 @@ fn w50_template_readback_retires_on_epoch_owner_device_origin_and_back() {
     let visit = Visit { owner: 76561197960265735, game: 42, opened: 3 };
     let key = DisplayKey { visit, actor_login: 4, ui_login: 5, preferences: 6, revision: 7,
         root: PathBuf::from("synthetic-root"), copy: None, choice: BindingChoice::Auto,
-        selected: None, endpoint: None, roster: vec![], auto_source:None };
+        selected: None, endpoint: None, roster: vec![], auto_source:None, personal_turn:None };
     assert!(same_template_turn(&key, 10, &key, 10));
     assert!(!same_template_turn(&key, 10, &key, 11));
     // Mutate independent observed inputs and require identity equality,
@@ -1244,7 +1354,7 @@ fn w50_template_readback_retires_on_epoch_owner_device_origin_and_back() {
     // A real controller roster transition must revoke a selected record
     // and confirmation, even when the number of connected pads is unchanged.
     picker.switch(View::PersonalTemplates);
-    picker.personal_proof = Some(proof);
+    picker.personal_proof = Some(std::sync::Arc::new(proof));
     picker.personal_rows = Some(vec![saved_record.clone()]);
     picker.personal_record = Some(saved_record);
     picker.personal_confirm = true;
@@ -1262,7 +1372,7 @@ fn w50_template_readback_retires_on_epoch_owner_device_origin_and_back() {
 #[test]
 fn w33_display_scope_changes_never_share_warm_result(){
     let key=DisplayKey{visit:Visit{owner:1,game:2,opened:3},actor_login:4,ui_login:5,preferences:6,revision:7,
-        root:PathBuf::from("synthetic-root"),copy:None,choice:BindingChoice::Auto,selected:None,endpoint:None,roster:vec![],auto_source:None};
+        root:PathBuf::from("synthetic-root"),copy:None,choice:BindingChoice::Auto,selected:None,endpoint:None,roster:vec![],auto_source:None, personal_turn:None};
     let entry=DisplayEntry{key:key.clone(),state:DisplayState::Missing,at:std::time::Instant::now()};
     assert!(Some(entry.clone()).filter(|e|e.key==key).is_some());
     for changed in [
@@ -1277,6 +1387,102 @@ fn w33_display_scope_changes_never_share_warm_result(){
     assert_eq!(DisplayState::Missing.retry_after(),Some(std::time::Duration::from_secs(10)));
     assert_eq!(DisplayState::Failed.retry_after(),DisplayState::Missing.retry_after());
     assert!(DisplayState::Checking.retry_after().is_none());
+}
+
+#[test]
+fn w52_personal_display_single_flight_warm_frames_expiry_and_turn_retirement() {
+    use std::{sync::Arc,time::{Duration,Instant}};
+    let visit=Visit{owner:76561197960265735,game:42,opened:3};
+    let key=DisplayKey{visit,actor_login:4,ui_login:5,preferences:6,revision:7,
+        root:PathBuf::from("synthetic-root"),copy:None,choice:BindingChoice::Auto,
+        selected:None,endpoint:None,roster:vec![],auto_source:None,personal_turn:Some(9)};
+    let document=LayoutDocument::parse(r#""controller_mappings" {
+        "title" "Fixture" "controller_type" "controller_xboxone"
+    }"#).unwrap();
+    let proof=Arc::new(PersonalProof{visit,scope:PersonalScope{owner:visit.owner,app:visit.game,
+        device:PersonalDevice{id:"synthetic".into(),backend:"SDL3".into(),vendor:1,product:2}},
+        choice:key.choice.clone(),revision:key.revision,document:document.clone(),endpoint:None,
+        live_scope:serde_json::json!({"device":"fixture"}),actor_login:key.actor_login,
+        ui_login:key.ui_login,preferences:key.preferences,root:key.root.clone()});
+    let context=ActionSetContext{document:document.clone(),digest:"fixture".into(),device:None,endpoint:None,
+        sets:vec![],choice:key.choice.clone(),revision:key.revision,scope:proof.live_scope.clone(),
+        install:None,root:key.root.clone(),preferences:key.preferences,actor_login:key.actor_login,ui_login:key.ui_login};
+    let state=DisplayState::Ready(Arc::new(DisplaySnapshot{context,shared_document:Arc::new(document),
+        browse_default:false,personal:Some(proof.clone())}));
+    let mut lane=DisplayLane::default();
+    let now=Instant::now();
+    let mut reads=0;
+    if lane.needs_read(&key,now){reads+=1;lane.running=Some((key.clone(),Default::default()));}
+    for _ in 0..120 {
+        assert!(!lane.needs_read(&key,now)); // no duplicate flight
+    }
+    assert!(lane.accepts(&key,&key));
+    let next_turn=DisplayKey{personal_turn:Some(10),..key.clone()};
+    assert!(key.same_personal_domain(&next_turn));
+    assert!(!key.same_personal_domain(&DisplayKey{root:PathBuf::from("replacement-root"),..next_turn.clone()}));
+    assert!(!key.same_personal_domain(&DisplayKey{revision:8,..next_turn.clone()}));
+    assert!(!key.same_personal_domain(&DisplayKey{personal_turn:None,..key.clone()}));
+    for changed in [
+        DisplayKey{personal_turn:Some(10),..key.clone()},DisplayKey{actor_login:0,..key.clone()},
+        DisplayKey{ui_login:6,..key.clone()},DisplayKey{revision:8,..key.clone()},
+        DisplayKey{preferences:8,..key.clone()},DisplayKey{visit:Visit{owner:visit.owner+1,..visit},..key.clone()},
+        DisplayKey{visit:Visit{game:43,..visit},..key.clone()},DisplayKey{personal_turn:None,..key.clone()},
+        DisplayKey{choice:BindingChoice::Community(9),..key.clone()},
+        DisplayKey{root:PathBuf::from("replacement-root"),..key.clone()},
+        DisplayKey{roster:vec![CalDevice{id:"different-pad".into(),name:"Fixture".into(),backend:"SDL3",
+            vendor:1,product:2,slot:Some(0),transport:client::ConnectionKind::Unknown,key:"fixture".into()}],..key.clone()},
+    ]{
+        assert!(!lane.accepts(&changed,&key));
+        assert!(!lane.needs_read(&changed,now)); // obsolete job must finish, no second worker
+    }
+    lane.running=None;
+    lane.cached=Some(DisplayEntry{key:key.clone(),state:state.clone(),at:now});
+    let mut picker=Picker::default();
+    for _ in 0..120{
+        assert!(!lane.needs_read(&key,now));
+        let observation=lane.cached.as_ref().unwrap().state.ready().unwrap().personal.as_ref().unwrap();
+        assert!(picker.accept_personal_projection(observation));
+        assert!(Arc::ptr_eq(picker.personal_proof.as_ref().unwrap(),&proof));
+    }
+    assert_eq!(reads,1);
+    let refresh=now+Duration::from_millis(2100);
+    let expired=now+Duration::from_secs(5);
+    assert!(lane.cached.as_ref().unwrap().personal_fresh_for(refresh).is_some_and(|age|!age.is_zero()));
+    assert!(lane.needs_read(&key,refresh));
+    reads+=1;lane.running=Some((key.clone(),Default::default()));
+    assert!(!lane.needs_read(&key,refresh));
+    assert_eq!(lane.cached.as_ref().unwrap().personal_fresh_for(expired),Some(Duration::ZERO));
+    assert!(DisplayLane::observation_current(&key,now,refresh));
+    assert!(!DisplayLane::observation_current(&key,now,expired));
+    assert_eq!(reads,2);
+    // A corrupt/failed completion replaces the previous positive.
+    lane.running=None;
+    lane.cached=Some(DisplayEntry{key:key.clone(),state:DisplayState::Failed,at:now});
+    assert!(lane.cached.as_ref().unwrap().state.ready().is_none());
+    assert!(!lane.needs_read(&key,now));
+    let mut changed=proof.as_ref().clone();
+    changed.document=LayoutDocument::parse(r#""controller_mappings" {
+        "title" "Replacement" "controller_type" "controller_xboxone"
+    }"#).unwrap();
+    // Same path/choice/revision, independently changed contents.
+    assert!(!picker.accept_personal_projection(&Arc::new(changed.clone())));
+    assert!(Arc::ptr_eq(picker.personal_proof.as_ref().unwrap(),&proof));
+    let mut fresh_reads=0;
+    assert!(!proof.current_with(||{fresh_reads+=1;Some(changed)}));
+    assert!(!proof.current_with(||{fresh_reads+=1;None}));
+    assert!(proof.current_with(||{fresh_reads+=1;Some(proof.as_ref().clone())}));
+    assert_eq!(fresh_reads,3); // cache never replaces actual click-side reread
+    picker.personal_display_turn=Some(9);
+    picker.personal_display_key=Some(key.clone());
+    picker.personal_projection_visible=true;
+    picker.view=View::PersonalTemplates;
+    picker.switch(View::PersonalTemplates);
+    assert!(picker.personal_display_turn.is_none() && !picker.personal_projection_visible);
+    assert!(picker.personal_display_key.as_ref().unwrap().same_personal_domain(&next_turn));
+    assert!(picker.personal_proof.is_some());
+    picker.switch(View::Templates);
+    assert!(picker.personal_display_turn.is_none() && picker.personal_display_key.is_none()
+        && !picker.personal_projection_visible && picker.personal_proof.is_none());
 }
 
 fn action_set_return_key(visit: Visit, actor_login: u64, ui_login: u64, root: &Path,
@@ -1455,9 +1661,16 @@ fn controller_config_store() -> &'static Mutex<GameControllerConfigStore> {
     CONTROLLER_CONFIG_STORE.get_or_init(|| Mutex::new(load_controller_config_from_path(&controller_config_path())))
 }
 
+// A failed read or CAS is not a verified absent entry. Snapshot this
+// distinction while holding the same store lock as the actual record.
+fn saved_record_from(store:&GameControllerConfigStore,id:AppId)->Result<Option<GameControllerConfig>,()>{
+    if id==0 || store.readback_failed { return Err(()); }
+    Ok(store.games.get(&id).cloned())
+}
+
 fn saved_view_config_from(store:&GameControllerConfigStore,app_id:AppId)->Option<super::controller_view::ViewConfig>{
     use super::controller_view::{ViewConfig,ViewMenu};
-    if app_id==0{return None;}
+    if app_id==0 || store.readback_failed{return None;}
     let cfg=store.games.get(&app_id)?;
     // An action-set-only record's absent virtual menus were not saved data.
     if cfg.action_set_only{return None;}
@@ -2739,7 +2952,7 @@ fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),Stick(StickField),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),MenuSource(NativeMenuPage),ActionSet }
+enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),Stick(StickField),TouchMode(usize),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),MenuSource(NativeMenuPage),ActionSet }
 
 impl ReviewKind {
     fn menu(self)->Option<NativeMenuPage>{
@@ -2928,28 +3141,41 @@ fn gyro_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,endpoi
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SavedGyroViewConfig(GameControllerConfig);
 
-pub(super) fn saved_gyro_view_config(id:AppId)->Option<SavedGyroViewConfig>{
-    if id==0{return None;}
+pub(super) fn saved_gyro_view_config(id:AppId)->Result<Option<SavedGyroViewConfig>,()>{
+    if id==0{return Err(());}
     if let Some(store)=CONTROLLER_CONFIG_STORE.get(){
-        return store.try_lock().ok()?.games.get(&id).cloned().map(SavedGyroViewConfig);
+        let guard=store.try_lock().map_err(|_| ())?;
+        return Ok(saved_record_from(&guard,id)?.map(SavedGyroViewConfig));
     }
     let revision=client::preferences_revision();
-    let cold=read_controller_config_strict(&client::store::config_dir_for_read().join(CONTROLLER_CONFIG_FILENAME)).ok()?;
-    let cfg=cold.games.get(&id)?.clone();
-    if revision!=client::preferences_revision(){return None;}
+    let cold=read_controller_config_strict(&client::store::config_dir_for_read().join(CONTROLLER_CONFIG_FILENAME)).map_err(|_| ())?;
+    let cfg=saved_record_from(&cold,id)?;
+    if revision!=client::preferences_revision(){return Err(());}
     if let Some(store)=CONTROLLER_CONFIG_STORE.get(){
-        if store.try_lock().ok()?.games.get(&id)!=Some(&cfg){return None;}
+        let guard=store.try_lock().map_err(|_| ())?;
+        if saved_record_from(&guard,id)?!=cfg{return Err(());}
     }
-    Some(SavedGyroViewConfig(cfg))
+    Ok(cfg.map(SavedGyroViewConfig))
 }
 
+// Nonblocking check for an existing cold absence or saved record. A failed
+// authoritative read retires the worker result even if its old bytes match.
+pub(super) fn saved_view_record_current(id:AppId,record:Option<&SavedGyroViewConfig>)->bool{
+    id!=0 && CONTROLLER_CONFIG_STORE.get().is_none_or(|store|
+        store.try_lock().ok().is_some_and(|guard|
+            saved_record_from(&guard,id).is_ok_and(|current|
+                current.as_ref()==record.map(|cfg| &cfg.0))))
+}
+
+
 impl SavedGyroViewConfig {
+    pub(super) fn rear_not_saved(&self)->bool { self.0.action_set_only }
+
     fn still_current(&self,id:AppId)->bool{
         // The read worker captured the cold existing file. If a live store
         // was initialized since, it must still agree, never render its old
         // snapshot over a changed or busy authoritative editor entry.
-        CONTROLLER_CONFIG_STORE.get().is_none_or(|store|
-            store.try_lock().ok().is_some_and(|guard|guard.games.get(&id)==Some(&self.0)))
+        saved_view_record_current(id,Some(self))
     }
 }
 
@@ -3002,8 +3228,10 @@ pub(super) fn gyro_saved_view_scope(bp:&BigPicture,f:&Frame,id:AppId,
 // This is the same effective saved bank used by the overview, not a
 // template's suggested bindings or a claim that the pad emitted input.
 fn saved_rear_view_projection(id: AppId, saved: &BindingChoice, cfg: &GameControllerConfig,
-    identity: Option<&serde_json::Value>, digest: Option<&str>, device_key: String) -> Option<EffectiveRearView> {
-    if id == 0 || device_key.is_empty() || !rear_bank_reviewable(id, saved, cfg, identity) { return None; }
+    identity: Option<&serde_json::Value>, digest: Option<&str>, device_key: Option<String>) -> Option<EffectiveRearView> {
+    if id == 0 || device_key.as_ref().is_some_and(|key| key.is_empty())
+        || (identity.is_some() && device_key.is_none())
+        || !rear_bank_reviewable(id, saved, cfg, identity) { return None; }
     let preset = match (identity, digest) {
         (Some(identity), Some(digest)) if !digest.is_empty()
             && identity.get("game").and_then(|v|v.as_u64()) == Some(u64::from(id))
@@ -3030,8 +3258,9 @@ fn saved_rear_view_projection(id: AppId, saved: &BindingChoice, cfg: &GameContro
             label
         } else { main })
     });
-    labels.iter().any(Option::is_some).then(|| EffectiveRearView {
-        digest: digest.map(str::to_owned), preset, labels, device_key,
+    let unsupported=RearKey::UI.map(|key|rear.extended_buttons_enabled && !key.program_supported(&rear));
+    (labels.iter().any(Option::is_some) || unsupported.iter().any(|v|*v)).then(|| EffectiveRearView {
+        digest: digest.map(str::to_owned), preset, labels, unsupported, device_key,
     })
 }
 
@@ -3043,7 +3272,7 @@ fn w52_view_effective_rear_uses_known_auto_bank_and_never_guesses_invalid_or_sco
     cfg.back_paddles.l5 = "Unbound".into();
     cfg.back_paddles.r5 = "A".into();
     let read = |cfg: &GameControllerConfig| saved_rear_view_projection(42, &BindingChoice::Auto,
-        cfg, None, None, "fixture-device".into());
+        cfg, None, None, Some("fixture-device".into()));
     let before = cfg.clone();
     let view = read(&cfg).unwrap();
     assert_eq!(view.labels, [Some("X".into()), Some("Y".into()), Some(t!("Unbound").into()), Some("A".into())]);
@@ -3059,8 +3288,8 @@ fn w52_view_effective_rear_uses_known_auto_bank_and_never_guesses_invalid_or_sco
     cfg.action_set_scope = None;
     cfg.action_set_only = true;
     assert!(read(&cfg).is_none());
-    assert!(saved_rear_view_projection(0, &BindingChoice::Auto, &before, None, None, "fixture".into()).is_none());
-    assert!(saved_rear_view_projection(42, &BindingChoice::Workshop(123), &before, None, None, "fixture".into()).is_none());
+    assert!(saved_rear_view_projection(0, &BindingChoice::Auto, &before, None, None, Some("fixture".into())).is_none());
+    assert!(saved_rear_view_projection(42, &BindingChoice::Workshop(123), &before, None, None, Some("fixture".into())).is_none());
 }
 
 /// Exact current saved per-game rear projection for the already-authenticated
@@ -3076,11 +3305,11 @@ pub(super) fn rear_saved_view_scope(bp: &BigPicture, f: &Frame, id: AppId,
         client::ActionSetSummary::selection_revision(id));
     if stamp.0.0 == 0 || stamp.0.1 == 0 { return None; }
     let selected = bp.settings.layout.native_endpoint.as_ref();
-    let endpoint = selected_endpoint(&client::poll_controllers(), selected)?;
+    let endpoint = selected_endpoint(&client::poll_controllers(), selected);
     let cfg = &config.0;
     let base = if let Some(source) = source {
         Some(client::pads::scoped_native_editor_scope(visit.owner, stamp.0.0, id,
-            &saved, &source.digest, &install.path, &endpoint)?)
+            &saved, &source.digest, &install.path, endpoint.as_ref()?)?)
     } else { None };
     let identity = if let (Some(source), Some(base)) = (source, base.as_ref()) {
         // Same real unique selected base as ActionSetContext::selected, not an
@@ -3099,17 +3328,17 @@ pub(super) fn rear_saved_view_scope(bp: &BigPicture, f: &Frame, id: AppId,
         Some(exact)
     } else { None };
     let result = saved_rear_view_projection(id, &saved, cfg, identity.as_ref(),
-        source.map(|source| source.digest.as_str()), format!("{endpoint:?}"))?;
+        source.map(|source| source.digest.as_str()), endpoint.as_ref().map(|endpoint| format!("{endpoint:?}")))?;
     if !config.still_current(id) || visit != self::visit(bp, f, id)?
         || stamp != (catalog_login(f), client::preferences_revision(), client::ActionSetSummary::selection_revision(id))
         || !f.app.state.online() || client::app_binding(id) != saved
         || super::controller_view::selected_installation(bp, f, id).as_ref() != Some(&install)
-        || selected_endpoint(&client::poll_controllers(), selected).as_ref() != Some(&endpoint) {
+        || selected_endpoint(&client::poll_controllers(), selected) != endpoint {
         return None;
     }
     if let (Some(source), Some(base)) = (source, base.as_ref()) {
         if client::pads::scoped_native_editor_scope(visit.owner, stamp.0.0, id,
-            &saved, &source.digest, &install.path, &endpoint).as_ref() != Some(base) { return None; }
+            &saved, &source.digest, &install.path, endpoint.as_ref()?).as_ref() != Some(base) { return None; }
     }
     Some(result)
 }
@@ -3122,6 +3351,14 @@ fn scoped_gyro_saved(cfg:&GameControllerConfig,id:AppId,identity:Option<&serde_j
 
 fn native_card(tab:cfg_paint::ConfiguratorNavTab,idx:usize,gear:bool)->Option<(NativeSource,ReviewOrigin)> {
     use cfg_paint::ConfiguratorNavTab as Tab;
+    if tab==Tab::Trackpads && (60..=65).contains(&idx){
+        let nav=Tab::ALL.iter().position(|&t|t==tab)?;
+        return Some((NativeSource::SINGLE[idx-60],ReviewOrigin::Card(nav,if gear{"igear"}else{"iprim"},idx)));
+    }
+    if tab==Tab::Joysticks && (4..=5).contains(&idx){
+        let nav=Tab::ALL.iter().position(|&t|t==tab)?;
+        return Some((NativeSource::RINGS[idx-4],ReviewOrigin::Card(nav,if gear{"igear"}else{"iprim"},idx)));
+    }
     let source=match (tab,idx) {
         (Tab::Triggers,0..=3)=>idx,(Tab::Joysticks,0..=3)=>4+idx,
         (Tab::Trackpads,0..=5)=>8+idx,(Tab::Trackpads,30..=35)=>14+(idx-30),_=>return None,
@@ -3246,9 +3483,27 @@ fn selectable_gyro_endpoints(snap:&client::DetectionSnapshot)->Vec<(NativeEndpoi
     out
 }
 fn axis_pad_capable(endpoint:&NativeEndpoint)->bool{
-    let snapshot=client::poll_controllers();
-    snapshot.controllers.iter().filter(|pad|pad.vendor_id==0x28de && matches!(pad.product_id,0x1205|0x12f0)
-        && client::pads::native_edit_endpoint(pad).as_ref()==Some(endpoint)).count()==1
+    client::pads::native_touch_capabilities(endpoint).is_some_and(|caps|caps.paired&&caps.contact[1])
+}
+fn native_touch_source_current(endpoint:Option<&NativeEndpoint>,source:NativeSource)->bool{
+    if source.is_stick_ring(){return endpoint.is_some();}
+    if (source as u8)<8{return true;}
+    if !client::STANDALONE_ARM{return !source.is_single_pad();}
+    endpoint.and_then(client::pads::native_touch_capabilities).is_some_and(|caps|caps.supports(source))
+}
+fn touch_mode_choices(side:usize)->&'static [NativeTouchMode]{
+    use NativeTouchMode::*;
+    if side==1{&[Inherit,Directions,RightStick]}else{&[Inherit,Directions]}
+}
+fn touch_mode_label(mode:NativeTouchMode)->&'static str{
+    match mode{
+        NativeTouchMode::Inherit=>t!("Use layout default"),
+        NativeTouchMode::Directions=>t!("D-Pad"),
+        NativeTouchMode::RightStick=>t!("As Joystick"),
+    }
+}
+fn touch_mode_title(side:usize)->&'static str{
+    match side{0=>t!("Left trackpad behavior"),1=>t!("Right trackpad behavior"),_=>t!("Trackpad behavior")}
 }
 fn selected_gyro_endpoint(snap:&client::DetectionSnapshot,selected:Option<&NativeEndpoint>)->Option<NativeEndpoint>{
     match client::pads::gyro_overview(snap,selected){
@@ -3280,7 +3535,8 @@ impl ConfigReview {
         let resolved=if route_review {selected_endpoint(&snapshot,endpoint)}else{endpoint.cloned()};
         if route_review && endpoint.is_some() && resolved.as_ref()!=endpoint{return None;}
         let endpoint=resolved.as_ref();
-        let document=if matches!(kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)) || (kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
+        if let ReviewKind::Native(source,_)=kind && !native_touch_source_current(endpoint,source){return None;}
+        let document=if matches!(kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)) || (kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
         let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read_for(bp, f, scope,saved,endpoint)).flatten();
         if client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=revision {return None;}
         let (expected, deadzone, trigger_committed) = if matches!(kind, ReviewKind::Deadzone | ReviewKind::Trigger) {
@@ -3297,8 +3553,9 @@ impl ConfigReview {
         } else {
             (controller_config(scope.game), DeadzoneReadback::Unavailable, false)
         };
-        let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
-        if kind.menu().is_some() && (endpoint.is_none() || native_scope.as_ref()?.get("scope_version")?.as_u64()!=Some(2)){return None;}
+        let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
+        if (kind.menu().is_some() || matches!(kind,ReviewKind::Native(source,_) if source.is_stick_ring()))
+            && (endpoint.is_none() || native_scope.as_ref()?.get("scope_version")?.as_u64()!=Some(2)){return None;}
         let virtual_pref=if matches!(kind,ReviewKind::Target|ReviewKind::Face) {
             Some(game_input::virtual_review_snapshot(scope.game)?)
         }else{None};
@@ -3327,6 +3584,12 @@ impl ConfigReview {
             ReviewKind::Stick(field)=>{
                 let Some(ticket)=self.axis_ticket.as_ref()else{return (field.title(),vec![],usize::MAX);};
                 let (labels,index)=field.options(ticket.tuning);(field.title(),labels,index)
+            }
+            ReviewKind::TouchMode(side)=>{
+                let modes=touch_mode_choices(side);
+                let picked=self.axis_ticket.as_ref().and_then(|ticket|ticket.tuning.touch_modes.get(side));
+                (touch_mode_title(side),modes.iter().map(|&mode|touch_mode_label(mode).to_owned()).collect(),
+                    picked.and_then(|v|modes.iter().position(|m|m==v)).unwrap_or(usize::MAX))
             }
             ReviewKind::DpadMode=>{
                 let picked=self.axis_ticket.as_ref().map(|ticket|ticket.tuning.dpad_mode);
@@ -3441,6 +3704,7 @@ impl ConfigReview {
         let snapshot=client::poll_controllers();
         let endpoint=selected_endpoint(&snapshot,selected);
         endpoint.is_some() && endpoint==self.endpoint
+            && matches!(self.kind,ReviewKind::Native(source,_) if native_touch_source_current(endpoint.as_ref(),source))
             && snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>().as_ref()==Some(&self.devices)
             && self.native_scope.as_ref().is_some_and(|s|s.get("scope_version").and_then(|v|v.as_u64())==Some(2))
     }
@@ -3461,7 +3725,7 @@ impl ConfigReview {
         if self.scope!=scope || visit(bp,f,scope.game)!=Some(scope) || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
             || client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=self.revision
             || device_roster().as_ref()!=Some(&self.devices)
-            || (if matches!(self.kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)) || (self.kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
+            || (if matches!(self.kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)) || (self.kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
             || controller_config(scope.game)!=self.expected { return false; }
         let (_,options,_)=self.options(); if index>=options.len(){return false;}
         if let Some(page)=self.kind.menu() {
@@ -3480,6 +3744,7 @@ impl ConfigReview {
         }
         if let ReviewKind::Native(source,_) = self.kind {
             let Some(identity)=self.native_scope.as_ref() else{return false;};
+            if !native_touch_source_current(self.endpoint.as_ref(),source){return false;}
             if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) ||
                 native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref()).as_ref()!=Some(identity){return false;}
             return save_native_target(scope.game,&self.expected,identity,source,index.checked_sub(1).and_then(|i|NativeTarget::CHOICES.get(i)).copied());
@@ -3495,6 +3760,16 @@ impl ConfigReview {
             if !client::STANDALONE_ARM || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
             let Some(ticket)=self.axis_ticket.as_ref().filter(|t|!t.gyro)else{return false;};
             let Some(next)=field.next(ticket.tuning,index)else{return false;};
+            return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,next);
+        }
+        if let ReviewKind::TouchMode(side)=self.kind{
+            if !client::STANDALONE_ARM || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
+            let Some(ticket)=self.axis_ticket.as_ref().filter(|t|!t.gyro)else{return false;};
+            if !client::pads::native_touch_capabilities(&ticket.endpoint).is_some_and(|caps|caps.supports_mode(side)){return false;}
+            let Some(&mode)=touch_mode_choices(side).get(index)else{return false;};
+            let mut next=ticket.tuning;
+            let Some(slot)=next.touch_modes.get_mut(side)else{return false;};
+            *slot=mode;
             return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,next);
         }
         if self.kind==ReviewKind::DpadMode {
@@ -3978,7 +4253,11 @@ pub(in crate::bigpicture) struct Picker {
     template_undo: Option<(AppId, Option<GameControllerLayout>)>,
     template_readback: Option<TemplateReadback>,
     template_readback_job: Option<TemplateReadbackJob>,
-    personal_proof: Option<PersonalProof>,
+    personal_proof: Option<std::sync::Arc<PersonalProof>>,
+    personal_display_turn: Option<u64>,
+    personal_display_key: Option<DisplayKey>,
+    personal_projection_visible: bool,
+    personal_rows_checked: bool,
     personal_rows: Option<Vec<PersonalTemplate>>,
     personal_record: Option<PersonalTemplate>,
     personal_delete: bool,
@@ -4416,6 +4695,17 @@ impl Picker {
         if review.expected!=ticket.expected || review.native_scope.as_ref()!=Some(&ticket.scope){self.record_controller_save(false);return;}
         review.axis_ticket=Some(ticket);self.switch(View::ConfigChoice);self.config_review=Some(review);
     }
+    fn open_touch_mode_review(&mut self,side:usize,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,paint_proof:Id){
+        if self.view!=View::Browse || !client::STANDALONE_ARM || !axis_review_surface_ready(bp,ui){return;}
+        let Some(ticket)=scoped_axis_tuning_read(bp,ui,f,scope.game,self.native_endpoint.as_ref())else{self.record_controller_save(false);return;};
+        if !client::pads::native_touch_capabilities(&ticket.endpoint).is_some_and(|caps|caps.supports_mode(side))
+            || axis_paint_proof(ticket.visit,&ticket.scope,&ticket.endpoint,ticket.stamp,ticket.tuning)!=Some(paint_proof){
+            self.record_controller_save(false);return;
+        }
+        let Some(mut review)=ConfigReview::capture(ReviewKind::TouchMode(side),origin,scope,saved,bp,f,Some(&ticket.endpoint))else{self.record_controller_save(false);return;};
+        if review.expected!=ticket.expected || review.native_scope.as_ref()!=Some(&ticket.scope){self.record_controller_save(false);return;}
+        review.axis_ticket=Some(ticket);self.switch(View::ConfigChoice);self.config_review=Some(review);
+    }
     /// Native mode is separate from the four direction binding editors. Capture
     /// a fresh entire saved-config CAS ticket only when this row is activated.
     fn open_dpad_review(&mut self,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice){
@@ -4622,6 +4912,17 @@ impl Picker {
         true
     }
 
+    // The retained Arc is immutable: warm repaint is pointer equality. Only
+    // a worker refresh compares document and exact scope; a changed document
+    // (even same path) retires the visit rather than replacing the review.
+    fn accept_personal_projection(&mut self, proof:&std::sync::Arc<PersonalProof>)->bool {
+        if let Some(previous)=self.personal_proof.as_ref(){
+            if std::sync::Arc::ptr_eq(previous,proof){return true;}
+            if previous.as_ref()!=proof.as_ref(){return false;}
+        }
+        self.personal_proof=Some(proof.clone());true
+    }
+
     fn retire_personal_navigation(&mut self) {
         self.personal_catalog_opener = None;
         self.return_personal_catalog = None;
@@ -4665,9 +4966,13 @@ impl Picker {
         // only if its observed key AND epoch match, never by an old result.
         self.template_readback = None;
         if let Some(job) = self.template_readback_job.as_mut() { job.retired = true; }
+        self.personal_display_turn = None;
+        self.personal_projection_visible = false;
         if view != self.view {
+            self.personal_display_key = None;
             self.personal_review = None;
             self.personal_proof = None;
+            self.personal_rows_checked = false;
             self.personal_rows = None;
             self.personal_record = None;
             self.personal_delete = false;
@@ -6463,7 +6768,7 @@ fn draw_steam_configurator_editor(
     let paint_binding_icon_card = |bp: &mut BigPicture,
                                   card: Rect,
                                   idx: usize,
-                                  icon: Icon,
+                                  icon: Option<Icon>,
                                   label: &str,
                                   val: &str,
                                   is_dropdown: bool|
@@ -6475,20 +6780,23 @@ fn draw_steam_configurator_editor(
         if row_focused {
             bp.focus.hide_ring();
         }
+        let ring_unbound=active_tab==Tab::Joysticks && (4..=5).contains(&idx) && val==t!("Add command");
         let p_state = if p_hit.focused {
             State::Focused
-        } else if val == "Unbound" || val.is_empty() {
+        } else if val == "Unbound" || val.is_empty() || ring_unbound {
             State::Unbound
         } else {
             State::Normal
         };
         let g_state = if g_hit.focused {
             State::Focused
+        } else if ring_unbound {
+            State::Unbound
         } else {
             State::Normal
         };
         cfg_paint::paint_binding_row_card_icon(
-            &body_painter, card, cs, row_focused, Some(icon), family, label, val, is_dropdown, p_state, g_state,
+            &body_painter, card, cs, row_focused, icon, family, label, val, is_dropdown, p_state, g_state,
         );
         let enabled = ready && !bp.focus.moved;
         exclusive_card_activation(
@@ -6533,20 +6841,35 @@ fn draw_steam_configurator_editor(
     let native_identity=if matches!(active_tab,Tab::Triggers|Tab::Joysticks|Tab::Trackpads|Tab::VirtualMenus) {
         picker.native_paint_scope(bp,ui,f,scope,saved,cfg)
     }else{None};
-    let endpoint_available=selected_endpoint(&snapshot,picker.native_endpoint.as_ref()).is_some();
+    let native_selected=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
+    let endpoint_available=native_selected.is_some();
+    let native_touch_caps=native_selected.as_ref().and_then(client::pads::native_touch_capabilities);
     let native_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,ic:Icon,label:&str| {
         let Some((source,_))=native_card(active_tab,index,false) else{return false;};
-        if native_identity.is_none() && (client::STANDALONE_ARM || active_tab == Tab::Triggers){
+        // Generic single-surface rows intentionally have no side glyph:
+        // the painter exposes only left/right pad icons.
+        let icon=(!source.is_single_pad() && !source.is_stick_ring()).then_some(ic);
+        let unsupported=client::STANDALONE_ARM && active_tab==Tab::Trackpads
+            && !native_touch_caps.is_some_and(|caps|caps.supports(source));
+        let ring_unavailable=source.is_stick_ring() && (!endpoint_available
+            || native_identity.as_ref().and_then(|s|s.get("scope_version")).and_then(|v|v.as_u64())!=Some(2));
+        if unsupported || ring_unavailable || native_identity.is_none() && (client::STANDALONE_ARM || active_tab == Tab::Triggers){
             let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
             let reason=if !endpoint_available{
                 t!("Select controller")
-            }else{t!("Source layout unavailable")};
-            cfg_paint::paint_binding_row_card_icon(&body_painter,card,cs,false,Some(ic),family,label,reason,false,State::Disabled,State::Disabled);
+            }else if unsupported{t!("Unavailable")}else{t!("Source layout unavailable")};
+            for key in [row_key("igear",index),row_key("iprim",index)]{
+                if bp.focus.current==Some(key){bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;}
+            }
+            cfg_paint::paint_binding_row_card_icon(&body_painter,card,cs,false,icon,family,label,reason,false,State::Disabled,State::Disabled);
             *y+=card_h+card_gap;return false;
         }
         let program=native_saved_program(cfg,native_identity.as_ref(),source);
-        let value=axis_controls::command_label(source, native_saved_target(cfg,native_identity.as_ref(),source), program);
-        let (primary,gear)=paint_binding_icon(bp,y,index,ic,label,&value,false);
+        let target=native_saved_target(cfg,native_identity.as_ref(),source);
+        let value=if source.is_stick_ring() && target.is_none() && program.is_none(){
+            t!("Add command").into()
+        }else{axis_controls::command_label(source,target,program)};
+        let (primary,gear)=paint_binding_icon(bp,y,index,icon,label,&value,false);
         if (primary || gear) && !bp.focus.moved {
             let Some((_,origin))=native_card(active_tab,index,gear) else{return false;};
             picker.open_config_review(ReviewKind::Native(source,gear),origin,bp,f,scope,saved);
@@ -6701,7 +7024,7 @@ fn draw_steam_configurator_editor(
                     bp,
                     card,
                     key.card(),
-                    Icon::BackPaddle(lbl),
+                    Some(Icon::BackPaddle(lbl)),
                     lbl,
                     preset_action_label(val),
                     false,
@@ -6758,7 +7081,7 @@ fn draw_steam_configurator_editor(
                     y += card_h + card_gap;
                     continue;
                 }
-                let (primary, gear) = paint_binding_icon(bp, &mut y, idx, ic, lbl, &dpad.bindings[idx], false);
+                let (primary, gear) = paint_binding_icon(bp, &mut y, idx, Some(ic), lbl, &dpad.bindings[idx], false);
                 if (primary || gear) && !bp.focus.moved {
                     picker.open_key_checked(DPAD_KEYS[idx], gear, saved, &f.app.local.steam_root, scope,
                         display.ready().map(|ctx| &ctx.document));
@@ -6846,7 +7169,8 @@ fn draw_steam_configurator_editor(
                     (t!("Right Stick Click"),t!("Right Stick Touch"))
                 }else{(t!("Left Stick Click"),t!("Left Stick Touch"))};
                 if native_row(bp,picker,&mut y,idx,click,click_label)
-                    || native_row(bp,picker,&mut y,idx+1,touch,touch_label){return view.height();}
+                    || native_row(bp,picker,&mut y,idx+1,touch,touch_label)
+                    || native_row(bp,picker,&mut y,4+side.index(),touch,t!("Outer Ring Command")){return view.height();}
             }
             let dz_label = saved_stick_deadzone(id).label();
             if paint_dropdown(bp, &mut y, 0, t!("Stick deadzone"), &dz_label) {
@@ -6860,6 +7184,56 @@ fn draw_steam_configurator_editor(
             }
         }
         Tab::Trackpads => {
+            if client::STANDALONE_ARM {
+                let caps=native_touch_caps.unwrap_or_default();
+                let sides: &[usize]=if caps.single{&[2]}else if caps.paired{&[1,0]}else{&[]};
+                if sides.is_empty(){
+                    y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,t!("Trackpads"));
+                    let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
+                    cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,false,t!("Trackpad behavior"),
+                        if endpoint_available{t!("Unavailable")}else{t!("Select controller")},State::Disabled);
+                    y+=card_h+card_gap;
+                }
+                for &side in sides{
+                    let heading=match side{0=>t!("Left Trackpad"),1=>t!("Right Trackpad"),_=>t!("Trackpad")};
+                    y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,heading);
+                    let index=80+side;
+                    let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
+                    let control=cfg_paint::BindingRowControlLayout::compute(card,cs).standalone_dropdown;
+                    let row_id=row_key("drop",index);
+                    let available=axis_state.tuning.filter(|_|caps.supports_mode(side));
+                    if available.is_none() && bp.focus.current==Some(row_id){
+                        bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
+                    }
+                    let hit=available.map(|_|bp.focus.item(ui,row_id,control,body_clip,Place::Page));
+                    let focused=hit.as_ref().is_some_and(|h|h.focused);
+                    if focused{bp.focus.hide_ring();}
+                    cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,touch_mode_title(side),
+                        available.map_or(t!("Unavailable"),|t|touch_mode_label(t.touch_modes[side])),
+                        if available.is_none(){State::Disabled}else if focused{State::Focused}else{State::Normal});
+                    y+=card_h+card_gap;
+                    if let (Some(hit),Some(proof))=(hit.as_ref(),axis_state.proof)
+                        && !bp.focus.moved && personal_action_ready(ui,f,ready,hit,control){
+                        picker.open_touch_mode_review(side,ReviewOrigin::Card(tab_idx,"drop",index),bp,ui,f,scope,saved,proof);
+                        ui.ctx().request_repaint();return view.height();
+                    }
+                    if side==1 && (axis_row(bp,picker,&mut y,72,AxisField::PadGain)||axis_row(bp,picker,&mut y,73,AxisField::PadInvert)){
+                        return view.height();
+                    }
+                    let (offset,labels,icons)=match side{
+                        0=>(0,[t!("Left Trackpad Click"),t!("Left Trackpad Touch"),t!("Left Trackpad Up"),t!("Left Trackpad Down"),t!("Left Trackpad Left"),t!("Left Trackpad Right")],
+                            [Icon::TrackpadClickLeft,Icon::TrackpadTouchLeft,Icon::TrackpadUp(true),Icon::TrackpadDown(true),Icon::TrackpadLeft(true),Icon::TrackpadRight(true)]),
+                        1=>(30,[t!("Right Trackpad Click"),t!("Right Trackpad Touch"),t!("Right Trackpad Up"),t!("Right Trackpad Down"),t!("Right Trackpad Left"),t!("Right Trackpad Right")],
+                            [Icon::TrackpadClickRight,Icon::TrackpadTouchRight,Icon::TrackpadUp(false),Icon::TrackpadDown(false),Icon::TrackpadLeft(false),Icon::TrackpadRight(false)]),
+                        _=>(60,[t!("Trackpad Click"),t!("Trackpad Touch"),t!("Trackpad Up"),t!("Trackpad Down"),t!("Trackpad Left"),t!("Trackpad Right")],
+                            [Icon::TrackpadClickLeft,Icon::TrackpadTouchLeft,Icon::TrackpadUp(true),Icon::TrackpadDown(true),Icon::TrackpadLeft(true),Icon::TrackpadRight(true)]),
+                    };
+                    for (i,(label,icon)) in labels.into_iter().zip(icons).enumerate(){
+                        if native_row(bp,picker,&mut y,offset+i,icon,label){return view.height();}
+                    }
+                    y+=section_gap;
+                }
+            }else{
             y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Left Trackpad"));
             for (idx, (ic, lbl)) in [
                 (Icon::TrackpadClickLeft, t!("Left Trackpad Click")),
@@ -6876,9 +7250,6 @@ fn draw_steam_configurator_editor(
             }
             y += section_gap;
             y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Right Trackpad"));
-            if client::STANDALONE_ARM {
-                if axis_row(bp,picker,&mut y,72,AxisField::PadGain) || axis_row(bp,picker,&mut y,73,AxisField::PadInvert){return view.height();}
-            }
             if let Some(pad) = gap4_touch_binding(active_tpl_layout) {
                 let sens = pad
                     .sensitivity_percent
@@ -6910,6 +7281,7 @@ fn draw_steam_configurator_editor(
             .enumerate()
             {
                 if native_row(bp,picker,&mut y,idx + 30,ic,lbl) {return view.height();}
+            }
             }
         }
         Tab::Gyro => {
@@ -8363,11 +8735,51 @@ fn overview_rear_proof(editor: &R5EditorScope, program: R5Program) -> Option<Id>
     )))
 }
 
-pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller::ControllerQuickSummary {
+fn overview_config_readback(id: AppId) -> Result<Option<GameControllerConfig>, ()> {
+    let guard=CONTROLLER_CONFIG_STORE.get().ok_or(())?.try_lock().map_err(|_| ())?;
+    saved_record_from(&guard,id)
+}
+
+fn rear_overview_origin(record: &Result<Option<GameControllerConfig>, ()>,
+    bank_reviewable: bool, endpoint_proven: bool)
+    -> super::super::steam_ui::controller::RearBindingOrigin {
+    use super::super::steam_ui::controller::RearBindingOrigin as O;
+    match record {
+        Err(()) => O::ReadUnavailable,
+        Ok(None) => O::Initial,
+        Ok(Some(cfg)) if cfg.action_set_only => O::Initial,
+        Ok(Some(_)) if !bank_reviewable => O::ScopeUnavailable,
+        Ok(Some(_)) if endpoint_proven => O::EndpointProven,
+        Ok(Some(_)) => O::SavedUnverified,
+    }
+}
+
+fn rear_overview_labels(record: &Result<Option<GameControllerConfig>, ()>, id:AppId,
+    origin:super::super::steam_ui::controller::RearBindingOrigin,
+    identity:Option<&serde_json::Value>)->[String;4]{
+    use super::super::steam_ui::controller::RearBindingOrigin as O;
+    match (origin,record) {
+        (O::SavedUnverified | O::EndpointProven,Ok(Some(cfg)))=>{
+            let rear=cfg.rear_display(id,identity);
+            RearKey::UI.map(|key| if key.program_supported(&rear) {
+                preset_action_label(key.mapping(&rear)).to_owned()
+            } else {t!("Unsupported").to_owned()})
+        },
+        (O::Initial,_)=>RearKey::UI.map(|_|t!("Not saved").to_owned()),
+        (O::ReadUnavailable,_)=>RearKey::UI.map(|_|t!("Readback unavailable").to_owned()),
+        _=>RearKey::UI.map(|_|t!("Unavailable").to_owned()),
+    }
+}
+
+fn overview_summary(record: &Result<Option<GameControllerConfig>, ()>)
+    -> super::super::steam_ui::controller::ControllerQuickSummary {
     use super::super::steam_ui::controller::ControllerQuickSummary;
-    let cfg = controller_config(id).rear_display(id, None);
-    let rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&cfg)).to_owned());
-    ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None, odin_test:None,
+    let cfg=record.as_ref().ok().and_then(Option::as_ref).cloned().unwrap_or_default();
+    let rear_origin=rear_overview_origin(record,false,false);
+    let rear_bindings=rear_overview_labels(record,0,rear_origin,None);
+    ControllerQuickSummary {
+        extended_buttons_enabled: cfg.extended_buttons_enabled, rear_origin, rear_scope_proof:None,
+        rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None, odin_test:None,
         action_sets: Vec::new(), active_action_set: None, saved_layout: None,
         r5_subcommand: None, r5_sub_proof: None, action_set_reason: Some(t!("Unavailable")),
         axes:client::STANDALONE_ARM.then(||ControllerQuickAxes::blocked(t!("Unavailable"))),
@@ -8383,6 +8795,60 @@ fn local_r5_source(display: &DisplayState, saved: &BindingChoice, cfg: &GameCont
         && cfg.rear_programs.r5.is_none() && cfg.action_set_scope.is_none()
         && cfg.active_action_set == 0 && cfg.action_set_history.is_empty() && !cfg.action_set_only
         && RearKey::R5.program_supported(cfg)
+}
+
+#[test]
+fn w52_rear_binding_origin_distinguishes_missing_equal_saved_action_only_and_failed() {
+    use super::super::steam_ui::controller::RearBindingOrigin as O;
+    let mut store=GameControllerConfigStore::default();
+    let classify=|store:&GameControllerConfigStore,id,bank,endpoint|{
+        let record=saved_record_from(store,id);
+        let origin=rear_overview_origin(&record,bank,endpoint);
+        (origin,rear_overview_labels(&record,id,origin,None))
+    };
+    let seed=GameControllerConfig::default();
+    assert_eq!(classify(&store,42,true,true),(O::Initial,RearKey::UI.map(|_|t!("Not saved").to_owned())));
+    assert!(store.games.is_empty());
+    assert!(local_r5_source(&DisplayState::Missing,&BindingChoice::Auto,&seed));
+    store.games.insert(42,GameControllerConfig{action_set_only:true,..seed.clone()});
+    assert_eq!(classify(&store,42,true,true).0,O::Initial);
+    store.games.insert(42,seed.clone());
+    assert_eq!(classify(&store,42,true,false).0,O::SavedUnverified);
+    assert_eq!(classify(&store,42,true,true).0,O::EndpointProven);
+    assert_eq!(classify(&store,42,true,true).1,RearKey::UI.map(|key|preset_action_label(key.mapping(&seed)).to_owned()));
+    assert_eq!(classify(&store,42,false,true).0,O::ScopeUnavailable);
+    assert_eq!(classify(&store,43,true,true).0,O::Initial);
+    let cfg=store.games.get_mut(&42).unwrap();
+    cfg.back_paddles.r4="unsupported-fixture".into();
+    assert_eq!(classify(&store,42,true,false).1[1],t!("Unsupported"));
+    // The actual CAS failure sets this flag while retaining games. Never
+    // resurrect the old same-value record merely because it still exists.
+    store.readback_failed=true;
+    assert!(store.games.contains_key(&42));
+    assert_eq!(classify(&store,42,true,true),(O::ReadUnavailable,RearKey::UI.map(|_|t!("Readback unavailable").to_owned())));
+    assert!(saved_view_config_from(&store,42).is_none());
+    assert!(saved_record_from(&store,42).is_err());
+    let lock=Mutex::new(store);
+    let held=lock.lock().unwrap();
+    assert!(lock.try_lock().is_err());
+    drop(held);
+    assert!(saved_record_from(&lock.try_lock().unwrap(),42).is_err());
+}
+
+#[test]
+fn w52_rear_saved_projection_no_endpoint_is_unverified_and_unsupported_is_explicit() {
+    let mut cfg=GameControllerConfig::default();
+    cfg.back_paddles.r4="unsupported-fixture".into();
+    let view=saved_rear_view_projection(42,&BindingChoice::Auto,&cfg,None,None,None).unwrap();
+    assert!(view.device_key.is_none());
+    assert_eq!(view.labels[0].as_deref(),Some(preset_action_label(RearKey::L4.mapping(&cfg))));
+    assert!(view.labels[1].is_none()&&view.unsupported[1]);
+    assert!(!view.unsupported[0]);
+    // A document-bound bank still requires a real endpoint and unique set.
+    let scope=serde_json::json!({"game":42,"index":0,"set":"Fixture","choice":BindingChoice::Auto,"layout_sha256":"fixture"});
+    assert!(saved_rear_view_projection(42,&BindingChoice::Auto,&cfg,Some(&scope),Some("fixture"),None).is_none());
+    cfg.action_set_only=true;
+    assert!(saved_rear_view_projection(42,&BindingChoice::Auto,&cfg,None,None,None).is_none());
 }
 
 #[test]
@@ -8420,10 +8886,11 @@ pub(super) fn overview_summary_scoped(
         if bp.preferred==Some(super::super::steam_ui::controller::choose_layout_id(id)) {pending}
         else {None}
     } else { None };
-    let mut out = overview_summary(id);
+    let record=overview_config_readback(id);
+    let mut out = overview_summary(&record);
     if let Some(scope) = visit(bp, f, id) {
         let saved = client::app_binding(id);
-        let cfg = controller_config(id);
+        let cfg=record.as_ref().ok().and_then(Option::as_ref).cloned().unwrap_or_default();
         let display=display_context(bp,ui,f,scope,&saved,bp.settings.layout.native_endpoint.as_ref());
         if matches!(&display, DisplayState::Missing) && let Some(snapshot) = observed {
             inspect_missing_auto(bp, ui, f, scope, &saved, snapshot);
@@ -8432,7 +8899,7 @@ pub(super) fn overview_summary_scoped(
         if client::STANDALONE_ARM{
             let endpoint=selected_endpoint(&client::poll_controllers(),bp.settings.layout.native_endpoint.as_ref());
             out.axes=Some(if overview_interactive(bp,ui,f,id){
-                axis_quick_presentation(&display,scope,&saved,&controller_config(id),endpoint.as_ref(),overview_busy(f,id))
+                axis_quick_presentation(&display,scope,&saved,&cfg,endpoint.as_ref(),overview_busy(f,id))
             }else{ControllerQuickAxes::blocked(t!("Read only"))});
         }
         let local_r5 = local_r5_source(&display, &saved, &cfg);
@@ -8443,9 +8910,18 @@ pub(super) fn overview_summary_scoped(
             && (matches!(display, DisplayState::Missing)
                 || display.ready().is_some_and(|ctx| ctx.browse_default));
         let bank_reviewable = rear_identity.is_some() || known_legacy;
-        if bank_reviewable {
+        let endpoint=observed.and_then(|snap| selected_endpoint(snap,bp.settings.layout.native_endpoint.as_ref()));
+        out.rear_origin=rear_overview_origin(&record,bank_reviewable,endpoint.is_some());
+        out.rear_scope_proof=Some(Id::unique(("rear-overview-origin",scope.owner,scope.game,scope.opened,
+            catalog_login(f),client::preferences_revision(),client::ActionSetSummary::selection_revision(id),
+            format!("{saved:?}"),format!("{endpoint:?}"),out.rear_origin)));
+        // A default-equivalent explicitly saved row is still real. A missing
+        // row is never promoted by equality with the seed or a ready endpoint.
+        out.rear_bindings=rear_overview_labels(&record,id,out.rear_origin,rear_identity.as_ref());
+        // Preserve the original first-edit opener and real Add command
+        // witness: an initial seed is editable but not a saved mapping.
+        if bank_reviewable && record.is_ok() {
             let rear_cfg = cfg.rear_display(id, rear_identity.as_ref());
-            out.rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&rear_cfg)).to_owned());
             if (local_r5 || display.ready().is_some_and(|ctx| !ctx.browse_default))
                 && overview_interactive(bp,ui,f,id)
                 && RearKey::R5.program_supported(&rear_cfg) {
@@ -8463,10 +8939,6 @@ pub(super) fn overview_summary_scoped(
                     }
                 }
             }
-        } else {
-            // Missing/retired scoped identity is not evidence of the old
-            // per-game binding. Keep the overview consistent with the cards.
-            out.rear_bindings = RearKey::UI.map(|_| t!("Unavailable").to_owned());
         }
         if let Some(ctx) = display.ready() {
             if let Some((true,Some(anchor)))=returning {
@@ -8510,6 +8982,18 @@ pub(super) fn overview_summary_scoped(
         if out.odin_test.is_none() && bp.preferred == Some(crate::bigpicture::steam_ui::controller::odin_test_id(id)) {
             bp.preferred = Some(crate::bigpicture::steam_ui::controller::choose_layout_id(id));
         }
+    }
+    // A worker/CAS can retire the read during the pass. Do not present
+    // the earlier labels as fresh or mint a click receipt on the old bank.
+    if overview_config_readback(id)!=record {
+        let unavailable=overview_summary(&Err(()));
+        out.rear_bindings=unavailable.rear_bindings;
+        out.rear_origin=unavailable.rear_origin;
+        out.rear_scope_proof=None;
+        out.extended_buttons_enabled=unavailable.extended_buttons_enabled;
+        out.r5_subcommand=None;
+        out.r5_sub_proof=None;
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
     out
 }
@@ -9027,6 +9511,8 @@ pub(super) fn overview_control(
     use super::super::steam_ui::controller::{self, ControllerOverviewAction as Action};
     let Some(scope) = visit(bp, f, id) else { return; };
     if !interactive(bp, ui) || bp.focus.moved { return; }
+    if matches!(action, Action::ToggleExtendedButtons(_) | Action::OpenPaddle(..))
+        && overview_config_readback(id).is_err() { return; }
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let wake = input.as_ref().map(Input::stamp);
     if input.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp)) { return; }
@@ -9541,13 +10027,46 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         bp.focus.moved = true;
         ui.ctx().request_repaint();
     }
-    let ready = r5_ready && !first_view_frame && !bp.focus.moved
+    let mut ready = r5_ready && !first_view_frame && !bp.focus.moved
         && picker.device_transition_frame != Some(input_frame);
-    if matches!(picker.view, View::TemplatePreview(_) | View::PersonalTemplates)
-        && (!personal_template_surface(bp, ui, f, scope)
-            || picker.personal_proof.as_ref().is_some_and(|proof|
-                !proof.current(bp, f, picker.native_endpoint.as_ref())))
-    {
+    let personal_view = matches!(picker.view, View::TemplatePreview(_) | View::PersonalTemplates);
+    let wants_personal_display = matches!(picker.view, View::PersonalTemplates)
+        || matches!(picker.view, View::TemplatePreview(template) if snapshot_template_supported(template));
+    let mut personal_ready = false;
+    let mut personal_first_ready = false;
+    let mut personal_checking = false;
+    let mut retire_personal = personal_view && !personal_template_surface(bp,ui,f,scope);
+    if wants_personal_display && !retire_personal {
+        let turn=*picker.personal_display_turn.get_or_insert_with(||next_personal_display_turn(ui.ctx()));
+        let key=display_key_for(bp,f,scope,&saved,picker.native_endpoint.as_ref(),Some(turn));
+        // A changed key (even before the first job completed) never transfers
+        // the pending selection/gesture to the replacement controller/source.
+        retire_personal=picker.personal_display_key.as_ref().is_some_and(|old|
+            key.as_ref().is_none_or(|next|!old.same_personal_domain(next)));
+        if !retire_personal {
+            picker.personal_display_key=key.clone();
+            let state=display_context_for(bp,ui,f,scope,&saved,picker.native_endpoint.as_ref(),Some(turn),key);
+            personal_checking=matches!(&state,DisplayState::Checking);
+            if let Some(proof)=state.ready().and_then(|snapshot|snapshot.personal.as_ref()){
+                personal_ready=picker.accept_personal_projection(proof);
+                retire_personal=!personal_ready;
+            }else if !personal_checking && picker.personal_proof.is_some(){
+                retire_personal=true;
+            }
+        }
+        personal_first_ready=personal_ready && !picker.personal_projection_visible;
+        picker.personal_projection_visible=personal_ready;
+        if personal_first_ready{
+            // A press from the waiting/retired geometry must not activate the
+            // first newly available row. The next actual gesture still goes
+            // through the strict current proof and existing hit guard.
+            ready=false;
+            bp.focus.take_press();
+            bp.focus.moved=true;
+            ui.ctx().request_repaint();
+        }
+    }
+    if retire_personal {
         // A source change is not an implicit selection on the new controller.
         // Re-enter the chooser; require a fresh card/record activation.
         picker.retire_personal_navigation();
@@ -9560,10 +10079,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         ui.ctx().request_repaint();
         return Some(0.0);
     }
-    let wants_personal_proof = matches!(picker.view, View::KeyBinding(..) | View::CachedCommunity | View::PersonalTemplates)
-        || matches!(picker.view, View::TemplatePreview(template) if snapshot_template_supported(template));
+    let wants_personal_proof = matches!(picker.view, View::KeyBinding(..) | View::CachedCommunity);
     if first_view_frame && wants_personal_proof && picker.personal_proof.is_none() {
-        picker.personal_proof = PersonalProof::read(bp, f, scope, &saved, picker.native_endpoint.as_ref());
+        picker.personal_proof = PersonalProof::read(bp, f, scope, &saved, picker.native_endpoint.as_ref()).map(std::sync::Arc::new);
         if matches!(picker.view, View::KeyBinding(..)) && picker.personal_edit.is_none() {
             // The automatic choice may resolve a real installed document, not
             // the synthetic default returned by the older editor initializer.
@@ -9930,13 +10448,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             return Some(f.view.height());
         }
         if let Some(review)=picker.config_review.as_ref() {
-            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)){
+            if client::STANDALONE_ARM && matches!(review.kind,ReviewKind::Native(source,_) if (source as u8)>=8
+                && !native_touch_source_current(review.endpoint.as_ref(),source)){
+                picker.back();bp.focus.take_press();bp.focus.moved=true;ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());
+            }
+            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)){
                 let pad_required=matches!(review.kind,ReviewKind::Axis(field) if field.is_pad());
                 let snapshot=client::poll_controllers();
                 let observed=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
                 let roster=snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>();
                 let current=review.axis_ticket.as_ref().is_some_and(|ticket|
                     observed.as_ref()==Some(&ticket.endpoint) && (!pad_required||axis_pad_capable(&ticket.endpoint))
+                    && (!matches!(review.kind,ReviewKind::TouchMode(side) if !client::pads::native_touch_capabilities(&ticket.endpoint).is_some_and(|caps|caps.supports_mode(side))))
                     && roster.as_ref()==Some(&review.devices) && !overview_busy(f,id)
                     && ticket.stamp==(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
                         client::ActionSetSummary::selection_revision(id)));
@@ -9979,7 +10502,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 return Some(f.view.height());
             }
             let (title,mut labels,mut selected)=review.options();
-            let is_axis=matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_));
+            let is_axis=matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_));
             let proposed=picker.overview_axis_proposal;
             if let (ReviewKind::Axis(field),Some(index),Some(ticket))=(review.kind,proposed,review.axis_ticket.as_ref()){
                 let Some(next)=field.next(ticket.tuning,index)else{
@@ -9993,6 +10516,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let observed=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
                 let roster=snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>();
                 let current=observed==review.endpoint && roster.as_ref()==Some(&review.devices)
+                    && native_touch_source_current(observed.as_ref(),source)
                     && (picker.native_endpoint.is_none() || observed.is_some())
                     && review.native_epochs==(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision());
                 let device=if current{cal_device_for_endpoint(&snapshot,observed.as_ref(),picker.native_endpoint.is_none())}else{None};
@@ -10002,12 +10526,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     else if device.is_none(){t!("Controller unavailable")}
                     else if matches!(source,NativeSource::LeftStickTouch|NativeSource::RightStickTouch) {
                         t!("Layout only: this input backend has no independent stick-touch signal.")
-                    } else if matches!(source,NativeSource::LeftPadClick|NativeSource::LeftPadTouch|NativeSource::LeftPadUp|
-                        NativeSource::LeftPadDown|NativeSource::LeftPadLeft|NativeSource::LeftPadRight|
-                        NativeSource::RightPadClick|NativeSource::RightPadTouch|NativeSource::RightPadUp|
-                        NativeSource::RightPadDown|NativeSource::RightPadLeft|NativeSource::RightPadRight) &&
-                        device.as_ref().is_some_and(|p|p.vendor!=0x28de || !matches!(p.product,0x1205|0x12f0)) {
-                        t!("Layout only: this controller does not expose a verified left/right trackpad pair.")
+                    } else if !native_touch_source_current(observed.as_ref(),source) {
+                        t!("Unavailable")
                     } else if device.as_ref().is_some_and(|p|p.backend!="SDL3") {t!("Layout only: this device has no SDL output route.")}
                     else {t!("Saved layout does not confirm output. No current virtual pad write observed.")};
                 paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),reason,
@@ -10018,7 +10538,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     t!("Saved for this controller and game copy; output is not confirmed."),
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
             }
-            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)){
+            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)){
                 paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),
                     t!("Saved for this controller and game copy; output is not confirmed."),
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
@@ -10742,7 +11262,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     let result = personal_guard(input.as_ref(), wake, || {
                         let proof = picker.personal_proof.as_ref()?;
                         if let Some(edit) = picker.personal_edit.as_ref() {
-                            if &edit.proof != proof || !proof.current(bp, f, picker.native_endpoint.as_ref())
+                            if &edit.proof != proof.as_ref() || !proof.current(bp, f, picker.native_endpoint.as_ref())
                                 || !BUTTON_KEYS[..4].contains(&control) || gear
                                 || edit.record.document().as_ref() != picker.key_base.as_ref() {
                                 return None;
@@ -11905,12 +12425,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 } else if matches!(picker.notice, Some(Notice::ControllerSaveFailed)) {
                     note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout."));
                 }
-                // The page has already established this frame's exact proof
-                // or retired the view. Mutating actions still recheck it.
-                let proof = picker.personal_proof.clone();
-                if let Some(proof) = proof {
-                    if picker.personal_rows.is_none() && first_view_frame {
-                        picker.personal_rows = templates::personal_templates(&proof.scope).ok();
+                // The cached proof is a shallow Arc for passive drawing only.
+                // Waiting for a bounded refresh never consumes return anchors.
+                let proof = personal_ready.then(||picker.personal_proof.clone()).flatten();
+                if personal_checking {
+                    note(ui,f,&mut y,t!("Checking layout"));
+                }else if let Some(proof) = proof {
+                    if !picker.personal_rows_checked {
+                        picker.personal_rows_checked=true;
+                        if picker.personal_rows.is_none(){
+                            picker.personal_rows = templates::personal_templates(&proof.scope).ok();
+                        }
                     }
                     if let Some(rows) = picker.personal_rows.as_ref() {
                         enum Action { New, Select(PersonalTemplate), Edit(PersonalTemplate, client::Control),
@@ -11947,7 +12472,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     let matches = document.as_ref().is_some_and(|doc|
                                         picker.personal_review.as_ref().is_some_and(|review| review.matches(&proof, &record, doc)));
                                     note(ui, f, &mut y, t!("Confirm layout change"));
-                                    if first_view_frame { restore_template_focus(bp, key(1)); }
+                                    if first_view_frame || personal_first_ready { restore_template_focus(bp, key(1)); }
                                     let cancel_row = rect(y);
                                     let hit = layout_action_row(bp, ui, f, key(1), cancel_row, icons::RESTORE, t!("Cancel"), "");
                                     y += step;
@@ -12049,7 +12574,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             }
                         }
                         if let Some(action) = action {
-                            match action {
+                            // Previously the strict per-paint proof preceded
+                            // every intent, including entering a review/edit.
+                            // Re-run that exact proof at the actual input;
+                            // the display projection is never authorization.
+                            if personal_guard(input.as_ref(),wake,||
+                                (personal_template_surface(bp,ui,f,scope)
+                                    && proof.current(bp,f,picker.native_endpoint.as_ref())).then_some(())).is_none(){
+                                picker.retire_personal_navigation();
+                                picker.switch(View::Templates);
+                                picker.choose_tab=0;
+                                bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
+                            }else{match action {
                                 Action::Select(record) => {
                                     picker.personal_record_opener = Some(PersonalRecordOpener {
                                         scope: record.scope.clone(), id: record.id, revision: record.revision,
@@ -12061,7 +12597,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 Action::AskUse => {
                                     let review = picker.personal_record.as_ref().and_then(|record|
                                         game_input::personal_template_document(&proof.scope, record, &proof.document)
-                                            .map(|document| PersonalReview { proof: proof.clone(), record: record.clone(),
+                                            .map(|document| PersonalReview { proof: proof.as_ref().clone(), record: record.clone(),
                                                 document, first_painted: None, origin_scroll: bp.scroller("page").pos.max(0.0) }));
                                     if review.is_some() {
                                         picker.personal_confirm = true;
@@ -12079,7 +12615,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         picker.key_base = Some(doc.clone());
                                         picker.key_draft = Some(doc);
                                         picker.key_failed = false;
-                                        picker.personal_edit = Some(PersonalEdit { proof: proof.clone(), record });
+                                        picker.personal_edit = Some(PersonalEdit { proof: proof.as_ref().clone(), record });
                                     }
                                 }
                                 Action::Refresh => {
@@ -12146,7 +12682,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         picker.switch(View::PersonalTemplates);
                                     } else { picker.notice = Some(Notice::ControllerSaveFailed); }
                                 }
-                            }
+                            }}
                             ui.ctx().request_repaint();
                         }
                     } else {
@@ -12187,11 +12723,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         &mut y,
                         t!("Saving this snapshot does not change the game's current controller bindings."),
                     );
-                    // The current frame's proof was checked above; actual save
-                    // independently rechecks under the input guard below.
+                    // The worker projection only controls presentation.
+                    // Actual save still independently verifies fresh source.
                     let can_save = personal_template_surface(bp, ui, f, scope)
-                        && picker.personal_proof.is_some();
-                    if !can_save {
+                        && personal_ready && picker.personal_proof.is_some();
+                    if personal_checking {
+                        note(ui,f,&mut y,t!("Checking layout"));
+                    }else if !can_save {
                         note(ui, f, &mut y, t!("Source layout unavailable. No changes can be saved."));
                     }
                     let apply_hit = can_save.then(|| layout_action_row(
@@ -12660,7 +13198,7 @@ mod tests {
 
         let visit = Visit { owner: 76561197960265729, game: 42, opened: 1 };
         let proof = DisplayKey { visit, actor_login: 4, ui_login: 5, preferences: 3, revision: 2,
-            root: ctx.root.clone(), copy: None, choice, selected: None, endpoint: None, roster: vec![], auto_source:None };
+            root: ctx.root.clone(), copy: None, choice, selected: None, endpoint: None, roster: vec![], auto_source:None, personal_turn:None };
         let mut next = proof.clone();
         next.revision += 1; next.preferences += 1;
         assert!(private_set_same_domain(&proof, &next)); // only the receipt may admit this revision
@@ -12731,7 +13269,7 @@ mod tests {
 
         let visit = Visit { owner: 76561197960265729, game: 42, opened: 1 };
         let proof = DisplayKey { visit, actor_login: 4, ui_login: 5, preferences: 3, revision: 7,
-            root: ctx.root.clone(), copy: None, choice, selected: None, endpoint: None, roster: vec![], auto_source:None };
+            root: ctx.root.clone(), copy: None, choice, selected: None, endpoint: None, roster: vec![], auto_source:None, personal_turn:None };
         let mut replacement = proof.clone();
         replacement.choice = BindingChoice::Auto;
         assert!(!private_set_same_domain(&proof, &replacement));
@@ -15278,7 +15816,8 @@ mod w25_native_card_tests {
                 device_preset_label: None, observed: None, layout_name: "Auto", can_edit: true,
                 can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
                 quick: Some(c::ControllerQuickSummary {
-                    extended_buttons_enabled: false, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
+                    extended_buttons_enabled: false, rear_origin:c::RearBindingOrigin::EndpointProven,
+                    rear_scope_proof:None, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
                     r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
                     gyro_mode: label, gyro_proof: None, odin_test: None, action_sets: vec![], active_action_set: None,
                     saved_layout: None, axes: None,
@@ -15489,5 +16028,75 @@ mod ui_w14_calibration_route_tests {
         assert_eq!(picker.calibration_restore, Some((Tab::Gyro, 1)));
         assert!(picker.gyro_calibration_error.is_none());
         assert!(!picker.return_to_entry);
+    }
+}
+
+#[test]
+fn w52_touch_sources_side_free_card_and_saved_mode_choices(){
+    use cfg_paint::ConfiguratorNavTab as Tab;
+    assert_eq!(native_card(Tab::Trackpads,60,false).unwrap().0,NativeSource::SinglePadClick);
+    assert_eq!(native_card(Tab::Trackpads,65,true).unwrap().0,NativeSource::SinglePadRight);
+    assert_eq!(native_card(Tab::Trackpads,0,false).unwrap().0,NativeSource::LeftPadClick);
+    assert_eq!(native_card(Tab::Trackpads,30,false).unwrap().0,NativeSource::RightPadClick);
+    assert!(native_card(Tab::Trackpads,66,false).is_none());
+    assert!(!touch_mode_choices(0).contains(&NativeTouchMode::RightStick));
+    assert!(touch_mode_choices(1).contains(&NativeTouchMode::RightStick));
+    assert!(!touch_mode_choices(2).contains(&NativeTouchMode::RightStick));
+    assert_eq!(ScopedAxisTuning::default().touch_modes,[NativeTouchMode::Inherit;3]);
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_stick_ring_dual_card_focus_return_and_scaled_long_text(){
+    use cfg_paint::ConfiguratorNavTab as Tab;
+    use cfg_paint::ControlVisualState as State;
+    let visit=Visit{owner:7,game:42,opened:1};
+    let mut ids=std::collections::HashSet::new();
+    for idx in 0..6 {
+        for gear in [false,true] {
+            let (source,origin)=native_card(Tab::Joysticks,idx,gear).unwrap();
+            assert!(ids.insert(origin.id(visit,4)));
+            if idx>=4 {
+                assert_eq!(source,NativeSource::RINGS[idx-4]);
+                assert!(!native_touch_source_current(None,source));
+                let mut p=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+                    kind:ReviewKind::Native(source,gear),origin,scope:visit,saved:BindingChoice::Auto,revision:0,
+                    expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,native_epochs:(0,0,0),
+                    virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false}),..Default::default()};
+                assert!(p.back() && p.view==View::Browse);
+                assert!(p.config_review.is_none());
+                assert_eq!(p.config_return.unwrap().id(visit,9),origin.id(visit,9));
+                assert_ne!(origin.id(visit,4),origin.id(visit,9));
+            }
+        }
+    }
+    assert_eq!(ids.len(),12);
+    // The genuine card painter bounds a long translated label and command
+    // separately; the clipped portion never constitutes a full hit target.
+    for scale in [1.0,1.25,1.42,1.5] {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,680.0));
+        let card=Rect::from_min_size(pos2(20.0,100.0),vec2(440.0*scale,64.0*scale));
+        let expected=cfg_paint::BindingRowControlLayout::compute(card,scale);
+        let caption="Outer ring command";
+        let command="MMMMMMMMMMMMMMMMMMMM";
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let actual=cfg_paint::paint_binding_row_card_icon(ui.painter(),card,scale,true,None,
+                paint::GlyphFamily::Xbox,caption,command,false,State::Focused,State::Normal);
+            assert_eq!(actual,expected);
+            assert!(card.contains_rect(actual.primary_btn) && card.contains_rect(actual.gear_btn));
+            assert!(!actual.primary_btn.intersect(actual.gear_btn).is_positive());
+            let clip=Rect::from_min_max(card.min,pos2(card.right(),actual.primary_btn.center().y));
+            assert!(!editor_control_fully_visible(actual.primary_btn,clip,actual.primary_btn.intersect(clip)));
+            assert!(editor_control_fully_visible(actual.primary_btn,card,actual.primary_btn));
+        });
+        out.textures_delta.clear();
+        let text_clip=|label:&str|out.shapes.iter().find_map(|shape|match &shape.shape{
+            egui::Shape::Text(t) if t.galley.job.text==label=>Some(shape.clip_rect),
+            _=>None,
+        }).expect("ring row text paint");
+        assert!(text_clip(caption).right()<=expected.primary_btn.left());
+        assert!(expected.primary_btn.contains_rect(text_clip(command)));
     }
 }

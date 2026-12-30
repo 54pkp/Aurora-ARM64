@@ -74,6 +74,7 @@ mod perf_status;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod hud_state;
 mod help_report;
+mod help_discussions;
 mod lobby_invites;
 
 const OPEN_SECS: f32 = 0.24;
@@ -2635,6 +2636,15 @@ struct QamPresetFrameScope {
     viewport: egui::ViewportId,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct QamPresetParent {
+    scope: QamPresetFrameScope,
+    visit: u64,
+    generation: u64,
+    row: Id,
+    scroll: [u32;2],
+}
+
 type QamBatteryVisit = (QamPresetFrameScope, u64, (u64, u64));
 
 struct QamBatteryDetails {
@@ -3299,6 +3309,7 @@ pub(super) struct QamFooterScope {
     closing: bool,
     pub(super) row: Option<Id>,
     target: Option<[u32; 4]>,
+    preset_generation: Option<u64>,
 }
 
 impl QamFooterScope {
@@ -3412,6 +3423,8 @@ pub struct QuickAccess {
     controls: host_controls::Panel,
     perf_profile: perf_profile::Panel,
     preset_frame_scope: Option<QamPresetFrameScope>,
+    preset_parent: Option<QamPresetParent>,
+    preset_generation: u64,
     // A terminal legacy dropdown can finish before painting the release pass.
     // Retain ownership of that entire viewport/frame, including extra egui passes.
     preset_retired_frame: Option<(egui::ViewportId, u64)>,
@@ -3549,6 +3562,8 @@ impl QuickAccess {
             controls: host_controls::Panel::default(),
             perf_profile: perf_profile::Panel::default(),
             preset_frame_scope: None,
+            preset_parent: None,
+            preset_generation: 0,
             preset_retired_frame: None,
             battery_details: None,
             battery_retired_frame: None,
@@ -3856,6 +3871,12 @@ impl QuickAccess {
         #[cfg(target_os="linux")]
         if !self.help_active && self.section==Section::Decky && self.decky.editing(){return (tab,None,None,None);}
         if self.report.owns_input() { return (tab,None,None,None); }
+        if self.preset_owns_input() {
+            // QA observes the same actual child witness as the footer and
+            // Reader, never the obscured parent or a speculative row id.
+            return self.preset_presented().map_or((tab,None,None,None),|proof|
+                (tab,Some(proof.id),Some(proof.rect),None));
+        }
         let f=self.active_focus();
         if self.steam_mode && self.body_input_gate.blocked() {
             // Do not report a focus witness from the invisible/shifted body.
@@ -3897,6 +3918,7 @@ impl QuickAccess {
             closing: self.closing.is_some(),
             row: self.active_focus().current,
             target: None,
+            preset_generation: None,
         }
     }
 
@@ -3949,6 +3971,15 @@ impl QuickAccess {
 
     pub(super) fn footer_scope(&self, ctx: &egui::Context) -> QamFooterScope {
         let mut current = self.footer_identity();
+        if self.preset_owns_input() {
+            current.row=None;
+            current.preset_generation=self.preset_parent.map(|parent|parent.generation);
+            if let Some(proof)=self.preset_presented().filter(|proof|proof.for_context(ctx)) {
+                current.row=Some(proof.id);
+                current.target=Some([proof.rect.left(),proof.rect.top(),proof.rect.right(),proof.rect.bottom()].map(f32::to_bits));
+            }
+            return current;
+        }
         if self.footer_can_select() && super::handoff::focused(ctx)
             && let Some(witness) = self.footer_witness
             && witness.viewport == ctx.viewport_id()
@@ -3983,6 +4014,11 @@ impl QuickAccess {
     }
 
     pub(super) fn active_focus(&self) -> &Focus {
+        if self.perf_profile.preset_preview.is_open() {
+            // ROOT's final reader consumes this immutable effective focus.
+            // Keep the separate mutable parent focus for the return route.
+            return self.perf_profile.preset_preview.presented_focus(self.preset_presented().is_some());
+        }
         if self.voice_active {
             &self.voice_state.focus
         } else if self.help_active {
@@ -4382,24 +4418,77 @@ impl QuickAccess {
         self.perf_profile.preset_preview.is_open() || self.pending.preset_back || self.preset_retired_frame.is_some()
     }
 
-    fn paint_preset_frame(&mut self, ui: &Ui, screen: Rect, s: f32, labels: [&str; 3]) -> bool {
+    fn preset_parent_current(&self)->bool {
+        let Some(parent)=self.preset_parent else {return false;};
+        let section=&self.sections[Section::Performance.index()];
+        self.perf_profile.preset_preview.is_open() && self.steam_mode
+            && self.closing.is_none() && !self.voice_active && !self.help_active
+            && !self.protect_decky && !self.body_input_gate.blocked()
+            && !self.pending.preset_back && !self.pending.block_activate
+            && self.section==Section::Performance && self.visit==parent.visit
+            && self.preset_frame_scope==Some(parent.scope)
+            && parent.scope.wake_epoch==current_wake_epoch()
+            && parent.row==qa_id("perf-armada-profile")
+            && section.focus.current==Some(parent.row)
+            && [section.scroll.pos.to_bits(),section.scroll.target.to_bits()]==parent.scroll
+    }
+
+    fn preset_presented(&self)->Option<&perf_profile::PresetPresented> {
+        let parent=self.preset_parent?;
+        self.preset_parent_current().then(||self.perf_profile.preset_preview.presented()).flatten()
+            .filter(|proof|proof.matches_parent(parent.scope.owner,parent.scope.playing,parent.scope.revision))
+    }
+
+    fn remember_preset_parent(&mut self,scope:QamPresetFrameScope) {
+        if !self.perf_profile.preset_preview.is_open() {
+            self.preset_parent=None;
+            return;
+        }
+        if self.preset_parent.is_some() {return;}
+        let section=&self.sections[Section::Performance.index()];
+        if section.focus.current!=Some(qa_id("perf-armada-profile"))
+            || !section.scroll.pos.is_finite() || !section.scroll.target.is_finite() {return;}
+        self.preset_generation=self.preset_generation.wrapping_add(1).max(1);
+        self.preset_parent=Some(QamPresetParent{scope,visit:self.visit,generation:self.preset_generation,
+            row:qa_id("perf-armada-profile"),scroll:[section.scroll.pos.to_bits(),section.scroll.target.to_bits()]});
+    }
+
+    #[cfg(test)]
+    fn paint_preset_frame(&mut self,ui:&Ui,screen:Rect,s:f32,labels:[&str;3])->bool {
+        self.paint_preset_frame_scoped(ui,screen,s,labels,true)
+    }
+
+    fn paint_preset_frame_scoped(&mut self, ui: &Ui, screen: Rect, s: f32, labels: [&str; 3],
+        presentation_allowed:bool) -> bool {
         let frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
         if self.preset_retired_frame == Some(frame) {
+            self.footer_witness=None;
+            self.perf_profile.preset_preview.clear_presentation();
             self.block_navigation_activation();
             ui.ctx().request_repaint();
             return true;
         }
         self.preset_retired_frame = None;
         if !self.perf_profile.preset_preview.is_open() {
+            self.preset_parent=None;
             return false;
         }
+        self.footer_witness=None;
         self.pending = PendingInput::default();
         self.tab_motion = QamTabMotion::default();
         self.stop.0 = None;
         if self.perf_profile.preset_preview.draw(ui, screen, s, labels) {
             self.preset_retired_frame = Some(frame);
+            self.preset_parent=None;
             self.block_navigation_activation();
             ui.ctx().request_repaint();
+        } else if !presentation_allowed || !self.preset_parent_current() {
+            // An old child cannot reacquire presentation by returning its
+            // covered parent to the same ID after authority or scope loss.
+            self.preset_parent=None;
+            self.perf_profile.preset_preview.clear_presentation();
+        } else if let Some(proof)=self.preset_presented().filter(|proof|proof.for_context(ui.ctx())) {
+            super::menu::offer_presented_reader(ui,self.active_focus(),true,screen,proof.id,&proof.reader_label());
         }
         true
     }
@@ -5426,6 +5515,187 @@ fn w18_qam_preset_frame_uses_modal_painter_preserves_parent_and_retires_click() 
     assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos, 115.0);
 }
 
+#[cfg(test)]
+fn w52_preset_presentation_fixture(deadline:std::time::Instant)->QuickAccess {
+    let mut drawer=QuickAccess::new(0.0,Section::Performance);
+    drawer.steam_mode=true;
+    let parent=&mut drawer.sections[Section::Performance.index()];
+    parent.focus.current=Some(qa_id("perf-armada-profile"));
+    parent.scroll.pos=115.0;
+    parent.scroll.target=115.0;
+    drawer.body_input_gate=QamBodyInputGate::default();
+    let scope=QamPresetFrameScope{owner:7,launch_epoch:1,playing:None,
+        revision:1,page_epoch:1,wake_epoch:current_wake_epoch(),viewport:egui::ViewportId::ROOT};
+    drawer.perf_profile.preset_preview.open_presentation_fixture(1,deadline,scope.wake_epoch);
+    drawer.preset_frame_scope=Some(scope);
+    drawer.remember_preset_parent(scope);
+    drawer
+}
+
+#[cfg(test)]
+fn w52_preset_paint(
+    drawer:&mut QuickAccess,ctx:&egui::Context,time:f64,screen:Rect,
+    focused:bool,allowed:bool,
+)->(Option<(Id,Rect,String)>,Vec<super::focus::reader::Effect>) {
+    use super::focus::reader::{self,Layer,Scope};
+    let labels=super::system::armada_power::ArmadaPowerProfile::ALL
+        .map(|preset|preset.label(i18n::language()));
+    let scope=Scope{owner:7,login:1,visit:1,layer:Layer::Qam};
+    let mut final_focus=None;
+    let mut effects=Vec::new();
+    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),focused,
+        ..Default::default()},|ui|{
+        reader::begin(ui.ctx(),true);
+        reader::begin_layer(ui.ctx(),Some(scope));
+        // A parent offer from below must never be selected through this modal.
+        reader::offer_reader_label(ui.ctx(),qa_id("perf-armada-profile"),true,"Covered parent");
+        assert!(drawer.paint_preset_frame_scoped(ui,screen,1.0,labels,allowed));
+        final_focus=drawer.preset_presented().map(|p|(p.id,p.rect,p.reader_label()));
+        let effective=drawer.active_focus();
+        if let Some((id,rect,_))=&final_focus {
+            assert_eq!(effective.current,Some(*id));
+            assert_eq!(effective.reader_visible_focus(ui.ctx()),Some(*id));
+            let (_,qa_id,qa_rect,_)=drawer.qa_snapshot();
+            assert_eq!((qa_id,qa_rect),(Some(*id),Some(*rect)));
+            let footer=drawer.footer_scope(ui.ctx());
+            assert_eq!((footer.row,footer.target_rect()),(Some(*id),Some(*rect)));
+        } else {
+            let (_,qa_id,qa_rect,_)=drawer.qa_snapshot();
+            assert_eq!((qa_id,qa_rect),(None,None));
+            assert_eq!(drawer.footer_scope(ui.ctx()).target_rect(),None);
+            if drawer.perf_profile.preset_preview.is_open() {assert_eq!(effective.current,None);}
+        }
+        let logical=effective.current;
+        let visible=effective.reader_visible_focus(ui.ctx());
+        effects.push(reader::select_public(ui.ctx(),allowed.then_some(scope),logical,visible));
+        effects.push(reader::end(ui.ctx(),focused));
+    });
+    out.textures_delta.clear();
+    (final_focus,effects)
+}
+
+#[test]
+fn w52_preset_presented_focus_reader_footer_qa_and_back_share_actual_rows() {
+    use super::focus::reader::Effect;
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1024.0,720.0));
+    let mut drawer=w52_preset_presentation_fixture(std::time::Instant::now()+std::time::Duration::from_secs(60));
+    let labels=super::system::armada_power::ArmadaPowerProfile::ALL
+        .map(|preset|preset.label(i18n::language()));
+    assert!(drawer.preset_presented().is_none());
+    let mut spoke=Vec::new();
+    let mut result=None;
+    for frame in 0..6 {
+        let (proof,effects)=w52_preset_paint(&mut drawer,&ctx,1.0+frame as f64*0.25,screen,true,true);
+        if frame==0 {assert!(proof.is_none(),"first unsettled paint is not a witness");}
+        result=proof;
+        spoke.extend(effects.into_iter().filter_map(|e|match e {Effect::Speak(s)=>Some(s),_=>None}));
+    }
+    let selected=format!("{}, {}",labels[1],t!("Selected"));
+    let (id,rect,label)=result.expect("actual fully painted selected option");
+    assert_eq!(id,Id::unique(("sp-dropdown-opt","",1usize)));
+    assert!(screen.contains_rect(rect));
+    assert_eq!(label,selected);
+    assert_eq!(spoke,vec![selected],"actual Reader deduplicates stable paints and never reads parent");
+    let old_footer=drawer.footer_scope(&ctx);
+    for (index,label) in [(2usize,labels[2]),(3usize,t!("Cancel"))] {
+        drawer.input(&[(Press::Move(Dir::Down),false)],3.0+index as f64);
+        assert!(drawer.qa_snapshot().1.is_none(),"input retires the previous witness before paint");
+        let mut result=None;
+        let mut spoke=Vec::new();
+        for frame in 0..4 {
+            let (proof,effects)=w52_preset_paint(&mut drawer,&ctx,4.0+index as f64+frame as f64*0.2,screen,true,true);
+            result=proof;
+            spoke.extend(effects.into_iter().filter_map(|e|match e {Effect::Speak(s)=>Some(s),_=>None}));
+        }
+        let (id,_,actual)=result.expect("real child option remains visible");
+        assert_eq!((id,actual),(Id::unique(("sp-dropdown-opt","",index)),label.to_owned()));
+        assert_eq!(spoke,vec![label.to_owned()]);
+        assert_ne!(drawer.footer_scope(&ctx),old_footer,"old held footer cannot target a different option");
+    }
+    let parent=qa_id("perf-armada-profile");
+    drawer.input(&[(Press::B,false),(Press::A,false)],9.0);
+    assert!(!drawer.perf_profile.preset_preview.is_open());
+    assert!(drawer.preset_owns_input());
+    assert!(drawer.qa_snapshot().1.is_none());
+    assert!(drawer.footer_scope(&ctx).target_rect().is_none());
+    assert_eq!(drawer.active_focus().current,Some(parent));
+    assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos,115.0);
+    assert!(drawer.closing.is_none() && !drawer.pending.press);
+}
+
+#[test]
+fn w52_preset_presented_retires_cover_parent_scope_focus_and_expiry() {
+    use super::focus::reader::Effect;
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1024.0,720.0));
+    for loss in 0..5 {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut drawer=w52_preset_presentation_fixture(std::time::Instant::now()+std::time::Duration::from_secs(60));
+        for i in 0..5 {let _=w52_preset_paint(&mut drawer,&ctx,1.0+i as f64*0.25,screen,true,true);}
+        assert!(drawer.preset_presented().is_some());
+        match loss {
+            0=>drawer.sections[Section::Performance.index()].focus.current=Some(qa_id("perf-battery")),
+            1=>drawer.preset_frame_scope.as_mut().unwrap().launch_epoch+=1,
+            2=>drawer.sections[Section::Performance.index()].scroll.target+=1.0,
+            4=>{
+                let future=current_wake_epoch().wrapping_add(1);
+                drawer.preset_parent.as_mut().unwrap().scope.wake_epoch=future;
+                drawer.preset_frame_scope.as_mut().unwrap().wake_epoch=future;
+            }
+            _=>{}
+        }
+        let (proof,effects)=w52_preset_paint(&mut drawer,&ctx,3.0,screen,true,loss!=3);
+        assert!(proof.is_none());
+        assert!(!effects.iter().any(|effect|matches!(effect,Effect::Speak(_))));
+        assert!(drawer.preset_parent.is_none(),"old presentation cannot be regained by an ABA parent");
+    }
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut drawer=w52_preset_presentation_fixture(std::time::Instant::now()+std::time::Duration::from_secs(60));
+    for i in 0..5 {let _=w52_preset_paint(&mut drawer,&ctx,1.0+i as f64*0.25,screen,true,true);}
+    assert!(drawer.preset_presented().is_some());
+    let (lost,effects)=w52_preset_paint(&mut drawer,&ctx,3.0,screen,false,true);
+    assert!(lost.is_none() && !effects.iter().any(|effect|matches!(effect,Effect::Speak(_))));
+    let mut expired=w52_preset_presentation_fixture(std::time::Instant::now()-std::time::Duration::from_secs(1));
+    let expired_ctx=egui::Context::default();
+    ui::install_fonts(&expired_ctx);
+    assert!(w52_preset_paint(&mut expired,&expired_ctx,1.0,screen,true,true).0.is_none());
+    assert!(!expired.perf_profile.preset_preview.is_open());
+}
+
+#[test]
+fn w52_preset_presented_rejects_wheel_and_partial_actual_hit_clip() {
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1024.0,720.0));
+    let mut drawer=w52_preset_presentation_fixture(std::time::Instant::now()+std::time::Duration::from_secs(60));
+    for i in 0..5 {let _=w52_preset_paint(&mut drawer,&ctx,1.0+i as f64*0.25,screen,true,true);}
+    let rect=drawer.preset_presented().expect("prior actual full row").rect;
+    let labels=super::system::armada_power::ArmadaPowerProfile::ALL
+        .map(|preset|preset.label(i18n::language()));
+    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(3.0),events:vec![
+        egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:vec2(0.0,-20.0),
+            phase:egui::TouchPhase::Move,source:egui::MouseWheelSource::Unknown,modifiers:egui::Modifiers::NONE}
+    ],..Default::default()},|ui|{
+        assert!(drawer.paint_preset_frame_scoped(ui,screen,1.0,labels,true));
+        assert!(drawer.preset_presented().is_none());
+        assert!(drawer.footer_scope(ui.ctx()).target_rect().is_none());
+    });
+    out.textures_delta.clear();
+    for i in 0..4 {
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(4.0+i as f64*0.25),
+            ..Default::default()},|ui|{
+            ui.set_clip_rect(Rect::from_min_max(screen.min,pos2(rect.center().x,screen.bottom())));
+            assert!(drawer.paint_preset_frame_scoped(ui,screen,1.0,labels,true));
+            assert!(drawer.preset_presented().is_none(),"partial option paint is not a full effective focus");
+            assert!(drawer.qa_snapshot().1.is_none());
+        });
+        out.textures_delta.clear();
+    }
+}
+
 #[test]
 fn preset_preview_return_keeps_the_dedicated_quick_access_close() {
     let edges = [(Press::B, false), (Press::QuickAccess, false)];
@@ -6227,6 +6497,7 @@ fn show_with_geometry(
         }
         drawer.perf_profile.preset_preview.dismiss();
         drawer.preset_frame_scope = None;
+        drawer.preset_parent = None;
     }
     // The modal owns this frame, not merely its input. Do not paint or
     // register any of the drawer behind the dropdown's own glass. The
@@ -6237,7 +6508,8 @@ fn show_with_geometry(
     {
         let labels = super::system::armada_power::ArmadaPowerProfile::ALL
             .map(|preset| preset.label(i18n::language()));
-        if drawer.paint_preset_frame(ui, screen, s, labels) {
+        let presentation_allowed=allow_preset_preview && !bp.reader_private_owner(ui.ctx(),f.app);
+        if drawer.paint_preset_frame_scoped(ui, screen, s, labels,presentation_allowed) {
             drawer.scoped_input = QamPresentedGate::default();
             bp.quick_access = Some(drawer);
             return None;
@@ -6506,6 +6778,10 @@ fn show_with_geometry(
         },
         wake_after: None,
     };
+    #[cfg(target_os = "linux")]
+    let decky_update_dot=drawer.decky.update_dot(f,ui.ctx());
+    #[cfg(not(target_os = "linux"))]
+    let decky_update_dot=false;
     let (header_close, tab_clicked, steam_rail_activation) = if let Some(layout) = steam_layout {
         let rail_click = draw_steam_header_and_rail_calibrated(
             active_rail_tabs,
@@ -6517,6 +6793,7 @@ fn show_with_geometry(
             active,
             &palette,
             steam_rail_badges(&f.app.state),
+            decky_update_dot,
             decky_rail_focus,
             acc_high_contrast,
             Some(&mut rail_icon_paint),
@@ -6594,6 +6871,19 @@ fn show_with_geometry(
     let restore_report = report_scope.filter(|scope| drawer.report.owner() != Some((scope.account, scope.login)))
         .and_then(|scope| f.app.qam_report_draft(scope.account, scope.login).map(str::to_owned));
     drawer.report.observe(report_scope, help_active && focused && modal_clear && !f.app.exiting);
+    // Public link copying is local and does not require an account or a network.
+    // It still belongs to this exact visible Help visit and retires on any
+    // session/transport/modal change. Private draft authority stays separate.
+    let discussions_visit = (help_active && matches!(&drawer.help_visit, HelpVisit::Report { .. })
+        && focused && modal_clear && bp.active && !f.app.exiting && !f.app.demo
+        && !f.app.login.cancelling && f.app.login.signing_in.is_none())
+        .then_some(help_discussions::Visit {
+            owner: report_scope.map(|scope| (scope.account, scope.login)),
+            transport: f.app.state.launch_epoch,
+            drawer: drawer.instance, visit: drawer.visit, page: bp.page_focus_epoch,
+            viewport: ui.ctx().viewport_id(), online: f.app.state.online(),
+        });
+    drawer.report.observe_discussions(discussions_visit);
     if let Some(draft) = restore_report { drawer.report.restore_draft(draft); }
 
 
@@ -7158,8 +7448,34 @@ fn show_with_geometry(
                 let ready = true;
                 let lock_screen_active = bp.pin_modal_open() || bp.is_lock_screen_active();
                 drawer.decky.set_lock_screen_active(lock_screen_active);
+                let live_scope = (ready && rows.active && !rows.ui.ctx().will_discard()
+                    && focused && !close && !lock_screen_active
+                    && logged_in && f.app.state.online() && !f.app.demo && !f.app.exiting
+                    && client::store::preview_root().is_none()
+                    && login != 0 && f.app.state.launch_epoch != 0
+                    && (playing.is_none() || game_instance != 0))
+                    .then_some(decky::LiveScope {
+                        owner: f.app.state.steam_id, transport: f.app.state.launch_epoch,
+                        login, playback: bp.playback, revision: f.app.state.playing_revision,
+                        game_instance, wake: wake_epoch, visit: drawer.visit, drawer: drawer.instance,
+                        viewport: rows.ui.ctx().viewport_id(),
+                    });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let hud_level = live_scope.and_then(|_| ManagedHudSession::current(f.app, bp.playback))
+                    .filter(|_| f.app.state.launching.is_none()
+                        && !f.app.resume.as_ref().is_some_and(|manager| manager.has_pending()))
+                    .and_then(|scope| drawer.perf_profile.current_qam_hud_level(scope))
+                    .map(|level| level as u8);
+                #[cfg(not(target_arch = "aarch64"))]
+                let hud_level = None;
+                let live_now = Instant::now();
+                #[cfg(target_arch = "aarch64")]
+                let observed_mute = |since| bp.sys_status.controls.decky_output_mute(live_now, since);
+                #[cfg(not(target_arch = "aarch64"))]
+                let observed_mute = |_| None;
+                let live = drawer.decky.project_live(live_scope, live_now, hud_level, observed_mute);
                 decky_nav = drawer.decky.show(
-                    &mut rows, f, bp.playback, detail, ready, _decky_accessibility,
+                    &mut rows, f, bp.playback, detail, ready, _decky_accessibility, live,
                 );
                 false
             }
@@ -7431,7 +7747,8 @@ fn show_with_geometry(
         } else if nav == HelpNav::Enter(HelpEntry::Report)
             && matches!(&drawer.help_visit, HelpVisit::Report { .. })
         {
-            drawer.report.open();
+            // The public destination is primary; entering Report must not
+            // automatically enter the optional private draft editor.
             enter_help_view(section, scoped_help_report_focus(&drawer.report));
         }
         if steam_skin { drawer.body_input_gate.selected(SteamRailTab::Help); }
@@ -7539,6 +7856,7 @@ fn show_with_geometry(
         drawer.perf_profile.preset_preview.dismiss();
     }
     drawer.preset_frame_scope = drawer.perf_profile.preset_preview.is_open().then_some(preset_scope);
+    drawer.remember_preset_parent(preset_scope);
     if let Some(source) = battery_open
         && allow_preset_preview && !drawer.preset_owns_input()
         && drawer.closing.is_none() && !drawer.help_active && drawer.section == Section::Performance
@@ -7987,6 +8305,7 @@ fn draw_steam_header_and_rail_calibrated(
     active: bool,
     palette: &SteamSkinPalette,
     badges: (usize, usize),
+    decky_update_dot: bool,
     decky_rail_focus: Option<Id>,
     acc_high_contrast: bool,
     mut icon_paint: Option<&mut QamRailIconPaint<'_>>,
@@ -8058,6 +8377,10 @@ fn draw_steam_header_and_rail_calibrated(
             SteamRailTab::Friends => friend_messages,
             _ => 0,
         };
+        #[cfg(target_os = "linux")]
+        let orange_dot=tab==SteamRailTab::Decky&&decky_update_dot;
+        #[cfg(not(target_os = "linux"))]
+        let orange_dot={let _=decky_update_dot;false};
         if let Some(paint) = icon_paint.as_deref_mut() {
             let frame = QamRailIconFrame {
                 animate: paint.frame.animate && rect.intersect(p.clip_rect()).is_positive(),
@@ -8069,11 +8392,11 @@ fn draw_steam_header_and_rail_calibrated(
                 paint.wake_after = Some(paint.wake_after.map_or(wait, |prior| prior.min(wait)));
             }
             qam::panel_paint::paint_qam_rail_tab_scaled(
-                &p, rect, tab.panel_icon(), selected, hit.focused, false, unread, s, scale,
+                &p, rect, tab.panel_icon(), selected, hit.focused, orange_dot, unread, s, scale,
             );
         } else {
             qam::panel_paint::paint_qam_rail_tab(
-                &p, rect, tab.panel_icon(), selected, hit.focused, false, unread, s,
+                &p, rect, tab.panel_icon(), selected, hit.focused, orange_dot, unread, s,
             );
         }
     }
@@ -13404,6 +13727,25 @@ impl QamRecordingButtonKey {
 }
 
 #[test]
+fn w52_manual_clip_key_qam_confirmation_action_cannot_rebind_old_visit(){
+    use super::RecordingUiAction::{Confirm,ConfirmManualKey};
+    let mut key=QamRecordingButtonKey{
+        session:((1,2,3),4),target:Some(RecordingScope{account:1,app_id:2,session:3,output:"synthetic".into()}),
+        action:Confirm,toggle:None,replay_ms:None,review_flags:(true,false,false),drawer:5,visit:6,page:7,
+        viewport:egui::ViewportId::ROOT,rect:[1,2,3,4],
+    };
+    let mut gate=QamPresentedGate::default();
+    assert!(!gate.observe(Some(key.clone()),1));assert!(gate.presented(1,true,true));
+    assert!(gate.observe(Some(key.clone()),2));
+    key.action=ConfirmManualKey;
+    assert!(!gate.observe(Some(key.clone()),2));assert!(!gate.presented(2,true,false));
+    assert!(!gate.observe(Some(key.clone()),3));assert!(gate.presented(3,true,true));
+    assert!(gate.observe(Some(key.clone()),4));
+    key.visit+=1;
+    assert!(!gate.observe(Some(key),4)); // no prior visit's A/touch confirmation
+}
+
+#[test]
 fn w36_qam_recording_action_cannot_rebind_same_toggle_row() {
     use super::RecordingUiAction::{Review, Revoke};
     let mut key = QamRecordingButtonKey {
@@ -13982,6 +14324,8 @@ struct SteamQamRecording {
     toggle: QamPresentedGate<QamRecordingButtonKey>,
     cancel: QamPresentedGate<QamRecordingButtonKey>,
     confirm: QamPresentedGate<QamRecordingButtonKey>,
+    confirm_manual_key: QamPresentedGate<QamRecordingButtonKey>,
+    manual_key_origin: Option<(u64,u64,u64,egui::ViewportId)>,
     replay: QamCoveredReplayGesture,
     replay_nav: ReplayNavGesture,
     save_cancel: QamSaveCancelGesture,
@@ -14008,10 +14352,11 @@ fn register_qam_recording_reveal(rows: &mut DrawerRows<'_>, key: &'static str,
 impl SteamQamRecording {
     fn cancel_review(&mut self, app: &mut crate::app::SteamApp) {
         self.review = None;
+        self.manual_key_origin=None;
         self.manual.clear_input();
         self.toggle = QamPresentedGate::default();
         self.cancel = QamPresentedGate::default();
-        self.confirm = QamPresentedGate::default();
+        self.confirm = QamPresentedGate::default(); self.confirm_manual_key=QamPresentedGate::default();
         self.replay.retire_presentation();
         self.replay_nav = ReplayNavGesture::default();
         self.save_cancel = QamSaveCancelGesture::default();
@@ -14098,6 +14443,8 @@ impl SteamQamRecording {
         let ready_to_confirm = self.review.as_ref().is_some_and(|review| {
             target.as_ref().is_some_and(|scope| review.current(scope, page_epoch, frame, now))
         });
+        let manual_key_origin=(drawer,visit,page_epoch,ctx.viewport_id());
+        let current_key_review=self.manual_key_origin==Some(manual_key_origin);
         let button_key = |action| session.map(|session| QamRecordingButtonKey {
             session, target: target.clone(), action, toggle: None, replay_ms: None,
             review_flags: (control.reviewing, control.awaiting_return, control.review_elsewhere),
@@ -14222,7 +14569,11 @@ impl SteamQamRecording {
             }
         } else { self.replay_nav = ReplayNavGesture::default(); }
         if control.reviewing || control.awaiting_return || control.review_elsewhere {
-            if control.awaiting_return { rows.note(t!("Return to the game to start recording")); }
+            if control.awaiting_return {
+                rows.note(if f.app.recording_ui.awaiting_manual_key(){
+                    t!("Return to the game and press Guide + View within 20 seconds to start. Once recording is active, press again to stop and save.")
+                }else{t!("Return to the game to start recording")});
+            }
             if control.reviewing {
                 rows.note(t!("Record only this game, without audio"));
                 if let Some(name) = control.app_id.and_then(|id| f.app.state.app_name(id)) { rows.note(name); }
@@ -14235,13 +14586,22 @@ impl SteamQamRecording {
                     && readback.is_some_and(|ready| ready.is_ok())
                     && matches!(&control.state, Some(RecordingState::Idle)) && !cancelled,
                 &mut self.confirm, button_key(RecordingUiAction::Confirm));
-            if !control.reviewing { self.confirm = QamPresentedGate::default(); }
+            let confirmed_manual_key=if control.reviewing && control.mode==RecordingMode::Manual{
+                draw(rows,"recording-confirm-manual-key",icons::CHECK,
+                    t!("Allow this video segment with Guide + View"),
+                    t!("Return within 20 seconds. Press to start; once recording is active, press again to stop and save."),
+                    eligible && ready_to_confirm && current_key_review && readback.is_some_and(|ready|ready.is_ok())
+                        && matches!(&control.state,Some(RecordingState::Idle)) && !cancelled && !confirmed,
+                    &mut self.confirm_manual_key,button_key(RecordingUiAction::ConfirmManualKey))
+            }else{self.confirm_manual_key=QamPresentedGate::default();false};
+            if !control.reviewing { self.confirm = QamPresentedGate::default(); self.confirm_manual_key=QamPresentedGate::default(); }
             if cancelled { intent = Some(RecordingUiAction::Cancel); }
             else if confirmed { intent = Some(RecordingUiAction::Confirm); }
+            else if confirmed_manual_key { intent=Some(RecordingUiAction::ConfirmManualKey); }
         } else if let Some(manual) = manual_current.as_ref() {
             self.toggle = QamPresentedGate::default();
             self.cancel = QamPresentedGate::default();
-            self.confirm = QamPresentedGate::default();
+            self.confirm = QamPresentedGate::default(); self.confirm_manual_key=QamPresentedGate::default();
             draw_qam_recording_note(rows,manual_text(ManualText::Stopped));
             if let Some(name) = f.app.state.app_name(manual.scope.app_id) { rows.note(name); }
             if let Some(reason) = self.manual.error { draw_qam_recording_note(rows,i18n::tr(reason)); }
@@ -14279,7 +14639,7 @@ impl SteamQamRecording {
                 format!("{} · {}:{:02}", t!("Recording active"), control.elapsed / 60, control.elapsed % 60)
             } else { String::new() };
             self.cancel = QamPresentedGate::default();
-            self.confirm = QamPresentedGate::default();
+            self.confirm = QamPresentedGate::default(); self.confirm_manual_key=QamPresentedGate::default();
             let action = if control.can_revoke { RecordingUiAction::Revoke } else { RecordingUiAction::Review };
             let intent_key = button_key(action).map(|mut key| {
                 key.toggle = Some(toggle);
@@ -14423,6 +14783,16 @@ impl SteamQamRecording {
                     && f.app.recording_ui.target(current.map(|(launch, _)| launch)) == Some(scope)
             });
             let result = match (intent, explicit_manual_stop.as_ref()) {
+                (RecordingUiAction::ConfirmManualKey,_) => {
+                    // Revalidate the currently settled QAM review/visit; no
+                    // generic confirmation or audio permission on failure.
+                    if eligible && current_key_review && page_epoch==bp.page_focus_epoch && qam_recording_session(f.app)==session
+                        && target.as_ref().is_some_and(|scope|f.app.recording_ui.target(launch)==Some(scope))
+                        && self.review.as_ref().is_some_and(|review|target.as_ref().is_some_and(|scope|
+                            review.current(scope,page_epoch,frame,now))){
+                        super::request_qam_manual_key(f.app,bp,&ctx)
+                    }else{Err("Recording scope changed or expired")}
+                }
                 (RecordingUiAction::Revoke, Some((scope, login))) =>
                     super::request_qam_stop_and_save(f.app, scope, *login),
                 // The real native draw temporarily owns BigPicture outside
@@ -14436,6 +14806,7 @@ impl SteamQamRecording {
                     self.review = if intent == RecordingUiAction::Review {
                         target.map(|scope| SteamQamRecordingReview { scope, page_epoch, frame, deadline: now + 10.0 })
                     } else { None };
+                    self.manual_key_origin=if self.review.is_some(){Some(manual_key_origin)}else{None};
                     self.notice = None;
                     if matches!(intent, RecordingUiAction::SaveCoveredReplay(_)) {
                         // Admission is not a successful publication. Only the
@@ -17102,16 +17473,11 @@ fn report_text(rows: &mut DrawerRows<'_>, text: &str) {
 
 fn scoped_help_report_focus(report: &help_report::Flow) -> Id {
     use help_report::Stage;
-    if report.scope().is_none() {
-        return qa_id("help-detail-back");
-    }
     qa_id(match report.stage {
-        Stage::Home => "help-report-open",
+        Stage::Home => "help-report-copy",
         Stage::Editing => "help-report-edit",
         Stage::Review => "help-report-confirm",
-        Stage::Confirm => "help-report-send",
-        Stage::Failed => "help-report-retry",
-        Stage::Sending | Stage::Accepted => "help-detail-back",
+        Stage::Confirm => "help-report-copy-confirm",
     })
 }
 
@@ -17139,84 +17505,80 @@ fn draw_scoped_help_report(
     };
     help_caption(rows, &HelpEntry::Report.label());
     let stage = report.stage;
-    if report.scope().is_none() {
-        if logged_in {
-            draw_qam_recording_note(rows, t!("Report unavailable"));
-        } else {
-            draw_qam_recording_note(rows, t!("Sign in"));
+    let mut copy = None;
+    let draw_link = |rows: &mut DrawerRows<'_>, report: &mut help_report::Flow, key: &str| {
+        draw_qam_recording_note(rows, t!("Report a Bug opens Steam's public Big Picture discussions."));
+        draw_qam_recording_note(rows, t!("Native discussion browsing is unavailable in Aurora."));
+        // The complete immutable destination is part of the same measured
+        // action; a narrow/zoomed viewport must reveal this row before copy.
+        let label = format!("{}\n{}", t!("Copy link"), help_discussions::URL);
+        let (activated, full) = action(rows, key, &label, report.copy_available());
+        let current_pass = rows.ui.ctx().current_pass_index() == 0;
+        let copy = if current_pass {
+            report.present_copy(frame, rows.active && full, rows.active && activated, neutral)
+        } else { None };
+        if report.copy_requested() {
+            // egui queues CopyText for the platform; it has no clipboard
+            // readback here. Do not claim that a URL was opened or sent.
+            draw_qam_recording_note(rows, t!("Link copy requested. Paste it into your browser."));
         }
-    } else {
-        match stage {
-            Stage::Home => {
-                if action(rows, "help-report-open", &HelpEntry::Report.label(), true).0 {
+        copy
+    };
+
+    match stage {
+        Stage::Home => {
+            copy = draw_link(rows, report, "help-report-copy");
+            if report.scope().is_some() {
+                draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
+                if action(rows, "help-report-open", t!("Edit local draft"), true).0 {
                     report.open();
                 }
+            } else if !logged_in {
+                draw_qam_recording_note(rows, t!("Sign in to edit a local draft."));
             }
-            Stage::Editing => {
-                draw_qam_recording_note(rows, t!("Describe the issue. Do not include passwords or personal information."));
-                report_text(rows, report.draft());
-                if action(rows, "help-report-edit", t!("Edit report"), true).0 {
-                    report.edit(frame);
-                }
-                let can_review = !report.owns_input() && !report.draft().trim().is_empty();
-                if action(rows, "help-report-review", t!("Review report"), can_review).0 {
-                    report.review();
-                }
+        }
+        _ if report.scope().is_none() => {
+            draw_qam_recording_note(rows, if logged_in { t!("Report unavailable") } else { t!("Sign in") });
+        }
+        Stage::Editing => {
+            draw_qam_recording_note(rows, t!("Describe the issue. Do not include passwords or personal information."));
+            draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
+            report_text(rows, report.draft());
+            if action(rows, "help-report-edit", t!("Edit report"), true).0 {
+                report.edit(frame);
             }
-            Stage::Review => {
-                draw_qam_recording_note(rows, t!("Review the report before submitting."));
-                report_text(rows, report.draft());
-                let (activated, full) = action(rows, "help-report-confirm", t!("Confirm report"), true);
-                let active = rows.active;
-                report.presented(frame, active && full, active && activated, neutral);
-                if active && activated {
-                    report.confirm(frame);
-                }
-                if action(rows, "help-report-revise", t!("Edit report"), true).0 {
-                    report.edit_from_review();
-                }
+            let can_review = !report.owns_input() && !report.draft().trim().is_empty();
+            if action(rows, "help-report-review", t!("Review report"), can_review).0 {
+                report.review();
             }
-            Stage::Confirm => {
-                draw_qam_recording_note(rows, t!("No verified report submission service is configured. The report cannot be sent."));
-                report_text(rows, report.draft());
-                let (activated, full) = action(rows, "help-report-send", t!("Check submission availability"), true);
-                let active = rows.active;
-                report.presented(frame, active && full, active && activated, neutral);
-                if active && activated {
-                    report.submit(frame);
-                }
-                if action(rows, "help-report-revise", t!("Edit report"), true).0 {
-                    report.edit_from_review();
-                }
+        }
+        Stage::Review => {
+            draw_qam_recording_note(rows, t!("Review your local draft. Aurora will not send it."));
+            report_text(rows, report.draft());
+            let (activated, full) = action(rows, "help-report-confirm", t!("Continue to discussion link"), true);
+            let active = rows.active;
+            report.presented(frame, active && full, active && activated, neutral);
+            if active && activated { report.confirm(frame); }
+            if action(rows, "help-report-revise", t!("Edit report"), true).0 {
+                report.edit_from_review();
             }
-            Stage::Sending => {
-                draw_qam_recording_note(rows, t!("Sending report…"));
-            }
-            Stage::Failed => {
-                draw_qam_recording_note(rows, t!("Report not sent. Your draft is retained."));
-                draw_qam_recording_note(rows, t!("Submission is unavailable until a verified service is configured."));
-                if action(rows, "help-report-retry", t!("Try again"), true).0 {
-                    report.retry();
-                }
-                if action(rows, "help-report-revise", t!("Edit report"), true).0 {
-                    report.edit_from_review();
-                }
-            }
-            Stage::Accepted => {
-                if let Some(id) = report.receipt() {
-                    draw_qam_recording_note(rows, &format!("{}: {}", t!("Report accepted"), id));
-                }
+        }
+        Stage::Confirm => {
+            draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
+            copy = draw_link(rows, report, "help-report-copy-confirm");
+            if action(rows, "help-report-revise", t!("Edit report"), true).0 {
+                report.edit_from_review();
             }
         }
     }
-    let back_label = if stage == Stage::Accepted { t!("Done") } else { t!("Back") };
-    let clicked_back = action(rows, "help-detail-back", back_label, !report.owns_input()).0;
+    let clicked_back = action(rows, "help-detail-back", t!("Back"), !report.owns_input()).0;
     rows.active = before;
     if pending_back || clicked_back {
-        if !report.back() || report.stage == Stage::Home {
-            return Some(HelpNav::Back);
-        }
-        let id = if stage == Stage::Review
+        // B wins over a simultaneous copy/edit action; no CopyText output.
+        if !report.back() { return Some(HelpNav::Back); }
+        let id = if stage == Stage::Editing && report.stage == Stage::Home {
+            qa_id("help-report-open")
+        } else if stage == Stage::Review
             && report.stage == Stage::Editing
             && report.scope().is_some()
             && !report.owns_input()
@@ -17227,6 +17589,13 @@ fn draw_scoped_help_report(
             scoped_help_report_focus(report)
         };
         return Some(HelpNav::ReportFocus { id, back: true });
+    }
+    // Copy is intentionally deferred until all competing Back/route actions
+    // have been checked. Only the fixed public URL may ever be emitted.
+    if report.stage == stage && let Some(url) = copy {
+        rows.ui.ctx().copy_text(url.to_owned());
+        report.record_queued_copy(frame);
+        rows.ui.ctx().request_repaint();
     }
     (report.stage != stage).then(|| HelpNav::ReportFocus {
         id: scoped_help_report_focus(report),
@@ -17290,35 +17659,93 @@ fn w37_qam_feedback_back_restores_the_control_that_opened_each_stage() {
     assert_eq!(paint_report(&mut state, &mut report, visible, confirm, false, false), None);
     assert_eq!(
         paint_report(&mut state, &mut report, visible, confirm, true, false),
-        Some(HelpNav::ReportFocus { id: qa_id("help-report-send"), back: false }),
+        Some(HelpNav::ReportFocus { id: qa_id("help-report-copy-confirm"), back: false }),
     );
     assert_eq!(report.stage, Stage::Confirm);
-    assert!(report.receipt().is_none());
+    assert!(!report.copy_requested());
 
     for (old, next, expected, target) in [
-        (Stage::Confirm, Stage::Review, "help-report-send", "help-report-confirm"),
+        (Stage::Confirm, Stage::Review, "help-report-copy-confirm", "help-report-confirm"),
         (Stage::Review, Stage::Editing, "help-report-confirm", "help-report-review"),
-        (Stage::Editing, Stage::Home, "help-report-edit", "gap12-report"),
+        (Stage::Editing, Stage::Home, "help-report-edit", "help-report-open"),
     ] {
         assert_eq!(report.stage, old);
         // Keep the original narrow viewport and simultaneous A + Cancel.
         let returned = paint_report(&mut state, &mut report, screen, qa_id(expected), true, true);
         assert_eq!(report.stage, next);
         assert_eq!(report.draft(), draft);
-        assert!(report.receipt().is_none());
+        assert!(!report.copy_requested());
         let nav = returned.expect("real report view returned a Back intent");
         assert_eq!(
             nav,
-            if next == Stage::Home {
-                HelpNav::Back
-            } else {
-                HelpNav::ReportFocus { id: qa_id(target), back: true }
-            }
+            HelpNav::ReportFocus { id: qa_id(target), back: true }
         );
         apply_help_nav(&mut visit, &mut state, nav, HelpSupport::Offline);
         assert_eq!(state.focus.current, Some(qa_id(target)));
     }
+    assert!(matches!(visit, HelpVisit::Report { .. }));
+    // A second Back from the actual public-link entry returns to the original
+    // Help row, preserving the local draft.
+    let returned = paint_report(&mut state, &mut report, screen, qa_id("help-report-open"), true, true);
+    assert_eq!(returned, Some(HelpNav::Back));
+    apply_help_nav(&mut visit, &mut state, HelpNav::Back, HelpSupport::Offline);
+    assert_eq!(state.focus.current, Some(HelpEntry::Report.id()));
     assert!(matches!(visit, HelpVisit::Root));
+    assert_eq!(report.draft(), draft);
+}
+
+#[test]
+fn w52_qam_report_public_link_actual_copy_command_and_cancel_scope() {
+    let screen = Rect::from_min_size(pos2(0.0,0.0), vec2(900.0,1080.0));
+    let theme = Theme::daylight();
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut state = SectionState::default();
+    let mut report = help_report::Flow::default();
+    let scope = help_discussions::Visit {
+        owner: None, transport:0, drawer:1, visit:2, page:3, viewport:egui::ViewportId::ROOT, online:false,
+    };
+    report.observe(None,true);
+    report.observe_discussions(Some(scope));
+    let id=qa_id("help-report-copy");
+    let paint = |state:&mut SectionState, report:&mut help_report::Flow, press:bool, back:bool| {
+        state.focus.current=Some(id);
+        let mut nav=None;
+        let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), focused:true, ..Default::default() },|ui|{
+            let child=clipped_child(ui,screen,screen);
+            state.focus.begin(&child,None,press);
+            let mut rows=DrawerRows {
+                ui:&child, theme:&theme, focus:&mut state.focus, clip:screen,
+                span:Rangef::new(40.0,420.0), y:30.0, s:1.495*1.5,
+                active:true, place:Place::Page, open_style:true,
+            };
+            nav=draw_scoped_help_report(&mut rows,None,report,false,true,back);
+            if !back {
+                let (rect,place)=rows.focus.focused().expect("visible fixed link action");
+                assert_eq!(place,Place::Page);
+                assert!(screen.contains_rect(rect));
+            }
+            state.focus.end(&[id],id);
+        });
+        out.textures_delta.clear();
+        let commands=out.platform_output.commands.into_iter().filter_map(|cmd|match cmd {
+            egui::OutputCommand::CopyText(text)=>Some(text),
+            _=>None,
+        }).collect::<Vec<_>>();
+        (nav,commands)
+    };
+    assert!(paint(&mut state,&mut report,true,false).1.is_empty());
+    assert!(paint(&mut state,&mut report,false,false).1.is_empty());
+    assert_eq!(paint(&mut state,&mut report,true,false).1,vec![help_discussions::URL.to_owned()]);
+    assert!(report.copy_requested());
+    assert!(paint(&mut state,&mut report,true,false).1.is_empty());
+    report.observe_discussions(Some(help_discussions::Visit { online:true,..scope }));
+    assert!(!report.copy_requested());
+    assert!(paint(&mut state,&mut report,true,false).1.is_empty());
+    assert!(paint(&mut state,&mut report,false,false).1.is_empty());
+    let (nav,copy)=paint(&mut state,&mut report,true,true);
+    assert_eq!(nav,Some(HelpNav::Back));
+    assert!(copy.is_empty());
 }
 
 fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pad_mode: bool) {
@@ -19505,7 +19932,7 @@ fn w05_steam_qam_live_host_selects_native_drawer_but_keeps_standard_launcher() {
                     layout,
                     true,
                     &SteamSkinPalette::steam_deck_dark(),
-                    (0, 0),
+                    (0, 0), false,
                     None,
                     false,
                     None,
@@ -19713,6 +20140,45 @@ fn w92_steam_airplane_and_wifi_ssh_guard_protects_radios_silently() {
     assert!(steam_radio_toggle_allowed(false, false));
 }
 
+#[cfg(all(test,target_os="linux"))]
+#[test]
+fn w52_decky_update_dot_reaches_both_calibrated_rail_painters_only_on_decky(){
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
+    for pct in [100,125,142,150]{
+        let (layout,s)=rail::compute_calibrated_qam_layout(screen,1.0,1.0,pct,false,1.0,true);
+        let slot=rail::compute_calibrated_rail_slots(layout.rail_rect,STEAM_RAIL_TABS,s)
+            .into_iter().find(|slot|slot.tab==SteamRailTab::Decky).unwrap().rect;
+        for scaled in [false,true]{
+            for marker in [false,true]{
+                let mut focus=Focus::default();
+                focus.current=Some(SteamRailTab::Help.tab_id());
+                let mut tweens=[None;STEAM_RAIL_TABS_WITH_VOICE.len()];
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    let mut clip=clipped_child(ui,layout.panel_rect,layout.panel_rect.intersect(layout.bounds));
+                    focus.begin(&clip,None,false);
+                    let mut paint=QamRailIconPaint{tweens:&mut tweens,
+                        frame:QamRailIconFrame{now:1.0,frame:ctx.cumulative_frame_nr(),epoch:1,animate:true},wake_after:None};
+                    let _=draw_steam_header_and_rail_calibrated(STEAM_RAIL_TABS,SteamRailTab::Help,
+                        &mut focus,&mut clip,s,layout,true,&SteamSkinPalette::steam_deck_dark(),(0,0),
+                        marker,None,false,scaled.then_some(&mut paint));
+                });
+                out.textures_delta.clear();
+                let dots:Vec<_>=out.shapes.iter().filter_map(|shape|match &shape.shape{
+                    egui::Shape::Circle(c) if c.fill==qam::panel_paint::QamPalette::PLUGIN_DOT_ORANGE=>Some(c),
+                    _=>None,
+                }).collect();
+                assert_eq!(dots.len(),if marker{1}else{0},"scaled={scaled} pct={pct}");
+                if let Some(dot)=dots.first(){
+                    assert!(slot.contains_rect(Rect::from_center_size(dot.center,vec2(2.0*dot.radius,2.0*dot.radius))));
+                    assert!(dot.center.x>slot.center().x&&dot.center.y<slot.center().y);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn w92_steam_decky_tab_hides_duplicate_outer_header_and_reclaims_top_space() {
@@ -19756,7 +20222,7 @@ fn w92_steam_decky_tab_hides_duplicate_outer_header_and_reclaims_top_space() {
                 layout,
                 true,
                 &SteamSkinPalette::steam_deck_dark(),
-                (0, 0),
+                (0, 0), false,
                 None,
                 false,
                 None,
@@ -19924,7 +20390,7 @@ fn sh2_qam_outer_backdrop_is_identical_across_all_tabs_and_decoupled_from_decky_
                     layout,
                     true,
                     &palette,
-                    (0, 0),
+                    (0, 0), false,
                     None,
                     false,
                     None,
@@ -20044,7 +20510,7 @@ fn sh2_qam_has_zero_legacy_tab_split_stock_exclusion_or_redundant_decky_header()
                 layout,
                 true,
                 &SteamSkinPalette::steam_deck_dark(),
-                (0, 0),
+                (0, 0), false,
                 None,
                 false,
                 None,
