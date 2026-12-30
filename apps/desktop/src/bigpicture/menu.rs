@@ -1810,6 +1810,7 @@ impl Menu {
             .is_some_and(|current| self.running_origin == Some(current))
     }
 
+    #[cfg(test)]
     fn retire_stale_running_card(&mut self, state: &client::State, steam_skin: bool) -> bool {
         self.retire_stale_running_card_to_route(state, steam_skin, View::Main.default_item())
     }
@@ -7435,7 +7436,7 @@ fn offline_pad_reaches_settings_and_game_details() {
             let mut nav = Some(menu.take_navigation(active));
             let mut action = None;
             let power = bp.power.snapshot();
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let clip = Rect::from_min_max(clip.min, menu_footer(panel, s, menu.view).right_top());
                 let (dir, press) = nav.take().unwrap_or_default();
                 menu.focus.begin_drawer(ui, dir, press, |_| false, menu.view == View::Main);
@@ -7455,6 +7456,7 @@ fn offline_pad_reaches_settings_and_game_details() {
                 let home = if menu.view == View::Power { menu_id("back") } else { menu.view.default_item() };
                 menu.focus.end(&[home], home);
             });
+            out.textures_delta.clear();
             action
         };
 

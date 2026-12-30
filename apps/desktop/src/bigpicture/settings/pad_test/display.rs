@@ -1503,10 +1503,11 @@ mod tests {
             let next_at = now + std::time::Duration::from_millis(600);
             next_tracking.ingest(&next_live, None, next_at, false);
             let next_sample = next_tracking.sample(next_at).map(|(sample, _)| sample);
-            let next_out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut next_out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 draw_read_only(ui, &Theme::default(), zoom, &initial, &next,
                     PadCalibration::default(), false, false, Section::General, next_sample, false, true);
             });
+            next_out.textures_delta.clear();
             let next_mapping = format!("{}: X → Y", t!("Button layout"));
             assert!(next_out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.job.text == next_mapping)));
@@ -1640,12 +1641,13 @@ mod tests {
         // global reference values. A pinned wizard visit presents neither.
         let ctx = test_context();
         let root_view = View { host: None, ..active.clone() };
-        let output = ctx.run_ui(RawInput {
+        let mut output = ctx.run_ui(RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.))),
             ..Default::default()
         }, |ui| {
             draw_with_gyro(ui, &Theme::default(), 1., &selected, &root_view, global, false, false, None);
         });
+        output.textures_delta.clear();
         assert!(unbound_guides.iter().all(|expected| output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if &t.galley.job.text == expected))));
         let unqualified = [t!("Deadzone {pct}%", pct = 41_u32), t!("Threshold {pct}%", pct = 43_u32)];
