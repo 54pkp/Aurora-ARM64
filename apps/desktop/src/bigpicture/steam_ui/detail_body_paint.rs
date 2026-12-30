@@ -47,6 +47,63 @@ pub(super) fn paint_detail_soundtrack_notice(
     h
 }
 
+/// Layout only after the active Detail keyboard has painted in this pass.
+/// Keep the real editable text wholly outside that panel, even when its
+/// candidate strip or floating position changes. Never use stale estimates.
+pub(in crate::bigpicture) fn activity_compose_rects(
+    screen: Rect, keyboard: Rect, scale: f32, heading: bool,
+) -> Option<(Rect, Rect, Option<Rect>)> {
+    if !screen.is_finite() || !screen.is_positive() || !keyboard.is_finite()
+        || !keyboard.is_positive() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let keyboard = keyboard.intersect(screen);
+    if !keyboard.is_positive() { return None; }
+    let above = keyboard.top() - screen.top();
+    let below = screen.bottom() - keyboard.bottom();
+    let bottom = below >= above;
+    let band = if bottom {
+        Rect::from_min_max(pos2(screen.left(), keyboard.bottom()), screen.max)
+    } else {
+        Rect::from_min_max(screen.min, pos2(screen.right(), keyboard.top()))
+    };
+    let gap = (6.0 * scale).min(band.height() * 0.06);
+    let width = (900.0 * scale).min(band.width() - 2.0 * gap);
+    let height = (if heading { 76.0 } else { 108.0 } * scale).min(band.height() - 2.0 * gap);
+    if width <= 2.0 || height <= 2.0 { return None; }
+    let y = if bottom { band.top() + gap } else { band.bottom() - gap - height };
+    let field = Rect::from_min_size(pos2(band.center().x - width * 0.5, y), vec2(width, height));
+    let pad = (8.0 * scale).min(width * 0.12).min(height * 0.12);
+    let inner = field.shrink(pad);
+    let label = if heading && inner.height() >= 42.0 * scale {
+        Some(Rect::from_min_size(inner.min, vec2(inner.width(), 21.0 * scale)))
+    } else { None };
+    let text = Rect::from_min_max(
+        pos2(inner.left(), label.map_or(inner.top(), |r| r.bottom())), inner.max);
+    (text.width() >= 4.0 && text.height() >= 4.0).then_some((field, text, label))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_detail_activity_compose_real_keyboard_band_both_docks() {
+    for scale in [1.0, 1.5] {
+        let screen = Rect::from_min_size(pos2(4.0, 8.0), vec2(480.0, 300.0));
+        for top in [true, false] {
+            for height in [190.0, 250.0, 280.0] {
+                let y = if top { screen.top() } else { screen.bottom() - height };
+                let keyboard = Rect::from_min_size(pos2(24.0, y), vec2(440.0, height));
+                for heading in [true, false] {
+                    let (field, text, label) = activity_compose_rects(screen, keyboard, scale, heading).unwrap();
+                    assert!(screen.contains_rect(field) && field.contains_rect(text));
+                    assert!(!field.intersect(keyboard).is_positive() && text.is_positive());
+                    if let Some(label) = label { assert!(field.contains_rect(label) && label.bottom() <= text.top()); }
+                }
+            }
+        }
+        assert!(activity_compose_rects(screen, screen, scale, true).is_none());
+    }
+}
+
 const HERO_MIN_HEIGHT_PX: f32 = 336.0;
 // The official landscape reference places the action row after a 536px hero
 // on a 1920px canvas. Cap the old zoom-scaled preference, not the UI scale.

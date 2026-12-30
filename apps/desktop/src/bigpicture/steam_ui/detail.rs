@@ -43,6 +43,7 @@ use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::system::display_ergonomics::ViewScalePreference;
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame, Page};
 pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
+pub(in crate::bigpicture) use super::detail_body_paint::activity_compose_rects;
 use super::detail_body_paint::{
     detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_golden, detail_hero_layout_scoped,
     detail_reference_scale, paint_detail_activity_date_header,
@@ -8191,6 +8192,54 @@ mod tests {
             });
             out.textures_delta.clear();
             assert!(height>300.0 && bp.detail_status.as_ref().unwrap().submission_len()==1000);
+        }
+    }
+
+    #[test]
+    fn w52_detail_status_long_mixed_review_remains_scoped_after_scroll() {
+        let scope = status_fixture(Some(620));
+        for scale in [1.0_f32, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 300.0));
+            let mut bp = BigPicture::default();
+            let mut draft = DetailStatusDraft::new(scope, 21);
+            let text = "Long synthetic English \u{4e2d}\u{6587}\u{1f680} ".repeat(32);
+            draft.text = text.clone();
+            assert!(draft.finish_edit());
+            let serial = draft.serial;
+            let revision = draft.revision;
+            bp.detail_status = Some(draft);
+            let mut height = 0.0;
+            for top in [20.0, -200.0] {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.begin(ui, None, false);
+                    (height,_) = draw_status_composer(&mut bp,ui,
+                        Rect::from_min_size(pos2(10.0,top),vec2(260.0,1.0)),
+                        screen,scope.app_id,Some(scope),"Fixture",scale);
+                    assert!(bp.focus.exists(status_draft_read_id(scope,serial,revision,0)));
+                    assert!(bp.focus.exists(Id::unique(("status-confirm",scope.app_id))));
+                    assert!(bp.focus.exists(Id::unique(("status-discard",scope.app_id))));
+                    assert!(bp.status_intent.is_none());
+                });
+                out.textures_delta.clear();
+                assert!(height > screen.height());
+                assert_eq!(bp.detail_status.as_ref().unwrap().text, text);
+            }
+            let other = StatusScope {app_id:Some(621), ..scope};
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect:Some(screen), focused:true, ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui,None,false);
+                draw_status_composer(&mut bp,ui,Rect::from_min_size(pos2(10.0,0.0),vec2(260.0,1.0)),
+                    screen,other.app_id,Some(other),"Fixture",scale);
+                assert!(!bp.focus.exists(Id::unique(("status-confirm",other.app_id))));
+                assert!(bp.status_intent.is_none());
+            });
+            out.textures_delta.clear();
         }
     }
 

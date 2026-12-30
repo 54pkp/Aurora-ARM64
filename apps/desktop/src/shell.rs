@@ -2589,6 +2589,33 @@ fn settings_target_notice_key(viewport: egui::ViewportId, popup: bool) -> egui::
     egui::Id::unique(("w52-protected-settings-target", viewport, popup))
 }
 
+/// Display-only keyboard Settings witnesses. Never publish these as the
+/// live OSK receipt (which owns input and can alter the available body).
+#[derive(Clone, Copy, Debug, Hash)]
+pub(crate) enum KeyboardNoticeRegion {
+    PreviewKeys, PreviewBack, PreviewSample, Dropdown,
+}
+impl KeyboardNoticeRegion {
+    const ALL: [Self; 4] = [Self::PreviewKeys, Self::PreviewBack, Self::PreviewSample, Self::Dropdown];
+    fn key(self, viewport: egui::ViewportId) -> egui::Id {
+        egui::Id::unique(("w52-keyboard-notice-region", viewport, self))
+    }
+}
+
+pub(crate) fn set_keyboard_notice_region(ctx: &egui::Context, region: KeyboardNoticeRegion, rect: Option<Rect>) {
+    let key = region.key(ctx.viewport_id());
+    // Replace current paint, never union with a previous layout in this pass.
+    ctx.data_mut(|data| data.remove::<ToastPaintFootprint>(key));
+    if let Some(rect) = rect.filter(|r| !ctx.will_discard() && r.is_finite() && r.is_positive()) {
+        reserve_toast_paint_rect(ctx, key, rect);
+    }
+}
+
+pub(crate) fn painted_keyboard_notice_regions(ctx: &egui::Context) -> [Option<Rect>; 4] {
+    let viewport = ctx.viewport_id();
+    KeyboardNoticeRegion::ALL.map(|region| current_toast_paint_rect(ctx, region.key(viewport)))
+}
+
 fn storage_capacity_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w52-protected-storage-capacity", viewport))
 }
@@ -2665,6 +2692,7 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
         let header = notice_header_key(input.viewport_id);
         let form = notice_form_key(input.viewport_id);
         let settings_targets = [false, true].map(|popup| settings_target_notice_key(input.viewport_id, popup));
+        let keyboard_regions = KeyboardNoticeRegion::ALL.map(|region| region.key(input.viewport_id));
         ctx.data_mut(|data| {
             data.remove::<ToastPaintFootprint>(qam);
             data.remove::<ToastPaintFootprint>(controller);
@@ -2675,6 +2703,7 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
             data.remove::<ToastPaintFootprint>(header);
             data.remove::<ToastFormFootprint>(form);
             for key in settings_targets { data.remove::<ToastPaintFootprint>(key); }
+            for key in keyboard_regions { data.remove::<ToastPaintFootprint>(key); }
         });
     }
 }
@@ -3095,12 +3124,14 @@ fn render_toasts(
     let storage = if steam_skin { painted_storage_capacity_rects(ctx) } else { Vec::new() };
     let settings_popup = steam_skin.then(|| painted_settings_notice_target(ctx, true)).flatten();
     let settings_target = steam_skin.then(|| painted_settings_notice_target(ctx, false)).flatten();
+    let keyboard_regions = if steam_skin { painted_keyboard_notice_regions(ctx) } else { [None; 4] };
+    let keyboard_modal = keyboard_regions.iter().any(Option::is_some);
     // An actual settings popup has its own focus/input owner. The underlying
     // form, even when still drawn, no longer owns a focused target.
-    let form = (steam_skin && settings_popup.is_none()).then(|| painted_notice_form(ctx)).flatten();
+    let form = (steam_skin && settings_popup.is_none() && !keyboard_modal).then(|| painted_notice_form(ctx)).flatten();
     let form_first = form.as_ref().and_then(|f| f.first);
     let switches = form.as_ref().map_or(&[][..], |f| f.switches.as_slice());
-    let focused = if settings_popup.is_some() { None } else { settings_target.or_else(|| chrome.and_then(|c| c.focused)) }
+    let focused = if settings_popup.is_some() || keyboard_modal { None } else { settings_target.or_else(|| chrome.and_then(|c| c.focused)) }
         .filter(|r| r.is_finite()).map(|r| r.intersect(viewport))
         .filter(|r| r.is_finite() && r.is_positive())
         // Both actual tab hit slots already belong to the same union. A
@@ -3108,7 +3139,7 @@ fn render_toasts(
         // search widths differently when LB/RB changes selection.
         .filter(|r| !controller_view_tabs.is_some_and(|tabs|tabs.contains_rect(*r))
             && !controller_view_empty.iter().flatten().any(|control| control.contains_rect(*r)));
-    let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some() || settings_popup.is_some();
+    let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some() || settings_popup.is_some() || keyboard_modal;
     // egui Area first rounds its fixed origin to UI coordinates, then to
     // physical pixels and UI coordinates again. Reserve that displacement
     // (and the frame layout's UI rounding) *inside* the clear rectangle.
@@ -3164,7 +3195,7 @@ fn render_toasts(
         let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
         let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(settings_popup).chain(keyboard)
             .chain(qam).chain(controller).chain(controller_top.iter().copied().flatten())
-            .chain(controller_view_tabs).chain(controller_view_empty.iter().copied().flatten())
+            .chain(keyboard_regions.iter().copied().flatten()).chain(controller_view_tabs).chain(controller_view_empty.iter().copied().flatten())
             .chain(clock).chain(form_first)
             .chain(switches.iter().copied()).chain(storage.iter().copied()).collect();
         let slot_viewport = match qam {
@@ -3182,7 +3213,7 @@ fn render_toasts(
             // A nearer opposite-half slot must not prevent a same-half full
             // card, including a genuinely remeasured narrower version.
             let mut fallback = moved.is_none().then(|| fit(&v, None).map(|slot| (v, slot))).flatten();
-            if moved.is_none() && (!storage.is_empty() || protected || settings_popup.is_some() || settings_target.is_some_and(|r| r.is_positive())
+            if moved.is_none() && (!storage.is_empty() || protected || keyboard_modal || settings_popup.is_some() || settings_target.is_some_and(|r| r.is_positive())
                 || controller_top.iter().any(Option::is_some)||controller_view_tabs.is_some()
                 || controller_view_empty.iter().any(Option::is_some)) {
                 // Preserve the complete label/body and font sizes: try a
@@ -3851,6 +3882,62 @@ fn w50_qam_toast_actual_slot_avoids_panel_motion_and_restores_corner_without_new
         let (x, _) = frame(4.0, None, true).expect("original corner restored before expiry");
         assert!(x > width * 0.60);
         assert!(frame(5.0, None, true).is_none());
+        assert!(cards.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_keyboard_notice_replacement_free_slot_and_same_deadline() {
+    use crate::app::Toast;
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    use KeyboardNoticeRegion as R;
+    for dpr in [1.0,1.42,1.5] {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let theme=Theme::default();
+        let screen=Rect::from_min_size(egui::pos2(0.0,0.0), vec2(1200.0,900.0));
+        let old=Rect::from_min_max(egui::pos2(640.0,0.0),egui::pos2(1200.0,280.0));
+        let resized=Rect::from_min_max(egui::pos2(700.0,30.0),egui::pos2(1190.0,310.0));
+        let back=Rect::from_min_max(egui::pos2(100.0,600.0),egui::pos2(230.0,660.0));
+        let mut cards=vec![Toast::feedback_for_test("Synthetic keyboard notice","Same deadline",5.0)];
+        let mut frame=|now, open:bool, clear:bool|{
+            let mut raw=egui::RawInput{screen_rect:Some(screen),time:Some(now),..Default::default()};
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpr);
+            let mut out=ctx.run_ui(raw,|ui|{
+                assert_eq!(painted_keyboard_notice_regions(ui.ctx()),[None;4]);
+                if open {
+                    set_keyboard_notice_region(ui.ctx(),R::PreviewKeys,Some(old));
+                    set_keyboard_notice_region(ui.ctx(),R::PreviewKeys,Some(resized));
+                    set_keyboard_notice_region(ui.ctx(),R::PreviewBack,Some(back));
+                    assert_eq!(painted_keyboard_notice_regions(ui.ctx()),[Some(resized),Some(back),None,None]);
+                    if clear {
+                        set_keyboard_notice_region(ui.ctx(),R::PreviewKeys,None);
+                        set_keyboard_notice_region(ui.ctx(),R::PreviewBack,None);
+                        assert_eq!(painted_keyboard_notice_regions(ui.ctx()),[None;4]);
+                    }
+                }
+                let focus=ctx.memory(|mem|mem.focused());
+                render_toasts(&mut cards,ui.ctx(),&theme,48.0,1.5,true,true,true,
+                    ToastCorner::TopRight,now,None);
+                assert_eq!(ctx.memory(|mem|mem.focused()),focus);
+                assert!(painted_keyboard_rect(ui.ctx()).is_none());
+            });
+            let result=out.shapes.iter().find_map(|shape|match &shape.shape{
+                egui::Shape::Text(text) if text.galley.job.text=="Synthetic keyboard notice" =>
+                    Some((text.pos,shape.clip_rect)),
+                _=>None
+            });
+            out.textures_delta.clear();
+            result
+        };
+        let _=frame(0.5,false,false);
+        let normal=frame(1.0,false,false).expect("normal toast").0;
+        let (_,clip)=frame(2.0,true,false).expect("complete toast moved to available slot");
+        assert!(!clip.shrink(0.01).intersects(resized) && !clip.shrink(0.01).intersects(back));
+        let _=frame(3.0,true,true);
+        assert_eq!(frame(4.0,false,false).expect("corner restored").0,normal);
+        assert!(frame(5.0,false,false).is_none());
         assert!(cards.is_empty());
     }
 }

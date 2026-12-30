@@ -545,6 +545,71 @@ mod tests {
     }
 
     #[test]
+    fn m25j_saved_axis_endpoints_and_inversion_stay_bound_to_the_physical_side() {
+        use NativeStickSide::{Left, Right};
+        let mut saved = ScopedAxisTuning::default();
+        saved.left_trigger.start_pct = Some(0);
+        saved.left_trigger.end_pct = Some(1);
+        saved.right_trigger.start_pct = Some(99);
+        saved.right_trigger.end_pct = Some(100);
+        saved.left_stick.deadzone_pct = Some(0);
+        saved.right_stick.deadzone_pct = Some(50);
+        saved.set_stick_gain(Left, 25);
+        saved.set_stick_gain(Right, 200);
+        saved.left_stick.invert_x = true;
+        saved.set_stick_invert_y(Right, true);
+        assert!(saved.valid());
+
+        for (field, caption, excluded) in [
+            (TriggerField::Start(false), "0%", "1%"),
+            (TriggerField::End(false), "1%", "0%"),
+            (TriggerField::Start(true), "99%", "100%"),
+            (TriggerField::End(true), "100%", "99%"),
+        ] {
+            let (labels, selected) = field.options(saved, [true; 2]);
+            assert_eq!(field.current(saved), caption);
+            assert_eq!(labels[selected], caption);
+            assert!(!labels.iter().any(|label| label == excluded));
+            assert_eq!(field.next(saved, [true; 2], selected), Some(saved));
+            let side = usize::from(field.right());
+            for i in 0..labels.len() {
+                let next = field.next(saved, [true; 2], i).unwrap();
+                assert_eq!(next.triggers()[1 - side], saved.triggers()[1 - side]);
+                assert_eq!(next.left_stick, saved.left_stick);
+                assert_eq!(next.right_stick, saved.right_stick);
+                assert!(next.valid());
+            }
+        }
+
+        for (field, caption) in [
+            (StickField::Deadzone(Left), "0%"), (StickField::Deadzone(Right), "50%"),
+            (StickField::Gain(Left), "25%"), (StickField::Gain(Right), "200%"),
+            (StickField::InvertX(Left), t!("On")), (StickField::InvertY(Left), t!("Off")),
+            (StickField::InvertX(Right), t!("Off")), (StickField::InvertY(Right), t!("On")),
+        ] {
+            let (labels, selected) = field.options(saved);
+            assert_eq!(field.current(saved), caption);
+            assert_eq!(labels[selected], caption);
+            assert_eq!(field.next(saved, selected), Some(saved));
+            let other = if field.side() == Left { Right } else { Left };
+            for i in 0..labels.len() {
+                let next = field.next(saved, i).unwrap();
+                assert_eq!(next.stick(other), saved.stick(other));
+                assert_eq!(next.stick_invert_y(other), saved.stick_invert_y(other));
+                assert_eq!(next.stick_gain(other), saved.stick_gain(other));
+                assert_eq!(next.triggers(), saved.triggers());
+                assert!(next.valid());
+            }
+        }
+        let field = StickField::InvertY(Right);
+        let cancelled = field.next(saved, 0).unwrap();
+        assert!(!cancelled.stick_invert_y(Right));
+        assert!(saved.stick_invert_y(Right)); // Cancel discards the proposal.
+        assert!(cancelled.left_stick.invert_x);
+        assert_eq!(field.current(saved), t!("On"));
+    }
+
+    #[test]
     fn w52_trigger_analog_choices_keep_exact_side_ranges_and_explicit_pair_edits() {
         use client::pads::NativeTriggerOutput::*;
         let mut prior=ScopedAxisTuning::default();prior.left_trigger.start_pct=Some(10);

@@ -22118,13 +22118,17 @@ mod native_reorder {
         }
     }
     pub(super) fn submit(ui: &Ui, f: &mut Frame, slot: Id, owner: Id,
-        witness: Option<Witness>, ids: Option<(AppId,AppId)>, busy: bool) {
+        witness: Option<Witness>, ids: Option<(AppId,AppId)>, busy: bool) -> bool {
         let rx = (!busy).then_some(()).and_then(|_| witness.zip(ids))
             .and_then(|(w,(id,target))| f.app.client.try_reorder_downloads(w,id,target));
         if let Some(rx) = rx {
             ui.data_mut(|d| d.insert_temp(slot,Pending {owner,rx:Arc::new(Mutex::new(rx))}));
             ui.ctx().request_repaint();
-        } else { f.actions.push(Action::Toast(t!("Unavailable").into())); }
+            true
+        } else {
+            f.actions.push(Action::Toast(t!("Unavailable").into()));
+            false
+        }
     }
 
     #[derive(Clone)]
@@ -23001,7 +23005,12 @@ fn steam_downloads(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(result)=native_reorder::drag(ui,reorder_slot.with("drag"),&seen,&drag_rows,
         action_frame.settled && browse && chosen.is_none() && menu.is_none() && !reorder_busy) {
-        native_reorder::submit(ui,f,reorder_slot,reorder_owner,native_witness.clone(),result.ok(),reorder_busy);
+        let ids = result.ok();
+        if native_reorder::submit(ui, f, reorder_slot, reorder_owner, native_witness.clone(), ids, reorder_busy)
+            && let Some((source, _)) = ids
+        {
+            download_queue::select_dragged_transfer(bp, owner, source, &groups[0]);
+        }
     }
     if let (Some(row), Some(open)) = (menu_row, menu) {
         // Detail/held review has its own ticket + page checks and deliberate
