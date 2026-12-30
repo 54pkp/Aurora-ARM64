@@ -481,8 +481,8 @@ fn reset_load_if_logged_out(f: &Frame<'_>) {
     }
 }
 
-fn reduced_motion_preview_note() -> &'static str {
-    t!("Startup movie previews are off while Reduce Motion is on.")
+fn reduced_motion_preview_note() -> String {
+    format!("{} · {}: {}", t!("Off"), t!("Reduce Motion"), t!("On"))
 }
 
 fn append_movie_cards(
@@ -525,7 +525,8 @@ fn append_movie_cards(
                         // These states prohibit playback at the root. Give feedback
                         // instead of queuing a ticket that will be silently retired.
                         if crate::bigpicture::paint::is_reduced_motion_ctx(ctx) {
-                            f.actions.push(Action::Toast(reduced_motion_preview_note().to_owned()));
+                            f.actions.push(Action::Toast(format!("{}: {}",
+                                t!("Preview startup movie"), reduced_motion_preview_note())));
                             return;
                         }
                         if f.app.state.playing.is_some() || f.app.state.launching.is_some() {
