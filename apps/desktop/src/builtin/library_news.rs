@@ -1235,6 +1235,7 @@ fn w29_cold_disk_bytes_are_not_authority_or_reader_ordinal_witness() {
 #[test]
 fn w37_detail_news_provider_suppresses_same_frame_publication_swap_only_for_that_app() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut lib = Library { egui: Some(ctx.clone()), ..Default::default() };
     lib.bind_news_language(i18n::language().steam_name());
     let now = news_unix_now();
@@ -1249,15 +1250,16 @@ fn w37_detail_news_provider_suppresses_same_frame_publication_swap_only_for_that
     assert_eq!(lib.events(72).unwrap()[0].gid, "b", "another title's exact slot is unaffected");
 
     let mut next = ctx.run_ui(egui::RawInput::default(), |_| {});
-    next.textures_delta.clear();
+    textures.finish(&mut next);
     assert_eq!(lib.events(71).unwrap()[0].gid, "a-new");
 }
 
 #[test]
 fn w37_detail_news_card_release_is_bound_to_game_article_generation_and_visit() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0));
-    let draw = |app: AppId, gid: &str, generation, events| {
+    let mut draw = |app: AppId, gid: &str, generation, events| {
         let mut result = None;
         let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), focused: true, events, ..Default::default()
@@ -1266,7 +1268,7 @@ fn w37_detail_news_card_release_is_bound_to_game_article_generation_and_visit() 
             let (rect, response) = detail_news_card(ui, vec2(320.0, 160.0), visit, app, gid, true);
             result = Some((rect, response.id, response.clicked()));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         result.unwrap()
     };
     let a = sample_news_event("shared-gid", "Same title", 100);
