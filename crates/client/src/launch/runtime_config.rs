@@ -2775,6 +2775,25 @@ fn global_compat_file_identity(registration: &CompatToolRegistration) -> Option<
 pub fn discovered_global_compat_catalog() -> GlobalCompatCatalog {
     let Some(root)=local::find_steam_root() else{return GlobalCompatCatalog::default();};
     let (tools, registrations)=discover_tool_registry_at(&root);
+    catalog_with_object_identity(tools, registrations)
+}
+
+/// Read-only catalogue from a caller's explicit discovery roots. This is not
+/// write authority: Settings re-observes the live root and registration in
+/// its original confirmation path. The isolated UI fixture uses this same
+/// builder without reading any installed user or system tool directories.
+#[cfg(target_os = "linux")]
+pub fn global_compat_catalog_from_root(root: &Path, dirs: impl IntoIterator<Item = PathBuf>)
+    -> GlobalCompatCatalog
+{
+    let (tools, registrations) = registry_from_candidates(local::compat::compat_tools_in(root, dirs));
+    catalog_with_object_identity(tools, registrations)
+}
+
+#[cfg(target_os = "linux")]
+fn catalog_with_object_identity(tools: Vec<DiscoveredTool>, registrations: Vec<CompatToolRegistration>)
+    -> GlobalCompatCatalog
+{
     let registrations=registrations.into_iter().map(|registration|{
         let identity=global_compat_file_identity(&registration);
         GlobalCompatRegistration { registration, identity }
@@ -2787,9 +2806,15 @@ fn discovered_tools_at(root: &Path) -> Vec<DiscoveredTool> {
 }
 
 fn discover_tool_registry_at(root: &Path) -> (Vec<DiscoveredTool>, Vec<CompatToolRegistration>) {
+    registry_from_candidates(local::compat::compat_tools(root))
+}
+
+fn registry_from_candidates(candidates: Vec<local::compat::CompatTool>)
+    -> (Vec<DiscoveredTool>, Vec<CompatToolRegistration>)
+{
     let mut raw = Vec::new();
     let mut registrations = Vec::new();
-    for tool in local::compat::compat_tools(root) {
+    for tool in candidates {
         if is_reserved_tool_name(&tool.name) {
             continue;
         }
