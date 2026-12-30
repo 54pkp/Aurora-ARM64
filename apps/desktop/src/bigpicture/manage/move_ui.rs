@@ -884,14 +884,80 @@ fn record_move_failure(ctx: &egui::Context, origin: Id, selection: Selection, vi
     ctx.data_mut(|d| d.insert_temp(key, MoveFailure { origin, wake: visit.wake, selection, short, reason }));
 }
 
-fn invalid_move_reason(title_active: bool, incomplete_scan: bool) -> (&'static str, &'static str) {
-    if title_active {
-        (t!("Busy"), t!("Close the game first."))
-    } else if incomplete_scan {
-        (t!("Scan incomplete"), t!("Some library files could not be read. Check the drive and rescan."))
-    } else {
-        (t!("Storage changed"), t!("Storage or session changed. Review the move again."))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveReviewDenial {
+    Changed, TitleRunning, Busy, ScanIncomplete, SameDrive, CopyInstalled,
+    FolderClaimed, DestinationUnavailable, SelectionChanged, Storage(StorageError),
+}
+
+impl MoveReviewDenial {
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Changed => (t!("Storage changed"), t!("Storage or session changed. Review the move again.")),
+            Self::TitleRunning => (t!("Busy"), t!("Close the game first.")),
+            Self::Busy => (t!("Busy"), t!("Busy")),
+            Self::ScanIncomplete => (t!("Scan incomplete"), t!("Some library files could not be read. Check the drive and rescan.")),
+            Self::SameDrive => (t!("Already on this drive"), t!("This game is already on this drive.")),
+            Self::CopyInstalled => (t!("Installed"), t!("This game is already installed in this library folder.")),
+            Self::FolderClaimed => (t!("Unavailable"), install_storage::message(StorageError::Occupied)),
+            Self::DestinationUnavailable => (t!("Drive unavailable"), install_storage::message(StorageError::Unavailable)),
+            Self::SelectionChanged => (t!("Storage changed"), install_storage::message(StorageError::LibraryChanged)),
+            Self::Storage(error) => (t!("Unavailable"), install_storage::message(error)),
+        }
     }
+}
+
+// A discovery refresh can bump the revision and also explain why the reviewed
+// target was lost. Report the latter without ever renewing consent.
+fn check_start_move_review(
+    r: &StartMoveReview,
+    g: &model::InstalledGame,
+    visit: Visit,
+    inventory: (&local::LocalState, u64),
+    source: Option<&Path>,
+    (title_active, busy, enabled): (bool, bool, bool),
+    capture: impl FnOnce(&Path, &Path) -> Result<Selection, StorageError>,
+) -> Result<(), MoveReviewDenial> {
+    use MoveReviewDenial::*;
+    if title_active {
+        return Err(TitleRunning);
+    }
+    let (local, revision) = inventory;
+    let destination = &r.destination;
+    let root = r.selection.destination();
+    if !complete_pair(&local.incomplete_scans, &g.library, destination)
+        || !complete_pair(&local.incomplete_scans, &g.library, root)
+    {
+        return Err(ScanIncomplete);
+    }
+    if busy {
+        return Err(Busy);
+    }
+    if !enabled || !visit.follows(r.visit) || !r.copy.still_current(g) {
+        return Err(Changed);
+    }
+    if same_drive(&g.library, destination, source, Some(root)) {
+        return Err(SameDrive);
+    }
+    if !local.libraries.contains(destination) {
+        return Err(DestinationUnavailable);
+    }
+    match capture(&g.library, destination) {
+        Ok(selection) if selection == r.selection => {}
+        Ok(_) | Err(StorageError::LibraryChanged | StorageError::Occupied) => return Err(SelectionChanged),
+        Err(StorageError::Unavailable) => return Err(DestinationUnavailable),
+        Err(error) => return Err(Storage(error)),
+    }
+    if contains_copy(&local.installations, g.app_id, destination, root) {
+        return Err(CopyInstalled);
+    }
+    if folder_claimed(&local.installations, g, destination, root) {
+        return Err(FolderClaimed);
+    }
+    if revision != r.inventory {
+        return Err(Changed);
+    }
+    Ok(())
 }
 
 fn show_move_failure(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Frame,
@@ -2962,38 +3028,21 @@ pub(super) fn show_modal(
         frame: ui.ctx().cumulative_frame_nr(),
         wake: input.as_ref().map(Input::stamp),
     };
-    let complete = |dest: &Path, root: &Path| {
-        let incomplete = &f.app.local.incomplete_scans;
-        complete_pair(incomplete, &g.library, dest) && complete_pair(incomplete, &g.library, root)
-    };
     let source_lib = local::odin_storage::scanned_library(&g.library).ok();
-    let scan_failed = bp
-        .manage
-        .review
-        .as_ref()
-        .and_then(Review::as_start)
-        .is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     let next = bp.manage.next_focus.take();
     let had_start = matches!(bp.manage.review.as_ref(), Some(Review::Start(_)));
     let previous = bp.manage.review.as_ref().and_then(Review::as_start)
         .filter(|r| r.matches_origin(visit, &g) && authenticated_move(f))
         .map(|r| (r.origin(), r.selection.clone()));
-    let review = bp.manage.review.take().and_then(Review::into_start).filter(|r| {
-        enabled
-            && !scan_failed
-            && !same_drive(
-                &g.library,
-                &r.destination,
-                source_lib.as_ref().map(LibraryId::canonical_root),
-                Some(r.selection.destination()),
-            )
-            && r.follows_inventory(visit, &g, f.app.local_rev)
-            && f.app.local.libraries.contains(&r.destination)
-            && !contains_copy(&f.app.local.installations, id, &r.destination, r.selection.destination())
-            && !folder_claimed(&f.app.local.installations, &g, &r.destination, r.selection.destination())
-            && Selection::capture(&g.library, &r.destination).as_ref() == Ok(&r.selection)
-    });
-    if let Some(r) = review {
+    let review = bp.manage.review.take().and_then(Review::into_start).map(|r| {
+        check_start_move_review(
+            &r, &g, visit, (&f.app.local, f.app.local_rev),
+            source_lib.as_ref().map(LibraryId::canonical_root),
+            (title_active, busy, enabled), Selection::capture,
+        ).map(|()| r)
+    }).transpose();
+    let denial = review.as_ref().err().copied().unwrap_or(MoveReviewDenial::Changed);
+    if let Ok(Some(r)) = review {
         render_d01_move_modal(bp, ui, f, &g, r, next, visit, input);
         return Some(f.view.height());
     }
@@ -3003,7 +3052,7 @@ pub(super) fn show_modal(
         bp.focus.take_press();
         bp.focus.pause_frame();
         if let Some((origin, selection)) = previous {
-            let (short, reason) = invalid_move_reason(title_active, scan_failed);
+            let (short, reason) = denial.labels();
             record_move_failure(ui.ctx(), origin, selection, visit, short, reason.into());
             f.actions.push(extensions::Action::Toast(reason.into()));
         }
@@ -3066,7 +3115,6 @@ pub(super) fn show(
         complete_pair(incomplete, &g.library, dest) && complete_pair(incomplete, &g.library, root)
     };
     let source_lib = local::odin_storage::scanned_library(&g.library).ok();
-    let scan_failed = bp.manage.review.as_ref().and_then(Review::as_start).is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     let copy = ReviewedCopy::new(g);
     let had_review = bp.manage.review.is_some();
     let commit_focus = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
@@ -3074,22 +3122,15 @@ pub(super) fn show(
     let previous = bp.manage.review.as_ref().and_then(Review::as_start)
         .filter(|r| r.matches_origin(visit, g) && authenticated_move(f))
         .map(|r| (r.origin(), r.selection.clone()));
-    let mut review = bp.manage.review.take().and_then(Review::into_start).filter(|r| {
-        enabled
-            && !scan_failed
-            && !same_drive(
-                &g.library,
-                &r.destination,
-                source_lib.as_ref().map(LibraryId::canonical_root),
-                Some(r.selection.destination()),
-            )
-            && r.follows_inventory(visit, g, f.app.local_rev)
-            && f.app.local.libraries.contains(&r.destination)
-            && !contains_copy(&f.app.local.installations, id, &r.destination, r.selection.destination())
-            && !folder_claimed(&f.app.local.installations, g, &r.destination, r.selection.destination())
-            && Selection::capture(&g.library, &r.destination).as_ref() == Ok(&r.selection)
-    });
-    if let Some(mut r) = review.take() {
+    let review = bp.manage.review.take().and_then(Review::into_start).map(|r| {
+        check_start_move_review(
+            &r, g, visit, (&f.app.local, f.app.local_rev),
+            source_lib.as_ref().map(LibraryId::canonical_root),
+            (title_active, busy, enabled), Selection::capture,
+        ).map(|()| r)
+    }).transpose();
+    let denial = review.as_ref().err().copied().unwrap_or(MoveReviewDenial::Changed);
+    if let Ok(Some(mut r)) = review {
         if f.is_steam_skin() {
             render_d01_move_modal(bp, ui, f, g, r, next, visit, input);
             return;
@@ -3257,7 +3298,7 @@ pub(super) fn show(
         bp.focus.take_press();
         bp.focus.pause_frame();
         if let Some((origin, selection)) = previous {
-            let (short, reason) = invalid_move_reason(title_active, scan_failed);
+            let (short, reason) = denial.labels();
             record_move_failure(ui.ctx(), origin, selection, visit, short, reason.into());
             f.actions.push(extensions::Action::Toast(reason.into()));
         }
@@ -3386,7 +3427,7 @@ pub(super) fn show(
         }
         if let Some(notice) = notice {
             let reason = if replacement {
-                t!("Storage or session changed. Review the move again.")
+                MoveReviewDenial::SelectionChanged.labels().1
             } else { notice.reason.as_str() };
             let color = if f.is_steam_skin() {
                 crate::bigpicture::steam_skin::SpPalette::AMBER
@@ -4531,6 +4572,86 @@ fn w52_move_optional_shader_late_body_keeps_footer_and_review_target_rects() {
 
 #[cfg(test)]
 #[test]
+fn move_review_names_same_visit_destination_changes_before_admission() {
+    fn volume(root: &str, canonical: &str, mount: u64) -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": root, "canonical": canonical, "boot": "fixture-boot",
+            "mount": mount, "unique_mount": mount, "mount_point": canonical,
+            "device": mount, "root_inode": 1, "apps_inode": 2, "apps_device": mount
+        })).unwrap()
+    }
+    use MoveReviewDenial::*;
+    let game = model::InstalledGame {
+        app_id: 91, name: "Fixture".into(),
+        library: "/fixture/internal".into(),
+        install_dir: "/fixture/internal/steamapps/common/Fixture".into(),
+        size_on_disk: 4096, last_updated: Some(10), last_update_bytes: None,
+        last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+    };
+    let requested = "/fixture/card";
+    let canonical = "/fixture/media/card";
+    let select = |mount| Selection::selected(
+        volume("/fixture/internal", "/fixture/internal", 10),
+        volume(requested, canonical, mount),
+    ).unwrap();
+    let visit = w39_example_visit();
+    let next = Visit { frame: visit.frame + 1, ..visit };
+    let cap = ReviewedSpace { bytes: 4096, valid_until: std::time::Instant::now() + SPACE_REVIEW_TTL };
+    let review = StartMoveReview {
+        visit, inventory: 12, opened_frame: visit.frame, copy: ReviewedCopy::new(&game),
+        destination: requested.into(), selection: select(20), same_mount: false,
+        space: SpaceProbe::Ready(Ok(cap)), shader_cache: ShaderProbe::default(),
+        confirming: Some(cap), presented_space_action: None, presented_layout: None,
+    };
+    let good = local::LocalState { libraries: vec![game.library.clone(), requested.into()], ..Default::default() };
+    let sibling = model::InstalledGame {
+        library: canonical.into(), install_dir: Path::new(canonical).join("steamapps/common/Fixture"),
+        ..game.clone()
+    };
+    let mut local = good.clone();
+    let check = |local: &local::LocalState, revision, visit, state, current| {
+        check_start_move_review(&review, &game, visit, (local, revision), Some(&game.library), state, |from, to| {
+            assert_eq!(from, game.library.as_path());
+            assert_eq!(to, Path::new(requested));
+            current
+        })
+    };
+    let ready = (false, false, true);
+    assert_eq!(check(&good, 12, next, ready, Ok(select(20))), Ok(()));
+    assert_eq!(check(&good, 13, next, ready, Ok(select(20))), Err(Changed));
+
+    local.installations.push(sibling.clone());
+    assert_eq!(check(&local, 13, next, ready, Ok(select(20))), Err(CopyInstalled));
+    local.installations[0].app_id = 92;
+    assert_eq!(check(&local, 13, next, ready, Ok(select(20))), Err(FolderClaimed));
+    assert_ne!(CopyInstalled.labels().1, FolderClaimed.labels().1);
+    // Same requested and canonical paths, different backing volume.
+    assert_eq!(check(&local, 13, next, ready, Ok(select(21))), Err(SelectionChanged));
+    assert_eq!(check(&good, 13, next, ready, Err(StorageError::Unavailable)), Err(DestinationUnavailable));
+    assert_eq!(check(&good, 13, next, ready, Err(StorageError::Occupied)), Err(SelectionChanged));
+    local.libraries.retain(|root| root != Path::new(requested));
+    assert_eq!(check(&local, 13, next, ready, Ok(select(20))), Err(DestinationUnavailable));
+    local.incomplete_scans.push(canonical.into());
+    assert_eq!(check(&local, 13, next, ready, Ok(select(20))), Err(ScanIncomplete));
+
+    assert_eq!(check(&good, 12, next, (true, true, false), Ok(select(20))), Err(TitleRunning));
+    assert_eq!(check(&good, 12, next, (false, true, false), Ok(select(20))), Err(Busy));
+    assert_eq!(check(&good, 12, next, (false, false, false), Ok(select(20))), Err(Changed));
+    assert_eq!(check(&good, 12, Visit { epoch: visit.epoch + 1, ..next }, ready, Ok(select(20))), Err(Changed));
+    assert!(!fresh_confirmation(true, false, visit.frame, review.visit.frame));
+    assert!(fresh_confirmation(true, false, next.frame, review.visit.frame));
+
+    // Cancel still returns to the same selectable row when its receipt is
+    // current, and never adopts a rebound volume or a stale inventory.
+    let anchor = MoveReturn { origin: review.origin(), wake: visit.wake, inventory: 12, selection: select(20) };
+    assert!(anchor.matches(review.origin(), visit.wake, 12, true, Some(&select(20))));
+    assert!(!anchor.matches(review.origin(), visit.wake, 12, true, Some(&select(21))));
+    assert!(!anchor.matches(review.origin(), visit.wake, 13, true, Some(&select(20))));
+    assert!(!anchor.matches(review.origin(), visit.wake, 12, false, Some(&select(20))));
+}
+
+#[cfg(test)]
+#[test]
 fn move_review_requires_complete_scans_of_both_libraries() {
     use std::path::Path;
     let (a, b) = (Path::new("internal"), Path::new("card"));
@@ -5050,4 +5171,152 @@ fn w52_m16l_compacted_or_cropped_unverified_source_cannot_open_review() {
         }
     });
     out.textures_delta.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m28w_move_same_mount_insufficient_removal_and_cancel_report_change() {
+    fn volume(root: &str, mount: u64, mount_point: &str, inode: u64) -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": root,
+            "canonical": root,
+            "boot": "fixture-boot",
+            "mount": mount,
+            "unique_mount": mount,
+            "mount_point": mount_point,
+            "device": mount,
+            "root_inode": inode,
+            "apps_inode": inode + 1,
+            "apps_device": mount
+        }))
+        .unwrap()
+    }
+
+    // 1. Same-volume multiple libraries share rename domain but are distinct roots.
+    let lib_a = volume("/fixture/shared/LibA", 42, "/fixture/shared", 10);
+    let lib_b = volume("/fixture/shared/LibB", 42, "/fixture/shared", 20);
+    let sd = volume("/fixture/sd/SteamLibrary", 99, "/fixture/sd", 30);
+    assert!(!same_drive(
+        Path::new("/fixture/shared/LibA"),
+        Path::new("/fixture/shared/LibB"),
+        Some(lib_a.canonical_root()),
+        Some(lib_b.canonical_root()),
+    ));
+    assert!(targets_same_mount(Some(&lib_a), Some(&lib_b)));
+    assert!(!targets_same_mount(Some(&lib_a), Some(&sd)));
+    assert_eq!(
+        validate_move_space(SAME_MOUNT_MARGIN - 1, 10 << 30, true),
+        Err(StorageError::Insufficient {
+            required: SAME_MOUNT_MARGIN,
+            available: SAME_MOUNT_MARGIN - 1,
+        })
+    );
+    assert_eq!(validate_move_space(SAME_MOUNT_MARGIN, 10 << 30, true), Ok(SAME_MOUNT_MARGIN));
+
+    // 2. Insufficient space keeps capacity readout visible and Cancel/Recheck reachable at 100% & 150%.
+    let insuf = Err(StorageError::Insufficient {
+        required: SAME_MOUNT_MARGIN,
+        available: SAME_MOUNT_MARGIN - 1,
+    });
+    let status = move_space_status(Some(&insuf), false);
+    assert!(status.contains(&super::install::capacity_bound(SAME_MOUNT_MARGIN, true)));
+    assert!(status.contains(&super::install::capacity_bound(SAME_MOUNT_MARGIN - 1, false)));
+    assert!(move_space_action_readable(Some(&insuf), false));
+    assert_eq!(review_step(false, Some(SAME_MOUNT_MARGIN), Some(&insuf)), ReviewStep::Wait);
+
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for scale in [1.0_f32, 1.5] {
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0 * scale, 520.0 * scale));
+            let wanted = [
+                move_footer_label_width(ui, icons::X, t!("Cancel"), scale),
+                move_footer_label_width(ui, icons::DRIVES, t!("Recheck storage"), scale),
+            ];
+            let (_, measure, _) = move_confirm_modal_layout(view, scale, wanted, 300.0 * scale);
+            let space_rows = [
+                move_review_row(
+                    ui,
+                    measure.width(),
+                    move_review_required_line(4 << 30, true).unwrap(),
+                    w::font(17.0 * scale),
+                    egui::Color32::WHITE,
+                ),
+                move_review_row(
+                    ui,
+                    measure.width(),
+                    status.clone(),
+                    w::font_semibold(17.5 * scale),
+                    egui::Color32::WHITE,
+                ),
+            ];
+            let gap = 8.0 * scale;
+            let space_h = move_review_rows_height(&space_rows, gap);
+            let (card, body, [cancel_rect, recheck_rect]) =
+                move_confirm_modal_layout_prioritized(view, scale, wanted, 240.0 * scale, 0.0);
+            assert!(body.height() >= space_h);
+            assert!(paint_move_review_priority(ui, body, &space_rows, gap));
+            assert!(move_footer_label_visible(ui, cancel_rect, card, icons::X, t!("Cancel"), scale));
+            assert!(move_footer_label_visible(
+                ui,
+                recheck_rect,
+                card,
+                icons::DRIVES,
+                t!("Recheck storage"),
+                scale,
+            ));
+        }
+    });
+    out.textures_delta.clear();
+
+    // 3. Device removal refuses dispatch and retires prior selection/return.
+    assert_eq!(
+        review_step(false, Some(SAME_MOUNT_MARGIN), Some(&Err(StorageError::Unavailable))),
+        ReviewStep::Refuse(StorageError::Unavailable)
+    );
+    assert_eq!(
+        review_step(false, Some(SAME_MOUNT_MARGIN), Some(&Err(StorageError::LibraryChanged))),
+        ReviewStep::Refuse(StorageError::LibraryChanged)
+    );
+
+    // 4. Post-cancel file/size/inventory report change invalidates prior review & stop phase.
+    let visit = w39_example_visit();
+    let game = model::InstalledGame {
+        app_id: 91,
+        name: "Fixture".into(),
+        library: "/fixture/shared/LibA".into(),
+        install_dir: "/fixture/shared/LibA/steamapps/common/Fixture".into(),
+        size_on_disk: 4096,
+        last_updated: Some(10),
+        last_update_bytes: None,
+        last_played: None,
+        playtime_minutes: None,
+        state: model::InstallState::Installed,
+    };
+    let selection = Selection::selected(lib_a, lib_b).unwrap();
+    let now = std::time::Instant::now();
+    let cap = ReviewedSpace { bytes: SAME_MOUNT_MARGIN, valid_until: now + SPACE_REVIEW_TTL };
+    let review = StartMoveReview {
+        visit,
+        inventory: 12,
+        opened_frame: visit.frame,
+        copy: ReviewedCopy::new(&game),
+        destination: PathBuf::from("/fixture/shared/LibB"),
+        selection,
+        same_mount: true,
+        space: SpaceProbe::Ready(Ok(cap)),
+        shader_cache: ShaderProbe::default(),
+        confirming: Some(cap),
+        presented_space_action: None,
+        presented_layout: None,
+    };
+    let next_visit = Visit { frame: visit.frame + 1, ..visit };
+    assert!(review.follows_inventory(next_visit, &game, 12));
+    // File count / size report changed after cancel:
+    let resized = model::InstalledGame { size_on_disk: 8192, ..game.clone() };
+    assert!(!review.follows_inventory(next_visit, &resized, 12));
+    // Inventory revision bumped after cancel rescan:
+    assert!(!review.follows_inventory(next_visit, &game, 13));
+    // Phase advanced during stop confirmation:
+    assert!(!stop_confirmed(true, false, 11, 10, MovePhase::Copying, MovePhase::CopiedSourceRetained));
+    assert!(!stop_confirmed(true, false, 11, 10, MovePhase::CopiedSourceRetained, MovePhase::CancelledSourceRetained));
 }
