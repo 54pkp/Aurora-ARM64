@@ -126,6 +126,10 @@ pub fn odin_gyro_status() -> Option<OdinGyroStatus> {
     None
 }
 
+// Both a single game observation and its relative integration interval are
+// bounded by host readiness. This is not a hardware IMU clock.
+pub(super) const HOST_REPORT_WINDOW: std::time::Duration = std::time::Duration::from_millis(20);
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) mod evidence {
     use super::{
@@ -137,8 +141,7 @@ pub(super) mod evidence {
     use std::time::Duration;
     use std::time::Instant;
 
-    // The host bounds report readiness; it is not an IMU clock.
-    const HOST_REPORT_WINDOW: Duration = Duration::from_millis(20);
+    use super::HOST_REPORT_WINDOW;
 
     /// The same accepted Deck input packet's raw game data. These axes are
     /// the target report's right-stick values, not a calibrated game-side
@@ -1846,6 +1849,72 @@ mod tests {
         bytes[52..54].copy_from_slice(&right[0].to_le_bytes());
         bytes[54..56].copy_from_slice(&right[1].to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn m25n_odin_changed_sample_gap_uses_readiness_not_consumer_spacing() {
+        use super::evidence::HostEvents;
+        use crate::pads::gyro::{AimStream, MotionClock, TimedRate};
+        use crate::vpad::RelativeMotion;
+
+        for gap in [19_u64, 20, 21] {
+            for sign in [-1_i16, 1] {
+                let start = Instant::now();
+                let mut reports = Reports::default();
+                let mut events = HostEvents::default();
+                let config = held_mouse();
+                let mut aim = AimStream::default();
+                aim.configure(42, Some(config), Default::default());
+                reports.drain(&mut Feed::one(frame(10, [1; 3])), start).unwrap();
+
+                // +X is -roll in the default handheld landscape orientation.
+                // The 3ms changed report is consumed at 10ms; identical 12ms
+                // and 18ms packets only refresh the physical button state.
+                let end = 3 + gap;
+                let schedule = [
+                    (1, 1, 800, true), (2, 2, 1200, true), (3, 10, 1600, true),
+                    (12, 12, 1600, true), (18, 18, 1600, true),
+                    (end, end, 1638, true), (end + 10, end + 10, 1650, true),
+                    (end + 11, end + 11, 1640, false),
+                    (end + 12, end + 12, 1630, true),
+                    (end + 13, end + 13, 1640, true),
+                    (end + 23, end + 23, 1650, true),
+                    (end + 33, end + 33, 24, true), // 1.465 deg/s: inside the deadzone
+                    (end + 43, end + 43, 25, true), // 1.526 deg/s: keep the sub-count
+                ];
+                let mut had_motion = false;
+                let mut counts = Vec::new();
+                for (i, (ready_ms, read_ms, roll, held)) in schedule.into_iter().enumerate() {
+                    let ready = start + Duration::from_millis(ready_ms);
+                    let now = start + Duration::from_millis(read_ms);
+                    let packet = mouse_frame(11 + i as u32, [0, 0, -sign * roll], held);
+                    reports.drain_game(&mut Feed::one(packet), ready, config).unwrap();
+                    assert!(events.observe_game(&mut reports, 7, ready, 1 + ready_ms * 1_000_000, now, None));
+                    let trigger = reports.game_trigger.take().unwrap();
+                    let sample = events.take(7, now);
+                    if i == 3 || i == 4 {
+                        assert!(sample.is_none(), "forwarded controls are not fresh angular samples");
+                    }
+                    let admitted = aim.admit_scoped_live(true, had_motion, sample.is_some(), trigger);
+                    had_motion |= sample.is_some();
+                    let delta = if admitted {
+                        aim.relative_batch(sample.into_iter().map(|p| TimedRate {
+                            clock: MotionClock::OdinHost(p.generation),
+                            ns: p.host_event_ns,
+                            degrees_per_second: p.degrees_per_second,
+                        }), trigger)
+                    } else {
+                        RelativeMotion::default()
+                    };
+                    assert_eq!(delta.dy, 0);
+                    counts.push(delta.dx);
+                }
+                let d = i32::from(sign);
+                let first = if gap < 20 { 2 * d } else { 0 };
+                assert_eq!(counts, [0, 0, 0, 0, 0, first, d, 0, 0, 0, d, 0, 0],
+                    "gap={gap}ms sign={sign}");
+            }
+        }
     }
 
     #[test]
