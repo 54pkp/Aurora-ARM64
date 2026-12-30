@@ -996,6 +996,7 @@ fn w52_ambient_session_gate_has_distinct_localized_disabled_reasons() {
 #[test]
 fn w52_ambient_localized_reasons_wrap_in_native_toggle_without_overlap() {
     let ctx=egui::Context::default();
+    let mut textures=crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let mut frame=ctx.run_ui(egui::RawInput{
         screen_rect:Some(Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0))),
@@ -1022,7 +1023,7 @@ fn w52_ambient_localized_reasons_wrap_in_native_toggle_without_overlap() {
             }
         }
     });
-    frame.textures_delta.clear();
+    textures.finish(&mut frame);
 }
 
 pub(super) fn settings_brightness_row(bp: &BigPicture, ctx: &egui::Context, demo: bool) -> Row {
@@ -1132,6 +1133,7 @@ fn w52_handheld_brightness_settings_input_retires_observation_and_visit() {
 fn w52_handheld_brightness_painted_settings_track_uses_qam_percent_at_scale() {
     use super::dropdowns::{paint_settings_wide_slider, settings_wide_slider_pick};
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let slider = WideSlider { kind: WideSliderKind::Brightness,
         steps: display_ergonomics::BACKLIGHT_TRACK_POINTS, enabled: true };
@@ -1147,7 +1149,7 @@ fn w52_handheld_brightness_painted_settings_track_uses_qam_percent_at_scale() {
             field = paint_settings_wide_slider(ui.painter(), card, slider, fraction,
                 "Brightness", "43%", "", false, scale, true);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let travel = primitives::compute_sp_slider_geometry(field, fraction, scale).track;
         let x = |fraction| travel.left() + travel.width() * fraction;
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(c)
@@ -2681,6 +2683,7 @@ mod resolution_contract_tests {
     fn m27u_localized_output_note_fits_launcher_layout_scales() {
         use super::super::dropdowns::{settings_dropdown_layout,settings_dropdown_preferred_width};
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opt| opt.max_passes=1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let mut measurements=Vec::new();
@@ -2701,7 +2704,7 @@ mod resolution_contract_tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert_eq!(measurements.len(),i18n::Lang::ALL.len()*6*2);
         for (lang,width,scale,room,ink,elided) in measurements {
             assert!(room>0.0 && ink<=room+1.0 && !elided,
@@ -2915,9 +2918,10 @@ mod w09_st04_scale_tests {
             (ACCESSIBILITY, ScaleFocusOwner::Text, ScaleEdit::Text { expected: 125, next: 130 }),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let draft = sc_scale_01_seed_preview(&ctx, section, owner, edit);
             let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             // Frame continuity alone cannot prove this is the original visit.
             assert_eq!(scale_preview(&ctx, section), Some(draft));
             assert!(refresh_scale_preview(&ctx, section, 8, true).is_none());
@@ -2976,6 +2980,7 @@ mod w09_st04_scale_tests {
     #[test]
     fn w52_display_first_left_preserves_auto_to_manual_draft_before_column_routing() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         let mut bp = BigPicture::default();
         bp.settings.section = DISPLAY;
@@ -3015,7 +3020,7 @@ mod w09_st04_scale_tests {
                 assert!(!scale_preview_in_body(&bp), "explicit Back overrides the direction source");
                 assert!(refresh_scale_preview(&ctx, DISPLAY, 7, scale_preview_in_body(&bp)).is_none());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -5409,6 +5414,7 @@ fn w52_accessibility_retired_scale_returns_only_same_visit_and_actual_owner() {
 #[test]
 fn w52_accessibility_actual_preview_retirement_is_visit_scoped_and_preserves_text() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let saved = ViewScalePreference::Manual(1.42);
     let auto = saved.request_auto(true).unwrap();
     let key = scale_preview_id(&ctx);
@@ -5443,7 +5449,7 @@ fn w52_accessibility_actual_preview_retirement_is_visit_scoped_and_preserves_tex
             assert!(ctx.data(|d| d.get_temp::<RetiredAccessibilityScaleFocus>(retirement)).is_none());
             assert!(take_scale_preview(ctx, ACCESSIBILITY, 12, p).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
     assert_eq!(auto.request_auto(false), Some(saved));
     assert_eq!(text, 135);
@@ -6337,6 +6343,7 @@ mod w52_filter_output_feedback_tests {
     #[test]
     fn w52_filter_output_reasons_fit_native_dropdown_note_at_each_scale() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut frame = ctx.run_ui(egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(2400.0, 1200.0))),
@@ -6363,7 +6370,7 @@ mod w52_filter_output_feedback_tests {
                 }
             }
         });
-        frame.textures_delta.clear();
+        textures.finish(&mut frame);
     }
 }
 

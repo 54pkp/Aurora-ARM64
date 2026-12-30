@@ -56,20 +56,23 @@ pub(crate) fn critical_countdown_rect(ctx: &egui::Context) -> Option<egui::Rect>
 #[test]
 fn w12_critical_battery_reserves_only_its_rendered_surface() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let id = egui::Id::unique("critical-battery-sleep-banner");
     let mut rectangle = None;
     for _ in 0..2 {
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::Area::new(id).order(egui::Order::Foreground).fade_in(false)
                 .fixed_pos(egui::pos2(60.0, 160.0)).show(ui.ctx(), |ui| {
                     ui.allocate_space(egui::vec2(240.0, 52.0));
                 });
             rectangle = critical_countdown_rect(ui.ctx());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
     assert_eq!(rectangle.unwrap().size(), egui::vec2(240.0, 52.0));
     for _ in 0..2 {
-        ctx.run_ui(egui::RawInput::default(), |ui| rectangle = critical_countdown_rect(ui.ctx())).textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| rectangle = critical_countdown_rect(ui.ctx()));
+        textures.finish(&mut out);
     }
     assert!(rectangle.is_none());
 }

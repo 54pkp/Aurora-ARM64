@@ -3508,6 +3508,7 @@ mod w28_bluetooth_list_tests {
     #[test]
     fn w38_bluetooth_refresh_keeps_right_pane_focus_at_supported_scales() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.open_settings_at(BLUETOOTH, 0.0);
         let ids = |state, scan| {
@@ -3553,7 +3554,7 @@ mod w28_bluetooth_list_tests {
                     assert_eq!(bp.focus.focused().map(|(actual, _)| actual), Some(rect));
                     activated |= hit.activated;
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 // Exercise the host registration, never the Bluetooth effect.
                 assert_eq!(activated, expect_activation, "refresh A receipt at scale {scale}");
             }
@@ -4037,6 +4038,7 @@ mod w34_bt_row_ticket_tests {
 
         for press_on_refresh in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.open_settings_at(BLUETOOTH, 0.0);
             bp.focus.current = Some(old.id());
@@ -4048,7 +4050,7 @@ mod w34_bt_row_ticket_tests {
                     publish_bluetooth_discovery_rows(&mut bp, ui.ctx(),
                         w52_focus_visit(snapshot, scope), false, Some(snapshot), now);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (bp.focus.current, bp.focus.controller_press_on(new.id()))
             };
             assert_eq!(submit(&initial, at, false).0, Some(old.id()));
@@ -4143,7 +4145,13 @@ mod w34_bt_row_ticket_tests {
         BtPresentedVisit { scope, rows }
     }
 
-    fn w52_publish_focus(ctx: &egui::Context, bp: &mut BigPicture, visit: BtPresentedVisit, press: bool) {
+    fn w52_publish_focus(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        bp: &mut BigPicture,
+        visit: BtPresentedVisit,
+        press: bool,
+    ) {
         let mut first = Some(visit);
         let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             if let Some(visit) = first.take() {
@@ -4151,7 +4159,7 @@ mod w34_bt_row_ticket_tests {
                 publish_bluetooth_rows(bp, ui.ctx(), visit, false);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -4162,6 +4170,7 @@ mod w34_bt_row_ticket_tests {
             (true, false, false), (true, true, false), (false, true, false), (true, false, true),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.open_settings_at(BLUETOOTH, 0.0);
             let scope = RadioSettingsVisit { page_epoch: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
@@ -4169,7 +4178,7 @@ mod w34_bt_row_ticket_tests {
             let previous = w52_focus_snapshot(at, false, false);
             let old = BtRowTicket::capture(&previous, &previous.devices[0].mac, at).unwrap();
             restore_modal_origin(&mut bp, old.id());
-            w52_publish_focus(&ctx, &mut bp, w52_focus_visit(&previous, scope), false);
+            w52_publish_focus(&ctx, &mut textures, &mut bp, w52_focus_visit(&previous, scope), false);
             let mut fresh = w52_focus_snapshot(later, paired, connected);
             fresh.devices.reverse(); // Same names and a displaced index do not decide focus.
             let [saved, available] = bt_grouped_devices(&fresh.devices, true);
@@ -4179,7 +4188,7 @@ mod w34_bt_row_ticket_tests {
             let other = BtRowTicket::capture(&fresh, &available[0].mac, later).unwrap();
             assert_ne!(old.id(), next.id());
             assert_ne!(next.id(), other.id());
-            w52_publish_focus(&ctx, &mut bp, w52_focus_visit(&fresh, scope), stale_press);
+            w52_publish_focus(&ctx, &mut textures, &mut bp, w52_focus_visit(&fresh, scope), stale_press);
             assert_eq!(bp.focus.current, Some(next.id()));
             assert_eq!(bp.settings.last_focus, Some(next.id()));
             assert!(!bp.focus.take_press(), "the old A cannot activate the new button");
@@ -4191,6 +4200,7 @@ mod w34_bt_row_ticket_tests {
     fn m26o_bluetooth_same_name_arrival_reorder_disconnect_and_disappearance() {
         let at = Instant::now();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.open_settings_at(BLUETOOTH, 0.0);
         let scope = RadioSettingsVisit { page_epoch: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
@@ -4199,7 +4209,7 @@ mod w34_bt_row_ticket_tests {
         let mac = initial.devices[0].mac.clone();
         let old = BtRowTicket::capture(&initial, &mac, at).unwrap();
         restore_modal_origin(&mut bp, old.id());
-        w52_publish_focus(&ctx, &mut bp, w52_focus_visit(&initial, scope), false);
+        w52_publish_focus(&ctx, &mut textures, &mut bp, w52_focus_visit(&initial, scope), false);
 
         let mut prior = old;
         for (tick, connected, pressed, present) in [
@@ -4222,7 +4232,7 @@ mod w34_bt_row_ticket_tests {
             let first = BtRowTicket::capture(&next, &next.devices[0].mac, observed).unwrap();
             assert_eq!(visit.rows[0].id(), first.id(), "same-name arrival changes the old index");
             let fresh = BtRowTicket::capture(&next, &mac, observed);
-            w52_publish_focus(&ctx, &mut bp, visit, pressed);
+            w52_publish_focus(&ctx, &mut textures, &mut bp, visit, pressed);
             let focus = fresh.as_ref().map_or_else(bt_forget_refresh_origin, BtRowTicket::id);
             assert_eq!(bp.focus.current, Some(focus));
             assert_eq!(bp.settings.last_focus, Some(focus));
@@ -4239,6 +4249,7 @@ mod w34_bt_row_ticket_tests {
         let later = at + Duration::from_millis(1);
         for case in ["same", "different_owner", "new_visit", "duplicate", "disappeared"] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.open_settings_at(BLUETOOTH, 0.0);
             let scope = RadioSettingsVisit { page_epoch: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
@@ -4246,7 +4257,7 @@ mod w34_bt_row_ticket_tests {
             let previous = w52_focus_snapshot(at, true, false);
             let old = BtRowTicket::capture(&previous, &previous.devices[0].mac, at).unwrap();
             restore_modal_origin(&mut bp, old.id());
-            w52_publish_focus(&ctx, &mut bp, w52_focus_visit(&previous, scope), false);
+            w52_publish_focus(&ctx, &mut textures, &mut bp, w52_focus_visit(&previous, scope), false);
             bp.settings.rows_paused = Some(old.id());
             {
                 let scroll = bp.scroller("rows");
@@ -4266,7 +4277,7 @@ mod w34_bt_row_ticket_tests {
                 _ => {}
             }
             let next = BtRowTicket::capture(&fresh, &old.target.mac, later);
-            w52_publish_focus(&ctx, &mut bp, w52_focus_visit(&fresh, next_scope), false);
+            w52_publish_focus(&ctx, &mut textures, &mut bp, w52_focus_visit(&fresh, next_scope), false);
             if case == "same" {
                 let next = next.unwrap().id();
                 assert_eq!(bp.focus.current, Some(next));
@@ -4519,6 +4530,7 @@ mod w34_bt_row_ticket_tests {
     #[test]
     fn w52_bt_visit_back_or_replacement_retires_presentation_and_reservation_retries_only_fresh() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let at = Instant::now();
         let scope = RadioSettingsVisit { page_epoch: 4, viewport: egui::ViewportId::ROOT,
             owner: Some(7), login_epoch: 2, online: true };
@@ -4527,36 +4539,39 @@ mod w34_bt_row_ticket_tests {
         let original_ticket = BtRowTicket::capture(&original, mac, at).unwrap();
         let mut lease = 0;
         let mut attempt = None;
-        ctx.run_ui(egui::RawInput::default(), |_| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
             lease = observe_bt_device_visit_scope(&ctx, scope, true).unwrap();
             attempt = reserve_bt_device_attempt(&ctx, scope, lease, &original_ticket);
             assert!(attempt.is_some());
             assert!(reserve_bt_device_attempt(&ctx, scope, lease, &original_ticket).is_none());
             assert!(observe_bt_device_visit_scope(&ctx, scope, false).is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         let attempt = attempt.unwrap();
         attempt.accepted(attempt.operation, BtRowAction::Connect);
         let mut returned = 0;
-        ctx.run_ui(egui::RawInput::default(), |_| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
             returned = observe_bt_device_visit_scope(&ctx, scope, true).unwrap();
             assert_ne!(returned, lease);
             assert!(attempt.matching_display(scope, returned, at, BT_FORGET_TTL, &original_ticket).is_none());
             assert!(reserve_bt_device_attempt(&ctx, scope, lease, &original_ticket).is_none());
             assert!(reserve_bt_device_attempt(&ctx, scope, returned, &original_ticket).is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         let finished = at + Duration::from_millis(1);
         attempt.finish(attempt.operation, finished, BtDeviceOutcome::TimedOut);
         let later = finished + Duration::from_millis(1);
         let synthetic = sample(later);
         let fresh = BtRowTicket::capture(&synthetic, mac, later).unwrap();
-        ctx.run_ui(egui::RawInput::default(), |_| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
             assert_eq!(observe_bt_device_visit_scope(&ctx, scope, true), Some(returned));
             assert!(attempt.terminal_notice(scope, returned, later, BT_FORGET_TTL, &fresh).is_none());
             assert!(reserve_bt_device_attempt(&ctx, scope, returned, &original_ticket).is_none());
             let retry = reserve_bt_device_attempt(&ctx, scope, returned, &fresh).unwrap();
             assert_ne!(retry.operation, attempt.operation);
             assert!(reserve_bt_device_attempt(&ctx, scope, returned, &fresh).is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         let mut bp = BigPicture::default();
         bp.open_settings_at(BLUETOOTH, 0.0);
@@ -4655,6 +4670,7 @@ mod w34_bt_row_ticket_tests {
     #[test]
     fn w35_bluetooth_overview_paints_late_probe_in_the_receiving_frame() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.open_settings_at(BLUETOOTH, 0.0);
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
@@ -4684,7 +4700,7 @@ mod w34_bt_row_ticket_tests {
                 assert!(show_bluetooth_overview(&mut bp, ui, screen, 20.0, 1.0, frame_at));
             },
         );
-        output.textures_delta.clear();
+        textures.finish(&mut output);
 
         fn paints_count(shape: &egui::Shape) -> bool {
             match shape {
@@ -5819,23 +5835,24 @@ mod w25_bt_forget_tests {
         let refresh = bt_forget_refresh_origin();
         for case in ["same", "gone", "duplicate", "replacement", "login", "direction", "press", "gap"] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             restore_modal_origin(&mut bp, original.id());
-            let paint = |bp: &mut BigPicture, visit: BtPresentedVisit, waiting, dir, press| {
+            let paint = |bp: &mut BigPicture, textures: &mut crate::test_textures::FrameTextures, visit: BtPresentedVisit, waiting, dir, press| {
                 let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                     bp.focus.begin(ui, dir, press);
                     publish_bluetooth_rows(bp, &ctx, visit.clone(), waiting);
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
             };
-            paint(&mut bp, BtPresentedVisit { scope, rows: vec![original.clone()] }, false, None, false);
+            paint(&mut bp, &mut textures, BtPresentedVisit { scope, rows: vec![original.clone()] }, false, None, false);
             let empty = BtPresentedVisit { scope, rows: vec![] };
-            paint(&mut bp, empty.clone(), true, None, false);
+            paint(&mut bp, &mut textures, empty.clone(), true, None, false);
             assert_eq!(bp.focus.current, Some(refresh));
-            paint(&mut bp, empty, true, (case == "direction").then_some(Dir::Down), false);
+            paint(&mut bp, &mut textures, empty, true, (case == "direction").then_some(Dir::Down), false);
             if case == "gap" {
                 let mut output = ctx.run_ui(Default::default(), |_| {});
-                output.textures_delta.clear();
+                textures.finish(&mut output);
             }
             let mut result = BtPresentedVisit { scope, rows: vec![refreshed.clone()] };
             match case {
@@ -5849,13 +5866,13 @@ mod w25_bt_forget_tests {
                 "login" => result.scope.login_epoch += 1,
                 _ => {}
             }
-            paint(&mut bp, result, false, None, case == "press");
+            paint(&mut bp, &mut textures, result, false, None, case == "press");
             let expected = if case == "same" { refreshed.id() } else { refresh };
             assert_eq!(bp.focus.current, Some(expected), "{case}");
             assert_eq!(bp.settings.last_focus, Some(expected), "{case}");
             assert!(!bp.focus.controller_press_on(refreshed.id()), "{case}");
             // A later publication must not resurrect a discarded return.
-            paint(&mut bp, BtPresentedVisit { scope, rows: vec![refreshed.clone()] }, false, None, false);
+            paint(&mut bp, &mut textures, BtPresentedVisit { scope, rows: vec![refreshed.clone()] }, false, None, false);
             assert_eq!(bp.focus.current, Some(expected), "{case}");
         }
     }
@@ -5884,19 +5901,20 @@ mod w25_bt_forget_tests {
                      "controller", "login", "direction", "press", "unfocused", "gap",
                      "pointer_down", "pointer_gone"] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             restore_modal_origin(&mut bp, original.id());
-            let paint = |bp: &mut BigPicture, visit: BtPresentedVisit, dir, press, focused, events| {
+            let paint = |bp: &mut BigPicture, textures: &mut crate::test_textures::FrameTextures, visit: BtPresentedVisit, dir, press, focused, events| {
                 let mut output = ctx.run_ui(egui::RawInput { focused, events, ..Default::default() }, |ui| {
                     bp.focus.begin(ui, dir, press);
                     publish_bluetooth_rows(bp, &ctx, visit.clone(), false);
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
             };
-            paint(&mut bp, BtPresentedVisit { scope, rows: vec![original.clone()] }, None, false, true, vec![]);
+            paint(&mut bp, &mut textures, BtPresentedVisit { scope, rows: vec![original.clone()] }, None, false, true, vec![]);
             if case == "gap" {
                 let mut output = ctx.run_ui(Default::default(), |_| {});
-                output.textures_delta.clear();
+                textures.finish(&mut output);
             }
 
             let mut result = BtPresentedVisit { scope, rows: vec![BtPresentedRow::Device(neighbor.clone())] };
@@ -5926,7 +5944,7 @@ mod w25_bt_forget_tests {
                 "pointer_gone" => vec![egui::Event::PointerGone],
                 _ => vec![],
             };
-            paint(&mut bp, result, (case == "direction").then_some(Dir::Down),
+            paint(&mut bp, &mut textures, result, (case == "direction").then_some(Dir::Down),
                   case == "press", case != "unfocused", events);
             let expected = if case == "same" { new.id() } else { bt_forget_refresh_origin() };
             assert_eq!(bp.focus.current, Some(expected), "{case}");
@@ -5955,14 +5973,15 @@ mod w25_bt_forget_tests {
             for case in ["same", "gone", "duplicate", "replacement", "new_controller",
                          "no_pair", "old_sample", "other_login", "navigation", "press"] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut bp = BigPicture::default();
                 restore_modal_origin(&mut bp, old.id());
-                let paint = |bp: &mut BigPicture, visit: BtPresentedVisit, pending, dir, press| {
+                let mut paint = |bp: &mut BigPicture, visit: BtPresentedVisit, pending, dir, press| {
                     let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                         bp.focus.begin(ui, dir, press);
                         publish_bluetooth_rows(bp, &ctx, visit.clone(), pending);
                     });
-                    output.textures_delta.clear();
+                    textures.finish(&mut output);
                 };
                 paint(&mut bp, BtPresentedVisit { scope, rows: vec![BtPresentedRow::Forget(old.clone())] },
                     false, None, false);
@@ -6043,6 +6062,7 @@ mod w25_bt_forget_tests {
         // default Heavy and Balanced faces, no system font scan or user data.
         for bundled in 0..=2 {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             if bundled != 0 {
                 let mut fonts = egui::FontDefinitions::default();
                 let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -6092,7 +6112,7 @@ mod w25_bt_forget_tests {
                         assert!(!r.address.elided && r.address.size().x <= r.address_box.width());
                         saw_wrapped |= r.title.rows.len() > 1;
                     });
-                    frame.textures_delta.clear();
+                    textures.finish(&mut frame);
                 }
             }
             assert!(saw_wrapped);
@@ -6139,6 +6159,7 @@ mod w25_bt_forget_tests {
         let mac = "AA:BB:CC:DD:EE:FF";
         for case in ["missing", "expired", "same_name_replacement", "new_page", "new_login"] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.open_settings_at(BLUETOOTH, 0.0);
             let scope = RadioSettingsVisit {
@@ -6175,7 +6196,7 @@ mod w25_bt_forget_tests {
                 review.retire(&mut bp, current);
                 assert!(!bp.focus.take_press(), "{case}: must consume the stale review press");
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let owned = !matches!(case, "new_page" | "new_login");
             let expected = if owned { bt_forget_refresh_origin() } else { focus };
             assert_eq!(bp.focus.current, Some(expected), "{case}");
@@ -10800,6 +10821,7 @@ fn w52_m24c_network_return_reveals_reflowed_root_entry_without_reopening() {
     let mut bp = BigPicture::default();
     let entry = network_details::entry_id();
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 640.0));
     bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
     bp.open(Page::Settings,1.0);
@@ -10830,7 +10852,7 @@ fn w52_m24c_network_return_reveals_reflowed_root_entry_without_reopening() {
         scroll.clamp(520.0, 180.0);
         assert!(scroll.target <= top && scroll.target + 180.0 >= bottom);
     });
-    output.textures_delta.clear();
+    textures.finish(&mut output);
 }
 
 #[test]
@@ -11888,6 +11910,7 @@ mod wave8_settings_tests {
     #[test]
     fn w50_wifi_release_reads_actual_viewport_inventory_without_context_reentry() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let ap=net_diag::WifiNetwork {
             ssid:"synthetic".into(),bssid:"02:00:00:00:00:AA".into(),
             security:net_diag::WifiSecurity::Wpa2,signal:None,band:Default::default(),
@@ -11907,7 +11930,7 @@ mod wave8_settings_tests {
             }],..Default::default()
         };
         // Non-release input retains the old controller/non-pointer behavior.
-        ctx.run_ui(input(true),|ui|{
+        let mut out=ctx.run_ui(input(true),|ui|{
             let ctx=ui.ctx();
             assert!(!ctx.input(|i|i.pointer.primary_released()));
             assert!(wifi_pointer_target(ctx,id,&origin));
@@ -11918,8 +11941,9 @@ mod wave8_settings_tests {
                 pressed_frame:Some(frame), action_frame: frame, actions: WifiVisitActions::default(),
                 prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default()};
             ctx.data_mut(|d|d.insert_temp(key,snapshot));
-        }).textures_delta.clear();
-        ctx.run_ui(input(false),|ui|{
+        });
+        textures.finish(&mut out);
+        let mut out=ctx.run_ui(input(false),|ui|{
             let ctx=ui.ctx();
             assert!(ctx.input(|i|i.pointer.primary_released()));
             // Invoke the real release path; the synthetic inventory contains
@@ -11940,10 +11964,12 @@ mod wave8_settings_tests {
             assert!(!wifi_pointer_target(ctx,id,&origin));
             ctx.data_mut(|d|d.remove::<WifiVisitInventory>(key));
             assert!(!wifi_pointer_target(ctx,id,&origin));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(),|ui|{
+        });
+        textures.finish(&mut out);
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
             assert!(wifi_pointer_target(ui.ctx(),id,&origin));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -11965,6 +11991,7 @@ mod wave8_settings_tests {
             (wifi_row(&wifi_saved_forget_key(12, &profiles[12].uuid)), WifiOrigin::forget(&profiles[12].uuid, &profiles)),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let clip = Rect::from_min_size(pos2(0.,0.), vec2(200.,120.));
             let row = Rect::from_min_size(pos2(0.,640.), vec2(200.,40.));
             let mut focus = Focus::default();
@@ -11981,7 +12008,7 @@ mod wave8_settings_tests {
                 scroller.reveal(row.top(), row.bottom(), clip.height(), 0.);
                 scroller.clamp(680., clip.height());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(actions, 0);
             let visible = row.translate(vec2(0., -scroller.target));
             assert!(clip.contains_rect(visible));
@@ -11995,7 +12022,7 @@ mod wave8_settings_tests {
                     actions += 1; // Synthetic counter; never invoke any network backend.
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(actions, 1);
         }
     }
@@ -12108,6 +12135,7 @@ mod wave8_settings_tests {
     fn physical_a_reaches_the_selected_osk_key_once() {
         use crate::bigpicture::osk::{OskInput, OskState, OverlayAction, draw_overlay};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 600.));
         let mut state = OskState::default();
         state.nav_sounds = false;
@@ -12147,7 +12175,7 @@ mod wave8_settings_tests {
                     assert!(screen.intersect(ui.clip_rect()).contains_rect(bounds));
                 }
             });
-            run.textures_delta.clear();
+            textures.finish(&mut run);
             assert_eq!(actions.len(), accumulated);
         }
         assert_eq!(actions, [OverlayAction::Char('a')]);
@@ -12156,6 +12184,7 @@ mod wave8_settings_tests {
     #[test]
     fn w52_bt_pair_progress_geometry_has_one_cancel_and_no_credential_at_150_percent() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = BigPicture::default();
         let mut state = BtPairReviewInput::default();
         let mut armed = true;
@@ -12173,13 +12202,14 @@ mod wave8_settings_tests {
                     frame == 0, Some(g)), expected);
                 assert!(!armed);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
     #[test]
     fn w52_bt_pair_review_preserves_code_and_footer_at_compact_scale() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for (width, height) in [(180.0, 156.0), (320.0, 300.0), (640.0, 360.0)] {
             for s in [1.0, 1.25, 1.42, 1.5] {
                 for text_scale in [1.0, 1.5] {
@@ -12239,7 +12269,7 @@ mod wave8_settings_tests {
                             }
                         }
                     });
-                    output.textures_delta.clear();
+                    textures.finish(&mut output);
                 }
             }
         }
@@ -12248,6 +12278,7 @@ mod wave8_settings_tests {
     #[test]
     fn w52_bt_pair_review_fences_old_layout_input_through_the_whole_frame() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let session = bluez_manager::BtPairSession::new("02:00:00:00:00:02".into(), "fixture".into());
         let _reply = session.request(bluez_manager::BtPairPromptKind::AuthorizeJustWorks).unwrap();
         let mut bp = BigPicture::default();
@@ -12262,7 +12293,7 @@ mod wave8_settings_tests {
                 assert_eq!(bt_pair_review_frame(&mut bp, &ctx, &mut modal, Some(geometry)), expected);
                 assert_eq!(pair_choice(expected, false, true, true), (!expected).then_some(bluez_manager::BtPairDecision::Confirm));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -12373,12 +12404,13 @@ mod wave8_settings_tests {
         assert_eq!(bp.focus.current, Some(origin));
         assert_eq!(bp.settings.rows_paused, Some(origin));
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let mut output=ctx.run_ui(egui::RawInput {focused:true,..Default::default()},|ui| {
             bp.focus.begin(ui,None,false);
             assert!(restore_closed_bt_pair(&mut bp,&ctx,&session,scope,true,at));
             bp.settings.cancel_bt_pair();
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(bp.settings.bt_pair_modal.is_none());
         assert!(bp.settings.bt_pair_origin.is_none());
     }
@@ -12411,6 +12443,7 @@ mod wave8_settings_tests {
         for case in ["same", "gone", "duplicate", "replaced", "controller", "stale", "other_scope", "moved",
             "retired_before_close", "retired_after_parking", "explicit_back", "explicit_back_retired"] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.open_settings_at(BLUETOOTH, 0.0);
             let scope = RadioSettingsVisit { page_epoch: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
@@ -12441,7 +12474,7 @@ mod wave8_settings_tests {
                     case != "moved");
                 if matches!(case,"explicit_back" | "explicit_back_retired") { bp.settings.cancel_bt_pair(); }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let publication_key = Id::unique(("bp-bt-presented-root", scope.viewport));
             let publication = ctx.data(|d| d.get_temp::<BtPublication>(publication_key));
             if case == "moved" {
@@ -12470,7 +12503,7 @@ mod wave8_settings_tests {
                 bp.focus.begin(ui, None, false);
                 publish_bluetooth_rows(&mut bp, &ctx, BtPresentedVisit { scope, rows: vec![] }, true);
             });
-            waiting.textures_delta.clear();
+            textures.finish(&mut waiting);
             if matches!(case,"retired_after_parking" | "explicit_back_retired") {
                 session.retire_target();
             }
@@ -12497,7 +12530,7 @@ mod wave8_settings_tests {
                 bp.focus.begin(ui, None, false);
                 publish_bluetooth_rows(&mut bp, &ctx, visit.clone(), false);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let expected = if matches!(case,"same" | "explicit_back") { next.id() } else { bt_forget_refresh_origin() };
             assert_eq!(bp.focus.current, Some(expected), "{case}");
             assert!(!bp.focus.controller_press_on(next.id()), "{case}");
