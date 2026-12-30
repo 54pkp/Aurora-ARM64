@@ -283,7 +283,18 @@ pub(crate) fn show_catalog(
     selected: Option<usize>, unit: f32, scale: f32, title: &str,
     submenu: Option<usize>, cancel: Option<usize>,
 ) -> SpDropdownOutcome {
-    show_catalog_impl(ui, focus, screen, id, menu, options, selected, unit, scale, title, submenu, cancel, false, false)
+    show_catalog_impl(ui, focus, screen, id, menu, options, selected, unit, scale, title, submenu, cancel, false, CompatPickerPass::Normal)
+}
+
+/// A fenced Compatibility repaint may retain only a complete row at the
+/// exact last painted geometry. It never inherits scroll or touch activation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn show_compat_repaint(
+    ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, options: &[&str],
+    selected: Option<usize>, unit: f32, scale: f32, title: &str, retain: Option<usize>,
+) -> SpDropdownOutcome {
+    show_catalog_impl(ui, focus, screen, id, Menu::Proton, options, selected, unit, scale,
+        title, None, None, false, CompatPickerPass::WitnessedRepaint(retain))
 }
 
 /// Only the explicitly routed Settings family uses this appearance. All
@@ -305,7 +316,7 @@ pub(crate) fn show_settings_catalog(
     selected: Option<usize>, css: f32, scale: f32, submenu: Option<usize>, cancel: Option<usize>,
 ) -> SpDropdownOutcome {
     show_catalog_impl(ui, focus, screen, id, Menu::Proton, options, selected, css, scale, "",
-        submenu, cancel, true, false)
+        submenu, cancel, true, CompatPickerPass::Normal)
 }
 
 /// Compatibility tools are identified by their complete displayed label.
@@ -316,14 +327,28 @@ pub(crate) fn show_compatibility_tool_options(
     selected: Option<usize>, css: f32, scale: f32,
 ) -> SpDropdownOutcome {
     show_catalog_impl(ui, focus, screen, id, Menu::Proton, options, selected, css, scale, "",
-        None, None, true, true)
+        None, None, true, CompatPickerPass::RevealClipped)
 }
+/// Distinct native entry points: clipped Settings rows reveal before a new
+/// confirmation; a fenced Properties repaint can retain a witnessed row only.
+#[derive(Clone, Copy)]
+enum CompatPickerPass {
+    Normal,
+    RevealClipped,
+    WitnessedRepaint(Option<usize>),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_catalog_impl(
     ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, menu: Menu, options: &[&str],
     selected: Option<usize>, unit: f32, scale: f32, title: &str,
-    submenu: Option<usize>, cancel: Option<usize>, settings: bool, compatibility_reveal: bool,
+    submenu: Option<usize>, cancel: Option<usize>, settings: bool, pass: CompatPickerPass,
 ) -> SpDropdownOutcome {
+    let compatibility_reveal = matches!(pass, CompatPickerPass::RevealClipped);
+    let compat_repaint = match pass {
+        CompatPickerPass::WitnessedRepaint(candidate) => Some(candidate),
+        _ => None,
+    };
     let state_key = id.with("picker-state");
     let terminal_key = id.with("picker-terminal-frame");
     let frame = ui.ctx().cumulative_frame_nr();
@@ -448,15 +473,6 @@ fn show_catalog_impl(
     let option_snapshot = Id::new((options, selected, submenu, cancel));
     let replaced = state.options.is_some_and(|old| old != option_snapshot);
     let reveal_only = compatibility_reveal && state.reveal && !replaced;
-    let active = if reveal_only { state.active.filter(|&i| i < n) } else { None }
-        .or(existing.filter(|_| !replaced)).or(selected.filter(|&i| i < n)).unwrap_or(0);
-    focus.current = Some(row_id(active));
-    if replaced {
-        state.active = None;
-        state.offset = 0.0;
-        focus.by_pointer = false;
-    }
-    focus.hide_ring();
     let (wheel, position, pressed, down, released, contact, escape) = ui.input(|i| {
         let wheel = if i.pointer.hover_pos().is_some_and(|pt| body.contains(pt)) {
             i.smooth_scroll_delta.y
@@ -477,6 +493,30 @@ fn show_catalog_impl(
         row_heights,
         pixels_per_point: ui.ctx().pixels_per_point(),
     };
+    let retain = compat_repaint.flatten().filter(|&i| {
+        Some(i) == existing && state.active == Some(i)
+            && state.frame.is_some_and(|last| last <= frame && frame - last <= 1)
+            && state.geometry.as_ref() == Some(&geometry)
+            && {
+                let start = rows[..i].iter().map(|row| row.height).sum::<f32>();
+                start + 0.01 >= state.offset
+                    && start + rows[i].height - 0.01 <= state.offset + body.height()
+            }
+    });
+    let reset = (replaced || compat_repaint.is_some()) && retain.is_none();
+    let active = if reveal_only { state.active.filter(|&i| i < n) } else { None }
+        .or(existing.filter(|_| !reset)).or(selected.filter(|&i| i < n)).unwrap_or(0);
+    focus.current = Some(row_id(active));
+    if reset {
+        state.active = None;
+        state.offset = 0.0;
+        focus.by_pointer = false;
+    }
+    focus.hide_ring();
+    if compat_repaint.is_some() {
+        state.reflow_frame = Some(frame);
+        state.drag = None;
+    }
     let (new_frame, reflow, mut retired) = state.observe(frame, geometry, option_snapshot, contact);
     if reveal_only && contact {
         // A new physical edge on the moving row is not a confirmation of
@@ -504,8 +544,10 @@ fn show_catalog_impl(
     } else { usize::MAX }, state.offset));
     let above = rows[..active].iter().map(|row| row.height).sum::<f32>() + top_pad
         + if cancel.is_some_and(|i| active >= i) { cancel_gap } else { 0.0 };
-    let offset = gap5_geometry::scroll(previous, active, above, above + rows[active].height,
-        body.height(), total, if new_frame && !reflow && !retired && !reveal_only { wheel + drag } else { 0.0 });
+    let offset = if retain.is_some() { state.offset } else {
+        gap5_geometry::scroll(previous, active, above, above + rows[active].height,
+            body.height(), total, if new_frame && !reflow && !retired && !reveal_only { wheel + drag } else { 0.0 })
+    };
     state.reveal = false;
     let p = p.with_clip_rect(body);
     let mut y = body.top() - offset + top_pad;

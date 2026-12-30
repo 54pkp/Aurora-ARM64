@@ -3775,6 +3775,10 @@ struct PropertiesDropdownInput {
     primary_press_armed: bool,
     primary_release_frame: Option<u64>,
     blocked_activation_frame: Option<u64>,
+    // A compatibility repaint can retain presentation through a held
+    // contact, never an activation edge or a stale logical option.
+    retained_compat_row: Option<usize>,
+    compat_wait_enter_up: bool,
 }
 
 impl PropertiesDropdownSession {
@@ -4163,9 +4167,29 @@ fn show_properties_adaptive_picker(
     options: &[&str], selected: Option<usize>, scale: f32, title: &str,
     input: &mut PropertiesDropdownInput,
 ) -> SpDropdownOutcome {
+    show_properties_adaptive_picker_impl(ui, focus, view, id, menu, options, selected,
+        scale, title, input, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_properties_adaptive_picker_impl(
+    ui: &Ui, focus: &mut Focus, view: Rect, id: Id, menu: super::gap5_geometry::Menu,
+    options: &[&str], selected: Option<usize>, scale: f32, title: &str,
+    input: &mut PropertiesDropdownInput, compat: Option<(Id, Option<usize>)>,
+) -> SpDropdownOutcome {
     let frame = ui.ctx().cumulative_frame_nr();
     let (down, pressed, released) = properties_dropdown_pointer(ui);
-    let (ready, reset) = input.observe(id, frame, down || released, pressed);
+    let (touch, enter_active) = if compat.is_some() {
+        ui.input(|i| (
+            i.any_touches() || i.events.iter().any(|event| matches!(event, egui::Event::Touch { .. })),
+            i.key_down(egui::Key::Enter) || i.key_released(egui::Key::Enter),
+        ))
+    } else { (false, false) };
+    let gesture = compat.map_or(id, |(gesture, _)| gesture);
+    let (ready, reset) = input.observe(gesture, frame, down || released || touch, pressed);
+    // The physical Enter key can still be held after its original edge
+    // was consumed before this painter. Do not inherit subsequent repeats.
+    input.compat_wait_enter_up = enter_active && (reset || input.compat_wait_enter_up);
     let row_id = |i: usize| id.with(i);
     let cancel = options.len();
     let fallback = row_id(selected.filter(|&i| i < cancel).unwrap_or(0));
@@ -4180,10 +4204,13 @@ fn show_properties_adaptive_picker(
         focus.by_pointer = false;
     }
     let prior = (0..=cancel).find(|&i| focus.current == Some(row_id(i)));
-    let ready = ready && !reset && prior.is_some();
+    let ready = ready && !reset && !input.compat_wait_enter_up && prior.is_some();
+    let retain = compat.and_then(|(_, row)| row).filter(|&i| {
+        !ready && i < cancel && Some(i) == prior && focus.last_dir.is_none() && !focus.moved
+    });
     if !ready {
         input.block_activation(frame);
-        focus.current = Some(fallback);
+        focus.current = Some(retain.map_or(fallback, row_id));
         focus.by_pointer = false;
     }
     let before_paint = focus.current;
@@ -4191,7 +4218,7 @@ fn show_properties_adaptive_picker(
     // feed its A/Enter to Focus::item, even at a directional boundary.
     let navigating = focus.last_dir.is_some() || focus.moved;
     let controller = prior.filter(|&i| {
-        ready && !navigating && !down && !released && focus.controller_press_on(row_id(i))
+        ready && !navigating && !down && !released && !touch && focus.controller_press_on(row_id(i))
     });
     if controller.is_none() {
         focus.take_press();
@@ -4202,10 +4229,17 @@ fn show_properties_adaptive_picker(
 
     let mut rows = options.to_vec();
     rows.push(t!("Cancel"));
-    let outcome = super::gap5_picker::show_with_title(
-        ui, focus, view, id, menu, &rows, selected,
-        super::gap5_picker::adaptive_unit(view, scale), scale, title,
-    );
+    let unit = super::gap5_picker::adaptive_unit(view, scale);
+    let outcome = if compat.is_some() && !ready {
+        super::gap5_picker::show_compat_repaint(
+            ui, focus, view, id, &rows, selected, unit, scale, title, retain,
+        )
+    } else {
+        super::gap5_picker::show_with_title(
+            ui, focus, view, id, menu, &rows, selected, unit, scale, title,
+        )
+    };
+    input.retained_compat_row = retain.filter(|&i| focus.current == Some(row_id(i)));
     let pointer = properties_dropdown_pointer_choice(
         ui.ctx(), input, row_id, &outcome, rows.len(), released,
     );
@@ -4223,7 +4257,8 @@ fn show_properties_adaptive_picker(
             // Rejected clicks (including egui keyboard/widget activation
             // without a matching confirm) must not retarget a later A/Enter.
             input.block_activation(frame);
-            let target = if navigating && ready { before_paint } else { Some(fallback) };
+            let target = if navigating && ready { before_paint }
+                else { Some(input.retained_compat_row.map_or(fallback, row_id)) };
             if focus.current != target {
                 focus.current = target;
                 focus.by_pointer = false;
@@ -10495,11 +10530,54 @@ fn draw_properties_inner(
                     ui.ctx().data(|d| d.get_temp::<(u64, PropertiesDropdownInput)>(compat_input_key))
                 } else { None }.unwrap_or_default();
                 let opened = if input.shown.is_none() { frame } else { opened };
+                // Stable row IDs describe presentation only; the separate
+                // gesture signature includes every asynchronous paint change.
                 let owner = Id::new(("compat-picker", sheet.properties_generation, sheet.owner, sheet.id,
-                    &sheet.path, &sheet.options, &row_labels, &sheet.current, bp.page_since.to_bits(), opened, &select_tool_title));
-                let outcome = show_properties_adaptive_picker(
+                    &sheet.path, &sheet.options, &sheet.current, bp.page_since.to_bits(), opened,
+                    f.app.state.launch_epoch));
+                let clip = orig_view.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+                let dependencies = work.iter().fold(owner.with("compat-work"), |key, item| {
+                    key.with(std::mem::discriminant(item))
+                });
+                let text_scale = super::settings_paint::native_text_scale_pct(ui.ctx());
+                let contrast = ui.ctx().data(|d| d.get_temp::<bool>(
+                    Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+                let gesture = owner.with((dependencies, &row_labels, &select_tool_title, text_scale, contrast, [
+                    clip.min.x.to_bits(), clip.min.y.to_bits(), clip.max.x.to_bits(), clip.max.y.to_bits(),
+                    s.to_bits(), ui.ctx().pixels_per_point().to_bits(),
+                ]));
+                let retain = input.shown.filter(|old| performance_contiguous(old.frame, frame))
+                    .and_then(|old| {
+                        let idx = if old.scope == gesture {
+                            input.retained_compat_row?
+                        } else {
+                            (0..sheet.options.len()).find(|&i| bp.focus.current == Some(owner.with(i)))?
+                        };
+                        let choice = sheet.options.get(idx)?.0.as_deref()?;
+                        if bp.focus.current != Some(owner.with(idx)) || bp.focus.last_dir.is_some()
+                            || bp.focus.moved || sheet.registration(Some(choice)).is_none()
+                            || work.get(idx).is_none_or(|work| work.blocks_choice())
+                        {
+                            return None;
+                        }
+                        if old.scope != gesture {
+                            // The opened registration is not proof of the live
+                            // installation. Compare it before showing retained focus;
+                            // the activation path still rechecks independently.
+                            refresh_steam_compat_display(ui, bp, sheet.owner, id);
+                            let mut fresh = manage::gap5_tool_choices(bp, sheet.owner, id, installed.as_ref(), app, true);
+                            fresh.properties_generation = compat_visit.generation;
+                            if !sheet.selection_still_eligible(&fresh, Some(choice))
+                                || fresh.work(Some(choice), &f.app.state).blocks_choice()
+                            {
+                                return None;
+                            }
+                        }
+                        Some(idx)
+                    });
+                let outcome = show_properties_adaptive_picker_impl(
                     ui, &mut bp.focus, orig_view, owner, super::gap5_geometry::Menu::Proton,
-                    &labels, selected, s, &select_tool_title, &mut input,
+                    &labels, selected, s, &select_tool_title, &mut input, Some((gesture, retain)),
                 );
                 ui.ctx().data_mut(|d| {
                     if outcome == SpDropdownOutcome::Open {
@@ -18680,6 +18758,99 @@ mod tests {
     }
 
     #[test]
+    fn w53_runtime_dropdown_unrelated_dependency_progress_preserves_focus_without_inheriting_input() {
+        use super::super::gap5_geometry::Menu;
+        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        for (scale, rows, updated, title, busy_title) in [
+            (1.42, ["Automatic", "ARM64 Runtime B", "Runtime C"],
+                ["Automatic", "ARM64 Runtime B", "Runtime C - Queued"],
+                "Compatibility tool", "Compatibility tool - Queued"),
+            (1.50, ["自动", "ARM64 运行时 B", "运行时 C"],
+                ["自动", "ARM64 运行时 B", "运行时 C - 排队"],
+                "兼容工具", "兼容工具 - 排队"),
+        ] {
+            let ctx = w09_h6_picker_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut focus = Focus::default();
+            let mut input = PropertiesDropdownInput::default();
+            let id = Id::new("compat-runtime-progress-fixture");
+            let old_screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 300.0));
+            let resized = old_screen.translate(vec2(0.0, 100.0));
+            let prefix = [rows[0], "Runtime 1", "Runtime 2", "Runtime 3", "Runtime 4",
+                "Runtime 5", "Runtime 6", "Runtime 7", "Runtime 8", "Runtime 9"];
+            let b_idx = prefix.len();
+            let rows = prefix.into_iter().chain(rows.into_iter().skip(1)).collect::<Vec<_>>();
+            let updated = prefix.into_iter().chain(updated.into_iter().skip(1)).collect::<Vec<_>>();
+            let fallback = Some(id.with(0_usize));
+            let focus_b = Some(id.with(b_idx));
+            // Only caller-authorized named rows enter the presentation path.
+            // The real picker still independently verifies old and new geometry.
+            let mut draw = |screen: Rect, options: &[&str], title: &str, candidate, dir, press,
+                events: Vec<Event>| {
+                let mut result = SpDropdownOutcome::Open;
+                let mut b_target = None;
+                let mut raw = egui::RawInput { screen_rect: Some(old_screen), focused: true, events, ..Default::default() };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+                textures.finish(&mut ctx.run_ui(raw, |ui| {
+                    let enter = crate::bigpicture::input::keyboard(ui.ctx(), false)
+                        .into_iter().any(|action| matches!(action, Press::A));
+                    focus.begin(ui, dir, press || enter);
+                    let gesture = id.with((options, title, screen.top().to_bits()));
+                    result = show_properties_adaptive_picker_impl(
+                        ui, &mut focus, screen, id, Menu::Proton, options, Some(0), scale,
+                        title, &mut input, Some((gesture, candidate)),
+                    );
+                    b_target = ui.ctx().read_response(id.with(b_idx))
+                        .filter(|row| row.interact_rect.is_positive()).map(|row| row.interact_rect.center());
+                }));
+                (result, focus.current, b_target)
+            };
+            let key = |pressed, repeat| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat,
+                modifiers: Modifiers::NONE };
+            let a = SpDropdownOutcome::Open;
+            assert_eq!(draw(old_screen, &rows, title, None, None, false, vec![]).1, fallback);
+            for i in 1..b_idx {
+                assert_eq!(draw(old_screen, &rows, title, None, Some(Dir::Down), false, vec![]).1,
+                    Some(id.with(i)));
+            }
+            let (_, b, hit) = draw(old_screen, &rows, title, None, Some(Dir::Down), false, vec![]);
+            assert_eq!(b, focus_b);
+            let at = hit.expect("B is a real visible compatibility row after scrolling");
+            let pointer = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE };
+            let touch = |phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
+                phase, pos: at, force: None };
+            assert_eq!(draw(old_screen, &rows, title, None, None, false,
+                vec![Event::PointerMoved(at), pointer(true), touch(TouchPhase::Start)]).0, a);
+
+            // C's asynchronous status changes while B owns focus. The old
+            // confirm and release may not choose B, C, or the fallback row.
+            let (outcome, focus, _) = draw(old_screen, &updated, busy_title, Some(b_idx), None, true,
+                vec![key(true, false), pointer(false), touch(TouchPhase::End)]);
+            assert_eq!((outcome, focus), (a, focus_b));
+            let (outcome, focus, _) = draw(old_screen, &updated, busy_title, Some(b_idx), None, false,
+                vec![key(true, true)]);
+            assert_eq!((outcome, focus), (a, focus_b), "old Enter repeat was not inherited");
+            assert_eq!(draw(old_screen, &updated, busy_title, Some(b_idx), None, false, vec![key(false, false)]).0, a);
+            assert_eq!(draw(old_screen, &updated, busy_title, Some(b_idx), None, false, vec![]).0, a);
+            assert_eq!(draw(old_screen, &updated, busy_title, None, None, true, vec![]).0,
+                SpDropdownOutcome::Selected(b_idx), "fresh A may choose the preserved real row");
+
+            // Reopen; follow the authoritative fallback when the previous
+            // focused entry becomes ineligible or its real geometry moves.
+            draw(old_screen, &rows, title, None, None, false, vec![Event::PointerGone]);
+            for _ in 0..b_idx { draw(old_screen, &rows, title, None, Some(Dir::Down), false, vec![]); }
+            assert_eq!(draw(old_screen, &updated[..b_idx], busy_title, None, None, true, vec![]).1,
+                fallback, "B no longer exists in the catalogue");
+            draw(old_screen, &updated, busy_title, None, None, false, vec![]);
+            for _ in 1..b_idx { draw(old_screen, &updated, busy_title, None, Some(Dir::Down), false, vec![]); }
+            assert_eq!(draw(old_screen, &updated, busy_title, None, Some(Dir::Down), false, vec![]).1, focus_b);
+            let (outcome, focus, _) = draw(resized, &rows, title, Some(b_idx), None, true, vec![]);
+            assert_eq!((outcome, focus), (a, fallback), "a moved/clipped row cannot keep focus");
+        }
+    }
+
+    #[test]
     fn w52ai_properties_dropdown_rejects_first_frame_old_option_focus_and_pointer_release() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
@@ -18709,7 +18880,11 @@ mod tests {
                     "Fixture", &["Default", "Enable", "Disable"], 0, 1.0);
                 // No settings writer is invoked: observe the real painter only.
                 assert_eq!(matches!(outcome, SpDropdownOutcome::Selected(1)), expected_ready);
-                if reset { assert_eq!(focus.current, Some(Id::unique(("sp-dropdown-opt", "Fixture", 0_usize)))); }
+                if reset {
+                    assert_eq!(focus.current, Some(Id::unique(("sp-dropdown-opt", "Fixture", 0_usize))));
+                    assert!(!sheet.input.primary_press_armed);
+                    assert!(!focus.take_press());
+                }
             }));
         }
     }
@@ -18786,6 +18961,17 @@ mod tests {
         assert_eq!(sheet.observe(b, 15, true, true), (false, false));
         assert!(!sheet.input.primary_press_armed);
         assert_eq!(sheet.observe(b, 16, false, false), (true, false));
+
+        // A held press, its release, and a second layout pass on the same
+        // frame cannot cross an asynchronous repaint's distinct gesture ID.
+        assert_eq!(sheet.observe(b, 17, true, true), (true, false));
+        assert_eq!(sheet.observe(a, 18, true, false), (false, true));
+        assert_eq!(sheet.observe(a, 19, true, false), (false, false));
+        assert_eq!(sheet.observe(a, 19, false, false), (false, false));
+        assert!(!sheet.input.primary_press_armed);
+        assert_eq!(sheet.observe(a, 20, false, false), (true, false));
+        assert_eq!(sheet.observe(a, 21, true, true), (true, false));
+        assert!(sheet.input.primary_press_armed);
     }
 
     #[test]
