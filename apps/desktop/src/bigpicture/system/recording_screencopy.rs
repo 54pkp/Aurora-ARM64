@@ -285,6 +285,14 @@ impl Spec {
         (self.stride as usize).checked_mul(self.height as usize).filter(|n|*n<=MAX_FRAME)
             .ok_or_else(||io::Error::other("game frame exceeds snapshot limit"))
     }
+    // The packet length comes from this exact descriptor's geometry. A whole
+    // extra/missing row also passes stride alignment, but must not flow into
+    // the next Matroska packet. Never infer a layout from the scratch length.
+    fn payload<'a>(self, pixels: &'a [u8]) -> Result<impl Iterator<Item = &'a [u8]>> {
+        let row = self.row()?;
+        if pixels.len() != self.size()? { return Err(io::ErrorKind::InvalidData.into()); }
+        frame_payload_chunks(pixels, self.stride as usize, row)
+    }
     fn geometry(self,other:Self)->bool{(self.format,self.width,self.height)==(other.format,other.width,other.height)}
 }
 #[derive(Default)]
@@ -1540,11 +1548,25 @@ fn ring_stage<T>(result: Result<T>, target: &Target, grant: &CaptureGrant,
     result
 }
 
+// start_pending can be stopped before its worker runs, or while it waits
+// for the original grant lock. Open is not just metadata: it requests the
+// first compositor buffer. Check stop/wake *inside* the existing claim fence.
+fn claim_live_source<T>(grant: &CaptureGrant, stop: &AtomicBool,
+    current_wake: impl FnOnce() -> Result<()>,
+    open: impl FnOnce(&super::RecordingScope) -> Result<T>) -> Result<T> {
+    grant.claim_game_source(|scope| {
+        current_wake()?;
+        if stop.load(Ordering::Acquire) { return Err(cancelled()); }
+        open(scope)
+    })
+}
+
 fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     ready:&AtomicBool,actual_encoder:&AtomicU8,grant:&CaptureGrant,wake:WakeFence)->Result<u64>{
     if !grant.valid(){return Err(cancelled());}
     wake.ensure_current()?;
-    let frames = ring_stage(grant.claim_game_source(open_game_frames), &target, grant, &stop, wake,
+    let frames = ring_stage(claim_live_source(grant, &stop, || wake.ensure_current(), open_game_frames),
+        &target, grant, &stop, wake,
         "Recording source unavailable")?;
     let game = GameStream(Arc::new(Mutex::new(frames)));
     let startup=Instant::now()+STARTUP;
@@ -1556,7 +1578,6 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     let clock=Arc::new(PcmVideoClock::default());
     let mut prior_ms=None;
     let mut partial=false;
-    let mut pixels=Vec::new();
     let mut frames=0u64;
     let mut last_frame=Instant::now();
     let close_intent = || {
@@ -1567,6 +1588,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
         (expected, allow_occluded_end)
     };
     let result=(||{
+        // Release the (up to MAX_FRAME) source scratch before joining audio
+        // or waiting for encoder flush, on both loss and ordinary stop.
+        let mut pixels=Vec::new();
         while !stop.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){
             wake.ensure_current()?;
             if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
@@ -1680,7 +1704,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             let header=if frames==0{packet_header(Some(spec))?}else{Vec::new()};
             let row=spec.row()?;
             let prefix=packet_prefix(ms,row.checked_mul(spec.height as usize).ok_or(io::ErrorKind::InvalidData)?);
-            let payload=frame_payload_chunks(&pixels, spec.stride as usize, row)?;
+            let payload=spec.payload(&pixels)?;
             // Only the initial candidate opens a bounded one-block PCM
             // priming window. Later video watermarks advance after full writes.
             if frames==0 { clock.publish(start,frame.pts_ns,||{}); }
@@ -1813,6 +1837,59 @@ mod tests{
     }
 
     fn spec(format:u32)->Spec{Spec{format,width:640,height:480,stride:640*4+8}}
+    #[test]
+    fn w52_stop_before_claim_never_requests_a_first_buffer() {
+        let scope = super::super::RecordingScope {
+            account: 1, app_id: 2, session: 3, output: "SYNTHETIC".into(),
+        };
+        let grant = CaptureGrant::new(scope.clone(), Instant::now());
+        let stop = AtomicBool::new(true);
+        let opens = std::cell::Cell::new(0);
+        let open = |actual: &super::super::RecordingScope| {
+            assert_eq!(actual, &scope);
+            opens.set(opens.get() + 1);
+            Ok(())
+        };
+        let result = claim_live_source(&grant, &stop, || Ok(()), open);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        stop.store(false, Ordering::Release);
+        assert!(claim_live_source(&grant, &stop, || Err(io::ErrorKind::PermissionDenied.into()), open).is_err());
+        // Stop wins after the caller's outer check and before open.
+        let result = claim_live_source(&grant, &stop, || { stop.store(true, Ordering::Release); Ok(()) }, open);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(opens.get(), 0);
+        stop.store(false, Ordering::Release);
+        claim_live_source(&grant, &stop, || Ok(()), open).unwrap();
+        grant.revoke();
+        assert!(claim_live_source(&grant, &stop, || Ok(()), open).is_err());
+        assert_eq!(opens.get(), 1);
+    }
+
+    #[test]
+    fn w52_same_byte_count_resize_and_late_surface_never_reach_packet_payload() {
+        let first = Spec { format: XR24, width: 2, height: 2, stride: 8 };
+        let padded = Spec { stride: 12, ..first };
+        let portrait = Spec { width: 1, height: 4, stride: 4, ..first };
+        assert_eq!(first.size().unwrap(), portrait.size().unwrap());
+        for (next, epoch) in [(portrait, 7), (first, 8)] {
+            let mut order = FrameOrder::default();
+            assert_eq!(order.admitted_size(None, first, (7, 1, 1, 1)).unwrap(), 16);
+            assert!(order.admitted_size(Some(first), next, (epoch, 2, 2, 2)).is_err());
+        }
+        let mut order = FrameOrder::default();
+        order.admitted_size(None, first, (7, 1, 1, 1)).unwrap();
+        let mut current = [0xee; 24];
+        current[..8].fill(1);
+        current[12..20].fill(2);
+        assert_eq!(order.admitted_size(Some(first), padded, (7, 2, 2, 2)).unwrap(), current.len());
+        assert_eq!(padded.payload(&current).unwrap().collect::<Vec<_>>(), [&current[..8], &current[12..20]]);
+        // Both 12 and 36 are full padded rows, but neither is this frame.
+        for wrong in [&current[..12], &[0u8; 36][..]] {
+            assert!(padded.payload(wrong).is_err());
+        }
+        assert!(order.admitted_size(Some(first), first, (7, 1, 1, 1)).is_err());
+    }
+
     #[test]
     fn w52_known_game_source_loss_survives_stop_and_ordinary_cover() {
         for requested in [false, true] {
