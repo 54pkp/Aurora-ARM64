@@ -3575,6 +3575,7 @@ fn home_store_recommendations(
         return HomeStoreRecommendations::default();
     }
     with_store(f.app, f.actions, |store, cx| {
+        store.prepare_recommendation_view(cx);
         let platform_mask = store.bp_platform_mask();
         let limit = if tab == HomeTab::Recommended {
             // Owned Play Next is independent; allow for its overlapping
@@ -3593,7 +3594,7 @@ fn home_store_recommendations(
                 }
             }
             // Reuse Store's content policy, not a second PIN or classification.
-            match store.shown(id) {
+            match store.recommendation_shown(id) {
                 Some(visible) => visible,
                 None => { unconfirmed = true; false }
             }
@@ -4026,13 +4027,14 @@ fn apply_home_action(
             if hidden.contains(&id) { return; }
             let current = with_store(f.app, f.actions, |store, cx| {
                 use super::steam_ui::home::HomeStoreScope;
+                store.prepare_recommendation_view(cx);
                 let mask = store.bp_platform_mask();
                 // A mask value alone cannot prove that A -> B -> A, a new
                 // connection, or a changed market still owns this gesture.
                 if HomeStoreScope::capture(cx.state, mask, store.bp_platform_revision()).as_ref()
                     != Some(painted) { return false; }
                 let permitted = (mask == 0 || matches!(store.bp_platform_allows(cx, id), Some(Ok(true))))
-                    && store.shown(id) == Some(true);
+                    && store.recommendation_shown(id) == Some(true);
                 permitted && HomeStoreScope::capture(cx.state, mask, store.bp_platform_revision()).as_ref()
                     == Some(painted)
             }).unwrap_or(false);
@@ -16833,11 +16835,49 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         Some(Ok(front)) => {
             let (featured, sections) = &*front;
             let ids: Vec<AppId> = featured.iter().chain(sections.iter().flat_map(|s| s.items.iter())).map(|i| i.app_id).collect();
-            let shown: std::collections::HashMap<AppId, Option<bool>> = with_store(f.app, f.actions, |st, _| {
-                ids.iter().map(|id| (*id, if online { st.shown(*id) }
-                    else { st.big_picture_cached_visibility(*id) })).collect()
-            }).unwrap_or_default();
+            let (shown, presentation_revision): (std::collections::HashMap<AppId, Option<bool>>, Option<u64>) =
+                with_store(f.app, f.actions, |st, cx| {
+                    if online { st.prepare_recommendation_view(cx); }
+                    let shown = ids.iter().map(|id| (*id, if online { st.recommendation_shown(*id) }
+                        else { st.big_picture_cached_visibility(*id) })).collect();
+                    (shown, Some(st.bp_platform_revision()))
+                }).unwrap_or_default();
             let ok = |id: &AppId| shown.get(id).copied().flatten() == Some(true);
+            // A removed focus ID must not activate the new item occupying
+            // the old ordinal. Keep stable surviving AppIDs, otherwise return
+            // to the first current card or the persistent search opener.
+            let mut visible_focus = Vec::new();
+            let mut seen_focus = std::collections::HashSet::new();
+            for i in featured.iter().filter(|i| ok(&i.app_id)) {
+                let focus = Id::unique(("bp-feat", i.app_id));
+                if seen_focus.insert(focus) { visible_focus.push(focus); }
+            }
+            for sec in sections.iter().filter(|s| !s.items.is_empty()
+                || crate::builtin::store::NativeShelf::from_key(&s.id).is_some()).take(6) {
+                for i in sec.items.iter().filter(|i| ok(&i.app_id)) {
+                    let focus = Id::unique(("bp-sec", &sec.id, i.app_id));
+                    if seen_focus.insert(focus) { visible_focus.push(focus); }
+                }
+            }
+            let focus_key = Id::new(("bp-store-pref-visible-focus", bp.page_focus_epoch));
+            let (previous, old_revision) = ui.ctx().data_mut(|data| {
+                let prior = data.get_temp::<(Vec<Id>, Option<u64>)>(focus_key).unwrap_or_default();
+                data.insert_temp(focus_key, (visible_focus.clone(), presentation_revision));
+                prior
+            });
+            let changed = old_revision.is_some() && old_revision != presentation_revision;
+            ui.ctx().data_mut(|data| data.insert_temp(
+                Id::new(("bp-store-pref-activation-revision", bp.page_focus_epoch)),
+                if changed { None } else { presentation_revision },
+            ));
+            if changed && bp.focus.current.is_some_and(|id| previous.contains(&id)) {
+                bp.focus.take_press();
+            }
+            if let Some(target) = store_filtered_focus(bp.focus.current, &previous, &visible_focus, search_id) {
+                bp.focus.take_press();
+                bp.focus.redirect_direction(target);
+                bp.preferred = Some(target);
+            }
             if !shown.values().any(|&visibility| visibility == Some(true)) {
                 if online && shown.values().any(Option::is_none) {
                     store_status_readout(ui, f, y, icons::STORE, t!("Loading…"), "");
@@ -16901,6 +16941,21 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
     }
     y - top + 20.0 * s
+}
+
+fn store_filtered_focus(current: Option<Id>, previous: &[Id], visible: &[Id], search: Id) -> Option<Id> {
+    let current = current.filter(|id| previous.contains(id) && !visible.contains(id))?;
+    let ordinal = previous.iter().position(|&id| id == current).unwrap_or(0);
+    Some(visible.get(ordinal.min(visible.len().saturating_sub(1))).copied().unwrap_or(search))
+}
+
+#[test]
+fn m24c_removed_store_focus_rebinds_current_card_or_search_not_previous_ordinal_input() {
+    let a = Id::new("a"); let b = Id::new("b"); let c = Id::new("c"); let search = Id::new("search");
+    assert_eq!(store_filtered_focus(Some(b), &[a,b,c], &[a,c], search), Some(c));
+    assert_eq!(store_filtered_focus(Some(b), &[a,b,c], &[], search), Some(search));
+    assert_eq!(store_filtered_focus(Some(c), &[a,b,c], &[a,c], search), None);
+    assert_eq!(store_filtered_focus(Some(search), &[a,b,c], &[a,c], search), None);
 }
 
 fn store_tile_price(owned: bool, price: &store::Price) -> String {
@@ -16988,7 +17043,15 @@ fn store_tile_with_query_price(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         bp.bg_want = Some(item.app_id);
     }
     if hit.activated {
-        bp.open(Page::StoreApp(item.app_id), f.now);
+        let painted = ui.ctx().data(|data| data.get_temp::<Option<u64>>(
+            Id::new(("bp-store-pref-activation-revision", bp.page_focus_epoch))).flatten());
+        let current = bp.page() != Page::Tab(Tab::Store) || !online
+            || with_store(f.app, f.actions, |st, cx| {
+                st.prepare_recommendation_view(cx);
+                painted == Some(st.bp_platform_revision())
+                    && st.recommendation_shown(item.app_id) == Some(true)
+            }).unwrap_or(false);
+        if current { bp.open(Page::StoreApp(item.app_id), f.now); }
     }
 }
 

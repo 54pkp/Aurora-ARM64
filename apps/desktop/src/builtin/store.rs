@@ -481,6 +481,9 @@ pub struct Store {
     /// Content descriptors per app, for the mature content filter.
     ratings: Arc<Mutex<HashMap<AppId, Vec<u32>>>>,
     ratings_pending: Vec<AppId>,
+    /// Bounded, positive top-tag evidence from the same exact Browse batch.
+    recommendation_item_tags: Arc<Mutex<HashMap<AppId, Vec<u32>>>>,
+    recommendation_preference: RecommendationPreference,
     ratings_busy: Arc<Mutex<bool>>,
     /// Descriptor ids the user chose to hide.
     hidden: std::collections::BTreeSet<u32>,
@@ -497,6 +500,7 @@ pub struct Store {
     points: points::Points,
     /// Discovery Queue walkthrough state.
     discovery: Option<Result<Vec<AppId>, String>>,
+    discovery_visible: Option<Vec<AppId>>,
     discovery_skip: Option<(Arc<()>, std::time::Instant)>,
     discovery_bp_visit: Option<u64>,
     discovery_bp_instance: u64,
@@ -612,6 +616,8 @@ impl Store {
             detail_session: (0, 0),
             ratings: Default::default(),
             ratings_pending: Vec::new(),
+            recommendation_item_tags: Default::default(),
+            recommendation_preference: RecommendationPreference::Public,
             ratings_busy: Default::default(),
             hidden: [3, 4].into_iter().collect(),
             allowed: Default::default(),
@@ -621,6 +627,7 @@ impl Store {
             micro_preferences: Default::default(),
             points: Default::default(),
             discovery: None,
+            discovery_visible: None,
             discovery_skip: None,
             discovery_bp_visit: None,
             discovery_bp_instance: 0,
@@ -1027,6 +1034,7 @@ impl Store {
         // A worker keeps both Arcs. Clearing a map in place would allow its
         // late completion to write old descriptors or mark a new request idle.
         self.ratings = Default::default();
+        self.recommendation_item_tags = Default::default();
         self.ratings_busy = Default::default();
         self.ratings_pending.clear();
     }
@@ -1055,7 +1063,7 @@ impl Store {
         self.online = false;
         self.stop_trailer();
         self.micro = Default::default();
-        self.micro_preferences = Default::default();
+        self.retire_recommendation_preferences();
         self.suggest.close(&mut self.bar_query);
         self.suggest = Default::default();
         self.discovery_skip = None;
@@ -1103,6 +1111,7 @@ impl Store {
         self.players.retain(|_, p| !is_loading(&p.slot));
         self.history.retain(|_, s| !is_loading(s));
         self.ratings_busy = Default::default();
+        self.recommendation_item_tags = Default::default();
         self.ratings_pending.clear();
     }
 
@@ -1128,6 +1137,40 @@ impl Store {
         None
     }
 
+    /// Read the current account projection once on the real presentation
+    /// route; the registry sends the already-shared scoped preferences read.
+    pub(crate) fn prepare_recommendation_view(&mut self, ctx: &Ctx) {
+        self.sync_detail_session(ctx.state);
+        self.prepare_recommendation_preferences(ctx.state);
+    }
+
+    fn recommendation_tag_visible(&mut self, id: AppId) -> Option<bool> {
+        let evidence = self.recommendation_item_tags.lock().unwrap().get(&id).cloned();
+        let gate = recommendation_tag_gate(&self.recommendation_preference, evidence.as_deref());
+        if gate.is_none() && matches!(&self.recommendation_preference, RecommendationPreference::Known(ids) if !ids.is_empty())
+            && evidence.is_none() && !self.ratings_pending.contains(&id) {
+            self.ratings_pending.push(id);
+        }
+        gate
+    }
+
+    fn recommendation_visibility(&mut self, id: AppId) -> Option<bool> {
+        let rating = self.safe(id);
+        if rating == Some(false) { return rating; }
+        let tags = self.recommendation_tag_visible(id);
+        match (rating, tags) {
+            (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn recommendation_shown(&mut self, id: AppId) -> Option<bool> {
+        let visible = self.recommendation_visibility(id);
+        self.flush_ratings();
+        visible
+    }
+
     /// Fetch content descriptors for everything that asked this frame.
     fn flush_ratings(&mut self) {
         if self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap() {
@@ -1136,14 +1179,23 @@ impl Store {
         *self.ratings_busy.lock().unwrap() = true;
         let ids = self.take_ratings_batch();
         let (api, out, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ratings_busy.clone(), self.egui.clone());
+        let tag_out = self.recommendation_item_tags.clone();
+        let requested: HashSet<_> = ids.iter().copied().collect();
         self.rt.spawn(async move {
             match api.browse(&ids).await {
                 Ok(items) => {
                     let mut m = out.lock().unwrap();
                     // An omitted classification is unknown, not an empty
                     // descriptor list. Never release it under active filters.
+                    let mut tags = tag_out.lock().unwrap();
+                    for &id in &requested { tags.entry(id).or_default(); }
                     for i in items {
-                        m.insert(i.app_id, i.content_descriptors);
+                        if requested.contains(&i.app_id) {
+                            // Browse top tags are bounded positive evidence;
+                            // absent/empty tags cannot prove no match.
+                            tags.insert(i.app_id, i.tags);
+                            m.insert(i.app_id, i.content_descriptors);
+                        }
                     }
                 }
                 Err(e) => tracing::warn!("content ratings: {e}"),
@@ -1317,6 +1369,39 @@ pub(crate) fn normalize_wishlist_rank_ids(app_ids: &[AppId]) -> Vec<AppId> {
         }
     }
     out
+}
+
+// Public/unknown startup follows the existing Search fallback. Once a
+// current scoped preference is retired, never temporarily reveal the old
+// excluded population while waiting for the replacement readback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecommendationPreference {
+    Public,
+    Awaiting,
+    Known(Arc<[u32]>),
+}
+
+fn recommendation_tag_gate(preference: &RecommendationPreference, tags: Option<&[u32]>) -> Option<bool> {
+    match preference {
+        RecommendationPreference::Public => Some(true),
+        RecommendationPreference::Awaiting => None,
+        RecommendationPreference::Known(excluded) if excluded.is_empty() => Some(true),
+        RecommendationPreference::Known(excluded) => tags.filter(|tags| !tags.is_empty())
+            .map(|tags| !tags.iter().any(|tag| excluded.binary_search(tag).is_ok())),
+    }
+}
+
+#[test]
+fn m24c_excluded_tags_are_positive_evidence_not_a_descriptor_override() {
+    use RecommendationPreference::*;
+    let known = Known(Arc::from([7,11]));
+    assert_eq!(recommendation_tag_gate(&known,Some(&[11,42])),Some(false));
+    assert_eq!(recommendation_tag_gate(&known,Some(&[42])),Some(true));
+    assert_eq!(recommendation_tag_gate(&known,Some(&[])),None);
+    assert_eq!(recommendation_tag_gate(&known,None),None);
+    assert_eq!(recommendation_tag_gate(&Known(Arc::from([])),None),Some(true));
+    assert_eq!(recommendation_tag_gate(&Awaiting,Some(&[42])),None);
+    assert_eq!(recommendation_tag_gate(&Public,None),Some(true));
 }
 
 fn project_native_search_tags(
@@ -2189,6 +2274,8 @@ impl Extension for Store {
             self.bump_cart_titles();
         }
         if self.hidden != excluded {
+            self.home_platforms.retire();
+            self.micro.stop();
             self.retire_native_search();
             self.invalidate_native_shelf();
         }
@@ -2328,6 +2415,7 @@ impl Store {
     }
 
     fn home(&mut self, ui: &mut Ui, t: &Theme, ctx: &Ctx) {
+        self.prepare_recommendation_view(ctx);
         self.personal(ctx);
         self.personal_status(ui, t, ctx);
         let Some(data) = self.front_data() else {
@@ -2572,7 +2660,7 @@ impl Store {
         if id == 0 || (exclude_owned && self.owned.contains(&id)) {
             Some(false)
         } else {
-            self.safe(id)
+            self.recommendation_visibility(id)
         }
     }
 
@@ -4025,6 +4113,8 @@ impl Store {
     pub(crate) fn bp_toggle_descriptor(&mut self, id: u32) {
         if DESCRIPTORS.iter().any(|&(allowed, _)| id == allowed) {
             if !self.hidden.remove(&id) { self.hidden.insert(id); }
+            self.home_platforms.retire();
+            self.micro.stop();
             self.retire_native_search();
             self.invalidate_native_shelf();
             self.bump_cart_titles();
@@ -5984,13 +6074,17 @@ mod tests {
         demo_state.account = "demo".into();
         let (_rt, mut store) = offline_store();
 
+        // Real discovery actions are bound to a current presented queue;
+        // initialize it before the original follow assertion.
+        store.bp_discovery_enter_visit(1);
+        with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_state(ctx));
         assert!(!with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_is_followed(ctx, 1145360)));
         let followed = with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_toggle_follow(ctx, 1145360));
         assert_eq!(followed, Some(true));
         assert!(with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_is_followed(ctx, 1145360)));
 
         // Ignoring in demo mode marks ignored and advances immediately to pos + 1.
-        assert!(store.bp_discovery_enter_visit(1));
+        assert!(!store.bp_discovery_enter_visit(1));
         with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_state(ctx));
         let demo_card = store.bp_discovery_card(0).expect("loaded demo card");
         let (next, actions) = with_ctx_actions(&demo_state, &tx, |ctx| store.bp_discovery_ignore_and_advance(ctx, demo_card));
@@ -6013,6 +6107,8 @@ mod tests {
         });
         online_state.apply(&client::Event::Link(client::Link::Online));
         let (_rt2, mut online_store) = offline_store();
+        online_store.replace_discovery_queue(Some(Ok(vec![11,12,413150])));
+        online_store.bp_discovery_enter_visit(1);
 
         assert_eq!(
             with_ctx(&online_state, &tx, |ctx| online_store.bp_discovery_toggle_follow(ctx, 413150)),
@@ -6024,7 +6120,7 @@ mod tests {
         ));
 
         online_store.replace_discovery_queue(Some(Ok(vec![11, 12, 413150])));
-        assert!(online_store.bp_discovery_enter_visit(1));
+        assert!(online_store.bp_discovery_enter_visit(2));
         let online_card = online_store.bp_discovery_card(2).expect("loaded fixture card");
         let (pending, actions) = with_ctx_actions(&online_state, &tx, |ctx| {
             online_store.bp_discovery_ignore_and_advance(ctx, online_card)

@@ -56,6 +56,8 @@ pub(super) struct Preferences {
     next_read: Option<Instant>,
     refresh: client::state::StorePreferencesRefresh,
     wanted: bool,
+    // A lost current receipt is distinct from a first public fallback.
+    require_tags: bool,
 }
 
 impl Preferences {
@@ -63,7 +65,8 @@ impl Preferences {
         if self.scope == scope {
             return false;
         }
-        *self = Self { scope, ..Self::default() };
+        let require_tags = self.scope.is_some() || self.require_tags;
+        *self = Self { scope, require_tags, ..Self::default() };
         true
     }
 
@@ -74,6 +77,7 @@ impl Preferences {
         self.pending = None;
         self.observed = None;
         self.tag_ids = None;
+        self.require_tags = true;
         self.next_read = None;
         true
     }
@@ -87,6 +91,7 @@ impl Preferences {
     fn expire_tag_ids(&mut self, now: Instant) -> bool {
         if self.tag_ids.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.tag_ids = None;
+            self.require_tags = true;
             return true;
         }
         false
@@ -131,8 +136,10 @@ impl Preferences {
         let until = now + PREFERENCES_AGE;
         self.observed = observed.and_then(|prefs| prefs.disable_microtrailers)
             .map(|disabled| (disabled, until));
+        self.require_tags |= self.tag_ids.is_some();
         self.tag_ids = observed.and_then(|prefs| prefs.excluded_tag_ids)
             .map(|tags| (Arc::from(tags.as_slice()), until));
+        if self.tag_ids.is_some() { self.require_tags = true; }
         self.next_read = Some(now + PREFERENCES_REFRESH);
         true
     }
@@ -168,7 +175,7 @@ impl Micro {
         DELAY.saturating_sub(now.saturating_duration_since(since))
     }
 
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         self.hovered = None;
         self.player = None;
         self.seen = false;
@@ -179,13 +186,47 @@ impl Store {
     pub(super) fn sync_micro_scope(&mut self, state: &client::State) {
         if self.micro_preferences.sync(Scope::current(state)) {
             self.micro_preferences.refresh = client::state::StorePreferencesRefresh::with_revision(state.store_preferences_revision);
+            self.micro_preferences.require_tags |= state.store_preferences_revision != 0;
             self.micro = Micro::default();
             // Same account plus a new transport is a different search lease.
             self.retire_native_search();
+            self.sync_recommendation_preference();
         } else if self.micro_preferences.observe_change(state.store_preferences_revision, Instant::now()) {
             self.micro.stop();
             self.sync_native_search_account_tags(None);
+            self.sync_recommendation_preference();
             self.egui.request_repaint();
+        }
+    }
+
+    fn sync_recommendation_preference(&mut self) {
+        use super::RecommendationPreference::*;
+        let next = match self.micro_preferences.tag_ids.as_ref() {
+            Some((ids, _)) => Known(ids.clone()),
+            None if self.micro_preferences.scope.is_some() && self.micro_preferences.require_tags => Awaiting,
+            None => Public,
+        };
+        if self.recommendation_preference != next {
+            self.recommendation_preference = next;
+            self.home_platforms.retire();
+            self.invalidate_discovery_projection();
+            self.micro.stop();
+            self.egui.request_repaint();
+        }
+    }
+
+    pub(super) fn retire_recommendation_preferences(&mut self) {
+        self.micro_preferences.sync(None);
+        self.sync_recommendation_preference();
+    }
+
+    pub(super) fn prepare_recommendation_preferences(&mut self, state: &client::State) {
+        self.sync_micro_scope(state);
+        self.refresh_micro_readback(Instant::now());
+        if self.micro_preferences.scope.is_some() {
+            self.micro_preferences.wanted = true;
+            // The registry tick submits the shared lease and schedules its
+            // existing bounded poll/refresh deadline.
         }
     }
 
@@ -210,6 +251,7 @@ impl Store {
         if latest || expired {
             let tags = self.micro_preferences.tag_ids.as_ref().map(|(ids, _)| ids.clone());
             self.sync_native_search_account_tags(tags);
+            self.sync_recommendation_preference();
             self.egui.request_repaint();
         }
         if !self.micro_preferences.allows(now) {
@@ -238,7 +280,11 @@ impl Store {
     pub(crate) fn native_store_micro(&mut self, ctx: &extensions::Ctx<'_>, ui: &Ui, id: AppId,
         card: egui::Id, img: Rect, corner: CornerRadius)
     {
-        self.sync_micro_scope(ctx.state);
+        self.prepare_recommendation_view(ctx);
+        if self.recommendation_shown(id) != Some(true) {
+            self.micro.stop();
+            return;
+        }
         self.micro(ui, id, card, img, corner, true);
     }
 
@@ -254,7 +300,9 @@ impl Store {
         let now = Instant::now();
         self.micro_preferences.wanted = true;
         self.refresh_micro_readback(now);
-        if !self.micro_preferences.allows(now) {
+        if !self.micro_preferences.allows(now)
+            || self.recommendation_tag_visible(id) != Some(true) {
+            self.micro.stop();
             return;
         }
         let delay = self.micro.dwell(id, card, ui.ctx().viewport_id(), now);
@@ -519,6 +567,41 @@ mod preference_tests {
         state.apply(&Event::Link(Link::Online));
         store.sync_micro_scope(&state);
         assert_eq!(store.micro_preferences.scope, None);
+    }
+
+    #[test]
+    fn m24c_current_tag_projection_retires_discovery_and_old_micro_reply() {
+        use super::super::{RecommendationPreference, recommendation_tag_gate};
+        let now = Instant::now();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut store = Store::new(rt.handle().clone(), egui::Context::default());
+        store.micro_preferences.sync(Some(scope(21,4,1)));
+        store.micro_preferences.tag_ids = Some((Arc::from([7]), now + PREFERENCES_AGE));
+        store.sync_recommendation_preference();
+        assert_eq!(recommendation_tag_gate(&store.recommendation_preference,Some(&[7])),Some(false));
+        assert_eq!(recommendation_tag_gate(&store.recommendation_preference,Some(&[11])),Some(true));
+        store.replace_discovery_queue(Some(Ok(vec![42,43])));
+        store.bp_discovery_enter_visit(1);
+        let old_card = store.bp_discovery_card(0).unwrap();
+        let before = store.bp_platform_revision();
+        let late = pending(&mut store.micro_preferences, now);
+        assert!(store.micro_preferences.observe_change(1,now));
+        store.sync_recommendation_preference();
+        assert_eq!(store.recommendation_preference, RecommendationPreference::Awaiting);
+        assert!(store.bp_discovery_card(0).is_none());
+        assert!(store.bp_platform_revision() > before);
+        assert!(late.send(flag(Some(false))).is_err());
+        store.micro_preferences.tag_ids = Some((Arc::from([11]), now + PREFERENCES_AGE));
+        store.sync_recommendation_preference();
+        assert_eq!(recommendation_tag_gate(&store.recommendation_preference, Some(&[7])),Some(true));
+        assert_eq!(recommendation_tag_gate(&store.recommendation_preference, Some(&[11])),Some(false));
+        assert!(store.bp_discovery_card(0).is_none());
+        assert_ne!(store.bp_discovery_card(0), Some(old_card));
+        assert!(store.micro_preferences.sync(None));
+        store.sync_recommendation_preference();
+        assert!(store.micro_preferences.sync(Some(scope(22,5,2))));
+        store.sync_recommendation_preference();
+        assert_eq!(store.recommendation_preference, RecommendationPreference::Awaiting);
     }
 
     #[test]
