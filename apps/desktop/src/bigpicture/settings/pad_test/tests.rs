@@ -78,6 +78,147 @@ fn a_short_back_press_is_a_test_and_holds_do_not_combine_across_pads() {
 }
 
 #[test]
+fn m29yr_unrelated_pad_short_back_does_not_abort_selected_gyro_probe_or_touch() {
+    let now = Instant::now();
+    for host in [TestOrigin::ExistingRoot, TestOrigin::WizardGyro] {
+        let mut selected = pad("m29yr-isolation-selected", 0);
+        selected.has_rumble = true;
+        selected.has_gyro = true;
+        let chosen = Device::from(&selected);
+        let mut view = View { host: Some(host), ..View::default() };
+        let other = |buttons| pad("m29yr-isolation-other", buttons);
+        let observe = |view: &mut View, buttons, elapsed| {
+            view.ingest_pads_with_generation(&chosen, &[selected.clone(), other(buttons)],
+                false, now + Duration::from_millis(elapsed), |_| None);
+        };
+        observe(&mut view, 0, 0);
+        view.record_probe_attempt(now, Some(ProbeTicket::Recorded));
+        let presented = view.clone();
+        for (buttons, ms) in [(0x2000, 10), (0, 20)] {
+            observe(&mut view, buttons, ms);
+            assert!(!view.exit && !view.back_blocks_selected());
+            // The observer and the live calibration-frame guard both use
+            // back_blocks_selected; no native gyro device or write is used.
+            assert!(view.can_consume_probe(&presented));
+            assert!(view.probe_ticket == Some(ProbeTicket::Recorded));
+            assert_eq!(view.probe_count, 1);
+            assert_eq!(view.button_input_revision, presented.button_input_revision);
+            assert_eq!(view.wizard_input_revision, presented.wizard_input_revision);
+        }
+        // Continued publications below the freshness limit preserve only
+        // the second pad's hold, until it actually reaches the threshold.
+        for ms in [30, 230, 430, 630, 779] {
+            observe(&mut view, 0x2000, ms);
+            assert!(!view.exit && !view.back_blocks_selected());
+        }
+        observe(&mut view, 0x2000, 780);
+        assert!(view.exit && !view.can_consume_probe(&presented));
+        assert!(view.probe_ticket.is_none());
+    }
+}
+
+#[test]
+fn m29yr_disconnected_replug_back_hold_waits_for_release_and_clears_focus_press() {
+    let now = Instant::now();
+    let selected = pad("m29yr-replug-a", 0);
+    let chosen = Device::from(&selected);
+    for (scale, replug_selected, unplug_source) in [
+        (1.0, true, false), (1.42, false, false), (1.5, false, true),
+    ] {
+        let ctx = Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(CONTROLLER, 0.0);
+        let mut test = example();
+        test.pad = chosen.clone();
+        let shared = test.shared.clone();
+        let source_id = if replug_selected { selected.id.as_str() } else { "m29yr-replug-b" };
+        let at = |ms| now + Duration::from_millis(ms);
+        {
+            let mut view = shared.lock().unwrap();
+            *view = View { host: Some(TestOrigin::ExistingRoot), ..View::default() };
+            view.ingest_pads(&chosen, std::slice::from_ref(&selected), false, now);
+            view.ingest_pads(&chosen, &[], false, at(10));
+            view.ingest_pads(&chosen, &[pad(source_id, 0)], false, at(20));
+            for ms in [25, 225, 425, 625, 775] {
+                view.ingest_pads(&chosen, &[pad(source_id, 0x2000)], false, at(ms));
+            }
+            assert!(view.disconnected && view.exit && view.held.is_some());
+            // Rejected selected-device input is not a full inventory or
+            // evidence that the other controller was unplugged.
+            view.retire_selected_observation(&chosen, false, at(776));
+        }
+        bp.settings.input_test = Some(test);
+        bp.focus.by_pointer = true;
+        bp.scroller("rows").pos = 123.0;
+        let theme = Theme::default();
+        let draw = |bp: &mut BigPicture, when, pending_press| {
+            let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                bp.focus.begin(ui, None, pending_press);
+                assert!(input_test_at(bp, ui, &theme, scale, &[], false, when));
+            });
+            finish_frame(&ctx, &mut out);
+        };
+        draw(&mut bp, at(780), false);
+        draw(&mut bp, at(780) + QUIET, false);
+        assert!(bp.settings.input_test.is_some());
+        {
+            let mut view = shared.lock().unwrap();
+            if unplug_source {
+                view.ingest_pads(&chosen, &[], false, at(950));
+            } else {
+                // Guide joined while Back remains held: not a Back release.
+                view.ingest_pads(&chosen, &[pad(source_id, 0x2400)], false, at(940));
+            }
+        }
+        if !unplug_source {
+            draw(&mut bp, at(940), false);
+            draw(&mut bp, at(940) + QUIET, false);
+            assert!(bp.settings.input_test.is_some());
+            shared.lock().unwrap().ingest_pads(&chosen, &[pad(source_id, 0)], false, at(1100));
+        }
+        let released = at(if unplug_source { 950 } else { 1100 });
+        draw(&mut bp, released, false);
+        draw(&mut bp, released + QUIET - Duration::from_millis(1), false);
+        assert!(bp.settings.input_test.is_some());
+        draw(&mut bp, released + QUIET, true);
+        assert!(bp.settings.input_test.is_none() && shared.lock().unwrap().retired);
+        let refresh = Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string()));
+        assert_eq!(bp.focus.current, Some(refresh));
+        assert!(!bp.focus.by_pointer && !bp.focus.take_press());
+        assert_eq!(bp.scroller("rows").pos, 0.0);
+    }
+}
+
+#[test]
+fn m29yr_other_back_release_does_not_depend_on_selected_readback_freshness() {
+    let now = Instant::now();
+    let selected = pad("m29yr-expiry-a", 0);
+    let chosen = Device::from(&selected);
+    let backup = |buttons| pad("m29yr-expiry-b", buttons);
+    let mut test = example();
+    test.leaving = true;
+    let release_at = now + Duration::from_millis(900);
+    {
+        let mut reader = test.shared.lock().unwrap();
+        *reader = View { host: Some(TestOrigin::ExistingRoot), ..View::default() };
+        reader.ingest_pads(&chosen, &[selected.clone(), backup(0)], false, now);
+        for ms in [10, 210, 410, 610, 760] {
+            reader.ingest_pads(&chosen, &[selected.clone(), backup(0x2000)],
+                false, now + Duration::from_millis(ms));
+        }
+        assert!(reader.exit);
+        reader.ingest_pads(&chosen, &[selected, backup(0)], false, release_at);
+        // Leave the selected sample present but older than the native
+        // observer's freshness limit. B's release is independently current.
+        reader.button_input_observed_at = Some(now);
+        assert!(!reader.disconnected && reader.button_input_remaining(release_at).is_none());
+    }
+    assert!(!test.button_exit_barrier(|| release_at, true).0);
+    assert_eq!(test.button_exit_barrier(|| release_at + QUIET, true),
+        (true, true, release_at + QUIET));
+}
+
+#[test]
 fn back_requires_a_release_on_each_attached_controller() {
     let now = Instant::now();
     let device = Device::from(&pad("a", 0));

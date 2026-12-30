@@ -63,7 +63,7 @@ impl ReaderLanguage {
 
 pub(in crate::bigpicture::settings) fn language_picker_reader_known(bp: &BigPicture, ctx: &egui::Context) -> bool {
     Scope::capture(bp, ctx).is_some_and(|scope| read_known(ctx, scope))
-        && bp.settings.accessibility_cfg.reader_settings().enabled && !reader::failed()
+        && bp.settings.accessibility_cfg.reader_settings().enabled && reader::accepts_public_focus()
 }
 
 fn choose_language(mut current:ReaderSettings,change:ChoiceChange)->Option<ReaderSettings>{
@@ -677,7 +677,7 @@ pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row
     shown_text_pct:u8,filter_feedback:Option<FilterOutputFeedback>,saved_view:Option<ViewScalePreference>){
     let cfg=&bp.settings.accessibility_cfg;
     let allowed=Scope::capture(bp,ctx).is_some_and(|scope|read_known(ctx,scope))
-        &&cfg.reader_settings().enabled&&!reader::failed();
+        &&cfg.reader_settings().enabled&&reader::accepts_public_focus();
     let preview = scale_preview(ctx, ACCESSIBILITY)
         .filter(|p| p.visit == bp.page_focus_epoch && p.matches_saved(cfg.ui_text_scale_pct, saved_view));
     let text_preview = preview.and_then(|p| p.text());
@@ -744,7 +744,7 @@ pub(super) fn publish_display_scale_labels(bp: &BigPicture, ctx: &egui::Context,
         || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
         || recorded_settings_page_scale(ctx).is_none()
         || !crate::bigpicture::focus::reader::preference_read_known(ctx)
-        || !cfg.reader_settings().enabled || reader::failed()
+        || !cfg.reader_settings().enabled || !reader::accepts_public_focus()
     {
         publish_label_map(ctx, Vec::new());
         return;

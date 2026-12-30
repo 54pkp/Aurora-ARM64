@@ -6080,13 +6080,18 @@ impl ThemePreviewState {
         match hit.op {
             Char(ch) if self.state.pinyin_enabled &&
                 (ch.is_ascii_alphabetic() || (ch == '\'' && !self.state.pinyin.is_empty())) => {
+                let prior = self.state.pinyin.revision();
                 self.state.pinyin.push(ch.to_ascii_lowercase());
+                if self.state.pinyin.revision() != prior {
+                    self.state.consume_shift();
+                }
             }
             Char(' ') | Done if !self.state.pinyin.is_empty() => self.choose(0),
             Char(ch) => {
                 let mut utf8 = [0; 4];
                 if !self.state.pinyin.is_empty() { self.choose(0); }
                 self.append(ch.encode_utf8(&mut utf8));
+                self.state.consume_shift();
             }
             Text(text) => self.append(text),
             Erase if !self.state.pinyin.is_empty() => { self.state.pinyin.backspace(); }
@@ -6098,6 +6103,10 @@ impl ThemePreviewState {
             Pick(index) => self.choose(index),
             Previous => { self.state.pinyin.prev_page(); }
             Next => { self.state.pinyin.next_page(); }
+            // Preview Shift is local and one-shot; Caps is independent.
+            // Reuse the same state the real key painter reads for its legends.
+            Shift => self.state.toggle_legacy_shift(),
+            Caps => self.state.caps = !self.state.caps,
             Layout => { self.state.switch_layout(); }
             Done => return true,
         }
@@ -6119,6 +6128,8 @@ enum ThemePreviewOp {
     Pick(usize),
     Previous,
     Next,
+    Shift,
+    Caps,
     Layout,
     Done,
 }
@@ -6141,6 +6152,8 @@ impl ThemePreviewHit {
             KeyOp::Candidate(index) => P::Pick(index),
             KeyOp::Action(A::PageUp) => P::Previous,
             KeyOp::Action(A::PageDown) => P::Next,
+            KeyOp::ToggleShift => P::Shift,
+            KeyOp::ToggleCaps => P::Caps,
             KeyOp::ToggleLang => P::Layout,
             KeyOp::Action(A::Submit | A::Hide) => P::Done,
             // Clipboard, shortcuts, external links and non-editing caps
@@ -6155,12 +6168,37 @@ pub(super) struct ThemePreviewPaint {
     panel: Rect,
     pub(super) layout: OskInputLanguage,
     pub(super) composition_revision: u64,
+    pub(super) modifiers: (bool, bool),
     pub(super) hits: Vec<ThemePreviewHit>,
 }
 
 impl ThemePreviewPaint {
     pub(super) fn panel_rect(&self) -> Rect {
         self.panel
+    }
+
+    /// The miniature owns no live Focus map: step over just the caps
+    /// witnessed by this paint, then use the OSK's candidate and row wraps.
+    pub(super) fn neighbor(&self, current: Option<Id>, dir: Dir) -> Option<Id> {
+        let current = current?;
+        let from = self.hits.iter().find(|hit| hit.id == current)?.rect;
+        let horizontal = matches!(dir, Dir::Left | Dir::Right);
+        let distance = |rect: Rect| {
+            let delta = rect.center() - from.center();
+            let (along, across) = match dir {
+                Dir::Left => (-delta.x, delta.y),
+                Dir::Right => (delta.x, delta.y),
+                Dir::Up => (-delta.y, delta.x),
+                Dir::Down => (delta.y, delta.x),
+            };
+            let row_tolerance = from.height().min(rect.height()) * 0.5;
+            (along > 0.0 && (!horizontal || across.abs() <= row_tolerance))
+                .then_some(along + across.abs() * if horizontal { 4.0 } else { 0.25 })
+        };
+        let stepped = self.hits.iter().filter_map(|hit| distance(hit.rect).map(|d| (d, hit.id)))
+            .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, id)| id);
+        let caps: Vec<_> = self.hits.iter().map(|hit| (hit.id, hit.rect)).collect();
+        keyboard_neighbor(&caps, Some(current), dir, stepped.or(Some(current)))
     }
 }
 
@@ -6221,6 +6259,7 @@ fn paint_theme_preview_state(
         panel: tr.mul_rect(panel).intersect(screen),
         layout: state.current_language(),
         composition_revision: state.pinyin.revision(),
+        modifiers: (state.shift, state.caps),
         hits,
     })
 }
@@ -6278,6 +6317,70 @@ fn w52_theme_preview_native_candidates_switch_and_clip_without_live_edit() {
     });
     crate::test_textures::finish_frame(&ctx, &mut frame);
     assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(underlying));
+}
+
+
+#[cfg(test)]
+#[test]
+fn w53_m29yu_theme_preview_painted_modifiers_type_locally_in_both_layouts() {
+    use OskInputLanguage::{EnUsQwerty, FrFrAzerty};
+    use ThemePreviewOp::{Caps, Char, Done, Layout, Shift};
+
+    for scale in [1.0, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let prefs = OskPreferences {
+            current_layout: Some(EnUsQwerty),
+            enabled_languages: vec![EnUsQwerty, FrFrAzerty],
+            ..Default::default()
+        };
+        let underlying = OskPreferences { scale_pct: 75, ..Default::default() };
+        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), underlying.clone()));
+        let mut preview = ThemePreviewState::new(&prefs);
+        let viewport = Rect::from_min_size(pos2(10., 11.), vec2(920., 680.));
+        let board = viewport.shrink2(vec2(46., 125.));
+        let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+        let theme = Theme::default();
+        let tap = |preview: &mut ThemePreviewState, op, expected| {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                let paint = preview.paint(ui, &theme, board, scale).expect("native preview");
+                let cap = *paint.hits.iter().find(|h| h.op == op)
+                    .unwrap_or_else(|| panic!("unavailable painted preview operation {op:?}"));
+                assert!(board.contains_rect(cap.rect));
+                assert_eq!(paint.hits.iter().find(|h| h.rect.contains(cap.rect.center())), Some(&cap));
+                assert_eq!(preview.activate(cap), op == Done);
+                assert_eq!(preview.sample(), expected);
+                assert!(painted_keyboard_rect(ui.ctx()).is_none());
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        };
+        tap(&mut preview, Shift, "");
+        tap(&mut preview, Char('A'), "A");
+        tap(&mut preview, Char('a'), "Aa");
+        tap(&mut preview, Shift, "Aa");
+        tap(&mut preview, Char('!'), "Aa!");
+        tap(&mut preview, Char('1'), "Aa!1");
+        tap(&mut preview, Caps, "Aa!1");
+        tap(&mut preview, Char('A'), "Aa!1A");
+        tap(&mut preview, Char('B'), "Aa!1AB");
+        tap(&mut preview, Shift, "Aa!1AB");
+        tap(&mut preview, Char('a'), "Aa!1ABa");
+        tap(&mut preview, Char('B'), "Aa!1ABaB");
+        tap(&mut preview, Caps, "Aa!1ABaB");
+        tap(&mut preview, Char('a'), "Aa!1ABaBa");
+
+        tap(&mut preview, Shift, "Aa!1ABaBa");
+        tap(&mut preview, Layout, "Aa!1ABaBa");
+        assert_eq!(preview.state.current_language(), FrFrAzerty);
+        tap(&mut preview, Char('\u{e9}'), "Aa!1ABaBa\u{e9}");
+        tap(&mut preview, Shift, "Aa!1ABaBa\u{e9}");
+        tap(&mut preview, Char('2'), "Aa!1ABaBa\u{e9}2");
+        tap(&mut preview, Char('a'), "Aa!1ABaBa\u{e9}2a");
+        tap(&mut preview, Done, "Aa!1ABaBa\u{e9}2a");
+        assert_eq!(preview.state.prefs.current_layout, prefs.current_layout);
+        assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(underlying));
+    }
 }
 
 #[cfg(test)]

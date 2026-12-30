@@ -110,6 +110,7 @@ pub(super) struct Tracking {
     pub(super) section: Section,
     motion_capable: bool,
     revision: u64,
+    auxiliary_down: bool,
     sample: Option<Sample>,
     at: Option<Instant>,
     // The transport stamp belongs only to angular velocity, never the
@@ -146,11 +147,15 @@ impl Tracking {
         // The root observer replaces Tracking on disconnect/rebind. In a
         // silent sampling gap the same Tracking can survive, so also retire
         // the old section and its shoulder/click state when freshness lapses.
-        let next = if continuous {
+        let auxiliary_down = live.misc || live.touchpad || live.paddles.iter().any(|&down| down);
+        let next = if !continuous {
+            Section::General
+        } else if !self.auxiliary_down && !auxiliary_down {
             self.section.shoulder(previous_buttons, live.raw_buttons, motion_capable)
         } else {
-            Section::General
+            self.section
         };
+        self.auxiliary_down = auxiliary_down;
         if !continuous || next != self.section {
             self.invalidate_selection();
         }
@@ -244,6 +249,37 @@ mod tests {
         assert_eq!(sample.accel, None);
         let sample = Sample::from_live(&LiveInput { accel: [0.0, 9.8, 0.0], ..gyro_only }, true);
         assert_eq!(sample.accel, Some([Some(0.0), Some(9.8), Some(0.0)]));
+    }
+
+    #[test]
+    fn m29yr_paddle_or_aux_chord_with_shoulder_does_not_switch_read_only_section() {
+        let now = Instant::now();
+        for key in 0..6 {
+            for shoulder in [0x0100, 0x0200] {
+                let mut tracker = Tracking::default();
+                let mut auxiliary = LiveInput::default();
+                match key {
+                    0..=3 => auxiliary.paddles[key] = true,
+                    4 => auxiliary.misc = true,
+                    _ => auxiliary.touchpad = true,
+                }
+                let neutral = LiveInput::default();
+                tracker.ingest(&neutral, None, now, true);
+                let mut chord = auxiliary.clone();
+                chord.raw_buttons = shoulder;
+                tracker.ingest(&chord, Some(0), now, true);
+                assert_eq!(tracker.section, Section::General);
+                tracker.ingest(&auxiliary, Some(shoulder), now, true);
+                let standalone = LiveInput { raw_buttons: shoulder, ..Default::default() };
+                // Releasing the modifier on the shoulder's edge is still
+                // the tail of its previous chord, not a neutral transition.
+                tracker.ingest(&standalone, Some(0), now, true);
+                assert_eq!(tracker.section, Section::General);
+                tracker.ingest(&neutral, Some(shoulder), now, true);
+                tracker.ingest(&standalone, Some(0), now, true);
+                assert_eq!(tracker.section, if shoulder == 0x0100 { Section::Sensors } else { Section::Left });
+            }
+        }
     }
 
     #[test]
