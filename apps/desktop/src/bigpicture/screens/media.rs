@@ -1333,7 +1333,10 @@ fn scan_filtered_while(
                     continue;
                 }
                 viewer_checkpoint(current)?;
-                let duration_ms = local::media_manager::clip_trim_limit_ms(&mut file);
+                let duration_ms = recording_scan_duration_ms(
+                    local::media_manager::clip_trim_limit_ms(&mut file),
+                    publication,
+                );
                 viewer_checkpoint(current)?;
                 if !still_owned(&file) || !seen.insert((meta.dev(), meta.ino())) { continue; }
                 let modified = if let Some(parsed_ts) = parsed_ts {
@@ -1390,6 +1393,19 @@ fn scan_filtered_while(
         inspected: None,
         selected_id: None,
     }))
+}
+
+fn recording_scan_duration_ms(
+    measured: Option<u64>,
+    publication: Option<&recording::RecordingAssetReceipt>,
+) -> Option<u64> {
+    match publication.map(|asset| asset.duration_ms).filter(|&d| d > 0) {
+        Some(published) => measured
+            .filter(|&m| m > 0)
+            .map(|m| m.min(published))
+            .or(Some(published)),
+        None => measured,
+    }
 }
 
 #[cfg(test)]
@@ -2699,9 +2715,10 @@ fn paint_media_list_identity_row(
     let mut shell = view.clone();
     if shell.title.is_empty() { shell.title = game_name.to_owned(); }
     shell.game_name.clear();
-    // Keep timestamp: the shared painter also uses it for the original
-    // right-card blue duration/type readback. Clearing it would mislabel
-    // a recording as a screenshot.
+    // Keep clip_duration for the right-card blue bar and duration readback;
+    // clear left-card metadata here because the bounded bands below paint
+    // game name, file size, and date without duplicating clip duration.
+    shell.timestamp.clear();
     steam_skin_views::paint_media_list_row(p, layout, &shell, texture, selected, focused, scale);
     let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
     let card = layout.left_card;
@@ -2711,12 +2728,7 @@ fn paint_media_list_identity_row(
     let bottom = (card.bottom() - 4.0 * s).max(top);
     let rect = Rect::from_min_max(pos2(card.left() + pad, top), pos2(card.right() - pad, bottom));
     if !rect.is_positive() { return; }
-    // Replace only the old left metadata ink (right card, title, badge and
-    // selection frame were already painted). The inset excludes the frame.
     let metadata = p.with_clip_rect(rect.intersect(p.clip_rect()));
-    let background = if selected && !focused { steam_skin_views::STEAM_SURFACE_HOVER }
-        else { steam_skin_views::MEDIA_LIST_CARD_BG };
-    metadata.rect_filled(rect, egui::CornerRadius::ZERO, background);
     let lines = [game_name, view.timestamp.as_str(), dated];
     let count = lines.iter().filter(|line| !line.is_empty()).count().max(1);
     let h = rect.height() / count as f32;
@@ -2775,19 +2787,19 @@ fn build_steam_media_items(
                     .map(format_clip_ms)
                     .unwrap_or_default()
             });
-            let timestamp = match recording_duration.as_deref() {
-                Some(duration) => {
-                    let size = album.sizes.get(index).copied().unwrap_or(0);
-                    let duration = if duration.is_empty() { t!("Duration unknown") } else { duration };
-                    if size > 0 {
-                        format!("{duration} · {}", recording::format_size_bytes(size))
-                    } else {
-                        // A missing size cannot suppress a measured duration.
-                        duration.to_owned()
-                    }
-                }
-                None => String::new(),
+            let size = album.sizes.get(index).copied().unwrap_or(0);
+            let timestamp = if size > 0 {
+                recording::format_size_bytes(size)
+            } else {
+                String::new()
             };
+            let clip_duration = recording_duration.as_deref().map(|duration| {
+                if duration.is_empty() {
+                    t!("Duration unknown").to_owned()
+                } else {
+                    duration.to_owned()
+                }
+            });
             Some(SteamMediaRow {
                 cloud: None,
                 thumb: album.thumb_stamps.get(index).copied().flatten().map(|stamp| CardThumbKey { path, stamp }),
@@ -2803,6 +2815,7 @@ fn build_steam_media_items(
                         app_id.map(|id| format!("App #{id}")).unwrap_or_else(|| t!("Unknown game").to_owned())
                     },
                     timestamp,
+                    clip_duration,
                     local_only: true,
                 },
             })
@@ -5198,7 +5211,7 @@ impl CloudGalleryProjection {
             let name = game_names.entry(shot.app_id).or_insert_with(|| game_name(shot.app_id).map(str::to_owned));
             let view = MediaItemView { title: shot.title.clone(),
                 game_name: name.clone().unwrap_or_else(|| format!("App #{}", shot.app_id)),
-                timestamp: String::new(), local_only: false };
+                timestamp: String::new(), clip_duration: None, local_only: false };
             SteamMediaRow { app_id: Some(shot.app_id), modified, view,
                 cloud: Some(shot), thumb: None, recording_duration: None, index: 0 }
         }).collect();
@@ -5495,6 +5508,164 @@ fn media_d01_visible(ui: &Ui, rect: Rect, clip: Rect) -> bool {
 
 fn media_d01_affirmative(ui: &Ui, ready: bool, rect: Rect, clip: Rect, activated: bool, moved: bool) -> bool {
     ready && activated && !moved && media_d01_visible(ui, rect, clip)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ConfirmCardLayout {
+    inner: Rect,
+    text_clip: Rect,
+    cancel_rect: Rect,
+    ok_rect: Rect,
+    #[cfg(test)]
+    side_by_side: bool,
+}
+
+fn confirm_card_rect(area: Rect, base_scale: f32, steam_skin: bool) -> (f32, Rect) {
+    let base_scale = if base_scale.is_finite() && base_scale > 0.0 { base_scale } else { 1.0 };
+    let s = base_scale
+        .min(area.height() / 460.0)
+        .min(area.width() / 490.0)
+        .max(0.1);
+    let card_w = area.width().min(if steam_skin { 660.0 * s } else { 720.0 * s }).max(0.0);
+    let max_card_h = (area.height() - 16.0 * s)
+        .max(area.height() * 0.92)
+        .min(area.height())
+        .max(0.0);
+    let card_h = (420.0 * base_scale).min(max_card_h).max(0.0);
+    (s, Rect::from_center_size(area.center(), vec2(card_w, card_h)))
+}
+
+fn confirm_card_layout(card: Rect, s: f32) -> ConfirmCardLayout {
+    let pad_x = (28.0 * s).min(card.width() * 0.08).max(0.0);
+    let pad_y = (24.0 * s).min(card.height() * 0.08).max(0.0);
+    let inner = card.shrink2(vec2(pad_x, pad_y));
+    let btn_h = (54.0 * s)
+        .max(MIN_MEDIA_ACTION_PILL_HEIGHT)
+        .min(inner.height().max(0.0));
+    let btn_gap = (12.0 * s).max(8.0);
+    let footer_gap = (14.0 * s).max(8.0);
+    let stacked_footer_h = 2.0 * btn_h + btn_gap;
+    let stacked_text_h = inner.height() - stacked_footer_h - footer_gap;
+    let can_side_by_side = inner.width() >= 2.0 * paint::MIN_HIT_TARGET_PX + btn_gap;
+    let side_by_side = can_side_by_side && stacked_text_h < (235.0 * s).max(205.0);
+    let (footer_top, cancel_rect, ok_rect) = if side_by_side {
+        let btn_w = ((inner.width() - btn_gap) * 0.5).max(0.0);
+        let top = (inner.bottom() - btn_h).max(inner.top());
+        (
+            top,
+            Rect::from_min_size(pos2(inner.left(), top), vec2(btn_w, btn_h)),
+            Rect::from_min_size(pos2(inner.left() + btn_w + btn_gap, top), vec2(btn_w, btn_h)),
+        )
+    } else {
+        let top = (inner.bottom() - stacked_footer_h).max(inner.top());
+        let ok_top = (top + btn_h + btn_gap).min((inner.bottom() - btn_h).max(inner.top()));
+        (
+            top,
+            Rect::from_min_size(pos2(inner.left(), top), vec2(inner.width(), btn_h)),
+            Rect::from_min_size(pos2(inner.left(), ok_top), vec2(inner.width(), btn_h)),
+        )
+    };
+    let text_bottom = (footer_top - footer_gap).max(inner.top());
+    let text_clip = Rect::from_min_max(inner.min, pos2(inner.right(), text_bottom));
+    ConfirmCardLayout {
+        inner,
+        text_clip,
+        cancel_rect,
+        ok_rect,
+        #[cfg(test)]
+        side_by_side,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_confirm_card_text(
+    p: &egui::Painter,
+    layout: &ConfirmCardLayout,
+    steam_skin: bool,
+    title_col: Color32,
+    accent_col: Color32,
+    dim_col: Color32,
+    title_text: &str,
+    label: &str,
+    local_path: Option<&str>,
+    body_text: &str,
+    s: f32,
+) {
+    let inner = layout.inner;
+    let text_p = p.with_clip_rect(layout.text_clip.intersect(p.clip_rect()));
+    let mut y = inner.top();
+    let badge_w = 66.0 * s;
+    let title_w = if steam_skin {
+        (inner.width() - badge_w - 10.0 * s).max(1.0)
+    } else {
+        inner.width()
+    };
+    paint::line(
+        &text_p,
+        pos2(inner.left(), y),
+        Align2::LEFT_TOP,
+        title_text,
+        w::font_bold(24.0 * s),
+        title_col,
+        title_w,
+    );
+    if steam_skin {
+        let badge_h = 24.0 * s;
+        let badge_rect = Rect::from_min_size(
+            pos2(inner.right() - badge_w, y + 2.0 * s),
+            vec2(badge_w, badge_h),
+        );
+        let br = paint::radius(2.0 * s);
+        text_p.rect_filled(badge_rect, br, super::super::steam_skin::SpPalette::GREYNEUTRAL_6);
+        text_p.rect_stroke(
+            badge_rect,
+            br,
+            egui::Stroke::new(1.0, super::super::steam_skin::SpPalette::GREYNEUTRAL_8),
+            egui::StrokeKind::Inside,
+        );
+        paint::line(
+            &text_p,
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            LOCAL_ONLY_BADGE_TEXT,
+            w::font_bold(11.5 * s),
+            super::super::steam_skin::SpPalette::HIGH_EMPHASIS,
+            badge_w - 8.0 * s,
+        );
+    }
+    y += 38.0 * s;
+    paint::line(
+        &text_p,
+        pos2(inner.left(), y),
+        Align2::LEFT_TOP,
+        label,
+        w::font_semibold(20.0 * s),
+        accent_col,
+        inner.width(),
+    );
+    y += 28.0 * s;
+    if let Some(path_text) = local_path {
+        y = paint::wrapped(
+            &text_p,
+            pos2(inner.left(), y),
+            path_text,
+            w::font(15.0 * s),
+            dim_col,
+            inner.width(),
+            2,
+        )
+        .bottom()
+            + 10.0 * s;
+    }
+    let _ = paint::wrapped(
+        &text_p,
+        pos2(inner.left(), y),
+        body_text,
+        w::font(19.0 * s),
+        dim_col,
+        inner.width(),
+        3,
+    );
 }
 
 fn confirm_cancel_id() -> Id {
@@ -8184,10 +8355,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let local_path = confirm.local_path.as_deref();
             let target_name = confirm.name.as_os_str();
             let target_id = confirm.file_id;
-            let s = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
-            let card_w = area.width().min(if steam_skin { 660.0 * s } else { 720.0 * s });
-            let card_h = area.height().min(420.0 * s);
-            let mut card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
+            let (s, mut card) = confirm_card_rect(area, f.s, steam_skin);
             let mut dismissed_outside = false;
             let mut entrance = None;
             let mut ready = legacy_ready;
@@ -8202,55 +8370,41 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 entrance = Some(guard);
                 dismissed_outside = chrome.dismissed_outside;
             }
+            let action_clip = card.intersect(area).intersect(ui.clip_rect());
+            let layout = confirm_card_layout(card, s);
             let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
             if !steam_skin {
                 p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
                 p.rect_stroke(card, paint::radius(16.0 * s), egui::Stroke::new(1.5 * s, f.t.border), egui::StrokeKind::Inside);
             }
             let (title_text, body_text, ok_label, ok_kind) = ConfirmState::copy_for(kind, media);
-            let inner = card.shrink2(vec2(28.0 * s, 24.0 * s));
-            let mut y = inner.top();
             let title_col = if steam_skin { super::super::steam_skin::SpPalette::HIGH_EMPHASIS } else { f.t.text };
             let accent_col = if steam_skin { super::super::steam_skin::SpPalette::BLUE_8 } else { f.t.accent };
             let dim_col = if steam_skin { super::super::steam_skin::SpPalette::GREYNEUTRAL_11 } else { f.t.text_dim };
-            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, title_text, w::font_bold(24.0 * s), title_col, inner.width());
-            if steam_skin {
-                let badge_w = 66.0 * s;
-                let badge_h = 24.0 * s;
-                let badge_rect = Rect::from_min_size(pos2(inner.right() - badge_w, y + 2.0 * s), vec2(badge_w, badge_h));
-                let br = paint::radius(2.0 * s);
-                p.rect_filled(badge_rect, br, super::super::steam_skin::SpPalette::GREYNEUTRAL_6);
-                p.rect_stroke(badge_rect, br, egui::Stroke::new(1.0, super::super::steam_skin::SpPalette::GREYNEUTRAL_8), egui::StrokeKind::Inside);
-                paint::line(&p, badge_rect.center(), Align2::CENTER_CENTER, LOCAL_ONLY_BADGE_TEXT, w::font_bold(11.5 * s), super::super::steam_skin::SpPalette::HIGH_EMPHASIS, badge_w - 8.0 * s);
-            }
-            y += 38.0 * s;
-            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &label, w::font_semibold(20.0 * s), accent_col, inner.width());
-            y += 28.0 * s;
-            if let Some(path_text) = local_path {
-                y = paint::wrapped(&p, pos2(inner.left(), y), path_text, w::font(15.0 * s), dim_col, inner.width(), 2).bottom() + 10.0 * s;
-            }
-            y = paint::wrapped(&p, pos2(inner.left(), y), body_text, w::font(19.0 * s), dim_col, inner.width(), 3).bottom() + 20.0 * s;
+            paint_confirm_card_text(
+                &p, &layout, steam_skin, title_col, accent_col, dim_col,
+                title_text, label, local_path, body_text, s,
+            );
 
-            let btn_h = (54.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
             let cancel_id = confirm_cancel_id();
             let ok_id = confirm_ok_id(kind);
             bp.preferred = Some(cancel_id);
-            let cancel_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), btn_h));
-            let ok_rect = Rect::from_min_size(pos2(inner.left(), y + btn_h + 12.0 * s), vec2(inner.width(), btn_h));
+            let cancel_rect = layout.cancel_rect;
+            let ok_rect = layout.ok_rect;
             let ok_icon = if kind == ConfirmKind::Delete { icons::TRASH } else { icons::COPY };
             let (cancel_hit, ok_hit) = if steam_skin {
                 use super::super::steam_ui::primitives::{SpButtonKind, sp_button};
                 let sp_ok = if kind == ConfirmKind::Delete { SpButtonKind::Danger } else { SpButtonKind::InstallBlue };
-                let c = sp_button(ui, &mut bp.focus, cancel_id, cancel_rect, ui.clip_rect(), Some(icons::X), t!("Cancel"), SpButtonKind::Neutral, None, s);
-                let o = sp_button(ui, &mut bp.focus, ok_id, ok_rect, ui.clip_rect(), Some(ok_icon), ok_label, sp_ok, None, s);
+                let c = sp_button(ui, &mut bp.focus, cancel_id, cancel_rect, action_clip, Some(icons::X), t!("Cancel"), SpButtonKind::Neutral, None, s);
+                let o = sp_button(ui, &mut bp.focus, ok_id, ok_rect, action_clip, Some(ok_icon), ok_label, sp_ok, None, s);
                 (c, o)
             } else {
-                let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, ui.clip_rect(), Place::Page);
+                let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, action_clip, Place::Page);
                 let cancel_shown = paint::pill(ui, &f.t, cancel_rect, Some(icons::X), t!("Cancel"), Kind::Secondary, &cancel_hit, s, None);
                 if cancel_hit.focused {
                     bp.focus.ring_around(cancel_shown, cancel_shown.height() / 2.0);
                 }
-                let ok_hit = bp.focus.item(ui, ok_id, ok_rect, ui.clip_rect(), Place::Page);
+                let ok_hit = bp.focus.item(ui, ok_id, ok_rect, action_clip, Place::Page);
                 let ok_shown = paint::pill(ui, &f.t, ok_rect, Some(ok_icon), ok_label, ok_kind, &ok_hit, s, None);
                 if ok_hit.focused {
                     bp.focus.ring_around(ok_shown, ok_shown.height() / 2.0);
@@ -8262,7 +8416,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             // above and consume blocked activation here, before backend work.
             // Require the complete positive hit rectangle inside the actual
             // shown card and screen clip; Cancel/B never wait for review.
-            let action_clip = card.intersect(area).intersect(ui.clip_rect());
             let positive_rect = Rect::from_center_size(ok_rect.center(),
                 vec2(ok_rect.width().max(paint::MIN_HIT_TARGET_PX), ok_rect.height().max(paint::MIN_HIT_TARGET_PX)));
             let positive = if steam_skin {
@@ -13897,7 +14050,7 @@ mod tests {
             modified: SystemTime::UNIX_EPOCH + Duration::from_secs(12000 + (index % 9) as u64),
             view: MediaItemView {
                 title: if index % 2 == 0 { "card.PNG".into() } else { "écran.png".into() },
-                game_name: "Fixture".into(), timestamp: String::new(), local_only: true,
+                game_name: "Fixture".into(), timestamp: String::new(), clip_duration: None, local_only: true,
             },
         }).collect();
         Arc::new(MediaPagePaint {
@@ -13947,7 +14100,7 @@ mod tests {
             let baseline: Vec<_> = shots.into_iter().map(|shot| SteamMediaRow {
                 modified: SystemTime::UNIX_EPOCH + Duration::from_secs(shot.created),
                 view: MediaItemView { title: shot.title.clone(), game_name: "Fixture".into(),
-                    timestamp: String::new(), local_only: false },
+                    timestamp: String::new(), clip_duration: None, local_only: false },
                 app_id: Some(42), cloud: Some(shot), thumb: None, recording_duration: None, index: 0,
             }).collect();
             let expected: Vec<_> = ordered_steam_rows(&local.rows, &baseline, None, sort)
@@ -14442,7 +14595,7 @@ mod tests {
                 let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 600.0));
                 let title = "Long synthetic recording title ".repeat(8);
                 let view = MediaItemView { title, game_name: "Wrong filter".into(),
-                    timestamp: "2:59 · 42 MB".into(), local_only: true };
+                    timestamp: "42 MB".into(), clip_duration: Some("2:59".into()), local_only: true };
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let layout = steam_skin_views::layout_media_list_single_row(
                         Rect::from_min_size(pos2(16.0, 16.0), vec2(1000.0, 123.0 * scale)), scale);
@@ -14456,7 +14609,8 @@ mod tests {
                 out.textures_delta.clear();
                 assert!(text.iter().any(|t| t.contains("Exact game fixture")));
                 assert!(text.iter().any(|t| t.contains("Modified: 2026-12-28 23:30")));
-                assert!(text.iter().any(|t| t.contains("2:59 · 42 MB")));
+                assert!(text.iter().any(|t| t.contains("42 MB")));
+                assert_eq!(text.iter().filter(|t| t.contains("2:59")).count(), 1);
                 assert!(text.iter().all(|t| !t.contains("Wrong filter") && !t.contains("Screenshots")));
             }
         });
@@ -15158,7 +15312,8 @@ mod tests {
             app_id: Some(42),
             modified: SystemTime::UNIX_EPOCH,
             view: MediaItemView {
-                title: String::new(), game_name: String::new(), timestamp: String::new(), local_only: true,
+                title: String::new(), game_name: String::new(), timestamp: String::new(),
+                clip_duration: Some("0:02".to_owned()), local_only: true,
             },
         }
     }
@@ -18015,5 +18170,344 @@ mod tests {
             starts += 1;
         });
         assert_eq!(starts, 2);
+    }
+
+    fn synthetic_mkv(duration_ms: Option<u32>) -> Vec<u8> {
+        fn elem(id: &[u8], body: &[u8]) -> Vec<u8> {
+            let len = body.len();
+            assert!(len < 127);
+            let mut out = Vec::with_capacity(id.len() + 1 + len);
+            out.extend_from_slice(id);
+            out.push(0x80 | (len as u8));
+            out.extend_from_slice(body);
+            out
+        }
+        let ebml_header = elem(&[0x1a, 0x45, 0xdf, 0xa3], &elem(&[0x42, 0x82], b"matroska"));
+        let mut info_body = elem(&[0x2a, 0xd7, 0xb1], &[0x0f, 0x42, 0x40]);
+        if let Some(ms) = duration_ms {
+            info_body.extend_from_slice(&elem(&[0x44, 0x89], &(f64::from(ms)).to_be_bytes()));
+        }
+        let info = elem(&[0x15, 0x49, 0xa9, 0x66], &info_body);
+        let simple_block = elem(&[0xa3], &[0x81, 0x00, 0x00, 0x80, 0xaa]);
+        let cluster = elem(&[0x1f, 0x43, 0xb6, 0x75], &simple_block);
+        let mut segment_body = info;
+        segment_body.extend_from_slice(&cluster);
+        let segment = elem(&[0x18, 0x53, 0x80, 0x67], &segment_body);
+        let mut out = ebml_header;
+        out.extend_from_slice(&segment);
+        out
+    }
+
+    #[test]
+    fn m29e_recordings_scan_bounds_and_falls_back_to_verified_receipt_duration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let steam = root.join("steam");
+        let rec = root.join("recordings");
+        std::fs::create_dir_all(&rec).unwrap();
+
+        // (a) Container EBML Info.Duration (6500ms) > verified receipt duration (3200ms).
+        let inflated = rec.join("aurora_clip_42_100.mkv");
+        std::fs::write(&inflated, synthetic_mkv(Some(6_500))).unwrap();
+        assert_eq!(
+            local::media_manager::clip_trim_limit_ms(&mut File::open(&inflated).unwrap()),
+            Some(6_500)
+        );
+        // (b) Missing EBML Duration element (clip_trim_limit_ms -> None) with valid receipt (4000ms).
+        let missing_dur = rec.join("aurora_clip_42_200.mkv");
+        std::fs::write(&missing_dur, synthetic_mkv(None)).unwrap();
+        assert!(local::media_manager::clip_has_media_payload(&mut File::open(&missing_dur).unwrap()));
+        assert_eq!(
+            local::media_manager::clip_trim_limit_ms(&mut File::open(&missing_dur).unwrap()),
+            None
+        );
+        // (c) Container duration (2500ms) < verified receipt duration (4000ms) stays tightly bounded.
+        let shorter = rec.join("aurora_clip_42_300.mkv");
+        std::fs::write(&shorter, synthetic_mkv(Some(2_500))).unwrap();
+
+        let scope = recording::RecordingScope {
+            account: 7, app_id: 42, session: 5, output: "fixture".into(),
+        };
+        recording::persist_fixture_recording_asset(&rec, &scope, 1, &inflated, 3_200).unwrap();
+        recording::persist_fixture_recording_asset(&rec, &scope, 2, &missing_dur, 4_000).unwrap();
+        recording::persist_fixture_recording_asset(&rec, &scope, 3, &shorter, 4_000).unwrap();
+        let assets = recording::owned_recording_assets(&rec, 7);
+
+        let album = scan_filtered_impl(
+            &steam, 7, 42, false, SortOrder::Name, MediaTab::Clips, Some(&rec), Some(&assets),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(album.names.len(), 3);
+        assert_eq!(album.durations, vec![Some(3_200), Some(4_000), Some(2_500)]);
+
+        let rows = build_steam_media_items(&album, "Fixture", 42, steam_album_window(3), MediaTab::Clips);
+        assert_eq!(rows[0].recording_duration.as_deref(), Some("00:03.200"));
+        assert_eq!(rows[0].view.clip_duration.as_deref(), Some("00:03.200"));
+        assert_eq!(rows[1].recording_duration.as_deref(), Some("00:04"));
+        assert_eq!(rows[1].view.clip_duration.as_deref(), Some("00:04"));
+        assert_eq!(rows[2].recording_duration.as_deref(), Some("00:02.500"));
+        assert_eq!(rows[2].view.clip_duration.as_deref(), Some("00:02.500"));
+
+        // Isolated unowned fixture scan keeps raw measured container durations.
+        let unowned = scan_filtered_with_recordings(
+            &steam, 7, 42, false, SortOrder::Name, MediaTab::Clips, Some(&rec),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(unowned.durations, vec![Some(6_500), None, Some(2_500)]);
+    }
+
+    #[test]
+    fn m29e_confirm_modal_footer_fits_action_clip_and_executes_delete_at_compact_heights() {
+        use crate::bigpicture::focus::Focus;
+        use crate::bigpicture::steam_ui::primitives::{SpButtonKind, sp_button};
+
+        let long_path = "/home/aurora/.local/share/Steam/userdata/42/760/remote/730/screenshots/20261231_compact_viewport_confirm_delete_clip_target_file.png";
+        for lang in [
+            i18n::Lang::English,
+            i18n::Lang::Russian,
+            i18n::Lang::French,
+            i18n::Lang::Spanish,
+        ] {
+            crate::builtin::with_language(lang, || {
+                for height in [320.0_f32, 360.0, 420.0] {
+                    let root = tempfile::tempdir().unwrap();
+                    let root_path = root.path().canonicalize().unwrap();
+                    let dir_path = location(&root_path, 42, 730).unwrap();
+                    std::fs::create_dir_all(&dir_path).unwrap();
+                    let shot_name = "compact_target.png";
+                    let shot_path = dir_path.join(shot_name);
+                    std::fs::write(&shot_path, b"synthetic-delete-confirm").unwrap();
+
+                    let mut album = scan(&root_path, 42, 730, false, SortOrder::Newest)
+                        .unwrap()
+                        .unwrap();
+                    let meta = std::fs::symlink_metadata(&shot_path).unwrap();
+                    let fid = identity(&meta).unwrap();
+                    let fstamp = stamp(&meta).unwrap();
+                    album.selected_id = Some(fid);
+                    album.inspected = Some(fstamp);
+
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                    // Narrow compact viewport forces 2-line wrapped path + 3-line localized body
+                    // at 320px / 360px / 420px heights.
+                    let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(460.0, height));
+                    let mut focus = Focus::default();
+                    let mut keys = MediaD01KeyFence::default();
+                    let instance = next_media_d01_instance();
+                    let cancel_id = confirm_cancel_id();
+                    let ok_id = confirm_ok_id(ConfirmKind::Delete);
+                    let (title_text, body_text, ok_label, _) =
+                        ConfirmState::copy_for(ConfirmKind::Delete, MediaKind::Screenshot);
+
+                    let mut run_frame = |now: f64, focus_ok: bool, press: bool| -> (bool, bool, ConfirmCardLayout, Rect) {
+                        let mut outcome = None;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(area),
+                                time: Some(now),
+                                focused: true,
+                                ..Default::default()
+                            },
+                            |ui| {
+                                focus.current = Some(if focus_ok { ok_id } else { cancel_id });
+                                focus.begin(ui, None, press);
+                                let (s, card) = confirm_card_rect(area, 1.0, true);
+                                let identity = media_d01_identity(
+                                    instance,
+                                    Id::new((lang.code(), height.to_bits())),
+                                    card,
+                                    area.intersect(ui.clip_rect()),
+                                );
+                                let (shown, _chrome, guard) = zoo::paint_d01_entrance_gated(
+                                    ui, area, card, s, ui.is_enabled(), identity, true, 1.0,
+                                );
+                                let ready = keys.ready(ui, identity, guard.confirmation_allowed());
+                                let action_clip = shown.intersect(area).intersect(ui.clip_rect());
+                                let layout = confirm_card_layout(shown, s);
+                                let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+                                paint_confirm_card_text(
+                                    &p,
+                                    &layout,
+                                    true,
+                                    crate::bigpicture::steam_skin::SpPalette::HIGH_EMPHASIS,
+                                    crate::bigpicture::steam_skin::SpPalette::BLUE_8,
+                                    crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_11,
+                                    title_text,
+                                    shot_name,
+                                    Some(long_path),
+                                    body_text,
+                                    s,
+                                );
+                                let _c = sp_button(
+                                    ui, &mut focus, cancel_id, layout.cancel_rect, action_clip,
+                                    Some(icons::X), t!("Cancel"), SpButtonKind::Neutral, None, s,
+                                );
+                                let o = sp_button(
+                                    ui, &mut focus, ok_id, layout.ok_rect, action_clip,
+                                    Some(icons::TRASH), ok_label, SpButtonKind::Danger, None, s,
+                                );
+                                let positive_rect = Rect::from_center_size(
+                                    layout.ok_rect.center(),
+                                    vec2(
+                                        layout.ok_rect.width().max(paint::MIN_HIT_TARGET_PX),
+                                        layout.ok_rect.height().max(paint::MIN_HIT_TARGET_PX),
+                                    ),
+                                );
+                                let visible = media_d01_visible(ui, positive_rect, action_clip);
+                                let reviewed = ready && visible;
+                                if !reviewed {
+                                    focus.take_press();
+                                }
+                                let positive = media_d01_affirmative(
+                                    ui, ready, positive_rect, action_clip, o.activated, focus.moved,
+                                );
+                                drop(guard);
+                                focus.end(&[cancel_id], cancel_id);
+                                outcome = Some((visible, positive, layout, action_clip));
+                            },
+                        );
+                        out.textures_delta.clear();
+                        outcome.unwrap()
+                    };
+
+                    // First frame must be visible in action_clip yet blocked before review completes.
+                    let (vis0, pos0, layout0, clip0) = run_frame(1.0, true, true);
+                    assert!(vis0, "Confirm button must fit inside action_clip at height={height}, lang={lang:?}");
+                    assert!(!pos0, "Confirm must wait for review before executing");
+                    assert!(clip0.contains_rect(layout0.cancel_rect));
+                    assert!(clip0.contains_rect(layout0.ok_rect));
+                    assert!(layout0.cancel_rect.height() >= MIN_MEDIA_ACTION_PILL_HEIGHT - 1e-3);
+                    assert!(layout0.ok_rect.height() >= MIN_MEDIA_ACTION_PILL_HEIGHT - 1e-3);
+                    assert!(!layout0.cancel_rect.intersect(layout0.ok_rect).is_positive());
+                    assert!(!layout0.text_clip.intersect(layout0.cancel_rect).is_positive());
+                    assert!(!layout0.text_clip.intersect(layout0.ok_rect).is_positive());
+                    if height <= 360.0 {
+                        assert!(layout0.side_by_side, "compact viewport height={height} should use side-by-side footer");
+                    }
+
+                    // Neutral frame completes review; subsequent fresh press executes Confirm delete.
+                    let (vis1, pos1, _, _) = run_frame(1.05, true, false);
+                    assert!(vis1 && !pos1);
+                    let (vis2, pos2, _, _) = run_frame(1.10, true, true);
+                    assert!(vis2 && pos2, "Confirm delete must execute after review at height={height}, lang={lang:?}");
+                    assert!(album.delete_verified(std::ffi::OsStr::new(shot_name), fid, Some(fstamp)));
+                    assert!(!shot_path.exists());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn m29e_media_list_identity_row_separates_clip_duration_and_omits_blue_bar_for_screenshots() {
+        fn collect(
+            shape: &egui::Shape,
+            rects: &mut Vec<(Rect, Color32, f32)>,
+            texts: &mut Vec<(egui::Pos2, String)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(r) => rects.push((r.rect, r.fill, r.stroke.width)),
+                egui::Shape::Text(t) => texts.push((t.pos, t.galley.text().to_owned())),
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect(s, rects, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recordings");
+        let shot_dir = dir.path().join("shots");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        let album = Album {
+            dir: Some(Arc::new(File::open(&shot_dir).unwrap())),
+            path: shot_dir,
+            game_shots: Vec::new(),
+            recordings_dir: Some(Arc::new(File::open(&rec_dir).unwrap())),
+            recordings_path: Some(rec_dir),
+            names: vec![
+                std::ffi::OsString::from("aurora_clip_70_1700000200.mp4"),
+                std::ffi::OsString::from("boss_shot.png"),
+            ],
+            thumb_stamps: vec![None, None],
+            modified: vec![
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_200),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100),
+            ],
+            display_times: vec![
+                MediaTime::Recorded(1_700_000_200),
+                MediaTime::Modified(1_700_000_100),
+            ],
+            sizes: vec![42 * 1024 * 1024, 2 * 1024 * 1024],
+            durations: vec![Some(179_000), None],
+            sources: vec![EntrySource::Recordings, EntrySource::Primary],
+            at: 0,
+            label: "aurora_clip_70_1700000200.mp4".into(),
+            inspected: None,
+            selected_id: None,
+        };
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let rows = build_steam_media_items(&album, "VVVVVV", 70, steam_album_window(2), MediaTab::All);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].view.clip_duration.as_deref(), Some("02:59"));
+            assert!(!rows[0].view.timestamp.contains("02:59"));
+            assert!(rows[0].view.timestamp.contains("42.0 MB"));
+            assert!(rows[1].view.clip_duration.is_none());
+
+            for scale in [1.0_f32, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1353.5 * scale, 400.0 * scale));
+                let layout = steam_skin_views::layout_media_list_single_row(
+                    Rect::from_min_size(pos2(28.0 * scale, 20.0 * scale), vec2(1297.5 * scale, 123.0 * scale)),
+                    scale,
+                );
+
+                // Clip row: one blue bar below thumb_rect, duration once on right card, size/game/date on left card.
+                let mut clip_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    paint_media_list_identity_row(
+                        ui.painter(), &layout, &rows[0].view, "VVVVVV",
+                        "Game Recording · DATE: 2023-11-14 22:16", None, false, false, scale,
+                    );
+                });
+                clip_out.textures_delta.clear();
+                let mut clip_rects = Vec::new();
+                let mut clip_texts = Vec::new();
+                for s in &clip_out.shapes { collect(&s.shape, &mut clip_rects, &mut clip_texts); }
+                let clip_bars: Vec<Rect> = clip_rects
+                    .iter()
+                    .filter(|(_, fill, w)| *fill == steam_skin_views::STEAM_DOWNLOAD_NET_BLUE && *w == 0.0)
+                    .map(|(r, _, _)| *r)
+                    .collect();
+                assert_eq!(clip_bars.len(), 1);
+                assert!(clip_bars[0].min.y >= layout.thumb_rect.max.y - 1e-3);
+                assert!(!clip_bars[0].intersect(layout.thumb_rect).is_positive());
+                let dur_texts: Vec<_> = clip_texts.iter().filter(|(_, t)| t.contains("02:59")).collect();
+                assert_eq!(dur_texts.len(), 1, "clip duration must not be duplicated across left & right cards");
+                assert!(layout.right_card.contains(dur_texts[0].0));
+                assert!(clip_texts.iter().any(|(p, t)| t.contains("42.0 MB") && layout.left_card.contains(*p)));
+                assert!(clip_texts.iter().any(|(p, t)| t.contains("VVVVVV") && layout.left_card.contains(*p)));
+
+                // Screenshot row: zero blue bar, right card shows Screenshots.
+                let mut shot_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    paint_media_list_identity_row(
+                        ui.painter(), &layout, &rows[1].view, "VVVVVV",
+                        "Modified: 2023-11-14 22:15", None, false, false, scale,
+                    );
+                });
+                shot_out.textures_delta.clear();
+                let mut shot_rects = Vec::new();
+                let mut shot_texts = Vec::new();
+                for s in &shot_out.shapes { collect(&s.shape, &mut shot_rects, &mut shot_texts); }
+                assert!(!shot_rects.iter().any(|(_, fill, w)|
+                    *fill == steam_skin_views::STEAM_DOWNLOAD_NET_BLUE && *w == 0.0));
+                assert!(shot_texts.iter().any(|(p, t)| t == "Screenshots" && layout.right_card.contains(*p)));
+            }
+        });
     }
 }

@@ -2043,6 +2043,7 @@ pub(crate) struct MediaItemView {
     pub title: String,
     pub game_name: String,
     pub timestamp: String,
+    pub clip_duration: Option<String>,
     pub local_only: bool,
 }
 
@@ -2175,10 +2176,11 @@ pub(crate) fn layout_media_list_single_row(container: Rect, scale: f32) -> Media
         vec2(right_w, container.height()),
     );
 
-    let tpad_x = (14.0 * s).min(right_card.width() * 0.15);
-    let tpad_y = (10.0 * s).min(right_card.height() * 0.15);
+    let tpad_x = (16.0 * s).min(right_card.width() * 0.15);
+    let tpad_y = (12.0 * s).min(right_card.height() * 0.12);
+    let footer_reserve = (24.0 * s).min((right_card.height() - 2.0 * tpad_y).max(0.0) * 0.35);
     let max_tw = (right_card.width() - 2.0 * tpad_x).max(0.0);
-    let max_th = (right_card.height() - 2.0 * tpad_y).max(0.0);
+    let max_th = (right_card.height() - tpad_y - footer_reserve).max(0.0);
     let thumb_aspect = MEDIA_LIST_THUMB_W_CSS / MEDIA_LIST_THUMB_H_CSS;
     let mut thumb_w = (MEDIA_LIST_THUMB_W_CSS * s).min(max_tw * 0.55);
     let mut thumb_h = (MEDIA_LIST_THUMB_H_CSS * s).min(max_th);
@@ -2188,7 +2190,7 @@ pub(crate) fn layout_media_list_single_row(container: Rect, scale: f32) -> Media
         thumb_h = (thumb_w / thumb_aspect).min(max_th);
     }
     let thumb_rect = safe_rect(
-        pos2(right_card.left() + tpad_x, right_card.center().y - thumb_h * 0.5),
+        pos2(right_card.left() + tpad_x, right_card.top() + tpad_y),
         vec2(thumb_w, thumb_h),
     );
 
@@ -2479,7 +2481,10 @@ pub(crate) fn paint_media_list_row(
         );
     }
 
-    // Right card: 144×80 preview thumbnail + #1A9FFF bottom accent bar + duration/type label.
+    // Right card: 144×80 preview thumbnail; for clips only, place the #1A9FFF
+    // bar and duration strictly below `thumb_rect` (`tb1d1.media.list` [018]-[021])
+    // without occluding thumbnail pixels. Screenshots omit the blue bar entirely.
+    let mut clip_bar_bottom = row.thumb_rect.bottom();
     if row.thumb_rect.width() > 2.0 && row.thumb_rect.height() > 2.0 {
         let tex = texture.filter(|(_, size)| media_texture_is_drawable(row.thumb_rect, *size));
         p.rect_filled(row.thumb_rect, CornerRadius::ZERO, STEAM_BG_DEEP);
@@ -2494,31 +2499,72 @@ pub(crate) fn paint_media_list_row(
                 Color32::WHITE,
             );
         }
-        let bar_h = (3.0 * s).max(2.0).min(row.thumb_rect.height());
-        let accent_bar = safe_rect(
-            pos2(row.thumb_rect.left(), row.thumb_rect.bottom() - bar_h),
-            vec2(row.thumb_rect.width(), bar_h),
-        );
-        p.rect_filled(accent_bar, CornerRadius::ZERO, STEAM_DOWNLOAD_NET_BLUE);
+        if item.clip_duration.is_some() {
+            let below_h = (row.right_card.bottom() - row.thumb_rect.bottom()).max(0.0);
+            let bar_h = (3.0 * s).max(2.0).min(below_h);
+            let bar_w = (7.0 * s).max(4.0).min(row.thumb_rect.width());
+            if bar_h > 0.0 && bar_w > 0.0 {
+                let accent_bar = safe_rect(
+                    pos2(row.thumb_rect.left(), row.thumb_rect.bottom()),
+                    vec2(bar_w, bar_h),
+                );
+                p.rect_filled(accent_bar, CornerRadius::ZERO, STEAM_DOWNLOAD_NET_BLUE);
+                clip_bar_bottom = accent_bar.bottom();
+            }
+        }
     }
 
-    let info_left = row.thumb_rect.right() + 14.0 * s;
-    let info_w = (row.right_card.right() - 12.0 * s - info_left).max(0.0);
-    if info_w > 8.0 {
-        let (label, ink) = if !item.timestamp.is_empty() {
-            (item.timestamp.as_str(), STEAM_DOWNLOAD_NET_BLUE)
+    if let Some(duration) = item.clip_duration.as_deref() {
+        let label = if duration.is_empty() {
+            i18n::t!("Duration unknown")
         } else {
-            (i18n::t!("Screenshots"), STEAM_TEXT_MUTED)
+            duration
         };
-        paint::line(
-            p,
-            pos2(info_left, row.right_card.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            w::font_bold(13.5 * s),
-            ink,
-            info_w,
-        );
+        let below_top = clip_bar_bottom + 4.0 * s;
+        let below_avail = (row.right_card.bottom() - below_top).max(0.0);
+        let below_w = (row.right_card.right() - 12.0 * s - row.thumb_rect.left()).max(0.0);
+        if below_avail >= 12.0 * s && below_w > 8.0 {
+            let band = safe_rect(
+                pos2(row.thumb_rect.left(), below_top),
+                vec2(below_w, below_avail),
+            );
+            fit_label(
+                p,
+                band,
+                Align2::LEFT_TOP,
+                label,
+                w::font_bold(14.0 * s),
+                STEAM_DOWNLOAD_NET_BLUE,
+            );
+        } else {
+            let info_left = row.thumb_rect.right() + 14.0 * s;
+            let info_w = (row.right_card.right() - 12.0 * s - info_left).max(0.0);
+            if info_w > 8.0 {
+                paint::line(
+                    p,
+                    pos2(info_left, row.right_card.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    w::font_bold(14.0 * s),
+                    STEAM_DOWNLOAD_NET_BLUE,
+                    info_w,
+                );
+            }
+        }
+    } else {
+        let info_left = row.thumb_rect.right() + 14.0 * s;
+        let info_w = (row.right_card.right() - 12.0 * s - info_left).max(0.0);
+        if info_w > 8.0 {
+            paint::line(
+                p,
+                pos2(info_left, row.right_card.center().y),
+                Align2::LEFT_CENTER,
+                i18n::t!("Screenshots"),
+                w::font_bold(13.5 * s),
+                STEAM_TEXT_MUTED,
+                info_w,
+            );
+        }
     }
 
     if focused {
@@ -2538,6 +2584,9 @@ pub(crate) fn paint_media_list_row(
 const MEDIA_LOADING_ROWS: usize = 3;
 #[cfg(any(test, target_os = "linux"))]
 const MEDIA_GRID_MATTE: Color32 = Color32::from_rgb(0x18, 0x1a, 0x21);
+#[cfg(any(test, target_os = "linux"))]
+const MEDIA_GRID_BADGE_SCRIM: Color32 =
+    Color32::from_rgba_unmultiplied_const(0x0e, 0x14, 0x1b, 228);
 
 
 #[cfg(test)]
@@ -2709,12 +2758,37 @@ pub(crate) fn paint_media_grid_tile(
         );
     }
     if let Some(duration) = recording {
-        let label = if duration.is_empty() { "REC".to_owned() } else { format!("REC {duration}") };
-        let rect = safe_rect(
-            pos2(tile.rect.left() + 6.0 * s, tile.rect.bottom() - 24.0 * s),
-            vec2((tile.rect.width() - 12.0 * s).max(0.0), 21.0 * s),
+        let kind = i18n::t!("Video");
+        let label = if duration.is_empty() {
+            format!("{} {kind}", ui::icons::PLAY)
+        } else {
+            format!("{} {kind} · {duration}", ui::icons::PLAY)
+        };
+        let pad_x = 6.0 * s;
+        let max_w = (tile.rect.width() - 12.0 * s).max(0.0);
+        let font = w::font_semibold(13.0 * s);
+        let text_w = paint::text_width(&clipped, &label, font.clone());
+        let badge_w = (text_w + 2.0 * pad_x + 2.0 * s).min(max_w);
+        let badge_h = (22.0 * s).min((tile.rect.height() - 6.0 * s).max(0.0));
+        let scrim_rect = safe_rect(
+            pos2(tile.rect.left() + 6.0 * s, tile.rect.bottom() - badge_h - 4.0 * s),
+            vec2(badge_w, badge_h),
         );
-        fit_label(&clipped, rect, Align2::LEFT_CENTER, &label, w::font(13.0 * s), STEAM_DOWNLOAD_NET_BLUE);
+        if scrim_rect.width() > 2.0 && scrim_rect.height() > 2.0 {
+            clipped.rect_filled(scrim_rect, paint::radius(3.0 * s), MEDIA_GRID_BADGE_SCRIM);
+            let text_rect = safe_rect(
+                pos2(scrim_rect.left() + pad_x, scrim_rect.top()),
+                vec2((scrim_rect.width() - 2.0 * pad_x).max(0.0), scrim_rect.height()),
+            );
+            fit_label(
+                &clipped,
+                text_rect,
+                Align2::LEFT_CENTER,
+                &label,
+                font,
+                STEAM_DOWNLOAD_NET_BLUE,
+            );
+        }
     }
     if focused {
         paint_sharp_focus_frame(p, tile.rect, s);
@@ -3681,28 +3755,34 @@ mod tests {
 
     #[test]
     fn re5_media_grid_only_clips_paint_a_caption_and_pending_is_not_black() {
-        let ctx = egui::Context::default();
-        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 760.0));
-        let tiles = layout_media_grid_direct(bounds, 4, 1.0);
-        let tex = egui::TextureId::User(37);
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(0.0), ..Default::default() }, |ui| {
-            let p = ui.painter();
-            paint_media_grid_tile(p, &tiles[0], MediaGridPreview::Pending, None, false, 1.0);
-            paint_media_grid_tile(p, &tiles[1], MediaGridPreview::Unavailable, None, false, 1.0);
-            paint_media_grid_tile(p, &tiles[2], MediaGridPreview::Texture(tex, [384, 216]), None, false, 1.0);
-            paint_media_grid_tile(p, &tiles[3], MediaGridPreview::Texture(tex, [384, 216]), Some("2:59"), true, 1.0);
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let ctx = egui::Context::default();
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 760.0));
+            let tiles = layout_media_grid_direct(bounds, 4, 1.0);
+            let tex = egui::TextureId::User(37);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(0.0), ..Default::default() }, |ui| {
+                let p = ui.painter();
+                paint_media_grid_tile(p, &tiles[0], MediaGridPreview::Pending, None, false, 1.0);
+                paint_media_grid_tile(p, &tiles[1], MediaGridPreview::Unavailable, None, false, 1.0);
+                paint_media_grid_tile(p, &tiles[2], MediaGridPreview::Texture(tex, [384, 216]), None, false, 1.0);
+                paint_media_grid_tile(p, &tiles[3], MediaGridPreview::Texture(tex, [384, 216]), Some("2:59"), true, 1.0);
+            });
+            out.textures_delta.clear();
+            let captions: Vec<_> = out.shapes.iter().filter_map(|sh| match &sh.shape {
+                Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            }).collect();
+            let expected = format!("{} Video · 2:59", ui::icons::PLAY);
+            assert_eq!(captions, [expected.as_str()]);
+            let scrims = out.shapes.iter().filter(|s| matches!(&s.shape,
+                Shape::Rect(r) if r.fill == MEDIA_GRID_BADGE_SCRIM && r.stroke.width == 0.0)).count();
+            assert_eq!(scrims, 1);
+            let boxes = out.shapes.iter().filter(|s| matches!(&s.shape,
+                Shape::Rect(r) if r.fill == MEDIA_GRID_MATTE && r.stroke.width == 0.0)).count();
+            assert_eq!(boxes, 4);
+            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                Shape::Mesh(m) if m.texture_id == tex)).count(), 2);
         });
-        out.textures_delta.clear();
-        let captions: Vec<_> = out.shapes.iter().filter_map(|sh| match &sh.shape {
-            Shape::Text(t) => Some(t.galley.job.text.as_str()),
-            _ => None,
-        }).collect();
-        assert_eq!(captions, ["REC 2:59"]);
-        let boxes = out.shapes.iter().filter(|s| matches!(&s.shape,
-            Shape::Rect(r) if r.fill == MEDIA_GRID_MATTE && r.stroke.width == 0.0)).count();
-        assert_eq!(boxes, 4);
-        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
-            Shape::Mesh(m) if m.texture_id == tex)).count(), 2);
     }
 
     #[test]
@@ -4213,6 +4293,7 @@ mod tests {
                 title: "Shot".into(),
                 game_name: "Half-Life 2".into(),
                 timestamp: "Today".into(),
+                clip_duration: None,
                 local_only: true,
             };
             paint_media_list_row(p, &list.rows[0], &media_entry, None, false, true, 1.0);
@@ -4321,5 +4402,149 @@ mod tests {
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG)));
         let triangles = out.shapes.iter().filter(|sh| matches!(&sh.shape, Shape::Path(p) if p.closed && p.points.len() == 3)).count();
         assert_eq!(triangles, 2);
+    }
+
+    #[test]
+    fn m29e_media_list_row_clip_bar_and_no_duration_duplication_and_screenshot_has_no_blue_bar() {
+        fn collect_shapes(shape: &Shape, rects: &mut Vec<(Rect, Color32, f32)>, texts: &mut Vec<(Pos2, String)>) {
+            match shape {
+                Shape::Rect(r) => rects.push((r.rect, r.fill, r.stroke.width)),
+                Shape::Text(t) => texts.push((t.pos, t.galley.text().to_owned())),
+                Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect_shapes(s, rects, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        crate::builtin::with_language(i18n::Lang::English, || {
+            for scale in [1.0_f32, STEAMOS_VIEWS_DPR, 1.5] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5 * scale, 400.0 * scale));
+                let row_rect = Rect::from_min_size(
+                    pos2(28.0 * scale, 24.0 * scale),
+                    vec2(1297.5 * scale, MEDIA_LIST_ROW_HEIGHT_CSS * scale),
+                );
+                let layout = layout_media_list_single_row(row_rect, scale);
+
+                // Screenshot row must emit zero #1A9FFF accent bars.
+                let shot_item = MediaItemView {
+                    title: "boss_shot.png".into(),
+                    game_name: "VVVVVV".into(),
+                    timestamp: "1.2 MB".into(),
+                    clip_duration: None,
+                    local_only: true,
+                };
+                let mut shot_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    paint_media_list_row(ui.painter(), &layout, &shot_item, None, false, false, scale);
+                });
+                shot_out.textures_delta.clear();
+                let mut shot_rects = Vec::new();
+                let mut shot_texts = Vec::new();
+                for s in &shot_out.shapes {
+                    collect_shapes(&s.shape, &mut shot_rects, &mut shot_texts);
+                }
+                assert!(
+                    !shot_rects.iter().any(|(_, fill, stroke_w)| *fill == STEAM_DOWNLOAD_NET_BLUE && *stroke_w == 0.0),
+                    "screenshot list row must not emit a #1A9FFF recording bar at scale {scale}"
+                );
+                assert!(shot_texts.iter().any(|(pos, text)| text == "Screenshots" && layout.right_card.contains(*pos)));
+
+                // Clip row paints #1A9FFF bar strictly below thumb_rect (non-overlapping)
+                // and displays duration once on the right card without duplicating it on the left.
+                let clip_item = MediaItemView {
+                    title: "aurora_clip_70.mp4".into(),
+                    game_name: "VVVVVV".into(),
+                    timestamp: "42.0 MB".into(),
+                    clip_duration: Some("2:59".into()),
+                    local_only: true,
+                };
+                let mut clip_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    paint_media_list_row(ui.painter(), &layout, &clip_item, None, false, false, scale);
+                });
+                clip_out.textures_delta.clear();
+                let mut clip_rects = Vec::new();
+                let mut clip_texts = Vec::new();
+                for s in &clip_out.shapes {
+                    collect_shapes(&s.shape, &mut clip_rects, &mut clip_texts);
+                }
+                let blue_bars: Vec<Rect> = clip_rects
+                    .iter()
+                    .filter(|(_, fill, stroke_w)| *fill == STEAM_DOWNLOAD_NET_BLUE && *stroke_w == 0.0)
+                    .map(|(r, _, _)| *r)
+                    .collect();
+                assert_eq!(blue_bars.len(), 1, "clip list row should emit one #1A9FFF bar at scale {scale}");
+                let bar = blue_bars[0];
+                assert!(bar.min.y >= layout.thumb_rect.max.y - 1e-3, "blue bar must sit below thumb_rect");
+                assert!(!bar.intersect(layout.thumb_rect).is_positive(), "blue bar must not occlude thumb_rect");
+                assert_contains_rect(layout.right_card, bar, "clip blue bar inside right_card");
+
+                let duration_hits: Vec<_> = clip_texts.iter().filter(|(_, t)| t.contains("2:59")).collect();
+                assert_eq!(duration_hits.len(), 1, "duration must appear once on right card, not duplicated: {duration_hits:?}");
+                assert!(layout.right_card.contains(duration_hits[0].0));
+                assert!(!layout.left_card.contains(duration_hits[0].0));
+                assert!(clip_texts.iter().any(|(pos, t)| t.contains("42.0 MB") && layout.left_card.contains(*pos)));
+                assert!(!clip_texts.iter().any(|(pos, t)| t.contains("42.0 MB") && layout.right_card.contains(*pos)));
+            }
+        });
+    }
+
+    #[test]
+    fn m29e_media_grid_clip_badge_paints_dark_scrim_and_localized_text() {
+        for (lang, expected_word) in [
+            (i18n::Lang::English, "Video"),
+            (i18n::Lang::SimplifiedChinese, "视频"),
+            (i18n::Lang::Russian, "Видео"),
+            (i18n::Lang::French, "Vidéo"),
+            (i18n::Lang::Spanish, "Vídeo"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0_f32, STEAMOS_VIEWS_DPR] {
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1353.5 * scale, 761.5 * scale));
+                    let tiles = layout_media_grid_direct(bounds, 3, scale);
+                    let tex = egui::TextureId::User(91);
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(0.0), ..Default::default() }, |ui| {
+                        let p = ui.painter();
+                        // Tile 0: screenshot -> no badge scrim or text.
+                        paint_media_grid_tile(p, &tiles[0], MediaGridPreview::Texture(tex, [384, 216]), None, false, scale);
+                        // Tile 1: clip with duration -> dark scrim + localized badge with duration.
+                        paint_media_grid_tile(p, &tiles[1], MediaGridPreview::Texture(tex, [384, 216]), Some("2:59"), false, scale);
+                        // Tile 2: clip with unknown duration -> dark scrim + localized badge without "REC".
+                        paint_media_grid_tile(p, &tiles[2], MediaGridPreview::Texture(tex, [384, 216]), Some(""), false, scale);
+                    });
+                    out.textures_delta.clear();
+
+                    let mut scrim_positions = Vec::new();
+                    let mut text_positions = Vec::new();
+                    for (idx, sh) in out.shapes.iter().enumerate() {
+                        match &sh.shape {
+                            Shape::Rect(r) if r.fill == MEDIA_GRID_BADGE_SCRIM && r.stroke.width == 0.0 => {
+                                assert!(paint::relative_luminance(r.fill) < 0.08 && r.fill.a() >= 200);
+                                scrim_positions.push((idx, r.rect));
+                            }
+                            Shape::Text(t) => {
+                                let txt = t.galley.text().to_owned();
+                                assert!(!txt.contains("REC"), "grid clip badge must not hardcode 'REC': {txt}");
+                                text_positions.push((idx, t.pos, txt));
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(scrim_positions.len(), 2, "only the 2 clip tiles should paint a dark scrim");
+                    assert_eq!(text_positions.len(), 2, "only the 2 clip tiles should paint badge text");
+                    assert_contains_rect(tiles[1].rect, scrim_positions[0].1, "timed clip scrim in tile 1");
+                    assert_contains_rect(tiles[2].rect, scrim_positions[1].1, "unknown clip scrim in tile 2");
+                    assert!(!tiles[0].rect.intersects(scrim_positions[0].1));
+                    assert!(scrim_positions[0].0 < text_positions[0].0, "scrim must paint behind timed clip text");
+                    assert!(scrim_positions[1].0 < text_positions[1].0, "scrim must paint behind unknown clip text");
+                    assert!(text_positions[0].2.contains(expected_word) && text_positions[0].2.contains("2:59"));
+                    assert!(text_positions[1].2.contains(expected_word));
+                }
+            });
+        }
     }
 }
