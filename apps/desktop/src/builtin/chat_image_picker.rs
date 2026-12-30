@@ -80,20 +80,33 @@ pub(super) enum AttachmentSurface {
 #[derive(Clone, Copy)]
 pub(super) struct AttachmentPaint(AttachmentSurface, u64);
 
+pub(super) fn review_error_id(ctx: &egui::Context) -> Id {
+    Id::unique(("chat-image-review-error", ctx.viewport_id()))
+}
+
+pub(super) fn clear_review_error(ctx: &egui::Context) {
+    let error_id = review_error_id(ctx);
+    ctx.data_mut(|data| data.remove::<Id>(error_id));
+}
+
 /// A direct composer may be replaced by a room (or another peer) without a
 /// frame number gap. Retire the old modal separately from its local draft.
 pub(super) fn observe_attachment_surface(ctx: &egui::Context, surface: AttachmentSurface) -> bool {
     let key = Id::unique(("chat-attachment-surface", ctx.viewport_id()));
+    let error_key = review_error_id(ctx);
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|data| {
         let previous = data.get_temp::<AttachmentPaint>(key);
         let continuous = previous.is_some_and(|AttachmentPaint(old, seen)| {
             old == surface && (seen == frame || seen.checked_add(1) == Some(frame))
         });
-        if !continuous && let Some(AttachmentPaint(AttachmentSurface::Direct(id), _)) = previous {
-            data.remove::<ImagePicker>(id.with("image-picker"));
-            data.remove::<client::ChatAttachment>(id);
-            data.remove::<u64>(id.with("selected-frame"));
+        if !continuous {
+            data.remove::<Id>(error_key);
+            if let Some(AttachmentPaint(AttachmentSurface::Direct(id), _)) = previous {
+                data.remove::<ImagePicker>(id.with("image-picker"));
+                data.remove::<client::ChatAttachment>(id);
+                data.remove::<u64>(id.with("selected-frame"));
+            }
         }
         data.insert_temp(key, AttachmentPaint(surface, frame));
         continuous
@@ -168,6 +181,13 @@ pub(super) enum PickerOutcome {
     Canceled,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PickerResult {
+    Pending,
+    Picked(PathBuf),
+    Canceled,
+}
+
 fn picker_intent(
     cancel: bool,
     dismissed: bool,
@@ -232,14 +252,14 @@ impl ImagePicker {
         self.error = Some(error);
     }
 
-    pub(super) fn show(self, ui: &mut Ui, t: &Theme, id: Id) -> Option<PathBuf> {
+    pub(super) fn show(self, ui: &mut Ui, t: &Theme, id: Id) -> PickerResult {
         match self.draw(ui, t, id) {
             PickerOutcome::Pending(picker) => {
                 ui.ctx().data_mut(|data| data.insert_temp(id, picker));
-                None
+                PickerResult::Pending
             }
-            PickerOutcome::Picked(path) => Some(path),
-            PickerOutcome::Canceled => None,
+            PickerOutcome::Picked(path) => PickerResult::Picked(path),
+            PickerOutcome::Canceled => PickerResult::Canceled,
         }
     }
 
@@ -397,12 +417,14 @@ mod tests {
             data.insert_temp(id, client::ChatAttachment::Image(p.clone()));
             data.insert_temp(id.with("image-picker"), ImagePicker::default());
             data.insert_temp(id.with("selected-frame"), 0_u64);
+            data.insert_temp(review_error_id(&ctx), id);
         });
         assert!(!observe_attachment_surface(&ctx, AttachmentSurface::Group));
         assert!(!observe_attachment_surface(&ctx, AttachmentSurface::Direct(id)));
         assert!(ctx.data(|data| data.get_temp::<client::ChatAttachment>(id)).is_none());
         assert!(ctx.data(|data| data.get_temp::<ImagePicker>(id.with("image-picker"))).is_none());
         assert!(ctx.data(|data| data.get_temp::<u64>(id.with("selected-frame"))).is_none());
+        assert!(ctx.data(|data| data.get_temp::<Id>(review_error_id(&ctx))).is_none());
         assert_eq!(image_draft(&ctx, 1, 4, recipient), Some(p));
     }
 
@@ -512,7 +534,7 @@ mod tests {
         let t = Theme::default();
         let id = Id::unique("test-chat-image-picker");
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            assert!(ImagePicker::default().show(ui, &t, id).is_none());
+            assert_eq!(ImagePicker::default().show(ui, &t, id), PickerResult::Pending);
         });
         output.textures_delta.clear();
         let input = egui::RawInput {
@@ -529,7 +551,7 @@ mod tests {
             let picker = ui
                 .data_mut(|data| data.remove_temp::<ImagePicker>(id))
                 .unwrap();
-            assert!(picker.show(ui, &t, id).is_none());
+            assert_eq!(picker.show(ui, &t, id), PickerResult::Canceled);
             assert!(!ui.input(|input| input.key_pressed(Key::Escape)));
             assert!(ui.data(|data| data.get_temp::<ImagePicker>(id)).is_none());
         });
