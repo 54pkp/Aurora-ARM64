@@ -8755,6 +8755,78 @@ mod tests {
             [egui::TextureId::Managed(1190), egui::TextureId::Managed(1192)]);
     }
 
+
+    #[test]
+    fn m25h_hero_covered_preference_edges_preserve_blend_until_owned_reverse() {
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let ctx = egui::Context::default();
+        let stage = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 400.0));
+        let uris: Vec<_> = model.carousel.iter().map(|card| {
+            home_hero_uri(&art::hero(card.app_id), stage.size(), 1.0)
+        }).collect();
+        let loader = Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(vec![
+                (uris[0].clone(), HeroTestState::Ready(1800)),
+                (uris[1].clone(), HeroTestState::Ready(1801)),
+                (uris[2].clone(), HeroTestState::Pending),
+            ]),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        ctx.add_image_loader(loader.clone());
+        let render = |focus, at, foreground, animate| {
+            loader.calls.lock().unwrap().clear();
+            let mut meshes = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(stage), time: Some(at), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(stage);
+                    let mut shapes = Vec::new();
+                    hero_motion::paint(ui, stage, &model.carousel, focus, None, at,
+                        1.0, true, foreground, animate, 41, &mut shapes);
+                    meshes = shapes.into_iter().filter_map(|s| match s {
+                        Shape::Mesh(mesh) => Some((mesh.texture_id, mesh.vertices.clone())),
+                        _ => None,
+                    }).collect();
+                },
+            );
+            out.textures_delta.clear();
+            (meshes, loader.calls.lock().unwrap().clone())
+        };
+
+        let (initial, _) = render(Some(0), 1.0, true, true);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].0, egui::TextureId::Managed(1800));
+        render(Some(0), 9.0, true, true);
+        render(Some(1), 9.04, true, true);
+        let (blend, _) = render(Some(1), 9.16, true, true);
+        assert_eq!(blend.iter().map(|layer| layer.0).collect::<Vec<_>>(), [
+            egui::TextureId::Managed(1800), egui::TextureId::Managed(1801),
+        ]);
+
+        for (at, animate) in [(10.0, false), (100.0, true)] {
+            let (covered, requests) = render(None, at, false, animate);
+            assert_eq!(covered, blend, "covered Home retains the actual blend");
+            assert!(requests.is_empty(), "covered Home must not probe textures");
+        }
+
+        let (snapped, requests) = render(Some(0), 101.0, true, true);
+        assert_eq!(snapped, initial, "reverse to the leased exit at the unit pose");
+        assert!(requests.is_empty(), "reuse the exact outgoing still");
+        let (resumed, _) = render(Some(0), 101.01, true, true);
+        assert_eq!(resumed, initial, "the fresh pan does not consume the covered interval");
+
+        let (cold, _) = render(Some(2), 101.02, true, true);
+        assert_eq!(cold.len(), 1, "a pending third texture cannot drop the resident");
+        assert_eq!(cold[0].0, initial[0].0);
+        loader.assets.lock().unwrap()[2].1 = HeroTestState::Ready(1802);
+        let (ready, _) = render(Some(2), 101.03, true, true);
+        assert_eq!(ready, cold, "wait for the first boundary sample before the incoming layer");
+        let (done, _) = render(Some(2), 101.4, true, true);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, egui::TextureId::Managed(1802));
+    }
+
     #[test]
     fn home_hero_snap_pending_never_reveals_resident_art_on_header_or_clip() {
         let model = sample_home_model(HomeTab::WhatsNew);
