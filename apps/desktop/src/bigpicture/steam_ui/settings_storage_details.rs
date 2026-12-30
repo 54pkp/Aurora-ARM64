@@ -603,9 +603,11 @@ pub(super) struct StorageCopyCard {
 // Keep the existing byte/KB and oversized lower-bound conventions.
 fn list_amount(bytes: u128) -> String {
     let Ok(n) = u64::try_from(bytes) else { return storage_top_apps::recorded_bytes_label(bytes); };
-    if n < 1024 * 1024 { return ui::bytes(n); }
-    let (value, unit) = usage_amount(n);
-    let digits = format!("{value:.2}");
+    let Some((factor, unit)) = storage_amount_unit(n) else { return ui::bytes(n); };
+    if factor == 1024 {
+        return format!("{} {unit}", fixed_storage_amount(n, factor, 10));
+    }
+    let digits = fixed_storage_amount(n, factor, 100);
     format!("{} {unit}", digits.trim_end_matches('0').trim_end_matches('.'))
 }
 
@@ -1278,9 +1280,9 @@ pub(super) fn accounted_capacity_caption(usage: VolumeStorageUsage) -> Option<St
 }
 
 fn capacity_caption(free: u64, total: Option<u64>) -> String {
-    let free = ui::bytes(free);
+    let free = capacity_amount(free);
     let free = t!("{free} free", free = free);
-    total.map_or_else(|| free.to_string(), |total| format!("{free} / {}", ui::bytes(total)))
+    total.map_or_else(|| free.to_string(), |total| format!("{free} / {}", capacity_amount(total)))
 }
 
 pub(super) fn volume_caption(label: &str, entry: &StorageEntry) -> String {
@@ -1307,23 +1309,44 @@ fn usage_labels() -> [String; 6] {
         i18n::steam_loc_or("#ContentManagement_FreeSpace", t!("Free space"))]
 }
 
-// Match the storage legend's two decimal places without rounding any input
-// to the segment calculations or changing capacity captions elsewhere.
 fn usage_bytes(n: u64) -> String {
-    if n < 1024 { return ui::bytes(n); }
-    let (value, unit) = usage_amount(n);
-    format!("{value:.2} {unit}")
+    let Some((factor, unit)) = storage_amount_unit(n) else { return ui::bytes(n); };
+    format!("{} {unit}", fixed_storage_amount(n, factor, 100))
 }
 
-fn usage_amount(n: u64) -> (f64, &'static str) {
+pub(super) fn capacity_amount(n: u64) -> String {
+    let Some((factor, unit)) = storage_amount_unit(n) else { return ui::bytes(n); };
+    format!("{} {unit}", fixed_storage_amount(n, factor, 10))
+}
+
+fn storage_amount_unit(n: u64) -> Option<(u128, &'static str)> {
+    if n < 1024 {
+        return None;
+    }
     let units = [t!("KB"), t!("MB"), t!("GB"), t!("TB")];
-    let mut value = n as f64 / 1024.0;
+    let mut factor = 1024;
     let mut index = 0;
-    while value >= 1024.0 && index + 1 < units.len() {
-        value /= 1024.0;
+    // The caption uses tenths. When that would read 1024.0, promote all
+    // three surfaces together, including the more precise legend and list.
+    while index + 1 < units.len() && rounded_storage_amount(n, factor, 10) >= 10 * 1024 {
+        factor *= 1024;
         index += 1;
     }
-    (value, units[index])
+    Some((factor, units[index]))
+}
+
+fn rounded_storage_amount(n: u64, factor: u128, scale: u128) -> u128 {
+    let scaled = u128::from(n) * scale;
+    let (value, twice_remainder) = (scaled / factor, (scaled % factor) * 2);
+    // Keep the formatter's nearest-even ties without losing integer bits.
+    value + u128::from(twice_remainder > factor || (twice_remainder == factor && value % 2 != 0))
+}
+
+fn fixed_storage_amount(n: u64, factor: u128, scale: u128) -> String {
+    let rounded = rounded_storage_amount(n, factor, scale);
+    let (whole, fraction) = (rounded / scale, rounded % scale);
+    let digits = if scale == 10 { 1 } else { 2 };
+    format!("{whole}.{fraction:0digits$}")
 }
 
 fn volume_segments(values: [Option<u64>; 6], total: u64) -> Vec<(f32, egui::Color32)> {
@@ -4041,6 +4064,33 @@ mod tests {
         assert_eq!(list_amount(mb * 374 + mb * 4 / 10), format!("374.4 {}", t!("MB")));
         assert_eq!(list_amount(mb * 2048), format!("2 {}", t!("GB")));
         assert_eq!(list_amount(u128::MAX), storage_top_apps::recorded_bytes_label(u128::MAX));
+    }
+
+    #[test]
+    fn w52_storage_surfaces_share_units_at_rounding_boundaries_without_rounding_the_rail() {
+        for (factor, lower, higher) in [
+            (1_u64 << 10, t!("KB"), t!("MB")),
+            (1_u64 << 20, t!("MB"), t!("GB")),
+            (1_u64 << 30, t!("GB"), t!("TB")),
+        ] {
+            let total = factor * 1024;
+            let free = total - factor / 25;
+            assert_eq!(usage_bytes(free), format!("1.00 {higher}"));
+            assert_eq!(list_amount(u128::from(free)), format!("1 {higher}"));
+            assert_eq!(storage_top_apps::recorded_bytes_label(u128::from(free)), format!("1.0 {higher}"));
+            let caption = capacity_caption(free, Some(total));
+            assert_eq!(caption.matches(higher).count(), 2);
+            assert!(!caption.contains(lower));
+            let below = total - factor / 10;
+            assert!(usage_bytes(below).ends_with(lower));
+            assert!(list_amount(u128::from(below)).ends_with(lower));
+            let spans = root_capacity_spans([None, None, None, None, None, Some(free)], Some(total))
+                .expect("measured free uses the actual denominator");
+            assert!(spans[5].0 > 0.0);
+            assert_eq!(spans[5].1, 1.0);
+        }
+        assert_eq!(capacity_amount(0), ui::bytes(0));
+        assert_eq!(usage_bytes(u64::MAX), format!("16777216.00 {}", t!("TB")));
     }
 
     #[test]
