@@ -6,7 +6,6 @@ use crate::codec::FRAME;
 
 pub(crate) const TAPS: usize = 96;
 pub(crate) const WINDOW: usize = FRAME + TAPS - 1;
-const SILENT_RUN: usize = 32;
 const SILENT_REF_RESET: u8 = 6;
 const SUBBLOCK: usize = 96;
 const PREEMPH: f32 = 0.9;
@@ -256,9 +255,10 @@ impl Echo {
         }
         self.silent_ref_frames = 0;
 
-        // An aligned reference can still contain a tail during a silent mic
-        // run. Don't emit a negative copy or train on those samples, even if
-        // the run doesn't align with a hop. Keep normal zero crossings eligible.
+        // A mic dropout can be shorter than a hop or straddle two captures.
+        // Preserve consecutive signed zeros; at either edge even one zero can
+        // belong to the neighboring frame's dropout. No PCM history/lookahead
+        // is needed, and isolated interior zero crossings remain eligible.
         let mut active = [true; FRAME];
         let mut i = 0;
         while i < FRAME {
@@ -270,7 +270,7 @@ impl Echo {
             while i < FRAME && mic[i] == 0.0 {
                 i += 1;
             }
-            if i - start >= SILENT_RUN {
+            if i - start > 1 || start == 0 || i == FRAME {
                 active[start..i].fill(false);
             }
         }
