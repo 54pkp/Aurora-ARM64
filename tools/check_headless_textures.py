@@ -3,7 +3,8 @@
 
 No Rust build, dependencies or network. Scan project Rust sources/tests (not
 vendor/target); --base compares exact commit to working tree, allowing existing
-debt but not additional occurrences. This is a lexical ownership heuristic,
+debt but not additional occurrences; --changed-only (with --base) skips files
+whose bytes match --base before scanning. This is a lexical ownership heuristic,
 not a Rust type checker or proof that a called consumer implements an atlas.
 Exit 0 clean, 1 violations, 2 malformed/empty/incomplete scan.
 """
@@ -197,16 +198,72 @@ class Syntax:
                 j -= 1
         return scope + 1
 
-    def call_name(self, i: int) -> str:
-        # Nearest actual call, not one of the expression's inner braces.
+    def call_parens(self, i: int) -> tuple[str, int, int] | None:
+        # Nearest actual call (name, open_paren, close_paren), not an inner brace.
         for op in self.ancestors(i):
             if self.at(op) == "(":
-                if self.at(op - 1) == "!":
-                    return self.at(op - 2) + "!"
-                return self.at(op - 1)
+                name = self.at(op - 2) + "!" if self.at(op - 1) == "!" else self.at(op - 1)
+                return name, op, self.pair[op]
             if self.at(op) == "{":
                 break
-        return ""
+        return None
+
+    def call_name(self, i: int) -> str:
+        parens = self.call_parens(i)
+        return parens[0] if parens is not None else ""
+
+    def taken_value_consumed(self, alias: str, start: int, end: int) -> tuple[bool, bool]:
+        scope = self.parent[start]
+        limit = self.scope_end(start)
+        dropped = False
+        shadow_end = -1
+        for j in range(end, limit):
+            if j < shadow_end or self.at(j) != alias or self.at(j - 1) in {".", "::"}:
+                continue
+            if self.declaration(j):
+                if self.parent[j] == scope:
+                    break
+                shadow_end = self.scope_end(j)
+                continue
+            if self.at(j + 1) == "=" and self.parent[j] == scope:
+                break
+            if self.wildcard(j) or self.call_name(j) == "drop":
+                dropped = True
+                continue
+            if (self.seq(j + 1, ".", "clear", "(")
+                or self.seq(j + 1, ".", "drop_without_applying_deltas", "(")
+                or (self.at(j + 1) == "." and self.at(j + 2) in {"set", "free"}
+                    and self.seq(j + 3, ".", "clear", "("))):
+                dropped = True
+                continue
+            if (self.at(j + 1) == "." and self.at(j + 2) in {"is_empty", "len"}
+                or (self.at(j + 1) == "." and self.at(j + 2) in {"set", "free"}
+                    and self.at(j + 3) == "." and self.at(j + 4) in {"is_empty", "len"})):
+                continue
+            return True, False
+        return False, dropped
+
+    def take_result_consumed(self, op: int, close: int) -> tuple[bool, bool]:
+        """Return (consumed, explicitly_dropped) for a mem::take/replace call."""
+        if self.call_name(op) == "drop":
+            return False, True
+        if (self.seq(close + 1, ".", "clear", "(")
+            or self.seq(close + 1, ".", "drop_without_applying_deltas", "(")
+            or (self.at(close + 1) == "." and self.at(close + 2) in {"set", "free"}
+                and self.seq(close + 3, ".", "clear", "("))):
+            return False, True
+        if self.at(close + 1) != ";":
+            return True, False
+        lhs = self.binding(op)
+        if lhs:
+            alias, _ = lhs
+            if alias == "_":
+                return False, True
+            return self.taken_value_consumed(alias, op, close + 2)
+        stmt_start = self.statement_start(op)
+        if not any(x in {"let", "=", "return", "break", "yield"} for x in self.t[stmt_start:op]):
+            return False, True
+        return True, False
 
     def declaration(self, pos: int) -> bool:
         return self.at(pos - 1) == "let" or self.seq(pos - 2, "let", "mut")
@@ -292,16 +349,35 @@ class Syntax:
                     continue
                 if self.at(i + 3) == ".":
                     part, method = self.at(i + 4), self.at(i + 6)
-                    if part in {"set", "free"} and (
-                        (self.seq(i - 2, "&", "mut") and call in {"take", "replace", "swap", "append"})
-                        or (self.at(i + 5) == "." and method in {"drain", "into_iter"})
-                    ):
-                        parts.add(part)
-                        if parts == {"set", "free"}:
-                            handled = True
+                    if part in {"set", "free"}:
+                        if self.seq(i - 2, "&", "mut") and call in {"take", "replace"}:
+                            parens = self.call_parens(i)
+                            if parens is not None:
+                                used, was_dropped = self.take_result_consumed(parens[1], parens[2])
+                                if used:
+                                    parts.add(part)
+                                    if parts == {"set", "free"}:
+                                        handled = True
+                                elif was_dropped and not handled:
+                                    dropped = i
+                        elif (self.seq(i - 2, "&", "mut") and call in {"swap", "append"}) or (
+                            self.at(i + 5) == "." and method in {"drain", "into_iter"}
+                        ):
+                            parts.add(part)
+                            if parts == {"set", "free"}:
+                                handled = True
                     # is_empty/assertion, set/free reads are not a consumer.
                 elif self.seq(i - 2, "&", "mut"):
-                    handled = True  # real mutable delta consumer (atlas, upload, append)
+                    if call in {"take", "replace"}:
+                        parens = self.call_parens(i)
+                        if parens is not None:
+                            used, was_dropped = self.take_result_consumed(parens[1], parens[2])
+                            if used:
+                                handled = True
+                            elif was_dropped and not handled:
+                                dropped = i
+                    else:
+                        handled = True  # real mutable delta consumer (atlas, upload, append)
                 elif self.at(i - 1) != "&":
                     handled = True  # by-value delta transfer, e.g. renderer submission
                 continue
@@ -469,29 +545,43 @@ def blob_matches(data: bytes, oid: str) -> bool:
     return digest(data) == oid or (b"\r\n" in data and digest(data.replace(b"\r\n", b"\n")) == oid)
 
 
-def run(root: Path, base: str | None = None) -> int:
+def run(root: Path, base: str | None = None, changed_only: bool = False) -> int:
     if not root.is_absolute() or not root.is_dir():
         raise ValueError("--root must be an existing absolute source directory")
+    if changed_only and not base:
+        raise ValueError("--changed-only requires --base")
     root = root.resolve()
     old_files, renamed = changed_paths(root, base) if base else ({}, {})
     all_findings: list[Finding] = []
     new_findings: list[Finding] = []
-    file_count = frame_count = 0
+    file_count = changed_count = frame_count = 0
     for path, actual in source_files(root):
         file_count += 1
         try:
             raw = actual.read_bytes()
+        except OSError as err:
+            raise ValueError(f"{path}: {err}") from err
+        previous = renamed.get(path, path) if base else path
+        oid = old_files.get(previous) if base else None
+        unchanged = bool(base) and oid is not None and blob_matches(raw, oid)
+        if changed_only and unchanged:
+            continue
+        if changed_only:
+            changed_count += 1
+        try:
             findings, frames = scan_text(path, raw.decode("utf-8"))
         except (OSError, UnicodeError, ValueError) as err:
             raise ValueError(f"{path}: {err}") from err
         frame_count += frames
         all_findings.extend(findings)
-        if not base or not findings:
+        if not base or not findings or unchanged:
             continue
-        previous = renamed.get(path, path)
-        oid = old_files.get(previous)
-        if oid is not None and not blob_matches(raw, oid):
-            previous_findings, _ = scan_text(previous, git(root, "show", f"{base}:{previous}").decode("utf-8"))
+        if oid is not None:
+            try:
+                previous_text = git(root, "show", f"{base}:{previous}").decode("utf-8")
+                previous_findings, _ = scan_text(previous, previous_text)
+            except (OSError, UnicodeError, ValueError) as err:
+                raise ValueError(f"{base}:{previous}: {err}") from err
             available = Counter(f.key() for f in previous_findings)
             for finding in findings:
                 key = finding.key()
@@ -499,17 +589,24 @@ def run(root: Path, base: str | None = None) -> int:
                     available[key] -= 1
                 else:
                     new_findings.append(finding)
-        elif oid is None:
+        else:
             new_findings.extend(findings)
         # Exact base blob (including equivalent checkout line endings) has
         # identical lexical content. Untracked/modified files cannot bypass this.
-    if not file_count or not frame_count:
+    if not file_count or (not changed_only and not frame_count):
         raise ValueError(f"empty scan: {file_count} Rust files / {frame_count} run_ui/end_pass calls")
     shown = new_findings if base else all_findings
     for finding in sorted(shown, key=lambda f: (f.path, f.line, f.code)):
         print(f"{finding.path}:{finding.line}: {finding.code}: {REASONS[finding.code]}")
-    print(f"Scanned {file_count} Rust files; {frame_count} frame calls; {len(all_findings)} total violations"
-          + (f"; {len(new_findings)} new since {base}" if base else ""))
+    if changed_only:
+        print(
+            f"Changed-only since {base}: {file_count} files compared; "
+            f"{changed_count} changed scanned; {frame_count} frame calls; "
+            f"{len(new_findings)} new violations"
+        )
+    else:
+        print(f"Scanned {file_count} Rust files; {frame_count} frame calls; {len(all_findings)} total violations"
+              + (f"; {len(new_findings)} new since {base}" if base else ""))
     for code, count in sorted(Counter(f.code for f in shown).items()):
         print(f"  {code}: {count}")
     return int(bool(shown))
@@ -519,9 +616,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--base", help="full baseline commit SHA (new violations only)")
+    parser.add_argument(
+        "--changed-only",
+        action="store_true",
+        help="requires --base; skip files whose bytes match --base before scanning",
+    )
     args = parser.parse_args(argv)
     try:
-        return run(args.root, args.base)
+        return run(args.root, args.base, changed_only=args.changed_only)
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:
         print(f"texture lint: {error}", file=sys.stderr)
         return 2
