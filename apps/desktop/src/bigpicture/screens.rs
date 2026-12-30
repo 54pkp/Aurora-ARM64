@@ -31392,17 +31392,18 @@ mod store_and_market_bp_tests {
             let draw_loading = |bp: &mut BigPicture, time: f64, entered: bool,
                                 dir: Option<Dir>, frame: DiscoveryReturnFrame| {
                 assert!(!observe_discovery_queue_anchor(bp, &ctx, scope.clone(), None));
-                let _ = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                let mut output = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         bp.focus.begin(ui, dir, false);
                         let interacted = discovery_return_interacted(bp, ui);
-                        reconcile_discovery_details_return(bp, ctx, entered, frame, interacted);
+                        reconcile_discovery_details_return(bp, ui.ctx(), entered, frame, interacted);
                         let rect = egui::Rect::from_min_size(ui.min_rect().min + egui::vec2(12.0, 12.0),
                             egui::vec2(100.0, 40.0));
                         bp.focus.item(ui, loading, rect, ui.clip_rect(), Place::Page);
                         bp.focus.end(&[loading], loading);
                     });
                 });
+                output.textures_delta.clear();
             };
             draw_loading(&mut bp, 4.1, true, None, DiscoveryReturnFrame::Loading);
             assert_eq!(bp.focus.current, Some(loading), "real fallback must occur");
@@ -31430,11 +31431,11 @@ mod store_and_market_bp_tests {
             let events = if mode == "pointer" {
                 vec![egui::Event::PointerMoved(egui::pos2(500.0, 500.0))]
             } else { vec![] };
-            let _ = ctx.run(egui::RawInput { time: Some(4.5), events, ..Default::default() }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { time: Some(4.5), events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     bp.focus.begin(ui, None, mode == "confirm");
                     let interacted = discovery_return_interacted(&bp, ui);
-                    reconcile_discovery_details_return(&mut bp, ctx, false, DiscoveryReturnFrame::Card(card), interacted);
+                    reconcile_discovery_details_return(&mut bp, ui.ctx(), false, DiscoveryReturnFrame::Card(card), interacted);
                     let rect = egui::Rect::from_min_size(ui.min_rect().min + egui::vec2(12.0, 12.0),
                         egui::vec2(100.0, 40.0));
                     let clip = ui.clip_rect();
@@ -31444,6 +31445,7 @@ mod store_and_market_bp_tests {
                     bp.focus.end(&[next], next);
                 });
             });
+            output.textures_delta.clear();
             if mode == "neutral" {
                 assert_eq!(bp.focus.current, Some(opener));
                 assert_eq!(bp.page_focus_epoch, return_visit);
@@ -31637,7 +31639,8 @@ mod compatibility_tests {
 mod inventory_focus_tests {
     use super::{
         InventoryControlAction, InventoryTarget, MarketTab, activate_inventory_control, build_inventory_controls,
-        draw_inventory_focus_strip, inventory_item_chip_layout, is_steam_skin, parse_inventory_arg,
+        draw_inventory_focus_strip, inventory_active_location, inventory_item_chip_layout, is_steam_skin,
+        parse_inventory_arg,
     };
     use super::super::focus::{Dir, Focus, Place};
     use super::super::{BigPicture, Page};
