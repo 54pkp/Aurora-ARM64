@@ -118,7 +118,40 @@ fn showcase_readout(
     }
 }
 
+fn achievement_location(viewer: Option<SteamId>, subject: SteamId, app: AppId) -> Option<String> {
+    let viewer = viewer?;
+    if subject == 0 || app == 0 {
+        return None;
+    }
+    Some(if subject == viewer { app.to_string() } else { format!("{app}/{subject}") })
+}
+
 impl Profile {
+    /// Navigation belongs to the currently painted, readable profile visit.
+    fn showcase_viewer(&self, state: &client::State, subject: SteamId) -> Option<SteamId> {
+        let viewer = crate::offline_ui::session_owner(state)?;
+        let surface = self.surface?;
+        (state.online()
+            && state.launch_epoch != 0
+            && surface.viewer == Some(viewer)
+            && surface.epoch == state.launch_epoch
+            && surface.subject == subject
+            && self.viewing.unwrap_or(viewer) == subject
+            && self.vanity.is_none()
+            && self.section == super::Section::Profile
+            && surface.access == super::ProfileContentAccess::Open
+            && surface.remote_ready)
+            .then_some(viewer)
+    }
+
+    fn showcase_widget_scope(&self, subject: SteamId, index: usize, kind: i32)
+        -> (&'static str, SteamId, u64, u64, usize, i32)
+    {
+        // Alias consent already supplies a route generation, including Back
+        // to the same subject; the surface generation also follows session/access.
+        ("profile-showcase", subject, self.surface_generation, self.alias_menu_epoch, index, kind)
+    }
+
     fn request_showcases(&mut self, ctx: &Ctx, id: SteamId, retry: bool) {
         if !super::profile_session_live(ctx.state) {
             return;
@@ -200,7 +233,7 @@ impl Profile {
             if from_page.is_none() && !self.has_content(ctx, id, s) {
                 continue;
             }
-            ui.push_id(("profile-showcase", id, list_idx, s.kind), |ui| {
+            ui.push_id(self.showcase_widget_scope(id, list_idx, s.kind), |ui| {
                 panel(ui, t, |ui| {
                     // Steam shows artwork on its own, without a title bar.
                     if !matches!(s.kind, kind::ARTWORK | kind::SINGLE_ARTWORK) {
@@ -240,10 +273,11 @@ impl Profile {
     }
 
     fn showcase_body(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showcase) {
+        let viewer = self.showcase_viewer(ctx.state, id);
         match s.kind {
             kind::FAVORITE_GAME => {
                 if let Some(app) = s.slots.iter().map(|x| x.app_id).find(|a| *a != 0) {
-                    favorite_game(ui, t, ctx, id, app, s.games.iter().find(|g| g.app_id == app));
+                    favorite_game(ui, t, ctx, viewer, id, app, s.games.iter().find(|g| g.app_id == app));
                 }
             }
             kind::FAVORITE_GROUP => {
@@ -264,16 +298,21 @@ impl Profile {
             kind::RARE_ACHIEVEMENTS | kind::ACHIEVEMENTS => {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    for (slot, a) in s.slots.iter().filter_map(|x| x.achievement.as_ref().map(|a| (x, a))) {
-                        if achievement_icon(ui, t, a, 64.0) {
-                            ctx.navigate("achievements", Some(slot.app_id.to_string()));
+                    for (index, slot) in s.slots.iter().enumerate() {
+                        if let Some(a) = &slot.achievement {
+                            ui.push_id((index, slot.app_id, &slot.title), |ui| {
+                                let target = achievement_location(viewer, id, slot.app_id);
+                                if achievement_icon(ui, t, a, 64.0, target.is_some()) {
+                                    ctx.navigate("achievements", target);
+                                }
+                            });
                         }
                     }
                 });
             }
             kind::COMPLETIONIST => {
                 for g in &s.games {
-                    game_progress_row(ui, t, ctx, g);
+                    game_progress_row(ui, t, ctx, g, achievement_location(viewer, id, g.app_id));
                     ui.add_space(6.0);
                 }
             }
@@ -298,7 +337,7 @@ impl Profile {
         let size = 84.0;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for slot in s.slots.iter().filter(|x| x.asset_id != 0) {
+            for (index, slot) in s.slots.iter().enumerate().filter(|(_, x)| x.asset_id != 0) {
                 let (app, context) = (if slot.app_id == 0 { 753 } else { slot.app_id }, if slot.context_id == 0 { 6 } else { slot.context_id });
                 let key = (id, app, context);
                 let retry = ctx
@@ -316,36 +355,49 @@ impl Profile {
                     self.showcase_inventories.insert(key, now);
                     ctx.send(Command::LoadInventory { steam_id: id, app_id: app, context_id: context, language: i18n::language().steam_name().into() });
                 }
-                let item = ctx.state.inventories.get(&key).and_then(|inv| inv.items.iter().find(|i| i.asset_id == slot.asset_id)).cloned();
-                let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
-                ui.painter().rect_filled(r, t.corner_small(), t.raised);
+                let item = ctx.state.inventories.get(&key)
+                    .filter(|inv| inv.error.is_none() && (inv.steam_id, inv.app_id, inv.context_id) == key)
+                    .and_then(|inv| inv.items.iter().find(|i| i.asset_id == slot.asset_id && i.context_id == context))
+                    .cloned();
+                // Defaults above are useful for art lookup, not evidence of a
+                // deep link. A partial receipt may only prove an exact row it contains.
+                let target = (self.showcase_viewer(ctx.state, id).is_some()
+                    && slot.app_id != 0 && slot.context_id != 0 && item.is_some())
+                    .then(|| format!("{id}/{app}/@{context}/{}", slot.asset_id));
                 let page_item = self.cached_profile_page(ctx.state, id).and_then(|p| p.as_ref().ok())
                     .and_then(|p| p.showcase_items.iter().find(|(asset, _)| *asset == slot.asset_id))
                     .map(|(_, url)| url.as_str());
-                match &item {
-                    Some(item) => {
-                        if !w::paint_contain(ui, r.shrink(6.0), &art::econ(&item.icon, 192), Align2::CENTER_CENTER) {
-                            w::skeleton(ui, t, r.shrink(6.0), CornerRadius::same(4));
+                ui.push_id((index, key, slot.asset_id, target.is_some()), |ui| {
+                    let sense = if target.is_some() { Sense::click() } else { Sense::hover() };
+                    let (r, resp) = ui.allocate_exact_size(vec2(size, size), sense);
+                    ui.painter().rect_filled(r, t.corner_small(), t.raised);
+                    match &item {
+                        Some(item) => {
+                            if !w::paint_contain(ui, r.shrink(6.0), &art::econ(&item.icon, 192), Align2::CENTER_CENTER) {
+                                w::skeleton(ui, t, r.shrink(6.0), CornerRadius::same(4));
+                            }
+                            if let Some(c) = crate::builtin::inventory::rarity_color(item) {
+                                let bar = Rect::from_min_max(pos2(r.left() + 8.0, r.bottom() - 5.0), pos2(r.right() - 8.0, r.bottom() - 2.5));
+                                ui.painter().rect_filled(bar, CornerRadius::same(2), c);
+                            }
+                            let resp = resp.on_hover_text(format!("{}\n{}", item.name, item.kind));
+                            if let Some(target) = target {
+                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    ctx.navigate("inventory", Some(target));
+                                }
+                            }
                         }
-                        if let Some(c) = crate::builtin::inventory::rarity_color(item) {
-                            let bar = Rect::from_min_max(pos2(r.left() + 8.0, r.bottom() - 5.0), pos2(r.right() - 8.0, r.bottom() - 2.5));
-                            ui.painter().rect_filled(bar, CornerRadius::same(2), c);
+                        None if page_item.is_some() => {
+                            if let Some(url) = page_item {
+                                w::image_or_skeleton(ui, t, r.shrink(6.0), url, CornerRadius::same(4));
+                            }
                         }
-                        if resp.on_hover_text(format!("{}\n{}", item.name, item.kind)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            ctx.navigate("inventory", Some(format!("{id}/{app}")));
+                        None if ctx.state.inventories.contains_key(&key) => {
+                            w::placeholder(ui, t, r.shrink(6.0), "", CornerRadius::same(4));
                         }
+                        None => w::skeleton(ui, t, r.shrink(6.0), CornerRadius::same(4)),
                     }
-                    None if page_item.is_some() => {
-                        if let Some(url) = page_item {
-                            w::image_or_skeleton(ui, t, r.shrink(6.0), url, CornerRadius::same(4));
-                        }
-                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { ctx.navigate("inventory", Some(format!("{id}/{app}"))); }
-                    }
-                    None if ctx.state.inventories.contains_key(&key) => {
-                        w::placeholder(ui, t, r.shrink(6.0), "", CornerRadius::same(4));
-                    }
-                    None => w::skeleton(ui, t, r.shrink(6.0), CornerRadius::same(4)),
-                }
+                });
             }
         });
         if s.kind == kind::TRADE {
@@ -582,7 +634,7 @@ fn game_header(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, size: egui::Ve
     }
 }
 
-fn favorite_game(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, app: AppId, game: Option<&ShowcaseGame>) {
+fn favorite_game(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, viewer: Option<SteamId>, id: SteamId, app: AppId, game: Option<&ShowcaseGame>) {
     let avail = ui.available_width();
     let title = game_name(ctx, id, app);
     if avail < COMPACT_STACK_W {
@@ -609,12 +661,12 @@ fn favorite_game(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, app: AppId,
     });
     if let Some(g) = game.filter(|g| g.total > 0) {
         ui.add_space(10.0);
-        game_progress_row(ui, t, ctx, g);
+        game_progress_row(ui, t, ctx, g, achievement_location(viewer, id, app));
     }
 }
 
 /// "12 / 20 Achievements", rare count, progress bar and the rarest icons.
-fn game_progress_row(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &ShowcaseGame) {
+fn game_progress_row(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &ShowcaseGame, target: Option<String>) {
     let avail = ui.available_width();
     let stacked = avail < PROGRESS_STACK_W;
     let paint_bar = |ui: &mut Ui| {
@@ -644,10 +696,12 @@ fn game_progress_row(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &ShowcaseGame) {
         });
     };
     let mut paint_icons = |ui: &mut Ui| {
-        for a in g.recent.iter().take(5) {
-            if achievement_icon(ui, t, a, 36.0) {
-                ctx.navigate("achievements", Some(g.app_id.to_string()));
-            }
+        for (index, a) in g.recent.iter().take(5).enumerate() {
+            ui.push_id((index, g.app_id, &a.name, target.is_some()), |ui| {
+                if achievement_icon(ui, t, a, 36.0, target.is_some()) {
+                    ctx.navigate("achievements", target.clone());
+                }
+            });
         }
         let more = g.unlocked.saturating_sub(g.recent.len().min(5) as u32);
         if more > 0 {
@@ -679,13 +733,15 @@ fn game_progress_row(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &ShowcaseGame) {
     }
 }
 
-fn achievement_icon(ui: &mut Ui, t: &Theme, a: &ShowcaseAchievement, size: f32) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+fn achievement_icon(ui: &mut Ui, t: &Theme, a: &ShowcaseAchievement, size: f32, linked: bool) -> bool {
+    let sense = if linked { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(vec2(size, size), sense);
     if a.icon.is_empty() || !w::paint_cover(ui, r, &a.icon, CornerRadius::same(3)) {
         w::skeleton(ui, t, r, CornerRadius::same(3));
     }
     let tip = format!("{}\n{}\n{}", a.name, a.description, t!("{pct}% of players have this achievement", pct = format!("{:.1}", a.percent)));
-    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    let resp = resp.on_hover_text(tip);
+    linked && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn favorite_group(ui: &mut Ui, t: &Theme, g: &model::ShowcaseGroup) {
@@ -941,6 +997,230 @@ fn review(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showcase) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VIEWER: SteamId = 76561198000000000;
+    const SUBJECT: SteamId = 76561198000000001;
+    const OTHER_SUBJECT: SteamId = 76561198000000002;
+    const APP: AppId = 730;
+
+    fn showcase_session() -> client::State {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: VIEWER, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: VIEWER, epoch: 1 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state
+    }
+
+    fn open_showcase_visit(profile: &mut Profile, subject: SteamId, access: super::super::ProfileContentAccess) {
+        use extensions::Extension;
+        let arg = subject.to_string();
+        profile.on_navigate("profile", Some(&arg));
+        profile.bind_surface(super::super::ProfileSurface {
+            viewer: Some(VIEWER), epoch: 1, subject, access,
+            remote_ready: true, steam_layout: true,
+        });
+    }
+
+    struct ShowcaseFrames {
+        gui: egui::Context,
+        local: local::LocalState,
+        theme: Theme,
+        client: client::Client,
+        _commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
+        registry: extensions::Registry,
+    }
+
+    impl ShowcaseFrames {
+        fn new() -> Self {
+            let gui = egui::Context::default();
+            ui::install_fonts(&gui);
+            let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
+            Self {
+                gui,
+                local: local::LocalState::default(),
+                theme: Theme::default(),
+                client: client::Client::from_sender(tx),
+                _commands: commands,
+                registry: extensions::Registry::default(),
+            }
+        }
+
+        fn frame(&mut self, profile: &mut Profile, state: &client::State, subject: SteamId,
+                 events: Vec<egui::Event>, side: f32) -> (Option<egui::Pos2>, Vec<extensions::Action>) {
+            let mut actions = Vec::new();
+            let mut ctx = Ctx::new(state, &self.local, &self.theme, 1.0, &self.client, &mut self.registry, &mut actions);
+            let mut out = self.gui.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(520.0, 520.0))),
+                events,
+                ..Default::default()
+            }, |ui| profile.showcases(ui, &self.theme, &mut ctx, subject));
+            let hit = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(tile) if tile.rect.size() == vec2(side, side) =>
+                    Some(tile.rect.center()),
+                _ => None,
+            });
+            crate::test_textures::finish_frame(&self.gui, &mut out);
+            (hit, actions)
+        }
+
+        fn press(&mut self, profile: &mut Profile, state: &client::State, subject: SteamId, side: f32) -> egui::Pos2 {
+            let hit = self.frame(profile, state, subject, vec![], side).0.expect("a visible showcase card");
+            self.frame(profile, state, subject, vec![egui::Event::PointerMoved(hit)], side);
+            assert!(self.frame(profile, state, subject, vec![showcase_pointer(hit, true)], side).1.is_empty());
+            hit
+        }
+
+        fn click(&mut self, profile: &mut Profile, state: &client::State, subject: SteamId, side: f32)
+            -> Vec<extensions::Action>
+        {
+            let hit = self.press(profile, state, subject, side);
+            self.frame(profile, state, subject, vec![showcase_pointer(hit, false)], side).1
+        }
+    }
+
+    fn showcase_pointer(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn only_navigation(actions: &[extensions::Action]) -> (&str, &str) {
+        match actions {
+            [extensions::Action::Navigate { page, arg: Some(arg) }] => (page, arg),
+            _ => panic!("expected exactly one in-app navigation"),
+        }
+    }
+
+    #[test]
+    fn m30h_showcase_achievement_click_preserves_profile_subject() {
+        use super::super::ProfileContentAccess::{Open, Private};
+        use crate::builtin::hub::View;
+
+        let mut profile = Profile::default();
+        let mut state = showcase_session();
+        let mut frames = ShowcaseFrames::new();
+        let achievement = ShowcaseAchievement { name: "Synthetic achievement".into(), ..Default::default() };
+        let make = |kind, app_id| Showcase {
+            kind,
+            slots: vec![model::ShowcaseSlot { app_id, achievement: Some(achievement.clone()), ..Default::default() }],
+            games: vec![ShowcaseGame { app_id, unlocked: 1, total: 2, recent: vec![achievement.clone()], ..Default::default() }],
+            ..Default::default()
+        };
+
+        for (kind, side) in [(kind::RARE_ACHIEVEMENTS, 64.0), (kind::ACHIEVEMENTS, 64.0),
+                            (kind::FAVORITE_GAME, 36.0), (kind::COMPLETIONIST, 36.0)] {
+            state.showcases.insert(SUBJECT, Ok(vec![make(kind, APP)]));
+            open_showcase_visit(&mut profile, SUBJECT, Open);
+            let actions = frames.click(&mut profile, &state, SUBJECT, side);
+            let (page, arg) = only_navigation(&actions);
+            assert!(matches!(View::from_page(page, Some(arg)),
+                Some(View::Achievements { app: APP, friend: Some(SUBJECT) })));
+        }
+
+        state.showcases.insert(VIEWER, Ok(vec![make(kind::ACHIEVEMENTS, APP)]));
+        open_showcase_visit(&mut profile, VIEWER, Open);
+        let actions = frames.click(&mut profile, &state, VIEWER, 64.0);
+        let (page, arg) = only_navigation(&actions);
+        assert!(matches!(View::from_page(page, Some(arg)),
+            Some(View::Achievements { app: APP, friend: None })));
+
+        state.showcases.insert(SUBJECT, Ok(vec![make(kind::ACHIEVEMENTS, 0)]));
+        open_showcase_visit(&mut profile, SUBJECT, Open);
+        assert!(frames.click(&mut profile, &state, SUBJECT, 64.0).is_empty());
+        state.showcases.insert(SUBJECT, Ok(vec![make(kind::ACHIEVEMENTS, APP)]));
+        open_showcase_visit(&mut profile, SUBJECT, Private);
+        assert!(frames.click(&mut profile, &state, SUBJECT, 64.0).is_empty());
+
+        open_showcase_visit(&mut profile, SUBJECT, Open);
+        let hit = frames.press(&mut profile, &state, SUBJECT, 64.0);
+        state.showcases.insert(OTHER_SUBJECT, Ok(vec![make(kind::ACHIEVEMENTS, APP)]));
+        open_showcase_visit(&mut profile, OTHER_SUBJECT, Open);
+        frames.frame(&mut profile, &state, OTHER_SUBJECT, vec![], 64.0);
+        // Deliver the existing host's Back route to the same profile.
+        open_showcase_visit(&mut profile, SUBJECT, Open);
+        assert!(frames.frame(&mut profile, &state, SUBJECT, vec![showcase_pointer(hit, false)], 64.0).1.is_empty());
+
+        let actions = frames.click(&mut profile, &state, SUBJECT, 64.0);
+        let (page, arg) = only_navigation(&actions);
+        assert!(matches!(View::from_page(page, Some(arg)),
+            Some(View::Achievements { app: APP, friend: Some(SUBJECT) })));
+
+        profile.surface = None;
+        assert!(frames.click(&mut profile, &state, SUBJECT, 64.0).is_empty());
+    }
+
+    #[test]
+    fn m30h_showcase_item_click_keeps_exact_inventory_location() {
+        use super::super::ProfileContentAccess::Open;
+        use crate::builtin::inventory::inventory_location;
+
+        let mut profile = Profile::default();
+        let mut state = showcase_session();
+        let mut frames = ShowcaseFrames::new();
+        let slot = |context_id, asset_id| Showcase {
+            kind: kind::ITEMS,
+            slots: vec![model::ShowcaseSlot { app_id: APP, context_id, asset_id, ..Default::default() }],
+            ..Default::default()
+        };
+        let item = |context_id, asset_id| model::InventoryItem {
+            name: "Identical synthetic name".into(),
+            kind: format!("Synthetic detail for context {context_id}"),
+            context_id, asset_id, ..Default::default()
+        };
+        let inventory = |cx, items, total, error| model::Inventory {
+            steam_id: SUBJECT, app_id: APP, context_id: cx, items, total, error,
+        };
+        state.inventories.insert((SUBJECT, APP, 2), inventory(2, vec![item(2, 11)], 1, None));
+        state.inventories.insert((SUBJECT, APP, 4), inventory(4, vec![item(4, 42)], 1, None));
+        state.showcases.insert(SUBJECT, Ok(vec![slot(4, 42)]));
+        open_showcase_visit(&mut profile, SUBJECT, Open);
+        let actions = frames.click(&mut profile, &state, SUBJECT, 84.0);
+        let (page, arg) = only_navigation(&actions);
+        assert_eq!(page, "inventory");
+        assert_eq!(inventory_location(Some(arg)), (Some(SUBJECT), Some(APP), Some(4), Some(42)));
+
+        // Exercise the existing destination with the emitted action, after a
+        // previous location for this same app selected the other context.
+        use extensions::Extension;
+        let mut destination = crate::builtin::inventory::Inventory::default();
+        destination.on_navigate("inventory", Some(&format!("{SUBJECT}/{APP}/@2/11")));
+        destination.on_navigate(page, Some(arg));
+        state.inventory_apps.insert(SUBJECT, Ok(Vec::new()));
+        let mut ignored = Vec::new();
+        let mut ctx = Ctx::new(&state, &frames.local, &frames.theme, 1.0, &frames.client, &mut frames.registry, &mut ignored);
+        let mut out = frames.gui.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 560.0))),
+            ..Default::default()
+        }, |ui| destination.page(page, ui, &mut ctx));
+        crate::test_textures::finish_frame(&frames.gui, &mut out);
+        let details = |suffix: &str| out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(text) if text.galley.text() == suffix));
+        assert!(details("Synthetic detail for context 4"));
+        assert!(!details("Synthetic detail for context 2"));
+
+        let hit = frames.press(&mut profile, &state, SUBJECT, 84.0);
+        state.showcases.insert(SUBJECT, Ok(vec![slot(2, 11)]));
+        assert!(frames.frame(&mut profile, &state, SUBJECT, vec![showcase_pointer(hit, false)], 84.0).1.is_empty(),
+            "an inventory receipt cannot move the click to a different card");
+        let actions = frames.click(&mut profile, &state, SUBJECT, 84.0);
+        let (_, arg) = only_navigation(&actions);
+        assert_eq!(inventory_location(Some(arg)), (Some(SUBJECT), Some(APP), Some(2), Some(11)));
+
+        state.showcases.insert(SUBJECT, Ok(vec![slot(4, 42)]));
+        // Incomplete or erroneous reads cannot infer a same-named substitute,
+        // nor trust a retained asset row inside a failed receipt.
+        for unread in [
+            inventory(4, vec![item(4, 99), item(2, 42)], 3, None),
+            inventory(4, vec![item(4, 42)], 1, Some("private".into())),
+            inventory(2, vec![item(4, 42)], 1, None),
+        ] {
+            state.inventories.insert((SUBJECT, APP, 4), unread);
+            assert!(frames.click(&mut profile, &state, SUBJECT, 84.0).is_empty());
+        }
+        open_showcase_visit(&mut profile, SUBJECT, Open);
+        state.inventories.insert((SUBJECT, APP, 4), inventory(4, vec![item(4, 42)], 1, None));
+        let actions = frames.click(&mut profile, &state, SUBJECT, 84.0);
+        let (_, arg) = only_navigation(&actions);
+        assert_eq!(inventory_location(Some(arg)), (Some(SUBJECT), Some(APP), Some(4), Some(42)));
+    }
 
     #[test]
     fn showcase_pending_survives_page_result_and_retries_only_after_its_own_error() {
