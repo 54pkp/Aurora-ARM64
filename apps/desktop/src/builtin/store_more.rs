@@ -9,6 +9,8 @@ use egui::{Align, Align2, Color32, Layout, Pos2, Rect, Sense, Stroke, Ui, pos2, 
 use extensions::Ctx;
 use i18n::t;
 use model::{AppId, SteamId};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use store::query::{Filters, QueryItem, Sort};
 use ui::{Theme, icons, widgets as w};
 
@@ -265,12 +267,60 @@ pub(crate) struct NativeShelfCard {
 
 #[derive(Clone)]
 pub(crate) enum NativeShelfStatus {
-    Loading, Failed, Ready { items: Vec<NativeShelfCard>, checking: bool, total: Option<u64> },
+    Loading,
+    Failed,
+    Ready {
+        items: Vec<NativeShelfCard>,
+        classification: NativeShelfClassification,
+        total: Option<u64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeShelfClassification {
+    Complete,
+    Checking,
+    Unavailable { can_retry: bool },
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum NativeShelfAction {
-    Price(Option<u32>), Previous, Next, Retry, Open(AppId),
+    Price(Option<u32>), Previous, Next, Retry, RetryRatings, Open(AppId),
+}
+
+const SHELF_RATINGS_RETRY_DELAY: Duration = Duration::from_millis(450);
+
+pub(super) type NativeShelfRatingsWorker = (Shared<HashMap<AppId, Vec<u32>>>, tokio::task::AbortHandle);
+
+/// Owned by this scope, visit, source query and cursor. The worker has a weak
+/// destination and is aborted on retirement. Neither omissions nor errors are
+/// descriptor evidence, and neither can trigger a new worker on paint.
+#[derive(Default)]
+struct NativeShelfRatings {
+    worker: Option<NativeShelfRatingsWorker>,
+    known: HashMap<AppId, Vec<u32>>,
+    retry_at: Option<Instant>,
+}
+
+impl NativeShelfRatings {
+    fn observe(&mut self, now: Instant) {
+        let result = self.worker.as_ref().and_then(|(slot, _)| snapshot(slot));
+        if let Some(result) = result {
+            self.worker = None;
+            if let Ok(received) = result {
+                self.known.extend(received);
+            }
+            self.retry_at = Some(now + SHELF_RATINGS_RETRY_DELAY);
+        }
+    }
+}
+
+impl Drop for NativeShelfRatings {
+    fn drop(&mut self) {
+        if let Some((_, abort)) = self.worker.take() {
+            abort.abort();
+        }
+    }
 }
 
 pub(super) struct NativeShelfRead {
@@ -282,6 +332,7 @@ pub(super) struct NativeShelfRead {
     page: usize,
     request: u64,
     slot: Option<(Shared<std::sync::Arc<(Vec<QueryItem>,PageRest)>>,tokio::task::AbortHandle)>,
+    ratings: NativeShelfRatings,
 }
 
 impl Drop for NativeShelfRead {
@@ -290,7 +341,8 @@ impl Drop for NativeShelfRead {
 
 impl NativeShelfRead {
     fn new(scope:NativeShelfScope,kind:NativeShelf,visit:u64)->Self {
-        Self {scope,kind,visit,limit:None,starts:vec![0],page:0,request:0,slot:None}
+        Self {scope,kind,visit,limit:None,starts:vec![0],page:0,request:0,slot:None,
+            ratings:NativeShelfRatings::default()}
     }
     fn start(&self)->u32 { self.starts[self.page] }
     fn stamp(&self)->NativeShelfStamp {
@@ -300,6 +352,7 @@ impl NativeShelfRead {
     fn retire_worker(&mut self) {
         if let Some((_,abort))=self.slot.take(){abort.abort();}
         self.request=0;
+        self.ratings=NativeShelfRatings::default();
     }
     fn result(&self)->Option<Result<std::sync::Arc<(Vec<QueryItem>,PageRest)>,String>> {
         self.slot.as_ref().and_then(|(slot,_)|snapshot(slot))
@@ -436,7 +489,28 @@ impl Store {
         self.close_native_shelf();
         self.native_shelf_access_generation=self.native_shelf_access_generation.wrapping_add(1);
     }
+    fn native_shelf_rating_visibility(&self, read: &NativeShelfRead, id: AppId) -> Option<bool> {
+        if self.allowed.contains(&id) || self.hidden.is_empty() {
+            return Some(true);
+        }
+        let cached = self.cached_rating_visibility(id);
+        let scoped = read.ratings.known.get(&id).map(|ids| self.rating_allows(ids));
+        match (cached, scoped) {
+            // A denial in either current projection still fences the card.
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            _ => cached.or(scoped),
+        }
+    }
+
     pub(crate) fn native_shelf_page(&mut self,ctx:&Ctx,kind:NativeShelf,visit:u64,allow_start:bool)->Option<NativeShelfPage> {
+        self.native_shelf_page_at(ctx, kind, visit, allow_start, Instant::now(), Self::fetch_shelf_ratings)
+    }
+
+    fn native_shelf_page_at(
+        &mut self, ctx: &Ctx, kind: NativeShelf, visit: u64, allow_start: bool,
+        rating_now: Instant,
+        start_ratings: impl FnOnce(&Self, Vec<AppId>) -> NativeShelfRatingsWorker,
+    ) -> Option<NativeShelfPage> {
         let scope=self.native_shelf_scope(ctx)?;
         if self.native_shelf.as_ref().is_none_or(|read|read.scope!=scope || read.kind!=kind || read.visit!=visit) {
             self.native_shelf=Some(NativeShelfRead::new(scope,kind,visit));
@@ -464,6 +538,7 @@ impl Store {
             read.request=self.native_shelf_request_sequence;
             read.slot=Some(worker);
         }
+        self.native_shelf.as_mut()?.ratings.observe(rating_now);
         let read=self.native_shelf.as_ref()?;
         let stamp=read.stamp();
         let page=read.page;
@@ -478,17 +553,14 @@ impl Store {
             None=>NativeShelfStatus::Loading,
             Some(Err(_))=>NativeShelfStatus::Failed,
             Some(Ok(result))=>{
-                let mut checking=false;
+                let mut unknown=Vec::new();
                 let mut seen=std::collections::HashSet::new();
                 let mut items=Vec::new();
                 for item in &result.0 {
                     let offer=native_query_offer_at(item,now);
                     if !native_shelf_item_allowed(item,kind,limit,currency,offer.as_ref())
                         || !seen.insert(item.app_id) {continue;}
-                    let visibility=if allow_start {self.safe(item.app_id)}
-                        else if self.allowed.contains(&item.app_id) || self.hidden.is_empty(){Some(true)}
-                        else {self.ratings.lock().unwrap().get(&item.app_id)
-                            .map(|ids|!ids.iter().any(|id|self.hidden.contains(id)))};
+                    let visibility=self.native_shelf_rating_visibility(read,item.app_id);
                     match visibility {
                         Some(true)=>{
                             let card=super::query_card(item.clone());
@@ -503,12 +575,26 @@ impl Store {
                                 |(label, discount)| (Some(label), Some(discount)));
                             items.push(NativeShelfCard {item:card,price_label,discount});
                         },
-                        None=>checking=true,
+                        None=>unknown.push(item.app_id),
                         Some(false)=>{},
                     }
                 }
-                if allow_start { self.flush_ratings(); }
-                NativeShelfStatus::Ready{items,checking,total:result.1.total}
+                let classification = if unknown.is_empty() {
+                    NativeShelfClassification::Complete
+                } else if let Some(retry_at) = read.ratings.retry_at {
+                    let remaining = retry_at.saturating_duration_since(rating_now);
+                    if allow_start && !remaining.is_zero() {
+                        self.egui.request_repaint_after(remaining);
+                    }
+                    NativeShelfClassification::Unavailable { can_retry: remaining.is_zero() }
+                } else {
+                    if allow_start && read.ratings.worker.is_none() {
+                        let worker = start_ratings(self, unknown);
+                        self.native_shelf.as_mut()?.ratings.worker = Some(worker);
+                    }
+                    NativeShelfClassification::Checking
+                };
+                NativeShelfStatus::Ready{items,classification,total:result.1.total}
             }
         };
         if allow_start && let Some(delay)=next_expiry {
@@ -522,6 +608,12 @@ impl Store {
     /// Never use a visible page as purchase permission. Every accepted edge
     /// must refer to the same live request and recheck current content access.
     pub(crate) fn native_shelf_action(&mut self,ctx:&Ctx,stamp:&NativeShelfStamp,action:NativeShelfAction)->bool {
+        self.native_shelf_action_at(ctx, stamp, action, Instant::now())
+    }
+
+    fn native_shelf_action_at(
+        &mut self, ctx: &Ctx, stamp: &NativeShelfStamp, action: NativeShelfAction, rating_now: Instant,
+    ) -> bool {
         let Some(scope)=self.native_shelf_scope(ctx) else{return false;};
         let Some(read)=self.native_shelf.as_ref() else{return false;};
         if scope!=stamp.scope || read.stamp()!=*stamp || stamp.request==0 {return false;}
@@ -532,7 +624,23 @@ impl Store {
                 r.0.iter().filter(|item|item.app_id==id).any(|item|
                     native_shelf_item_allowed(item,read.kind,read.limit,currency,
                         native_query_offer_at(item,now).as_ref())));
-            return accepted && self.safe(id)==Some(true);
+            return accepted && self.native_shelf_rating_visibility(read,id)==Some(true);
+        }
+        if matches!(action, NativeShelfAction::RetryRatings) {
+            let currency=read.scope.price.as_ref().map(BrowsePriceScope::code);
+            let now=offer_clock();
+            if !read.ratings.retry_at.is_some_and(|at| rating_now >= at)
+                || !read.result().and_then(Result::ok).is_some_and(|r| r.0.iter().any(|item|
+                    native_shelf_item_allowed(item,read.kind,read.limit,currency,
+                        native_query_offer_at(item,now).as_ref())
+                    && self.native_shelf_rating_visibility(read,item.app_id).is_none()))
+            {
+                return false;
+            }
+            // Keep the page and previous positive/negative evidence. Only
+            // still-unclassified apps may join the next request.
+            self.native_shelf.as_mut().expect("validated native shelf").ratings.retry_at = None;
+            return true;
         }
         let read=self.native_shelf.as_mut().expect("validated native shelf");
         match action {
@@ -543,7 +651,7 @@ impl Store {
                 if !matches!(read.result(),Some(Err(_))){return false;}
                 read.retire_worker(); true
             },
-            NativeShelfAction::Open(_)=>false,
+            NativeShelfAction::Open(_) | NativeShelfAction::RetryRatings => false,
         }
     }
 }
@@ -2559,43 +2667,45 @@ mod tests {
         }
     }
 
+    use super::{NativeShelf, NativeShelfRead, NativeShelfAction, NativeShelfStatus, PageRest, Load, Store};
+    use std::sync::{Arc, Mutex};
+
+    fn with_shelf_ctx<R>(state:&client::State, f:impl FnOnce(&extensions::Ctx)->R)->R {
+        let local=local::LocalState::default();
+        let theme=ui::Theme::default();
+        let (tx,_rx)=tokio::sync::mpsc::unbounded_channel();
+        let client=client::Client::from_sender(tx);
+        let mut registry=extensions::Registry::default();
+        let mut actions=Vec::new();
+        let ctx=extensions::Ctx::new(state,&local,&theme,1.0,&client,&mut registry,&mut actions);
+        f(&ctx)
+    }
+    fn shelf_paid(id:u32,discount:u8,amount:u64,code:&str)->QueryItem {
+        let mut item=sample_query_item();
+        item.app_id=id;item.name=format!("Synthetic {id}");
+        item.price=store::Price {initial:Some(amount+100), final_:Some(amount), discount, currency:code.into()};
+        item.package_id=Some(id+1000);
+        item
+    }
+    fn seed_shelf(store:&mut Store,ctx:&extensions::Ctx,kind:NativeShelf,visit:u64,
+        reply:Result<(Vec<QueryItem>,PageRest),String>)->super::NativeShelfStamp {
+        let scope=store.native_shelf_scope(ctx).unwrap();
+        if store.native_shelf.as_ref().is_none_or(|r|r.scope!=scope || r.kind!=kind || r.visit!=visit) {
+            store.native_shelf=Some(NativeShelfRead::new(scope,kind,visit));
+        }
+        store.native_shelf_request_sequence+=1;
+        let generation=store.native_shelf_request_sequence;
+        let slot=Arc::new(Mutex::new(match reply {
+            Ok(r)=>Load::Ready(Arc::new(r)),Err(e)=>Load::Failed(e),
+        }));
+        let abort=store.rt.spawn(std::future::pending::<()>()).abort_handle();
+        let read=store.native_shelf.as_mut().unwrap();
+        read.retire_worker();read.request=generation;read.slot=Some((slot,abort));
+        read.stamp()
+    }
+
     #[test]
     fn w52_native_shelf_49th_cursor_specials_ceiling_retry_and_market_aba() {
-        use super::{NativeShelf,NativeShelfRead,NativeShelfAction,NativeShelfStatus,PageRest,Load,Store};
-        use std::sync::{Arc,Mutex};
-        fn with_ctx<R>(state:&client::State, f:impl FnOnce(&extensions::Ctx)->R)->R {
-            let local=local::LocalState::default();
-            let theme=ui::Theme::default();
-            let (tx,_rx)=tokio::sync::mpsc::unbounded_channel();
-            let client=client::Client::from_sender(tx);
-            let mut registry=extensions::Registry::default();
-            let mut actions=Vec::new();
-            let ctx=extensions::Ctx::new(state,&local,&theme,1.0,&client,&mut registry,&mut actions);
-            f(&ctx)
-        }
-        fn paid(id:u32,discount:u8,amount:u64,code:&str)->QueryItem {
-            let mut item=sample_query_item();
-            item.app_id=id;item.name=format!("Synthetic {id}");
-            item.price=store::Price {initial:Some(amount+100), final_:Some(amount), discount, currency:code.into()};
-            item.package_id=Some(id+1000);
-            item
-        }
-        fn seed(store:&mut Store,ctx:&extensions::Ctx,kind:NativeShelf,visit:u64,
-            reply:Result<(Vec<QueryItem>,PageRest),String>)->super::NativeShelfStamp {
-            let scope=store.native_shelf_scope(ctx).unwrap();
-            if store.native_shelf.as_ref().is_none_or(|r|r.scope!=scope || r.kind!=kind || r.visit!=visit) {
-                store.native_shelf=Some(NativeShelfRead::new(scope,kind,visit));
-            }
-            store.native_shelf_request_sequence+=1;
-            let generation=store.native_shelf_request_sequence;
-            let slot=Arc::new(Mutex::new(match reply {
-                Ok(r)=>Load::Ready(Arc::new(r)),Err(e)=>Load::Failed(e),
-            }));
-            let abort=store.rt.spawn(std::future::pending::<()>()).abort_handle();
-            let read=store.native_shelf.as_mut().unwrap();
-            read.retire_worker();read.request=generation;read.slot=Some((slot,abort));
-            read.stamp()
-        }
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let mut store=Store::new(rt.handle().clone(),egui::Context::default());
         store.hidden.clear(); // explicit synthetic fixture, no descriptor IPC
@@ -2607,8 +2717,8 @@ mod tests {
         state.apply(&client::Event::Wallet{balance:0,currency:1,pending:0});
         let kind=NativeShelf::Specials;
         let visit=22;
-        let first=with_ctx(&state,|ctx| {
-            let stamp=seed(&mut store,ctx,kind,visit,Ok(((1..=48).map(|id|paid(id,20,499,"USD")).collect(),
+        let first=with_shelf_ctx(&state,|ctx| {
+            let stamp=seed_shelf(&mut store,ctx,kind,visit,Ok(((1..=48).map(|id|shelf_paid(id,20,499,"USD")).collect(),
                 PageRest{total:Some(49),next_start:Some(48)})));
             let page=store.native_shelf_page(ctx,kind,visit,true).unwrap();
             let NativeShelfStatus::Ready{items,..}=page.status else {panic!("synthetic receipt missing")};
@@ -2617,9 +2727,9 @@ mod tests {
             assert!(!store.native_shelf_action(ctx,&stamp,NativeShelfAction::Next));
             stamp
         });
-        with_ctx(&state,|ctx|{
+        with_shelf_ctx(&state,|ctx|{
             let read=store.native_shelf.as_ref().unwrap();assert_eq!(read.start(),48);
-            let second=seed(&mut store,ctx,kind,visit,Ok((vec![paid(49,20,500,"USD")],
+            let second=seed_shelf(&mut store,ctx,kind,visit,Ok((vec![shelf_paid(49,20,500,"USD")],
                 PageRest{total:Some(49),next_start:None})));
             let page=store.native_shelf_page(ctx,kind,visit,true).unwrap();
             let NativeShelfStatus::Ready{items,..}=page.status else {panic!("second receipt missing")};
@@ -2628,7 +2738,7 @@ mod tests {
             assert!(!store.native_shelf_action(ctx,&first,NativeShelfAction::Open(49)));
             assert!(store.native_shelf_action(ctx,&second,NativeShelfAction::Price(Some(500))));
             assert_eq!(store.native_shelf.as_ref().unwrap().start(),0);
-            let filter=seed(&mut store,ctx,kind,visit,Ok((vec![paid(1,0,10,"USD"),paid(2,20,501,"USD"),paid(3,20,400,"EUR")],
+            let filter=seed_shelf(&mut store,ctx,kind,visit,Ok((vec![shelf_paid(1,0,10,"USD"),shelf_paid(2,20,501,"USD"),shelf_paid(3,20,400,"EUR")],
                 PageRest{total:None,next_start:Some(117)})));
             let page=store.native_shelf_page(ctx,kind,visit,true).unwrap();
             let NativeShelfStatus::Ready{items,..}=page.status else {panic!("filter receipt missing")};
@@ -2636,24 +2746,24 @@ mod tests {
             assert!(!store.native_shelf_action(ctx,&filter,NativeShelfAction::Open(1)));
             assert!(store.native_shelf_action(ctx,&filter,NativeShelfAction::Next));
             assert_eq!(store.native_shelf.as_ref().unwrap().start(),117);
-            let failed=seed(&mut store,ctx,kind,visit,Err("synthetic failure".into()));
+            let failed=seed_shelf(&mut store,ctx,kind,visit,Err("synthetic failure".into()));
             assert!(matches!(store.native_shelf_page(ctx,kind,visit,true).unwrap().status,NativeShelfStatus::Failed));
             assert!(store.native_shelf_action(ctx,&failed,NativeShelfAction::Retry));
             assert!(!store.native_shelf_action(ctx,&failed,NativeShelfAction::Retry));
         });
-        let old=with_ctx(&state,|ctx|seed(&mut store,ctx,kind,visit,Ok((vec![paid(49,20,500,"USD")],
+        let old=with_shelf_ctx(&state,|ctx|seed_shelf(&mut store,ctx,kind,visit,Ok((vec![shelf_paid(49,20,500,"USD")],
             PageRest{total:None,next_start:None}))));
         for country in ["CN","US"] {
             let event=client::Event::AccountInfo{persona_name:"fixture".into(),country:country.into()};
             state.apply(&event);
             // Pure fixture: event's exact native market reconciliation, no
             // actual network future is ever driven.
-            with_ctx(&state,|ctx|store.reconcile_native_shelf_market(ctx));
+            with_shelf_ctx(&state,|ctx|store.reconcile_native_shelf_market(ctx));
         }
-        with_ctx(&state,|ctx|{
+        with_shelf_ctx(&state,|ctx|{
             assert!(store.native_shelf.is_none());
             assert!(!store.native_shelf_action(ctx,&old,NativeShelfAction::Open(49)));
-            let new=seed(&mut store,ctx,kind,visit,Ok((vec![paid(49,20,500,"USD")],PageRest{total:Some(1),next_start:None})));
+            let new=seed_shelf(&mut store,ctx,kind,visit,Ok((vec![shelf_paid(49,20,500,"USD")],PageRest{total:Some(1),next_start:None})));
             assert_ne!(old,new);
             let new_read=store.native_shelf.as_ref().unwrap();
             assert_eq!(new_read.limit,None);assert_eq!(new_read.start(),0);
@@ -2661,12 +2771,141 @@ mod tests {
             store.bp_toggle_descriptor(3);
             store.ratings.lock().unwrap().insert(49,vec![3]);
             assert!(!store.native_shelf_action(ctx,&new,NativeShelfAction::Open(49)));
-            let denied=seed(&mut store,ctx,kind,visit,Ok((vec![paid(49,20,500,"USD")],PageRest{total:Some(1),next_start:None})));
+            let denied=seed_shelf(&mut store,ctx,kind,visit,Ok((vec![shelf_paid(49,20,500,"USD")],PageRest{total:Some(1),next_start:None})));
             let page=store.native_shelf_page(ctx,kind,visit,true).unwrap();
             assert!(matches!(page.status,NativeShelfStatus::Ready{items,..} if items.is_empty()));
             assert!(!store.native_shelf_action(ctx,&denied,NativeShelfAction::Open(49)));
             store.close_native_shelf();
             assert!(!store.native_shelf_action(ctx,&denied,NativeShelfAction::Open(49)));
+        });
+    }
+
+    #[test]
+    fn w53_shelf_omitted_descriptor_stops_repaint_fetch_loop() {
+        use super::{NativeShelfClassification as Class, NativeShelfRatingsWorker, SHELF_RATINGS_RETRY_DELAY};
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct Provider {
+            ids: Vec<Vec<u32>>,
+            outputs: Vec<super::Shared<HashMap<u32, Vec<u32>>>>,
+        }
+        impl Provider {
+            fn start(&mut self, store: &Store, ids: Vec<u32>) -> NativeShelfRatingsWorker {
+                self.ids.push(ids);
+                let slot = Arc::new(Mutex::new(Load::Loading));
+                self.outputs.push(slot.clone());
+                (slot, store.rt.spawn(std::future::pending::<()>()).abort_handle())
+            }
+            fn reply(&self, result: Result<[(u32, Vec<u32>); 1], &str>) {
+                *self.outputs.last().unwrap().lock().unwrap() = match result {
+                    Ok(rows) => Load::Ready(HashMap::from(rows)),
+                    Err(err) => Load::Failed(err.into()),
+                };
+            }
+        }
+        fn read(
+            store: &mut Store, cx: &extensions::Ctx, provider: &mut Provider, allow: bool, now: Instant,
+        ) -> (super::NativeShelfStamp, Vec<u32>, Class, bool) {
+            let page = store.native_shelf_page_at(cx, NativeShelf::Specials, 3, allow, now,
+                |s, ids| provider.start(s, ids)).unwrap();
+            let NativeShelfStatus::Ready { items, classification, .. } = page.status else {
+                panic!("fixture must stay on its live catalog receipt");
+            };
+            (page.stamp, items.into_iter().map(|card| card.item.app_id).collect(), classification, page.next)
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut store = Store::new(rt.handle().clone(), egui::Context::default());
+        store.hidden.clear();
+        store.hidden.insert(3);
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn{steam_id:7,account:"shelf fixture".into()});
+        state.apply(&client::Event::LaunchEpoch{owner:7,epoch:12});
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.country = "US".into();
+        state.apply(&client::Event::Wallet{balance:0,currency:1,pending:0});
+        let mut provider = Provider::default();
+        let now = Instant::now();
+        let retry = now + SHELF_RATINGS_RETRY_DELAY;
+        let old = with_shelf_ctx(&state, |cx| {
+            let first = seed_shelf(&mut store, cx, NativeShelf::Specials, 3, Ok((
+                vec![shelf_paid(42,20,499,"USD"), shelf_paid(43,20,499,"USD")],
+                PageRest{total:Some(49),next_start:Some(48)},
+            )));
+            assert_eq!(read(&mut store,cx,&mut provider,false,now),
+                (first.clone(),vec![],Class::Checking,true));
+            assert!(provider.ids.is_empty(), "paint only must not start classification");
+            for _ in 0..8 {
+                assert_eq!(read(&mut store,cx,&mut provider,true,now),
+                    (first.clone(),vec![],Class::Checking,true));
+            }
+            assert_eq!(provider.ids, [vec![42,43]]);
+            // Partial success supplies real evidence for 43 only.
+            provider.reply(Ok([(43, vec![])]));
+            assert_eq!(read(&mut store,cx,&mut provider,true,now),
+                (first.clone(),vec![43],Class::Unavailable{can_retry:false},true));
+            assert!(store.native_shelf_action_at(cx,&first,NativeShelfAction::Open(43), now));
+            assert!(!store.native_shelf_action_at(cx,&first,NativeShelfAction::Open(42), now));
+            assert!(!store.native_shelf_action_at(cx,&first,NativeShelfAction::RetryRatings,now));
+            for i in 0..8 {
+                let tick = retry + Duration::from_millis(i);
+                assert_eq!(read(&mut store,cx,&mut provider,true,tick),
+                    (first.clone(),vec![43],Class::Unavailable{can_retry:true},true));
+            }
+            assert_eq!(provider.ids.len(),1, "repaints never resend a completed omission");
+            assert!(store.ratings_pending.is_empty(), "shelf must not reenlist in the generic reader");
+            assert!(store.native_shelf_action_at(cx,&first,NativeShelfAction::RetryRatings,retry));
+            assert!(!store.native_shelf_action_at(cx,&first,NativeShelfAction::RetryRatings,retry));
+            assert_eq!(read(&mut store,cx,&mut provider,true,retry),
+                (first.clone(),vec![43],Class::Checking,true));
+            provider.reply(Ok([(42,vec![])]));
+            assert_eq!(read(&mut store,cx,&mut provider,true,retry),
+                (first.clone(),vec![42,43],Class::Complete,true));
+            assert_eq!(provider.ids, [vec![42,43],vec![42]]);
+            assert!(store.native_shelf_action_at(cx,&first,NativeShelfAction::Next,retry));
+            assert_eq!(store.native_shelf.as_ref().unwrap().start(),48);
+            let next = seed_shelf(&mut store,cx,NativeShelf::Specials,3,Ok((
+                vec![shelf_paid(44,20,499,"USD")],PageRest{total:Some(49),next_start:None},
+            )));
+            assert_eq!(read(&mut store,cx,&mut provider,true,retry),
+                (next.clone(),vec![],Class::Checking,false));
+            provider.reply(Err("synthetic provider error"));
+            assert_eq!(read(&mut store,cx,&mut provider,true,retry),
+                (next.clone(),vec![],Class::Unavailable{can_retry:false},false));
+            let second_retry=retry+SHELF_RATINGS_RETRY_DELAY;
+            assert_eq!(read(&mut store,cx,&mut provider,true,second_retry),
+                (next.clone(),vec![],Class::Unavailable{can_retry:true},false));
+            assert_eq!(provider.ids.len(),3,"provider errors must also settle");
+            assert!(store.native_shelf_action_at(cx,&next,NativeShelfAction::RetryRatings,second_retry));
+            assert_eq!(read(&mut store,cx,&mut provider,true,second_retry),
+                (next.clone(),vec![],Class::Checking,false));
+            assert_eq!(provider.ids, [vec![42,43],vec![42],vec![44],vec![44]]);
+            next
+        });
+        let obsolete = Arc::clone(provider.outputs.last().unwrap());
+        for country in ["CN","US"] {
+            state.apply(&client::Event::AccountInfo{persona_name:"fixture".into(),country:country.into()});
+            with_shelf_ctx(&state, |cx| store.reconcile_native_shelf_market(cx));
+        }
+        with_shelf_ctx(&state, |cx| {
+            let fresh = seed_shelf(&mut store,cx,NativeShelf::Specials,3,Ok((
+                vec![shelf_paid(44,20,499,"USD")],PageRest{total:Some(1),next_start:None},
+            )));
+            assert_eq!(read(&mut store,cx,&mut provider,true,retry),
+                (fresh.clone(),vec![],Class::Checking,false));
+            *obsolete.lock().unwrap() = Load::Ready(HashMap::from([(44, vec![])]));
+            assert_eq!(read(&mut store,cx,&mut provider,true,retry),
+                (fresh.clone(),vec![],Class::Checking,false));
+            assert!(!store.native_shelf_action_at(cx,&old,NativeShelfAction::Open(44),retry));
+            assert!(!store.native_shelf_action_at(cx,&old,NativeShelfAction::RetryRatings,retry));
+            provider.reply(Ok([(44,vec![3])]));
+            assert_eq!(read(&mut store,cx,&mut provider,true,retry),
+                (fresh.clone(),vec![],Class::Complete,false));
+            assert!(!store.native_shelf_action_at(cx,&fresh,NativeShelfAction::Open(44),retry));
+            assert!(!store.native_shelf_action_at(cx,&fresh,NativeShelfAction::RetryRatings,retry));
+            assert_eq!(provider.ids, [vec![42,43],vec![42],vec![44],vec![44],vec![44]]);
         });
     }
 

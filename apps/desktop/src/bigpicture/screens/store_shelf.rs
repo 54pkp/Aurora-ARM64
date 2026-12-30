@@ -1,7 +1,7 @@
 //! Native read-only shelf controller. The Store extension owns the exact
 //! query, market, price, content and cursor authority; paint never invents it.
 use super::*;
-use crate::builtin::store::{NativeShelf,NativeShelfScope,NativeShelfStamp,NativeShelfPage,NativeShelfStatus,NativeShelfAction};
+use crate::builtin::store::{NativeShelf,NativeShelfScope,NativeShelfStamp,NativeShelfPage,NativeShelfStatus,NativeShelfClassification,NativeShelfAction};
 
 fn current(bp:&BigPicture,f:&Frame,ui:&Ui,kind:NativeShelf,visit:u64)->bool {
     bp.page()==Page::StoreShelf(kind,visit) && bp.active && !bp.in_game()
@@ -108,6 +108,14 @@ fn return_key(ctx: &egui::Context) -> Id {
 
 fn shelf_card(stamp:&NativeShelfStamp,app:AppId)->Id {
     Id::unique(("native-shelf-item",stamp,app))
+}
+
+fn open_detail(bp: &mut BigPicture, ui: &Ui, now: f64, anchor: ShelfReturn) {
+    bp.focus.current=Some(anchor.opener);
+    bp.open(Page::StoreApp(anchor.product), now);
+    if bp.page()==Page::StoreApp(anchor.product) {
+        ui.ctx().data_mut(|d|d.insert_temp(return_key(ui.ctx()),anchor));
+    }
 }
 
 /// A return is earned by the root's original opener ID, not an arbitrary
@@ -261,9 +269,10 @@ fn recover_return(bp:&mut BigPicture,ui:&Ui,snap:&NativeShelfPage,kind:NativeShe
     let (found,complete)=match &snap.status {
         NativeShelfStatus::Loading=>(None,false),
         NativeShelfStatus::Failed=>(None,true),
-        NativeShelfStatus::Ready{items,checking,..}=>(
+        NativeShelfStatus::Ready{items,classification,..}=>(
             items.iter().find(|card|card.item.app_id==ticket.product)
-                .map(|card|shelf_card(&snap.stamp,card.item.app_id)),!*checking),
+                .map(|card|shelf_card(&snap.stamp,card.item.app_id)),
+            *classification != NativeShelfClassification::Checking),
     };
     let deliberate=super::store_editions::fresh_browse_input(bp,ui);
     // Fence the first exact return frame, even if the opener was just retired
@@ -294,8 +303,46 @@ fn recover_removed_card(bp:&mut BigPicture,ui:&Ui,removed:Option<Id>,fallback:Id
     }
 }
 
+fn contained_hit(hit: &Hit, rect: Rect, clip: Rect) -> bool {
+    hit.activated && rect.is_positive() && clip.contains_rect(rect)
+}
+
 fn visible_hit(hit:&Hit,rect:Rect,ui:&Ui,f:&Frame)->bool {
-    hit.activated && rect.is_positive() && ui.clip_rect().intersect(f.view).contains_rect(rect)
+    contained_hit(hit, rect, ui.clip_rect().intersect(f.view))
+}
+
+struct ShelfGrid {
+    columns: usize,
+    stride: f32,
+    tile: egui::Vec2,
+    row_height: f32,
+}
+
+impl ShelfGrid {
+    fn new(width: f32, s: f32, clip: Rect) -> Self {
+        let gap = 26.0 * s;
+        let columns = (((width + gap) / (380.0 * s + gap)).floor() as usize).clamp(1, 4);
+        let cell = ((width - gap * (columns - 1) as f32) / columns as f32).max(1.0);
+        // Preserve the capsule aspect and reserve scrolling/rounding room.
+        // Do not relax the contained-hit rule just to admit a clipped card.
+        let max_h = (clip.height() - 16.0 * s).max(0.0);
+        let tile_w = cell.min(max_h * (460.0 / 215.0));
+        let tile_h = tile_w * (215.0 / 460.0);
+        Self { columns, stride: cell + gap, tile: vec2(tile_w, tile_h),
+            row_height: tile_h + 90.0 * s }
+    }
+
+    fn rect(&self, origin: egui::Pos2, index: usize) -> Rect {
+        Rect::from_min_size(origin + vec2((index % self.columns) as f32 * self.stride,
+            (index / self.columns) as f32 * self.row_height), self.tile)
+    }
+
+    fn hit(&self, bp: &mut BigPicture, ui: &Ui, key: Id, rect: Rect, clip: Rect) -> (Hit, bool) {
+        let mut hit = bp.focus.item(ui, key, rect, clip, Place::Page);
+        let opened = contained_hit(&hit, rect, clip);
+        hit.activated = false; // Only the stamped shelf route may navigate.
+        (hit, opened)
+    }
 }
 
 pub(super) fn opener(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,y:&mut f32,
@@ -423,9 +470,15 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
         let (cards, offers, mode) = match &snap.status {
             NativeShelfStatus::Loading => (Vec::new(), Vec::new(), 0),
             NativeShelfStatus::Failed => (Vec::new(), Vec::new(), 1),
-            NativeShelfStatus::Ready {items, ..} => (items.iter().map(|card|
+            NativeShelfStatus::Ready {items, classification, ..} => (items.iter().map(|card|
                 shelf_card(&snap.stamp,card.item.app_id)).collect(),
-                items.iter().map(|card| offer_fence_id(card.item.app_id, card.price_label.as_deref(), card.discount)).collect(), 2),
+                items.iter().map(|card| offer_fence_id(card.item.app_id, card.price_label.as_deref(), card.discount)).collect(),
+                match classification {
+                    NativeShelfClassification::Complete => 2,
+                    NativeShelfClassification::Checking => 3,
+                    NativeShelfClassification::Unavailable { can_retry: false } => 4,
+                    NativeShelfClassification::Unavailable { can_retry: true } => 5,
+                }),
         };
         let removed=fence_projection(bp,ui,ShelfProjection {
             stamp: Id::unique(("native-shelf-projection",&snap.stamp)),
@@ -477,48 +530,58 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
                 && applied(bp,f,ui,kind,visit,&snap.stamp,NativeShelfAction::Retry) {return y-top;}
             y+=80.0*s;
         },
-        NativeShelfStatus::Ready{items,checking,total:_}=>{
-            if items.is_empty(){
-                let label=if *checking {t!("Loading…")}else{t!("No results on this page.")};
+        NativeShelfStatus::Ready{items,classification,total:_}=>{
+            if items.is_empty() && !matches!(classification, NativeShelfClassification::Unavailable { .. }) {
+                let label=if *classification == NativeShelfClassification::Checking {
+                    t!("Loading…")
+                } else {
+                    t!("No results on this page.")
+                };
                 y=paint::wrapped(ui.painter(),pos2(left,y),label,w::font(22.0*s),f.t.text_dim,width,usize::MAX).bottom()+18.0*s;
-                // Next is driven by the real advancing source cursor above,
-                // not by the count of visible or authorized items.
+                // Next still follows the provider cursor, not this projection.
             }
-            let gap=26.0*s;
-            let columns=(((width+gap)/(380.0*s+gap)).floor() as usize).clamp(1,4);
-            let tile_w=((width-gap*(columns.saturating_sub(1) as f32))/columns as f32).max(1.0);
-            let tile_h=tile_w*215.0/460.0;
-            let row_h=tile_h+90.0*s;
             let clip=ui.clip_rect().intersect(f.view);
+            let grid=ShelfGrid::new(width,s,clip);
             for (i,card) in items.iter().enumerate(){
                 let item=&card.item;
-                let row=i/columns;let column=i%columns;
-                let rect=Rect::from_min_size(pos2(left+column as f32*(tile_w+gap),y+row as f32*row_h),vec2(tile_w,tile_h));
+                let rect=grid.rect(pos2(left,y), i);
                 let key=shelf_card(&snap.stamp,item.app_id);
-                let mut hit=bp.focus.item(ui,key,rect,clip,Place::Page);
-                let opened=visible_hit(&hit,rect,ui,f);
-                // Use the existing safe projection and art/text skin. Only
-                // the freshly revalidated shelf route below may navigate.
-                hit.activated=false;
-                if rect.expand(80.0*s).intersect(clip).is_positive(){
+                let (hit, opened)=grid.hit(bp,ui,key,rect,clip);
+                // Keep the existing filtered and priced projection and skin.
+                if rect.is_positive() && rect.expand(80.0*s).intersect(clip).is_positive(){
                     store_tile_with_query_price(bp,ui,f,rect,&hit,i.min(8),item,Some(true),false,
                         Some((card.price_label.as_deref(),card.discount)));
                 }
                 if opened && current(bp,f,ui,kind,visit)
                     && with_store(f.app,f.actions,|store,cx|store.native_shelf_action(
                         cx,&snap.stamp,NativeShelfAction::Open(item.app_id)))==Some(true) {
-                    bp.focus.current=Some(key);
-                    bp.open(Page::StoreApp(item.app_id),f.now);
-                    if bp.page()==Page::StoreApp(item.app_id) {
-                        ui.ctx().data_mut(|d|d.insert_temp(return_key(ui.ctx()),ShelfReturn{
-                            kind,visit,domain,page:snap.page,limit:snap.limit,
-                            product:item.app_id,opener:key,waiting:None,
-                        }));
-                    }
-                    return y-top+row_h*(row+1) as f32;
+                    open_detail(bp,ui,f.now,ShelfReturn{
+                        kind,visit,domain,page:snap.page,limit:snap.limit,
+                        product:item.app_id,opener:key,waiting:None,
+                    });
+                    return y-top+grid.row_height*(i/grid.columns+1) as f32;
                 }
             }
-            y+=row_h*items.len().div_ceil(columns) as f32;
+            y+=grid.row_height*items.len().div_ceil(grid.columns) as f32;
+            if let NativeShelfClassification::Unavailable { can_retry } = classification {
+                let label = if i18n::language() == i18n::Lang::SimplifiedChinese {
+                    "部分内容评级暂不可用，相关商品已隐藏。".to_owned()
+                } else {
+                    i18n::tr_dyn("Some content ratings are temporarily unavailable. Those items are hidden.")
+                };
+                y=paint::wrapped(ui.painter(),pos2(left,y),&label,w::font(22.0*s),f.t.text_dim,width,usize::MAX)
+                    .bottom()+16.0*s;
+                x=left;
+                if control(bp,ui,f,&snap,&mut x,&mut y,"retry-ratings",t!("Try again"),false,*can_retry)
+                    && current(bp,f,ui,kind,visit)
+                    && with_store(f.app,f.actions,|store,cx|store.native_shelf_action(
+                        cx,&snap.stamp,NativeShelfAction::RetryRatings))==Some(true)
+                {
+                    bp.focus.pause_frame();
+                    ui.ctx().request_repaint();
+                }
+                y+=80.0*s;
+            }
         },
     }
     y-top+22.0*s
@@ -867,6 +930,95 @@ mod tests {
             });
             textures.finish(&mut out);
         }
+    }
+
+    #[test]
+    fn w53_shelf_card_fits_short_aperture_without_releasing_old_touch() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture { active:true,..Default::default() };
+        let kind = NativeShelf::Specials;
+        let visit = 17;
+        let shelf = Page::StoreShelf(kind,visit);
+        bp.switch_tab(Tab::Store,0.0,true);
+        bp.open(shelf.clone(),1.0);
+        let a = Id::new("short shelf 42");
+        let b = Id::new("short shelf 43");
+        let stamp = Id::new("same short source cursor");
+        let domain = Id::new("same short scope");
+        let screen = Rect::from_min_size(pos2(0.,0.),vec2(840.,480.));
+        let clip = Rect::from_min_size(pos2(0.,60.),vec2(840.,300.));
+        let pt = pos2(130.,145.);
+        let border = pos2(130.,clip.top()-1.);
+        let start = |id, pos| vec![Event::Touch {device_id:egui::TouchDeviceId(9),
+            id:egui::TouchId(id),phase:TouchPhase::Start,pos,force:None},
+            Event::PointerMoved(pos),
+            Event::PointerButton{pos,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}];
+        let end = |id, pos| vec![Event::Touch {device_id:egui::TouchDeviceId(9),
+            id:egui::TouchId(id),phase:TouchPhase::End,pos,force:None},
+            Event::PointerButton{pos,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}];
+        assert!(780. * 215. / 460. > clip.height(), "old unbounded card cannot fit");
+        for s in [1.0,1.42,1.5,2.0] {
+            let grid=ShelfGrid::new(780.,s,clip);
+            let rect=grid.rect(pos2(30.,70.),0);
+            assert!(rect.is_positive() && clip.contains_rect(rect));
+            assert!((rect.width()/rect.height() - 460./215.).abs() < 0.001);
+        }
+
+        let mut ticks = 0;
+        let mut frame = |bp: &mut BigPicture, cards: &[(Id, AppId)], origin_y, events, press, expected: Option<AppId>| {
+            ticks += 1;
+            let now = 2.0 + ticks as f64;
+            let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),events,time:Some(now),
+                ..Default::default()}, |ui| {
+                ui.set_clip_rect(clip);
+                bp.focus.begin(ui,None,press);
+                let origin = pos2(30.,origin_y);
+                let scale = 1.5;
+                let grid = ShelfGrid::new(780.,scale,clip);
+                fence_projection(bp,ui,ShelfProjection {
+                    stamp,cards:cards.iter().map(|(key,_)|*key).collect(),offers:Vec::new(),
+                    controls:(false,true,None,2),anchor:origin,width:780.,scale,clip,
+                });
+                let mut fired = None;
+                for (i,(key,id)) in cards.iter().copied().enumerate() {
+                    let (_, opened) = grid.hit(bp, ui, key, grid.rect(origin,i), clip);
+                    if opened {
+                        assert!(fired.replace(id).is_none());
+                        open_detail(bp,ui,now,ShelfReturn {
+                            kind,visit,domain,page:0,limit:None,product:id,opener:key,waiting:None,
+                        });
+                    }
+                }
+                assert_eq!(fired,expected);
+            });
+            textures.finish(&mut out);
+        };
+        let single = [(a,42)];
+        let reordered = [(b,43),(a,42)];
+        frame(&mut bp,&single,70.,vec![],false,None);
+        frame(&mut bp,&single,70.,vec![],false,None);
+        frame(&mut bp,&single,70.,start(1,pt),false,None);
+        frame(&mut bp,&reordered,70.,end(1,pt),false,None);
+        assert_eq!(bp.page(),shelf,"old contact cannot open the reordered neighbor");
+        frame(&mut bp,&reordered,70.,start(2,border),false,None);
+        frame(&mut bp,&reordered,70.,end(2,border),false,None);
+        frame(&mut bp,&reordered,90.,vec![],false,None);
+        frame(&mut bp,&reordered,90.,start(3,pt),false,None);
+        frame(&mut bp,&reordered,90.,end(3,pt),false,None); // bottom lies outside the clip
+        assert_eq!(bp.page(),shelf,"whole-card occlusion still fences the visible intersection");
+        frame(&mut bp,&reordered,70.,vec![],false,None);
+        frame(&mut bp,&reordered,70.,start(4,pt),false,None);
+        frame(&mut bp,&reordered,70.,end(4,pt),false,Some(43));
+        assert_eq!(bp.page(),Page::StoreApp(43));
+        let anchor = ctx.data(|d|d.get_temp::<ShelfReturn>(return_key(&ctx))).unwrap();
+        assert_eq!((anchor.product,anchor.opener),(43,b));
+        bp.back(14.5);
+        assert_eq!(bp.page(),shelf);
+        assert_eq!(bp.focus.current,Some(b));
+        frame(&mut bp,&reordered,70.,vec![],false,None);
+        frame(&mut bp,&reordered,70.,vec![],true,Some(43));
+        assert_eq!(bp.page(),Page::StoreApp(43),"fresh A can open the exact restored card");
     }
 
     #[test]

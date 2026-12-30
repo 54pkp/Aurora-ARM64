@@ -20,7 +20,7 @@ use ui::{Theme, icons, widgets as w};
 
 #[path = "store_more.rs"]
 mod more;
-pub(crate) use more::{NativeShelf,NativeShelfScope,NativeShelfStamp,NativeShelfPage,NativeShelfStatus,NativeShelfAction,native_query_offer};
+pub(crate) use more::{NativeShelf,NativeShelfScope,NativeShelfStamp,NativeShelfPage,NativeShelfStatus,NativeShelfClassification,NativeShelfAction,native_query_offer};
 #[path = "store_discovery.rs"]
 mod discovery;
 #[path = "store_suggest.rs"]
@@ -1447,16 +1447,37 @@ impl Store {
     fn safe(&mut self, id: AppId) -> Option<bool> {
         // No descriptor can exclude an item in an empty filter. With exclusions
         // active, only an explicitly allowed app may bypass local classification.
-        if self.allowed.contains(&id) || self.hidden.is_empty() {
-            return Some(true);
-        }
-        if let Some(ids) = self.ratings.lock().unwrap().get(&id) {
-            return Some(!ids.iter().any(|d| self.hidden.contains(d)));
+        if let Some(known) = self.cached_rating_visibility(id) {
+            return Some(known);
         }
         if !self.ratings_pending.contains(&id) {
             self.ratings_pending.push(id);
         }
         None
+    }
+
+    fn cached_rating_visibility(&self, id: AppId) -> Option<bool> {
+        if self.allowed.contains(&id) || self.hidden.is_empty() {
+            return Some(true);
+        }
+        self.ratings.lock().unwrap().get(&id).map(|ids| self.rating_allows(ids))
+    }
+
+    fn rating_allows(&self, ids: &[u32]) -> bool {
+        !ids.iter().any(|id| self.hidden.contains(id))
+    }
+
+    fn fetch_shelf_ratings(&self, ids: Vec<AppId>) -> more::NativeShelfRatingsWorker {
+        let api = self.api.clone();
+        self.fetch_abortable(async move {
+            let requested: HashSet<_> = ids.iter().copied().collect();
+            // Only a returned, requested app supplies classification. Never
+            // manufacture an empty descriptor list for an omitted app.
+            Ok(api.browse(&ids).await?.into_iter()
+                .filter(|item| requested.contains(&item.app_id))
+                .map(|item| (item.app_id, item.content_descriptors))
+                .collect())
+        })
     }
 
     /// Read the current account projection once on the real presentation
@@ -5756,10 +5777,13 @@ mod tests {
             (height, drawn)
         };
         let earlier_projection = [&section.items[0]];
+        assert_eq!(store.cached_rating_visibility(42), None);
+        assert!(store.ratings_pending.is_empty(), "checking evidence alone must not start a request");
         assert_eq!(store.safe(42), None);
         let (pending, pending_drawn) = frame(&mut store, &earlier_projection);
         store.ratings.lock().unwrap().insert(42, vec![3]);
         assert_eq!(store.safe(42), Some(false));
+        assert_eq!(store.cached_rating_visibility(42), Some(false));
         let (denied, denied_drawn) = frame(&mut store, &earlier_projection);
         let (empty, empty_drawn) = frame(&mut store, &[]);
         assert!(pending_drawn && !denied_drawn && !empty_drawn, "empty/denied group draws no heading");
@@ -6081,6 +6105,8 @@ mod tests {
         *store.ratings_busy.lock().unwrap() = true;
         old.lock().unwrap().insert(5, vec![3]);
         *busy.lock().unwrap() = false;
+        assert_eq!(store.cached_rating_visibility(5), None);
+        assert!(store.ratings_pending.is_empty());
         assert_eq!(store.safe(5), None);
         assert!(*store.ratings_busy.lock().unwrap());
         assert!(store.ratings.lock().unwrap().is_empty());
