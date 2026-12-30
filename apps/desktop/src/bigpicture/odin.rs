@@ -3280,10 +3280,11 @@ impl Drawer {
                     }
                     h
                 } else {
+                    let qam_select = bp.quick_access.as_ref().filter(|_| bp.menu.is_none())
+                        .map(|qam| qam.help_guide_allows_select_hint(ui.ctx()));
                     paint_ingame_footer_hint_strip(
                         ui, screen, s, bp.device == Device::Keyboard,
-                        bp.menu.is_none() && bp.quick_access.is_some(), overlay_status.as_deref(),
-                        qam_footer,
+                        qam_select, overlay_status.as_deref(), qam_footer,
                     )
                 };
                 let same_slider = root.level_hud.same_target_slider_visible(ui.ctx(),
@@ -6090,10 +6091,11 @@ fn paint_ingame_footer_hint_strip(
     screen: Rect,
     s: f32,
     keyboard_mode: bool,
-    qam: bool,
+    qam_select: Option<bool>,
     overlay_status: Option<&str>,
     native_qam: Option<(Rect, f32)>,
 ) -> f32 {
+    let qam = qam_select.is_some();
     let native = qam.then_some(native_qam).flatten();
     let (strip, s) = if let Some((strip, scale)) = native {
         // The matching QAM painter already clipped its panel to strip.top().
@@ -6140,6 +6142,9 @@ fn paint_ingame_footer_hint_strip(
     let mut x = strip.right() - 18.0 * s;
     let cy = strip.center().y;
     for &(glyph, label) in hints.iter().rev() {
+        if qam_select == Some(false) && matches!(glyph, "A" | "Enter") {
+            continue; // No Help action under the current focus.
+        }
         let label_galley = p.layout_no_wrap(
             label.to_string(),
             font.clone(),
@@ -6203,6 +6208,26 @@ fn paint_ingame_footer_hint_strip(
         }
     }
     strip_h
+}
+
+#[test]
+fn m28li_native_help_select_ink_tracks_back_availability_for_pad_and_keyboard() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0));
+    for keyboard in [false, true] {
+        for qam_select in [None, Some(true), Some(false)] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert!(paint_ingame_footer_hint_strip(ui, screen, 1.0, keyboard, qam_select, None, None) > 0.0);
+            });
+            out.textures_delta.clear();
+            let has = |label: &str| out.shapes.iter().any(|s|
+                matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == label));
+            assert_eq!(has(i18n::t!("Select")), qam_select != Some(false));
+            assert_eq!(has(if keyboard { "Enter" } else { "A" }), qam_select != Some(false));
+            assert!(has(i18n::t!("Back")));
+        }
+    }
 }
 
 fn ingame_notice_opacity(elapsed: u32, reduced: bool) -> f32 {

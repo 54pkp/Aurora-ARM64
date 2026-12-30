@@ -3999,9 +3999,13 @@ fn draw_footer_items_with_menu_cap(
         .map(|(press, _)| press);
     let has_guide = hints.iter().any(|(p, _)| *p == Press::Guide);
 
+    let hide_help_select = bp.focus_arbitrator.active_layer() == super::super::focus_arbitrator::ForegroundLayer::RightQam
+        && bp.quick_access.as_ref().is_some_and(|qam| !qam.help_guide_allows_select_hint(ui.ctx()));
     let prompts: Vec<FooterPrompt<'_>> = hints
         .iter()
         .enumerate()
+        // Omitting the prompt here removes both its ink and its footer hitbox.
+        .filter(|(_, (press, _))| *press != Press::A || !hide_help_select)
         .map(|(idx, (press, label))| {
             let glyph = if !pad_mode && *press == Press::Guide && let Some(glyph) = menu_glyph {
                 glyph
