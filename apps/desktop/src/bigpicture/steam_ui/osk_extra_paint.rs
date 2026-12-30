@@ -1068,27 +1068,91 @@ pub(crate) enum CandidateBarFocus {
     Next,
 }
 
+/// Status notices may occupy the whole idle strip. An active spelling keeps
+/// its own measured cell, even when there are no candidates.
+pub(crate) enum CandidateBarStatus<'a> {
+    Banner(&'a str),
+    Editing { spelling: &'a str, limit: Option<&'a str> },
+}
+
+fn paint_preedit_tail(p: &Painter, bounds: Rect, raw: &str, font: FontId, scale: f32) {
+    if !bounds.is_positive() || raw.is_empty() {
+        return;
+    }
+    let ink = CANDIDATE_BANNER_YELLOW;
+    let inset = (8.0 * scale).min(bounds.width() * 0.125);
+    let anchor = pos2(bounds.left() + inset, bounds.center().y);
+    let fits = |label: &str| {
+        let galley = p.layout_no_wrap(label.to_owned(), font.clone(), ink);
+        if let Some(at) = anchored_ime_ink(bounds, anchor, Align2::LEFT_CENTER, &galley) {
+            p.with_clip_rect(bounds).galley(at, galley, ink);
+            return true;
+        }
+        false
+    };
+    // Pinyin normalizes its raw buffer to ASCII letters and apostrophes.
+    // Retain the previous fourteen-character budget, but remove only whole
+    // characters from the leading edge when the actual ink needs less room.
+    let start = raw.char_indices().rev().nth(13).map_or(0, |(at, _)| at);
+    for (offset, _) in raw[start..].char_indices() {
+        let at = start + offset;
+        let suffix = &raw[at..];
+        if (at == 0 && fits(suffix))
+            || (at != 0 && fits(&format!("\u{2026}{suffix}")))
+        {
+            return;
+        }
+    }
+    // An exceptionally tight cell still favors the active letter over the
+    // omission marker. It never falls back to a left-prefix elision.
+    if let Some((at, _)) = raw.char_indices().next_back() {
+        paint_ime_line(p, bounds, anchor, Align2::LEFT_CENTER, &raw[at..], font, ink);
+    }
+}
+
+fn paint_preedit_limit(p: &Painter, cell: Rect, label: &str, scale: f32) -> (Rect, Rect) {
+    let font = FontId::proportional((10.0 * scale).clamp(8.0, 13.0));
+    let ink = CANDIDATE_BANNER_YELLOW;
+    let label_mesh = p.layout_no_wrap(label.to_owned(), font.clone(), ink);
+    let available = cell.width() * 0.55;
+    let full = label_mesh.mesh_bounds.width() + 8.0 * scale <= available;
+    let width = if full {
+        label_mesh.mesh_bounds.width() + 8.0 * scale
+    } else {
+        (16.0 * scale).min(available)
+    };
+    let seam = cell.right() - width;
+    let gap = (3.0 * scale).min(cell.width() * 0.06);
+    let spelling = Rect::from_min_max(cell.min, pos2(seam - gap, cell.bottom()));
+    let badge = Rect::from_min_max(pos2(seam, cell.top()), cell.max);
+    let bg = badge.shrink2(vec2(0.0, (3.0 * scale).min(badge.height() * 0.16)));
+    p.with_clip_rect(badge).rect_filled(bg, CornerRadius::same(3), Color32::from_rgb(0x3b, 0x30, 0x16));
+    paint_ime_line(p, badge, badge.center(), Align2::CENTER_CENTER,
+        if full { label } else { "!" }, font, ink);
+    (spelling, badge)
+}
+
 /// Paint the `24 CSS` Chinese Pinyin candidate bar (`#000000` fill, `r = 0`,
 /// active candidate highlight `#1A9FFF`, focused `#FFFFFF`, `14 CSS` candidates,
 /// pagination arrows and page counter).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_candidate_bar(
+pub(crate) fn paint_candidate_bar<'a>(
     p: &Painter,
     layout: &CandidateBarLayout,
-    preedit: &str,
+    status: CandidateBarStatus<'a>,
     candidates: &[&str],
     active_index: usize,
     focus: Option<CandidateBarFocus>,
     page: usize,
     page_count: usize,
     scale: f32,
-) {
+) -> Option<(Rect, &'a str)> {
     if !layout.bar_rect.is_finite() || !layout.bar_rect.is_positive() {
-        return;
+        return None;
     }
     let clip = layout.bar_rect.intersect(p.clip_rect());
     if !clip.is_positive() {
-        return;
+        return None;
     }
     let s = if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.5, 3.0)
@@ -1103,10 +1167,10 @@ pub(crate) fn paint_candidate_bar(
     let num_font = FontId::proportional((11.0 * s).clamp(8.5, 16.0));
     let muted = Color32::from_rgb(0x8b, 0x92, 0x9a);
 
-    // Idle status / preview notice mode (`osk.zh-pinyin`, `tb1d3.osk.symbols*`):
-    // center the full `16 CSS` bold `#FFC82C` notice across the entire 24 CSS strip.
-    if candidates.is_empty() && page_count == 0 {
-        if !preedit.is_empty() {
+    // Only an explicit idle status may use the entire strip. An unmatched
+    // active spelling still needs its editable tail and any limit receipt.
+    if let CandidateBarStatus::Banner(notice) = status {
+        if !notice.is_empty() {
             let banner_family = if p.fonts_mut(|f| f.families().contains(&FontFamily::Name("bold".into()))) {
                 FontFamily::Name("bold".into())
             } else {
@@ -1120,25 +1184,34 @@ pub(crate) fn paint_candidate_bar(
                 layout.bar_rect,
                 layout.bar_rect.center() + vec2(0.9 * s, 0.0),
                 Align2::CENTER_CENTER,
-                preedit,
+                notice,
                 banner_font,
                 CANDIDATE_BANNER_YELLOW,
             );
         }
-        return;
+        return None;
     }
 
-    if !preedit.is_empty() && layout.preedit_rect.is_positive() {
-        let inset = (8.0 * s).min(layout.preedit_rect.width() * 0.125);
-        paint_ime_line(
-            &p,
-            layout.preedit_rect,
-            pos2(layout.preedit_rect.left() + inset, layout.preedit_rect.center().y),
-            Align2::LEFT_CENTER,
-            preedit,
-            preedit_font,
-            CANDIDATE_BANNER_YELLOW,
-        );
+    let unmatched = candidates.is_empty() && page_count == 0;
+    let preedit_cell = if unmatched { layout.bar_rect } else { layout.preedit_rect };
+    let mut limit_receipt = None;
+    if let CandidateBarStatus::Editing { spelling, limit } = status
+        && preedit_cell.is_positive()
+    {
+        let bounds = if let Some(label) = limit {
+            let (spelling, badge) = paint_preedit_limit(&p, preedit_cell, label, s);
+            let hit = badge.intersect(clip);
+            if hit.is_positive() {
+                limit_receipt = Some((hit, label));
+            }
+            spelling
+        } else {
+            preedit_cell
+        };
+        paint_preedit_tail(&p, bounds, spelling, preedit_font, s);
+    }
+    if unmatched {
+        return limit_receipt;
     }
 
     for (rect, label, enabled, target) in [
@@ -1203,6 +1276,7 @@ pub(crate) fn paint_candidate_bar(
             muted,
         );
     }
+    limit_receipt
 }
 
 /// Complete geometry of the `TB-1d-3` Emoji panel (`h = 230 CSS`, 12 category tabs,
@@ -1995,7 +2069,7 @@ mod tests {
 
         let ctx = text_only();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5))), ..Default::default() }, |ui| {
-            paint_candidate_bar(ui.painter(), &layout, "ni", &["A", "B", "C", "D", "E"], 0, Some(CandidateBarFocus::Word(2)), 2, 4, 1.0);
+            paint_candidate_bar(ui.painter(), &layout, CandidateBarStatus::Editing { spelling: "ni", limit: None }, &["A", "B", "C", "D", "E"], 0, Some(CandidateBarFocus::Word(2)), 2, 4, 1.0);
         });
         out.textures_delta.clear();
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[0] && r.fill == STEAM_OSK_ACCENT_BLUE && r.corner_radius == CornerRadius::ZERO)));
@@ -2026,7 +2100,7 @@ mod tests {
                     if labels.len()>1 {
                         assert!(lay.candidate_rects[4].width()>lay.candidate_rects[0].width());
                     }
-                    paint_candidate_bar(ui.painter(),&lay,"shi",labels,0,
+                    paint_candidate_bar(ui.painter(),&lay,CandidateBarStatus::Editing { spelling: "shi", limit: None },labels,0,
                         Some(CandidateBarFocus::Word(labels.len()-1)),18,18,s);
                 });
                 out.textures_delta.clear();
@@ -2084,8 +2158,9 @@ mod tests {
                     for other in [lay.preedit_rect, lay.prev_btn, lay.next_btn, lay.page_rect] {
                         assert!(!slot.intersect(other).is_positive());
                     }
-                    paint_candidate_bar(p, &lay, "ni", &[word], 0,
-                        Some(CandidateBarFocus::Word(0)), 2, 5, s);
+                    paint_candidate_bar(p, &lay,
+                        CandidateBarStatus::Editing { spelling: "longspellingtailz", limit: Some("Pinyin limit reached") },
+                        &[word], 0, Some(CandidateBarFocus::Word(0)), 2, 5, s);
                     expected = Some((slot, ordinal, label));
                 });
                 out.textures_delta.clear();
@@ -2341,7 +2416,7 @@ mod tests {
         let layout = layout_candidate_bar(bar, 5, 1.0);
         let labels = ["alpha", "bravo", "charlie", "delta", "echo"];
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            paint_candidate_bar(ui.painter(), &layout, "preedit", &labels, 0, Some(CandidateBarFocus::Word(2)), 2, 4, 1.0);
+            paint_candidate_bar(ui.painter(), &layout, CandidateBarStatus::Editing { spelling: "preedit", limit: None }, &labels, 0, Some(CandidateBarFocus::Word(2)), 2, 4, 1.0);
         });
         out.textures_delta.clear();
         for (word, slot) in labels.iter().zip(layout.candidate_rects.iter()) {
@@ -2761,7 +2836,7 @@ mod tests {
         render("osk.zh-pinyin", 263.0, true, &|p, _, cand, rows| {
             if let Some(bar) = cand {
                 let cl = layout_candidate_bar(bar, 0, 1.0);
-                paint_candidate_bar(p, &cl, "若要使用此键盘，请于“设置”>“系统”中选择加入预览通道。", &[], 0, None, 0, 0, 1.0);
+                paint_candidate_bar(p, &cl, CandidateBarStatus::Banner("若要使用此键盘，请于“设置”>“系统”中选择加入预览通道。"), &[], 0, None, 0, 0, 1.0);
             }
             paint_qwerty(p, rows, SteamOskShiftVisual::Idle, true, "Enter", "", (4, 1), false);
         });
@@ -2771,14 +2846,14 @@ mod tests {
         render("tb1d3.osk.symbols", 263.0, true, &|p, _, cand, rows| {
             if let Some(bar) = cand {
                 let cl = layout_candidate_bar(bar, 0, 1.0);
-                paint_candidate_bar(p, &cl, "若要使用此键盘，请于“设置”>“系统”中选择加入预览通道。", &[], 0, None, 0, 0, 1.0);
+                paint_candidate_bar(p, &cl, CandidateBarStatus::Banner("若要使用此键盘，请于“设置”>“系统”中选择加入预览通道。"), &[], 0, None, 0, 0, 1.0);
             }
             paint_qwerty(p, rows, SteamOskShiftVisual::Locked, true, "搜索", "", (2, 5), true);
         });
         render("tb1d3.osk.symbols-shift", 263.0, true, &|p, _, cand, rows| {
             if let Some(bar) = cand {
                 let cl = layout_candidate_bar(bar, 0, 1.0);
-                paint_candidate_bar(p, &cl, "若要使用此键盘，请于“设置”>“系统”中选择加入预览通道。", &[], 0, None, 0, 0, 1.0);
+                paint_candidate_bar(p, &cl, CandidateBarStatus::Banner("若要使用此键盘，请于“设置”>“系统”中选择加入预览通道。"), &[], 0, None, 0, 0, 1.0);
             }
             paint_qwerty(p, rows, SteamOskShiftVisual::Idle, true, "搜索", "简体中文（拼音）", (2, 5), true);
         });
@@ -2846,7 +2921,8 @@ mod tests {
     fn w52_m28o_candidate_bar_long_preedit_and_high_scale_preserve_controls_within_bounds() {
         let ctx = text_only();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0));
-        let preedit = "zhonghuarenmingongheguo  Pinyin limit reached";
+        let preedit = "zhonghuarenmingongheguoz";
+        let warning = "Pinyin limit reached";
         let words = ["Alpha", "Beta", "Gamma", "Delta", "LongCandidatePhrase"];
         for s in [1.25_f32, 1.5, 1.875] {
             for origin in [pos2(117.37, 19.25), pos2(117.37, 512.75)] {
@@ -2864,24 +2940,37 @@ mod tests {
                             assert!(cell.is_positive() && bar.contains_rect(*cell));
                             assert!(!cells[i + 1..].iter().any(|o| cell.intersect(*o).is_positive()));
                         }
-                        paint_candidate_bar(ui.painter(), &lay, preedit, &words, 0,
-                            Some(CandidateBarFocus::Word(4)), 12, 18, s);
-                        painted_layout = Some(lay);
+                        let receipt = paint_candidate_bar(ui.painter(), &lay,
+                            CandidateBarStatus::Editing { spelling: preedit, limit: Some(warning) },
+                            &words, 0, Some(CandidateBarFocus::Word(4)), 12, 18, s);
+                        painted_layout = Some((lay, receipt.expect("separate saturation receipt")));
                     });
                     out.textures_delta.clear();
-                    let lay = painted_layout.expect("candidate bar layout");
+                    let (lay, (badge, notice)) = painted_layout.expect("candidate bar layout");
+                    assert_eq!(notice, warning);
+                    assert!(lay.preedit_rect.contains_rect(badge));
                     for (cell, expected_text) in [
-                        (lay.prev_btn, Some("<")),
-                        (lay.next_btn, Some(">")),
-                        (lay.page_rect, Some("12/18")),
-                        (lay.preedit_rect, None),
+                        (lay.prev_btn, "<"),
+                        (lay.next_btn, ">"),
+                        (lay.page_rect, "12/18"),
                     ] {
                         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
-                            if shape.clip_rect == cell
-                                && expected_text.is_none_or(|want| t.galley.job.text == want)
+                            if shape.clip_rect == cell && t.galley.text() == expected_text
                                 && cell.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())))),
                             "missing bounded text in {cell:?} at scale={s}");
                     }
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                        if shape.clip_rect == badge && !t.galley.elided
+                            && matches!(t.galley.text(), "!" | "Pinyin limit reached")
+                            && badge.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())))),
+                        "saturation must have independent visible ink at {s}");
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                        if lay.preedit_rect.contains_rect(shape.clip_rect)
+                            && !shape.clip_rect.intersect(badge).is_positive()
+                            && !t.galley.elided && t.galley.text().ends_with('z')
+                            && preedit.ends_with(t.galley.text().trim_start_matches('\u{2026}'))
+                            && shape.clip_rect.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())))),
+                        "the shape must show the editable tail, not a left-prefix ellipsis at {s}");
                     assert!(out.shapes.iter().all(|shape| bar.expand(1e-3).contains_rect(shape.clip_rect)));
                 }
             }
