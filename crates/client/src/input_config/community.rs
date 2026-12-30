@@ -4,7 +4,7 @@ use model::AppId;
 use net::Connection;
 use proto::*;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 const CONTROLLER_CONFIGS_APP: u32 = 241100;
@@ -375,6 +375,17 @@ pub struct CommunityLayout {
     pub votes_up: u32,
     pub votes_down: u32,
     pub sessions: u64,
+    pub content_handle: Option<u64>,
+    pub updated_at: Option<u32>,
+}
+
+impl CommunityLayout {
+    /// A public row can still be displayed when revision evidence is absent,
+    /// but it cannot authorize downloading and applying an unreviewed version.
+    pub fn download_version(&self) -> Option<(u64, u64, Option<u32>)> {
+        Some((self.author, self.content_handle.filter(|&handle| handle != 0)?, self.updated_at))
+            .filter(|(creator, _, _)| *creator != 0)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -491,6 +502,8 @@ fn layout_from_detail(d: PublishedFileDetails) -> CommunityLayout {
         controller_type,
         votes_up: d.vote_data.as_ref().map_or(0, |v| v.votes_up()),
         votes_down: d.vote_data.as_ref().map_or(0, |v| v.votes_down()),
+        content_handle: d.hcontent_file,
+        updated_at: d.time_updated,
         sessions: d
             .playtime_stats
             .as_ref()
@@ -498,12 +511,37 @@ fn layout_from_detail(d: PublishedFileDetails) -> CommunityLayout {
     }
 }
 
-// Identity, not a translated title or author, keys each catalog row.
+// Exact duplicate metadata can be collapsed without losing the preview.
+// A collision of one PublishedFileId with different body/device evidence
+// must not leave whichever row appeared first selectable.
+fn same_catalog_version(old: &PublishedFileDetails, new: &PublishedFileDetails) -> bool {
+    (old.creator, old.hcontent_file, old.time_updated, old.file_size)
+        == (new.creator, new.hcontent_file, new.time_updated, new.file_size)
+        && preview_controller(old) == preview_controller(new)
+}
+
 fn page_items(details: Vec<PublishedFileDetails>, app_id: AppId) -> Vec<CommunityLayout> {
-    let mut seen = std::collections::BTreeSet::new();
-    details.into_iter()
+    let mut points = BTreeMap::new();
+    let mut ordered: Vec<PublishedFileDetails> = Vec::new();
+    let mut collisions = std::collections::BTreeSet::new();
+    for detail in details.into_iter()
         .filter(|d| controller_file(d) && !d.file_url().is_empty() && belongs_to(d, app_id, true))
-        .filter(|d| seen.insert(d.publishedfileid()))
+    {
+        let id = detail.publishedfileid();
+        match points.entry(id) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(ordered.len());
+                ordered.push(detail);
+            }
+            std::collections::btree_map::Entry::Occupied(o) => {
+                if !same_catalog_version(&ordered[*o.get()], &detail) {
+                    collisions.insert(id);
+                }
+            }
+        }
+    }
+    ordered.into_iter()
+        .filter(|d| !collisions.contains(&d.publishedfileid()))
         .take(PAGE_SIZE as usize)
         .map(layout_from_detail)
         .collect()
@@ -641,11 +679,13 @@ pub(super) fn details_request(id: u64) -> CPublishedFileGetDetailsRequest {
     }
 }
 
-pub(super) async fn download_text(conn: &Connection, id: u64, app_id: Option<AppId>) -> Result<String, String> {
+async fn fetch_download_detail(conn: &Connection, id: u64, app_id: Option<AppId>,
+    check: &impl Fn() -> Result<(), CurrentReadError>) -> Result<PublishedFileDetails, String> {
     if id == 0 || app_id == Some(0) { return Err("invalid controller layout target".into()); }
     let req = details_request(id);
-    let details = conn.call::<_, CPublishedFileGetDetailsResponse>("PublishedFile.GetDetails#1", &req)
-        .await.map_err(|err| err.to_string())?;
+    let details = current::guarded(check, || conn.call::<_, CPublishedFileGetDetailsResponse>(
+        "PublishedFile.GetDetails#1", &req)).await
+        .map_err(|error| error.reason().to_owned())?.map_err(|err| err.to_string())?;
     let detail = download_detail(&details.publishedfiledetails, id, app_id).ok_or_else(|| {
         let sample = details.publishedfiledetails.first().map(|d| {
             (d.publishedfileid(), d.result(), d.file_type(), d.creator_appid(), d.consumer_appid(), d.banned())
@@ -653,6 +693,11 @@ pub(super) async fn download_text(conn: &Connection, id: u64, app_id: Option<App
         tracing::warn!(id, ?app_id, ?sample, "Steam GetDetails did not match expected controller layout");
         "Steam did not return a matching controller layout".to_string()
     })?;
+    Ok(detail.clone())
+}
+
+pub(super) async fn download_text(conn: &Connection, id: u64, app_id: Option<AppId>) -> Result<String, String> {
+    let detail = fetch_download_detail(conn, id, app_id, &|| Ok(())).await?;
     read_layout_body(detail.file_url(), &|| Ok(())).await
         .map(|(text, _)| text).map_err(|error| error.reason().to_owned())
 }
@@ -763,9 +808,10 @@ impl DownloadLease {
 
     // No lock across a network await. The final local compare-and-publish is
     // serialized with replacement and retirement of this exact reservation.
-    fn publish(&self, version: CommunityCacheVersion, doc: &LayoutDocument) -> Result<BindingChoice, String> {
+    fn publish(&self, version: CommunityCacheVersion, doc: &LayoutDocument, retired: &AtomicBool)
+        -> Result<BindingChoice, String> {
         let book = downloads().lock().unwrap_or_else(|e| e.into_inner());
-        if !book.current(self.key, &self.stamp) {
+        if retired.load(Ordering::Acquire) || !book.current(self.key, &self.stamp) {
             return Err("community layout request changed; reopen and retry".into());
         }
         version.publish(doc)
@@ -788,13 +834,30 @@ pub struct CommunityDownload {
     login: u64,
     revision: u64,
     preferences: u64,
+    source_version: (u64, u64, Option<u32>),
+    retired: Arc<AtomicBool>,
     receipt: Arc<OnceLock<DownloadLease>>,
 }
 
 impl CommunityDownload {
-    pub fn capture(key: LayoutRequest, id: u64, owner: model::SteamId, login: u64) -> Self {
-        Self { key, id, owner, login, revision: super::selection(key.app_id).0,
-            preferences: crate::preferences_revision(), receipt: Arc::new(OnceLock::new()) }
+    pub fn capture(key: LayoutRequest, row: &CommunityLayout, owner: model::SteamId, login: u64)
+        -> Option<Self> {
+        Some(Self { key, id: row.id, owner, login, revision: super::selection(key.app_id).0,
+            preferences: crate::preferences_revision(), source_version: row.download_version()?,
+            retired: Arc::new(AtomicBool::new(false)), receipt: Arc::new(OnceLock::new()) })
+    }
+
+    pub fn retire_preview(&self) {
+        // Serialize with the final cache publication and callback. Workers
+        // test this bit before starting subsequent reads as well.
+        let _book = downloads().lock().unwrap_or_else(|e| e.into_inner());
+        self.retired.store(true, Ordering::Release);
+    }
+
+    fn matches_detail(&self, detail: &PublishedFileDetails) -> bool {
+        let (creator, handle, updated) = self.source_version;
+        detail.publishedfileid == Some(self.id) && detail.creator == Some(creator)
+            && detail.hcontent_file == Some(handle) && detail.time_updated == updated
     }
 
     pub(crate) fn key(&self) -> LayoutRequest { self.key }
@@ -803,6 +866,7 @@ impl CommunityDownload {
         owner != 0 && login != 0 && self.key.account == model::account_id(owner)
             && self.owner == owner && self.login == login && self.revision == revision
             && self.preferences == preferences && self.receipt.get().is_none()
+            && !self.retired.load(Ordering::Acquire)
     }
 
     // Reserve before spawn. A delayed first poll can only inspect this lease,
@@ -815,7 +879,7 @@ impl CommunityDownload {
     }
 
     fn may_start(&self, book: &DownloadBook, lease: &DownloadLease) -> bool {
-        self.key == lease.key && self.id == lease.id
+        !self.retired.load(Ordering::Acquire) && self.key == lease.key && self.id == lease.id
             && (self.owner, self.login) == (lease.stamp.0, lease.stamp.1)
             && book.current(self.key, &lease.stamp)
     }
@@ -833,7 +897,8 @@ impl CommunityDownload {
     fn apply_in(&self, owner: model::SteamId, key: LayoutRequest, choice: &BindingChoice,
         book: &DownloadBook, selections: &mut super::Selections, preferences: u64) -> bool {
         let Some(lease) = self.receipt.get() else { return false };
-        if self.owner != owner || self.key != key || choice != &BindingChoice::Community(self.id)
+        if self.retired.load(Ordering::Acquire) || self.owner != owner || self.key != key
+            || choice != &BindingChoice::Community(self.id)
             || !book.current(key, &lease.stamp) || self.preferences != preferences
             || selections.revisions.get(&key.app_id).copied().unwrap_or(0) != self.revision {
             return false;
@@ -853,9 +918,20 @@ pub(crate) async fn download(conn: &Connection, ticket: CommunityDownload, lease
     if version.selected.0 != ticket.revision || version.preferences != ticket.preferences {
         return Err("community layout selection changed; reopen and retry".into());
     }
-    let text = download_text(conn, id, Some(key.app_id)).await?;
-    let doc = LayoutDocument::parse(&text).map_err(|err| err.to_string())?;
-    let choice = lease.publish(version, &doc)?;
+    let check = || {
+        let book = downloads().lock().unwrap_or_else(|e| e.into_inner());
+        if ticket.may_start(&book, &lease) { Ok(()) } else { Err(CurrentReadError::Revoked) }
+    };
+    let detail = fetch_download_detail(conn, id, Some(key.app_id), &check).await?;
+    if !ticket.matches_detail(&detail) {
+        return Err("community layout version changed; refresh and review it again".into());
+    }
+    let (text, doc) = read_layout_body(detail.file_url(), &check).await
+        .map_err(|error| error.reason().to_owned())?;
+    if detail.file_size.is_some_and(|size| size != text.len() as u64) {
+        return Err("community layout body size differs from the reviewed version".into());
+    }
+    let choice = lease.publish(version, &doc, &ticket.retired)?;
     // Keep the exact reservation live through the UI callback. Retirement or
     // replacement after the cache write still invalidates the pending apply.
     ticket.receipt.set(lease).map_err(|_| "duplicate community layout receipt".to_string())?;
@@ -1041,6 +1117,29 @@ mod tests {
         assert_eq!((next.app_id, next.page, next.mode), (42, 2, QueryMode::KvApp));
         assert!(next_cursor(42, u32::MAX, QueryMode::KvApp, 1, u64::MAX).is_none());
         assert!(next_cursor(42, 2, QueryMode::KvApp, 0, 80).is_none());
+    }
+
+    #[test]
+    fn m26w_catalog_never_chooses_the_first_conflicting_version() {
+        let mut reviewed = synthetic_layout_detail(8, 42);
+        reviewed.hcontent_file = Some(700);
+        reviewed.time_updated = Some(4);
+        reviewed.file_size = Some(50);
+        let mut changed = reviewed.clone();
+        changed.hcontent_file = Some(701);
+        let mut other = reviewed.clone();
+        other.publishedfileid = Some(9); // identical title, different item
+        let ids = |rows| page_items(rows, 42).into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(vec![reviewed.clone(), reviewed.clone(), other.clone()]), [8, 9]);
+        for rows in [vec![reviewed.clone(), other.clone(), changed.clone()],
+            vec![changed, other.clone(), reviewed.clone()]] {
+            assert_eq!(ids(rows), [9]);
+        }
+        let mut wrong_device = reviewed.clone();
+        wrong_device.kvtags.push(published_file_details::KvTag {
+            key: Some("controller_type".into()), value: Some("controller_ps5".into()),
+        });
+        assert_eq!(ids(vec![reviewed, wrong_device, other]), [9]);
     }
 
     fn synthetic_layout_detail(id: u64, app_id: AppId) -> PublishedFileDetails {
@@ -1295,10 +1394,48 @@ mod tests {
     }
 
     #[test]
+    fn m26w_reviewed_version_rejects_replacement_and_cancelled_receipt() {
+        let key = LayoutRequest { account: 7, app_id: 41, request_id: 10 };
+        let ticket = CommunityDownload {
+            key, id: 9, owner: 7, login: 14, revision: 0, preferences: 17,
+            source_version: (7, 700, Some(4)), retired: Arc::new(AtomicBool::new(false)),
+            receipt: Arc::new(OnceLock::new()),
+        };
+        let row = PublishedFileDetails {
+            publishedfileid: Some(9), creator: Some(7), hcontent_file: Some(700), time_updated: Some(4),
+            title: Some("same name".into()), ..Default::default()
+        };
+        assert!(ticket.matches_detail(&row));
+        for changed in [
+            PublishedFileDetails { publishedfileid: Some(10), ..row.clone() },
+            PublishedFileDetails { creator: Some(8), ..row.clone() },
+            PublishedFileDetails { hcontent_file: Some(701), ..row.clone() },
+            PublishedFileDetails { time_updated: Some(5), ..row.clone() },
+            PublishedFileDetails { hcontent_file: None, ..row.clone() },
+        ] {
+            assert!(!ticket.matches_detail(&changed), "title cannot reauthorize a replacement");
+        }
+        assert_eq!(layout_from_detail(row.clone()).download_version(), Some((7, 700, Some(4))));
+        assert!(layout_from_detail(PublishedFileDetails { hcontent_file: None, ..row }).download_version().is_none());
+        let mut book = DownloadBook::default();
+        let lease = DownloadLease { key, id: 9, stamp: book.begin(key, 9, (7, 14, 0)).unwrap() };
+        assert!(ticket.may_start(&book, &lease));
+        let callback = ticket.clone();
+        // Check the shared invalidation on both the worker and the callback.
+        callback.retire_preview();
+        assert!(!ticket.may_start(&book, &lease));
+        assert!(ticket.receipt.set(lease).is_ok());
+        let mut selections = super::super::Selections::default();
+        assert!(!callback.apply_in(7, key, &BindingChoice::Community(9), &book, &mut selections, 17));
+        assert!(selections.choices.is_empty());
+    }
+
+    #[test]
     fn w52_first_poll_after_reconnect_never_reacquires_a_reused_request() {
         let key = LayoutRequest { account: 7, app_id: 41, request_id: 10 };
         let ticket = CommunityDownload {
             key, id: 9, owner: 7, login: 14, revision: 0, preferences: 17,
+            source_version: (7, 700, Some(4)), retired: Arc::new(AtomicBool::new(false)),
             receipt: Arc::new(OnceLock::new()),
         };
         let mut book = DownloadBook::default();
@@ -1318,6 +1455,7 @@ mod tests {
         let key = LayoutRequest { account: 7, app_id: 41, request_id: 10 };
         let ticket = CommunityDownload {
             key, id: 9, owner: 7, login: 14, revision: 0, preferences: 17,
+            source_version: (7, 700, Some(4)), retired: Arc::new(AtomicBool::new(false)),
             receipt: Arc::new(OnceLock::new()),
         };
         assert!(ticket.valid_for(7, 14, 0, 17));

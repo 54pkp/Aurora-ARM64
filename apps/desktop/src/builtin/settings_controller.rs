@@ -669,8 +669,9 @@ impl NativeCommunityBroker {
 
 #[cfg(test)]
 fn native_community_fixture(id: u64) -> CommunityLayout {
-    CommunityLayout { id, author: 0, title: "Same title".into(), description: "fixture".into(),
-        controller_type: "controller_xboxone".into(), votes_up: 0, votes_down: 0, sessions: 0 }
+    CommunityLayout { id, author: 7, title: "Same title".into(), description: "fixture".into(),
+        controller_type: "controller_xboxone".into(), votes_up: 0, votes_down: 0, sessions: 0,
+        content_handle: Some(700), updated_at: Some(4) }
 }
 #[cfg(test)]
 fn native_community_scope_fixture() -> (NativeCommunityScope, client::State) {
@@ -809,13 +810,37 @@ fn w52_public_layout_ids_do_not_prove_a_successful_download() {
     let mut page = ControllerPage {
         owner: Some(1), selected_app: Some(7), inspected_app: Some(7),
         downloading_req: Some((key, 9)),
-        download_ticket: Some(client::CommunityDownload::capture(key, 9, 1, 12)),
+        download_ticket: client::CommunityDownload::capture(key, &native_community_fixture(9), 1, 12),
         ..Default::default()
     };
     page.on_event(&client::Event::ControllerLayoutDownloaded { key, result: Ok(BindingChoice::Community(9)) });
     assert_eq!(page.inspected_app, Some(7));
     assert!(page.community_error.is_some());
     assert!(page.downloading_req.is_none() && page.download_ticket.is_none());
+}
+
+#[test]
+fn m26w_paged_replacement_retires_review_but_preserves_same_title_twin() {
+    let key = LayoutRequest { account: 1, app_id: 7, request_id: 5 };
+    let paging = LayoutRequest { request_id: 6, ..key };
+    let first = native_community_fixture(9);
+    let replacement = CommunityLayout { content_handle: Some(701), ..first.clone() };
+    let twin = native_community_fixture(10);
+    let mut page = ControllerPage {
+        owner: Some(1), selected_app: Some(7), inspected_app: Some(7),
+        community_app: Some(7), community_req: Some(paging), community_loading: true,
+        community_items: vec![first.clone()], downloading_req: Some((key, 9)),
+        download_ticket: client::CommunityDownload::capture(key, &first, 1, 12),
+        ..Default::default()
+    };
+    page.on_event(&client::Event::ControllerLayouts { key: paging,
+        result: Ok(client::CommunityPage { items: vec![replacement, twin], next: None }) });
+    assert!(page.downloading_req.is_none() && page.download_ticket.is_none());
+    assert_eq!(page.community_items.iter().map(|c| c.id).collect::<Vec<_>>(), [9, 10]);
+    assert!(page.community_items[0].download_version().is_none());
+    assert!(page.community_items[1].download_version().is_some());
+    page.on_event(&client::Event::ControllerLayoutDownloaded { key, result: Ok(BindingChoice::Community(9)) });
+    assert_eq!(page.inspected_app, Some(7));
 }
 
 #[test]
@@ -1193,7 +1218,16 @@ impl ControllerPage {
                     Ok(page) => {
                         self.community_error = None;
                         for item in &page.items {
-                            if !self.community_items.iter().any(|existing| existing.id == item.id) {
+                            if let Some(old) = self.community_items.iter_mut().find(|row| row.id == item.id) {
+                                if old.download_version().is_some() && old.download_version() != item.download_version() {
+                                    // Pagination order does not establish which revision
+                                    // won. Keep the card read-only until explicit Refresh.
+                                    old.content_handle = None;
+                                    if self.downloading_req.is_some_and(|(_, id)| id == item.id) {
+                                        self.retire_community_preview(key.app_id);
+                                    }
+                                }
+                            } else {
                                 self.community_items.push(item.clone());
                             }
                         }
@@ -1996,8 +2030,18 @@ impl ControllerPage {
         }
     }
 
+    fn retire_community_preview(&mut self, app_id: AppId) {
+        if self.downloading_req.is_some_and(|(req, _)| req.app_id == app_id) {
+            if let Some(ticket) = self.download_ticket.as_ref() {
+                ticket.retire_preview();
+            }
+            self.clear_download();
+        }
+    }
+
     fn query_community(&mut self, ctx: &Ctx, app_id: AppId, reset: bool) {
         if reset {
+            self.retire_community_preview(app_id);
             self.community_items.clear();
             self.community_next = None;
             self.community_error = None;
@@ -2057,10 +2101,12 @@ impl ControllerPage {
                 return;
             }
 
-            let mut download_id: Option<u64> = None;
+            let mut reviewed = None;
             for item in &self.community_items {
                 let active = *current_choice == BindingChoice::Community(item.id);
                 let busy = self.downloading_req.is_some_and(|(req, id)| req.app_id == app_id && id == item.id);
+                let version = item.download_version();
+                ui.push_id((app_id, item.id, version), |ui| {
                 egui::Frame::new()
                     .fill(if active { w::active_fill(t) } else { t.surface })
                     .stroke(Stroke::new(1.0, if active { t.accent } else { editor_button_border(t) }))
@@ -2103,12 +2149,17 @@ impl ControllerPage {
                                     w::pill(ui, t!("Active"), t.play, t.play.gamma_multiply(0.14));
                                 } else if busy {
                                     ui.spinner();
-                                } else if w::button(ui, t, None, t!("Download & Apply"), w::Kind::Primary, w::Size::Sm).clicked() {
-                                    download_id = Some(item.id);
+                                } else if let Some(version) = version {
+                                    if w::button(ui, t, None, t!("Download & Apply"), w::Kind::Primary, w::Size::Sm).clicked() {
+                                        reviewed = Some((item.id, version));
+                                    }
+                                } else {
+                                    w::pill(ui, t!("Unavailable"), t.text_dim, t.surface);
                                 }
                             });
                         });
                     });
+                });
                 ui.add_space(6.0);
             }
 
@@ -2117,9 +2168,10 @@ impl ControllerPage {
                 && editor_action_button(ui, t, None, t!("Load more"), false).clicked()
             {
                 self.query_community(ctx, app_id, false);
+                return; // a paging edge cannot also arm the previous card
             }
 
-            if let Some(id) = download_id {
+            if let Some((id, version)) = reviewed {
                 if ctx.state.phase != client::state::Phase::LoggedIn
                     || ctx.state.link != client::Link::Online
                     || ctx.state.steam_id == 0
@@ -2128,10 +2180,16 @@ impl ControllerPage {
                 } else {
                     let account = model::account_id(ctx.state.steam_id);
                     let key = self.next_request(account, app_id);
-                    self.downloading_req = Some((key, id));
-                    let ticket = client::CommunityDownload::capture(key, id, ctx.state.steam_id, ctx.state.launch_epoch);
-                    self.download_ticket = Some(ticket.clone());
-                    ctx.send(Command::DownloadControllerLayout { ticket });
+                    let ticket = self.community_items.iter().find(|row| row.id == id && row.download_version() == Some(version))
+                        .and_then(|row| client::CommunityDownload::capture(key, row, ctx.state.steam_id, ctx.state.launch_epoch));
+                    if let Some(ticket) = ticket {
+                        if let Some(old) = self.download_ticket.as_ref() {
+                            old.retire_preview();
+                        }
+                        self.downloading_req = Some((key, id));
+                        self.download_ticket = Some(ticket.clone());
+                        ctx.send(Command::DownloadControllerLayout { ticket });
+                    }
                 }
             }
         });
