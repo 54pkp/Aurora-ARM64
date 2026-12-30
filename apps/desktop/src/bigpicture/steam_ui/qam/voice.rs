@@ -145,7 +145,10 @@ fn leave_label(status: LeaveStatus, since: f64, now: f64) -> LeaveFeedback {
         LeaveStatus::Rejected => LeaveFeedback {
             pending: false, label: t!("Voice request rejected. Check the current session and retry."),
         },
-        LeaveStatus::Queued | LeaveStatus::Processing | LeaveStatus::ProcessedLocally
+        // The actor delivered the request locally; the exact call may still be
+        // published. Never claim a remote hangup or enable a second request.
+        LeaveStatus::ProcessedLocally => LeaveFeedback { pending: true, label: t!("Leave request processed locally. Remote departure not confirmed.") },
+        LeaveStatus::Queued | LeaveStatus::Processing
             if now.is_finite() && since.is_finite() && (0.0..4.0).contains(&(now - since)) =>
         {
             LeaveFeedback { pending: true, label: t!("Waiting for confirmation") }
@@ -222,13 +225,17 @@ fn action_row(
     let rect = steam_qam_field_rect(rows, 48.0);
     let clip = rows.clip.intersect(rows.ui.clip_rect());
     let visible = rail::complete_activity_row(rect, clip).is_some() && rows.ui.is_rect_visible(rect);
-    let full = visible && actionable && rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
+    let complete = visible && rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
         && rows.ui.opacity() >= 0.99 && !rows.ui.is_sizing_pass() && !rows.ui.ctx().will_discard();
-    let hit = rows.focus.item(rows.ui, id, rect, if full { clip } else { Rect::NOTHING }, rows.place);
+    // Retain only the already-focused pending Leave row, never a new action
+    // or a pointer witness on another row as the receipt changes.
+    let full = complete && actionable;
+    let focusable = full || complete && rows.focus.current == Some(id) && matches!(action, Action::Leave(_));
+    let hit = rows.focus.item(rows.ui, id, rect, if focusable { clip } else { Rect::NOTHING }, rows.place);
     let p = rows.ui.painter().with_clip_rect(rect.intersect(clip));
-    steam_skin_panels::paint_qam_action_row(&p, rect, icons::CHAT, label, detail, hit.focused && full,
+    steam_skin_panels::paint_qam_action_row(&p, rect, icons::CHAT, label, detail, hit.focused && focusable,
         matches!(action, Action::Leave(_)) && actionable, rows.s, &SteamSkinPalette::steam_deck_dark());
-    if hit.focused && full {
+    if hit.focused && focusable {
         let spoken = if detail.is_empty() { label.to_owned() } else { format!("{label}, {detail}") };
         offer_reader_label(rows.ui.ctx(), id, true, &spoken);
     }
@@ -267,26 +274,35 @@ fn call_name(state: &State, target: CallTarget) -> Option<String> {
 
 pub(super) fn paint(
     rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id,
-    view: &View, state: &State, now: f64, presented: bool, can_act: bool, can_open_page: bool,
+    view: &View, state: &State, mut live_room: impl FnMut(model::voice::VoiceSessionScope, u64, u64) -> bool, now: f64, presented: bool, can_act: bool, can_open_page: bool,
 ) -> Option<Action> {
     match view {
         View::Call(scope) => {
             let (current, current_scope) = call(state)?;
             if current_scope != *scope { return None; }
             qa_caption(rows, phase_label(current.phase));
-            if let Some(name) = call_name(state, scope.target) {
+            // Read the room lease once for both identity and media. The call
+            // can outlive group membership; only its safety row IDs survive.
+            let live_target = match scope.target {
+                CallTarget::Room { group, room } =>
+                    live_room(scope.session, group, room),
+                CallTarget::Friend(_) => true,
+            };
+            if live_target && let Some(name) = call_name(state, scope.target) {
                 qa_caption(rows, &name);
             }
             let party_call = matches!(scope.target, CallTarget::Room { .. });
-            let media = crate::bigpicture::screens::qam_party_media(state, *scope);
-            // Reconnecting or retired rooms keep revoke and Leave, not the
-            // previous live room's microphone or headphone status.
-            let muted = if current.muted && (!party_call || media.is_some()) { t!("Muted") } else { "" };
+            let media = crate::bigpicture::screens::current_call_media(state, *scope, |_, _, _| live_target);
+            let mic = media.as_ref().map(|media| media.mic_label()).unwrap_or_default();
+            let party_media = media.as_ref().and_then(|_| crate::bigpicture::screens::qam_party_media(state, *scope));
             let mute = action_row(rows, gestures, owner, Action::Mute(*scope),
-                t!("Microphone mute"), muted, true, presented, can_act);
+                t!("Microphone mute"), &mic, true, presented, can_act);
             let feedback = leave_feedback(rows.ui, *scope, now);
             let leave = action_row(rows, gestures, owner, Action::Leave(*scope),
-                t!("Leave voice chat"), "", !feedback.is_some_and(|status| status.pending), presented, can_act);
+                t!("Leave voice chat"), feedback.map_or("", |f| f.label),
+                !feedback.is_some_and(|status| status.pending), presented, can_act);
+            // Status comes after the safety rows so a device loss/recovery
+            // cannot shift the Leave hit target under an active gesture.
             if let Some(status) = feedback { qa_caption(rows, status.label); }
             // Leave stays above optional media details even at 150% and after
             // room retirement. Navigation uses the existing QAM return owner;
@@ -297,8 +313,7 @@ pub(super) fn paint(
                     action_row(rows, gestures, owner, action,
                         t!("People in voice chat"), "", true, presented, can_act)
                 } else { None };
-                if let Some((output, speaker)) = media {
-                    qa_caption(rows, &output);
+                if let Some((_, speaker)) = party_media {
                     if let Some(speaker) = speaker {
                         let rect = rows.next_rect(26.0);
                         let p = rows.ui.painter().with_clip_rect(rows.clip.intersect(rect));
@@ -311,6 +326,7 @@ pub(super) fn paint(
                 }
                 open
             } else { None };
+            if let Some(media) = media { qa_caption(rows, &media.playback_label()); }
             mute.or(leave).or(party)
         }
         View::Incoming(tickets) => {
@@ -429,6 +445,7 @@ mod tests {
             // The drawer owns one Focus across its frames; rebuilding it for
             // every release erases the observed down and correctly retires it.
             let mut focus = crate::bigpicture::focus::Focus::default();
+            let actionable = std::cell::Cell::new(true);
             let mut frame = |owner, scope, full, a, events| {
                 let mut chosen = None;
                 let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true,
@@ -443,13 +460,18 @@ mod tests {
                         clip, span: egui::Rangef::new(52.0, 428.0), y: 55.0, s: scale,
                         active: true, place: crate::bigpicture::focus::Place::Page, open_style: true };
                     chosen = action_row(&mut rows, &mut gestures, Id::new(owner),
-                        action, "Leave voice chat", "", true, true, true);
+                        action, "Leave voice chat", "", actionable.get(), true, true);
+                    if !actionable.get() { assert_eq!(rows.focus.current, Some(action.id())); }
                 });
                 output.textures_delta.clear();
                 chosen
             };
             assert_eq!(frame(1, old, true, true, vec![]), None, "carried A on entry");
             assert_eq!(frame(1, old, true, true, vec![]), Some(Action::Leave(old)), "fresh controller");
+            actionable.set(false);
+            assert_eq!(frame(1, old, true, true, vec![]), None, "pending keeps focus but cannot retry");
+            actionable.set(true);
+            assert_eq!(frame(1, old, true, true, vec![]), None, "rejected request needs a fresh frame");
             assert_eq!(frame(1, old, true, false, down()), None, "touch press isn't execution");
             assert_eq!(frame(1, next, true, false, up()), None, "same room with new call");
             assert_eq!(frame(1, next, false, true, vec![]), None, "partially clipped row cannot respond");
@@ -550,7 +572,7 @@ mod tests {
                         span:egui::Rangef::new(32., 344.), y:20., s:1.5,
                         active:true,place:crate::bigpicture::focus::Place::Page,open_style:true};
                     let picked = paint(&mut rows, &mut gestures, Id::new("test-party-view"),
-                        &View::Call(scope), &s, 0., true, true, true);
+                        &View::Call(scope), &s, |session, group, room| session == scope.session && scope.target == (CallTarget::Room { group, room }), 0., true, true, true);
                     if !activate { assert!(picked.is_none()); return; }
                     assert_eq!(picked, Some(action));
                     let Some(Resolved::Review(route)) = action.resolve(&s) else {panic!("missing group navigation")};
@@ -587,8 +609,10 @@ mod tests {
         assert!(leave_label(LeaveStatus::Queued, 1., 1.2).pending);
         assert!(leave_label(LeaveStatus::Unconfirmed, 1., 99.).pending);
         assert!(!leave_label(LeaveStatus::Rejected, 1., 99.).pending);
-        assert_eq!(leave_label(LeaveStatus::ProcessedLocally, 1., 99.),
-            LeaveFeedback { pending: true, label: t!("Not confirmed") });
+        let local = leave_label(LeaveStatus::ProcessedLocally, 1., 99.);
+        assert!(local.pending);
+        assert_ne!(local.label, leave_label(LeaveStatus::Unconfirmed, 1., 99.).label);
+        assert_eq!(local, leave_label(LeaveStatus::ProcessedLocally, 1., 1.));
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(RawInput::default(), |ui| {
             ui.ctx().data_mut(|d| d.insert_temp(leave_attempt_id(),

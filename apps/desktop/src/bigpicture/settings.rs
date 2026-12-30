@@ -66,6 +66,7 @@ struct RenderedSettingsRows {
 
 mod account;
 use account::*;
+pub(super) use account::account_avatar_snapshot;
 pub(crate) use account::{
     clamp_bp_scale, clamp_scroll_speed, step_bp_scale, step_scroll_speed, step_button_hints,
 };

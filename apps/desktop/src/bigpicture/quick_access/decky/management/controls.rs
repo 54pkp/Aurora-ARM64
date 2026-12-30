@@ -404,6 +404,10 @@ impl SearchTerms {
     }
 }
 
+pub(super) fn catalog_search_id() -> Id {
+    qa_id("decky-manage-search")
+}
+
 pub(super) fn list(
     rows: &mut DrawerRows<'_>,
     notice: Notice,
@@ -568,7 +572,12 @@ pub(super) fn list(
     let notices = evaluate_overlap_notices(catalog.entries(), &catalog.local.plugins, active_profile, overlap);
     super::super::super::perf_profile::render_conflict_banners(rows, &notices);
     super::mgmt_heading(rows, t!("Installed plugins"));
-    let edited = search.show(rows, qa_id("decky-manage-search"));
+    let edited = search.show(rows, catalog_search_id());
+    if edited {
+        // The previous frame may still point at a result which no longer
+        // exists. Keep the editable entry in view, even on an empty result.
+        rows.focus.redirect_direction(catalog_search_id());
+    }
     let was_active = rows.active;
     rows.active &= !edited;
     let next = plugin_list(rows, catalog, &search.filter());
@@ -2014,8 +2023,10 @@ mod tests {
         let detail = "1.2.3 · Author Synthetic test author with a long metadata identity";
         let action = "Review a long operation description for the same package";
         let value = "LongRollbackVersionIdentifier12345678901234567890";
-        for scale in [1.0_f32, 1.42, 1.5] {
-            let span = egui::Rangef::new(80.0, 80.0 + 240.0 * scale);
+        for (scale, body_width) in [(1.0_f32, 240.0), (1.25, 240.0), (1.42, 240.0 * 1.42),
+                                    (1.5, 240.0), (1.5, 240.0 * 1.5)] {
+            // Zoom can increase while the real drawer stays the same width.
+            let span = egui::Rangef::new(80.0, 80.0 + body_width);
             for focus_action in [false, true] {
                 let mut focus = Focus::default();
                 let plugin_id = qa_id("fixture-plugin");

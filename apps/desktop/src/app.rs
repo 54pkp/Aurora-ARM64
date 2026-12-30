@@ -10842,9 +10842,9 @@ impl SteamApp {
             return false;
         }
         let focus = &self.bigpicture.focus_arbitrator;
-        let obscured = ctx.input(|i| i.viewport().occluded == Some(true)
-            || (!i.raw.focused && i.viewport().focused != Some(true)
-                && focus.active_game_for_focus_restore().is_some()));
+        let obscured = ctx.input(|i| crate::bigpicture::frame_pacer::root_obscured(
+            i.raw.focused, i.viewport().focused, i.viewport().occluded,
+            focus.active_game_for_focus_restore().is_some()));
         crate::bigpicture::frame_pacer::background_root_plan(
             is_odin_session() && crate::odin_session::is_drm_session(),
             self.bigpicture.is_game_running(),
@@ -11259,8 +11259,10 @@ impl eframe::App for SteamApp {
             self.sync_overlay_launch_preference();
             crate::odin_sway::feedback::schedule_close_sample(&self._rt);
             let quiet = self.quiet_game_root(ctx);
-            if self.drm_root_quiet.swap(quiet, std::sync::atomic::Ordering::AcqRel)
-                && !quiet && (!self.bigpicture.is_game_running() || ctx.input(|i| i.raw.focused))
+            let was_quiet = self.drm_root_quiet.swap(quiet, std::sync::atomic::Ordering::AcqRel);
+            if ctx.input(|i| crate::bigpicture::frame_pacer::root_return_requires_repaint(
+                was_quiet, quiet, self.bigpicture.is_game_running(),
+                i.raw.focused, i.viewport().focused, i.viewport().occluded))
             {
                 // A real return to the launcher needs one visible frame.
                 ctx.request_repaint_of(egui::ViewportId::ROOT);

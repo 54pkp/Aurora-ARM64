@@ -954,6 +954,174 @@ pub(super) mod rail {
         );
     }
 
+    /// D-pad focus can already point at the *next* category before the body
+    /// changes. In a submenu or the right pane the current category, not the
+    /// child row, is still the left rail's scroll anchor. Only a rail gesture
+    /// suspends it; ordinary navigation in the right pane must not undo that.
+    fn rail_follow_intent(
+        focus: &crate::bigpicture::focus::Focus, selected: usize, count: usize,
+        launcher: bool, wheel: f32,
+    ) -> (Option<usize>, bool, bool) {
+        let opening = focus.current.is_none();
+        let focused = (0..count).find(|&i| focus.current == Some(nav_id(i)));
+        let section = focused.or_else(|| (opening || launcher).then_some(selected));
+        let rail_input = !launcher || focused.is_some();
+        let manual = !opening && (wheel != 0.0 || (rail_input && focus.by_pointer));
+        let navigating = opening || (rail_input && (focus.last_dir.is_some()
+            || (launcher && focus.moved && !focus.by_pointer)));
+        (section, manual, navigating)
+    }
+
+    /// Use the actual painted aperture, not the nominal pane hidden by its
+    /// parent. Keep the usual bottom breathing room only if a whole row fits.
+    fn launcher_rail_view(clip: Rect, row_height: f32, scale: f32) -> (f32, f32) {
+        let height = clip.height();
+        let reserve = (8.0 * scale).min((height - row_height).max(0.0));
+        (clip.top(), height - reserve)
+    }
+
+    /// A cut-off neighbor is paint only for the pointer. The real row rect
+    /// is still passed to Focus::item for D-pad travel and subsequent reveal.
+    fn launcher_hit_clip(row: Rect, clip: Rect) -> Rect {
+        if row.is_positive() && clip.is_positive() && clip.contains_rect(row) {
+            clip
+        } else {
+            Rect::NOTHING
+        }
+    }
+
+
+    #[cfg(test)]
+    mod launcher_fit_tests {
+        use super::*;
+        use crate::bigpicture::focus::{Focus, Scroller};
+
+        #[test]
+        fn w52_settings_rail_fit_uses_the_focused_destination_or_current_body_category() {
+            let mut focus = Focus::default();
+            let count = STORE_SETTINGS + 1;
+            let intent = |f: &Focus, wheel| rail_follow_intent(f, KEYBOARD, count, true, wheel);
+            assert_eq!(intent(&focus, 0.0), (Some(KEYBOARD), false, true)); // cold deep link
+            focus.current = Some(nav_id(APPEARANCE));
+            focus.last_dir = Some(Dir::Down);
+            assert_eq!(intent(&focus, 0.0), (Some(APPEARANCE), false, true));
+
+            // Enter the Keyboard body/submenu. A right-pane hover neither
+            // removes the left anchor nor counts as a wheel gesture there.
+            focus.current = Some(Id::new("synthetic-keyboard-body"));
+            focus.by_pointer = true;
+            assert_eq!(intent(&focus, 0.0), (Some(KEYBOARD), false, false));
+            assert_eq!(rail_follow_intent(&focus, KEYBOARD, count, false, 0.0).0, None);
+            let row = Some((nav_id(KEYBOARD), 600.0, 680.0));
+            let mut paused = None;
+            for (wheel, reveal) in [(0.0, true), (21.0, false), (0.0, false)] {
+                let (_, manual, navigating) = intent(&focus, wheel);
+                assert_eq!(follow_row(&mut paused, row, manual, navigating).is_some(), reveal);
+            }
+            // Back returns to the actual rail even if a wheel has residual motion.
+            focus.last_dir = None;
+            focus.redirect_direction(nav_id(KEYBOARD));
+            let (_, manual, navigating) = intent(&focus, 2.0);
+            assert_eq!(follow_row(&mut paused, row, manual, navigating), Some((600.0, 680.0)));
+        }
+
+        #[test]
+        fn w52_settings_rail_fit_reveals_whole_first_last_and_middle_at_actual_scale() {
+            let view = Rect::from_min_max(pos2(0.0, 83.0), pos2(1920.0, 994.0));
+            for (user, css) in [(1.0, Some(1.42)), (1.0, None), (1.15, None), (1.25, None), (1.5, None)] {
+                let layout = steam_settings_paint_layout(view, 1.38 * user, true, css);
+                let h = layout.rail_row_height(1.0);
+                let (slots, extent) = steam_theme_nav::layout_launcher_rail_rows(
+                    steam_theme_nav::launcher_rail_entries(), h, layout.rail_scale);
+                // Parent clipping and a compact window with room for exactly
+                // one row: scroll range and input use that same painted box.
+                let full = layout.list;
+                for clip in [full, full.shrink2(vec2(0.0, 19.0)),
+                    Rect::from_min_size(full.min, vec2(full.width(), h + 1.0))] {
+                    let (origin, visible) = launcher_rail_view(clip, h, layout.rail_scale);
+                    let mut sc = Scroller::default();
+                    for section in [SYSTEM, KEYBOARD, APPEARANCE, SECURITY, STORE_SETTINGS, SYSTEM] {
+                        let slot = slots.iter().find(|r| r.entry.section() == Some(section)).unwrap();
+                        sc.reveal(slot.top, slot.top + slot.height, visible, 16.0 * user);
+                        sc.clamp(extent + 40.0 * user, visible);
+                        let r = crate::bigpicture::steam_ui::settings_paint::rail_row(
+                            layout.rail, origin + (slot.top - sc.target), h);
+                        assert!(clip.expand(0.001).contains_rect(r), "section={section} user={user}");
+                    }
+                }
+            }
+        }
+
+
+        #[test]
+        fn w52_settings_rail_fit_localized_category_text_stays_inside_the_real_row() {
+            use i18n::Lang;
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+            let view = Rect::from_min_max(pos2(0.0, 83.0), pos2(1920.0, 994.0));
+            for (user, css) in [(1.0, Some(1.42)), (1.0, None), (1.25, None), (1.5, None)] {
+                let layout = steam_settings_paint_layout(view, 1.38 * user, true, css);
+                let row = crate::bigpicture::steam_ui::settings_paint::rail_row(
+                    layout.rail, layout.list.top(), layout.rail_row_height(1.0));
+                for (section, lang) in [(APPEARANCE, Lang::French), (APPEARANCE, Lang::Spanish),
+                    (KEYBOARD, Lang::Russian), (SECURITY, Lang::Russian)] {
+                    let category = section_to_steam_category(section);
+                    let title = category.title(lang);
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        steam_skin_settings::paint_settings_rail_row_with_reference(
+                            &ui.painter().with_clip_rect(layout.list), row, category, lang,
+                            steam_skin_settings::SettingsRailRowState {
+                                selected: true, focused: true, launcher_reference_icons: true,
+                            }, layout.rail_scale, screen.width(), css.is_some());
+                    });
+                    out.textures_delta.clear();
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                        if t.galley.job.text == title && !t.galley.elided
+                        && row.expand(0.51).contains_rect(t.visual_bounding_rect()))), "{lang:?} {title} {user}");
+                    assert!(launcher_hit_clip(row, layout.list).contains_rect(row));
+                }
+            }
+        }
+
+        #[test]
+        fn w52_settings_rail_fit_clipped_neighbor_has_no_pointer_but_remains_a_dpad_target() {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let keyboard = nav_id(KEYBOARD);
+            let neighbor = nav_id(APPEARANCE);
+            focus.current = Some(keyboard);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 220.0));
+            let clip = Rect::from_min_max(pos2(8.0, 20.0), pos2(280.0, 135.0));
+            let first = Rect::from_min_size(clip.min, vec2(clip.width(), 80.0));
+            let partial = first.translate(vec2(0.0, 80.0));
+            let at = pos2(90.0, 123.0); // inside the visible fragment, not a full row
+            let mut frame = |events, dir, visible: Rect| {
+                let mut result = (false, false, false);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    focus.begin(ui, dir, false);
+                    focus.item(ui, keyboard, first, launcher_hit_clip(first, visible), Place::Bar);
+                    let hit = focus.item(ui, neighbor, partial, launcher_hit_clip(partial, visible), Place::Bar);
+                    result = (hit.focused, hit.activated, hit.response.is_some());
+                    focus.end(&[keyboard], keyboard);
+                });
+                out.textures_delta.clear();
+                result
+            };
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            assert_eq!(frame(vec![], None, clip), (false, false, false));
+            assert_eq!(frame(vec![egui::Event::PointerMoved(at), button(true)], None, clip), (false, false, false));
+            assert_eq!(frame(vec![button(false)], None, clip), (false, false, false));
+            assert_eq!(frame(vec![], Some(Dir::Down), clip), (true, false, false));
+            // Same ID after reveal: a new tap on the *whole* row works.
+            let all = Rect::from_min_max(clip.min, partial.max);
+            assert_eq!(frame(vec![], None, all), (true, false, true));
+            frame(vec![button(true)], None, all);
+            assert_eq!(frame(vec![button(false)], None, all), (true, true, true));
+        }
+    }
+
     /// Return the detail column and whether the selected rail row requested entry.
     pub(in crate::bigpicture::settings) fn draw(
         bp: &mut BigPicture, ui: &mut Ui, f: &Frame, steam_layout: Option<SteamSettingsLayout>,
@@ -961,7 +1129,6 @@ pub(super) mod rail {
     ) -> (f32, f32, bool) {
         let s = f.s;
         let steam_skin = steam_layout.is_some();
-        let dir = bp.focus.last_dir;
         let reduced_motion = f.app.prefs.bigpicture_instant_menus;
         // A single rail rect owns Steam paint, row hits and the split with the right pane.
         let (rail, x, width) = match steam_layout {
@@ -1002,29 +1169,32 @@ pub(super) mod rail {
                 order, nav_h, nav_gap, if steam_skin { 16.0 * nav_scale } else { 0.0 },
             )
         };
-        let followed_section = if opening {
-            Some(bp.settings.section)
-        } else {
-            (0..list.len()).find(|&i| bp.focus.current == Some(nav_id(i)))
-        };
-        let followed = followed_section.and_then(|section| {
-            nav_slots.iter().find(|slot| slot.entry.section() == Some(section))
-                .map(|slot| (nav_id(section), slot.top, slot.top + slot.height))
-        });
-        let nav_wheel = if !skin_overlay && ui.rect_contains_pointer(nav_area) {
+        let nav_clip = nav_area.intersect(ui.clip_rect());
+        let nav_wheel = if !skin_overlay && ui.rect_contains_pointer(nav_clip) {
             ui.input(|i| i.smooth_scroll_delta.y)
         } else {
             0.0
         };
-        let nav_reveal = follow_row(
-            &mut bp.settings.nav_paused,
-            followed,
-            !opening && (nav_wheel != 0.0 || bp.focus.by_pointer),
-            opening || dir.is_some(),
+        let (followed_section, manual, navigating) = rail_follow_intent(
+            &bp.focus, bp.settings.section, list.len(), reference_rail_icons, nav_wheel,
         );
-        let nav_view = nav_area.height() - 8.0 * nav_scale;
+        let followed = followed_section.and_then(|section| {
+            nav_slots.iter().find(|slot| slot.entry.section() == Some(section))
+                .map(|slot| (nav_id(section), slot.top, slot.top + slot.height))
+        });
+        let nav_active = !skin_overlay && (!reference_rail_icons || nav_clip.is_positive());
+        let nav_reveal = if nav_active {
+            follow_row(&mut bp.settings.nav_paused, followed, manual, navigating)
+        } else {
+            None
+        };
+        let (nav_top, nav_view) = if reference_rail_icons && nav_clip.is_positive() {
+            launcher_rail_view(nav_clip, nav_h, nav_scale)
+        } else {
+            (body_top, nav_area.height() - 8.0 * nav_scale)
+        };
         let nsc = bp.scroller("nav");
-        if !skin_overlay {
+        if nav_active {
             nsc.target -= nav_wheel;
             if let Some((a, b)) = nav_reveal {
                 nsc.reveal(a, b, nav_view, 16.0 * s);
@@ -1038,13 +1208,12 @@ pub(super) mod rail {
         }
         let nav_pos = nsc.pos;
         let mut nav_child = ui.new_child(egui::UiBuilder::new().max_rect(nav_area));
-        let nav_clip = nav_area.intersect(ui.clip_rect());
         nav_child.set_clip_rect(nav_clip);
         let np = nav_child.painter().clone();
         let mut enter_rows = false;
         for slot in nav_slots {
             let r = crate::bigpicture::steam_ui::settings_paint::rail_row(
-                rail, body_top + slot.top - nav_pos, slot.height);
+                rail, nav_top + (slot.top - nav_pos), slot.height);
             let Some(i) = slot.entry.section() else {
                 if slot.entry == steam_theme_nav::RailEntry::Divider {
                     steam_skin_settings::paint_settings_rail_divider(
@@ -1059,7 +1228,12 @@ pub(super) mod rail {
                 continue; // paint-only; no navigation ID, hit target or action
             };
             let (icon, label) = &list[i];
-            let hit = bp.focus.item(&nav_child, nav_id(i), r, nav_clip, Place::Bar);
+            let hit_clip = if reference_rail_icons {
+                if nav_active { launcher_hit_clip(r, nav_clip) } else { Rect::NOTHING }
+            } else {
+                nav_clip
+            };
+            let hit = bp.focus.item(&nav_child, nav_id(i), r, hit_clip, Place::Bar);
             if hit.focused && bp.settings.section != i {
                 bp.settings.section = i;
                 bp.settings.reset_themes_navigation();

@@ -1055,6 +1055,33 @@ fn account_persona(state: &client::State, owner: Option<model::SteamId>) -> Opti
     state.me().filter(|m| Some(m.steam_id) == owner)
 }
 
+// The route needs a confirmed login; portrait/name additionally need that login's
+// admitted self-persona readback. Neither a retained map entry nor Link::Online
+// is evidence for the new session. The target carries (owner, action generation)
+// so a press cannot span an unpainted reconnect. The demo fixture stays local.
+pub(in crate::bigpicture) fn account_avatar_snapshot(
+    state: &client::State, demo: bool, concealed: bool,
+) -> Option<((model::SteamId, u64), Option<&model::Persona>)> {
+    if concealed || state.phase != client::state::Phase::LoggedIn || state.steam_id == 0
+        || matches!(state.link, client::Link::Reconnecting { .. })
+    { return None; }
+    if demo {
+        return (state.account == "demo").then(|| (
+            (state.steam_id, 0), state.me().filter(|p| p.steam_id == state.steam_id),
+        ));
+    }
+    let session = AccountSession::capture(state)?;
+    let scope = super::security::personal_scope(state)?;
+    if (scope.owner, scope.session) != (session.owner, session.epoch) { return None; }
+    let persona = current_account_persona(state, Some(session.owner));
+    Some(((session.owner, session.generation), persona))
+}
+
+fn current_account_persona(state: &client::State, owner: Option<model::SteamId>) -> Option<&model::Persona> {
+    if !super::security::personal_persona_current(state) { return None; }
+    account_persona(state, owner)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AccountSession {
     owner: model::SteamId,
@@ -1548,8 +1575,7 @@ pub(super) fn account_rows(
     let owner = origin.map(|origin| origin.session.owner);
     let link = f.app.state.link;
     let visible_owner = owner.filter(|_| !matches!(link, client::Link::Reconnecting { .. }));
-    let persona = visible_owner.filter(|_| super::security::personal_persona_current(&f.app.state))
-        .and_then(|id| account_persona(&f.app.state, Some(id)));
+    let persona = current_account_persona(&f.app.state, visible_owner);
     let online = origin.is_some() && link == client::Link::Online;
     let signout_available = signout_review_available(origin, demo, link);
     // A retained persona from a previous same-account login cannot display

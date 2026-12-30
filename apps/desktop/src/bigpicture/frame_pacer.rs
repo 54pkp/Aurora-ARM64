@@ -227,6 +227,30 @@ pub(crate) fn drew_drawer_page() -> bool {
     DRAWER_PAGE.get() == Some(true)
 }
 
+/// Use the same real viewport visibility proof for parking and un-parking.
+/// Window focus and egui raw focus can arrive in different event passes.
+/// An explicit occlusion always wins over the stale focus observations.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn root_focus_visible(raw_focused:bool,viewport_focused:Option<bool>,occluded:Option<bool>)->bool{
+    occluded!=Some(true) && (raw_focused || viewport_focused==Some(true))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn root_obscured(raw_focused:bool,viewport_focused:Option<bool>,
+    occluded:Option<bool>,focus_game:bool)->bool{
+    occluded==Some(true) || (focus_game && !root_focus_visible(raw_focused,viewport_focused,occluded))
+}
+
+/// A parked root's return is one immediate request, not an animation or a
+/// periodic deadline. A game-end keeps its existing unconditional one-shot
+/// return even if Wayland has not reported the new focus yet. Merely opening
+/// an independent game overlay still does not manufacture root visibility.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn root_return_requires_repaint(was_quiet:bool,quiet:bool,game_running:bool,
+    raw_focused:bool,viewport_focused:Option<bool>,occluded:Option<bool>)->bool{
+    was_quiet && !quiet && (!game_running || root_focus_visible(raw_focused,viewport_focused,occluded))
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn background_root_plan(drm: bool, game: bool, obscured: bool, overlay: bool) -> Option<RepaintPlan> {
     (drm && game && obscured && !overlay).then_some(RepaintPlan::WaitForEvent)
@@ -473,6 +497,44 @@ mod tests {
                       (true,true,false,false), (true,true,true,true)] {
             assert_eq!(background_root_plan(state.0,state.1,state.2,state.3), None);
         }
+    }
+
+    #[test]
+    fn w52_native_root_return_uses_viewport_focus_once_after_long_idle(){
+        let mut pacer=FramePacerState::new();
+        let mut previous=false;
+        let mut returns=0;
+        // Real viewport focus can precede raw focus on the return event.
+        // Game overlay and close do not grant root focus by themselves.
+        let timeline=[
+            (0,true,false,Some(false),Some(true),false,false),
+            (8_333,true,false,Some(false),Some(true),false,false),
+            (60_000,true,false,Some(false),Some(true),true,false),
+            (60_008,true,false,Some(false),Some(true),false,false),
+            (120_000,true,false,Some(true),Some(false),false,true),
+            (120_008,true,true,Some(true),Some(false),false,false),
+            (120_016,true,true,Some(true),Some(false),false,false),
+            (120_024,true,true,Some(true),Some(true),false,false),
+            (180_000,false,false,Some(false),Some(true),false,true),
+            (180_008,false,true,Some(true),Some(false),false,false),
+        ];
+        for (ms,game,raw,focus,occluded,overlay,expected) in timeline {
+            let obscured=root_obscured(raw,focus,occluded,game);
+            let quiet=background_root_plan(true,game,obscured,overlay).is_some();
+            let request=root_return_requires_repaint(previous,quiet,game,raw,focus,occluded);
+            previous=quiet;
+            assert_eq!(request,expected,"timeline {ms}ms");
+            returns+=usize::from(request);
+            assert_eq!(pacer.plan_repaint_for(&[],ms),RepaintPlan::WaitForEvent);
+        }
+        assert_eq!(returns,2); // one real focus return and one game-end
+        assert!(root_return_requires_repaint(true,false,true,true,None,None));
+        assert!(!root_return_requires_repaint(true,false,true,true,Some(true),Some(true)));
+        assert!(!root_return_requires_repaint(true,false,true,false,None,None));
+        // Long idle then one actual controller event still requests next
+        // frame immediately; no old timer needs to elapse, no idle spin.
+        assert_eq!(pacer.plan_repaint_for(&[RepaintReason::UserInput],240_000),RepaintPlan::ImmediateNextFrame);
+        assert_eq!(pacer.plan_repaint_for(&[],240_009),RepaintPlan::WaitForEvent);
     }
 
     #[test]

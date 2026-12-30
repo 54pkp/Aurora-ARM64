@@ -1861,7 +1861,7 @@ fn m5_osk_position_host_back_escape_stale_and_default_never_commit_from_dropdown
 }
 
 fn virtual_osk_theme_open(ctx: &egui::Context, bp: &mut BigPicture) {
-    let Row::Choice { key, .. } = osk_theme_row(&bp.settings.osk_prefs, i18n::language()) else {
+    let Row::Choice { key, .. } = osk_theme_row(&bp.settings.osk_prefs, i18n::language(), osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx)) else {
         panic!("real Keyboard theme row missing");
     };
     let rect = Rect::from_min_size(pos2(260.0, 130.0), vec2(450.0, 56.0));
@@ -1879,17 +1879,30 @@ fn virtual_osk_theme_open(ctx: &egui::Context, bp: &mut BigPicture) {
 }
 
 fn virtual_osk_theme_frame(
-    ctx: &egui::Context, bp: &mut BigPicture, mut presses: Vec<(super::super::Press, bool)>,
+    ctx: &egui::Context, bp: &mut BigPicture, presses: Vec<(super::super::Press, bool)>,
     events: Vec<egui::Event>, focused: bool, writes: &mut Vec<OskThemePreset>,
 ) {
+    virtual_osk_theme_frame_with(ctx, bp, presses, events, focused,
+        |_, prefs| { writes.push(prefs.theme); Ok(()) }).unwrap();
+}
+
+fn virtual_osk_theme_frame_with(
+    ctx: &egui::Context, bp: &mut BigPicture, mut presses: Vec<(super::super::Press, bool)>,
+    events: Vec<egui::Event>, focused: bool,
+    mut save: impl FnMut(&OskPreferences, &OskPreferences) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut result = Ok(());
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
     let mut out = ctx.run_ui(egui::RawInput { events, focused, screen_rect: Some(screen), ..Default::default() }, |ui| {
         let frame = capture_settings_dropdown(bp, ctx, &mut presses, true, focused);
         assert!(frame.blocks_background && presses.is_empty());
         bp.focus.pause_frame();
-        resolve_osk_theme_dropdown(bp, ui, screen, 1.0, &frame, |prefs| writes.push(prefs.theme));
+        if let Err(err) = resolve_osk_theme_dropdown(bp, ui, screen, 1.0, &frame, &mut save) {
+            result = Err(err);
+        }
     });
     out.textures_delta.clear();
+    result
 }
 
 // Exercise the production host and picker with an in-memory preference saver.
@@ -1956,7 +1969,7 @@ impl W17OskPicker {
                 Self::Position => resolve_osk_position_dropdown(bp, ui, screen, 1.0, &frame,
                     |p| writes.push(OskPositionMode::ALL.iter().position(|v| *v == p.position).unwrap())),
                 Self::Theme => resolve_osk_theme_dropdown(bp, ui, screen, 1.0, &frame,
-                    |p| writes.push(OskThemePreset::ALL.iter().position(|v| *v == p.theme).unwrap())),
+                    |_, p| { writes.push(OskThemePreset::ALL.iter().position(|v| *v == p.theme).unwrap()); Ok(()) }).unwrap(),
             }
         });
         out.textures_delta.clear();
@@ -1965,7 +1978,7 @@ impl W17OskPicker {
     fn fixture(self) -> (egui::Context, BigPicture, Vec<usize>) {
         let ctx = egui::Context::default();
         let mut bp = virtual_position_host(&ctx, OskPositionMode::ALL[0]);
-        set_osk_theme(&mut bp.settings, &ctx, OskThemePreset::ALL[0], |_| {});
+        assert_eq!(bp.settings.osk_prefs.theme, OskThemePreset::ALL[0]);
         super::super::paint::set_reduced_motion_ctx(&ctx, true);
         let mut writes = Vec::new();
         self.prepare(&ctx, &mut bp, &mut writes);
@@ -2082,6 +2095,91 @@ fn w17_osk_dropdown_nonlive_back_escape_blur_beat_a_and_restore_parent() {
 }
 
 #[test]
+fn w52_osk_theme_only_publishes_confirmed_choice_and_keeps_cache_on_error() {
+    let ctx = egui::Context::default();
+    let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
+    let before = bp.settings.osk_prefs.clone();
+    let reviewed = before.theme;
+    let target = step_osk_theme(reviewed, 1);
+    let cached = || ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY)));
+    assert_eq!(cached().as_ref(), Some(&before));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.json");
+    std::fs::write(&path, before.to_json().unwrap()).unwrap();
+    let mut writes = 0;
+    let failure = set_osk_theme(&mut bp.settings, &ctx, reviewed, target, |old, next| {
+        writes += 1;
+        assert_eq!(old, &before);
+        assert_eq!(next.theme, target);
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }).unwrap_err();
+    assert!(matches!(osk_theme_save_warning(failure), Action::Toast(s)
+        if s == t!("Keyboard setting save could not be confirmed.")));
+    assert_eq!(bp.settings.osk_prefs, before);
+    assert_eq!(cached().as_ref(), Some(&before));
+    assert_eq!(OskPreferences::load_from_path(&path), before);
+
+    for (from, to) in [(reviewed, reviewed), (target, OskThemePreset::OdinDark)] {
+        set_osk_theme(&mut bp.settings, &ctx, from, to, |_, _| panic!("stale/no-op wrote")).unwrap();
+    }
+    set_osk_theme(&mut bp.settings, &ctx, reviewed, target, |old, next| {
+        writes += 1;
+        OskPreferences::save_theme_confirmed_at(&path, old, next)
+    }).unwrap();
+    assert_eq!(writes, 2);
+    assert_eq!(bp.settings.osk_prefs.theme, target);
+    let reopened = OskPreferences::load_from_path(&path);
+    assert_eq!(reopened, bp.settings.osk_prefs);
+    assert_eq!(cached().as_ref(), Some(&reopened));
+}
+
+#[test]
+fn w52_osk_theme_failed_picker_receipt_reopens_on_old_theme_without_rewriting_it() {
+    use super::super::Press;
+    let ctx = egui::Context::default();
+    let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
+    let before = bp.settings.osk_prefs.clone();
+    let mut writes = vec![];
+    virtual_osk_theme_open(&ctx, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::Move(Dir::Down), false)], vec![], true, &mut writes);
+    let mut attempts = 0;
+    let err = virtual_osk_theme_frame_with(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, |old, next| {
+        attempts += 1;
+        assert_eq!(old, &before);
+        assert_eq!(next.theme, OskThemePreset::NightShift);
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }).unwrap_err();
+    assert!(matches!(osk_theme_save_warning(err), Action::Toast(s)
+        if s == t!("Keyboard setting save could not be confirmed.")));
+    assert_eq!(attempts, 1);
+    assert_eq!(bp.settings.osk_prefs, before);
+    assert_eq!(bp.focus.current, Some(osk_position_dropdown::theme_root_focus_id()));
+    virtual_osk_theme_open(&ctx, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![], vec![], true, &mut writes);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
+    assert!(!settings_dropdown_open(&bp));
+    assert!(writes.is_empty(), "reopening then confirming the saved theme must do nothing");
+    assert_eq!(bp.settings.osk_prefs, before);
+}
+
+#[test]
+fn w52_osk_theme_picker_rejects_prior_visit_even_if_theme_matches() {
+    use super::super::Press;
+    let ctx = egui::Context::default();
+    let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
+    let before = bp.settings.osk_prefs.clone();
+    let mut writes = vec![];
+    virtual_osk_theme_open(&ctx, &mut bp);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::Move(Dir::Down), false)], vec![], true, &mut writes);
+    bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
+    virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
+    assert!(writes.is_empty());
+    assert!(!settings_dropdown_open(&bp));
+    assert_eq!(bp.settings.osk_prefs, before);
+}
+
+#[test]
 fn m5_osk_theme_host_selects_once_and_paints_next_real_keycap() {
     use super::super::{Press, steam_skin_osk::OskSkinColors};
     use osk_position_dropdown::tests::{next_painted_q, warm_keyboard_area_once};
@@ -2089,7 +2187,7 @@ fn m5_osk_theme_host_selects_once_and_paints_next_real_keycap() {
     let mut bp = virtual_position_host(&ctx, OskPositionMode::DockTop);
     let from = OskThemePreset::SteamDeckDefault;
     let theme = OskThemePreset::HighContrast;
-    set_osk_theme(&mut bp.settings, &ctx, from, |_| {});
+    assert_eq!(bp.settings.osk_prefs.theme, from);
     assert_ne!(step_osk_theme(from, 2), theme, "old arrow is still one step");
     warm_keyboard_area_once(&ctx, from);
     assert_eq!(next_painted_q(&ctx, from), OskSkinColors::for_preset(from).key_idle);
@@ -2129,7 +2227,7 @@ fn m5_osk_theme_aurora_default_search_caps_follow_preset_and_restore_original() 
 
     let from = OskThemePreset::SteamDeckDefault;
     let mut writes = Vec::new();
-    set_osk_theme(&mut bp.settings, &ctx, from, |_| {});
+    assert_eq!(bp.settings.osk_prefs.theme, from);
     warm_keyboard_area_once(&ctx, from);
     let original_fill = next_painted_q(&ctx, from);
     let original_theme = ui::Theme::default();
@@ -2149,7 +2247,8 @@ fn m5_osk_theme_aurora_default_search_caps_follow_preset_and_restore_original() 
     ] {
         let target = step_osk_theme(bp.settings.osk_prefs.theme, delta);
         assert_eq!(target, expected);
-        set_osk_theme(&mut bp.settings, &ctx, target, |prefs| writes.push(prefs.theme));
+        let reviewed = bp.settings.osk_prefs.theme;
+        set_osk_theme(&mut bp.settings, &ctx, reviewed, target, |_, prefs| { writes.push(prefs.theme); Ok(()) }).unwrap();
         let fill = next_painted_q(&ctx, target);
         if target == from {
             assert_eq!(fill, original_fill, "restore the exact original Aurora cap");
@@ -2203,7 +2302,7 @@ fn m5_osk_theme_host_cancel_focus_stale_and_default_keep_original_route() {
     assert_eq!(bp.settings.osk_prefs.theme, original);
 
     virtual_osk_theme_open(&ctx, &mut bp);
-    set_osk_theme(&mut bp.settings, &ctx, OskThemePreset::OdinDark, |_| {});
+    set_osk_theme(&mut bp.settings, &ctx, original, OskThemePreset::OdinDark, |_, _| Ok(())).unwrap();
     virtual_osk_theme_frame(&ctx, &mut bp, vec![(Press::A, false)], vec![], true, &mut writes);
     assert_eq!(bp.settings.osk_prefs.theme, OskThemePreset::OdinDark);
     assert!(!settings_dropdown_open(&bp));
@@ -2213,7 +2312,7 @@ fn m5_osk_theme_host_cancel_focus_stale_and_default_keep_original_route() {
     bp.skin.set_skin(ActiveSkin::AuroraDefault);
     bp.sync_skin_with_ctx(&ctx);
     assert!(!try_open_osk_theme_row(&mut bp, &ctx, osk_position_dropdown::THEME_ROW_KEY, true, true));
-    assert!(matches!(osk_theme_row(&bp.settings.osk_prefs, i18n::language()), Row::Choice { at_end: true, .. }));
+    assert!(matches!(osk_theme_row(&bp.settings.osk_prefs, i18n::language(), osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx)), Row::Choice { at_end: true, .. }));
     assert_eq!(step_osk_theme(OskThemePreset::OdinDark, 2), original);
 }
 
@@ -2254,7 +2353,7 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
             ),
         };
 
-        let mut osk_writes = Vec::new();
+        let osk_writes = std::cell::RefCell::new(Vec::new());
         let mut now = 0.0;
         let mut frame = |bp: &mut BigPicture, key: Option<egui::Key>, open: bool, visible: bool| {
             // Run real UI frames with a deterministic clock. Exact full-strength
@@ -2292,8 +2391,9 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
                         draw_settings_dropdown_host(
                             bp, ui, modal_screen, 0.85, &input,
                             |_| footer = true,
-                            |prefs| osk_writes.push(prefs.clone()),
-                        ),
+                            |prefs| osk_writes.borrow_mut().push(prefs.clone()),
+                            |_, prefs| { osk_writes.borrow_mut().push(prefs.clone()); Ok(()) },
+                        ).unwrap(),
                         visible, "{case:?}: foreground host ownership"
                     );
                     if capture_rows {
@@ -2384,6 +2484,7 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
         frame(&mut bp, Some(egui::Key::Enter), false, true);
         assert!(!settings_dropdown_visible(&bp));
         assert_eq!(bp.focus.current, Some(root));
+        let osk_writes = osk_writes.into_inner();
         match case {
             Case::Position => {
                 assert_eq!(osk_writes.len(), 1);

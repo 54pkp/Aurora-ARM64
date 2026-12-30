@@ -145,6 +145,57 @@ pub(super) struct GroupEntry {
     pub(super) subtitle: Option<String>,
 }
 
+/// Passive projection shared with the Quick Access drawer. Keep safety controls
+/// when the target retires, but not media facts from its last roster snapshot.
+pub(in crate::bigpicture) struct CallMedia {
+    mic_problem: bool,
+    input_pending: bool,
+    capture_verified: bool,
+    muted: bool,
+    talking: bool,
+    output: friends_voice::CallPlaybackReadout,
+}
+
+impl CallMedia {
+    pub(in crate::bigpicture) fn mic_label(&self) -> String {
+        if self.input_pending {
+            return [Some(i18n::t!("Pending")), self.muted.then_some(i18n::t!("Muted"))]
+                .into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        }
+        if !self.mic_problem && !self.muted && !self.talking {
+            return if self.capture_verified { i18n::t!("Microphone allowed for this call") }
+                else { i18n::t!("Selected, not yet verified") }.to_owned();
+        }
+        [self.mic_problem.then_some(i18n::t!("Microphone unavailable")),
+         self.muted.then_some(i18n::t!("Muted")),
+         self.talking.then_some(i18n::t!("Talking"))].into_iter().flatten()
+            .collect::<Vec<_>>().join(" · ")
+    }
+
+    pub(in crate::bigpicture) fn playback_label(&self) -> String { self.output.label() }
+}
+
+pub(in crate::bigpicture) fn current_call_media(
+    state: &State, scope: model::voice::VoiceCallScope,
+    mut live_room: impl FnMut(model::voice::VoiceSessionScope, u64, u64) -> bool,
+) -> Option<CallMedia> {
+    let output = friends_voice::call_playback_readout(state, scope)?;
+    if let model::voice::CallTarget::Room { group, room } = scope.target
+        && !live_room(scope.session, group, room) { return None; }
+    let call = state.voice.call.as_ref()?;
+    let input_pending = friends_voice::call_device_change_pending(state, scope, true);
+    Some(CallMedia { mic_problem: !input_pending && call.mic_problem.is_some(), input_pending,
+        capture_verified: !call.muted && friends_voice::activity_route_current(state, scope, true),
+        muted: call.muted, talking: friends_voice::self_speaking(state, scope, call), output })
+}
+
+pub(in crate::bigpicture) fn live_voice_room(
+    client: &client::Client, session: model::voice::VoiceSessionScope, group: u64, room: u64,
+) -> bool {
+    client.voice_room_ticket(session, group, room).is_some_and(|ticket|
+        ticket.identifies(session) && ticket.group == group && ticket.room == room)
+}
+
 fn entry_with_rooms(
     state: &State, group: u64,
     mut live_room: impl FnMut(model::voice::VoiceSessionScope, u64, u64) -> bool,
@@ -158,21 +209,23 @@ fn entry_with_rooms(
     {
         let phase_label = friends_voice::call_phase_label(phase);
         let mut subtitle = phase_label.to_owned();
-        let output = friends_voice::call_playback_readout(state, scope);
         // Inactive or retired channels retain the phase/safety entry only.
         // Only this exact live room may report either local media direction.
-        if let Some(output) = output && let Some(call) = state.voice.call.as_ref() {
+        if let Some(media) = current_call_media(state, scope, &mut live_room) {
             // A muted call can independently have a failed input route. The
             // entry's single-line painter elides at the end, so give that
             // fault the first position and keep the explicit mute, playback
             // issue and phase rather than replacing any of them.
-            let mic_problem = call.mic_problem.is_some();
+            let mic_problem = media.mic_problem;
             if mic_problem {
                 subtitle = i18n::t!("Microphone unavailable").to_owned();
             }
-            let playback = output.compact_issue();
+            let playback = media.output.compact_issue();
+            let switching = media.input_pending.then(|| format!("{}: {}", i18n::t!("Microphone"), i18n::t!("Pending")));
             for label in [
-                call.muted.then_some(i18n::t!("Muted")),
+                switching.as_deref(),
+                media.muted.then_some(i18n::t!("Muted")),
+                media.talking.then_some(i18n::t!("Talking")),
                 playback.as_deref(),
                 mic_problem.then_some(phase_label),
             ].into_iter().flatten() {
@@ -204,9 +257,7 @@ fn entry_with_rooms(
 }
 
 pub(super) fn entry(state: &State, client: &client::Client, group: u64) -> Option<GroupEntry> {
-    entry_with_rooms(state, group, |session, group, room|
-        client.voice_room_ticket(session, group, room).is_some_and(|ticket|
-            ticket.identifies(session) && ticket.group == group && ticket.room == room))
+    entry_with_rooms(state, group, |session, group, room| live_voice_room(client, session, group, room))
 }
 
 /// An exact existing group visit may present transport status after its
@@ -519,6 +570,58 @@ mod tests {
         assert!(entry(&state, 22).is_none());
         state.link = client::Link::Offline;
         assert!(entry(&state, 22).is_none());
+    }
+
+    #[test]
+    fn w52_room_media_reorder_lease_loss_and_exact_recovery_are_read_only() {
+        use model::{ChatRoomChannel, voice::{CallPhase, Participant, VoiceCallScope, VoiceSessionScope}};
+        let (mut state, session) = w52_room_mic_status_fixture();
+        let scope = state.voice_call_scope.unwrap();
+        let read = |s: &client::State, live: bool| super::current_call_media(s, scope,
+            |owner, group, room| live && owner == session && group == 22 && room == 8);
+        let mic = i18n::t!("Microphone unavailable");
+        let muted = i18n::t!("Muted");
+        assert_eq!(read(&state, true).unwrap().mic_label(), format!("{mic} · {muted}"));
+        assert_eq!(read(&state, true).unwrap().playback_label(), i18n::t!("Speakers unavailable"));
+        let stale_roster = super::entry_with_rooms(&state, 22, |_, _, _| false).unwrap();
+        assert_eq!(stale_roster.subtitle.as_deref(), Some(i18n::t!("In voice chat")));
+        assert!(read(&state, false).is_none(), "a retired lease retains no device or speaking state");
+        let rooms = &mut state.chat_groups.get_mut(&22).unwrap().rooms;
+        rooms.insert(0, ChatRoomChannel { id: 9, voice_allowed: true, ..Default::default() });
+        rooms.swap(0, 1);
+        assert_eq!(read(&state, true).unwrap().mic_label(), format!("{mic} · {muted}"));
+        let who = Participant { steam_id: session.account, talking: true, ..Default::default() };
+        let call = state.voice.call.as_mut().unwrap();
+        call.people.push(who.clone());
+        call.mic_problem = None;
+        call.speaker_problem = None;
+        state.voice_settings.input_volume = 1.0;
+        state.voice_settings.input = None;
+        state.voice_settings.output = None;
+        state.voice_settings.readback.session = Some(session);
+        state.voice_settings.readback.capture = Some((scope, 5));
+        state.voice_settings.readback.output_device.verified_route = Some((scope, "fixture-out".into()));
+        let old = VoiceCallScope { generation: scope.generation + 1, ..scope };
+        state.voice_settings.readback.input_device.verified_route = Some((old, "fixture-in".into()));
+        assert_eq!(read(&state, true).unwrap().mic_label(), muted, "output recovery cannot unmute");
+        state.voice.call.as_mut().unwrap().muted = false;
+        assert_eq!(read(&state, true).unwrap().mic_label(), i18n::t!("Selected, not yet verified"), "late input for another generation");
+        state.voice_settings.readback.input_device.verified_route = Some((scope, "fixture-in".into()));
+        assert_eq!(read(&state, true).unwrap().mic_label(), i18n::t!("Talking"));
+        state.voice.call.as_mut().unwrap().people.push(who);
+        assert_eq!(read(&state, true).unwrap().mic_label(), i18n::t!("Microphone allowed for this call"), "permission is not ambiguous speech");
+        state.voice.call.as_mut().unwrap().people.pop();
+        state.voice_settings.readback.capture = None;
+        assert_eq!(read(&state, true).unwrap().mic_label(), i18n::t!("Selected, not yet verified"), "still no new capture grant");
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert!(read(&state, true).is_none());
+        state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
+        state.voice_call_scope = Some(old);
+        assert!(read(&state, true).is_none(), "same room rejoin cannot use old scope");
+        state.voice_call_scope = Some(scope);
+        state.voice_session_scope = Some(VoiceSessionScope { epoch: session.epoch + 1, ..session });
+        assert!(read(&state, true).is_none());
+        assert_eq!(state.voice_settings.readback.capture, None);
     }
 
     #[test]

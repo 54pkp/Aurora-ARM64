@@ -217,6 +217,13 @@ pub(super) mod presentation {
             in_rect(self.visible) && !self.cover.is_some_and(in_rect)
         }
 
+        // Wheel motion is in egui points, not CSS pixels. The fitted
+        // texture scale can differ from the drawer's nominal UI scale.
+        pub(in super::super) fn page_delta_y(self, points: f32) -> f32 {
+            (f64::from(points) * f64::from(self.size[1])
+                / (f64::from(self.rect.bottom()) - f64::from(self.rect.top()))) as f32
+        }
+
         pub(in super::super) fn page_pixel(self, pos: Pos2) -> Option<[i32; 2]> {
             if !self.contains(pos) {
                 return None;
@@ -235,20 +242,28 @@ pub(super) mod presentation {
         }
     }
 
-    /// Fits `surface` inside the QAM drawer `clip` rect starting at `start_y`
-    /// while preserving aspect ratio and reserving focus-ring inset & bottom
-    /// padding so interactive plugin elements never clip at 1080p@150%.
-    pub(super) fn fit_in_drawer(clip: Rect, start_y: f32, surface: [usize; 2], scale: f32) -> Rect {
-        let m = FocusMetrics::for_scale(scale);
-        let inset = m.focus_inset();
-        let avail_w = (clip.width() - inset * 2.0).max(0.0);
-        let floor = (clip.bottom() - m.bottom_margin - inset).max(clip.top());
-        let top = if start_y.is_finite() {
-            start_y.max(clip.top() + inset)
-        } else {
-            clip.top() + inset
+    #[derive(Clone, Copy)]
+    pub(in super::super) enum DrawerEdges { FocusInset, Flush }
+
+    /// Fit the complete CSS viewport at a single scale. The Steam body is
+    /// flush under its sticky header; the native rows reserve a focus inset.
+    pub(in super::super) fn fit_in_drawer(
+        clip: Rect, start_y: f32, surface: [usize; 2], scale: f32, edges: DrawerEdges,
+    ) -> Rect {
+        if !clip.is_finite() || !clip.is_positive() || !start_y.is_finite() || surface.contains(&0) {
+            let origin = if clip.min.is_finite() { clip.min } else { Pos2::ZERO };
+            return Rect::from_min_size(origin, egui::Vec2::ZERO);
+        }
+        let (inset, bottom_margin) = match edges {
+            DrawerEdges::Flush => (0.0, 0.0),
+            DrawerEdges::FocusInset => {
+                let m = FocusMetrics::for_scale(scale);
+                (m.focus_inset(), m.bottom_margin)
+            }
         };
-        let top = top.min(floor);
+        let avail_w = (clip.width() - inset * 2.0).max(0.0);
+        let floor = (clip.bottom() - bottom_margin - inset).max(clip.top());
+        let top = start_y.max(clip.top() + inset).min(floor);
         let avail_h = (floor - top).max(0.0);
         let sw = surface[0].max(1) as f32;
         let sh = surface[1].max(1) as f32;
@@ -1216,7 +1231,7 @@ mod tests {
         assert!(metrics.scroll_focus_margin >= 24.0);
 
         let clip = egui::Rect::from_min_size(egui::pos2(900.0, 0.0), egui::vec2(380.0, 720.0));
-        let fitted = fit_in_drawer(clip, 72.0, surface, 1.5);
+        let fitted = fit_in_drawer(clip, 72.0, surface, 1.5, presentation::DrawerEdges::FocusInset);
         let inset = metrics.focus_inset();
         assert!(fitted.left() >= clip.left() + inset - 0.01);
         assert!(fitted.right() <= clip.right() - inset + 0.01);
@@ -1232,7 +1247,7 @@ mod tests {
         use presentation::{FocusMetrics, fit_in_drawer};
         let clip = egui::Rect::from_min_size(egui::pos2(5.0, 0.0), egui::vec2(380.0, 720.0));
         let m = FocusMetrics::for_scale(1.5);
-        let rect = fit_in_drawer(clip, 800.0, [400, 320], 1.5);
+        let rect = fit_in_drawer(clip, 800.0, [400, 320], 1.5, presentation::DrawerEdges::FocusInset);
         assert_eq!(rect.height(), 0.0);
         assert!(rect.bottom() + m.focus_inset() <= clip.bottom() - m.bottom_margin + 0.01);
     }

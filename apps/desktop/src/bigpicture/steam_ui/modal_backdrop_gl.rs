@@ -313,6 +313,71 @@ pub(crate) fn paint_dialog_backdrop(p: &Painter, rect: Rect, scale: f32, extent:
     });
 }
 
+#[derive(Clone, Copy)]
+struct PresetGlassSlots {
+    pass: u64,
+    root: Rect,
+    shapes: [egui::layers::ShapeIdx; 2],
+}
+
+/// The page is already painted; the sharp global header is not. Reserve two
+/// inert entries only for a candidate preset. Nothing visible is written until
+/// the real child confirms ownership later, on this exact root/layer/pass.
+pub(crate) fn reserve_qam_preset_glass(p: &Painter, root: Rect) {
+    if p.ctx().viewport_id() != ViewportId::ROOT || root != p.ctx().content_rect()
+        || !root.is_finite() || !root.is_positive() || !p.clip_rect().contains_rect(root)
+    { return; }
+    let pass = p.ctx().cumulative_pass_nr();
+    let key = Id::unique(("root-qam-preset-paint-slots", p.layer_id()));
+    if p.ctx().data(|d| d.get_temp::<PresetGlassSlots>(key)).is_some_and(|s| s.pass == pass) {
+        return;
+    }
+    let shapes = [p.add(egui::Shape::Noop), p.add(egui::Shape::Noop)];
+    p.ctx().data_mut(|d| d.insert_temp(key, PresetGlassSlots { pass, root, shapes }));
+}
+
+/// The root QAM preset replaces the parent for its entire paint pass, including
+/// a terminal input pass on which the picker returns before drawing any card.
+/// Only deduplicate this named owner's root veil on the same paint layer
+/// and pass. Do not reuse pixels, infer glass from other windows, or let a
+/// bright card's entry animation attenuate the already occupied background.
+pub(crate) fn paint_root_qam_preset_backdrop(p: &Painter, root: Rect, body: Rect, scale: f32) -> bool {
+    if p.ctx().viewport_id() != ViewportId::ROOT || root != p.ctx().content_rect()
+        || p.opacity() <= 0.0 || !scale.is_finite() || scale <= 0.0
+    {
+        return false;
+    }
+    let Some(glass) = shared::qam_preset_glass_rect(root, body, p.clip_rect()) else { return false; };
+    let pass = p.ctx().cumulative_pass_nr();
+    let stamp = (pass, root, glass);
+    let key = Id::unique(("root-qam-preset-d01-submission", p.layer_id()));
+    if let Some(old) = p.ctx().data(|d| d.get_temp::<(u64, Rect, Rect)>(key))
+        && old.0 == pass
+    {
+        // A changed aperture must wait for a fresh pass instead of
+        // double-darkening the part already covered by this child.
+        if old != stamp { p.ctx().request_repaint(); }
+        return true;
+    }
+    let reserve = Id::unique(("root-qam-preset-paint-slots", p.layer_id()));
+    let slots = p.ctx().data(|d| d.get_temp::<PresetGlassSlots>(reserve))
+        .filter(|s| s.pass == pass && s.root == root && p.clip_rect().contains_rect(root))
+        .filter(|s| p.ctx().graphics(|g| g.get(p.layer_id()).is_some_and(|list| {
+            let mut entries = list.all_entries().skip(s.shapes[0].0);
+            s.shapes[0].0.checked_add(1) == Some(s.shapes[1].0)
+                && (0..2).all(|_| entries.next().is_some_and(|e| matches!(e.shape, egui::Shape::Noop)))
+        }))).map(|s| s.shapes);
+    // Official qam.performance-profile-dropdown.default, node 1:
+    // one black 0.85 + blur(3px) beneath chrome and card. Without an
+    // exact pre-chrome slot pair, never sample an already painted header.
+    let rect = if slots.is_some() { root } else { glass };
+    shared::paint_dialog_backdrop_at(p, rect, scale, 1.0, slots, |blur| {
+        same_frame_callback(p, Surface::Dialog, blur, false, None)
+    });
+    p.ctx().data_mut(|d| d.insert_temp(key, stamp));
+    true
+}
+
 /// Unified outer `<BackgroundGlass>` `.darkblur` backdrop for launcher QAM
 /// across ALL 7 tabs (`Notifications`, `Friends`, `Settings`, `Performance`,
 /// `Media`, `Help`, `Decky`) and all Decky subpages (`sp.js` Mod 13434 / 70240).

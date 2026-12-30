@@ -2993,7 +2993,7 @@ impl super::ambient_light::Iio for NativeIio {
         let entries = match fs::read_dir(IIO_BUS) {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => return Err(AmbientIssue::ReadFailed),
+            Err(error) => return Err(super::super::display_ergonomics::ambient_io_issue(error)),
         };
         let mut found = Vec::new();
         for (index, entry) in entries.enumerate() {
@@ -3003,14 +3003,14 @@ impl super::ambient_light::Iio for NativeIio {
             if index >= MAX_ENTRIES {
                 return Err(AmbientIssue::ReadFailed);
             }
-            let entry = entry.map_err(|_| AmbientIssue::ReadFailed)?;
+            let entry = entry.map_err(super::super::display_ergonomics::ambient_io_issue)?;
             let name = entry.file_name();
             if !name.to_str().is_some_and(is_iio_device) {
                 continue;
             }
             // Kernel bus entries are symlinks to device directories. Pin the
             // selected directory, then access only its fixed attribute.
-            let target = entry.path().canonicalize().map_err(|_| AmbientIssue::ReadFailed)?;
+            let target = entry.path().canonicalize().map_err(super::super::display_ergonomics::ambient_io_issue)?;
             if !target.starts_with("/sys/devices") || target.file_name() != Some(name.as_os_str()) {
                 return Err(AmbientIssue::ReadFailed);
             }
@@ -3018,21 +3018,22 @@ impl super::ambient_light::Iio for NativeIio {
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(target)
-                .map_err(|_| AmbientIssue::ReadFailed)?;
-            let dir_meta = dir.metadata().map_err(|_| AmbientIssue::ReadFailed)?;
+                .map_err(super::super::display_ergonomics::ambient_io_issue)?;
+            let dir_meta = dir.metadata().map_err(super::super::display_ergonomics::ambient_io_issue)?;
             let anchor = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
             let attr = anchor.join(INPUT);
             let attr_meta = match fs::symlink_metadata(&attr) {
                 Ok(meta) if meta.is_file() => meta,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                _ => return Err(AmbientIssue::ReadFailed),
+                Ok(_) => return Err(AmbientIssue::ReadFailed),
+                Err(error) => return Err(super::super::display_ergonomics::ambient_io_issue(error)),
             };
             let input = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(attr)
-                .map_err(|_| AmbientIssue::ReadFailed)?;
-            let current = input.metadata().map_err(|_| AmbientIssue::ReadFailed)?;
+                .map_err(super::super::display_ergonomics::ambient_io_issue)?;
+            let current = input.metadata().map_err(super::super::display_ergonomics::ambient_io_issue)?;
             let key = (attr_meta.dev(), attr_meta.ino());
             if !current.is_file() || current.dev() != dir_meta.dev()
                 || (current.dev(), current.ino()) != key
@@ -3056,7 +3057,7 @@ impl super::ambient_light::Iio for NativeIio {
         use std::io::Read;
         let mut bytes = Vec::with_capacity(INPUT_LIMIT + 1);
         (&mut device.input).take((INPUT_LIMIT + 1) as u64).read_to_end(&mut bytes)
-            .map_err(|_| AmbientIssue::ReadFailed)?;
+            .map_err(super::super::display_ergonomics::ambient_io_issue)?;
         if bytes.len() > INPUT_LIMIT {
             return Err(AmbientIssue::ReadFailed);
         }

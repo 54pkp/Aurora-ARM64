@@ -32,6 +32,21 @@ pub(super) fn css_unit(view: Rect, scale: f32, pixels_per_point: f32) -> f32 {
     crate::bigpicture::steam_ui::chrome::steam_launcher_css_scale(view, scale, pixels_per_point)
 }
 
+/// Only the checklist needs a compact short-viewport presentation. Preserve
+/// the selected scale on normal screens and reserve a title plus at least
+/// one real 48-point row on narrow/short ones; do not change global option lists.
+pub(super) fn checklist_fit_scale(view: Rect, requested: f32) -> f32 {
+    requested.min(view.height() * 0.90 / 112.0)
+        .min(view.width() * 0.94 / 120.0).max(0.01)
+}
+
+pub(super) fn checklist_reveal(offset: f32, top: f32, height: f32, body: f32, total: f32) -> f32 {
+    let next = if top < offset { top }
+        else if top + height > offset + body { top + height - body }
+        else { offset };
+    next.clamp(0.0, (total - body).max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

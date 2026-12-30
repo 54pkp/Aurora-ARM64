@@ -9577,15 +9577,26 @@ fn ambient_frame_key()->Id{Id::unique("ambient-root-foreground-frame")}
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 impl BigPicture {
     pub(crate) fn ambient_owner(&self,app:&SteamApp,ctx:&egui::Context)->Option<(u64,u64,u64,u64)>{
-        let owner=signed_recording_owner(app)?;
+        self.ambient_owner_view(app,ctx).ok()
+    }
+
+    /// Same foreground/identity authority as ambient_owner, but expose why
+    /// the surface cannot use its session. Never probe a disabled QA session.
+    pub(in crate::bigpicture) fn ambient_owner_view(&self,app:&SteamApp,ctx:&egui::Context)
+        ->Result<(u64,u64,u64,u64),system::display_ergonomics::AmbientOwnerIssue>
+    {
+        use system::display_ergonomics::AmbientOwnerIssue as Issue;
+        let owner=signed_recording_owner(app).ok_or(Issue::OnlineSessionRequired)?;
         let login=app.qam_identity_epochs().0;
+        if app.resume.as_ref().is_some_and(|m|m.has_pending()) {return Err(Issue::Resuming);}
         if !app.ambient_root_foreground(ctx) || login==0 || !self.active || !self.is_steam_skin()
             || self.in_game() || self.playback!=Playback::Idle || app.state.playing.is_some()
             || app.state.launching.is_some() || self.is_shortcut_running() || self.magnifier_active
             || self.menu.is_some() || self.quick_access.is_some() || self.reader_private_owner(ctx,app)
-            || app.recording_private_surface() || qa_state::ui_enabled(ctx)
-        {return None;}
-        Some((owner,app.state.launch_epoch,login,crate::odin_resume::recovery::global_wake_epoch()))
+            || app.recording_private_surface()
+        {return Err(Issue::ForegroundRequired);}
+        if qa_state::ui_enabled(ctx) {return Err(Issue::TestSession);}
+        Ok((owner,app.state.launch_epoch,login,crate::odin_resume::recovery::global_wake_epoch()))
     }
 }
 
@@ -12843,6 +12854,9 @@ impl BigPicture {
                 && self.ordinary_launcher_caret_scope(&f.app.state, &page,
                     input_page_epoch, caret_owner_login) == Some(*scope));
             osk::set_launcher_caret_scope(&ctx, scope, screen, s);
+        }
+        if steam_launcher && let Some(qam) = self.quick_access.as_ref() {
+            qam.reserve_preset_glass(ui.painter(), screen);
         }
         if draw_header {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));

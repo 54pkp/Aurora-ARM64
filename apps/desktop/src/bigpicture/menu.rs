@@ -1336,7 +1336,7 @@ mod w52_guide_pin_return_tests {
         let model = MainMenuModel {
             active_route: MainMenuRoute::Home, running_game: None, settings_update_pending: false,
         };
-        let scope = MainMenuScope { owner: 101, login: 3, playing_revision: 2, page: 8 };
+        let scope = MainMenuScope { owner: 101, login: 3, playing_revision: 2, page: 8, account: None };
         let mut opener = GuidePinOpener::synthetic_for_test();
         opener.row = GuidePinRow::Store;
         opener.scroll = 0.0;
@@ -1398,6 +1398,14 @@ mod w52_guide_pin_return_tests {
     }
 }
 
+/// A root return anchor is only a focus bookmark, never a personal grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MenuParentScope {
+    menu: steam_ui::main_menu::MainMenuScope,
+    surface: super::PictureSurface,
+    viewport: egui::ViewportId,
+}
+
 pub struct Menu {
     guide_pin_fence: Option<GuidePinFence>,
     force_quit_pad_confirm: bool,
@@ -1430,6 +1438,8 @@ pub struct Menu {
     cancelled: bool,
     running_back_wait_for_draw: bool,
     parent_focus: Option<Id>,
+    parent_scope: Option<MenuParentScope>,
+    parent_retired: bool,
     navigated: bool,
     view: View,
     stop_from_running_menu: bool,
@@ -1504,6 +1514,8 @@ impl Menu {
             cancelled: false,
             running_back_wait_for_draw: false,
             parent_focus: None,
+            parent_scope: None,
+            parent_retired: false,
             navigated: false,
             focus,
             scroll: Scroller::default(),
@@ -1528,6 +1540,8 @@ impl Menu {
             // page still owns its original restore anchor until a real close.
             if !previous.navigated && previous.settings_power_origin.is_none() {
                 next.parent_focus = previous.parent_focus;
+                next.parent_scope = previous.parent_scope;
+                next.parent_retired = previous.parent_retired;
             }
             next.fence_after_back(true);
         }
@@ -1549,12 +1563,50 @@ impl Menu {
     }
 
     fn capture_parent_focus(&mut self, current: Option<Id>) {
-        if self.parent_focus.is_none() && self.settings_power_origin.is_none() {
+        if !self.parent_retired && self.parent_focus.is_none() && self.settings_power_origin.is_none() {
             self.parent_focus = current;
         }
     }
 
+    fn observe_parent_scope(&mut self, scope: MenuParentScope, current: &mut Option<Id>) {
+        let avatar = steam_ui::chrome::top_avatar_id();
+        if self.parent_scope.is_none() {
+            self.parent_scope = Some(scope);
+            // A restored child may carry an old unscoped bookmark. A top
+            // avatar is a fixed semantic ID, not a transferable identity.
+            if self.parent_focus == Some(avatar) || (*current == Some(avatar) && scope.menu.account.is_none()) {
+                self.parent_retired = true;
+                self.parent_focus = None;
+                if *current == Some(avatar) { *current = None; }
+            }
+            self.capture_parent_focus(*current);
+            return;
+        }
+        if self.parent_scope == Some(scope) {
+            return; // no later recapture if no genuine opening focus existed
+        }
+
+        self.parent_scope = Some(scope);
+        self.parent_retired = true;
+        if let Some(id)=self.parent_focus.take() {
+            if *current==Some(id) { *current=None; }
+        }
+        // The previous account/page cannot spend a queued A, keyboard edge,
+        // pointer release, or a previous frame's row receipt under the new one.
+        self.cancel_native_pad();
+        self.key_down=None;self.key_requested=false;self.press_keyboard_only=false;
+        self.dir=None;self.stick=0.0;self.main_menu_stick_input=false;
+        self.focus.take_press();
+        self.scroll.cancel_drawer_gesture();
+        self.main_menu_selection.clear();
+        self.wait_pointer_up=true;
+        self.cancelled=true;
+    }
+
     fn restore_parent_focus(&self, target: &mut Option<Id>) {
+        // Do not overwrite a fresh focus from a different owner, including
+        // when the new owner independently selected the same semantic ID.
+        if self.parent_retired { return; }
         if let Some(origin)=self.settings_power_origin.filter(|_|!self.navigated){
             *target=origin.focus;
             return;
@@ -3572,7 +3624,8 @@ pub(super) fn show_with_picture_scale(
         // No refocus on a different page/account; dropping the open review revokes.
         menu.navigated=true;ui.ctx().request_repaint();return;
     }
-    menu.capture_parent_focus(bp.focus.current);
+    let parent_scope = menu_parent_scope(bp, f, ui.ctx());
+    menu.observe_parent_scope(parent_scope, &mut bp.focus.current);
     let steam_skin = is_steam_skin(ui.ctx());
     if menu.retire_stale_guide_power_scope(guide_power_scope(bp, f, steam_skin)) {
         ui.ctx().request_repaint();
@@ -3643,6 +3696,11 @@ pub(super) fn show_with_picture_scale(
     let frame=ui.ctx().cumulative_frame_nr();
     ui.ctx().data_mut(|d|d.insert_temp(Id::unique("w16-menu-motion"),(frame,immediate)));
     let Some((e, animating)) = menu.position(now, steam_skin, immediate) else {
+        // Recheck the same signed source at close, then allow the covered
+        // page's normal registered-item/reveal fallback to own visible focus.
+        let live_scope=menu_parent_scope(bp,f,ui.ctx());
+        menu.observe_parent_scope(live_scope,&mut bp.focus.current);
+        bp.focus.take_press();
         menu.restore_parent_focus(&mut bp.focus.current);
         ui.ctx().request_repaint();
         return;
@@ -3658,6 +3716,11 @@ pub(super) fn show_with_picture_scale(
     if bp.surface == super::PictureSurface::Drawer
         && retracted(menu.closing.is_some(), e, width, ui.ctx().pixels_per_point())
     {
+        // Recheck the same signed source at close, then allow the covered
+        // page's normal registered-item/reveal fallback to own visible focus.
+        let live_scope=menu_parent_scope(bp,f,ui.ctx());
+        menu.observe_parent_scope(live_scope,&mut bp.focus.current);
+        bp.focus.take_press();
         menu.restore_parent_focus(&mut bp.focus.current);
         ui.ctx().request_repaint();
         return;
@@ -3858,12 +3921,7 @@ pub(super) fn show_with_picture_scale(
                 running_shortcut.as_ref(),
                 idle_grid,
                 chrome_body,
-                steam_ui::main_menu::MainMenuScope {
-                    owner: f.app.state.steam_id,
-                    login: f.app.state.launch_epoch,
-                    playing_revision: f.app.state.playing_revision,
-                    page: bp.page_focus_epoch,
-                },
+                parent_scope.menu,
                 accessibility_high_contrast,
             )
                 .map(|target| map_main_menu_target(target, &f.app.state))
@@ -3909,7 +3967,7 @@ pub(super) fn show_with_picture_scale(
         let previous = menu.focus.current;
         menu.focus.begin_drawer(ui, dir, press, |_| false, menu.view == View::Main);
         let span = Rangef::new(panel.left() + pad, panel.right() - pad);
-        let header_clicked = user_header(bp, &mut menu.focus, ui, f, header.shrink2(vec2(pad, 0.0)), header.intersect(screen), active && menu.view.confirm_id().is_none());
+        legacy_status_header(bp, ui, f, header.shrink2(vec2(pad, 0.0)), header.intersect(screen));
         let mut rows = DrawerRows {
             ui: &body_ui,
             theme: &t,
@@ -3937,9 +3995,6 @@ pub(super) fn show_with_picture_scale(
                 &power,
             ),
         };
-        if header_clicked && action.is_none() && f.app.state.steam_id != 0 {
-            action = Some(MenuAction::Page(Page::Profile(f.app.state.steam_id)));
-        }
         let height = rows.y - top + 10.0 * s;
         if let View::ConfirmStop(id) = menu.view {
             let live = StopScope::current(bp, f, id);
@@ -3994,6 +4049,16 @@ pub(super) fn show_with_picture_scale(
         menu.focus.paint_ring(ui, &t, s, 10.0 * s, body_clip);
         action
     };
+
+    // The signed account-generation witness may be retired asynchronously
+    // while a row is being painted. No result of that presentation survives.
+    let live_scope=menu_parent_scope(bp,f,ui.ctx());
+    if live_scope!=parent_scope {
+        menu.observe_parent_scope(live_scope,&mut bp.focus.current);
+        bp.menu=Some(menu);
+        ui.ctx().request_repaint();
+        return;
+    }
 
     if let Some(fence) = &menu.guide_pin_fence {
         let row = fence.opener.row.id();
@@ -4568,10 +4633,13 @@ fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State, epochs: (u64, u64
             action = Some(MenuAction::Tab(tab));
         }
     }
-    if state.steam_id != 0
+    // Only the explicit legacy navigation fixture has this row; the
+    // production Steam Game Mode drawer never offers a profile route.
+    #[cfg(test)]
+    if let Some(owner) = super::identity::viewer(state)
         && rows.menu_button(menu_id("profile"), icons::USER_CIRCLE, t!("Profile"), "", false)
     {
-        action = Some(MenuAction::Page(Page::Profile(state.steam_id)));
+        action = Some(MenuAction::Page(Page::Profile(owner)));
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if state.online() && state.playing.is_none()
@@ -4962,66 +5030,20 @@ fn confirm_rows(
     if cancel { Some(MenuAction::Cancel) } else { confirm.then_some(action) }
 }
 
-fn user_header(bp: &BigPicture, focus: &mut Focus, ui: &Ui, f: &Frame<'_>, rect: Rect, clip: Rect, active: bool) -> bool {
+// The live Steam drawer has no profile header. The old compatibility
+// skin's geometry fixture may retain non-personal status text only. All
+// avatar/profile rendering and selection belongs to the signed top bar.
+fn legacy_status_header(bp: &BigPicture, ui: &Ui, f: &Frame<'_>, rect: Rect, clip: Rect) {
     let s = f.s;
-    let me = f.app.state.me();
-    let color = me.map_or(f.t.text_dim, |p| crate::shell::status_color(&f.t, p));
-    let bounds = rect.shrink2(vec2(0.0, (10.0 * s).min(rect.height() * 0.2)));
-    let hit = (active && f.app.state.steam_id != 0).then(|| {
-        focus.item(ui, menu_id("user-header"), bounds, if active { clip } else { Rect::NOTHING }, Place::Bar)
-    });
-    if let Some(hit) = &hit {
-        if hit.glow > 0.0 {
-            ui.painter().rect_filled(bounds, paint::radius(12.0 * s), f.t.surface_hover.gamma_multiply(hit.glow));
-        }
-        if hit.focused {
-            focus.ring_around_clipped(bounds, 12.0 * s, clip);
-        }
-    }
-    let av = Rect::from_center_size(pos2(rect.left() + 32.0 * s, rect.center().y), vec2(58.0 * s, 58.0 * s));
-    avatar(ui, &f.t, av, me.and_then(|p| p.avatar_hash.as_deref()), color, s);
-    let p = ui.painter();
-    let x = av.right() + 16.0 * s;
-    let width = (rect.right() - 116.0 * s - x).max(0.0);
-    paint::line(
-        p,
-        pos2(x, av.center().y - 2.0 * s),
-        Align2::LEFT_BOTTOM,
-        &f.app.state.persona_name,
-        w::font_bold(25.0 * s),
-        f.t.text,
-        width,
-    );
-    if let Some(me) = me {
-        let status = crate::shell::status_text(&f.app.state, me);
-        paint::line(
-            p,
-            pos2(x, av.center().y + 2.0 * s),
-            Align2::LEFT_TOP,
-            &status,
-            w::font_medium(17.0 * s),
-            color,
-            width,
-        );
-    }
+    let p = ui.painter().with_clip_rect(clip);
+    let center = rect.center().y;
     let battery = bp.sys_status.battery_display(icons::LIGHTNING);
     let align = if battery.is_some() { Align2::RIGHT_BOTTOM } else { Align2::RIGHT_CENTER };
-    p.text(pos2(rect.right(), av.center().y), align, &bp.sys_status.clock, w::font_semibold(20.0 * s), f.t.text);
+    p.text(pos2(rect.right(), center), align, &bp.sys_status.clock, w::font_semibold(20.0 * s), f.t.text);
     if let Some(battery) = battery {
-        p.text(
-            pos2(rect.right(), av.center().y + 3.0 * s),
-            Align2::RIGHT_TOP,
-            battery,
-            w::font_medium(17.0 * s),
-            f.t.text_dim,
-        );
+        p.text(pos2(rect.right(), center + 3.0 * s), Align2::RIGHT_TOP,
+            battery, w::font_medium(17.0 * s), f.t.text_dim);
     }
-    hit.is_some_and(|hit| {
-        if let Some(response) = hit.response {
-            response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        }
-        hit.activated
-    })
 }
 
 pub(super) fn is_active_download(d: &DownloadStatus) -> bool {
@@ -5686,12 +5708,24 @@ fn steam_power_row_permitted(item: steam_ui::modals::PowerModalItemAction, in_ga
 }
 
 /// Same scope the native Guide uses to admit a Main row selection.
+fn menu_parent_scope(bp:&BigPicture,f:&Frame<'_>,ctx:&egui::Context)->MenuParentScope {
+    MenuParentScope{menu:main_menu_scope(bp,f),surface:bp.surface,viewport:ctx.viewport_id()}
+}
+
+fn main_menu_scope(bp: &BigPicture, f: &Frame<'_>) -> steam_ui::main_menu::MainMenuScope {
+    let state=&f.app.state;
+    let conceal=bp.pin_modal_open() || f.app.login.cancelling || f.app.login.signing_in.is_some();
+    let account=super::settings::account_avatar_snapshot(state,f.app.demo,conceal)
+        .map(|(identity,_)|identity);
+    steam_ui::main_menu::MainMenuScope {
+        owner:state.steam_id, login:state.launch_epoch, playing_revision:state.playing_revision,
+        page:bp.page_focus_epoch, account,
+    }
+}
+
 fn guide_power_scope(bp: &BigPicture, f: &Frame<'_>, steam_skin: bool) -> Option<steam_ui::main_menu::MainMenuScope> {
     (steam_skin && bp.surface == super::PictureSurface::Launcher && !bp.in_game())
-        .then(|| steam_ui::main_menu::MainMenuScope {
-            owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
-            page: bp.page_focus_epoch, playing_revision: f.app.state.playing_revision,
-        })
+        .then(|| main_menu_scope(bp, f))
 }
 
 /// SteamGameMode modal wiring (M4-W6): painting lives in
@@ -6816,6 +6850,41 @@ mod tests {
         menu.navigated = true;
         menu.restore_parent_focus(&mut bp_focus_after_nav);
         assert_eq!(bp_focus_after_nav, Some(new_target));
+    }
+
+    #[test]
+    fn w52_left_menu_parent_owner_return_retires_same_account_generation_and_aba() {
+        use steam_ui::main_menu::MainMenuScope;
+        let origin=steam_ui::chrome::top_avatar_id();
+        let scope=MenuParentScope { menu:MainMenuScope{owner:7,login:3,playing_revision:4,page:5,account:Some((7,11))},
+            surface:super::super::PictureSurface::Launcher,viewport:egui::ViewportId::ROOT };
+        let mut menu=Menu::new(0.0);
+        let mut current=Some(origin);
+        menu.observe_parent_scope(scope,&mut current);
+        assert_eq!(menu.parent_focus,Some(origin));
+        let mut target=None;menu.restore_parent_focus(&mut target);assert_eq!(target,Some(origin));
+        let replacement=MenuParentScope{menu:MainMenuScope{account:Some((7,12)),..scope.menu},..scope};
+        menu.press=true;menu.dir=Some(Dir::Down);
+        menu.observe_parent_scope(replacement,&mut current);
+        assert_eq!(current,None);
+        assert!(menu.parent_retired && menu.parent_focus.is_none() && menu.cancelled && menu.wait_pointer_up);
+        assert!(!menu.press && menu.dir.is_none());
+        menu.observe_parent_scope(scope,&mut current); // ABA cannot rearm the old bookmark
+        let mut target=None;
+        menu.restore_parent_focus(&mut target);assert_eq!(target,None);
+        let mut independently_registered=Some(origin);
+        menu.restore_parent_focus(&mut independently_registered);
+        assert_eq!(independently_registered,Some(origin),"no overwrite of a different owner's fresh current focus");
+        let fresh=Id::new("fixture-new-page");
+        let mut target=Some(fresh);menu.restore_parent_focus(&mut target);assert_eq!(target,Some(fresh));
+        menu.closing=Some(1.0);
+        let reopened=Menu::open_from(Some(menu),1.1,true);
+        assert!(reopened.parent_retired && reopened.parent_focus.is_none());
+        let mut target=None;reopened.restore_parent_focus(&mut target);assert_eq!(target,None);
+        let mut unproved=Menu::new(2.0);
+        let mut target=Some(origin);
+        unproved.observe_parent_scope(MenuParentScope{menu:MainMenuScope{account:None,..scope.menu},..scope},&mut target);
+        assert_eq!(target,None);assert!(unproved.parent_retired);
     }
 
     #[test]
@@ -8004,7 +8073,7 @@ mod power_tests {
     fn w52_guide_power_cancel_real_painter_returns_one_layer_for_a_and_touch() {
         use steam_ui::main_menu::MainMenuScope;
         use steam_ui::modals::{PowerModalItemAction, PowerModalModel};
-        let scope = MainMenuScope { owner: 12, login: 3, page: 9, playing_revision: 4 };
+        let scope = MainMenuScope { owner: 12, login: 3, page: 9, playing_revision: 4, account: None };
         let model = PowerModalModel {
             in_game: false, power_supported: true, sleep_available: true,
             shutdown_available: true, restart_available: true, show_exit_big_picture: false,
@@ -8080,7 +8149,7 @@ mod power_tests {
     #[test]
     fn w52_guide_power_cancel_rejects_stale_or_unpresented_opener_and_keeps_scrim_distinct() {
         use steam_ui::main_menu::MainMenuScope;
-        let old = MainMenuScope { owner: 12, login: 3, page: 9, playing_revision: 4 };
+        let old = MainMenuScope { owner: 12, login: 3, page: 9, playing_revision: 4, account: None };
         let guide = || {
             let mut m = Menu::new(0.0);
             m.nav_sounds = false;
@@ -8397,7 +8466,7 @@ mod power_tests {
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0));
             let running = w26_menu_model(Some(42));
             let idle = w26_menu_model(None);
-            let old = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+            let old = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4, account: None };
             let next = MainMenuScope { playing_revision: 4, ..old };
             let mut menu = Menu::new(0.0);
             menu.nav_sounds = false;
@@ -8448,7 +8517,7 @@ mod power_tests {
             state.launch_epoch = 2;
             state.playing = Some(42);
             state.playing_revision = 3;
-            let old = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+            let old = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4, account: None };
             let next = MainMenuScope { playing_revision: 4, ..old };
             let mut menu = Menu::new(0.0);
             menu.nav_sounds = false;
@@ -8578,7 +8647,7 @@ mod power_tests {
         let model = w26_menu_model(Some(440));
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 400.0));
         let a = &[(Press::A, false)];
-        let scope = MainMenuScope { owner: 10, login: 20, page: 30, playing_revision: 40 };
+        let scope = MainMenuScope { owner: 10, login: 20, page: 30, playing_revision: 40, account: None };
         let replacement = MainMenuScope { playing_revision: 41, ..scope };
         for live in [scope, replacement] {
             let ctx = egui::Context::default();
@@ -8647,7 +8716,7 @@ mod power_tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let mut menu = Menu::new(0.0);
         menu.nav_sounds = false;
-        let mut scope = MainMenuScope { owner: 10, login: 20, page: 30, playing_revision: 0 };
+        let mut scope = MainMenuScope { owner: 10, login: 20, page: 30, playing_revision: 0, account: None };
         let frame = |menu: &mut Menu, scope, presses: &[(Press, bool)], events| {
             w26_menu_frame(&ctx, menu, &model, scope, screen, 1.0, 1.0, presses, events)
         };
@@ -8816,7 +8885,7 @@ mod power_tests {
 
         let app = 42;
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
-        let scope = MainMenuScope { owner: 1, login: 2, page: 3, playing_revision: 4 };
+        let scope = MainMenuScope { owner: 1, login: 2, page: 3, playing_revision: 4, account: None };
         let model = w26_menu_model(Some(app));
         let outside = pos2(1248.0, 360.0);
         let button = |pressed| egui::Event::PointerButton {

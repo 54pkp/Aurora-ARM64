@@ -738,9 +738,60 @@ impl OskPreferences {
     }
 
     fn save_keyboard_rail_confirmed_at(path:&Path,before:&Self,next:&Self)->io::Result<()> {
+        Self::save_reviewed_delta_at(path, before, next, Self::keyboard_rail_delta)
+    }
+
+    // A theme commit owns only the "theme" member. Older files may omit
+    // fields and newer files may contain members this build cannot decode.
+    fn theme_delta(raw: Option<&str>, before: &Self, next: &Self) -> io::Result<serde_json::Value> {
+        let mut expected = before.clone();
+        expected.theme = next.theme;
+        if next.theme == before.theme || expected != *next || next.clone().sanitized() != *next {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut record = match raw {
+            Some(raw) => {
+                let parsed = Self::try_from_json(raw).map_err(|_| io::ErrorKind::InvalidData)?;
+                if &parsed != before { return Err(io::ErrorKind::WouldBlock.into()); }
+                serde_json::from_str::<serde_json::Value>(raw).map_err(|_| io::ErrorKind::InvalidData)?
+            }
+            None if before == &Self::default() => serde_json::json!({}),
+            None => return Err(io::ErrorKind::WouldBlock.into()),
+        };
+        let object = record.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
+        object.insert("theme".into(), serde_json::to_value(next.theme).map_err(|_| io::ErrorKind::InvalidData)?);
+        // A valid compact legacy object can grow beyond the read limit when
+        // prettified. Refuse before replacing it, not at readback afterwards.
+        if serde_json::to_vec_pretty(&record).map_err(|_| io::ErrorKind::InvalidData)?.len() as u64 > MAX_PREFS_FILE_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(record)
+    }
+
+    pub(super) fn save_theme_confirmed(before: &Self, next: &Self) -> io::Result<()> {
+        // UI tests supply a saver; production accounts are never test fixtures.
+        #[cfg(test)]
+        { let _ = (before, next); Err(io::ErrorKind::PermissionDenied.into()) }
+        #[cfg(not(test))]
+        {
+            let path = Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
+            Self::save_theme_confirmed_at(&path, before, next)
+        }
+    }
+
+    pub(super) fn save_theme_confirmed_at(path: &Path, before: &Self, next: &Self) -> io::Result<()> {
+        Self::save_reviewed_delta_at(path, before, next, Self::theme_delta)
+    }
+
+    // Lock, bounded read, exact before-image recheck, atomic replace, and
+    // strict JSON + typed readback are identical for single-field commits.
+    fn save_reviewed_delta_at(
+        path: &Path, before: &Self, next: &Self,
+        delta: impl FnOnce(Option<&str>, &Self, &Self) -> io::Result<serde_json::Value>,
+    ) -> io::Result<()> {
         let _write=OSK_PREF_WRITE.lock().map_err(|_|io::ErrorKind::Other)?;
         let raw=Self::read_layout_raw(path)?;
-        let value=Self::keyboard_rail_delta(raw.as_deref(),before,next)?;
+        let value=delta(raw.as_deref(),before,next)?;
         let json=serde_json::to_string_pretty(&value).map_err(|_|io::ErrorKind::InvalidData)?;
         if Self::read_layout_raw(path)?!=raw{return Err(io::ErrorKind::WouldBlock.into());}
         match std::fs::symlink_metadata(path.with_extension("json.tmp")){
@@ -1179,6 +1230,58 @@ fn w52_layout_set_confirmed_uses_isolated_file_and_keeps_external_fields_on_conf
     std::fs::write(&path,"{bad").unwrap();
     assert!(OskPreferences::save_layout_set_confirmed_at(&path,&next,&before).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(),"{bad");
+}
+
+#[cfg(test)]
+#[test]
+fn w52_osk_theme_file_cas_preserves_unowned_fields_and_refuses_stale_or_invalid_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(OSK_PREFS_FILENAME);
+    let raw = r#"{"opacity_pct":88,"future":{"keep":[1,2]},"enabled_languages":["EnUsQwerty","Future"]}"#;
+    std::fs::write(&path, raw).unwrap();
+    let before = OskPreferences::try_from_json(raw).unwrap();
+    let mut next = before.clone();
+    next.theme = OskThemePreset::HighContrast;
+
+    // Never write if even one other known setting has advanced since review.
+    let concurrent = raw.replace("88", "86");
+    std::fs::write(&path, &concurrent).unwrap();
+    assert_eq!(OskPreferences::save_theme_confirmed_at(&path, &before, &next).unwrap_err().kind(),
+               io::ErrorKind::WouldBlock);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), concurrent);
+    std::fs::write(&path, raw).unwrap();
+    let mut forged = next.clone(); forged.opacity_pct = 90;
+    assert!(OskPreferences::save_theme_confirmed_at(&path, &before, &forged).is_err());
+    assert!(OskPreferences::save_theme_confirmed_at(&path, &before, &before).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+    OskPreferences::save_theme_confirmed_at(&path, &before, &next).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
+    expected["theme"] = serde_json::json!("HighContrast");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap(), expected);
+    assert_eq!(OskPreferences::try_from_json(&saved).unwrap(), next);
+    assert!(OskPreferences::save_theme_confirmed_at(&path, &before, &next).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    std::fs::write(&path, "{bad").unwrap();
+    assert!(OskPreferences::save_theme_confirmed_at(&path, &before, &next).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{bad");
+
+    let near_limit = serde_json::json!({"future":"x".repeat(MAX_PREFS_FILE_BYTES as usize - 20)}).to_string();
+    assert!(near_limit.len() as u64 <= MAX_PREFS_FILE_BYTES);
+    std::fs::write(&path, &near_limit).unwrap();
+    let old = OskPreferences::default();
+    let mut larger = old.clone(); larger.theme = OskThemePreset::HighContrast;
+    assert!(OskPreferences::save_theme_confirmed_at(&path, &old, &larger).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), near_limit);
+
+    let absent = dir.path().join("first-use.json");
+    assert!(OskPreferences::save_theme_confirmed_at(&absent, &before, &next).is_err());
+    assert!(!absent.exists());
+    let default = OskPreferences::default();
+    let mut first = default.clone(); first.theme = OskThemePreset::NightShift;
+    OskPreferences::save_theme_confirmed_at(&absent, &default, &first).unwrap();
+    assert_eq!(OskPreferences::load_from_path(&absent), first);
 }
 
 #[cfg(test)]

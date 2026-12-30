@@ -1078,23 +1078,63 @@ pub(crate) fn live_ambient_sdr_generation(wake: u64, after: Option<std::time::In
 // actual incompatible output/HDR, expired channel or cache contention does
 // not have that limited pending classification.
 pub(crate) fn ambient_sdr_status(wake:u64,after:Option<std::time::Instant>)->(Option<u64>,bool){
-    let Some(scope)=display_scope(wake) else{return (None,false);};
-    let Ok(cache)=DISPLAY_FEEDBACK.try_lock() else{return (None,false);};
-    let now=std::time::Instant::now();
-    if let Some(mode)=cache.current_mode_with_watch(&scope,now,cache.watch.as_ref()){
-        if mode.mode.connector!="DSI-1" || after.is_some_and(|at|mode.began<at){return (None,false);}
-        let color=cache.snapshot(&scope,now).color_observation();
-        return ((color.managed && color.hdr==Some(false)
-            && color.mapping==crate::bigpicture::color_pass::OutputColorMapping::Legacy)
-            .then_some(mode.observed_generation),false);
+    let (view,refreshing)=ambient_sdr_view(wake,after);
+    (view.generation(),refreshing)
+}
+
+use crate::bigpicture::system::display_ergonomics::AmbientOutputView;
+
+/// A current output reason from the *same* locked broker read used for the
+/// automatic brightness proof. The old generation/refresh gate is unchanged.
+pub(crate) fn ambient_sdr_view(wake:u64,after:Option<std::time::Instant>)->(AmbientOutputView,bool){
+    let Some(scope)=display_scope(wake) else{return (AmbientOutputView::NoManagedChannel,false);};
+    let Ok(cache)=DISPLAY_FEEDBACK.try_lock() else{return (AmbientOutputView::Checking,false);};
+    cache.ambient_sdr_view(&scope,after,std::time::Instant::now())
+}
+
+fn ambient_mode_view(mode:&ObservedCurrentOutputMode,
+    color:crate::bigpicture::color_pass::ColorOutputObservation,
+    after:Option<std::time::Instant>)->AmbientOutputView {
+    use crate::bigpicture::color_pass::OutputColorMapping;
+    if after.is_some_and(|floor|mode.began<floor){return AmbientOutputView::Checking;}
+    if mode.mode.connector!="DSI-1" {return AmbientOutputView::Incompatible;}
+    if color.managed && color.hdr==Some(false) && color.mapping==OutputColorMapping::Legacy{
+        AmbientOutputView::Ready(mode.observed_generation)
+    }else if color.hdr==Some(true) || color.mapping.confirmed_hdr(){
+        AmbientOutputView::Incompatible
+    }else{
+        AmbientOutputView::Unconfirmed
     }
-    let refreshing=cache.scope.as_ref()==Some(&scope) && scope.connection.is_some()
-        && cache.observed_generation!=0 && cache.failures==0
-        && cache.watch.as_ref().is_some_and(|watch| !*watch.retired.borrow()
-            && cache.pending.as_ref().is_some_and(|p|p.scope==scope
-                && p.watch.as_ref()==Some(watch)
-                && now.checked_duration_since(p.began).is_some_and(|age|age<DISPLAY_PENDING_LIMIT)));
-    (None,refreshing)
+}
+
+impl FeedbackCache {
+    fn ambient_sdr_view(&self,scope:&DisplayScope,after:Option<std::time::Instant>,
+        now:std::time::Instant)->(AmbientOutputView,bool){
+        use AmbientOutputView::*;
+        if scope.connection.is_none(){return (NoManagedChannel,false);}
+        if let Some(mode)=self.current_mode_with_watch(scope,now,self.watch.as_ref()){
+            let color=self.snapshot(scope,now).color_observation();
+            return (ambient_mode_view(&mode,color,after),false);
+        }
+        // Keep the original small pending-lease exception exactly. In
+        // particular first load, lock contention and a retired watch are
+        // NOT authority to retain an active session.
+        let refreshing=self.scope.as_ref()==Some(scope) && scope.connection.is_some()
+            && self.observed_generation!=0 && self.failures==0
+            && self.watch.as_ref().is_some_and(|watch| !*watch.retired.borrow()
+                && self.pending.as_ref().is_some_and(|p|&p.scope==scope
+                    && p.watch.as_ref()==Some(watch)
+                    && now.checked_duration_since(p.began).is_some_and(|age|age<DISPLAY_PENDING_LIMIT)));
+        if self.scope.as_ref()!=Some(scope) || self.pending.is_some(){return (Checking,refreshing);}
+        // Only a current authenticated bracketed negative can describe a
+        // missing/ambiguous output mode as incompatible, not a cache miss.
+        let incompatible=self.mode_hint.is_none() && self.missing_nominal.as_ref().is_some_and(|receipt|
+            receipt.current(scope,self.seq,self.context_revision,self.watch.as_ref(),
+                after.unwrap_or(receipt.began),now).is_some());
+        (if incompatible{Incompatible}
+            else if self.failures!=0{Unconfirmed}
+            else{Checking},refreshing)
+    }
 }
 
 /// Current read-only subscription and the private foreground Wayland observer
@@ -2299,6 +2339,46 @@ mod tests {
         cache.observe_scope(&other, due);
         assert!(cache.current_mode_with_watch(&scope, due, Some(&new_watch)).is_none());
         assert!(cache.current_mode_with_watch(&other, due, Some(&new_watch)).is_none());
+    }
+
+    #[test]
+    fn w52_ambient_output_reasons_never_promote_unknown_or_old_color() {
+        use AmbientOutputView::*;
+        let now=std::time::Instant::now();
+        let scope=fixture_scope(7,41);
+        let mut cache=FeedbackCache::default();
+        assert_eq!(cache.ambient_sdr_view(&scope,None,now),(Checking,false));
+        let no_channel=DisplayScope{connection:None,..scope.clone()};
+        assert_eq!(cache.ambient_sdr_view(&no_channel,None,now),(NoManagedChannel,false));
+        for (connector,hdr,expected) in [
+            ("DSI-1",Some(false),None),("DSI-1",Some(true),Some(Incompatible)),
+            ("DSI-1",None,Some(Unconfirmed)),("DP-1",Some(false),Some(Incompatible))
+        ] {
+            let r=fixture_receipt(&fixture_output(connector,hdr,1920,120_000),10);
+            let (watch,_)=DisplayWatch::acknowledged(41u32,r.connection.clone(),10);
+            let mut cache=FeedbackCache::default();
+            let ticket=cache.begin(&scope,now).unwrap();
+            cache.finish(&ticket,now,Some(r));
+            // A synthetic verified peer is enough for this in-memory mode
+            // join, not for the production cache's real watch authority.
+            assert_eq!(cache.ambient_sdr_view(&scope,None,now),(Checking,false));
+            let mode=cache.current_mode_with_watch(&scope,now,Some(&watch)).unwrap();
+            let color=cache.snapshot(&scope,now).color_observation();
+            let expected=expected.unwrap_or(Ready(mode.observed_generation));
+            assert_eq!(ambient_mode_view(&mode,color,None),expected);
+            assert_eq!(ambient_mode_view(&mode,color,Some(now+Duration::from_millis(1))),Checking);
+            assert_eq!(ambient_mode_view(&mode,
+                crate::bigpicture::color_pass::ColorOutputObservation {
+                    hdr:None, ..color
+                },None).generation(),None);
+            assert!(cache.current_mode_with_watch(&scope,now+DISPLAY_TTL,Some(&watch)).is_none());
+            watch.retired.send_replace(true);
+            assert!(cache.current_mode_with_watch(&scope,now,Some(&watch)).is_none());
+        }
+        let t=cache.begin(&scope,now).unwrap();
+        cache.finish(&t,now,None);
+        assert_eq!(cache.ambient_sdr_view(&scope,None,now),(Unconfirmed,false));
+        assert_eq!(cache.ambient_sdr_view(&fixture_scope(8,42),None,now),(Checking,false));
     }
 
     #[test]

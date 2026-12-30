@@ -59,9 +59,22 @@ struct LastScene {
     label: Option<&'static str>,
 }
 
+// This is an invalidation witness, not a frame/commit receipt. Keep it
+// independent of the bounded mesh cache (large/callback scenes may not fit).
+// All values come from the same existing current render projection.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct DrawerPresentation {
+    ppp:Option<u32>,
+    view:Option<u32>,
+    reduced_motion:bool,
+    high_contrast:bool,
+    text_scale_pct:u8,
+}
+
 #[derive(Default)]
 pub(super) struct Damage {
     last: Option<LastScene>,
+    drawer_presentation: Option<DrawerPresentation>,
     #[cfg(test)]
     committed_frames: u64,
     #[cfg(test)]
@@ -185,6 +198,32 @@ impl Damage {
         self.last = None;
     }
 
+    /// Observe the actual parent DPI/loaded preference mirror before checking
+    /// dirtiness or acquiring a slot. One change invalidates the cached scene
+    /// and marks the caller dirty; stable later logic wakes do not manufacture
+    /// a repaint. The caller retains dirty through compositor backpressure.
+    pub(super) fn observe_drawer_presentation(&mut self,ppp:f32,view:f32,
+        reduced_motion:bool,high_contrast:bool,text_scale_pct:u8)->bool{
+        let bits=|v:f32|(v.is_finite() && v>0.0).then_some(v.to_bits());
+        let next=DrawerPresentation{ppp:bits(ppp),view:bits(view),reduced_motion,high_contrast,text_scale_pct};
+        let changed=self.drawer_presentation.replace(next)!=Some(next);
+        if changed {self.reset();}
+        changed
+    }
+
+    /// Closing before submission means the painter never received this
+    /// frame's ordered set/free delta. Keeping a warm context with that
+    /// renderer would cross two different atlas generations. Retire the
+    /// pair on a nonempty delta; a clean close may keep the warm pair.
+    /// Consume the abandoned CPU delta exactly once without sending a
+    /// hidden/closing frame or freeing textures still owned by the renderer.
+    pub(super) fn discard_unsubmitted_close(&mut self,textures:&mut TexturesDelta)->bool{
+        let can_keep_pair=textures.is_empty();
+        textures.clear();
+        self.reset();
+        can_keep_pair
+    }
+
     // Redraw is the worker's negative receipt, not a Wayland frame callback.
     // A queued scene was cached before submit, but never attached. Invalidate
     // comparison and keep the returned slot for the first identical retry.
@@ -290,6 +329,86 @@ mod tests {
         };
         mesh.vertices[0].color = Color32::BLACK;
         assert!(d.prepare(altered, 2., &t, Some("system"), true).is_some());
+    }
+
+    #[test]
+    fn w52_private_drawer_mirror_delta_marks_dirty_once_and_holds_latest_through_backpressure(){
+        let mut damage=Damage::default();
+        let textures=TexturesDelta::default();
+        let mut dirty=damage.observe_drawer_presentation(1.42,1.0,false,false,100);
+        let mut slot=true;
+        let mut submitted=0;
+        let mut draw=|d:&mut Damage,dirty:&mut bool,slot:&mut bool,ppp:f32,label|{
+            if *dirty && *slot {
+                *dirty=false;
+                if d.prepare(square(),ppp,&textures,label,true).is_some(){
+                    submitted+=1;
+                    *slot=false;
+                }
+            }
+        };
+        draw(&mut damage,&mut dirty,&mut slot,1.42,Some("system"));
+        assert!(!slot && !dirty);
+        slot=true; // actual Ready for that frame
+        for _ in 0..120{
+            dirty|=damage.observe_drawer_presentation(1.42,1.0,false,false,100);
+            draw(&mut damage,&mut dirty,&mut slot,1.42,Some("system"));
+        }
+        assert!(slot && !dirty);
+        // Two distinct mirror changes arrive while the renderer owns its
+        // existing slot. The newest current values are rendered once on Ready.
+        slot=false;
+        dirty|=damage.observe_drawer_presentation(1.5,1.25,false,false,125);
+        draw(&mut damage,&mut dirty,&mut slot,1.5,Some("system"));
+        assert!(dirty && !slot);
+        dirty|=damage.observe_drawer_presentation(1.5,1.25,true,true,150);
+        draw(&mut damage,&mut dirty,&mut slot,1.5,Some("system"));
+        assert!(dirty && !slot);
+        slot=true;
+        dirty|=damage.observe_drawer_presentation(1.5,1.25,true,true,150);
+        draw(&mut damage,&mut dirty,&mut slot,1.5,Some("system"));
+        assert!(!dirty && !slot);
+        slot=true;
+        for _ in 0..120{
+            dirty|=damage.observe_drawer_presentation(1.5,1.25,true,true,150);
+            draw(&mut damage,&mut dirty,&mut slot,1.5,Some("system"));
+        }
+        assert!(slot && !dirty);
+        assert_eq!(submitted,2);
+        assert_eq!((damage.committed_frames,damage.suppressed_frames),(2,0));
+        // Unknown geometry never supplies a cached comparison, and an
+        // identical unknown observation is not a new 120 Hz wake source.
+        assert!(damage.observe_drawer_presentation(f32::NAN,1.25,true,true,150));
+        assert!(!damage.observe_drawer_presentation(f32::NAN,1.25,true,true,150));
+        assert!(damage.last.is_none());
+    }
+
+    #[test]
+    fn w52_drawer_close_with_unsubmitted_texture_delta_retires_warm_pair_once(){
+        let mut damage=Damage::default();
+        let mut delta=TexturesDelta::default();
+        let layer=Some("guide");
+        assert!(damage.prepare(square(),1.5,&delta,layer,true).is_some());
+        assert!(damage.prepare(square(),1.5,&delta,layer,true).is_none());
+        // With no pending modifications the exact warm context/renderer
+        // may survive; compare state still retires for the next visit.
+        assert!(damage.discard_unsubmitted_close(&mut delta));
+        assert!(damage.last.is_none());
+        assert!(damage.prepare(square(),1.5,&delta,Some("system"),true).is_some());
+        for (set,free) in [(true,false),(false,true),(true,true)] {
+            if set {
+                delta.push(TextureId::Managed(7),egui::epaint::ImageDelta::full(
+                    egui::ColorImage::filled([1,1],Color32::WHITE),egui::TextureOptions::NEAREST));
+            }
+            if free {delta.free(TextureId::Managed(7));}
+            assert!(!damage.discard_unsubmitted_close(&mut delta));
+            assert!(delta.is_empty() && damage.last.is_none());
+            // No commit was counted for the closing frame. Next new pair
+            // necessarily draws even if its scene matches the old pixels.
+            assert!(damage.prepare(square(),1.5,&delta,layer,true).is_some());
+            assert!(damage.prepare(square(),1.5,&delta,layer,true).is_none());
+        }
+        assert_eq!((damage.committed_frames,damage.suppressed_frames),(5,4));
     }
 
     #[test]
