@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_textures::FrameTextures;
 use client::{ConnectionKind, ControllerFamily};
 use egui::{FontDefinitions, FontFamily, Pos2, RawInput, Rect, vec2};
 
@@ -256,6 +257,7 @@ fn context() -> Context {
 #[test]
 fn handheld_and_docked_layouts_keep_controls_on_screen() {
     let ctx = context();
+    let mut textures = FrameTextures::default();
     let sample = example();
     let view = sample.shared.lock().unwrap().clone();
     for (width, height, scale) in [
@@ -292,7 +294,7 @@ fn handheld_and_docked_layouts_keep_controls_on_screen() {
                 "{bounds:?} outside {screen:?}"
             );
         }
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 }
 
@@ -317,11 +319,12 @@ fn wake_drops_the_old_test_and_cache_without_stealing_unrelated_focus() {
 #[test]
 fn modal_consumes_menu_shortcuts_and_restores_refresh_focus_after_disconnect() {
     let ctx = context();
+    let mut textures = FrameTextures::default();
     let mut bp = BigPicture::default();
     bp.open(Page::Settings, 1.0);
     bp.settings.section = CONTROLLER;
     bp.settings.input_test = Some(example());
-    let render = |bp: &mut BigPicture, presses: &[(Press, bool)]| {
+    let mut render = |bp: &mut BigPicture, presses: &[(Press, bool)]| {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
         let mut output = ctx.run_ui(
             RawInput {
@@ -332,7 +335,7 @@ fn modal_consumes_menu_shortcuts_and_restores_refresh_focus_after_disconnect() {
                 assert!(input_test(bp, ui, &Theme::default(), 1., presses, false));
             },
         );
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     };
     render(
         &mut bp,
@@ -421,6 +424,7 @@ fn motion_reason_distinguishes_virtual_xbox360_target_from_hardware_unavailable(
 #[test]
 fn motion_reason_variants_render_within_bounds_at_handheld_and_docked_sizes() {
     let ctx = context();
+    let mut textures = FrameTextures::default();
     for reason in [
         MotionReason::HardwareUnavailable,
         MotionReason::VirtualXbox360 {
@@ -460,7 +464,7 @@ fn motion_reason_variants_render_within_bounds_at_handheld_and_docked_sizes() {
                     "{bounds:?} outside {screen:?}"
                 );
             }
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 }
@@ -468,11 +472,12 @@ fn motion_reason_variants_render_within_bounds_at_handheld_and_docked_sizes() {
 #[test]
 fn stale_or_interrupted_disconnect_exit_restores_refresh_focus() {
     let ctx = context();
+    let mut textures = FrameTextures::default();
     let refresh_id = Some(Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string())));
     let stale_key = controller_test_row_key(&pad("gone", 0));
     let stale_row = Some(Id::unique(("bp-set-row", CONTROLLER, stale_key.as_str())));
 
-    let render = |bp: &mut BigPicture, presses: &[(Press, bool)]| {
+    let mut render = |bp: &mut BigPicture, presses: &[(Press, bool)]| {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
         let mut output = ctx.run_ui(
             RawInput {
@@ -483,7 +488,7 @@ fn stale_or_interrupted_disconnect_exit_restores_refresh_focus() {
                 assert!(input_test(bp, ui, &Theme::default(), 1., presses, false));
             },
         );
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     };
 
     // Case 1: Controller vanished at enumeration boundary (stale, never live); exiting restores refresh focus.
@@ -537,7 +542,7 @@ fn calibration_root(ctx: &Context) -> BigPicture {
 }
 
 fn activate_real_calibration_row(
-    ctx: &Context, bp: &mut BigPicture, row: Row, next: impl FnOnce(&mut BigPicture, Act),
+    ctx: &Context, textures: &mut FrameTextures, bp: &mut BigPicture, row: Row, next: impl FnOnce(&mut BigPicture, Act),
 ) {
     let Row::Button { key, act, .. } = row else { panic!("expected a real Settings button") };
     let id = Id::unique(("bp-set-row", CONTROLLER, key.as_str()));
@@ -580,7 +585,7 @@ fn activate_real_calibration_row(
                 bp.focus.end(&[id], id);
             },
         );
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         assert!(visible_focus, "the actual Settings row must be fully visible and focused");
         assert_eq!(confirmations, usize::from(confirm), "only a fresh A may activate the row");
     }
@@ -594,10 +599,11 @@ fn w183_guide_uses_real_settings_buttons_and_restores_entry_focus() {
         current_controller_panel, controller_calibration_row_id, navigate_controller_panel, open_controller_panel,
         panel_entry, settings_rows_for_skin};
     let ctx = context();
+    let mut textures = FrameTextures::default();
     let mut bp = calibration_root(&ctx);
     let root = settings_rows_for_skin(&bp, vec![], true);
     let row = root.into_iter().find(|r| matches!(r, Row::Button { key, .. } if key == "ctrl-guide-entry")).unwrap();
-    activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
+    activate_real_calibration_row(&ctx, &mut textures, &mut bp, row, |bp, act| {
         let Act::OpenControllerPanel(panel) = act else { panic!("missing guide action") };
         assert_eq!(panel, ControllerPanel::GUIDE);
         assert!(open_controller_panel(bp, panel));
@@ -609,7 +615,7 @@ fn w183_guide_uses_real_settings_buttons_and_restores_entry_focus() {
         let rows = controller_panel_rows(&mut bp, &ctx, panel);
         assert!(matches!(rows.first(), Some(Row::Info { label, .. }) if label.starts_with(&format!("{n}/5"))));
         let next = rows.into_iter().find(|r| matches!(r, Row::Button { act: Act::ControllerPanelNext, .. })).unwrap();
-        activate_real_calibration_row(&ctx, &mut bp, next, |bp, _| assert!(navigate_controller_panel(bp, true)));
+        activate_real_calibration_row(&ctx, &mut textures, &mut bp, next, |bp, _| assert!(navigate_controller_panel(bp, true)));
     }
     assert!(current_controller_panel(&bp).is_none());
     apply_controller_calibration_transition(&mut bp);
@@ -651,7 +657,7 @@ fn w183_wizard_routes_real_axes_gyro_selection_and_haptics_without_writes() {
     assert!(bp.settings.input_test.is_none());
 }
 
-fn calibration_visit(ctx: &Context, bp: &mut BigPicture, snapshot: &DetectionSnapshot) -> Row {
+fn calibration_visit(ctx: &Context, textures: &mut FrameTextures, bp: &mut BigPicture, snapshot: &DetectionSnapshot) -> Row {
     use super::super::{
         CONTROLLER_CALIBRATION_ENTRY, CONTROLLER_CALIBRATION_BACK,
         apply_controller_calibration_transition, controller_calibration_rows, open_controller_calibration,
@@ -671,7 +677,7 @@ fn calibration_visit(ctx: &Context, bp: &mut BigPicture, snapshot: &DetectionSna
     let mut root = settings_rows_for_skin(bp, original_skin, true);
     assert!(root.iter().any(|row| matches!(row, Row::Button { key, .. } if key == &selected_key)));
     let i = root.iter().position(|row| matches!(row, Row::Button { key, .. } if key == CONTROLLER_CALIBRATION_ENTRY)).unwrap();
-    activate_real_calibration_row(ctx, bp, root.remove(i), |bp, act| {
+    activate_real_calibration_row(ctx, textures, bp, root.remove(i), |bp, act| {
         assert!(matches!(act, Act::OpenControllerCalibration));
         assert!(open_controller_calibration(bp));
     });
@@ -705,13 +711,13 @@ fn inert_calibration_reader(request: TestRequest) -> Test {
 }
 
 fn calibration_modal(
-    ctx: &Context, bp: &mut BigPicture, presses: &[(Press, bool)], swap: bool, now: Instant,
+    ctx: &Context, textures: &mut FrameTextures, bp: &mut BigPicture, presses: &[(Press, bool)], swap: bool, now: Instant,
 ) {
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
     let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
         assert!(input_test_at(bp, ui, &Theme::default(), 1., presses, swap, now));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 fn feed_calibration(bp: &BigPicture, detected: impl IntoIterator<Item = DetectedController>, swap: bool, at: Instant) {
@@ -728,12 +734,13 @@ fn m5_calibration_test_routes_real_selected_row_through_hold_release_and_parent_
     };
     for swap in [false, true] {
         let ctx = context();
+        let mut textures = FrameTextures::default();
         let mut bp = calibration_root(&ctx);
         let mut sysfs = pad("sysfs", 0);
         sysfs.backend = "sysfs";
         let pads = frame(vec![pad("other", 0), pad("selected", 0), sysfs]);
-        let row = calibration_visit(&ctx, &mut bp, &pads);
-        activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
+        let row = calibration_visit(&ctx, &mut textures, &mut bp, &pads);
+        activate_real_calibration_row(&ctx, &mut textures, &mut bp, row, |bp, act| {
             let Act::TestController(request) = act else { panic!("device route is not typed") };
             assert!(activate_with(bp, &ctx, request, || pads, inert_calibration_reader));
         });
@@ -743,7 +750,7 @@ fn m5_calibration_test_routes_real_selected_row_through_hold_release_and_parent_
         let at = |millis| now + Duration::from_millis(millis);
         let (confirm, back) = if swap { (0x2000, 0x1000) } else { (0x1000, 0x2000) };
         feed_calibration(&bp, [pad("selected", confirm), pad("other", 0)], swap, at(0));
-        calibration_modal(&ctx, &mut bp, &[(Press::A, false)], swap, at(0));
+        calibration_modal(&ctx, &mut textures, &mut bp, &[(Press::A, false)], swap, at(0));
         {
             let test=bp.settings.input_test.as_ref().unwrap();
             assert_eq!(test.shared.lock().unwrap().seen.0, 0, "opening A must be suppressed");
@@ -754,26 +761,26 @@ fn m5_calibration_test_routes_real_selected_row_through_hold_release_and_parent_
         assert!((bp.settings.input_test.as_ref().unwrap().shared.lock().unwrap().live.as_ref().unwrap()
             .raw_lx - 0.37).abs() < 0.001);
         feed_calibration(&bp, [pad("selected", back), pad("other", 0)], swap, at(21));
-        calibration_modal(&ctx, &mut bp, &[(Press::B, false)], swap, at(21));
+        calibration_modal(&ctx, &mut textures, &mut bp, &[(Press::B, false)], swap, at(21));
         assert!(!bp.settings.input_test.as_ref().unwrap().leaving, "short B is test data");
         feed_calibration(&bp, [pad("selected", 0), pad("other", 0)], swap, at(159));
         for millis in [160, 1000] {
             feed_calibration(&bp, [pad("other", back), pad("selected", 0)], swap, at(millis));
-            calibration_modal(&ctx, &mut bp, &[], swap, at(millis));
+            calibration_modal(&ctx, &mut textures, &mut bp, &[], swap, at(millis));
             assert!(!bp.settings.input_test.as_ref().unwrap().leaving, "other identity cannot exit this test");
         }
         for (millis, leaving) in [(1100, false), (1849, false), (1850, true), (2000, true)] {
             feed_calibration(&bp, [pad("other", back), pad("selected", back)], swap, at(millis));
-            calibration_modal(&ctx, &mut bp, &[], swap, at(millis));
+            calibration_modal(&ctx, &mut textures, &mut bp, &[], swap, at(millis));
             let test = bp.settings.input_test.as_ref().unwrap();
             assert_eq!(test.leaving, leaving);
             assert!(test.quiet_since.is_none(), "do not expose parent while selected Back is held");
         }
         feed_calibration(&bp, [pad("selected", 0), pad("other", back)], swap, at(2100));
-        calibration_modal(&ctx, &mut bp, &[], swap, at(2100));
-        calibration_modal(&ctx, &mut bp, &[], swap, at(2239));
+        calibration_modal(&ctx, &mut textures, &mut bp, &[], swap, at(2100));
+        calibration_modal(&ctx, &mut textures, &mut bp, &[], swap, at(2239));
         assert!(bp.settings.input_test.is_some());
-        calibration_modal(&ctx, &mut bp, &[], swap, at(2240));
+        calibration_modal(&ctx, &mut textures, &mut bp, &[], swap, at(2240));
         assert!(bp.settings.input_test.is_none());
         assert!(controller_calibration_active(&bp));
         let selected_key = controller_test_row_key(&pad("selected", 0));
@@ -795,10 +802,11 @@ fn m5_calibration_test_routes_real_selected_row_through_hold_release_and_parent_
 fn calibration_details_show_only_the_selected_epochs_fresh_inputs() {
     use details::Section;
     let ctx = context();
+    let mut textures = FrameTextures::default();
     let mut bp = calibration_root(&ctx);
     let pads = frame(vec![pad("selected", 0), pad("other", 0)]);
-    let row = calibration_visit(&ctx, &mut bp, &pads);
-    activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
+    let row = calibration_visit(&ctx, &mut textures, &mut bp, &pads);
+    activate_real_calibration_row(&ctx, &mut textures, &mut bp, row, |bp, act| {
         let Act::TestController(request) = act else { panic!("expected selected request") };
         assert!(activate_with(bp, &ctx, request, || pads, inert_calibration_reader));
     });
@@ -826,7 +834,7 @@ fn calibration_details_show_only_the_selected_epochs_fresh_inputs() {
     selected.live.raw_rx = 0.78;
     feed_calibration(&bp, [selected, pad("other", 0)], false, at(2));
     assert_eq!(section(&bp), Section::Left);
-    calibration_modal(&ctx, &mut bp, &[], false, at(2));
+    calibration_modal(&ctx, &mut textures, &mut bp, &[], false, at(2));
     {
         let test = bp.settings.input_test.as_ref().unwrap();
         let view = test.shared.lock().unwrap();
@@ -1022,10 +1030,11 @@ fn calibration_exit_rebind_cannot_inherit_old_quiet_window_and_drop_seals_reader
 #[test]
 fn calibration_frame_reads_publication_time_after_snapshot_acquisition() {
     let ctx = context();
+    let mut textures = FrameTextures::default();
     let mut bp = calibration_root(&ctx);
     let pads = frame(vec![pad("selected", 0)]);
-    let row = calibration_visit(&ctx, &mut bp, &pads);
-    activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
+    let row = calibration_visit(&ctx, &mut textures, &mut bp, &pads);
+    activate_real_calibration_row(&ctx, &mut textures, &mut bp, row, |bp, act| {
         let Act::TestController(request) = act else { panic!("expected selected request") };
         assert!(activate_with(bp, &ctx, request, || pads, inert_calibration_reader));
     });
@@ -1040,7 +1049,7 @@ fn calibration_frame_reads_publication_time_after_snapshot_acquisition() {
         assert!(input_test_at_with_clock(&mut bp, ui, &Theme::default(), 1.0, &[],
             false, frame_started, || published));
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
     assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
         if text.galley.job.text.contains("X +0.37"))),
         "a valid publication after frame start must be shown, not mistaken for a future sample");
@@ -1050,13 +1059,14 @@ fn calibration_frame_reads_publication_time_after_snapshot_acquisition() {
 fn m5_calibration_test_rejects_recycled_row_and_returns_disconnected_test_to_refresh() {
     use super::super::controller_calibration_row_id;
     let ctx = context();
+    let mut textures = FrameTextures::default();
     let initial = || frame(vec![pad("selected", 0)]);
     let mut replacement = pad("selected", 0);
     replacement.product_id += 1;
 
     let mut stale = calibration_root(&ctx);
-    let row = calibration_visit(&ctx, &mut stale, &initial());
-    activate_real_calibration_row(&ctx, &mut stale, row, |bp, act| {
+    let row = calibration_visit(&ctx, &mut textures, &mut stale, &initial());
+    activate_real_calibration_row(&ctx, &mut textures, &mut stale, row, |bp, act| {
         let Act::TestController(request) = act else { panic!("expected selected request") };
         assert!(activate_with(bp, &ctx, request, || frame(vec![replacement.clone()]),
             |_| panic!("recycled identity must not start a reader")));
@@ -1065,8 +1075,8 @@ fn m5_calibration_test_rejects_recycled_row_and_returns_disconnected_test_to_ref
     assert_eq!(stale.focus.current, Some(controller_calibration_row_id("ctrl-refresh")));
 
     let mut bp = calibration_root(&ctx);
-    let row = calibration_visit(&ctx, &mut bp, &initial());
-    activate_real_calibration_row(&ctx, &mut bp, row, |bp, act| {
+    let row = calibration_visit(&ctx, &mut textures, &mut bp, &initial());
+    activate_real_calibration_row(&ctx, &mut textures, &mut bp, row, |bp, act| {
         let Act::TestController(request) = act else { panic!("expected selected request") };
         assert!(activate_with(bp, &ctx, request, initial, inert_calibration_reader));
     });
@@ -1074,9 +1084,9 @@ fn m5_calibration_test_rejects_recycled_row_and_returns_disconnected_test_to_ref
     feed_calibration(&bp, [pad("selected", 0)], false, now);
     let lost = now + Duration::from_millis(25);
     feed_calibration(&bp, [replacement], false, lost);
-    calibration_modal(&ctx, &mut bp, &[], false, lost);
+    calibration_modal(&ctx, &mut textures, &mut bp, &[], false, lost);
     assert!(bp.settings.input_test.as_ref().unwrap().leaving);
-    calibration_modal(&ctx, &mut bp, &[], false, lost + QUIET);
+    calibration_modal(&ctx, &mut textures, &mut bp, &[], false, lost + QUIET);
     assert!(bp.settings.input_test.is_none());
     assert!(controller_calibration_active(&bp));
     assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-refresh")));
@@ -1088,6 +1098,7 @@ fn details_read_only_retains_visit_and_back_restores_original_input_row() {
     use super::super::{consume_active_settings_back, controller::detail_test_fixture,
         controller_calibration_row_id};
     let ctx = context();
+    let mut textures = FrameTextures::default();
     let mut bp = calibration_root(&ctx);
     let pads = frame(vec![pad("other", 0), pad("selected", 0)]);
     let (request, visit) = detail_test_fixture(&mut bp, &ctx, &pads, &pads.controllers[1], None);
@@ -1103,20 +1114,20 @@ fn details_read_only_retains_visit_and_back_restores_original_input_row() {
     assert!(!consume_active_settings_back(&mut bp));
     let now = Instant::now();
     feed_calibration(&bp, [pad("selected", 0)], false, now);
-    calibration_modal(&ctx, &mut bp, &[], false, now);
+    calibration_modal(&ctx, &mut textures, &mut bp, &[], false, now);
     assert!(bp.settings.input_test.is_some());
     let press = now + Duration::from_millis(1);
     feed_calibration(&bp, [pad("selected", 0x2000)], false, press);
-    calibration_modal(&ctx, &mut bp, &[(Press::B, false)], false, press);
+    calibration_modal(&ctx, &mut textures, &mut bp, &[(Press::B, false)], false, press);
     assert!(!bp.settings.input_test.as_ref().unwrap().leaving);
     let held = press + HOLD;
     feed_calibration(&bp, [pad("selected", 0x2000)], false, held);
-    calibration_modal(&ctx, &mut bp, &[], false, held);
+    calibration_modal(&ctx, &mut textures, &mut bp, &[], false, held);
     assert!(bp.settings.input_test.as_ref().unwrap().leaving);
     let released = held + Duration::from_millis(1);
     feed_calibration(&bp, [pad("selected", 0)], false, released);
-    calibration_modal(&ctx, &mut bp, &[], false, released);
-    calibration_modal(&ctx, &mut bp, &[], false, released + QUIET);
+    calibration_modal(&ctx, &mut textures, &mut bp, &[], false, released);
+    calibration_modal(&ctx, &mut textures, &mut bp, &[], false, released + QUIET);
     assert!(bp.settings.input_test.is_none());
     assert!(visit.matches_host(&bp, &ctx));
     assert_eq!(bp.focus.current, Some(focus));
@@ -1126,6 +1137,7 @@ fn details_read_only_retains_visit_and_back_restores_original_input_row() {
 fn details_rejects_recycled_slot_generation_and_previous_visit() {
     use super::super::{controller::detail_test_fixture, controller_calibration_row_id};
     let ctx = context();
+    let mut textures = FrameTextures::default();
     let mut bp = calibration_root(&ctx);
     let roster = || frame(vec![pad("selected", 0)]);
     let pads = roster();
@@ -1144,8 +1156,8 @@ fn details_rejects_recycled_slot_generation_and_previous_visit() {
     let lost = now + Duration::from_millis(2);
     // Even an apparently identical return publication cannot rearm this visit.
     feed_calibration(&bp, [pad("selected", 0)], false, lost);
-    calibration_modal(&ctx, &mut bp, &[], false, lost);
-    calibration_modal(&ctx, &mut bp, &[], false, lost + QUIET);
+    calibration_modal(&ctx, &mut textures, &mut bp, &[], false, lost);
+    calibration_modal(&ctx, &mut textures, &mut bp, &[], false, lost + QUIET);
     assert!(bp.settings.input_test.is_none());
     assert!(!current_visit.matches_host(&bp, &ctx));
     assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-w13-device-back")));

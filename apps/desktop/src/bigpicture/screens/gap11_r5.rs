@@ -823,6 +823,7 @@ mod tests {
     #[test]
     fn w52_gap11_escape_beats_existing_focus_activation_in_actual_timeline() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut focus = Focus::default();
         let id = Id::unique("w52-gap11-cancel-sheet");
@@ -832,18 +833,20 @@ mod tests {
             key: egui::Key::Escape, physical_key: Some(egui::Key::Escape),
             pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         }], ..Default::default() };
-        ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             focus.begin(ui, None, true);
             focus.current = Some(id.with(("start", 1usize)).with("plus"));
             assert!(matches!(timeline(ui, &mut focus, id, screen, 1., Demo::default(),
                 program, false, false).action, Some(Action::Back)));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_gap11_rail_release_requires_current_layout_and_fresh_press() {
         use egui::{Event, Modifiers, PointerButton};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut focus = Focus::default();
         let id = Id::unique("w52-gap11-rail");
@@ -856,12 +859,13 @@ mod tests {
             pressed, modifiers: Modifiers::NONE };
         let mut frame = |events: Vec<Event>, p, first| {
             let mut result = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() },
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() },
                 |ui| {
                     focus.begin(ui, None, false);
                     result = slider(ui, &mut focus, id, row, "Delay", 0, 0, 2000, 1.,
                         p, 200, first);
-                }).textures_delta.clear();
+                });
+            textures.finish(&mut out);
             result
         };
         assert_eq!(frame(vec![], program, false), None);
@@ -875,6 +879,7 @@ mod tests {
     #[test]
     fn w196_gap11_preview_slider_and_persistent_track_emit_distinct_actions() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut focus = Focus::default();
         let id = Id::unique("gap11-timing-fixture");
@@ -886,7 +891,7 @@ mod tests {
         };
         let mut run = |target: Id| {
             let mut action = None;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
@@ -907,7 +912,8 @@ mod tests {
                     )
                     .action;
                 },
-            ).textures_delta.clear();
+            );
+            textures.finish(&mut out);
             action
         };
         assert!(matches!(
@@ -927,13 +933,14 @@ mod tests {
     #[test]
     fn w196_gap11_keyboard_focus_and_selection_use_the_same_keycap() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920., 1080.));
         let mut focus = Focus::default();
         let id = Id::unique("gap11-fixture");
         let mut picked = None;
         for (first, go, key) in [(true, false, (0usize, 0usize)), (false, true, (5, 1))] {
-            ctx.run_ui(
+            let mut frame_out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
@@ -948,7 +955,8 @@ mod tests {
                         picked = Some((r, c));
                     }
                 },
-            ).textures_delta.clear();
+            );
+            textures.finish(&mut frame_out);
             assert_eq!(focus.current, Some(id.with(key)));
         }
         assert_eq!(picked, Some((5, 1)));
