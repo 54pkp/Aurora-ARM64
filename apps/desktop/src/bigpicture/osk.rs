@@ -1116,6 +1116,40 @@ struct ChatSelectionSurface {
     frame: u64,
 }
 
+// One locally accepted physical candidate in a positively painted text owner.
+// Hold only the displaced range, never a full-field history, and retire it when
+// the owner, layout, revision or edit intent changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CandidateUndoScope {
+    target: Id,
+    viewport: egui::ViewportId,
+    activity: bool,
+    layout: u64,
+}
+
+struct CandidateUndo {
+    scope: CandidateUndoScope,
+    bytes: std::ops::Range<usize>,
+    displaced: String,
+    word: &'static str,
+    before_caret: usize,
+    before_selected_all: bool,
+    before_selection: Option<ChatSelection>,
+    after_caret: usize,
+    after_revision: Id,
+}
+
+impl CandidateUndo {
+    fn still_matches(&self, state: &OskState, text: &str, scope: Option<CandidateUndoScope>) -> bool {
+        scope == Some(self.scope)
+            && state.caret == self.after_caret
+            && !state.selected_all
+            && state.chat_selection.is_none()
+            && Id::new(text) == self.after_revision
+            && text.get(self.bytes.clone()) == Some(self.word)
+    }
+}
+
 // Only populated while painting the authorized controller alias keyboard.
 struct AliasOverlayEdit {
     room: usize,
@@ -1230,6 +1264,7 @@ pub struct OskState {
     pub selected_all: bool,
     chat_selection: Option<ChatSelection>,
     chat_selection_surface: Option<ChatSelectionSurface>,
+    candidate_undo: Option<CandidateUndo>,
     activity_ime_armed: bool,
     activity_ime_composing: bool,
     // A layout/page/owner boundary may be followed by an old system terminal
@@ -1356,6 +1391,7 @@ impl Default for OskState {
             selected_all: false,
             chat_selection: None,
             chat_selection_surface: None,
+            candidate_undo: None,
             activity_ime_armed: false,
             activity_ime_composing: false,
             activity_ime_retired: false,
@@ -2089,6 +2125,7 @@ impl OskState {
     }
 
     fn switch_layout(&mut self) {
+        self.candidate_undo = None;
         self.physical_backspace = None;
         self.set_steam_extra_page(SteamExtraPage::Keyboard);
         self.emoji_mode = false;
@@ -2407,6 +2444,7 @@ impl OskState {
     // Closing or reopening this same composer keyboard resets only keyboard
     // focus and transient input, not a committed selection in its own draft.
     pub(super) fn clear_chat_selection_surface(&mut self) {
+        self.candidate_undo = None;
         self.chat_selection = None;
         self.chat_selection_surface = None;
         self.retire_activity_ime();
@@ -2432,6 +2470,7 @@ impl OskState {
             if self.chat_selection_surface.map_or(!activity, |prior| {
                 prior.activity != activity || prior.target != target || prior.viewport != v || frame.saturating_sub(prior.frame) > 1
             }) {
+                self.candidate_undo = None;
                 self.chat_selection = None;
             }
             self.chat_selection_surface = Some(ChatSelectionSurface { activity, target, viewport: v, frame });
@@ -3086,6 +3125,7 @@ enum PhysicalEdit {
     Paste(String),
     ChatPaste(String),
     CancelChatPreedit,
+    UndoCandidate,
     ExtendChatSelection(OverlayAction),
     // A Key+Text pair claimed at capture remains a candidate (or a retired
     // event), never literal text. Only an explicit Space with no visible
@@ -3327,6 +3367,18 @@ fn edit_physical_with_managed_paste(
     let activity_visible = activity_owner && state.chat_selection_surface_current(ctx);
     if activity_owner && !activity_visible { state.clear_chat_selection_surface(); }
     let chat_selection_visible = (chat_paste || activity_visible) && state.chat_selection_surface_current(ctx);
+    let undo_scope = state.chat_selection_surface
+        .filter(|_| chat_selection_visible && (!chat_paste || !arrows_navigate) && composition_allowed && !guard_code && alias_max_chars.is_none())
+        .map(|surface| CandidateUndoScope {
+            target: surface.target,
+            viewport: surface.viewport,
+            activity: surface.activity,
+            layout: state.native_layout_revision,
+        });
+    if state.candidate_undo.as_ref().is_some_and(|undo| !undo.still_matches(state, text, undo_scope)) {
+        state.candidate_undo = None;
+    }
+    let candidate_can_undo = state.candidate_undo.is_some() && !composing;
     let extend_selection = chat_selection_visible && (!arrows_navigate || activity_visible) && !composing;
     if chat_paste && (!chat_selection_visible || arrows_navigate) {
         state.clear_chat_selection_surface();
@@ -3405,6 +3457,10 @@ fn edit_physical_with_managed_paste(
                         if !*repeat { edits.push(PhysicalEdit::CancelChatPreedit); }
                         return false;
                     }
+                    Key::Z if candidate_can_undo && modifiers.command_only() => {
+                        if !*repeat { edits.push(PhysicalEdit::UndoCandidate); }
+                        return false;
+                    }
                     Key::Delete => OverlayAction::ForwardDelete,
                     Key::Home => OverlayAction::Home,
                     Key::End => OverlayAction::End,
@@ -3431,7 +3487,8 @@ fn edit_physical_with_managed_paste(
     // Keep their physical Enter for the owning form's existing navigation.
     // For the template draft this only owns a frame with active preedit.
     let has_edit = edits.iter().any(|edit| !matches!(edit, PhysicalEdit::BackspaceRelease));
-    if composition_allowed && (copy_allowed || composing) && (has_edit || tab != 0) {
+    let restoring_candidate = edits.iter().any(|edit| matches!(edit, PhysicalEdit::UndoCandidate));
+    if composition_allowed && (copy_allowed || composing || restoring_candidate) && (has_edit || tab != 0) {
         state.preedit_edit_frame = Some(ctx.cumulative_frame_nr());
         ctx.input_mut(|input| input.events.retain(|e|
             !matches!(e, Event::Key { key: Key::Enter, .. })));
@@ -3458,6 +3515,21 @@ fn edit_physical_with_managed_paste(
             state.physical_backspace = Some(domain);
         } else {
             state.physical_backspace = None;
+        }
+        if matches!(edit, PhysicalEdit::UndoCandidate) {
+            if index == 0 && !navigating && !has_paste
+                && !state.composing() && restore_physical_candidate(state, text, undo_scope)
+            {
+                state.reserve_physical_draft_frame(ctx);
+                handled = true;
+                ctx.request_repaint();
+            } else {
+                state.candidate_undo = None;
+            }
+            continue;
+        }
+        if !matches!(edit, PhysicalEdit::Candidate { .. } | PhysicalEdit::CancelChatPreedit) {
+            state.candidate_undo = None;
         }
         if let PhysicalEdit::Candidate { slot, repeat, raw_space } = &edit {
             // Candidate identity belongs to the visible preedit at capture,
@@ -3486,7 +3558,7 @@ fn edit_physical_with_managed_paste(
                 }
                 state.reset_preedit_keys();
                 if let Some(word) = state.pinyin.commit(*slot) {
-                    handled = insert_text_at_caret(state, text, word, alias_max_chars, false);
+                    handled = insert_physical_candidate(state, text, word, alias_max_chars, undo_scope);
                 } else if raw_commit {
                     // Space also mirrors the OSK's literal spelling fallback.
                     // A formerly visible slot never falls back to raw text.
@@ -3578,7 +3650,7 @@ fn edit_physical_with_managed_paste(
             PhysicalEdit::Backspace { word, .. } => {
                 delete_before_caret(state, text, word);
             }
-            PhysicalEdit::BackspaceRelease | PhysicalEdit::CancelChatPreedit => continue,
+            PhysicalEdit::BackspaceRelease | PhysicalEdit::CancelChatPreedit | PhysicalEdit::UndoCandidate => continue,
             PhysicalEdit::ExtendChatSelection(action) => state.extend_chat_selection(text, action),
             PhysicalEdit::Action(OverlayAction::Cut) if !copy_allowed => {}
             PhysicalEdit::Action(action) => {
@@ -3604,6 +3676,49 @@ fn edit_physical_with_managed_paste(
         }
     }
     (handled, tab)
+}
+
+fn insert_physical_candidate(
+    state: &mut OskState, text: &mut String, word: &'static str, max: Option<usize>,
+    scope: Option<CandidateUndoScope>,
+) -> bool {
+    let undo = scope.and_then(|scope| {
+        // This route never receives protected fields. Limit the transient
+        // displaced range anyway; large selections can still be edited.
+        let range = state.activity_selection_range(text).unwrap_or_else(|| {
+            let caret = osk_snap_caret(text, state.caret);
+            caret..caret
+        });
+        let a = char_to_byte(text, range.start);
+        let b = char_to_byte(text, range.end);
+        let displaced = text.get(a..b).filter(|old| old.len() <= 4096)?.to_owned();
+        Some(CandidateUndo {
+            scope, bytes: a..a + word.len(), displaced, word,
+            before_caret: state.caret, before_selected_all: state.selected_all,
+            before_selection: state.chat_selection, after_caret: 0, after_revision: Id::NULL,
+        })
+    });
+    let accepted = insert_text_at_caret(state, text, word, max, false);
+    if accepted {
+        state.candidate_undo = undo.map(|mut edit| {
+            edit.after_caret = state.caret;
+            edit.after_revision = Id::new(text);
+            edit
+        });
+    }
+    accepted
+}
+
+fn restore_physical_candidate(
+    state: &mut OskState, text: &mut String, scope: Option<CandidateUndoScope>,
+) -> bool {
+    let Some(undo) = state.candidate_undo.take() else { return false; };
+    if !undo.still_matches(state, text, scope) { return false; }
+    text.replace_range(undo.bytes, &undo.displaced);
+    state.caret = undo.before_caret;
+    state.selected_all = undo.before_selected_all;
+    state.chat_selection = undo.before_selection;
+    true
 }
 
 pub(super) fn char_to_byte(text: &str, char_idx: usize) -> usize {
@@ -3664,6 +3779,7 @@ pub(super) fn insert_text_at_caret_with_linebreaks(
     }
     let bytes = char_to_byte(text, span.start)..char_to_byte(text, span.end);
     text.replace_range(bytes, &cleaned[..char_to_byte(&cleaned, added)]);
+    state.candidate_undo = None;
     state.selected_all = false;
     state.chat_selection = None;
     state.caret = osk_snap_caret(text, span.start + added);
@@ -3730,6 +3846,7 @@ pub(super) fn insert_owned_emoticon(state: &mut OskState, text: &mut String, nam
 }
 
 fn delete_caret_span(state: &mut OskState, text: &mut String, start: usize, end: usize) -> bool {
+    state.candidate_undo = None;
     state.chat_selection = None;
     text.drain(char_to_byte(text, start)..char_to_byte(text, end));
     // The adjoining text can now form a new cluster, e.g. a pictograph
@@ -3820,6 +3937,7 @@ pub fn apply_overlay_action(
     uppercase: bool,
 ) -> EditOutcome {
     let mut out = EditOutcome::default();
+    state.candidate_undo = None;
     if let Some(mut edit) = state.pending_emoji_edit.take()
         && let OverlayAction::Char(ch) = action
         && edit.item.0[edit.offset..].starts_with(ch)

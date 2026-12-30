@@ -20,6 +20,31 @@ pub(super) struct DraftTextInput {
     draft_backspace_down: bool,
 }
 
+/// Match one adjacent Text echo to each platform Commit, in either order.
+/// No text history is kept: an independent key or next-frame Text still edits.
+fn adjacent_commit_echoes(events: &[Event]) -> Vec<usize> {
+    let mut echoes = Vec::new();
+    let mut i = 0;
+    while let (Some(first), Some(second)) = (events.get(i), events.get(i + 1)) {
+        let echo = match (first, second) {
+            (Event::Text(literal), Event::Ime(ImeEvent::Commit(commit))) if literal == commit => {
+                Some(i)
+            }
+            (Event::Ime(ImeEvent::Commit(commit)), Event::Text(literal)) if literal == commit => {
+                Some(i + 1)
+            }
+            _ => None,
+        };
+        if let Some(echo) = echo {
+            echoes.push(echo);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    echoes
+}
+
 impl DraftTextInput {
     /// Consume this owner's text while it owns the keyboard, even when the
     /// opening edge, a blur or a protected field must discard the text.
@@ -51,8 +76,22 @@ impl DraftTextInput {
         let mut drained_terminal = false;
         let mut text = String::new();
         ctx.input_mut(|input| {
+            let mut echoes = adjacent_commit_echoes(&input.events).into_iter().peekable();
+            // Without surrounding text this draft cannot safely perform the
+            // deletion half of a replacement. Reject the commit half too.
+            let replacement = input
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Ime(ImeEvent::DeleteSurrounding { .. })));
+            let mut index = 0;
             input.events.retain(|event| {
+                let at = index;
+                index += 1;
                 let committed = match event {
+                    Event::Text(_) if replacement || echoes.peek() == Some(&at) => {
+                        if !replacement { echoes.next(); }
+                        return false;
+                    }
                     Event::Text(text) => text,
                     Event::Ime(ImeEvent::Commit(text)) => {
                         self.ime_owns_backspace = true;
@@ -64,7 +103,7 @@ impl DraftTextInput {
                         }
                         // Keep the entire old terminal batch retired, even
                         // if the backend coalesces more than one Commit.
-                        if retired { return false; }
+                        if retired || replacement { return false; }
                         text
                     }
                     Event::Ime(ImeEvent::Preedit { text: preedit, .. }) => {
@@ -236,6 +275,70 @@ pub(super) mod tests {
 
     pub(in super::super) fn preedit(text: &str) -> Event {
         Event::Ime(ImeEvent::Preedit { text: text.into(), active_range_chars: None })
+    }
+
+    #[test]
+    fn m25l_game_draft_commit_and_adjacent_text_are_one_mixed_edit() {
+        let value = "新e\u{301}👩‍💻";
+        for mirror_first in [false, true] {
+            let ctx = Context::default();
+            let mut state = DraftTextInput::default();
+            let empty = (String::new(), true, Vec::new());
+            assert_eq!(run(&mut state, &ctx, vec![preedit("xin")], true), empty);
+            let literal = Event::Text(value.into());
+            let commit = Event::Ime(ImeEvent::Commit(value.into()));
+            let mut events = if mirror_first {
+                vec![literal.clone(), commit]
+            } else {
+                vec![commit, literal.clone()]
+            };
+            // Only one Text belongs to the Commit; an independent equal Text
+            // and the nonmatching prefix/suffix must retain their order.
+            events.insert(0, Event::Text("A".into()));
+            events.extend([literal.clone(), Event::Text("尾".into()), enter(), enter_up()]);
+            assert_eq!(
+                run(&mut state, &ctx, events, true),
+                (format!("A{value}{value}尾"), true, Vec::new()),
+            );
+            assert_eq!(
+                run(&mut state, &ctx, vec![literal], true),
+                (value.into(), true, Vec::new()),
+            );
+        }
+    }
+
+    #[test]
+    fn m25l_game_draft_retirement_and_opaque_replacement_drop_commit_echo() {
+        let value = "旧👩‍💻";
+        let empty = (String::new(), true, Vec::new());
+        for mirror_first in [false, true] {
+            for retired in [false, true] {
+                for delete_at in [0, 1, 2] {
+                    let ctx = Context::default();
+                    let mut state = DraftTextInput::default();
+                    assert_eq!(run(&mut state, &ctx, vec![preedit("jiu")], true), empty);
+                    if retired {
+                        assert_eq!(run(&mut state, &ctx, vec![], false), empty);
+                        state = DraftTextInput::default(); // new owner
+                    }
+                    let literal = Event::Text(value.into());
+                    let commit = Event::Ime(ImeEvent::Commit(value.into()));
+                    let mut events = if mirror_first { vec![literal, commit] } else { vec![commit, literal] };
+                    if !retired {
+                        let delete = Event::Ime(ImeEvent::DeleteSurrounding { before_chars: 3, after_chars: 1 });
+                        events.insert(delete_at, delete);
+                    }
+                    events.extend([enter(), backspace(true, false), enter_up(), backspace(false, false)]);
+                    assert_eq!(run(&mut state, &ctx, events, true), empty);
+                    let fresh = vec![backspace(true, false), backspace(false, false)];
+                    assert_eq!(run(&mut state, &ctx, fresh.clone(), true), (String::new(), false, fresh));
+                    assert_eq!(
+                        run(&mut state, &ctx, vec![Event::Text(value.into())], true),
+                        (value.into(), true, Vec::new()),
+                    );
+                }
+            }
+        }
     }
 
     #[test]
