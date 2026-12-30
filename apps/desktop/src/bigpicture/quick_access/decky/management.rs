@@ -1048,6 +1048,17 @@ struct StoreReturn {
     checked_installed_version: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct CheckedUpdateReturn {
+    identity: StoreIdentity,
+    installed_version: String,
+    owns_focus: bool,
+}
+
+fn checked_updates_id() -> Id {
+    qa_id("decky-manage-check-updates")
+}
+
 #[derive(Default)]
 struct StoreBrowser {
     open: bool,
@@ -1058,7 +1069,7 @@ struct StoreBrowser {
     updates_only_filter: bool,
     search: controls::PluginSearch,
     last_row: Option<StoreIdentity>,
-    last_checked_update: Option<(StoreIdentity, String)>,
+    last_checked_update: Option<CheckedUpdateReturn>,
     entries: Option<Vec<staging::StorePluginEntry>>,
     window_page: usize,
     page_focus: Option<(usize, bool)>,
@@ -1071,6 +1082,33 @@ struct StoreBrowser {
 }
 
 impl StoreBrowser {
+    fn observe_checked_update_focus(&mut self, current: Option<Id>) {
+        if let Some(origin) = &mut self.last_checked_update {
+            // Navigation need not activate a row. Once the user leaves the
+            // temporary landing, moving back cannot revive its ownership.
+            origin.owns_focus &= current == Some(checked_updates_id());
+        }
+    }
+
+    fn checked_update_focus_after_progress(&mut self, catalog: Option<&Catalog>) -> Option<Id> {
+        let owns_focus = self.last_checked_update.as_ref()?.owns_focus;
+        let mut focus = checked_updates_id();
+        if let Some(entries) = self.entries.as_deref()
+            && catalog.is_some_and(|catalog| catalog.complete())
+            && let Some(origin) = self.last_checked_update.take()
+        {
+            let installed = installed_plugin_versions(catalog);
+            let updates = store_update_candidates(&installed, entries);
+            if let Some(candidate) = updates.iter().find(|candidate| {
+                origin.identity.matches(&candidate.available)
+                    && candidate.installed_version == origin.installed_version
+            }) {
+                focus = StoreIdentity::row_id(&candidate.available).with(&candidate.installed_version);
+            }
+        }
+        owns_focus.then_some(focus)
+    }
+
     fn invalidate_projection(&mut self) {
         self.page_focus = None;
         self.window_cache = None;
@@ -1618,12 +1656,7 @@ fn catalog_navigation_rows<'a>(
     // visibility check excludes ambiguous, duplicate-name, and filtered rows.
     (0..catalog.entries().len()).map(Selection::Loader)
         .chain((0..catalog.local.plugins.len()).map(Selection::Local))
-        .filter_map(move |selection| {
-            catalog.unique_plugin_name(selection)
-                .then(|| catalog.visible_plugin_row(selection, filter))
-                .flatten()
-                .map(|id| (selection, id))
-        })
+        .filter_map(move |selection| catalog.visible_plugin_row(selection, filter).map(|id| (selection, id)))
 }
 
 impl CatalogOpener {
@@ -2937,8 +2970,12 @@ impl Management {
             // A checked-update card belongs to the management list, not the
             // Store browser. Await fresh, exact installed AND available versions.
             self.store.updates_checked = true;
-            self.store.last_checked_update = Some((origin.identity, installed_version));
-            section.focus.current = Some(qa_id("decky-manage-check-updates"));
+            self.store.last_checked_update = Some(CheckedUpdateReturn {
+                identity: origin.identity,
+                installed_version,
+                owns_focus: true,
+            });
+            section.focus.current = Some(checked_updates_id());
         } else {
             self.store.open_fresh();
             self.store_direct_entry = origin.direct_entry;
@@ -4885,6 +4922,7 @@ impl Management {
             return self.show_unconfirmed_stage(rows, &ctx, protected);
         }
         if !protected {
+            self.store.observe_checked_update_focus(rows.focus.current);
             if !self.store.open && self.catalog.is_some() && self.store.updates_checked
                 && self.store.last_checked_update.is_some()
                 && self.store.entries.is_none() && !self.store.failed && self.store.pending.is_none()
@@ -4943,19 +4981,7 @@ impl Management {
                 } else if (store_done || loader_done) && self.store.updates_checked
                     && self.store.last_checked_update.is_some()
                 {
-                    focus = Some(qa_id("decky-manage-check-updates"));
-                    if let Some(entries) = self.store.entries.as_deref()
-                        && self.catalog.as_ref().is_some_and(|catalog| catalog.complete())
-                        && let Some((identity, installed_version)) = self.store.last_checked_update.take()
-                    {
-                        let installed = installed_plugin_versions(self.catalog.as_ref());
-                        let updates = store_update_candidates(&installed, entries);
-                        if let Some(candidate) = updates.iter().find(|candidate| {
-                            identity.matches(&candidate.available) && candidate.installed_version == installed_version
-                        }) {
-                            focus = Some(StoreIdentity::row_id(&candidate.available).with(&candidate.installed_version));
-                        }
-                    }
+                    focus = self.store.checked_update_focus_after_progress(self.catalog.as_ref());
                 }
                 if let Some(id) = focus {
                     rows.focus.redirect_direction(id);
@@ -5741,7 +5767,7 @@ mod refresh_return_tests {
     }
 
 
-    fn catalog(names: &[&str]) -> Catalog {
+    pub(super) fn catalog(names: &[&str]) -> Catalog {
         let plugins: Vec<_> = names.iter().map(|name| plugin(name, "1")).collect();
         let entries = plugins.iter().map(entry).collect();
         Catalog::new(Inventory { plugins, ..Default::default() },
@@ -6021,6 +6047,78 @@ mod refresh_return_tests {
         page.list = Some(SectionState::default());
         assert_eq!(page.prepare_frame(Some(20), true, true, true), FrameAction::FocusBack);
         assert!(page.detail_refresh.is_none() && page.list.is_none() && page.selected.is_none());
+    }
+
+    #[test]
+    fn w53_decky_ambiguous_installed_cards_are_not_navigation_targets() {
+        use crate::bigpicture::{focus::{Dir, Focus, Place}, steam_skin_switch::ActiveSkin};
+        let same_v1 = plugin("Same synthetic plugin", "1.0");
+        let same_v2 = plugin("Same synthetic plugin", "2.0");
+        let clean = plugin("SyntheticLongPluginNameWithNoSpaceThen A Long Distinct Title", "1.0");
+        let local_only = plugin("Local-only synthetic plugin", "1.0");
+        let make_catalog = |entries| Catalog::new(
+            Inventory {
+                plugins: vec![same_v1.clone(), clean.clone(), local_only.clone()],
+                ..Default::default()
+            },
+            manage::Snapshot::test_snapshot("v3.3.1", entries, false),
+            None,
+            &[],
+        );
+        let previous = make_catalog(vec![entry(&same_v1), entry(&clean)]);
+        let refreshed = make_catalog(vec![entry(&same_v1), entry(&same_v2), entry(&same_v1), entry(&clean)]);
+        let old_id = Selection::Loader(0).id(&previous).unwrap();
+        let clean_id = Selection::Loader(3).id(&refreshed).unwrap();
+        let local_id = Selection::Local(2).id(&refreshed).unwrap();
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(1300., 2000.));
+            let span = egui::Rangef::new(80., 80. + 270. * scale);
+            let mut search = controls::PluginSearch::fixture("");
+            let mut focus = Focus::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            focus.current = Some(old_id);
+            let mut draw = |focus: &mut Focus, catalog: &Catalog, direction, press, events| {
+                let mut intent = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                    |ui| {
+                        focus.begin_drawer(ui, direction, press, |_| false, false);
+                        let theme = ui::Theme::daylight();
+                        let mut rows = DrawerRows {
+                            ui, theme: &theme, focus, clip: screen, span, y: 60., s: scale,
+                            active: true, place: Place::Page, open_style: true,
+                        };
+                        intent = controls::list(
+                            &mut rows, Notice::Ready, None, Some(catalog), false,
+                            controls::UpdateCheckView { checking: false, failed: false, candidates: None },
+                            controls::OverlapContext::default(), &mut search,
+                        );
+                    },
+                );
+                textures.finish(&mut out);
+                focus.end(&[controls::catalog_search_id()], controls::list_refresh_id());
+                intent
+            };
+            assert!(draw(&mut focus, &previous, None, false, vec![]).is_none());
+            let pos = focus.focused().expect("unique card was registered").0.center();
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            assert!(draw(&mut focus, &previous, None, false,
+                vec![egui::Event::PointerMoved(pos), pointer(true)]).is_none());
+            assert!(draw(&mut focus, &refreshed, None, true, vec![pointer(false)]).is_none());
+            assert_eq!(focus.current, Some(controls::catalog_search_id()));
+            assert!(draw(&mut focus, &refreshed, Some(Dir::Down), false, vec![]).is_none());
+            assert_eq!(focus.current, Some(clean_id));
+            assert!(draw(&mut focus, &refreshed, Some(Dir::Down), false, vec![]).is_none());
+            assert_eq!(focus.current, Some(local_id));
+            assert!(draw(&mut focus, &refreshed, Some(Dir::Up), false, vec![]).is_none());
+            assert!(matches!(draw(&mut focus, &refreshed, None, true, vec![]),
+                Some(controls::Intent::Select(Selection::Loader(3)))));
+        }
     }
 
     #[test]
@@ -7430,7 +7528,52 @@ mod health_and_rollback_tests {
         assert!(page.back(&mut section));
         assert!(!page.store.open && page.store.updates_checked && page.store.entries.is_none());
         assert_eq!(section.focus.current, Some(qa_id("decky-manage-check-updates")));
-        assert_eq!(page.store.last_checked_update, Some((StoreIdentity::from_entry(&original), "1.0.0".into())));
+        assert_eq!(page.store.last_checked_update, Some(CheckedUpdateReturn {
+            identity: StoreIdentity::from_entry(&original),
+            installed_version: "1.0.0".into(),
+            owns_focus: true,
+        }));
+    }
+
+    #[tokio::test]
+    async fn w53_decky_late_checked_update_does_not_steal_new_navigation_focus() {
+        let original = store_origin_fixture("2.0.0", "a");
+        let installed = super::refresh_return_tests::catalog(&[&original.name]);
+        let expected = StoreIdentity::row_id(&original).with("1");
+        for succeeded in [false, true] {
+            for movement in [0, 1, 2] {
+                let mut page = Management::default();
+                let mut section = SectionState::default();
+                page.open(&mut section);
+                page.remember_store_preview_origin(&original, Some("1".into()));
+                assert!(page.back(&mut section));
+                assert_eq!(section.focus.current, Some(checked_updates_id()));
+
+                let (tx, rx) = mpsc::channel();
+                page.store.pending = Some(StorePending { task: tokio::spawn(async {}), rx });
+                assert!(!page.store.collect());
+                let new_focus = controls::catalog_search_id();
+                if movement != 0 {
+                    section.focus.redirect_direction(new_focus);
+                    page.store.observe_checked_update_focus(section.focus.current);
+                }
+                if movement == 2 {
+                    section.focus.redirect_direction(checked_updates_id());
+                }
+                let outcome = if succeeded { Ok(vec![original.clone()]) }
+                    else { Err(staging::StageError::PreconditionChanged) };
+                tx.send(outcome).unwrap();
+                assert!(page.store.collect());
+                page.store.observe_checked_update_focus(section.focus.current);
+                let landing = page.store.checked_update_focus_after_progress(Some(&installed));
+                assert_eq!(landing, (movement == 0).then_some(
+                    if succeeded { expected } else { checked_updates_id() },
+                ));
+                // Navigation relinquishes only automatic focus, not the data.
+                assert_eq!(page.store.entries.is_some(), succeeded);
+                assert_eq!(page.store.failed, !succeeded);
+            }
+        }
     }
 
     #[test]
