@@ -1,7 +1,7 @@
 //! Native Properties artwork previews and source-scoped button gestures.
 use super::super::*;
 use super::{Binding, binding};
-use crate::builtin::library::{choose_custom_art, clear_custom_art, custom_art};
+use crate::builtin::library::{ArtworkPicker, clear_custom_art, custom_art};
 use crate::local_art::{
     ChangeError, ChangeFeedback, ChangeOperation, ChangeStatus, is_registered_uri,
 };
@@ -239,7 +239,9 @@ pub(in crate::bigpicture) fn draw(
             && !f.app.demo
     });
     let mut feedback = ChangeFeedback::begin(ui.ctx(), binding);
-    let available = binding.is_some()
+    // A native picker can take OS focus without ending the Properties visit.
+    // Covers and route/identity changes *do* retire that visit's selection.
+    let route_open = binding.is_some()
         && !sort_blocks_art
         && !bp.pin_modal_open()
         && !bp.is_lock_screen_active()
@@ -251,9 +253,35 @@ pub(in crate::bigpicture) fn draw(
         && !bp.launch_modal_owns_input()
         && ui.is_visible()
         && ui.opacity() >= 0.99
-        && !ui.ctx().will_discard()
-        && property_view_clear(bp, ui, app, has_inline_confirm);
+        && ui.is_enabled()
+        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+        && !bp.launch_dialog && !bp.osk_open() && !has_inline_confirm && bp.manage.launch.is_none();
+    let available = route_open && !ui.ctx().will_discard() && property_view_clear(bp, ui, app, has_inline_confirm);
     let admitted = binding.filter(|_| available);
+    let picker_key = Id::new(("m29g-properties-art-picker", ui.ctx().viewport_id()));
+    let picker_cell = ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<ArtworkPicker>>>(picker_key).clone()
+    });
+    let mut picker = picker_cell.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((kind, outcome)) = picker.poll(ui.ctx(), binding.filter(|_| route_open), available,
+        |kind| feedback.as_ref().is_some_and(|v| !is_pending(v.status(kind))))
+        && let Some(view) = feedback.as_mut()
+    {
+        match outcome {
+            Ok(Some(receipt)) => view.record(kind, ChangeOperation::Import, Ok(receipt)),
+            Err(error) => view.record(kind, ChangeOperation::Import, Err(error)),
+            Ok(None) => {
+                let id = Id::unique(("bp-game-change-art", app, kind));
+                if let Some(row) = cancel_focus(admitted, binding, id) {
+                    bp.focus.retire_drawer_pointer_for_repaint();
+                    bp.focus.take_press();
+                    bp.focus.current = Some(row);
+                    bp.preferred = Some(row);
+                }
+            }
+        }
+        ui.ctx().request_repaint();
+    }
     let mut layout = PreviewLayout::begin(ui.ctx(), admitted);
     let mut first = !sort_available && available;
     let row_height = if odin_body { card_detail_h } else { row_h };
@@ -301,7 +329,7 @@ pub(in crate::bigpicture) fn draw(
     ] {
         let version = PreviewVersion::read(app, kind, admitted, feedback.as_ref());
         let receipt = version.receipt;
-        let pending = is_pending(receipt);
+        let pending = is_pending(receipt) || picker.kind() == Some(kind);
         let custom = &version.custom;
         let envelope =
             Rect::from_min_size(pos2(left, y), vec2((width * 0.34).min(214.0 * s), 90.0 * s));
@@ -321,7 +349,7 @@ pub(in crate::bigpicture) fn draw(
 
         let change_id = Id::unique(("bp-game-change-art", app, kind));
         let reset_id = Id::unique(("bp-game-reset-art", app, kind));
-        let scope = binding.filter(|_| available && !pending).map(|binding| {
+        let scope = binding.filter(|_| available && !pending && picker.kind().is_none()).map(|binding| {
             Id::unique((
                 "w52-properties-art-activation",
                 binding,
@@ -336,6 +364,8 @@ pub(in crate::bigpicture) fn draw(
                 .is_some_and(|view| view.applied_matches_preview(kind, custom.as_deref()));
         let reason = if sort_blocks_art {
             None
+        } else if picker.kind() == Some(kind) {
+            Some(t!("Waiting for file selection"))
         } else {
             receipt_label(receipt, applied_to_current, preview_ready)
                 .or_else(|| (!available).then(|| t!("Unavailable")))
@@ -437,25 +467,10 @@ pub(in crate::bigpicture) fn draw(
         ) && custom_art(app, kind).as_deref() == custom.as_deref()
             && let Some(view) = feedback.as_mut()
         {
-            match choose_custom_art(ui.ctx(), app, kind) {
-                Ok(None) => {
-                    // Picker cancellation performs no backend operation.
-                    // Retire the selecting contact, and restore only the
-                    // exact change row of the current owner/app/visit.
-                    let current=super::binding(bp,owner,f.app.state.launch_epoch)
-                        .filter(|scope|scope.0==f.app.state.steam_id && scope.2==app
-                            && bp.active && bp.is_steam_skin() && !bp.in_game() && !f.app.exiting && !f.app.demo
-                            && !bp.pin_modal_open() && !bp.is_lock_screen_active());
-                    if let Some(row)=cancel_focus(admitted,current,change_id) {
-                        bp.focus.retire_drawer_pointer_for_repaint();
-                        bp.focus.take_press();
-                        bp.focus.current=Some(row);
-                        bp.preferred=Some(row);
-                        ui.ctx().request_repaint();
-                    }
-                }
-                Ok(Some(receipt)) => view.record(kind, ChangeOperation::Import, Ok(receipt)),
-                Err(error) => view.record(kind, ChangeOperation::Import, Err(error)),
+            if let Some(scope) = admitted
+                && let Err(error) = picker.start(ui.ctx(), f.app._rt.handle(), scope, kind, custom.clone())
+            {
+                view.record(kind, ChangeOperation::Import, Err(error));
             }
         }
 
@@ -463,7 +478,7 @@ pub(in crate::bigpicture) fn draw(
         // enable/disable Reset but must not move later art actions.
         let reset = Rect::from_min_size(pos2(left, y), vec2(width, row_height));
         y += row_step;
-        let reset_scope = scope.filter(|_| reset_enabled);
+        let reset_scope = scope.filter(|_| reset_enabled && picker.kind().is_none());
         if draw_row(
             ui,
             &mut bp.focus,

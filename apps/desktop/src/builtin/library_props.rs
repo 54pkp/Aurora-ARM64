@@ -285,6 +285,8 @@ pub struct Props {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) dlc_snapshot: Option<(std::path::PathBuf, Option<u64>, std::time::Instant, Arc<std::collections::BTreeSet<AppId>>)>,
     pub(super) browser: super::cloud_browser::Browser,
+    pub(super) art_picker: ArtworkPicker,
+    pub(super) art_visit: Option<u64>,
     pub app: AppId,
     pub tab: PropTab,
     pub workshop: Option<Arc<Mutex<Option<Vec<RemoteItem>>>>>,
@@ -334,19 +336,212 @@ pub fn logo(app: AppId) -> String {
     custom_art(app, "logo").unwrap_or_else(|| art::logo(app))
 }
 
-pub(crate) fn choose_custom_art(
-    ctx: &egui::Context, app: AppId, kind: &'static str,
-) -> Result<Option<ChangeReceipt>, ChangeError> {
-    if app == 0 || custom_art_kind_id(kind).is_none() {
-        return Err(ChangeError::Unavailable);
+// A small pure gate shared by the OS chooser and foreground consumer. It
+// knows no renderer, runtime, file API or importer; only a live reply can
+// reach the caller's separately checked import handoff.
+mod art_pick_gate {
+    use std::{path::PathBuf, time::{Duration, Instant}};
+
+    pub(super) type Scope = (u64, u64, u32, u64, u64);
+    pub(super) type Reply<E> = Result<Option<(PathBuf, Instant)>, E>;
+    pub(super) const LIMIT: Duration = Duration::from_secs(10 * 60);
+    pub(super) const FRESH: Duration = Duration::from_secs(30);
+
+    pub(super) struct Gate {
+        scope: Scope,
+        frame: u64,
+        pub(super) opened: Instant,
     }
-    let Some(src) = rfd::FileDialog::new()
-        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-        .pick_file()
-    else {
-        return Ok(None);
-    };
-    crate::local_art::change(ctx, app, kind, move || install_custom_art(&src, app, kind)).map(Some)
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Poll<E> { Waiting, Retired, Failed(E), Expired, Cancelled, Selected(PathBuf) }
+
+    impl Gate {
+        pub(super) fn new(scope: Scope, frame: u64, opened: Instant) -> Self { Self { scope, frame, opened } }
+
+        pub(super) fn poll<E>(&mut self, live: Option<Scope>, frame: u64, foreground: bool,
+            receive: impl FnOnce() -> Option<Reply<E>>, clock: impl FnOnce() -> Instant) -> Poll<E> {
+            if Some(self.scope) != live || !(self.frame == frame || self.frame.checked_add(1) == Some(frame)) {
+                return Poll::Retired;
+            }
+            self.frame = frame;
+            // A selection can arrive during try_recv; sample the clock *after* the
+            // non-blocking read so a just-selected file is never spuriously "future".
+            let reply = if foreground { receive() } else { None };
+            let now = clock();
+            if now < self.opened || now >= self.opened + LIMIT { return Poll::Expired; }
+            match reply {
+                None => Poll::Waiting,
+                Some(Err(e)) => Poll::Failed(e),
+                Some(Ok(None)) => Poll::Cancelled,
+                Some(Ok(Some((path, at)))) if at >= self.opened && at < self.opened + LIMIT
+                    && now.checked_duration_since(at).is_some_and(|age| age <= FRESH) => Poll::Selected(path),
+                Some(Ok(Some(_))) => Poll::Expired,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+        const S: Scope = (7, 11, 42, 13, 17);
+        #[test]
+        fn frames_keep_moving_unfocused_does_not_consume_and_cancel_differs_from_failure() {
+            let t = Instant::now();
+            let mut gate = Gate::new(S, 8, t);
+            for frame in 8..35 {
+                assert_eq!(gate.poll(Some(S), frame, true, || None::<Reply<&str>>, || t), Poll::Waiting);
+            }
+            assert_eq!(gate.poll(Some(S), 35, false, || panic!("must not consume when unfocused"),
+                || t), Poll::<&str>::Waiting);
+            let read = Cell::new(false);
+            let reply = gate.poll(Some(S), 36, true,
+                || { read.set(true); Some(Ok(Some(("only-a-path".into(), t)))) },
+                || { assert!(read.get()); t });
+            assert_eq!(reply, Poll::<&str>::Selected("only-a-path".into()));
+            assert_eq!(Gate::new(S, 1, t).poll(Some(S), 1, true, || Some(Ok(None)), || t), Poll::<&str>::Cancelled);
+            assert_eq!(Gate::new(S, 1, t).poll(Some(S), 1, true, || Some(Err("portal unavailable")), || t),
+                Poll::Failed("portal unavailable"));
+        }
+        #[test]
+        fn every_binding_component_and_frame_gaps_retire_before_reading() {
+            let t = Instant::now();
+            for (live, frame) in [(None, 4), (Some((8,11,42,13,17)), 4), (Some((7,12,42,13,17)), 4),
+                (Some((7,11,43,13,17)), 4), (Some((7,11,42,14,17)), 4), (Some((7,11,42,13,18)), 4),
+                (Some(S), 6), (Some(S), 3)] {
+                assert_eq!(Gate::new(S, 4, t).poll(live, frame, true, || panic!("stale reply consumed"),
+                    || t), Poll::<()>::Retired);
+            }
+        }
+        #[test]
+        fn deadline_beats_a_buffered_path_and_source_grant_has_bounded_age() {
+            let t = Instant::now();
+            let ns = Duration::from_nanos(1);
+            let check = |at, now| Gate::new(S, 1, t).poll(Some(S), 2, true,
+                || Some(Ok::<_, ()>(Some(("synthetic".into(), at)))), || now);
+            assert_eq!(check(t, t + FRESH), Poll::Selected("synthetic".into()));
+            assert_eq!(check(t, t + FRESH + ns), Poll::Expired);
+            assert_eq!(check(t + LIMIT - ns, t + LIMIT), Poll::Expired);
+            assert_eq!(check(t + ns, t), Poll::Expired);
+            assert_eq!(Gate::new(S, 4, t).poll(Some(S), 4, false, || panic!("must not consume"), || t + LIMIT),
+                Poll::<()>::Expired);
+        }
+    }
+}
+
+use art_pick_gate::{Gate as PickGate, LIMIT as PICK_LIMIT, Poll as GatePoll, Reply as PickerReply, Scope as PickScope};
+#[cfg(test)]
+use art_pick_gate::FRESH as PICK_FRESH;
+type PickReply = PickerReply<ChangeError>;
+type PickResult<T> = (&'static str, Result<Option<T>, ChangeError>);
+
+// Only one outstanding native artwork dialog across the application's viewports.
+static ART_DIALOG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+#[derive(Default)]
+pub(crate) struct ArtworkPicker {
+    pending: Option<PendingPick>,
+}
+
+struct PendingPick {
+    app: AppId,
+    kind: &'static str,
+    previous: Option<String>,
+    gate: PickGate,
+    rx: tokio::sync::oneshot::Receiver<PickReply>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PendingPick {
+    fn drop(&mut self) {
+        // The OS may not immediately dismiss its dialog; its return loses all authority.
+        self.task.abort();
+    }
+}
+
+impl ArtworkPicker {
+    pub(crate) fn kind(&self) -> Option<&'static str> {
+        self.pending.as_ref().map(|p| p.kind)
+    }
+
+    pub(crate) fn start(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Handle,
+        scope: PickScope, kind: &'static str, previous: Option<String>) -> Result<(), ChangeError> {
+        let slot = ART_DIALOG.try_acquire().map_err(|_| ChangeError::Busy)?;
+        self.start_with(ctx, rt, scope, kind, previous, async move {
+            let _slot = slot;
+            // RFD has no separate reason for None. Never call that an import
+            // failure; timeout, worker loss and explicit chooser errors are distinct.
+            Ok(rfd::AsyncFileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                .pick_file().await.map(|file| file.path().to_owned()))
+        })
+    }
+
+    fn start_with(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Handle,
+        scope: PickScope, kind: &'static str, previous: Option<String>,
+        choose: impl std::future::Future<Output = Result<Option<std::path::PathBuf>, ChangeError>> + Send + 'static)
+        -> Result<(), ChangeError> {
+        if scope.2 == 0 || custom_art_kind_id(kind).is_none() { return Err(ChangeError::Unavailable); }
+        if self.pending.is_some() { return Err(ChangeError::Busy); }
+        let opened = std::time::Instant::now();
+        let deadline = opened + PICK_LIMIT;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let wake = ctx.clone();
+        let viewport = ctx.viewport_id();
+        let task = rt.spawn(async move {
+            let reply = if std::time::Instant::now() >= deadline {
+                Err(ChangeError::Unavailable)
+            } else {
+                match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), choose).await {
+                    Ok(Ok(path)) => Ok(path.map(|path| (path, std::time::Instant::now()))),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(ChangeError::Unavailable),
+                }
+            };
+            let _ = tx.send(reply);
+            wake.request_repaint_of(viewport);
+        });
+        self.pending = Some(PendingPick { app: scope.2, kind, previous,
+            gate: PickGate::new(scope, ctx.cumulative_frame_nr(), opened), rx, task });
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    // Poll only; the bound chooser can never submit an import from its task.
+    fn poll_with<T>(&mut self, scope: Option<PickScope>, frame: u64, clock: impl FnOnce() -> std::time::Instant,
+        foreground: bool, current: impl FnOnce(AppId, &'static str, Option<&str>) -> bool,
+        submit: impl FnOnce(AppId, &'static str, std::path::PathBuf) -> Result<T, ChangeError>) -> Option<PickResult<T>> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let p = self.pending.as_mut()?;
+        let reply = p.gate.poll(scope, frame, foreground, || match p.rx.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Closed) => Some(Err(ChangeError::Unavailable)),
+        }, clock);
+        if matches!(reply, GatePoll::Waiting) { return None; }
+        let p = self.pending.take()?;
+        let outcome = match reply {
+            GatePoll::Waiting | GatePoll::Retired => return None,
+            GatePoll::Expired => Err(ChangeError::Unavailable),
+            GatePoll::Failed(error) => Err(error),
+            GatePoll::Cancelled => Ok(None),
+            GatePoll::Selected(path) if current(p.app, p.kind, p.previous.as_deref()) =>
+                submit(p.app, p.kind, path).map(Some),
+            GatePoll::Selected(_) => Err(ChangeError::Superseded),
+        };
+        Some((p.kind, outcome))
+    }
+
+    pub(crate) fn poll(&mut self, ctx: &egui::Context, scope: Option<PickScope>, foreground: bool,
+        may_change: impl FnOnce(&str) -> bool) -> Option<PickResult<ChangeReceipt>> {
+        let result = self.poll_with(scope, ctx.cumulative_frame_nr(), std::time::Instant::now,
+            foreground, |app, kind, previous| may_change(kind) && custom_art(app, kind).as_deref() == previous,
+            |app, kind, path| crate::local_art::change(ctx, app, kind, move || install_custom_art(&path, app, kind)));
+        if let Some(p) = self.pending.as_ref() {
+            ctx.request_repaint_after((p.gate.opened + PICK_LIMIT).saturating_duration_since(std::time::Instant::now()));
+        }
+        result
+    }
 }
 
 pub(crate) fn clear_custom_art(
@@ -462,6 +657,8 @@ impl Library {
                                         let _ = p.notes.flush_save(&store);
                                     }
                                     p.browser = Default::default();
+                                    p.art_picker = Default::default();
+                                    p.art_visit = None;
                                 }
                                 p.tab = tab;
                             }
@@ -486,7 +683,7 @@ impl Library {
                         PropTab::Workshop => self.tab_workshop(ui, t, ctx, app_id, installed.as_ref()),
                         PropTab::Notes => self.tab_notes(ui, t, ctx, app_id),
                         PropTab::Privacy => self.tab_privacy(ui, t, app_id),
-                        PropTab::Customization => self.tab_custom(ui, t, app_id),
+                        PropTab::Customization => self.tab_custom(ui, t, app_id, ctx.state.steam_id, ctx.state.launch_epoch),
                     }
                 });
             });
@@ -1668,7 +1865,28 @@ impl Library {
         });
     }
 
-    fn tab_custom(&mut self, ui: &mut Ui, t: &Theme, app: AppId) {
+    fn tab_custom(&mut self, ui: &mut Ui, t: &Theme, app: AppId, owner: model::SteamId, epoch: u64) {
+        use crate::local_art::{ChangeFeedback, ChangeOperation, ChangeStatus};
+        let Some(props) = self.props.as_mut() else { return };
+        let visit = *props.art_visit.get_or_insert_with(|| ui.ctx().cumulative_pass_nr());
+        let scope = (owner, epoch, app, visit, 0);
+        let live = (props.app == app && props.storage_dialog.is_none() && ui.is_enabled() && ui.is_visible()).then_some(scope);
+        let focused = live.is_some() && !ui.ctx().will_discard()
+            && ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true));
+        let mut feedback = ChangeFeedback::begin(ui.ctx(), live);
+        let pending = |v: &ChangeFeedback, k: &str| v.status(k).is_some_and(|(_, s)| s == ChangeStatus::Pending);
+        let picker = &mut props.art_picker;
+        if let Some((kind, outcome)) = picker.poll(ui.ctx(), live, focused,
+            |kind| feedback.as_ref().is_some_and(|v| !pending(v, kind)))
+            && let Some(view) = feedback.as_mut()
+        {
+            match outcome {
+                Ok(Some(receipt)) => view.record(kind, ChangeOperation::Import, Ok(receipt)),
+                Err(error) => view.record(kind, ChangeOperation::Import, Err(error)),
+                Ok(None) => {}
+            }
+        }
+        let rt = self.rt.as_ref();
         for (kind, title, body, size) in [
             ("capsule", t!("Capsule"), t!("Shown in the library grid and collections. Best at 600 × 900."), vec2(100.0, 150.0)),
             ("hero", t!("Background"), t!("Shown at the top of the game's page. Best at 3840 × 1240."), vec2(220.0, 71.0)),
@@ -1690,12 +1908,27 @@ impl Library {
                         ui.label(w::text_semibold(title, 15.0, t.text));
                         ui.add(egui::Label::new(w::text(body, 12.5, t.text_dim)).wrap());
                         ui.horizontal(|ui| {
-                            if w::button(ui, t, Some(icons::IMAGE), t!("Change"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                let _ = choose_custom_art(ui.ctx(), app, kind);
+                            let custom = custom_art(app, kind);
+                            let status = feedback.as_ref().and_then(|v| v.status(kind));
+                            let ready = focused && picker.kind().is_none()
+                                && !matches!(status, Some((_, ChangeStatus::Pending)));
+                            if ui.add_enabled_ui(ready && rt.is_some(), |ui| w::button(ui, t,
+                                Some(icons::IMAGE), t!("Change"), w::Kind::Secondary, w::Size::Sm)).inner.clicked()
+                                && let (Some(rt), Some(v)) = (rt, feedback.as_mut())
+                                && let Err(error) = picker.start(ui.ctx(), rt, scope, kind, custom.clone())
+                            {
+                                v.record(kind, ChangeOperation::Import, Err(error));
                             }
-                            let has_custom = custom_art(app, kind).is_some();
-                            if ui.add_enabled_ui(has_custom, |ui| w::button(ui, t, None, t!("Reset"), w::Kind::Ghost, w::Size::Sm)).inner.clicked() {
-                                let _ = clear_custom_art(ui.ctx(), app, kind);
+                            if ui.add_enabled_ui(ready && custom.is_some() && picker.kind().is_none(),
+                                |ui| w::button(ui, t, None, t!("Reset"), w::Kind::Ghost, w::Size::Sm)).inner.clicked()
+                                && let Some(v) = feedback.as_mut()
+                            {
+                                v.record(kind, ChangeOperation::Reset, clear_custom_art(ui.ctx(), app, kind));
+                            }
+                            if picker.kind() == Some(kind) {
+                                ui.label(w::text(t!("Waiting for file selection"), 12.5, t.text_dim));
+                            } else if matches!(status, Some((_, ChangeStatus::Failed(_)))) {
+                                ui.label(w::text(t!("Artwork change failed. Try again."), 12.5, t.away));
                             }
                         });
                     });
@@ -1703,6 +1936,7 @@ impl Library {
             });
             ui.add_space(8.0);
         }
+        if let Some(view) = feedback { view.save(ui.ctx()); }
     }
 }
 
@@ -1976,6 +2210,131 @@ fn stage_custom_art(
             remove_custom_art_variant(&dir.join(format!("{kind}.{ext}"))).confirmed_absent();
     }
     Ok(alternates_removed)
+}
+
+#[cfg(test)]
+mod m29g_art_picker_tests {
+    use super::{ArtworkPicker, ChangeError, PICK_FRESH, PICK_LIMIT, PickScope};
+    use std::{path::PathBuf, time::Instant};
+    use tokio::{runtime::{Builder, Runtime}, sync::oneshot};
+
+    const SCOPE: PickScope = (7, 11, 42, 13, 17);
+    type Release = oneshot::Sender<Result<Option<PathBuf>, ChangeError>>;
+
+    fn setup() -> (Runtime, egui::Context, ArtworkPicker, Release) {
+        let rt = Builder::new_current_thread().enable_time().build().unwrap();
+        let ctx = egui::Context::default();
+        let mut picker = ArtworkPicker::default();
+        let (release, rx) = oneshot::channel();
+        picker.start_with(&ctx, rt.handle(), SCOPE, "hero", Some("old-source".into()),
+            async { rx.await.map_err(|_| ChangeError::Unavailable)? }).unwrap();
+        (rt, ctx, picker, release)
+    }
+
+    fn settle(rt: &Runtime, p: &mut ArtworkPicker) {
+        rt.block_on(&mut p.pending.as_mut().unwrap().task).unwrap();
+    }
+
+    fn no_import(_: u32, _: &'static str, _: PathBuf) -> Result<(), ChangeError> {
+        panic!("must not enter the image importer")
+    }
+
+    #[test]
+    fn delayed_selection_keeps_egui_ticking_and_submits_original_variant_once() {
+        let (rt, ctx, mut p, release) = setup();
+        let mut frames = vec![];
+        for _ in 0..4 {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                frames.push(frame);
+                assert!(p.poll_with(Some(SCOPE), frame, Instant::now, true,
+                    |_, _, _| true, no_import).is_none());
+                ui.label("ordinary property frame");
+            });
+        }
+        assert!(frames.last() > frames.first());
+        assert_eq!(p.start_with(&ctx, rt.handle(), SCOPE, "logo", None,
+            async { panic!("duplicate picker polled") }), Err(ChangeError::Busy));
+        // A fake chooser returns only an opaque synthetic path. No OS portal,
+        // image file, account or production write is ever used by these tests.
+        release.send(Ok(Some("synthetic-image".into()))).unwrap();
+        settle(&rt, &mut p);
+        let frame = ctx.cumulative_frame_nr();
+        assert!(p.poll_with(Some(SCOPE), frame, Instant::now, false,
+            |_, _, _| true, no_import).is_none());
+        let selected = p.poll_with(Some(SCOPE), frame, Instant::now, true,
+            |app, kind, previous| app == 42 && kind == "hero" && previous == Some("old-source"),
+            |app, kind, path| {
+                assert_eq!((app, kind, path), (42, "hero", PathBuf::from("synthetic-image")));
+                Ok(23)
+            });
+        assert_eq!(selected, Some(("hero", Ok(Some(23)))));
+        assert_eq!(p.kind(), None);
+        assert!(p.poll_with(Some(SCOPE), frame, Instant::now, true,
+            |_, _, _| true, no_import).is_none());
+    }
+
+    #[test]
+    fn dialog_cancel_explicit_failure_and_worker_loss_have_no_import() {
+        for (reply, expected) in [(Ok(None), Ok(None)), (Err(ChangeError::Unavailable), Err(ChangeError::Unavailable))] {
+            let (rt, ctx, mut p, release) = setup();
+            release.send(reply).unwrap();
+            settle(&rt, &mut p);
+            assert_eq!(p.poll_with(Some(SCOPE), ctx.cumulative_frame_nr(), Instant::now, true,
+                |_, _, _| true, no_import), Some(("hero", expected)));
+            assert!(p.pending.is_none());
+        }
+        let (rt, ctx, mut p, _release) = setup();
+        p.pending.as_ref().unwrap().task.abort();
+        assert!(rt.block_on(&mut p.pending.as_mut().unwrap().task).unwrap_err().is_cancelled());
+        assert_eq!(p.poll_with(Some(SCOPE), ctx.cumulative_frame_nr(), Instant::now, true,
+            |_, _, _| true, no_import), Some(("hero", Err(ChangeError::Unavailable))));
+    }
+
+    #[test]
+    fn buffered_result_cannot_cross_owner_login_app_visit_focus_or_missing_frame() {
+        for (scope, skip) in [
+            (Some((8,11,42,13,17)), 0), (Some((7,12,42,13,17)), 0),
+            (Some((7,11,43,13,17)), 0), (Some((7,11,42,14,17)), 0),
+            (Some((7,11,42,13,18)), 0), (None, 0), (Some(SCOPE), 2),
+        ] {
+            let (rt, ctx, mut p, release) = setup();
+            release.send(Ok(Some("old-visit".into()))).unwrap();
+            settle(&rt, &mut p);
+            assert!(p.poll_with(scope, ctx.cumulative_frame_nr() + skip, Instant::now, true,
+                |_, _, _| true, no_import).is_none());
+            assert_eq!(p.kind(), None);
+        }
+        let (rt, ctx, mut p, mut release) = setup();
+        assert!(p.poll_with(None, ctx.cumulative_frame_nr(), Instant::now, false,
+            |_, _, _| true, no_import).is_none());
+        // Abort runs even if the old native chooser would otherwise return later.
+        rt.block_on(release.closed());
+        assert!(release.send(Ok(Some("late-visit".into()))).is_err());
+    }
+
+    #[test]
+    fn absolute_expiry_stale_delivery_and_changed_source_never_submit() {
+        for mode in 0..4 {
+            let (rt, ctx, mut p, release) = setup();
+            let opened = p.pending.as_ref().unwrap().gate.opened;
+            let at = if mode == 0 {
+                opened + PICK_LIMIT // even when the chooser has not replied
+            } else {
+                release.send(Ok(Some("fake".into()))).unwrap();
+                settle(&rt, &mut p);
+                match mode {
+                    1 => opened + PICK_LIMIT, // already buffered at expiry
+                    2 => Instant::now() + PICK_FRESH + std::time::Duration::from_millis(1),
+                    _ => Instant::now(), // selected row no longer represents this source
+                }
+            };
+            let expected = if mode == 3 { ChangeError::Superseded } else { ChangeError::Unavailable };
+            assert_eq!(p.poll_with(Some(SCOPE), ctx.cumulative_frame_nr(), || at, true,
+                |_, _, _| mode != 3, no_import), Some(("hero", Err(expected))));
+            assert_eq!(p.kind(), None);
+        }
+    }
 }
 
 #[cfg(test)]
