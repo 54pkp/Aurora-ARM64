@@ -53,6 +53,13 @@ fn show_empty_rows(loading: bool, failed: bool) -> bool {
     !loading && !failed
 }
 
+// Use the same visual position, or the last row when the list shrank.
+// None leaves the row area; the caller offers the existing Refresh control.
+fn fallback_row_visit(order: &[u64], old_index: usize) -> Option<u64> {
+    let last_index = order.len().checked_sub(1)?;
+    order.get(old_index.min(last_index)).copied()
+}
+
 fn paint_server_cell(ui: &Ui, cell: egui::Rect, text: &str, font: egui::FontId, color: egui::Color32) {
     let width = cell.width() - 16.0;
     let clip = cell.intersect(ui.clip_rect());
@@ -89,6 +96,10 @@ pub struct Servers {
     sort: SortCol,
     sort_asc: bool,
     selected: Option<(ServerRowKey, u64)>,
+    selection_returns: Vec<(ServerTab, Option<AppId>, ServerRowKey)>,
+    restore_selection: bool,
+    visible_row_order: Vec<u64>,
+    focus_after_unfavorite: Option<u64>,
     row_visits: HashMap<ServerRowKey, u64>,
     next_row_visit: u64,
     reset_rows: bool,
@@ -134,6 +145,10 @@ impl Default for Servers {
             sort: SortCol::Players,
             sort_asc: false,
             selected: None,
+            selection_returns: Vec::new(),
+            restore_selection: false,
+            visible_row_order: Vec::new(),
+            focus_after_unfavorite: None,
             row_visits: HashMap::new(),
             next_row_visit: 0,
             reset_rows: false,
@@ -232,13 +247,66 @@ impl Servers {
 
     fn set_tab(&mut self, tab: ServerTab) {
         if self.tab != tab {
+            self.park_selection();
             self.tab = tab;
             self.retire_tab_rows();
+            self.restore_selection = true;
         }
+    }
+
+    fn set_game_filter(&mut self, app: Option<AppId>) -> bool {
+        if self.filter_app == app {
+            return false;
+        }
+        self.park_selection();
+        self.filter_app = app;
+        self.retire_tab_rows();
+        self.restore_selection = true;
+        // The Internet cache and pending reply belong to the old game query.
+        // Keep same-game refresh behavior, but never show that cache on a game switch.
+        self.internet_req = None;
+        self.internet.clear();
+        self.internet_err = None;
+        self.internet_loading = false;
+        true
+    }
+
+    fn park_selection(&mut self) {
+        let Some((key, _)) = &self.selected else { return };
+        self.selection_returns.retain(|(tab, app, _)| (*tab, *app) != (self.tab, self.filter_app));
+        if self.selection_returns.len() >= 32 {
+            self.selection_returns.remove(0);
+        }
+        self.selection_returns.push((self.tab, self.filter_app, key.clone()));
+    }
+
+    // A return restores only an exact row key, using the new visit ID. It
+    // never restores the old focus, click, details, or permission to act.
+    fn restore_parked_selection(&mut self, wait_for_snapshot: bool) -> Option<u64> {
+        if !self.restore_selection {
+            return None;
+        }
+        let parked = self.selection_returns.iter().position(|(tab, app, _)| (*tab, *app) == (self.tab, self.filter_app));
+        let Some(index) = parked else {
+            self.restore_selection = false;
+            return None;
+        };
+        let visit = self.row_visits.get(&self.selection_returns[index].2).copied();
+        if visit.is_none() && wait_for_snapshot {
+            return None;
+        }
+        self.restore_selection = false;
+        let (_, _, key) = self.selection_returns.remove(index);
+        if let Some(visit) = visit {
+            self.selected = Some((key, visit));
+        }
+        visit
     }
 
     fn retire_tab_rows(&mut self) {
         self.reset_rows = true;
+        self.restore_selection = false;
+        self.focus_after_unfavorite = None;
         self.selected = None;
         self.last_primary_row = None;
         self.inspect_banner = false;
@@ -290,6 +358,20 @@ impl Servers {
         }
         *pending = None;
         true
+    }
+
+    fn apply_internet_reply(&mut self, request_id: u64, result: &Result<Vec<GameServerEntry>, String>) {
+        if !Self::take_list_reply(&mut self.internet_req, request_id) {
+            return;
+        }
+        self.internet_loading = false;
+        match result {
+            Ok(list) => {
+                self.internet.clone_from(list);
+                self.internet_err = None;
+            }
+            Err(error) => self.internet_err = Some(error.clone()),
+        }
     }
 
     fn ensure_lists(&mut self, ctx: &Ctx) -> &ServerBrowserLists {
@@ -507,12 +589,14 @@ impl Servers {
             .is_some_and(|(_, _, l)| l.favorites.iter().any(|s| s.addr == addr))
     }
 
-    fn toggle_favorite(&mut self, ctx: &Ctx, entry: &GameServerEntry) {
+    // Return true only if the existing local favorite was removed.
+    fn toggle_favorite(&mut self, ctx: &Ctx, entry: &GameServerEntry) -> bool {
         let root = Self::steam_root(ctx);
         let acct = Self::account_id(ctx);
         if self.is_favorite(&entry.addr) {
             if let Ok(lists) = local::servers::remove_favorite(&root, acct, &entry.addr) {
                 self.local_lists = Some((root, acct, lists));
+                return true;
             }
         } else {
             let now = std::time::SystemTime::now()
@@ -530,6 +614,7 @@ impl Servers {
                 self.local_lists = Some((root, acct, lists));
             }
         }
+        false
     }
 
     fn resolve_app_id(&self, ctx: &Ctx, entry: &GameServerEntry) -> Option<AppId> {
@@ -610,8 +695,7 @@ impl Extension for Servers {
                 return;
             }
             if let Ok(id) = arg.parse::<AppId>() {
-                self.retire_tab_rows();
-                self.filter_app = Some(id);
+                self.set_game_filter(Some(id));
                 self.initialized = false;
             }
         }
@@ -629,21 +713,7 @@ impl Extension for Servers {
             return;
         }
         match event {
-            Event::GameServerList { request_id, result } => {
-                if !Self::take_list_reply(&mut self.internet_req, *request_id) {
-                    return;
-                }
-                self.internet_loading = false;
-                match result {
-                    Ok(list) => {
-                        self.internet = list.clone();
-                        self.internet_err = None;
-                    }
-                    Err(e) => {
-                        self.internet_err = Some(e.clone());
-                    }
-                }
-            }
+            Event::GameServerList { request_id, result } => self.apply_internet_reply(*request_id, result),
             Event::LanServerList { request_id, servers } => {
                 if !Self::take_list_reply(&mut self.lan_req, *request_id) {
                     return;
@@ -692,7 +762,7 @@ impl Servers {
         egui::Frame::new()
             .inner_margin(Margin::same(22))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                let refresh_id = ui.horizontal_wrapped(|ui| {
                     ui.label(w::text_bold(format!("{}  {}", icons::GLOBE, t!("Game Servers")), 20.0, t.text));
                     ui.horizontal_wrapped(|ui| {
                         if w::button(ui, &t, Some(icons::PLUS), t!("Add Server…"), w::Kind::Secondary, w::Size::Sm).clicked() {
@@ -700,11 +770,13 @@ impl Servers {
                             self.add_dialog = Some((String::new(), default_app));
                             self.add_error = None;
                         }
-                        if w::button(ui, &t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Primary, w::Size::Sm).clicked() {
+                        let refresh = w::button(ui, &t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Primary, w::Size::Sm);
+                        if refresh.clicked() {
                             refresh_now = true;
                         }
-                    });
-                });
+                        refresh.id
+                    }).inner
+                }).inner;
                 ui.add_space(10.0);
 
                 if let Some((addr, pw)) = self.connect_banner.clone() {
@@ -774,20 +846,18 @@ impl Servers {
                         .selected_text(w::text(selected_label, 13.0, t.text))
                         .width(200.0)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_label(self.filter_app.is_none(), t!("All games")).clicked() {
-                                self.filter_app = None;
-                                if self.tab == ServerTab::Internet {
-                                    refresh_now = true;
-                                }
+                            if ui.selectable_label(self.filter_app.is_none(), t!("All games")).clicked()
+                                && self.set_game_filter(None) && self.tab == ServerTab::Internet
+                            {
+                                refresh_now = true;
                             }
                             let mut installed = ctx.local.games.clone();
                             installed.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name));
                             for g in installed {
-                                if ui.selectable_label(self.filter_app == Some(g.app_id), &g.name).clicked() {
-                                    self.filter_app = Some(g.app_id);
-                                    if self.tab == ServerTab::Internet {
-                                        refresh_now = true;
-                                    }
+                                if ui.selectable_label(self.filter_app == Some(g.app_id), &g.name).clicked()
+                                    && self.set_game_filter(Some(g.app_id)) && self.tab == ServerTab::Internet
+                                {
+                                    refresh_now = true;
                                 }
                             }
                         });
@@ -801,6 +871,9 @@ impl Servers {
                 });
                 ui.add_space(8.0);
 
+                if refresh_now {
+                    self.refresh_tab(ctx);
+                }
                 let loading = (self.tab == ServerTab::Internet && self.internet_loading)
                     || (self.tab == ServerTab::Lan && self.lan_loading);
                 if loading {
@@ -818,9 +891,21 @@ impl Servers {
                 }
 
                 let rows = self.current_rows(ctx);
-                for visit in self.reconcile_rows(&rows) {
+                let focused = ui.memory(|memory| memory.focused());
+                let unfavorited = self.focus_after_unfavorite.take();
+                let retired = self.reconcile_rows(&rows);
+                let prior_focus_index = self.visible_row_order.iter().position(|visit| {
+                    retired.contains(visit) && (focused == Some(row_scope.with(visit)) || unfavorited == Some(*visit))
+                });
+                for visit in retired {
                     ui.memory_mut(|memory| memory.surrender_focus(row_scope.with(visit)));
                 }
+                self.visible_row_order = rows.iter().map(|(key, _)| self.row_visits[key]).collect();
+                let failed = self.tab == ServerTab::Internet && self.internet_err.is_some();
+                let restored_visit = self.restore_parked_selection(loading || failed);
+                let navigation_visit = prior_focus_index.and_then(|index| {
+                    restored_visit.or_else(|| fallback_row_visit(&self.visible_row_order, index))
+                });
                 let avail_h = ui.available_height();
                 let inspector_h = if self.selected.is_some() || self.inspect_banner { 200.0 } else { 0.0 };
                 let table_h = (avail_h - inspector_h - 12.0).max(160.0);
@@ -866,7 +951,7 @@ impl Servers {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if rows.is_empty() {
-                            if show_empty_rows(loading, self.tab == ServerTab::Internet && self.internet_err.is_some()) {
+                            if show_empty_rows(loading, failed) {
                                 w::empty(ui, &t, icons::GLOBE, t!("No servers found"), t!("Try refreshing or clearing filters."));
                             }
                             return;
@@ -876,6 +961,9 @@ impl Servers {
                             let sel = self.selected.as_ref().is_some_and(|(selected, id)| selected == key && *id == visit);
                             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
                             let resp = ui.interact(rect, row_scope.with(visit), Sense::click());
+                            if restored_visit == Some(visit) || navigation_visit == Some(visit) {
+                                resp.scroll_to_me(None);
+                            }
                             if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
                                 continue;
                             }
@@ -910,6 +998,8 @@ impl Servers {
 
                             if resp.clicked() {
                                 self.selected = Some((key.clone(), visit));
+                                self.restore_selection = false;
+                                self.selection_returns.retain(|(tab, app, _)| (*tab, *app) != (self.tab, self.filter_app));
                                 self.inspect_banner = false;
                                 query_details = Some((entry.addr.clone(), Some(visit)));
                             }
@@ -943,6 +1033,13 @@ impl Servers {
                             });
                         }
                     });
+
+                // Move navigation only, after the row widgets handled this frame.
+                // The nearby row is not selected and does not inherit any action.
+                if prior_focus_index.is_some() {
+                    let target = navigation_visit.map_or(refresh_id, |visit| row_scope.with(visit));
+                    ui.memory_mut(|memory| memory.request_focus(target));
+                }
 
                 // A deep-link banner is independent of ordinary list rows.
                 // A retired row must not fall through to an address-only inspector.
@@ -1096,9 +1193,6 @@ impl Servers {
             }
         }
 
-        if refresh_now {
-            self.refresh_tab(ctx);
-        }
         if ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Primary)) {
             self.last_primary_row = clicked_row.filter(|visit| self.row_visit_is_live(Some(*visit)));
         }
@@ -1106,8 +1200,10 @@ impl Servers {
             self.begin_details(&addr, visit);
             ctx.send(Command::QueryServerDetails { addr });
         }
-        if let Some((entry, _)) = fav_toggle_entry.filter(|(_, visit)| self.row_visit_is_live(*visit)) {
-            self.toggle_favorite(ctx, &entry);
+        if let Some((entry, visit)) = fav_toggle_entry.filter(|(_, visit)| self.row_visit_is_live(*visit)) {
+            if self.toggle_favorite(ctx, &entry) && self.tab == ServerTab::Favorites {
+                self.focus_after_unfavorite = visit;
+            }
         }
         if let Some((entry, pw, _)) = connect_to_entry.filter(|(_, _, visit)| self.row_visit_is_live(*visit)) {
             self.connect_server(ctx, &entry, pw.as_deref());
@@ -1211,6 +1307,113 @@ mod tests {
         assert_ne!(page.row_visits[&key], favorite_visit);
         page.reconcile_rows(&[]);
         assert!(page.selected.is_none() && page.inspect_banner && page.connect_banner.is_some());
+    }
+
+    #[test]
+    fn server_returns_to_exact_favorite_by_game_without_reusing_old_action() {
+        let mut page = Servers::default();
+        page.set_tab(ServerTab::Favorites);
+        assert!(page.set_game_filter(Some(42)));
+        let favorite = GameServerEntry { name: "Same name".into(), ..row(42, 27016, 2) };
+        let lookalike = GameServerEntry { name: favorite.name.clone(), ..row(42, 27017, 3) };
+        let key = ServerRowKey::from(&favorite);
+        let first = page.sort_rows(vec![favorite.clone(), lookalike.clone()]);
+        page.reconcile_rows(&first);
+        assert_eq!(page.restore_parked_selection(false), None);
+        let old_visit = page.row_visits[&key];
+        page.selected = Some((key.clone(), old_visit));
+        page.last_primary_row = Some(old_visit);
+        page.begin_details(&favorite.addr, Some(old_visit));
+
+        page.set_tab(ServerTab::History);
+        page.reconcile_rows(&first);
+        assert_eq!(page.restore_parked_selection(false), None, "the same key in History is not an inherited selection");
+        assert!(!page.row_visit_is_live(Some(old_visit)));
+        page.set_tab(ServerTab::Favorites);
+        assert!(page.set_game_filter(Some(43)));
+        let other_game = GameServerEntry { app_id: 43, ..favorite.clone() };
+        let other = page.sort_rows(vec![other_game]);
+        page.reconcile_rows(&other);
+        assert_eq!(page.restore_parked_selection(false), None, "the same name and endpoint under another game do not match");
+
+        assert!(page.set_game_filter(Some(42)));
+        let refreshed = GameServerEntry { players: 7, ..favorite };
+        let return_rows = page.sort_rows(vec![lookalike, refreshed]);
+        assert_eq!(return_rows[0].0, key, "the refreshed rank changed");
+        page.reconcile_rows(&return_rows);
+        let restored = page.restore_parked_selection(false).expect("exact favorite restores");
+        assert_eq!(page.selected, Some((key, restored)));
+        assert_ne!(restored, old_visit);
+        assert!(page.last_primary_row.is_none() && page.details.is_none());
+        assert!(!page.set_game_filter(Some(42)), "re-selecting the current filter does not retire the row");
+        assert!(page.row_visit_is_live(Some(restored)));
+    }
+
+    #[test]
+    fn server_timeout_retry_cannot_revive_old_game_and_only_restores_exact_result() {
+        let mut page = Servers::default();
+        assert!(page.set_game_filter(Some(42)));
+        let old = row(42, 27016, 4);
+        let old_key = ServerRowKey::from(&old);
+        page.internet = vec![old.clone()];
+        page.internet_req = Some(1);
+        page.internet_loading = true;
+        let first = page.sort_rows(page.internet.clone());
+        page.reconcile_rows(&first);
+        page.restore_parked_selection(false);
+        let old_visit = page.row_visits[&old_key];
+        page.selected = Some((old_key.clone(), old_visit));
+
+        page.set_game_filter(Some(43));
+        page.apply_internet_reply(1, &Ok(vec![old.clone()]));
+        assert!(page.internet.is_empty() && page.internet_req.is_none());
+        page.reconcile_rows(&[]);
+        page.restore_parked_selection(false);
+        page.set_game_filter(Some(42));
+        page.internet_req = Some(2);
+        page.internet_loading = true;
+        page.apply_internet_reply(2, &Err("synthetic timeout".into()));
+        assert!(!page.internet_loading && page.internet_err.is_some());
+        page.reconcile_rows(&[]);
+        assert_eq!(page.restore_parked_selection(true), None, "timeouts must not discard a parked selection");
+
+        page.internet_req = Some(3);
+        page.internet_loading = true;
+        page.apply_internet_reply(2, &Ok(vec![row(42, 27017, 99)]));
+        assert!(page.internet.is_empty() && page.internet_loading, "a stale result cannot fill the next request");
+        page.apply_internet_reply(3, &Ok(vec![old, row(42, 27017, 99)]));
+        assert!(!page.internet_loading && page.internet_err.is_none());
+        let retry = page.sort_rows(page.internet.clone());
+        page.reconcile_rows(&retry);
+        let new_visit = page.restore_parked_selection(false).expect("exact row is available after retry");
+        assert_eq!(page.selected, Some((old_key, new_visit)));
+        assert_ne!(new_visit, old_visit);
+    }
+
+    #[test]
+    fn server_missing_favorite_uses_navigation_position_without_selecting_lookalike() {
+        let mut page = Servers::default();
+        page.set_tab(ServerTab::Favorites);
+        let original = row(42, 27016, 1);
+        let first = page.sort_rows(vec![original.clone()]);
+        page.reconcile_rows(&first);
+        let key = ServerRowKey::from(&original);
+        let old_visit = page.row_visits[&key];
+        page.selected = Some((key, old_visit));
+        page.set_tab(ServerTab::History);
+        page.reconcile_rows(&[]);
+        page.set_tab(ServerTab::Favorites);
+        let replacement = page.sort_rows(vec![row(42, 27017, 1)]);
+        page.reconcile_rows(&replacement);
+        let new_visit = page.row_visits[&replacement[0].0];
+        assert_eq!(page.restore_parked_selection(false), None);
+        assert_eq!(fallback_row_visit(&[new_visit], 4), Some(new_visit));
+        assert_eq!(fallback_row_visit(&[5, 6, 7], 1), Some(6));
+        assert_eq!(fallback_row_visit(&[], 0), None);
+        assert!(page.selected.is_none() && !page.row_visit_is_live(Some(old_visit)));
+        let reappeared = page.sort_rows(vec![original]);
+        page.reconcile_rows(&reappeared);
+        assert_eq!(page.restore_parked_selection(false), None, "a genuinely missing row was forgotten");
     }
 
     #[test]
