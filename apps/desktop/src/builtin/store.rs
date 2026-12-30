@@ -3645,7 +3645,9 @@ impl Store {
                 ui.vertical(|ui| {
                     ui.set_width(right_w);
                     let (r, _) = ui.allocate_exact_size(vec2(right_w, right_w * 215.0 / 460.0), Sense::hover());
-                    w::image_or_skeleton(ui, t, r, &d.header, t.corner_small());
+                    if media_rect_visible(ui, r) {
+                        w::image_or_skeleton(ui, t, r, &d.header, t.corner_small());
+                    }
                     ui.add_space(8.0);
                     ui.add(egui::Label::new(w::text(&d.short_description, 14.0, t.text_dim)).wrap());
                     ui.add_space(10.0);
@@ -3862,64 +3864,85 @@ impl Store {
         // trailers first, then screenshots.
         let n_tr = trailers.len();
         let total = n_tr + d.screenshots.len();
+        let sizing_pass = !ui.is_visible() || ui.ctx().will_discard();
         if total == 0 {
-            self.stop_trailer();
+            if !sizing_pass {
+                self.stop_trailer();
+            }
             let (r, _) = ui.allocate_exact_size(vec2(width, width * 0.5625), Sense::hover());
-            w::image_or_skeleton(ui, t, r, &d.header, t.corner());
+            if !sizing_pass && media_rect_visible(ui, r) {
+                w::image_or_skeleton(ui, t, r, &d.header, t.corner());
+            }
             return;
         }
         self.shot %= total;
         let (main, resp) = ui.allocate_exact_size(vec2(width, width * 0.5625), Sense::click());
-        if self.shot >= n_tr || !online {
-            // Leaving the trailers or going offline stops playback cleanly.
-            self.stop_trailer();
-        }
-        if self.shot < n_tr {
-            let tr = &trailers[self.shot];
-            let source = if online {
-                tr.hls.clone().map(video::Source::Hls).or_else(|| tr.micro_mp4.clone().map(video::Source::Mp4))
-            } else {
-                None
-            };
-            if let Some(src) = source {
-                self.trailer_drawn = true;
-                if self.trailer.as_ref().is_none_or(|(url, _)| url != src.url()) {
-                    // A picked trailer plays right away (muted until the user
-                    // turns sound on once), like Steam; full screen carries over.
-                    let fullscreen = self.trailer.as_ref().is_some_and(|(_, p)| p.fullscreen);
-                    let url = src.url().to_string();
-                    let mut p = video::Player::new(&self.rt, ui.ctx(), src, video::widget::options(ui.ctx()));
-                    p.fullscreen = fullscreen;
-                    self.trailer = Some((url, p));
-                }
-                let (_, p) = self.trailer.as_mut().expect("just set");
-                if video::widget::show(ui, t, main, p, &tr.thumbnail, &tr.name).ended {
-                    // Like Steam: on to the next trailer or screenshot.
-                    self.step_shot(1, total);
-                }
-            } else {
-                w::image_or_skeleton(ui, t, main, &tr.thumbnail, t.corner());
-                ui.painter().text(main.left_bottom() + vec2(16.0, -16.0), Align2::LEFT_BOTTOM, &tr.name, w::font_semibold(15.0), Color32::WHITE);
+        let main_visible = !sizing_pass && media_rect_visible(ui, main);
+        if !sizing_pass {
+            if self.shot >= n_tr || !online {
+                // Leaving the trailers or going offline stops playback cleanly.
+                self.stop_trailer();
             }
-        } else {
-            let s = &d.screenshots[self.shot - n_tr];
-            if !w::paint_cover(ui, main, &s.full, t.corner()) {
-                w::image_or_skeleton(ui, t, main, &s.thumb, t.corner());
-            }
-        }
-        // Previous / next on the sides while the pointer is over it, like Steam.
-        if total > 1 && ui.rect_contains_pointer(main) {
-            for (dir, icon, x) in [(-1i32, icons::CARET_LEFT, main.left() + 30.0), (1, icons::CARET_RIGHT, main.right() - 30.0)] {
-                let r = Rect::from_center_size(pos2(x, main.center().y), vec2(44.0, 64.0));
-                let b = ui.interact(r, ui.scope_id().with(("media-arrow", dir)), Sense::click());
-                ui.painter().rect_filled(r, CornerRadius::same(6), Color32::from_black_alpha(if b.hovered() { 200 } else { 130 }));
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, w::font(24.0), Color32::WHITE);
-                if b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.step_shot(dir, total);
+            if self.shot < n_tr {
+                let tr = &trailers[self.shot];
+                let source = if online {
+                    tr.hls.clone().map(video::Source::Hls).or_else(|| tr.micro_mp4.clone().map(video::Source::Mp4))
+                } else {
+                    None
+                };
+                if let Some(src) = source {
+                    let keep_fullscreen = self.trailer.as_ref().is_some_and(|(_, p)| p.fullscreen);
+                    if main_visible || keep_fullscreen {
+                        if self.trailer.as_ref().is_none_or(|(url, _)| url != src.url()) {
+                            // A picked trailer plays right away (muted until the user
+                            // turns sound on once), like Steam; full screen carries over.
+                            let url = src.url().to_string();
+                            let mut p = video::Player::new(&self.rt, ui.ctx(), src, video::widget::options(ui.ctx()));
+                            p.fullscreen = keep_fullscreen;
+                            self.trailer = Some((url, p));
+                        }
+                        let (_, p) = self.trailer.as_mut().expect("just set");
+                        let ended = video::widget::show(ui, t, main, p, &tr.thumbnail, &tr.name).ended;
+                        let still_owned = main_visible || p.fullscreen;
+                        if ended {
+                            // Like Steam: on to the next trailer or screenshot.
+                            self.step_shot(1, total);
+                        }
+                        if still_owned && (!ended || self.shot < n_tr) {
+                            self.trailer_drawn = true;
+                        } else {
+                            self.stop_trailer();
+                        }
+                    } else {
+                        self.stop_trailer();
+                    }
+                } else {
+                    self.stop_trailer();
+                    if main_visible {
+                        w::image_or_skeleton(ui, t, main, &tr.thumbnail, t.corner());
+                        ui.painter().text(main.left_bottom() + vec2(16.0, -16.0), Align2::LEFT_BOTTOM, &tr.name, w::font_semibold(15.0), Color32::WHITE);
+                    }
+                }
+            } else if main_visible {
+                let s = &d.screenshots[self.shot - n_tr];
+                if !w::paint_cover(ui, main, &s.full, t.corner()) {
+                    w::image_or_skeleton(ui, t, main, &s.thumb, t.corner());
                 }
             }
-        } else if resp.clicked() && self.shot >= n_tr {
-            self.step_shot(1, total);
+            // Previous / next on the sides while the pointer is over it, like Steam.
+            if main_visible && total > 1 && ui.rect_contains_pointer(main) {
+                for (dir, icon, x) in [(-1i32, icons::CARET_LEFT, main.left() + 30.0), (1, icons::CARET_RIGHT, main.right() - 30.0)] {
+                    let r = Rect::from_center_size(pos2(x, main.center().y), vec2(44.0, 64.0));
+                    let b = ui.interact(r, ui.scope_id().with(("media-arrow", dir)), Sense::click());
+                    ui.painter().rect_filled(r, CornerRadius::same(6), Color32::from_black_alpha(if b.hovered() { 200 } else { 130 }));
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, w::font(24.0), Color32::WHITE);
+                    if b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.step_shot(dir, total);
+                    }
+                }
+            } else if main_visible && resp.clicked() && self.shot >= n_tr {
+                self.step_shot(1, total);
+            }
         }
         ui.add_space(8.0);
         self.strip(ui, t, d, trailers, width);
@@ -3936,27 +3959,49 @@ impl Store {
         let n_tr = trailers.len();
         let total = n_tr + d.screenshots.len();
         let arrow_w = 28.0;
-        let center_now = self.shot_centered != Some(self.shot);
+        let sizing_pass = !ui.is_visible() || ui.ctx().will_discard();
+        let shot = self.shot;
+        let center_now = self.shot_centered != Some(shot);
+        let mut centered = false;
         let mut pick = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let arrow = |ui: &mut Ui, icon: &str| -> bool {
-                let (r, b) = ui.allocate_exact_size(vec2(arrow_w, 72.0), Sense::click());
+                let (r, b) = ui.allocate_exact_size(vec2(arrow_w, STRIP_THUMB_H), Sense::click());
+                if sizing_pass || !media_rect_visible(ui, r) {
+                    return false;
+                }
                 let hover = ui.ctx().animate_bool_with_time(b.id, b.hovered(), 0.1);
                 ui.painter().rect_filled(r, t.corner_small(), w::mix(t.raised, t.surface_hover, hover));
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, w::font(18.0), w::mix(t.text_dim, t.text, hover));
                 b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
             };
             if arrow(ui, icons::CARET_LEFT) && total > 0 {
-                pick = Some((self.shot + total - 1) % total);
+                pick = Some((shot + total - 1) % total);
             }
             let inner = (width - 2.0 * (arrow_w + 6.0)).max(100.0);
             ui.allocate_ui(vec2(inner, 80.0), |ui| {
-                egui::ScrollArea::horizontal().id_salt("shots").max_width(inner).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                let strip_clip = Rect::from_min_size(ui.cursor().min, vec2(inner, 80.0)).intersect(ui.clip_rect());
+                let strip_visible = !sizing_pass && ui.is_visible() && strip_clip.is_positive();
+                let target_x = (center_now && strip_visible && total > 0)
+                    .then(|| strip_center_offset(shot, total, inner));
+                let mut scroll = egui::ScrollArea::horizontal()
+                    .id_salt("shots")
+                    .max_width(inner)
+                    .auto_shrink([false, true])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                if let Some(x) = target_x {
+                    scroll = scroll.horizontal_scroll_offset(x);
+                }
+                let out = scroll.show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = STRIP_GAP;
                         for i in 0..total {
-                            let (r, resp) = ui.allocate_exact_size(vec2(128.0, 72.0), Sense::click());
+                            let (_, r) = ui.allocate_space(vec2(STRIP_THUMB_W, STRIP_THUMB_H));
+                            if sizing_pass || !media_rect_visible(ui, r) || !r.intersect(strip_clip).is_positive() {
+                                continue;
+                            }
+                            let resp = ui.interact(r, ui.scope_id().with(("shot-thumb", i)), Sense::click());
                             if i < n_tr {
                                 let tr = &trailers[i];
                                 w::image_or_skeleton(ui, t, r, &tr.thumbnail, t.corner_small());
@@ -3965,11 +4010,8 @@ impl Store {
                             } else {
                                 w::image_or_skeleton(ui, t, r, &d.screenshots[i - n_tr].thumb, t.corner_small());
                             }
-                            if i == self.shot {
+                            if i == shot {
                                 ui.painter().rect_stroke(r, t.corner_small(), Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
-                                if center_now {
-                                    resp.scroll_to_me(Some(Align::Center));
-                                }
                             } else if !resp.hovered() {
                                 ui.painter().rect_filled(r, t.corner_small(), Color32::from_black_alpha(90));
                             }
@@ -3980,18 +4022,52 @@ impl Store {
                         }
                     });
                 });
+                if let Some(x) = target_x {
+                    let actual_max = (out.content_size.x - out.inner_rect.width()).max(0.0);
+                    let expected = x.clamp(0.0, actual_max);
+                    if (out.state.clamped_offset().x - expected).abs() <= 1.0 {
+                        centered = true;
+                    } else {
+                        ui.ctx().request_repaint();
+                    }
+                }
             });
             if arrow(ui, icons::CARET_RIGHT) && total > 0 {
-                pick = Some((self.shot + 1) % total);
+                pick = Some((shot + 1) % total);
             }
         });
-        if center_now {
+        if centered && !sizing_pass {
             self.shot_centered = Some(self.shot);
         }
         if let Some(i) = pick {
             self.shot = i;
+            self.shot_centered = None;
+            ui.ctx().request_repaint();
         }
     }
+}
+
+const STRIP_THUMB_W: f32 = 128.0;
+const STRIP_THUMB_H: f32 = 72.0;
+const STRIP_GAP: f32 = 8.0;
+
+fn media_rect_visible(ui: &Ui, rect: Rect) -> bool {
+    ui.is_visible()
+        && rect.is_positive()
+        && ui.is_rect_visible(rect)
+        && rect.intersect(ui.clip_rect()).is_positive()
+}
+
+fn strip_center_offset(shot: usize, total: usize, viewport_w: f32) -> f32 {
+    if total == 0 || !viewport_w.is_finite() || viewport_w <= 0.0 {
+        return 0.0;
+    }
+    let shot = shot.min(total - 1);
+    let stride = STRIP_THUMB_W + STRIP_GAP;
+    let content_w = total as f32 * STRIP_THUMB_W + total.saturating_sub(1) as f32 * STRIP_GAP;
+    let max_offset = (content_w - viewport_w).max(0.0);
+    let item_center = shot as f32 * stride + STRIP_THUMB_W * 0.5;
+    (item_center - viewport_w * 0.5).clamp(0.0, max_offset)
 }
 
 /// Text that underlines on hover, like Steam's store links.
@@ -6847,6 +6923,365 @@ mod tests {
         assert!(!online_store.bp_discovery_advancing());
         assert_eq!(with_ctx(&online_state, &tx, |ctx| online_store.bp_discovery_poll_advance(ctx, online_card)), None);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn store_gallery_visible_media_lifetime() {
+        use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Stroke, pos2, vec2};
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct MediaLoadWitness {
+            uris: Mutex<Vec<String>>,
+        }
+        impl MediaLoadWitness {
+            fn record(&self, uri: &str) {
+                self.uris.lock().unwrap().push(uri.to_owned());
+            }
+            fn take_bases(&self) -> HashSet<String> {
+                self.uris
+                    .lock()
+                    .unwrap()
+                    .drain(..)
+                    .map(|uri| uri.split('#').next().unwrap_or(&uri).to_owned())
+                    .collect()
+            }
+        }
+        impl egui::load::BytesLoader for MediaLoadWitness {
+            fn id(&self) -> &str {
+                "m29j-store-gallery-visible-media-bytes"
+            }
+            fn load(&self, _: &egui::Context, uri: &str) -> egui::load::BytesLoadResult {
+                self.record(uri);
+                Err(egui::load::LoadError::NotSupported)
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+        impl egui::load::ImageLoader for MediaLoadWitness {
+            fn id(&self) -> &str {
+                "m29j-store-gallery-visible-media-image"
+            }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::load::SizeHint) -> egui::load::ImageLoadResult {
+                self.record(uri);
+                Ok(egui::load::ImagePoll::Pending { size: None })
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+        impl egui::load::TextureLoader for MediaLoadWitness {
+            fn id(&self) -> &str {
+                "m29j-store-gallery-visible-media-texture"
+            }
+            fn load(
+                &self,
+                _: &egui::Context,
+                uri: &str,
+                _: egui::TextureOptions,
+                _: egui::load::SizeHint,
+            ) -> egui::load::TextureLoadResult {
+                self.record(uri);
+                Ok(egui::load::TexturePoll::Pending { size: None })
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+
+        fn find_selected_thumb_in(clip: Rect, shape: &Shape) -> Option<(Rect, Rect)> {
+            match shape {
+                Shape::Rect(rect)
+                    if rect.stroke == Stroke::new(2.0, egui::Color32::WHITE)
+                        && (rect.rect.width() - super::STRIP_THUMB_W).abs() <= 4.0
+                        && (rect.rect.height() - super::STRIP_THUMB_H).abs() <= 4.0 =>
+                {
+                    Some((clip, rect.rect))
+                }
+                Shape::Vec(shapes) => shapes.iter().find_map(|child| find_selected_thumb_in(clip, child)),
+                _ => None,
+            }
+        }
+        fn find_selected_thumb(shapes: &[egui::epaint::ClippedShape]) -> Option<(Rect, Rect)> {
+            shapes
+                .iter()
+                .find_map(|clipped| find_selected_thumb_in(clipped.clip_rect, &clipped.shape))
+        }
+
+        let (_rt, mut store) = offline_store();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let witness = Arc::new(MediaLoadWitness::default());
+        ctx.add_bytes_loader(witness.clone());
+        ctx.add_image_loader(witness.clone());
+        ctx.add_texture_loader(witness.clone());
+
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "alice".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.country = "us".into();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let tr_thumb = |i: usize| format!("https://example.invalid/m29j/tr-{i}.jpg");
+        let shot_thumb = |i: usize| format!("https://example.invalid/m29j/shot-{i}-thumb.jpg");
+        let shot_full = |i: usize| format!("https://example.invalid/m29j/shot-{i}-full.jpg");
+        let header_url = "https://example.invalid/m29j/header.jpg".to_string();
+
+        let trailers = vec![
+            store::browse::Trailer {
+                name: "Trailer 0".into(),
+                thumbnail: tr_thumb(0),
+                hls: Some("https://example.invalid/m29j/tr-0.m3u8".into()),
+                micro_mp4: None,
+            },
+            store::browse::Trailer {
+                name: "Trailer 1".into(),
+                thumbnail: tr_thumb(1),
+                hls: None,
+                micro_mp4: Some("https://example.invalid/m29j/tr-1.mp4".into()),
+            },
+        ];
+        let screenshots: Vec<store::Screenshot> = (0..24)
+            .map(|i| store::Screenshot { thumb: shot_thumb(i), full: shot_full(i) })
+            .collect();
+        let total = trailers.len() + screenshots.len();
+        assert_eq!(total, 26);
+
+        let details = super::Details {
+            app_id: 42,
+            name: "Visible Media Fixture".into(),
+            short_description: "Long description text for narrow vertical scroll. ".repeat(12),
+            about: vec![store::html::Block::Paragraph(vec![(
+                "Extended product description body for vertical scrolling regression. ".repeat(40),
+                false,
+            )])],
+            header: header_url.clone(),
+            is_free: true,
+            screenshots,
+            ..Default::default()
+        };
+        let browse = super::BrowseInfo { app_id: 42, trailers, ..Default::default() };
+        store.set_details_slot(42, Arc::new(Mutex::new(super::Load::Ready(Arc::new(details)))));
+        store.browse.insert(42, Arc::new(Mutex::new(super::Load::Ready(Arc::new(browse)))));
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(460.0, 560.0));
+        let theme = ui::Theme::default();
+        let mut now = 0.0_f64;
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut render = |store: &mut super::Store,
+                          state: &client::State,
+                          scroll_y: Option<f32>,
+                          events: Vec<Event>|
+         -> (HashSet<String>, Option<(Rect, Rect)>) {
+            now += 0.05;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    time: Some(now),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .id_salt("m29j-store-gallery-vscroll")
+                        .auto_shrink([false, false]);
+                    if let Some(y) = scroll_y {
+                        scroll = scroll.vertical_scroll_offset(y);
+                    }
+                    scroll.show(ui, |ui| {
+                        with_ctx(state, &tx, |ext| {
+                            store.app_page(ui, &theme, ext, 42);
+                        });
+                        ui.add_space(1500.0);
+                    });
+                },
+            );
+            let selected = find_selected_thumb(&out.shapes);
+            out.textures_delta.clear();
+            (witness.take_bases(), selected)
+        };
+
+        // 1. Narrow window with 26 media items: initial render loads only visible
+        // strip items and never triggers first-frame requests for offscreen shots.
+        let (seen, selected) = render(&mut store, &state, Some(0.0), vec![]);
+        assert!(store.trailer.is_some() && store.trailer_drawn);
+        assert_eq!(store.shot, 0);
+        assert_eq!(store.shot_centered, Some(0));
+        let (strip_clip, thumb0_rect) = selected.expect("selected item 0 must be painted inside strip");
+        assert!(strip_clip.width() < 360.0);
+        assert!(thumb0_rect.left() >= strip_clip.left() - 4.0 && thumb0_rect.right() <= strip_clip.right() + 4.0);
+        assert!(seen.contains(&tr_thumb(0)));
+        assert!(seen.contains(&tr_thumb(1)));
+        assert!(seen.contains(&shot_thumb(0)));
+        for offscreen in 1..24 {
+            assert!(!seen.contains(&shot_thumb(offscreen)), "offscreen thumb {offscreen} requested on initial frame");
+            assert!(!seen.contains(&shot_full(offscreen)), "offscreen full {offscreen} requested on initial frame");
+        }
+        assert!(!seen.contains(&shot_full(0)));
+        run_tick(&mut store, &state);
+        assert!(store.trailer.is_some(), "visible trailer survives frame tick");
+
+        // 2. Vertical scroll past main media during ordinary playback releases
+        // the trailer immediately and makes no offscreen media image requests.
+        let (scrolled_seen, scrolled_selected) = render(&mut store, &state, Some(800.0), vec![]);
+        assert!(store.trailer.is_none() && !store.trailer_drawn, "ordinary playback must release offscreen");
+        assert!(scrolled_selected.is_none());
+        assert!(scrolled_seen.is_empty(), "scrolled-out gallery and header must not request images: {scrolled_seen:?}");
+        run_tick(&mut store, &state);
+        assert!(store.trailer.is_none());
+
+        // Scrolling back restores ordinary playback.
+        let (_back_seen, _) = render(&mut store, &state, Some(0.0), vec![]);
+        assert!(store.trailer.is_some() && store.trailer_drawn);
+        run_tick(&mut store, &state);
+        assert!(store.trailer.is_some());
+
+        // 3. Explicit fullscreen intent survives vertical scroll out of main
+        // media across frame ticks, then releases when fullscreen exits or goes offline.
+        store.trailer.as_mut().expect("active trailer").1.fullscreen = true;
+        for _ in 0..2 {
+            let (fs_seen, fs_selected) = render(&mut store, &state, Some(800.0), vec![]);
+            assert!(store.trailer.as_ref().is_some_and(|(_, p)| p.fullscreen), "fullscreen trailer must not stop when main scrolls out");
+            assert!(store.trailer_drawn);
+            assert!(fs_selected.is_none());
+            assert!(!fs_seen.contains(&tr_thumb(1)));
+            assert!(!fs_seen.contains(&header_url));
+            for offscreen in 0..24 {
+                assert!(!fs_seen.contains(&shot_thumb(offscreen)));
+                assert!(!fs_seen.contains(&shot_full(offscreen)));
+            }
+            run_tick(&mut store, &state);
+            assert!(store.trailer.as_ref().is_some_and(|(_, p)| p.fullscreen), "fullscreen trailer must survive tick");
+        }
+
+        // Exiting fullscreen via Escape while main is still scrolled out releases playback immediately.
+        let escape = Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = render(&mut store, &state, Some(800.0), vec![escape]);
+        assert!(store.trailer.is_none() && !store.trailer_drawn, "exiting fullscreen offscreen must release playback");
+        run_tick(&mut store, &state);
+        assert!(store.trailer.is_none());
+
+        // Going offline stops even an active fullscreen trailer.
+        let _ = render(&mut store, &state, Some(0.0), vec![]);
+        store.trailer.as_mut().expect("active trailer").1.fullscreen = true;
+        state.apply(&client::Event::Link(client::Link::Offline));
+        let _ = render(&mut store, &state, Some(800.0), vec![]);
+        assert!(store.trailer.is_none() && !store.trailer_drawn);
+        state.apply(&client::Event::Link(client::Link::Online));
+
+        // 4. Forward scroll, backward scroll, jump to last item via left arrow,
+        // and clicking a visible strip item keep selection centered and clipped.
+        let _ = render(&mut store, &state, Some(0.0), vec![]);
+        assert_eq!(store.shot, 0);
+
+        // Step forward to middle screenshot (gallery index 12 -> screenshot 10).
+        store.step_shot(12, total);
+        let (mid_seen, mid_selected) = render(&mut store, &state, Some(0.0), vec![]);
+        assert_eq!(store.shot, 12);
+        assert_eq!(store.shot_centered, Some(12));
+        assert!(store.trailer.is_none());
+        let (mid_clip, mid_rect) = mid_selected.expect("middle item must be visible and selected");
+        assert!((mid_rect.center().x - mid_clip.center().x).abs() <= 4.0, "middle item must center in strip");
+        assert!(mid_seen.contains(&shot_thumb(10)) && mid_seen.contains(&shot_full(10)));
+        assert!(!mid_seen.contains(&tr_thumb(0)) && !mid_seen.contains(&shot_thumb(23)));
+
+        // Step backward to earlier screenshot (gallery index 5 -> screenshot 3).
+        store.step_shot(-7, total);
+        let (back_seen, back_selected) = render(&mut store, &state, Some(0.0), vec![]);
+        assert_eq!(store.shot, 5);
+        assert_eq!(store.shot_centered, Some(5));
+        let (back_clip, back_rect) = back_selected.expect("backward item must be visible and selected");
+        assert!((back_rect.center().x - back_clip.center().x).abs() <= 4.0, "backward item must center in strip");
+        assert!(back_seen.contains(&shot_thumb(3)) && back_seen.contains(&shot_full(3)));
+        assert!(!back_seen.contains(&shot_thumb(10)) && !back_seen.contains(&shot_thumb(23)));
+
+        // Jump to item 0, then click the real left strip arrow to wrap to the last item (index 25).
+        store.shot = 0;
+        let (_, sel0) = render(&mut store, &state, Some(0.0), vec![]);
+        let (_, rect0) = sel0.expect("item 0 visible before wrap");
+        let left_arrow = pos2(rect0.left() - 20.0, rect0.center().y);
+        let _ = render(&mut store, &state, Some(0.0), vec![Event::PointerMoved(left_arrow)]);
+        let _ = render(&mut store, &state, Some(0.0), vec![pointer(left_arrow, true)]);
+        let _ = render(&mut store, &state, Some(0.0), vec![pointer(left_arrow, false)]);
+        assert_eq!(store.shot, total - 1, "left arrow from item 0 wraps to last item");
+        let (last_seen, last_selected) = render(&mut store, &state, Some(0.0), vec![]);
+        assert_eq!(store.shot_centered, Some(total - 1));
+        let (last_clip, last_rect) = last_selected.expect("last item must be visible and selected");
+        assert!(last_rect.left() >= last_clip.left() - 4.0 && last_rect.right() <= last_clip.right() + 4.0);
+        assert!(last_seen.contains(&shot_thumb(23)) && last_seen.contains(&shot_full(23)));
+        assert!(!last_seen.contains(&tr_thumb(0)) && !last_seen.contains(&shot_thumb(10)));
+
+        // Click the visible previous thumbnail (index 24 -> screenshot 22) and verify it selects & centers.
+        let prev_thumb = pos2(last_rect.center().x - (super::STRIP_THUMB_W + super::STRIP_GAP), last_rect.center().y);
+        assert!(last_clip.contains(prev_thumb));
+        let _ = render(&mut store, &state, Some(0.0), vec![Event::PointerMoved(prev_thumb)]);
+        let _ = render(&mut store, &state, Some(0.0), vec![pointer(prev_thumb, true)]);
+        let _ = render(&mut store, &state, Some(0.0), vec![pointer(prev_thumb, false)]);
+        assert_eq!(store.shot, total - 2);
+        let (prev_seen, prev_selected) = render(&mut store, &state, Some(0.0), vec![]);
+        assert_eq!(store.shot_centered, Some(total - 2));
+        let (prev_clip, prev_rect) = prev_selected.expect("clicked thumbnail must be selected and visible");
+        assert!((prev_rect.center().x - prev_clip.center().x).abs() <= 4.0, "clicked item must center in strip");
+        assert!(prev_seen.contains(&shot_thumb(22)) && prev_seen.contains(&shot_full(22)));
+        assert!(!prev_seen.contains(&tr_thumb(0)));
+
+        drop(render);
+
+        // 5. Empty gallery (`total == 0`) skips offscreen header art and loads when visible.
+        let empty_header = "https://example.invalid/m29j/empty-header.jpg".to_string();
+        let empty_details = super::Details {
+            app_id: 43,
+            name: "Empty Media Fixture".into(),
+            header: empty_header.clone(),
+            is_free: true,
+            ..Default::default()
+        };
+        now += 0.05;
+        let mut out = ctx.run_ui(
+            RawInput { screen_rect: Some(screen), focused: true, time: Some(now), ..Default::default() },
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("m29j-empty-vscroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(700.0);
+                        store.media(ui, &theme, &empty_details, &[], 360.0, true);
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!witness.take_bases().contains(&empty_header));
+
+        now += 0.05;
+        let mut out = ctx.run_ui(
+            RawInput { screen_rect: Some(screen), focused: true, time: Some(now), ..Default::default() },
+            |ui| {
+                store.media(ui, &theme, &empty_details, &[], 360.0, true);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(witness.take_bases().contains(&empty_header));
+        store.stop_trailer();
     }
 }
 
