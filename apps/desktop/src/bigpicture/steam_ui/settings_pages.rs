@@ -6765,6 +6765,37 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if section == CLOUD_READOUT && cloud_readout::is_presented_check_key(&key) {
+                            // Independent cloud check/retry: one full semantic
+                            // row, unlimited wrapped feedback, one actual action.
+                            // The small refresh glyph is decoration, never the
+                            // only pointer hit or the controller landing point.
+                            let inset = if steam_skin {
+                                steam_skin_settings::settings_field_inset(width,row_scale)
+                            } else { 24.0*s };
+                            let icon_slot = if steam_skin { 32.0*row_scale } else { 48.0*s };
+                            let room = (width-2.0*inset-icon_slot).max(1.0);
+                            let ink = if steam_skin { steam_skin_settings::COLOR_SETTING_LABEL } else { f.t.text };
+                            let mut galley = layout_wrapped(&q,&label,field_label_font.clone(),ink,room,usize::MAX);
+                            let h = field_height(galley.size().y,0.0,false).max(paint::MIN_HIT_TARGET_PX);
+                            let r = column.next(&mut y,h,row_gap);
+                            let (id,hit,shown) = register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,&label);
+                            let ink = if steam_skin && hit.focused { SpPalette::HIGH_EMPHASIS } else { ink };
+                            if hit.focused {
+                                galley = layout_wrapped(&q,&label,field_label_font.clone(),ink,room,usize::MAX);
+                            }
+                            let p = q.with_clip_rect(shown.intersect(row_clip));
+                            p.text(pos2(shown.left()+inset+icon_slot*0.3,shown.center().y),
+                                Align2::CENTER_CENTER,icon,w::font(20.0*row_scale),ink);
+                            p.galley(pos2(shown.left()+inset+icon_slot,shown.center().y-galley.size().y*0.5),galley,ink);
+                            if let Some(response)=&hit.response {
+                                response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,
+                                    child.is_enabled()&&!skin_overlay,&label));
+                            }
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,r,None,
+                                !skin_overlay&&child.is_enabled()&&!child.ctx().will_discard(),None,act);
+                            continue;
+                        }
                         if steam_skin&&steam_launcher&&section==NOTIFICATIONS&&notification_provider::notification_email::owns(&key) {
                             // Email-only rows: full translated label, one native focus/action and an exact painted witness.
                             let u=control_scale;
@@ -7900,6 +7931,7 @@ mod categories {
             let flags = *f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner());
             let steam_launcher = steam_skin && !bp.in_game();
             let section = if steam_skin { super::steam_section(bp.settings.section, steam_launcher) } else { bp.settings.section };
+            if section != CLOUD_READOUT { cloud_readout::retire_presentation(ctx); }
             match section {
                 DOWNLOADS => downloads::downloads_rows(f, flags, steam_launcher),
                 STORAGE => downloads::storage_rows(bp, f, ctx),
@@ -7907,7 +7939,7 @@ mod categories {
                 FRIENDS_CHAT => account::native_friends_chat_rows(bp,f,ctx,flags,steam_launcher),
                 SETTINGS_HOME => account::home_rows(bp, f, flags),
                 INTERFACE => account::interface_rows(bp, f, ctx, flags, steam_launcher),
-                CLOUD_READOUT => cloud_readout::rows(&f.app.state, f.app.demo, flags.cloud, f.app.prefs.bp_manage_screenshots_after_game),
+                CLOUD_READOUT => cloud_readout::rows(bp, f, ctx, flags.cloud, f.app.prefs.bp_manage_screenshots_after_game),
                 REMOTE_READOUT => gap1a::remote_rows(),
                 FAMILY_READOUT => security::family_readout_rows(bp, f, ctx),
                 STORE_SETTINGS => account::store_rows(bp, f, steam_launcher),

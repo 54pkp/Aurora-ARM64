@@ -331,7 +331,15 @@ fn guest_device_controls(state: &State) -> bool {
         && crate::offline_ui::cloud_view().is_none()
 }
 
-pub(super) fn rows(state: &State, demo: bool, allowed: bool, after_exit: bool) -> Vec<Row> {
+pub(super) fn rows(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context,
+    allowed: bool, after_exit: bool) -> Vec<Row> {
+    let presentation = present_cloud_page(bp, f, ctx);
+    rows_inner(&f.app.state, f.app.demo, allowed, after_exit,
+        presentation.map(|page| (ctx, page, f.now)), Some(&f.app.local))
+}
+
+fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
+    presentation: Option<(&egui::Context, PageWitness, f64)>, local: Option<&local::LocalState>) -> Vec<Row> {
     let overview = (!demo).then(|| current_overview(state)).flatten();
     let bound = overview.as_ref().map(|(visit, _, _)| visit.clone());
     // Keep genuine device preferences in a signed-out visit. Do not paint
@@ -385,14 +393,48 @@ pub(super) fn rows(state: &State, demo: bool, allowed: bool, after_exit: bool) -
     }
     // K's admitted receipts remain the authority for account readouts. E's
     // live busy guard also keeps a check or review from being offered mid-sync.
-    let (pending_count, check_rows) = pending_readout(connection, &receipts.pending, &active, |key, id| {
-        game_action(&visit, id, GameAction::Check(key))
+    let current_attempts = if online {
+        presentation.map(|(ctx, _, now)| attempts_for(ctx, &visit).into_iter()
+            .map(|(id, attempt)| {
+                let installed = local.and_then(|local| crate::offline_ui::cloud_review_install(state, local, id));
+                let progress = match installed {
+                    Some(dir) if dir.as_path() == attempt.source.install_dir() => attempt.progress(state, now),
+                    Some(_) => changed_copy_progress(attempt.sequence, attempt.progress(state, now)),
+                    None => CheckProgress::Review { request: attempt.sequence, label: t!("Not yet verified") },
+                };
+                (id, progress)
+            }).collect::<BTreeMap<_,_>>())
+            .unwrap_or_default()
+    } else { BTreeMap::new() };
+    let current_check = |id| current_attempts.get(&id).copied();
+    let (pending_count, check_rows) = pending_readout_rows(connection, &receipts.pending, &active, |key, id, busy| {
+        let label = t!("Check pending saves: App {id}", id = id);
+        if busy { return info(&label, t!("Syncing…")); }
+        let Some((ctx, page, _)) = presentation else { return info(&label, t!("Not yet verified")); };
+        if local.and_then(|local| crate::offline_ui::cloud_review_install(state, local, id)).is_none() {
+            return info(&label, t!("Cloud action unavailable"));
+        }
+        let progress = current_check(id).unwrap_or(CheckProgress::Idle);
+        if matches!(progress, CheckProgress::Waiting { .. }) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        check_row(key, id, page, progress, |expected| game_action(&visit, id, GameAction::Check(key),
+            Some(CheckClick { page, expected })))
     });
+    // A historical success from this exact app is not the outcome of a new
+    // pending/rejected attempt. Retain other games' independent histories.
+    let current_reason = |id| {
+        if active.contains(&id) { Some(t!("Syncing…")) }
+        else { current_check(id).and_then(CheckProgress::nonterminal_or_failure_label) }
+    };
     if let Some(pending_count) = pending_count { rows.push(pending_count); }
     let wall_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let known_time = |stamp| crate::builtin::library::Library::cloud_time_is_known(stamp, wall_now);
     let last = if let Some(reason) = hold_reason { reason.to_owned() } else { receipts.last.map(|(id, stamp, result)| {
+        if let Some(reason) = current_reason(id) {
+            return format!("{reason} · {}", t!("App {id}", id = id));
+        }
         let outcome = match result {
             CloudRunResult::Checked => t!("Checked; no transfer"),
             CloudRunResult::Transferred => t!("Files transferred"),
@@ -409,7 +451,7 @@ pub(super) fn rows(state: &State, demo: bool, allowed: bool, after_exit: bool) -
     }).unwrap_or_else(|| t!("No result in this session").into()) };
     rows.push(info(t!("Last cloud operation"), last));
     let transferred = if let Some(reason) = hold_reason { reason.to_owned() } else {
-        receipts.last_transfer.map(|(id, stamp)| if !known_time(stamp) { t!("App {id}", id = id) }
+        receipts.last_transfer.filter(|(id, _)| current_reason(*id).is_none()).map(|(id, stamp)| if !known_time(stamp) { t!("App {id}", id = id) }
             else { t!("App {id} · {when}", id = id, when = ui::ago(stamp)) })
             .unwrap_or_else(|| t!("No verified transfer in this session").into())
     };
@@ -439,8 +481,22 @@ pub(super) fn rows(state: &State, demo: bool, allowed: bool, after_exit: bool) -
             })));
     }
     rows.extend(check_rows);
+    // A new pending-queue read can temporarily remove an app from Ready.
+    // Show this attempt's outcome, not a fresh action, until a current key
+    // positively re-admits that app. Never query the installed copy here.
+    let admitted_apps = receipts.pending.ready().map(|(_, apps)| apps);
+    for (&id, &progress) in &current_attempts {
+        if admitted_apps.is_some_and(|apps| apps.contains(&id)) { continue; }
+        if let Some(reason) = current_reason(id) {
+            if matches!(progress, CheckProgress::Waiting { .. })
+                && let Some((ctx, _, _)) = presentation {
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            rows.push(info(&t!("Check pending saves: App {id}", id = id), reason));
+        }
+    }
     let game = |id, action| {
-        game_row(online, active.contains(&id), id, action, || game_action(&visit, id, action))
+        game_row(online, active.contains(&id), id, action, || game_action(&visit, id, action, None))
     };
     for (&id, &turn) in &receipts.conflicts {
         rows.push(match turn {
@@ -457,11 +513,21 @@ pub(super) fn rows(state: &State, demo: bool, allowed: bool, after_exit: bool) -
 
 // Share the account pending projection. Unknown or stale data does not
 // construct a button, and a previously rendered callback must recheck its key.
+#[cfg(test)]
 fn pending_readout(
+    connection: CloudConnection, pending: &CloudPendingReadout,
+    active: &std::collections::BTreeSet<model::AppId>,
+    mut check: impl FnMut(CloudPendingKey, model::AppId) -> Act,
+) -> (Option<Row>, Vec<Row>) {
+    pending_readout_rows(connection, pending, active, |key,id,busy|
+        game_row(connection == CloudConnection::Online, busy, id, GameAction::Check(key), || check(key,id)))
+}
+
+fn pending_readout_rows(
     connection: CloudConnection,
     pending: &CloudPendingReadout,
     active: &std::collections::BTreeSet<model::AppId>,
-    mut check: impl FnMut(CloudPendingKey, model::AppId) -> Act,
+    mut check: impl FnMut(CloudPendingKey, model::AppId, bool) -> Row,
 ) -> (Option<Row>, Vec<Row>) {
     let online = connection == CloudConnection::Online;
     let summary = match connection {
@@ -477,7 +543,7 @@ fn pending_readout(
     let count = summary.map(|text| info(t!("Pending offline saves (games)"), text));
     let games = online.then(|| pending.ready()).flatten().map(|(key, apps)| {
         apps.iter().copied().filter(|id| *id != 0).map(|id| {
-            game_row(online, active.contains(&id), id, GameAction::Check(key), || check(key, id))
+            check(key, id, active.contains(&id))
         }).collect()
     }).unwrap_or_default();
     (count, games)
@@ -493,12 +559,80 @@ fn apply_visible_bool(current: &mut bool, shown: bool) -> bool {
     true
 }
 
-fn cloud_page_current(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context) -> bool {
+fn cloud_page_visible(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context) -> bool {
     bp.active && bp.page() == Page::Settings && bp.settings.section == super::CLOUD_READOUT
         && !f.app.demo && !bp.pin_modal_open()
         && !bp.is_surface_pin_restricted(super::family_pin::RestrictedSurface::Settings)
-        && ctx.current_pass_index() == 0 && !ctx.will_discard()
         && crate::bigpicture::handoff::focused(ctx)
+}
+
+fn cloud_page_current(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context) -> bool {
+    cloud_page_visible(bp, f, ctx) && ctx.current_pass_index() == 0 && !ctx.will_discard()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageWitness {
+    sequence: u64, frame: u64, visit: u64, opened: u64, owner: Owner,
+}
+
+#[derive(Clone, Copy)]
+struct PresentedPage { witness: PageWitness, visible: bool }
+
+fn page_witness_key() -> egui::Id { egui::Id::new("settings-cloud-page-presentation") }
+
+impl PresentedPage {
+    fn observe(old: Option<Self>, frame: u64, visit: u64, opened: u64, owner: Owner) -> Option<Self> {
+        let sequence = match old {
+            Some(old) if old.visible && old.witness.visit == visit && old.witness.opened == opened
+                && old.witness.owner == owner && (old.witness.frame == frame
+                    || old.witness.frame.checked_add(1) == Some(frame)) => old.witness.sequence,
+            Some(old) => old.witness.sequence.checked_add(1)?,
+            None => 1,
+        };
+        Some(Self { witness: PageWitness { sequence, frame, visit, opened, owner }, visible: true })
+    }
+}
+
+pub(in crate::bigpicture) fn retire_presentation(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        let key = page_witness_key();
+        if let Some(mut saved) = data.get_temp::<PresentedPage>(key) {
+            saved.visible = false;
+            data.insert_temp(key, saved);
+        }
+    });
+}
+
+fn check_page_visible(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context) -> bool {
+    cloud_page_visible(bp, f, ctx) && !bp.in_game() && ctx.viewport_id() == egui::ViewportId::ROOT
+        && bp.menu.is_none() && bp.quick_access.is_none() && !f.app.overlay.is_visible()
+        && bp.focus_arbitrator.active_layer() == super::super::focus_arbitrator::ForegroundLayer::LauncherBase
+}
+
+fn present_cloud_page(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context) -> Option<PageWitness> {
+    let owner = Owner::current(&f.app.state);
+    if !check_page_visible(bp, f, ctx) || owner.is_none() {
+        retire_presentation(ctx);
+        return None;
+    }
+    let owner = owner?;
+    ctx.data_mut(|data| {
+        let key = page_witness_key();
+        let next = PresentedPage::observe(data.get_temp(key), ctx.cumulative_frame_nr(),
+            bp.page_focus_epoch, bp.page_since.to_bits(), owner)?;
+        data.insert_temp(key, next);
+        Some(next.witness)
+    })
+}
+
+impl PageWitness {
+    fn current(self, bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context) -> bool {
+        cloud_page_current(bp, f, ctx) && check_page_visible(bp, f, ctx)
+            && self.frame == ctx.cumulative_frame_nr() && self.visit == bp.page_focus_epoch
+            && self.opened == bp.page_since.to_bits() && self.owner.is_current(&f.app.state)
+            && ctx.data(|data| data.get_temp::<PresentedPage>(page_witness_key()))
+                .is_some_and(|now| now.visible && now.witness == self)
+    }
 }
 
 fn local_cloud_control(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context,
@@ -563,13 +697,143 @@ fn game_row(online: bool, busy: bool, id: model::AppId, action: GameAction, make
 struct CheckAttempt {
     visit: Visit,
     source: client::CloudReportSource,
-    request: u64,
+    request: Option<u64>,
+    // UI attempt identity also exists for a local refusal with no actor request.
+    sequence: u64,
     since: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedCheck { New, Retry(u64), Again(u64), Replace(u64) }
+
+#[derive(Clone, Copy)]
+struct CheckClick { page: PageWitness, expected: ExpectedCheck }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckProgress {
+    Idle,
+    Waiting { request: u64, label: &'static str },
+    Retry { request: u64, label: &'static str },
+    Checked { request: u64 },
+    NewCopy { request: u64 },
+    Review { request: u64, label: &'static str },
+}
+impl CheckProgress {
+    fn expected(self) -> Option<ExpectedCheck> {
+        match self {
+            Self::Idle => Some(ExpectedCheck::New),
+            Self::Retry { request, .. } => Some(ExpectedCheck::Retry(request)),
+            Self::Checked { request } => Some(ExpectedCheck::Again(request)),
+            Self::NewCopy { request } => Some(ExpectedCheck::Replace(request)),
+            Self::Waiting { .. } | Self::Review { .. } => None,
+        }
+    }
+    fn nonterminal_or_failure_label(self) -> Option<&'static str> {
+        match self {
+            Self::Waiting { label, .. } | Self::Retry { label, .. } | Self::Review { label, .. } => Some(label),
+            Self::NewCopy { .. } => Some(t!("Not yet verified")),
+            _ => None,
+        }
+    }
+}
+
+fn changed_copy_progress(request: u64, previous: CheckProgress) -> CheckProgress {
+    if matches!(previous, CheckProgress::Waiting { .. }) { previous }
+    else { CheckProgress::NewCopy { request } }
+}
+
+fn check_progress(request: u64, since: f64, now: f64, rejected: bool,
+    report: Option<&model::CloudReport>) -> CheckProgress {
+    if rejected {
+        return CheckProgress::Retry { request, label: t!("Cloud action unavailable") };
+    }
+    let Some(report) = report else {
+        return CheckProgress::Waiting { request, label: waiting_check_label(now, since) };
+    };
+    if !report.errors.is_empty() {
+        CheckProgress::Retry { request, label: t!("Check or sync failed") }
+    } else if report.review_changed {
+        CheckProgress::Review { request, label: t!("Files changed; review again") }
+    } else if !report.conflicts.is_empty() {
+        CheckProgress::Review { request, label: t!("Conflicts found") }
+    } else if report.downloaded != 0 || report.uploaded != 0 {
+        // A read-only check must not claim a transfer or retry a different job.
+        CheckProgress::Review { request, label: t!("Not yet verified") }
+    } else {
+        CheckProgress::Checked { request }
+    }
+}
+
+impl CheckAttempt {
+    fn progress(&self, state: &State, now: f64) -> CheckProgress {
+        let Some(request) = self.request else {
+            return check_progress(self.sequence, self.since, now, true, None);
+        };
+        let report = state.cloud_read_for_request(&self.source, request)
+            .and_then(|read| state.cloud_report_for(&self.source, read));
+        check_progress(self.sequence, self.since, now,
+            state.cloud_check_rejected(&self.source, request), report)
+    }
+}
+
+fn attempt_mark() -> egui::Id { egui::Id::new("settings-cloud-check-attempts") }
+
+fn same_attempt_visit(attempt: &CheckAttempt, visit: &Visit, id: AppId) -> bool {
+    Arc::ptr_eq(&attempt.visit.connection, &visit.connection)
+        && attempt.visit.view.same_login(&visit.view) && attempt.visit.owner == visit.owner
+        && attempt.source.app_id() == id
+}
+
+fn attempts_for(ctx: &egui::Context, visit: &Visit) -> BTreeMap<AppId, CheckAttempt> {
+    ctx.data_mut(|data| {
+        let mut attempts = data.get_temp::<BTreeMap<AppId, CheckAttempt>>(attempt_mark()).unwrap_or_default();
+        attempts.retain(|id, attempt| same_attempt_visit(attempt, visit, *id));
+        data.insert_temp(attempt_mark(), attempts.clone());
+        attempts
+    })
+}
+
+fn record_attempt(ctx: &egui::Context, visit: &Visit, id: AppId, attempt: CheckAttempt) {
+    let mut attempts = attempts_for(ctx, visit);
+    attempts.insert(id, attempt);
+    ctx.data_mut(|data| data.insert_temp(attempt_mark(), attempts));
+}
+
+fn next_check_sequence(ctx: &egui::Context) -> Option<u64> {
+    ctx.data_mut(|data| {
+        let key=egui::Id::new("settings-cloud-check-sequence");
+        let next=data.get_temp::<u64>(key).unwrap_or(0).checked_add(1)?;
+        data.insert_temp(key,next);
+        Some(next)
+    })
+}
+
+pub(in crate::bigpicture) fn is_presented_check_key(key: &str) -> bool {
+    key.starts_with("cloud-presented-check-")
+}
+
+fn check_row(key: CloudPendingKey, id: AppId, page: PageWitness, progress: CheckProgress,
+    make: impl FnOnce(ExpectedCheck) -> Act) -> Row {
+    let label = t!("Check pending saves: App {id}", id = id);
+    let Some(expected) = progress.expected() else {
+        return info(&label, progress.nonterminal_or_failure_label().unwrap_or(t!("Not yet verified")));
+    };
+    let caption = match progress {
+        CheckProgress::Retry { label: reason, .. } => format!("{} · {label} · {reason}", t!("Retry")),
+        CheckProgress::Checked { .. } => format!("{label} · {}", t!("Checked; no transfer")),
+        CheckProgress::NewCopy { .. } => format!("{label} · {}", t!("Not yet verified")),
+        _ => label,
+    };
+    let token = format!("cloud-presented-check-{id}-{}-{}-{}-{}-{}-{expected:?}",
+        key.owner, key.login_epoch, key.connection, key.read, page.sequence);
+    action_row(&token, ui::icons::REFRESH, &caption, make(expected))
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorCheck { Waiting, Rejected, Finished }
 
+#[cfg(test)]
 fn prior_check(rejected: bool, finished: bool) -> PriorCheck {
     if rejected { PriorCheck::Rejected }
     else if finished { PriorCheck::Finished }
@@ -586,43 +850,58 @@ fn waiting_check_label(now: f64, since: f64) -> &'static str {
 }
 
 fn check_exact_copy(visit: &Visit, f: &mut Frame<'_>, ctx: &egui::Context,
-    id: model::AppId, dir: &std::path::Path, key: CloudPendingKey) {
+    id: model::AppId, dir: &std::path::Path, key: CloudPendingKey, shown: CheckClick) {
     if !crate::offline_ui::owns_pending_save(&f.app.state, key, id) { unavailable(f); return; }
+    let previous = attempts_for(ctx, visit).remove(&id);
+    let progress = previous.as_ref().map(|attempt| attempt.progress(&f.app.state, f.now))
+        .unwrap_or(CheckProgress::Idle);
+    let offered = previous.as_ref().filter(|attempt| attempt.source.install_dir() != dir)
+        .map_or(progress, |attempt| changed_copy_progress(attempt.sequence, progress));
+    // Reject old/duplicate callbacks before even capturing the directory.
+    if offered.expected() != Some(shown.expected) {
+        unavailable(f); ctx.request_repaint(); return;
+    }
     let Some(source) = client::CloudReportSource::capture(f.app.state.steam_id, f.app.state.launch_epoch, id, dir)
         .filter(client::CloudReportSource::still_current) else { unavailable(f); return; };
-    let mark = egui::Id::new(("settings-cloud-check-attempt", id));
-    let previous = ctx.data(|d| d.get_temp::<CheckAttempt>(mark));
-    if let Some(previous) = previous.filter(|p| Arc::ptr_eq(&p.visit.connection, &visit.connection)
-        && p.visit.view.same_login(&visit.view) && p.source == source) {
-        match prior_check(f.app.state.cloud_check_rejected(&previous.source, previous.request),
-            f.app.state.cloud_read_for_request(&previous.source, previous.request).is_some()) {
-            PriorCheck::Rejected => {
-                // Show an actual rejection and require a separate next click.
-                ctx.data_mut(|d| d.remove::<CheckAttempt>(mark));
-                unavailable(f);
-                return;
-            }
-            PriorCheck::Waiting => {
-                f.actions.push(extensions::Action::Toast(waiting_check_label(f.now, previous.since).into()));
-                return;
-            }
-            PriorCheck::Finished => {}
+    let progress = if let Some(attempt) = previous.as_ref().filter(|attempt| attempt.source != source) {
+        if matches!(progress, CheckProgress::Waiting { .. }) {
+            // Unknown old request must not be duplicated even across a copy change.
+            unavailable(f); return;
         }
-    }
-    match f.app.client.try_check_cloud_copy(source.clone()) {
-        Some(request) => {
-            ctx.data_mut(|d| d.insert_temp(mark, CheckAttempt { visit: visit.clone(), source, request, since: f.now }));
-            f.actions.push(extensions::Action::Toast(t!("Waiting for confirmation").into()));
-            ctx.request_repaint();
+        if attempt.source.install_dir() == source.install_dir() {
+            // Same name/path, but filesystem birth changed since the old
+            // presentation. Record a local refusal against the new exact copy;
+            // require a newly painted retry, never forward this old edge.
+            let Some(sequence) = next_check_sequence(ctx) else { unavailable(f); return; };
+            record_attempt(ctx, visit, id, CheckAttempt { visit: visit.clone(), source,
+                request:None, sequence, since:f.now });
+            unavailable(f); ctx.request_repaint(); return;
         }
-        None => unavailable(f),
+        changed_copy_progress(attempt.sequence, progress)
+    } else { progress };
+    if progress.expected() != Some(shown.expected) {
+        // Duplicate/late callback and unknown queue state never admit retry.
+        unavailable(f);
+        ctx.request_repaint();
+        return;
     }
+    let Some(sequence) = next_check_sequence(ctx) else { unavailable(f); return; };
+    let request = f.app.client.try_check_cloud_copy(source.clone());
+    record_attempt(ctx, visit, id, CheckAttempt { visit: visit.clone(), source,
+        request, sequence, since: f.now });
+    if request.is_some() {
+        f.actions.push(extensions::Action::Toast(t!("Waiting for confirmation").into()));
+    } else { unavailable(f); }
+    ctx.request_repaint();
 }
 
-fn game_action(visit: &Visit, id: AppId, action: GameAction) -> Act {
+fn game_action(visit: &Visit, id: AppId, action: GameAction, check: Option<CheckClick>) -> Act {
     let visit = visit.clone();
     act(move |bp, f, ctx| {
         if !cloud_page_current(bp, f, ctx) || !current(&visit, f) || bp.in_game() { unavailable(f); return; }
+        if matches!(action, GameAction::Check(_)) && !check.is_some_and(|shown| shown.page.current(bp, f, ctx)) {
+            unavailable(f); return;
+        }
         let Some(dir) = crate::offline_ui::cloud_review_install(&f.app.state, &f.app.local, id)
             else { unavailable(f); return };
         // Browse delegates to the existing per-game UI. It never means "restore"
@@ -644,7 +923,10 @@ fn game_action(visit: &Visit, id: AppId, action: GameAction) -> Act {
                 lib.is_app_busy(cx, id) || lib.launch_dialog_pending() || lib.has_cloud_hold()).unwrap_or(true)
         { unavailable(f); return }
         match action {
-            GameAction::Check(key) => check_exact_copy(&visit, f, ctx, id, &dir, key),
+            GameAction::Check(key) => {
+                let Some(shown) = check else { unavailable(f); return; };
+                check_exact_copy(&visit, f, ctx, id, &dir, key, shown)
+            },
             GameAction::Review(turn) => {
                 if !f.app.state.cloud_readout_stamp(id).is_some_and(|stamp| stamp.turn == turn) {
                     unavailable(f);
@@ -1042,7 +1324,7 @@ mod tests {
             (Link::Online, t!("Not yet verified")),
         ] {
             state.apply(&Event::Link(link));
-            let rows = rows(&state, false, false, true);
+            let rows = rows_inner(&state, false, false, true, None, None);
             assert!(matches!(&rows[..], [
                 Row::Toggle { enabled: false, on: false, .. },
                 Row::Toggle { enabled: false, on: true, .. },
@@ -1056,7 +1338,7 @@ mod tests {
     #[test]
     fn w181_cloud_shows_real_policy_and_manual_screenshot_manager() {
         for allowed in [false, true] {
-            let rows = rows(&State::default(), false, allowed, !allowed);
+            let rows = rows_inner(&State::default(), false, allowed, !allowed, None, None);
             assert!(matches!(rows.last(), Some(Row::Info { .. })));
             assert!(matches!(&rows[..3], [Row::Toggle { key, on, enabled:true, .. },
                 Row::Toggle { key: auto, on: after, enabled:true, .. }, Row::Button { key: gallery, .. }]
@@ -1104,6 +1386,51 @@ mod tests {
             assert!(!captured.is_current(&replaced));
             assert!(Owner::current(&replaced).unwrap().is_current(&replaced));
         }
+    }
+
+    #[test]
+    fn w52_m24h_retry_projection_never_replays_old_key_or_silent_attempt() {
+        let owner = Owner { id: 7, epoch: 8 };
+        let first = PresentedPage::observe(None, 10, 20, 30, owner).unwrap();
+        let adjacent = PresentedPage::observe(Some(first), 11, 20, 30, owner).unwrap();
+        assert_eq!(first.witness.sequence, adjacent.witness.sequence);
+        let gap = PresentedPage::observe(Some(adjacent), 13, 20, 30, owner).unwrap();
+        let returned = PresentedPage::observe(Some(PresentedPage { visible:false, ..gap }),
+            13, 20, 30, owner).unwrap();
+        let relogin = PresentedPage::observe(Some(returned), 14, 20, 30, Owner { epoch:9, ..owner }).unwrap();
+        assert_ne!(first.witness.sequence, gap.witness.sequence);
+        assert_ne!(gap.witness.sequence, returned.witness.sequence);
+        assert_ne!(returned.witness.sequence, relogin.witness.sequence);
+        let key = CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 4 };
+        let button_key = |page,progress| {
+            let Row::Button { key, label, .. } = check_row(key, 41, page, progress, |_| act(|_,_,_|panic!("paint never submits"))) else {
+                panic!("current retry must be actionable");
+            };
+            (key,label)
+        };
+        let (old_key,_) = button_key(first.witness,CheckProgress::Idle);
+        let waiting=check_progress(81,10.,11.,false,None);
+        assert_eq!(waiting.expected(),None);
+        assert!(matches!(check_row(key,41,adjacent.witness,waiting,|_|panic!("pending has no action")),
+            Row::Info {value,..} if value==t!("Waiting for confirmation")));
+        assert!(matches!(check_progress(81,10.,45.,false,None),CheckProgress::Waiting {label,..} if label==t!("Not confirmed")));
+        let rejected=check_progress(81,10.,45.,true,None);
+        let (retry_key,retry_label)=button_key(adjacent.witness,rejected);
+        assert!(retry_label.contains(t!("Retry")) && retry_label.contains(t!("Cloud action unavailable")));
+        assert_ne!(retry_key,old_key);
+        assert_eq!(rejected.expected(),Some(ExpectedCheck::Retry(81)));
+        assert_ne!(button_key(returned.witness,rejected).0,retry_key);
+        assert_ne!(button_key(returned.witness,check_progress(82,45.,46.,true,None)).0,
+            button_key(returned.witness,rejected).0);
+        let checked=check_progress(81,10.,12.,false,Some(&model::CloudReport::default()));
+        assert_eq!(checked.expected(),Some(ExpectedCheck::Again(81)));
+        assert_ne!(button_key(adjacent.witness,checked).0,retry_key);
+        assert_eq!(changed_copy_progress(81,waiting).expected(),None);
+        assert_eq!(changed_copy_progress(81,checked).expected(),Some(ExpectedCheck::Replace(81)));
+        assert_ne!(button_key(adjacent.witness,changed_copy_progress(81,checked)).0,old_key);
+        let malformed=check_progress(81,10.,12.,false,Some(&model::CloudReport {uploaded:1,..Default::default()}));
+        assert!(matches!(malformed,CheckProgress::Review{..}));
+        assert!(malformed.expected().is_none());
     }
 
     #[test]
