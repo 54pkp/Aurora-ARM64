@@ -4366,6 +4366,32 @@ fn properties_picker_return_opener(
     })
 }
 
+fn properties_launch_return_key(ctx: &egui::Context) -> Id {
+    Id::unique(("properties-launch-keyboard-return", ctx.viewport_id()))
+}
+
+// Remember only the actual Properties text row, not keyboard widgets. A
+// visit that no longer owns the editor or the native parent cannot restore it.
+fn properties_launch_return_opener(
+    bp: &BigPicture, ctx: &egui::Context, scope: Option<PropertiesDropdownScope>, login: u64,
+) -> Option<Id> {
+    if bp.manage.launch.is_some() {
+        return None;
+    }
+    let key = properties_launch_return_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let viewport = ctx.viewport_id();
+    ctx.data_mut(|data| {
+        let pending = data.get_temp::<PropertiesPickerReturn>(key)?;
+        if pending.current(scope, login, bp.page_focus_epoch, viewport, frame) {
+            Some(pending.opener)
+        } else {
+            data.remove::<PropertiesPickerReturn>(key);
+            None
+        }
+    })
+}
+
 fn restore_properties_picker_opener(focus: &mut Focus, opener: Id) {
     focus.redirect_direction(opener);
     focus.take_press();
@@ -5922,8 +5948,49 @@ fn public_version_order_is_stable_across_input_orders() {
 #[cfg(any(test, target_os = "linux"))]
 type PropertyResolutionLimit = (u32, u32, bool);
 
-fn display_preference_value(cfg: &client::runtime_config::AppRuntimeConfig) -> (Option<String>, bool) {
+type DisplayPreferenceValue = (Option<String>, bool);
+
+fn display_preference_value(cfg: &client::runtime_config::AppRuntimeConfig) -> DisplayPreferenceValue {
     (cfg.resolution_override.clone(), cfg.apply_resolution_to_internal)
+}
+
+use super::super::settings::property_input::PropertyApplyIssue;
+
+// A failed attempt is not a value. A display readout is always taken from
+// current configuration; retain the notice only for that same visit/value.
+#[derive(Clone)]
+struct DisplayApplyNotice {
+    scope: Id,
+    value: DisplayPreferenceValue,
+    issue: PropertyApplyIssue,
+}
+
+impl DisplayApplyNotice {
+    fn current(&self, scope: Id, value: &DisplayPreferenceValue) -> bool {
+        self.scope == scope && &self.value == value
+    }
+}
+
+fn display_apply_notice_key(ctx: &egui::Context) -> Id {
+    Id::unique(("properties-display-apply-notice", ctx.viewport_id()))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn display_apply_notice(ctx: &egui::Context, scope: Id, value: &DisplayPreferenceValue)
+    -> Option<&'static str>
+{
+    let key = display_apply_notice_key(ctx);
+    ctx.data_mut(|data| {
+        let notice = data.get_temp::<DisplayApplyNotice>(key)?;
+        if !notice.current(scope, value) {
+            data.remove::<DisplayApplyNotice>(key);
+            return None;
+        }
+        Some(match notice.issue {
+            PropertyApplyIssue::Rejected => t!("Could not save the display preference for this game. Try again."),
+            PropertyApplyIssue::ReadbackChanged => t!("Could not confirm the display preference."),
+        })
+    })
 }
 
 enum DisplayPreferenceEdit<'a> {
@@ -5937,6 +6004,7 @@ fn commit_display_preference(
     id: AppId,
     displayed: &client::runtime_config::AppRuntimeConfig,
     edit: DisplayPreferenceEdit<'_>,
+    preference_scope: Id,
 ) {
     use super::super::settings::property_input::{PropertyCommit, commit_property_value};
     let rendered = display_preference_value(displayed);
@@ -5955,6 +6023,20 @@ fn commit_display_preference(
         }?;
         Ok::<_, std::io::Error>((display_preference_value(&receipt) == *wanted)
             .then(|| display_preference_value(&client::runtime_config::get(id))))
+    });
+    let issue = result.apply_issue();
+    let readback = issue.map(|issue| DisplayApplyNotice {
+        scope: preference_scope,
+        value: display_preference_value(&client::runtime_config::get(id)),
+        issue,
+    });
+    let key = display_apply_notice_key(ui.ctx());
+    ui.ctx().data_mut(|data| {
+        if let Some(notice) = readback {
+            data.insert_temp(key, notice);
+        } else {
+            data.remove::<DisplayApplyNotice>(key);
+        }
     });
     match result {
         PropertyCommit::Unchanged => {}
@@ -9916,8 +9998,10 @@ fn draw_properties_inner(
                                 keep_open = true;
                             }
                             Some(ResolutionPickerChoice::Value(choice)) => {
-                                if let Some(displayed) = resolution_cfg.as_ref() {
-                                    commit_display_preference(ui, f, id, displayed, DisplayPreferenceEdit::Resolution(choice));
+                                if ui.ctx().will_discard() || ui.ctx().current_pass_index() != 0 {
+                                    keep_open = true;
+                                } else if let (Some(displayed), Some(key)) = (resolution_cfg.as_ref(), sheet.preference_key) {
+                                    commit_display_preference(ui, f, id, displayed, DisplayPreferenceEdit::Resolution(choice), key);
                                 }
                             }
                             None => {}
@@ -10058,7 +10142,8 @@ fn draw_properties_inner(
     let show_language = language_access != PropertyLanguageAccess::Hidden;
     let language_row = Id::unique(("bp-manage-language", id));
     let returned_opener = properties_picker_return_opener(bp, ui.ctx(), live_scope, f.app.state.launch_epoch);
-    let returning_opener = reflow_opener.or(returned_opener).filter(|_| !controller_handoff)
+    let launch_return = properties_launch_return_opener(bp, ui.ctx(), live_scope, f.app.state.launch_epoch);
+    let returning_opener = reflow_opener.or(returned_opener).or(launch_return).filter(|_| !controller_handoff)
         .map(|opener| {
             if (opener == language_row && language_access != PropertyLanguageAccess::Select)
                 || (opener == compat_opener && compat_block.is_some())
@@ -10189,6 +10274,10 @@ fn draw_properties_inner(
         bp.focus.set_first_page_entry(false);
     }
     let active_tab = bp.manage.property_tab;
+    if active_tab != GamePropertiesTab::General {
+        let key = display_apply_notice_key(ui.ctx());
+        ui.ctx().data_mut(|data| data.remove::<DisplayApplyNotice>(key));
+    }
     super::compat_feedback::properties_tab(bp, ui, f, active_tab == GamePropertiesTab::Feedback, feedback_reopen);
     bp.preferred = Some(active_tab.id());
     let language_scope = if active_tab == GamePropertiesTab::General
@@ -10527,6 +10616,13 @@ fn draw_properties_inner(
                 let read_only_hint = resolution_block.map(|reason|
                     hint.map_or_else(|| reason.to_owned(), |hint| format!("{hint} · {reason}")));
                 let status = read_only_hint.as_deref().or(hint);
+                let rejection = preference_key.zip(cfg.as_ref()).and_then(|(scope, cfg)|
+                    display_apply_notice(ui.ctx(), scope, &display_preference_value(cfg)));
+                // Keep the genuine current readback and the failed attempt
+                // separate, including when the error spills below the row.
+                let combined = rejection.map(|error|
+                    status.map_or_else(|| error.to_owned(), |status| format!("{status}\n{error}")));
+                let status = combined.as_deref().or(status);
                 let mut resolution_end = resolution_rect.bottom();
                 let resolution_hit = guarded_complete_property_row(ui, &mut bp.focus, resolution_id,
                     resolution_rect, clip, resolution_input, |ui, focus| {
@@ -10609,6 +10705,7 @@ fn draw_properties_inner(
                     }
                 });
                 if internal_act && language_write_ready
+                    && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
                     && let (Some(key), Some(cfg)) = (preference_key, cfg.as_ref())
                     && property_preference_key(bp, ui, id,
                         identity::viewer(&f.app.state).filter(|owner| Some(*owner) == dropdown_owner),
@@ -10616,7 +10713,7 @@ fn draw_properties_inner(
                 {
                     // No optimistic state and no physical-output operation.
                     commit_display_preference(ui, f, id, cfg,
-                        DisplayPreferenceEdit::Internal(!cfg.apply_resolution_to_internal));
+                        DisplayPreferenceEdit::Internal(!cfg.apply_resolution_to_internal), key);
                 }
                 y += int_h + if !compact && odin_body { card_gap } else { 0.0 };
             }
@@ -11398,6 +11495,21 @@ fn draw_properties_inner(
                     current_opts,
                 ));
                 ui.ctx().request_repaint();
+            }
+            // OSK close/cancel/verified submission can occur outside this
+            // painter. Restore the actual row on the next eligible parent
+            // paint; a rejected submission retains the existing editor.
+            if let Some(owner) = dropdown_owner
+                && f.app.state.launch_epoch != 0
+                && bp.manage.launch.as_ref().is_some_and(|draft|
+                    draft.owns(owner, id, f.app.state.launch_epoch))
+            {
+                let scope = PropertiesDropdownScope {
+                    owner, app: id, visit: bp.page_since.to_bits(), tab: GamePropertiesTab::General,
+                };
+                let ticket = PropertiesPickerReturn::capture(bp, ui.ctx(), scope, f.app.state.launch_epoch, edit_id);
+                let key = properties_launch_return_key(ui.ctx());
+                ui.ctx().data_mut(|data| data.insert_temp(key, ticket));
             }
             y += edit_h;
 
@@ -17027,6 +17139,90 @@ mod tests {
                 }).textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn w53_m28w_rejected_display_readback_wraps_without_covering_the_opener() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let old_value = (Some("1280x720".to_owned()), false);
+        let key = Id::new("original-properties-visit");
+        let slot = display_apply_notice_key(&ctx);
+        for scale in [1.0, 1.5] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(450.0, 480.0));
+            let row = Rect::from_min_size(pos2(24.0, 40.0), vec2(260.0, 56.0 * scale));
+            ctx.data_mut(|d| d.insert_temp(slot, DisplayApplyNotice {
+                scope: key, value: old_value.clone(), issue: PropertyApplyIssue::Rejected,
+            }));
+            let mut bottom = row.bottom();
+            let mut shown = String::new();
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let error = display_apply_notice(ui.ctx(), key, &old_value).expect("current failure");
+                shown = format!("Current saved value: 1280x720\n{error}");
+                bottom = general_fold::resolution_note(ui, screen, row, Some(&shown), None, scale);
+            });
+            assert!(bottom > row.bottom() + 30.0 * scale);
+            assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(ink) if ink.galley.job.text == shown =>
+                    !ink.galley.elided && ink.galley.rows.len() >= 2 && ink.pos.y > row.bottom()
+                        && ink.pos.y + ink.galley.size().y <= bottom,
+                _ => false,
+            }));
+            let changed = (Some("1920x1080".to_owned()), false);
+            assert_eq!(display_apply_notice(&ctx, key, &changed), None);
+            assert_eq!(display_apply_notice(&ctx, key, &old_value), None,
+                "a retired rejection cannot reappear with an old value");
+            ctx.data_mut(|d| d.insert_temp(slot, DisplayApplyNotice {
+                scope: key, value: old_value.clone(), issue: PropertyApplyIssue::ReadbackChanged,
+            }));
+            assert_eq!(display_apply_notice(&ctx, key.with("next-login"), &old_value), None);
+        }
+    }
+
+    #[test]
+    fn w53_m28w_keyboard_close_restores_same_launch_row_without_activating_it() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(490.0, 420.0));
+        let row = Rect::from_min_size(pos2(35.0, 96.0), vec2(380.0, 64.0));
+        let row_id = Id::unique(("bp-launch-options", 42_u32));
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(42), 1.0);
+        let scope = PropertiesDropdownScope {
+            owner: 7, app: 42, visit: bp.page_since.to_bits(), tab: GamePropertiesTab::General,
+        };
+        let raw = |pressed| egui::RawInput {
+            screen_rect: Some(screen), focused: true,
+            events: vec![egui::Event::PointerMoved(row.center()), egui::Event::PointerButton {
+                pos: row.center(), button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }], ..Default::default()
+        };
+        ctx.run_ui(raw(true), |ui| {
+            bp.focus.begin(ui, None, false);
+            let _ = general_fold::launch(ui, &mut bp.focus, row_id, row, screen, "saved value", true, 1.5);
+            bp.manage.launch = Some(manage::LaunchEdit::new(42, 7, "saved value".into()));
+            let ticket = PropertiesPickerReturn::capture(&bp, ui.ctx(), scope, 3, row_id);
+            let key = properties_launch_return_key(ui.ctx());
+            ui.ctx().data_mut(|d| d.insert_temp(key, ticket));
+            // Save rejection leaves the live edit intact and does not escape to the parent.
+            assert_eq!(properties_launch_return_opener(&bp, ui.ctx(), Some(scope), 3), None);
+        }).textures_delta.clear();
+        bp.manage.launch = None;
+        ctx.run_ui(raw(false), |ui| {
+            bp.focus.begin(ui, Some(Dir::Down), true);
+            let target = properties_launch_return_opener(&bp, ui.ctx(), Some(scope), 3);
+            assert_eq!(target, Some(row_id));
+            restore_properties_picker_opener(&mut bp.focus, target.unwrap());
+            assert!(!general_fold::launch(ui, &mut bp.focus, row_id, row, screen, "saved value", false, 1.5));
+            assert!(!bp.focus.take_press());
+            assert_eq!(bp.focus.last_dir, None);
+            bp.focus.end(&[GamePropertiesTab::General.id()], GamePropertiesTab::General.id());
+            assert_eq!(bp.focus.current, Some(row_id));
+        }).textures_delta.clear();
+        assert_eq!(properties_launch_return_opener(&bp, &ctx, Some(scope), 4), None);
     }
 
     #[test]
