@@ -56,213 +56,157 @@ impl Scope {
     }
 }
 
+// Actual accepted CM ticket, never a hash of generic profile content.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ProfileReply {
+enum MovieReply {
     #[default]
     None,
-    Err(Id),
-    Unverified(Id),
-    Owned(Id),
+    Pending(model::StartupMovieTicket),
+    Ready(model::StartupMovieTicket),
+    Failed(model::StartupMovieTicket),
 }
-
-impl ProfileReply {
-    fn observe(state: &client::State, catalog: &Catalog) -> Self {
-        if catalog.available {
-            return Self::Owned(catalog.stamp());
+impl MovieReply {
+    fn observe(state: &client::State) -> Self {
+        let Some(receipt) = state.startup_movies_receipt() else { return Self::None; };
+        match &receipt.status {
+            model::StartupMovieStatus::Pending => Self::Pending(receipt.ticket),
+            model::StartupMovieStatus::Ready(_) => Self::Ready(receipt.ticket),
+            model::StartupMovieStatus::Failed(_) => Self::Failed(receipt.ticket),
         }
-        match &state.profile_edit {
-            None => Self::None,
-            Some(Err(err)) => Self::Err(Id::new(("startup-movie-profile-err", err.as_str()))),
-            Some(Ok(edit)) => Self::Unverified(
-                Id::new((
-                    "startup-movie-profile-unverified",
-                    edit.persona_name.as_str(),
-                    edit.custom_url.as_str(),
-                    edit.theme.as_str(),
-                    edit.favorite_badge,
-                ))
-                .with((
-                    edit.equipped,
-                    edit.background_full,
-                    edit.startup_movies_owner,
-                    edit.startup_movies_epoch,
-                    edit.startup_movies.len(),
-                ))
-                .with((
-                    edit.backgrounds.len(),
-                    edit.mini_backgrounds.len(),
-                    edit.frames.len(),
-                    edit.animated_avatars.len(),
-                )),
-            ),
+    }
+    fn ticket(self) -> Option<model::StartupMovieTicket> {
+        match self {
+            Self::None => None,
+            Self::Pending(ticket) | Self::Ready(ticket) | Self::Failed(ticket) => Some(ticket),
         }
     }
 }
 
+const RETRY_MIN: f64 = 0.25;
 #[derive(Clone, Copy, Debug, Default)]
 struct LoadGate {
     login: Option<(u64, u64)>,
     requested_at: Option<f64>,
-    refreshing: Option<Id>,
+    refreshing: bool,
+    waiting: bool,
     last_visit: Option<(u64, u64)>,
     last_frame: Option<u64>,
-    request_baseline: ProfileReply,
+    // New read must advance the last observed actor generation. A retry
+    // cannot be completed by a late result from the previous generation.
+    floor: u64,
+    generation: u64,
+    // A timed-out command with no accepted ticket is ambiguous. Consume
+    // possible earlier acknowledgments conservatively, never bless one as
+    // the newer retry. A further explicit retry can recover if one was lost.
+    unacknowledged: u8,
     failed: bool,
 }
-
 impl LoadGate {
     fn observe(&mut self, login: Option<(u64, u64)>) {
-        if self.login != login {
-            self.login = login;
-            self.requested_at = None;
-            self.refreshing = None;
-            self.last_visit = None;
-            self.last_frame = None;
-            self.request_baseline = ProfileReply::None;
-            self.failed = false;
-        }
+        if self.login != login { *self = Self { login, ..Self::default() }; }
     }
-
-    fn observe_catalog(&mut self, available: bool, stamp: Id) {
-        if available {
-            self.failed = false;
-            self.request_baseline = ProfileReply::Owned(stamp);
-            if self.refreshing.is_some_and(|old| old != stamp) {
-                self.refreshing = None;
-            }
-        }
-    }
-
-    /// Observe real ProfileEdit readback for this login before deciding between
-    /// loading, failure, cached empty/owned catalog, or issuing a new request.
-    fn observe_reply(&mut self, login: (u64, u64), available: bool, stamp: Id, reply: ProfileReply) {
+    fn observe_reply(&mut self, login: (u64, u64), reply: MovieReply, now: f64) {
         self.observe(Some(login));
-        if available {
-            self.observe_catalog(true, stamp);
+        let Some(ticket) = reply.ticket() else { return; };
+        if (ticket.owner, ticket.epoch) != login || ticket.generation == 0
+            || ticket.generation <= self.floor || ticket.generation < self.generation
+        { return; }
+        let fresh = ticket.generation > self.generation;
+        self.generation = ticket.generation;
+        if fresh && self.unacknowledged != 0 {
+            self.unacknowledged -= 1;
+            self.floor = ticket.generation;
             return;
         }
-        // Only a reply that changed after our request terminates loading early.
-        // Pre-existing ProfileEdit state from before the request stays masked
-        // by `request_baseline` until a new reply arrives or the deadline hits.
-        if self.requested_at.is_some()
-            && reply != ProfileReply::None
-            && reply != self.request_baseline
-        {
-            self.refreshing = None;
-            self.failed = true;
+        match reply {
+            MovieReply::Pending(_) => {
+                if fresh && !self.waiting {
+                    // Adopt an existing accepted startup read rather than duplicate it.
+                    self.requested_at = Some(now);
+                    self.waiting = true;
+                    self.failed = false;
+                }
+            }
+            MovieReply::Ready(_) | MovieReply::Failed(_) => {
+                self.waiting = false;
+                self.refreshing = false;
+                self.failed = matches!(reply, MovieReply::Failed(_));
+                if self.failed && fresh && self.requested_at.is_none() { self.requested_at = Some(now); }
+            }
+            MovieReply::None => {}
         }
     }
-
     fn timed_out(self, now: f64) -> bool {
-        self.login.is_some()
-            && now.is_finite()
+        self.waiting && now.is_finite()
             && self.requested_at.is_some_and(|at| now - at >= REQUEST_WAIT)
     }
-
     fn may_retry(self, now: f64) -> bool {
-        self.login.is_some()
-            && now.is_finite()
-            && self.requested_at.is_some()
+        self.login.is_some() && now.is_finite()
+            && self.requested_at.is_some_and(|at| now - at >= RETRY_MIN)
             && (self.failed || self.timed_out(now))
     }
-
-    // A real inventory can also have an unavailable card or a temporarily
-    // missing saved choice. Only an explicit current-scope recheck may
-    // refresh that inventory, sharing the existing 15-second request gate.
     fn may_refresh(self, now: f64) -> bool {
         self.login.is_some() && now.is_finite()
+            && (!self.waiting || self.timed_out(now))
             && self.requested_at.is_none_or(|at| now - at >= REQUEST_WAIT)
     }
-
-    fn refresh(&mut self, login: (u64, u64), now: f64, stamp: Id) -> bool {
-        // A stale action cannot re-arm the gate for another login.
-        if self.login != Some(login) || !self.may_refresh(now) { return false; }
+    fn start(&mut self, now: f64, refreshing: bool) {
+        if self.waiting && self.generation == self.floor {
+            self.unacknowledged = self.unacknowledged.saturating_add(1);
+        }
+        self.floor = self.generation;
         self.requested_at = Some(now);
-        self.refreshing = Some(stamp);
-        self.request_baseline = ProfileReply::Owned(stamp);
+        self.refreshing = refreshing;
+        self.waiting = true;
         self.failed = false;
+    }
+    fn refresh(&mut self, login: (u64, u64), now: f64, reply: MovieReply) -> bool {
+        if self.login != Some(login) { return false; }
+        self.observe_reply(login, reply, now);
+        if !self.may_refresh(now) { return false; }
+        self.start(now, true);
         true
     }
-
     #[cfg(test)]
     fn request(&mut self, login: (u64, u64), available: bool, now: f64, retry: bool) -> bool {
-        self.request_with_reply(login, available, now, retry, ProfileReply::None)
+        self.request_with_reply(login, available, now, retry, MovieReply::None)
     }
-
-    fn request_with_reply(
-        &mut self,
-        login: (u64, u64),
-        available: bool,
-        now: f64,
-        retry: bool,
-        reply: ProfileReply,
-    ) -> bool {
-        self.observe(Some(login));
-        if !now.is_finite()
-            || available
+    fn request_with_reply(&mut self, login: (u64, u64), available: bool, now: f64,
+        retry: bool, reply: MovieReply) -> bool
+    {
+        self.observe_reply(login, reply, now);
+        if !now.is_finite() || available
             || (self.requested_at.is_some() && !(retry && self.may_retry(now)))
-        {
-            return false;
-        }
-        self.requested_at = Some(now);
-        self.refreshing = None;
-        self.request_baseline = reply;
-        self.failed = false;
+        { return false; }
+        self.start(now, false);
         true
     }
-
-    /// Drive first-arrival and return-visit reads without duplicating in-flight
-    /// requests or re-fetching a verified cached owned catalog.
-    fn drive_visit(
-        &mut self,
-        scope: Scope,
-        frame: u64,
-        available: bool,
-        stamp: Id,
-        reply: ProfileReply,
-        now: f64,
-    ) -> bool {
+    fn drive_visit(&mut self, scope: Scope, frame: u64, available: bool, _stamp: Id,
+        reply: MovieReply, now: f64) -> bool
+    {
         let login = scope.login();
-        self.observe_reply(login, available, stamp, reply);
+        self.observe_reply(login, reply, now);
         let visit = (scope.visit, scope.since);
         let returned = self.last_visit.is_some_and(|prev| prev != visit)
             || self.last_frame.is_some_and(|prev| frame > prev.saturating_add(1));
         self.last_visit = Some(visit);
         self.last_frame = Some(frame);
-        if available {
-            return false;
-        }
-        let auto_retry_on_return = returned && self.may_retry(now);
-        self.request_with_reply(login, false, now, auto_retry_on_return, reply)
+        if available { return false; }
+        self.request_with_reply(login, false, now, returned && self.may_retry(now), reply)
     }
-
-    fn remaining_wait(self, available: bool, stamp: Id, now: f64) -> Option<std::time::Duration> {
-        if !now.is_finite() {
-            return None;
-        }
-        let waiting = (!available && !self.failed)
-            || (available && self.refreshing == Some(stamp));
-        if !waiting {
-            return None;
-        }
+    fn remaining_wait(self, _available: bool, _stamp: Id, now: f64) -> Option<std::time::Duration> {
+        if !now.is_finite() { return None; }
         let at = self.requested_at?;
+        let limit = if self.waiting { REQUEST_WAIT } else if self.failed { RETRY_MIN } else { return None; };
         let elapsed = now - at;
-        if elapsed < 0.0 || elapsed >= REQUEST_WAIT {
-            return None;
-        }
-        Some(std::time::Duration::from_secs_f64((REQUEST_WAIT - elapsed).max(0.0)))
+        (elapsed >= 0.0 && elapsed < limit)
+            .then(|| std::time::Duration::from_secs_f64(limit - elapsed))
     }
 }
-
 thread_local! {
     static LOAD: Cell<LoadGate> = const { Cell::new(LoadGate {
-        login: None,
-        requested_at: None,
-        refreshing: None,
-        last_visit: None,
-        last_frame: None,
-        request_baseline: ProfileReply::None,
-        failed: false,
+        login: None, requested_at: None, refreshing: false, waiting: false,
+        last_visit: None, last_frame: None, floor: 0, generation: 0, unacknowledged: 0, failed: false,
     }) };
 }
 
@@ -317,6 +261,7 @@ fn playable_identity(item: &ProfileItemChoice) -> Option<MovieIdentity> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Catalog {
     available: bool,
+    generation: u64,
     rows: Vec<OwnedRow>,
 }
 
@@ -361,6 +306,7 @@ impl Catalog {
         rows.sort_by_key(|row| (row.playable.is_none(), row.id));
         Self {
             available: true,
+            generation: 0,
             rows,
         }
     }
@@ -368,7 +314,17 @@ impl Catalog {
     fn current(state: &client::State) -> Self {
         // C05's real owner/epoch/armed/online receipt. The generic cached
         // ProfileEdit may contain unrelated data and is not a freshness proof.
-        Self::from_inventory(state.owned_startup_movies())
+        let mut catalog = Self::from_inventory(state.owned_startup_movies());
+        catalog.generation = state.startup_movies_receipt().map_or(0, |receipt| receipt.ticket.generation);
+        catalog
+    }
+
+    fn for_gate(mut self, gate: LoadGate, login: (u64, u64)) -> Self {
+        if gate.login == Some(login) && gate.waiting && self.generation <= gate.floor {
+            self.available = false;
+            self.rows.clear();
+        }
+        self
     }
 
     fn identity(&self, id: u64) -> Option<&MovieIdentity> {
@@ -530,7 +486,7 @@ fn still_current(
     if !scope.current(bp, f, ctx) {
         return None;
     }
-    let catalog = Catalog::current(&f.app.state);
+    let catalog = Catalog::current(&f.app.state).for_gate(LOAD.with(Cell::get), scope.login());
     (catalog.stamp() == expected).then_some(catalog)
 }
 
@@ -597,7 +553,7 @@ fn drive_catalog_load(
     frame: u64,
     available: bool,
     stamp: Id,
-    reply: ProfileReply,
+    reply: MovieReply,
     f: &mut Frame<'_>,
     ctx: &egui::Context,
 ) -> LoadGate {
@@ -619,7 +575,7 @@ fn drive_catalog_load(
 fn request_catalog(
     scope: Scope,
     available: bool,
-    reply: ProfileReply,
+    reply: MovieReply,
     f: &mut Frame<'_>,
     ctx: &egui::Context,
     retry: bool,
@@ -644,7 +600,7 @@ fn request_catalog(
 }
 
 fn send_catalog_read(f: &mut Frame<'_>) {
-    f.app.client.send(client::Command::LoadProfileEdit {
+    f.app.client.send(client::Command::LoadStartupMovies {
         language: i18n::language().steam_name().to_string(),
     });
 }
@@ -661,7 +617,7 @@ fn refresh_available_act(scope: Scope, stamp: Id, observed: Selection) -> Act {
         }
         let send = LOAD.with(|slot| {
             let mut gate = slot.get();
-            let send = gate.refresh(scope.login(), f.now, stamp);
+            let send = gate.refresh(scope.login(), f.now, MovieReply::observe(&f.app.state));
             slot.set(gate);
             send
         });
@@ -728,7 +684,7 @@ fn append_movie_cards(
                             || !preview_admitted(
                                 observed,
                                 Selection::read(f),
-                                &Catalog::current(&f.app.state),
+                                &Catalog::current(&f.app.state).for_gate(LOAD.with(Cell::get), scope.login()),
                                 &item,
                             )
                         {
@@ -930,16 +886,12 @@ fn append_saver_rows(out: &mut Vec<Row>, scope: Option<Scope>, native: bool,
 /// The section already owns a read-only info row. Reuse it for transient
 /// status so polling does not insert/remove a second full-height row under
 /// the Default card or move the following Points Shop/Decky controls.
-fn catalog_intro_value(available: bool, empty: bool, stamp: Id, gate: LoadGate, now: f64) -> &'static str {
-    if !available {
-        if gate.may_retry(now) { t!("Startup movie list is unavailable.") }
-        else { t!("Loading…") }
-    } else if gate.refreshing == Some(stamp)
-        && gate.requested_at.is_some_and(|at| (0.0..REQUEST_WAIT).contains(&(now - at)))
-    {
-        // A queued re-read is not a verified new receipt. Keep the existing
-        // cards unchanged and retire the indication on new evidence/timeout.
+fn catalog_intro_value(available: bool, empty: bool, _stamp: Id, gate: LoadGate, now: f64) -> &'static str {
+    if gate.refreshing && gate.waiting && !gate.timed_out(now) {
         t!("Checking…")
+    } else if !available {
+        if gate.failed || gate.timed_out(now) { t!("Startup movie list is unavailable.") }
+        else { t!("Loading…") }
     } else if empty {
         t!("You don't own any yet. They're in the Points Shop.")
     } else {
@@ -1069,7 +1021,7 @@ fn append_online_movie_rows(
             false,
             act(move |bp, f, ctx| {
                 if let Some(current) = still_current(scope, stamp, bp, f, ctx) {
-                    let reply = ProfileReply::observe(&f.app.state, &current);
+                    let reply = MovieReply::observe(&f.app.state);
                     request_catalog(scope, current.available, reply, f, ctx, true);
                 }
             }),
@@ -1122,7 +1074,7 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
     };
     let catalog = Catalog::current(&f.app.state);
     let stamp = catalog.stamp();
-    let reply = ProfileReply::observe(&f.app.state, &catalog);
+    let reply = MovieReply::observe(&f.app.state);
     let gate = drive_catalog_load(
         scope,
         ctx.cumulative_frame_nr(),
@@ -1132,6 +1084,8 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
         f,
         ctx,
     );
+    let catalog = catalog.for_gate(gate, scope.login());
+    let stamp = catalog.stamp();
     let observed = Selection::read(f);
     let current = observed.effective(scope.owner, &catalog);
     let mode = observed.launch_mode(current, catalog.available);
@@ -1308,6 +1262,7 @@ mod tests {
         // source independently tests the genuine URL normalizer.
         Catalog {
             available: true,
+            generation: 0,
             rows: vec![OwnedRow {
                 id: 9,
                 name: "Synthetic".into(),
@@ -1706,18 +1661,19 @@ mod tests {
         let tag = Id::unique("old receipt");
         let changed = Id::unique("new receipt");
         assert!(gate.request((11, 1), false, 1.0, false));
+        gate.observe_reply((11, 1), MovieReply::Pending(ticket(11, 1, 1)), 1.1);
         assert_eq!(catalog_intro_value(false, true, tag, gate, 2.0), t!("Loading…"));
         assert_eq!(catalog_intro_value(false, true, tag, gate, 16.0),
             t!("Startup movie list is unavailable."));
         assert_eq!(catalog_intro_value(true, true, tag, gate, 16.0),
             t!("You don't own any yet. They're in the Points Shop."));
-        assert!(gate.refresh((11, 1), 16.0, tag));
+        assert!(gate.refresh((11, 1), 16.0, MovieReply::None));
         assert_eq!(catalog_intro_value(true, true, tag, gate, 16.1), t!("Checking…"));
         assert_eq!(catalog_intro_value(true, false, changed, gate, 16.2),
-            t!("Choose an owned startup movie for this device."));
+            t!("Checking…"));
         assert_eq!(catalog_intro_value(true, true, tag, gate, 31.0),
             t!("You don't own any yet. They're in the Points Shop."));
-        gate.observe_catalog(true, changed);
+        gate.observe_reply((11, 1), MovieReply::Ready(ticket(11, 1, 2)), 16.2);
         assert_eq!(catalog_intro_value(true, true, tag, gate, 16.2),
             t!("You don't own any yet. They're in the Points Shop."));
         gate.observe(Some((12, 2)));
@@ -1771,20 +1727,20 @@ mod tests {
         catalog.rows[0].playable=None;
         assert!(catalog.needs_available_refresh(saved,11));
         let mut gate=LoadGate::default();
-        assert!(!gate.refresh((11,1),0.0,Id::NULL));
+        assert!(!gate.refresh((11,1),0.0,MovieReply::None));
         assert!(!gate.request((11,1),true,1.0,false));
         assert!(gate.may_refresh(1.0));
-        assert!(gate.refresh((11,1),1.0,Id::NULL));
-        assert!(!gate.refresh((11,1),1.0,Id::NULL));
-        assert!(!gate.refresh((11,1),15.9,Id::NULL));
-        assert!(!gate.refresh((12,2),16.0,Id::NULL));
-        assert!(!gate.refresh((11,1),f64::NAN,Id::NULL));
-        assert!(gate.refresh((11,1),16.0,Id::NULL));
+        assert!(gate.refresh((11,1),1.0,MovieReply::None));
+        assert!(!gate.refresh((11,1),1.0,MovieReply::None));
+        assert!(!gate.refresh((11,1),15.9,MovieReply::None));
+        assert!(!gate.refresh((12,2),16.0,MovieReply::None));
+        assert!(!gate.refresh((11,1),f64::NAN,MovieReply::None));
+        assert!(gate.refresh((11,1),16.0,MovieReply::None));
         assert_eq!(saved.id,9);
         assert!(saved.resume);
         assert!(!gate.request((12,2),true,17.0,false));
-        assert!(!gate.refresh((11,1),40.0,Id::NULL));
-        assert!(gate.refresh((12,2),17.0,Id::NULL));
+        assert!(!gate.refresh((11,1),40.0,MovieReply::None));
+        assert!(gate.refresh((12,2),17.0,MovieReply::None));
     }
 
     #[test]
@@ -1914,159 +1870,176 @@ mod tests {
         assert_ne!(original_row_key, changed_art.rows[0].key(first, "select"));
     }
 
+    fn ticket(owner: u64, epoch: u64, generation: u64) -> model::StartupMovieTicket {
+        model::StartupMovieTicket { owner, epoch, generation }
+    }
+    fn ready(state: &mut client::State, ticket: model::StartupMovieTicket, items: Vec<ProfileItemChoice>) {
+        let count = items.len();
+        let entries = items.into_iter().map(|item| {
+            let movie = item.movie.clone();
+            model::StartupMovieEntry::from_owned(item, &movie, "").expect("valid synthetic entry")
+        }).collect();
+        state.apply(&client::Event::StartupMoviesFinished {
+            ticket, result: model::StartupMovieInventory::from_entries(entries, count),
+        });
+    }
+    fn start(state: &mut client::State, ticket: model::StartupMovieTicket) {
+        state.apply(&client::Event::StartupMoviesStarted { ticket });
+    }
+    fn fail(state: &mut client::State, ticket: model::StartupMovieTicket) {
+        state.apply(&client::Event::StartupMoviesFinished {
+            ticket, result: Err(model::StartupMovieFailure::RequestFailed),
+        });
+    }
+    fn login(state: &mut client::State, owner: u64, epoch: u64) {
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner, epoch });
+        state.apply(&client::Event::Link(client::Link::Online));
+    }
+    fn observe_visit(state: &client::State, gate: &mut LoadGate, scope: Scope, frame: u64, now: f64) -> (bool, Catalog) {
+        let catalog = Catalog::current(state);
+        let send = gate.drive_visit(scope, frame, catalog.available, catalog.stamp(), MovieReply::observe(state), now);
+        (send, catalog.for_gate(*gate, scope.login()))
+    }
+
     #[test]
     fn m29l_catalog_load_distinguishes_loading_empty_failure_cache_return_and_retry() {
         let mut state = client::State::default();
-        state.apply(&client::Event::LoggedIn { steam_id: 11, account: "fixture".into() });
-        state.apply(&client::Event::LaunchEpoch { owner: 11, epoch: 2 });
-        state.apply(&client::Event::Link(client::Link::Online));
+        login(&mut state, 11, 2);
         let scope = Scope { owner: 11, epoch: 2, visit: 5, since: 0 };
-        let playable = |id| ProfileItemChoice {
-            id,
-            app_id: 42,
-            name: format!("Playable {id}"),
-            movie: format!("items/42/movie_{id}.mp4"),
-            image: format!("items/42/poster_{id}.png"),
-            ..Default::default()
-        };
-        let unavail = |id| ProfileItemChoice {
-            id,
-            app_id: 42,
-            name: format!("Unavailable {id}"),
-            image: format!("items/42/poster_{id}.png"),
-            ..Default::default()
-        };
-
         let mut gate = LoadGate::default();
-        // 1. First arrival with no cached receipt dispatches once and enters Loading.
-        let catalog = Catalog::current(&state);
-        assert!(!catalog.available);
-        let stamp = catalog.stamp();
-        let reply = ProfileReply::observe(&state, &catalog);
-        assert_eq!(reply, ProfileReply::None);
-        assert!(gate.drive_visit(scope, 10, catalog.available, stamp, reply, 1.0));
-        assert_eq!(catalog_intro_status(&catalog, stamp, gate, 1.0), Some(t!("Loading…")));
-        assert!(!gate.may_retry(1.0));
-        // Same-frame pass 2 and UIW116 5.574s mark keep waiting without resending.
-        assert!(!gate.drive_visit(scope, 10, catalog.available, stamp, reply, 1.0));
-        assert!(!gate.drive_visit(scope, 11, catalog.available, stamp, reply, 5.574));
-        let wait = gate.remaining_wait(catalog.available, stamp, 5.574).unwrap();
+        let (send, cat) = observe_visit(&state, &mut gate, scope, 10, 1.0);
+        assert!(send && !cat.available);
+        assert_eq!(catalog_intro_status(&cat, cat.stamp(), gate, 1.0), Some(t!("Loading…")));
+        assert!(!observe_visit(&state, &mut gate, scope, 10, 1.0).0);
+        let a = ticket(11, 2, 1);
+        start(&mut state, a);
+        assert!(!observe_visit(&state, &mut gate, scope, 11, 5.574).0);
+        let wait = gate.remaining_wait(false, cat.stamp(), 5.574).unwrap();
         assert!(wait.as_secs_f64() > 10.0 && wait.as_secs_f64() < 11.0);
-
-        // 2. Leaving and returning while still in-flight must NOT duplicate or cancel it.
-        let returned = Scope { visit: scope.visit + 1, ..scope };
-        assert!(!gate.drive_visit(returned, 15, catalog.available, stamp, reply, 5.8));
-        assert_eq!(catalog_intro_status(&catalog, stamp, gate, 5.8), Some(t!("Loading…")));
-
-        // 3. Explicit ProfileEdit error terminates loading BEFORE 15s and exposes Retry.
+        let returned = Scope { visit: 6, ..scope };
+        assert!(!observe_visit(&state, &mut gate, returned, 15, 5.8).0);
+        // Unrelated profile changes do not resolve the actual CM operation.
         state.apply(&client::Event::ProfileEdit(Err("synthetic web unavailable".into())));
-        let catalog = Catalog::current(&state);
-        assert!(!catalog.available);
-        let err_reply = ProfileReply::observe(&state, &catalog);
-        assert!(matches!(err_reply, ProfileReply::Err(_)));
-        assert!(!gate.drive_visit(returned, 16, catalog.available, stamp, err_reply, 6.0));
-        assert!(gate.may_retry(6.0));
-        assert_eq!(
-            catalog_intro_status(&catalog, stamp, gate, 6.0),
-            Some(t!("Startup movie list is unavailable.")),
-        );
-        assert!(gate.remaining_wait(catalog.available, stamp, 6.0).is_none());
-
-        // 4. Explicit Retry re-arms Loading once and blocks immediate double-tap.
-        assert!(gate.request_with_reply(returned.login(), false, 6.5, true, err_reply));
-        assert!(!gate.request_with_reply(returned.login(), false, 6.6, true, err_reply));
-        assert!(!gate.drive_visit(returned, 17, false, stamp, err_reply, 6.7));
-        assert_eq!(catalog_intro_status(&catalog, stamp, gate, 6.7), Some(t!("Loading…")));
-        assert!(!gate.may_retry(6.7));
-
-        // 5. Ok(ProfileEdit) without verified owned startup movies also resolves as failed.
-        state.apply(&client::Event::ProfileEdit(Ok(model::ProfileEdit {
-            persona_name: "synthetic profile only".into(),
-            startup_movies_epoch: 2,
-            ..Default::default()
-        })));
-        let catalog = Catalog::current(&state);
-        assert!(!catalog.available);
-        let unverified = ProfileReply::observe(&state, &catalog);
-        assert!(matches!(unverified, ProfileReply::Unverified(_)));
-        assert!(!gate.drive_visit(returned, 18, false, stamp, unverified, 7.0));
+        assert!(!observe_visit(&state, &mut gate, returned, 16, 5.9).0);
+        assert!(gate.waiting && !gate.failed);
+        fail(&mut state, a);
+        let (send, cat) = observe_visit(&state, &mut gate, returned, 17, 6.0);
+        assert!(!send && !cat.available && gate.may_retry(6.0));
+        assert_eq!(catalog_intro_status(&cat, cat.stamp(), gate, 6.0), Some(t!("Startup movie list is unavailable.")));
+        assert!(gate.remaining_wait(false, cat.stamp(), 6.0).is_none());
+        assert!(gate.request_with_reply(returned.login(), false, 6.5, true, MovieReply::observe(&state)));
+        assert!(!gate.request_with_reply(returned.login(), false, 6.6, true, MovieReply::observe(&state)));
+        let b = ticket(11, 2, 2);
+        start(&mut state, b);
+        // Same error is a new accepted terminal, not an unchanged hash.
+        fail(&mut state, a);
+        assert!(!observe_visit(&state, &mut gate, returned, 18, 6.7).0);
+        assert!(gate.waiting);
+        fail(&mut state, b);
+        assert!(!observe_visit(&state, &mut gate, returned, 19, 7.0).0);
         assert!(gate.may_retry(7.0));
-        assert_eq!(
-            catalog_intro_status(&catalog, stamp, gate, 7.0),
-            Some(t!("Startup movie list is unavailable.")),
-        );
-
-        // 6. Returning to Customization on a later visit after failure triggers ONE fresh read.
-        let revisit = Scope { visit: scope.visit + 2, ..scope };
-        assert!(gate.drive_visit(revisit, 25, false, stamp, unverified, 8.0));
-        assert_eq!(catalog_intro_status(&catalog, stamp, gate, 8.0), Some(t!("Loading…")));
-        assert!(!gate.drive_visit(revisit, 26, false, stamp, unverified, 8.1));
-
-        // 7. Empty owned catalog is distinct from loading/failure and cached across returns.
-        state.apply(&client::Event::ProfileEdit(Ok(model::ProfileEdit {
-            startup_movies_owner: 11,
-            startup_movies_epoch: 2,
-            ..Default::default()
-        })));
-        let empty = Catalog::current(&state);
-        assert!(empty.available && empty.rows.is_empty());
-        let empty_stamp = empty.stamp();
-        let empty_reply = ProfileReply::observe(&state, &empty);
-        assert!(!gate.drive_visit(revisit, 27, empty.available, empty_stamp, empty_reply, 9.0));
-        assert_eq!(
-            catalog_intro_status(&empty, empty_stamp, gate, 9.0),
-            Some(t!("You don't own any yet. They're in the Points Shop.")),
-        );
-        assert!(gate.remaining_wait(empty.available, empty_stamp, 9.0).is_none());
-        let cached_return = Scope { visit: scope.visit + 3, ..scope };
-        assert!(!gate.drive_visit(cached_return, 40, empty.available, empty_stamp, empty_reply, 30.0));
-
-        // 8. Owned mixed catalog groups playable items before unavailable ones and stays cached.
-        state.apply(&client::Event::ProfileEdit(Ok(model::ProfileEdit {
-            startup_movies_owner: 11,
-            startup_movies_epoch: 2,
-            startup_movies: vec![unavail(3), playable(9), unavail(1), playable(5)],
-            ..Default::default()
-        })));
-        let mixed = Catalog::current(&state);
-        assert!(mixed.available);
-        assert_eq!(
-            mixed.rows.iter().map(|r| (r.id, r.playable.is_some())).collect::<Vec<_>>(),
-            vec![(5, true), (9, true), (1, false), (3, false)],
-        );
-        let mixed_stamp = mixed.stamp();
-        let mixed_reply = ProfileReply::observe(&state, &mixed);
-        assert!(!gate.drive_visit(cached_return, 41, mixed.available, mixed_stamp, mixed_reply, 31.0));
-        assert_eq!(catalog_intro_status(&mixed, mixed_stamp, gate, 31.0), None);
-        assert!(!gate.drive_visit(Scope { visit: scope.visit + 4, ..scope }, 50,
-            mixed.available, mixed_stamp, mixed_reply, 35.0));
-
-        // 9. Explicit refresh on available catalog that then fails retires Checking immediately.
-        assert!(gate.refresh((11, 2), 35.0, mixed_stamp));
-        assert_eq!(catalog_intro_status(&mixed, mixed_stamp, gate, 35.2), Some(t!("Checking…")));
-        assert!(gate.remaining_wait(mixed.available, mixed_stamp, 35.2).is_some());
-        state.apply(&client::Event::ProfileEdit(Err("refresh failed".into())));
-        let dropped = Catalog::current(&state);
-        assert!(!dropped.available);
-        let drop_reply = ProfileReply::observe(&state, &dropped);
-        assert!(!gate.drive_visit(Scope { visit: scope.visit + 4, ..scope }, 51,
-            dropped.available, dropped.stamp(), drop_reply, 36.0));
-        assert!(gate.may_retry(36.0));
-        assert_eq!(
-            catalog_intro_status(&dropped, dropped.stamp(), gate, 36.0),
-            Some(t!("Startup movie list is unavailable.")),
-        );
-
-        // 10. Link drop retires ownership and new epoch cleanly starts a first-arrival read.
+        let revisit = Scope { visit: 7, ..scope };
+        assert!(observe_visit(&state, &mut gate, revisit, 25, 8.0).0);
+        let c = ticket(11, 2, 3);
+        start(&mut state, c);
+        ready(&mut state, c, vec![]);
+        let (_, empty) = observe_visit(&state, &mut gate, revisit, 26, 9.0);
+        assert!(empty.available && empty.rows.is_empty() && !gate.waiting);
+        assert_eq!(catalog_intro_status(&empty, empty.stamp(), gate, 9.0), Some(t!("You don't own any yet. They're in the Points Shop.")));
+        let cached_return = Scope { visit: 8, ..scope };
+        assert!(!observe_visit(&state, &mut gate, cached_return, 40, 30.0).0);
+        let playable = |id| ProfileItemChoice { id, app_id: 42, name: format!("Playable {id}"),
+            movie: format!("items/42/movie_{id}.mp4"), image: format!("items/42/poster_{id}.png"), ..Default::default() };
+        let unavailable = |id| ProfileItemChoice { id, app_id: 42, name: format!("Unavailable {id}"),
+            image: format!("items/42/poster_{id}.png"), ..Default::default() };
+        let rows = vec![unavailable(3), playable(9), unavailable(1), playable(5)];
+        let d = ticket(11, 2, 4);
+        start(&mut state, d);
+        ready(&mut state, d, rows.clone());
+        let (_, mixed) = observe_visit(&state, &mut gate, cached_return, 41, 31.0);
+        assert_eq!(mixed.rows.iter().map(|r| (r.id, r.playable.is_some())).collect::<Vec<_>>(),
+            vec![(5,true),(9,true),(1,false),(3,false)]);
+        assert_eq!(catalog_intro_status(&mixed, mixed.stamp(), gate, 31.0), None);
+        assert!(gate.refresh(scope.login(), 35.0, MovieReply::observe(&state)));
+        assert_eq!(catalog_intro_status(&mixed, mixed.stamp(), gate, 35.1), Some(t!("Checking…")));
+        let e = ticket(11, 2, 5);
+        start(&mut state, e);
+        ready(&mut state, d, rows.clone()); // old success cannot retire checking
+        let (_, pending) = observe_visit(&state, &mut gate, cached_return, 42, 35.2);
+        assert!(!pending.available && gate.waiting);
+        ready(&mut state, e, rows);
+        let (_, same) = observe_visit(&state, &mut gate, cached_return, 43, 35.3);
+        assert!(same.available && !gate.waiting && !gate.refreshing);
+        assert_eq!(same.rows, mixed.rows);
+        assert_ne!(same.stamp(), mixed.stamp());
+        assert_eq!(catalog_intro_status(&same, same.stamp(), gate, 35.3), None);
         state.apply(&client::Event::Link(client::Link::Offline));
         assert!(!Catalog::current(&state).available);
         gate.observe(None);
-        state.apply(&client::Event::LaunchEpoch { owner: 11, epoch: 3 });
-        state.apply(&client::Event::Link(client::Link::Online));
-        let fresh_scope = Scope { owner: 11, epoch: 3, visit: 9, since: 1 };
-        let fresh_cat = Catalog::current(&state);
-        let fresh_reply = ProfileReply::observe(&state, &fresh_cat);
-        assert!(gate.drive_visit(fresh_scope, 60, fresh_cat.available, fresh_cat.stamp(), fresh_reply, 40.0));
+        login(&mut state, 11, 3);
+        let fresh = Scope { epoch:3, visit:9, ..scope };
+        assert!(observe_visit(&state, &mut gate, fresh, 60, 40.0).0);
+    }
+
+    #[test]
+    fn m29yn_catalog_retry_masks_late_old_success_and_cross_account_reply() {
+        let mut state = client::State::default();
+        login(&mut state, 11, 2);
+        let a = ticket(11, 2, 1);
+        start(&mut state, a);
+        let scope = Scope { owner:11, epoch:2, visit:1, since:0 };
+        let mut gate = LoadGate::default();
+        // An already pending startup read is adopted, not resent.
+        assert!(!observe_visit(&state, &mut gate, scope, 1, 1.0).0);
+        assert!(gate.waiting);
+        assert!(gate.request_with_reply(scope.login(), false, 16.0, true, MovieReply::observe(&state)));
+        ready(&mut state, a, vec![]); // old terminal races before actor accepts retry
+        let (_, stale) = observe_visit(&state, &mut gate, scope, 2, 16.1);
+        assert!(!stale.available && gate.waiting);
+        let b = ticket(11, 2, 2);
+        start(&mut state, b);
+        ready(&mut state, b, vec![]);
+        let (_, fresh) = observe_visit(&state, &mut gate, scope, 3, 16.2);
+        assert!(fresh.available && !gate.waiting);
+        state.apply(&client::Event::Link(client::Link::Offline));
+        login(&mut state, 12, 3);
+        let other = Scope { owner:12, epoch:3, ..scope };
+        assert!(observe_visit(&state, &mut gate, other, 4, 17.0).0);
+        ready(&mut state, b, vec![]);
+        assert!(!observe_visit(&state, &mut gate, other, 5, 17.1).1.available);
+        state.apply(&client::Event::Link(client::Link::Offline));
+        login(&mut state, 11, 4);
+        let again = Scope { epoch:4, ..scope };
+        assert!(observe_visit(&state, &mut gate, again, 6, 18.0).0);
+        start(&mut state, b);
+        ready(&mut state, b, vec![]);
+        assert!(!observe_visit(&state, &mut gate, again, 7, 18.1).1.available);
+        let c = ticket(11,4,3);
+        start(&mut state,c);
+        fail(&mut state,c);
+        assert!(!observe_visit(&state,&mut gate,again,8,18.2).1.available);
+        assert!(gate.failed && !gate.waiting);
+    }
+
+    #[test]
+    fn m29yn_retry_before_start_receipt_does_not_guess_which_command_won() {
+        let mut state = client::State::default();
+        login(&mut state, 11, 2);
+        let scope = Scope { owner:11, epoch:2, visit:1, since:0 };
+        let mut gate = LoadGate::default();
+        assert!(observe_visit(&state, &mut gate, scope, 1, 1.0).0);
+        assert!(gate.request_with_reply(scope.login(), false, 16.0, true, MovieReply::None));
+        let a = ticket(11,2,1);
+        start(&mut state, a);
+        ready(&mut state, a, vec![]);
+        let (_, stale) = observe_visit(&state, &mut gate, scope, 2, 16.1);
+        assert!(!stale.available && gate.waiting);
+        let b = ticket(11,2,2);
+        start(&mut state, b);
+        ready(&mut state, b, vec![]);
+        let (_, fresh) = observe_visit(&state, &mut gate, scope, 3, 16.2);
+        assert!(fresh.available && !gate.waiting);
     }
 
     #[test]
@@ -2098,9 +2071,8 @@ mod tests {
         let mut failed_gate = loading_gate;
         failed_gate.observe_reply(
             (11, 2),
-            false,
-            Catalog::default().stamp(),
-            ProfileReply::Err(Id::new("synthetic-err")),
+            MovieReply::Failed(ticket(11, 2, 1)),
+            1.3,
         );
         let mut ready_gate = LoadGate::default();
         ready_gate.observe(Some((11, 2)));

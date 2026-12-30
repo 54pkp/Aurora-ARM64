@@ -102,6 +102,29 @@ fn readback_status(read: &PrivateAppReadback, scope: Scope, state: &State) -> Op
     Some(Status::Ready { private, dlc: ids.len().checked_sub(1)?, mixed })
 }
 
+/// Distinguishes flipping the game's current privacy mark from aligning mixed
+/// owned DLC to match the game's already-published state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum ReviewMode {
+    Invert,
+    AlignDlcToGame,
+}
+
+/// Only a proven current `Ready` readback can admit a privacy review.
+/// Same-value desired state is rejected unless owned DLC is strictly mixed.
+pub(in crate::bigpicture) fn review_mode_for_status(
+    status: Status,
+    desired: bool,
+) -> Option<ReviewMode> {
+    match status {
+        Status::Ready { private, .. } if desired != private => Some(ReviewMode::Invert),
+        Status::Ready { private, dlc, mixed: true } if desired == private && dlc > 0 => {
+            Some(ReviewMode::AlignDlcToGame)
+        }
+        _ => None,
+    }
+}
+
 /// A review can only be executed after the same visible page and a later
 /// independent input. It is consumed on attempt, not on success.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +143,17 @@ impl ReviewGate {
 
 struct Review {
     gate: ReviewGate,
+    mode: ReviewMode,
     readback: PrivateAppReadback,
+    opener: Id,
+    dlc: usize,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct SyntheticReview {
+    gate: ReviewGate,
+    mode: ReviewMode,
     opener: Id,
     dlc: usize,
 }
@@ -150,6 +183,12 @@ pub(in crate::bigpicture) struct Panel {
     pending: Option<PendingChange>,
     fault: Option<Status>,
     review_return: Option<Scope>,
+    #[cfg(test)]
+    synthetic_status: Option<(Scope, Status)>,
+    #[cfg(test)]
+    synthetic_review: Option<SyntheticReview>,
+    #[cfg(test)]
+    synthetic_confirm_writes: Vec<(Scope, bool, ReviewMode)>,
 }
 
 impl Panel {
@@ -163,6 +202,11 @@ impl Panel {
         self.review_return = None;
         self.scope = None;
         self.frame = None;
+        #[cfg(test)]
+        {
+            self.synthetic_status = None;
+            self.synthetic_review = None;
+        }
         self.bump();
     }
 
@@ -175,7 +219,11 @@ impl Panel {
     }
 
     pub(in crate::bigpicture) fn revision(&self) -> u64 { self.revision }
-    pub(in crate::bigpicture) fn reviewing(&self) -> bool { self.review.is_some() }
+    pub(in crate::bigpicture) fn reviewing(&self) -> bool {
+        #[cfg(test)]
+        if self.synthetic_review.is_some() { return true; }
+        self.review.is_some()
+    }
     pub(in crate::bigpicture) fn waiting(&self) -> bool {
         self.pending.is_some() || self.watch.as_ref().is_some_and(|w| matches!(w.state(),
             PrivateAppViewState::Loading | PrivateAppViewState::Applying))
@@ -185,6 +233,13 @@ impl Panel {
         self.watch = None;
         if let Some(review) = self.review.take() {
             self.review_return = Some(review.gate.scope);
+        }
+        #[cfg(test)]
+        {
+            if let Some(review) = self.synthetic_review.take() {
+                self.review_return = Some(review.gate.scope);
+            }
+            self.synthetic_status = None;
         }
         self.pending = None;
         self.fault = Some(reason);
@@ -261,6 +316,21 @@ impl Panel {
             return result;
         }
         if let Some(fault) = self.fault { return fault; }
+        #[cfg(test)]
+        if let Some((saved_scope, saved_status)) = self.synthetic_status {
+            if saved_scope == scope {
+                if self.synthetic_review.is_some_and(|r|
+                    r.gate.scope != scope
+                        || review_mode_for_status(saved_status, r.gate.desired) != Some(r.mode))
+                {
+                    self.fail(Status::Expired);
+                    return Status::Expired;
+                }
+                return saved_status;
+            }
+            self.fail(Status::Expired);
+            return Status::Expired;
+        }
         match self.watch.as_ref().map(PrivateAppWatch::state) {
             None => Status::Unread,
             Some(PrivateAppViewState::Loading) => Status::Loading,
@@ -273,7 +343,9 @@ impl Panel {
             Some(PrivateAppViewState::Ready(read)) => {
                 if let Some(status) = readback_status(&read, scope, state) {
                     if self.review.as_ref().is_some_and(|r|
-                        readback_status(&r.readback, scope, state).is_none()) {
+                        readback_status(&r.readback, scope, state).is_none_or(|live|
+                            review_mode_for_status(live, r.gate.desired) != Some(r.mode)))
+                    {
                         self.fail(Status::Expired);
                         return Status::Expired;
                     }
@@ -286,25 +358,50 @@ impl Panel {
         }
     }
 
-    pub(in crate::bigpicture) fn review_details(&self) -> Option<(bool, usize, Id)> {
-        self.review.as_ref().map(|r| (r.gate.desired, r.dlc, r.opener))
+    pub(in crate::bigpicture) fn review_details(&self) -> Option<(bool, usize, Id, ReviewMode)> {
+        #[cfg(test)]
+        if let Some(r) = self.synthetic_review {
+            return Some((r.gate.desired, r.dlc, r.opener, r.mode));
+        }
+        self.review.as_ref().map(|r| (r.gate.desired, r.dlc, r.opener, r.mode))
     }
 
     pub(in crate::bigpicture) fn begin_review(&mut self, scope: Scope, state: &State,
         frame: u64, opener: Id, desired: bool) -> bool {
-        if self.review.is_some() || self.pending.is_some() { return false; }
+        if self.reviewing() || self.pending.is_some() { return false; }
+        #[cfg(test)]
+        if let Some((saved_scope, saved_status)) = self.synthetic_status {
+            if self.scope != Some(scope) || saved_scope != scope || !scope.current(state)
+                || self.fault.is_some()
+            {
+                return false;
+            }
+            let Some(mode) = review_mode_for_status(saved_status, desired) else { return false };
+            let Status::Ready { dlc, .. } = saved_status else { return false };
+            self.bump();
+            self.synthetic_review = Some(SyntheticReview {
+                gate: ReviewGate { scope, shown_at: frame, revision: self.revision, desired },
+                mode, opener, dlc,
+            });
+            return true;
+        }
         let Some(readback) = self.readback(scope, state) else { return false };
-        let Some(Status::Ready { private, dlc, .. }) = readback_status(&readback, scope, state) else { return false };
-        if desired == private { return false; }
+        let Some(status @ Status::Ready { dlc, .. }) = readback_status(&readback, scope, state) else { return false };
+        let Some(mode) = review_mode_for_status(status, desired) else { return false };
         self.bump();
         self.review = Some(Review {
             gate: ReviewGate { scope, shown_at: frame, revision: self.revision, desired },
-            readback, opener, dlc,
+            mode, readback, opener, dlc,
         });
         true
     }
 
     pub(in crate::bigpicture) fn cancel_review(&mut self) -> Option<Id> {
+        #[cfg(test)]
+        if let Some(review) = self.synthetic_review.take() {
+            self.bump();
+            return Some(review.opener);
+        }
         let opener = self.review.take()?.opener;
         self.bump();
         Some(opener)
@@ -312,13 +409,38 @@ impl Panel {
 
     pub(in crate::bigpicture) fn confirm(&mut self, scope: Option<Scope>, state: &State,
         client: &Client, frame: u64, revision: u64) -> bool {
+        #[cfg(test)]
+        if let Some(review) = self.synthetic_review.take() {
+            self.bump();
+            let valid_status = self.synthetic_status
+                .filter(|(saved_scope, _)| *saved_scope == review.gate.scope)
+                .map(|(_, status)| status);
+            if self.scope != scope
+                || !review.gate.admits(scope, frame, revision)
+                || !review.gate.scope.current(state)
+                || valid_status.is_none_or(|s| review_mode_for_status(s, review.gate.desired) != Some(review.mode))
+            {
+                self.fail(Status::Expired);
+                return false;
+            }
+            self.synthetic_confirm_writes.push((review.gate.scope, review.gate.desired, review.mode));
+            return true;
+        }
         // Consume before checking/queueing. Duplicate confirmation never
         // retries a timed-out or uncertain native operation.
         let Some(review) = self.review.take() else { return false };
         self.bump();
         if self.scope != scope || !review.gate.admits(scope, frame, revision)
             || !review.gate.scope.current(state)
-            || readback_status(&review.readback, review.gate.scope, state).is_none() {
+        {
+            self.fail(Status::Expired);
+            return false;
+        }
+        let Some(observed) = readback_status(&review.readback, review.gate.scope, state) else {
+            self.fail(Status::Expired);
+            return false;
+        };
+        if review_mode_for_status(observed, review.gate.desired) != Some(review.mode) {
             self.fail(Status::Expired);
             return false;
         }
@@ -330,6 +452,40 @@ impl Panel {
         };
         self.pending = Some(PendingChange { desired: review.gate.desired, reply: Some(reply) });
         true
+    }
+
+    #[cfg(test)]
+    pub(in crate::bigpicture) fn inject_test_status(&mut self, scope: Scope, status: Status) {
+        self.fault = None;
+        self.synthetic_status = Some((scope, status));
+        self.bump();
+    }
+
+    #[cfg(test)]
+    pub(in crate::bigpicture) fn take_test_confirm_writes(&mut self) -> Vec<(Scope, bool, ReviewMode)> {
+        std::mem::take(&mut self.synthetic_confirm_writes)
+    }
+
+    #[cfg(test)]
+    pub(in crate::bigpicture) fn apply_test_readback_outcome(
+        &mut self,
+        scope: Scope,
+        desired: bool,
+        observed: Status,
+    ) -> Status {
+        let result = change_status(desired, observed);
+        match result {
+            Status::Ready { .. } => {
+                self.fault = None;
+                self.synthetic_status = Some((scope, result));
+                self.bump();
+            }
+            Status::Applying => {
+                self.synthetic_status = Some((scope, Status::Applying));
+            }
+            reason => self.fail(reason),
+        }
+        result
     }
 }
 
@@ -431,16 +587,134 @@ mod tests {
 
     #[test]
     fn m24l_private_game_confirmation_requires_matching_published_readback() {
+        use client::{CurrentCatalogLicense, Event, Link};
         let public = Status::Ready { private: false, dlc: 2, mixed: false };
         let private = Status::Ready { private: true, dlc: 2, mixed: false };
-        let mixed = Status::Ready { private: true, dlc: 2, mixed: true };
+        let mixed_private = Status::Ready { private: true, dlc: 2, mixed: true };
+        let mixed_public = Status::Ready { private: false, dlc: 2, mixed: true };
         assert_eq!(change_status(true, Status::Applying), Status::Applying);
         assert_eq!(change_status(true, public), Status::Mismatch);
-        assert_eq!(change_status(true, mixed), Status::Mismatch);
+        assert_eq!(change_status(true, mixed_private), Status::Mismatch);
         assert_eq!(change_status(true, private), private);
         assert_eq!(change_status(false, public), public);
+        assert_eq!(change_status(false, mixed_public), Status::Mismatch);
         assert_eq!(change_status(false, Status::Unavailable), Status::Unavailable);
         assert_eq!(public.label_for_lang(i18n::Lang::English), "Not marked as private");
+        assert_eq!(private.label_for_lang(i18n::Lang::SimplifiedChinese), "私密");
+        assert_eq!(public.label_for_lang(i18n::Lang::SimplifiedChinese), "未标记为私密");
+
+        // Exact mixed readback admits both directions (align to current game mark OR invert),
+        // while non-mixed same-value never admits a review or queues a write.
+        assert_eq!(review_mode_for_status(mixed_private, true), Some(ReviewMode::AlignDlcToGame));
+        assert_eq!(review_mode_for_status(mixed_private, false), Some(ReviewMode::Invert));
+        assert_eq!(review_mode_for_status(mixed_public, false), Some(ReviewMode::AlignDlcToGame));
+        assert_eq!(review_mode_for_status(mixed_public, true), Some(ReviewMode::Invert));
+        assert_eq!(review_mode_for_status(private, true), None);
+        assert_eq!(review_mode_for_status(public, false), None);
+        assert_eq!(review_mode_for_status(Status::Ready { private: true, dlc: 0, mixed: true }, true), None);
+        for non_ready in [Status::Unread, Status::Loading, Status::Applying, Status::TimedOut, Status::Rejected, Status::Mismatch] {
+            assert_eq!(review_mode_for_status(non_ready, true), None);
+            assert_eq!(review_mode_for_status(non_ready, false), None);
+        }
+
+        // Full Panel lifecycle: bidirectional mixed convergence, non-mixed rejection,
+        // cancel/back/account-switch zero writes, and failed/still-mixed no false success.
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "owner_a".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Apps(vec![
+            model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() },
+            model::OwnedApp { app_id: 100, kind: "dlc".into(), parent: Some(42), ..Default::default() },
+            model::OwnedApp { app_id: 101, kind: "dlc".into(), parent: Some(42), ..Default::default() },
+        ]));
+        let receipt = |owner, epoch, turn, apps: &[AppId]| Event::CurrentCatalogLicense(
+            CurrentCatalogLicense {
+                owner, epoch, turn,
+                apps: Some(std::sync::Arc::new(apps.iter().copied().collect())),
+            },
+        );
+        state.apply(&receipt(7, 9, 1, &[42, 100, 101]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        let live = scope(7, 9, 42, 1);
+        let align_opener = Id::unique("fixture-align");
+        let invert_opener = Id::unique("fixture-invert");
+
+        // 1. Non-mixed same-value never opens review or queues a write.
+        let mut panel = Panel::default();
+        panel.enter(Some(live), 1);
+        panel.inject_test_status(live, private);
+        assert!(!panel.begin_review(live, &state, 1, align_opener, true));
+        assert!(!panel.reviewing());
+        assert!(panel.take_test_confirm_writes().is_empty());
+        panel.inject_test_status(live, public);
+        assert!(!panel.begin_review(live, &state, 1, align_opener, false));
+        assert!(!panel.reviewing());
+        assert!(panel.take_test_confirm_writes().is_empty());
+
+        // 2. Mixed game=Private / DLC=Public: align to Private, cancel/back zero writes,
+        //    same-frame confirm rejected, later-frame confirm succeeds only after converged readback.
+        panel.enter(Some(live), 2);
+        panel.inject_test_status(live, mixed_private);
+        assert!(panel.begin_review(live, &state, 2, align_opener, true));
+        assert_eq!(panel.review_details(), Some((true, 2, align_opener, ReviewMode::AlignDlcToGame)));
+        // Cancel restores opener and writes nothing.
+        assert_eq!(panel.cancel_review(), Some(align_opener));
+        assert!(!panel.reviewing());
+        assert!(panel.take_test_confirm_writes().is_empty());
+
+        // Reopen, same-frame confirm is blocked (no write, review retired as Expired).
+        assert!(panel.begin_review(live, &state, 2, align_opener, true));
+        let rev_same = panel.revision();
+        assert!(!panel.confirm(Some(live), &state, &client, 2, rev_same));
+        assert!(panel.take_test_confirm_writes().is_empty());
+        assert_eq!(panel.status(&state), Status::Expired);
+
+        // Reopen on next frame, confirm on later frame, verify still-mixed fails with Mismatch (no false success).
+        panel.enter(Some(live), 3);
+        panel.inject_test_status(live, mixed_private);
+        assert!(panel.begin_review(live, &state, 3, align_opener, true));
+        let rev = panel.revision();
+        panel.enter(Some(live), 4);
+        assert!(panel.confirm(Some(live), &state, &client, 4, rev));
+        assert_eq!(panel.take_test_confirm_writes(), vec![(live, true, ReviewMode::AlignDlcToGame)]);
+        assert_eq!(panel.apply_test_readback_outcome(live, true, mixed_private), Status::Mismatch);
+        assert_eq!(panel.status(&state), Status::Mismatch);
+        assert_eq!(panel.apply_test_readback_outcome(live, true, Status::TimedOut), Status::TimedOut);
+        assert_eq!(panel.status(&state), Status::TimedOut);
+        assert_eq!(panel.apply_test_readback_outcome(live, true, private), private);
+        assert_eq!(panel.status(&state), private);
+
+        // 3. Mixed game=Public / DLC=Private: align to Public (desired=false) works cleanly.
+        panel.enter(Some(live), 5);
+        panel.inject_test_status(live, mixed_public);
+        assert!(panel.begin_review(live, &state, 5, align_opener, false));
+        assert_eq!(panel.review_details(), Some((false, 2, align_opener, ReviewMode::AlignDlcToGame)));
+        let rev = panel.revision();
+        panel.enter(Some(live), 6);
+        assert!(panel.confirm(Some(live), &state, &client, 6, rev));
+        assert_eq!(panel.take_test_confirm_writes(), vec![(live, false, ReviewMode::AlignDlcToGame)]);
+        assert_eq!(panel.apply_test_readback_outcome(live, false, mixed_public), Status::Mismatch);
+        assert_eq!(panel.apply_test_readback_outcome(live, false, public), public);
+        assert_eq!(panel.status(&state), public);
+
+        // 4. Reverse action on mixed remains distinct (`ReviewMode::Invert`), and account switch/retire writes nothing.
+        panel.enter(Some(live), 7);
+        panel.inject_test_status(live, mixed_private);
+        assert!(panel.begin_review(live, &state, 7, invert_opener, false));
+        assert_eq!(panel.review_details(), Some((false, 2, invert_opener, ReviewMode::Invert)));
+        let rev_before_switch = panel.revision();
+        state.apply(&Event::LoggedIn { steam_id: 8, account: "owner_b".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 10 });
+        state.apply(&Event::Apps(vec![
+            model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() },
+        ]));
+        state.apply(&receipt(8, 10, 1, &[42]));
+        assert!(!panel.confirm(Some(live), &state, &client, 8, rev_before_switch));
+        assert!(panel.take_test_confirm_writes().is_empty());
+        assert_eq!(panel.status(&state), Status::Unavailable);
     }
 
     #[test]

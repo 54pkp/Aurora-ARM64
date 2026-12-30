@@ -1001,6 +1001,260 @@ fn w20_cloud_touch_does_not_reach_a_different_copy_or_report() {
     assert_eq!(cloud_properties_row_id("bp-manage-cloud-review", 42, None), Id::unique(("bp-manage-cloud-review", 42u32)));
 }
 
+const MANIFEST_PROBE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const MANIFEST_VDF_MAX_DEPTH: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ManifestStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    sha256: [u8; 32],
+}
+
+fn parse_manifest_build_bytes(bytes: &[u8]) -> (u64, String) {
+    enum Tok {
+        Str(String),
+        Open,
+        Close,
+    }
+    struct Scanner<'a> {
+        text: &'a str,
+        src: &'a [u8],
+        pos: usize,
+    }
+    impl Scanner<'_> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn quoted(&mut self) -> Option<String> {
+            self.pos += 1;
+            let start = self.pos;
+            while self.pos < self.src.len() {
+                match self.src[self.pos] {
+                    b'"' => {
+                        let out = self.text[start..self.pos].to_owned();
+                        self.pos += 1;
+                        return Some(out);
+                    }
+                    b'\\' => {
+                        let mut buf = Vec::with_capacity(self.pos - start + 16);
+                        buf.extend_from_slice(&self.src[start..self.pos]);
+                        while let Some(&c) = self.src.get(self.pos) {
+                            self.pos += 1;
+                            match c {
+                                b'"' => return Some(String::from_utf8_lossy(&buf).into_owned()),
+                                b'\\' => {
+                                    let esc = *self.src.get(self.pos)?;
+                                    self.pos += 1;
+                                    buf.push(match esc {
+                                        b'n' => b'\n',
+                                        b't' => b'\t',
+                                        b'r' => b'\r',
+                                        other => other,
+                                    });
+                                }
+                                other => buf.push(other),
+                            }
+                        }
+                        return None;
+                    }
+                    _ => self.pos += 1,
+                }
+            }
+            None
+        }
+        fn bare(&mut self) -> String {
+            let start = self.pos;
+            while self.pos < self.src.len() {
+                let c = self.src[self.pos];
+                if c.is_ascii_whitespace()
+                    || matches!(c, b'{' | b'}' | b'"' | b'[')
+                    || (c == b'/' && self.src.get(self.pos + 1) == Some(&b'/'))
+                {
+                    break;
+                }
+                self.pos += 1;
+            }
+            self.text[start..self.pos].to_owned()
+        }
+        fn next_tok(&mut self) -> Result<Option<Tok>, ()> {
+            loop {
+                self.skip_ws();
+                let Some(&c) = self.src.get(self.pos) else {
+                    return Ok(None);
+                };
+                match c {
+                    b'/' if self.src.get(self.pos + 1) == Some(&b'/') => {
+                        while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
+                            self.pos += 1;
+                        }
+                    }
+                    b'[' => {
+                        while self.pos < self.src.len() && self.src[self.pos] != b']' {
+                            self.pos += 1;
+                        }
+                        if self.pos < self.src.len() {
+                            self.pos += 1;
+                        }
+                    }
+                    b'{' => {
+                        self.pos += 1;
+                        return Ok(Some(Tok::Open));
+                    }
+                    b'}' => {
+                        self.pos += 1;
+                        return Ok(Some(Tok::Close));
+                    }
+                    b'"' => return self.quoted().map(|s| Some(Tok::Str(s))).ok_or(()),
+                    _ => return Ok(Some(Tok::Str(self.bare()))),
+                }
+            }
+        }
+        fn skip_object(&mut self, depth: usize) -> Result<(), ()> {
+            if depth >= MANIFEST_VDF_MAX_DEPTH {
+                return Err(());
+            }
+            loop {
+                match self.next_tok()? {
+                    Some(Tok::Close) => return Ok(()),
+                    Some(Tok::Str(_)) => match self.next_tok()? {
+                        Some(Tok::Str(_)) => {}
+                        Some(Tok::Open) => self.skip_object(depth + 1)?,
+                        _ => return Err(()),
+                    },
+                    _ => return Err(()),
+                }
+            }
+        }
+    }
+
+    let Ok(raw_text) = std::str::from_utf8(bytes) else {
+        return (0, "public".into());
+    };
+    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+    let mut sc = Scanner { text, src: text.as_bytes(), pos: 0 };
+    let mut seen_app_state = false;
+    let mut build: Option<u64> = None;
+    let mut seen_build = false;
+    let mut beta: Option<String> = None;
+    let mut seen_user_config = false;
+
+    let parse_all = (|| -> Result<(), ()> {
+        while let Some(tok) = sc.next_tok()? {
+            let Tok::Str(key) = tok else { return Err(()); };
+            match sc.next_tok()? {
+                Some(Tok::Str(_)) => {
+                    if !seen_app_state && key.eq_ignore_ascii_case("AppState") {
+                        seen_app_state = true;
+                    }
+                }
+                Some(Tok::Open) => {
+                    if !seen_app_state && key.eq_ignore_ascii_case("AppState") {
+                        seen_app_state = true;
+                        loop {
+                            match sc.next_tok()? {
+                                Some(Tok::Close) => break,
+                                Some(Tok::Str(k)) => match sc.next_tok()? {
+                                    Some(Tok::Str(v)) => {
+                                        if !seen_build && k.eq_ignore_ascii_case("buildid") {
+                                            seen_build = true;
+                                            build = v.trim().parse::<u64>().ok();
+                                        } else if !seen_user_config && k.eq_ignore_ascii_case("UserConfig") {
+                                            seen_user_config = true;
+                                        }
+                                    }
+                                    Some(Tok::Open) => {
+                                        if !seen_build && k.eq_ignore_ascii_case("buildid") {
+                                            seen_build = true;
+                                            sc.skip_object(2)?;
+                                        } else if !seen_user_config && k.eq_ignore_ascii_case("UserConfig") {
+                                            seen_user_config = true;
+                                            let mut seen_beta = false;
+                                            loop {
+                                                match sc.next_tok()? {
+                                                    Some(Tok::Close) => break,
+                                                    Some(Tok::Str(uk)) => match sc.next_tok()? {
+                                                        Some(Tok::Str(uv)) => {
+                                                            if !seen_beta && uk.eq_ignore_ascii_case("BetaKey") {
+                                                                seen_beta = true;
+                                                                if !uv.is_empty() {
+                                                                    beta = Some(uv);
+                                                                }
+                                                            }
+                                                        }
+                                                        Some(Tok::Open) => {
+                                                            if !seen_beta && uk.eq_ignore_ascii_case("BetaKey") {
+                                                                seen_beta = true;
+                                                            }
+                                                            sc.skip_object(3)?;
+                                                        }
+                                                        _ => return Err(()),
+                                                    },
+                                                    _ => return Err(()),
+                                                }
+                                            }
+                                        } else {
+                                            sc.skip_object(2)?;
+                                        }
+                                    }
+                                    _ => return Err(()),
+                                },
+                                _ => return Err(()),
+                            }
+                        }
+                    } else {
+                        sc.skip_object(1)?;
+                    }
+                }
+                _ => return Err(()),
+            }
+        }
+        Ok(())
+    })();
+
+    if parse_all.is_err() {
+        return (0, "public".into());
+    }
+    (build.unwrap_or(0), beta.unwrap_or_else(|| "public".into()))
+}
+
+fn probe_manifest_build(game: &model::InstalledGame) -> (Option<ManifestStamp>, (u64, String)) {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+    let path = game
+        .library
+        .join("steamapps")
+        .join(format!("appmanifest_{}.acf", game.app_id));
+    let Ok(file) = std::fs::File::open(&path) else {
+        return (None, (0, "public".into()));
+    };
+    let Ok(meta) = file.metadata() else {
+        return (None, (0, "public".into()));
+    };
+    if !meta.is_file() || meta.len() > MANIFEST_PROBE_MAX_BYTES {
+        return (None, (0, "public".into()));
+    }
+    let mut bytes = Vec::new();
+    if file.take(MANIFEST_PROBE_MAX_BYTES + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 > MANIFEST_PROBE_MAX_BYTES
+    {
+        return (None, (0, "public".into()));
+    }
+    let mut sha256 = [0u8; 32];
+    sha256.copy_from_slice(Sha256::digest(&bytes).as_slice());
+    let stamp = ManifestStamp {
+        path,
+        len: bytes.len() as u64,
+        modified: meta.modified().ok(),
+        sha256,
+    };
+    let parsed = parse_manifest_build_bytes(&bytes);
+    (Some(stamp), parsed)
+}
+
 /// Cached filesystem probes for the currently open Manage page (avoids per-frame I/O).
 #[derive(Default)]
 pub struct ManageState {
@@ -1018,9 +1272,15 @@ pub struct ManageState {
     next_focus: Option<Id>,
     pub(crate) launch: Option<LaunchEdit>,
     pub app_id: Option<AppId>,
-    cache_key: Option<(AppId, Option<(PathBuf, PathBuf)>, u64, Option<u64>, Vec<PathBuf>, bool)>,
+    cache_key: Option<(AppId, Option<(PathBuf, PathBuf)>, u64, Option<u64>, Option<model::InstallState>, Vec<PathBuf>, bool)>,
     probed_at: Option<Instant>,
+    local_scan_rev: Option<u64>,
+    #[cfg(test)]
+    probe_count: u64,
     pub installed_build: (u64, String),
+    installed_build_source: Option<(AppId, PathBuf, PathBuf)>,
+    manifest_stamp: Option<ManifestStamp>,
+    betas_probe_visit: Option<(AppId, (u64, u64), u64)>,
     pub(crate) language_content: Option<client::ipc::LanguageContent>,
     pub installed_depots: Vec<local::manage::InstalledDepot>,
     pub move_targets: Vec<(PathBuf, Option<u64>)>,
@@ -1167,6 +1427,86 @@ impl ManageState {
         true
     }
 
+    pub(crate) fn invalidate_manifest_cache(&mut self) {
+        self.cache_key = None;
+        self.probed_at = None;
+        self.manifest_stamp = None;
+    }
+
+    pub(crate) fn clear_betas_visit(&mut self) {
+        self.betas_probe_visit = None;
+    }
+
+    /// Return the cached `(build_id, branch)` only when it was probed from the
+    /// exact `(app_id, library, install_dir)` copy currently selected.
+    pub(crate) fn installed_build_for_copy(
+        &self,
+        app_id: AppId,
+        installed: Option<&model::InstalledGame>,
+    ) -> Option<(u64, &str)> {
+        let copy = installed.filter(|copy| copy.app_id == app_id)?;
+        (self.app_id == Some(app_id)
+            && self.installed_build.0 != 0
+            && self.installed_build_source.as_ref().is_some_and(|(app, library, install_dir)| {
+                *app == copy.app_id && *library == copy.library && *install_dir == copy.install_dir
+            }))
+        .then_some((self.installed_build.0, self.installed_build.1.as_str()))
+    }
+
+    /// Force an uncached local manifest probe whenever entering or re-entering
+    /// the Betas tab (tab switch, subpage return, reopened visit, frame gap, or
+    /// mismatched installed copy), even within the 10-second cache window.
+    pub(crate) fn refresh_betas_manifest_on_entry(
+        &mut self,
+        app_id: AppId,
+        installed: Option<&model::InstalledGame>,
+        libraries: &[PathBuf],
+        busy: bool,
+        visit: (u64, u64),
+        frame: u64,
+    ) {
+        let copy = installed
+            .filter(|g| g.app_id == app_id)
+            .map(|g| (g.app_id, g.library.clone(), g.install_dir.clone()));
+        let reentered = self.betas_probe_visit.as_ref().is_none_or(|&(last_app, last_visit, last_frame)| {
+            last_app != app_id
+                || last_visit != visit
+                || frame > last_frame.saturating_add(1)
+        });
+        let source_mismatch = self.installed_build_source != copy;
+        if reentered || source_mismatch {
+            self.invalidate_manifest_cache();
+            self.refresh_if_needed(app_id, installed, libraries, busy);
+        }
+        self.betas_probe_visit = Some((app_id, visit, frame));
+    }
+
+    /// Immediately invalidate the 10-second disk probe cache (e.g. when a
+    /// download/update/verify/move/restore finishes) so `installed_depots` and
+    /// `installed_build` refresh on the very next frame without waiting 10s.
+    pub fn invalidate_probe_cache(&mut self, app_id: Option<AppId>) {
+        if app_id.is_none() || self.app_id == app_id {
+            self.invalidate_manifest_cache();
+        }
+    }
+
+    /// Track the desktop local-library scan revision and immediately expire the
+    /// probe cache whenever a new scan lands, even if `size_on_disk` or
+    /// `last_updated` did not change.
+    pub fn observe_local_scan_rev(&mut self, scan_rev: u64) {
+        if self.local_scan_rev != Some(scan_rev) {
+            if self.local_scan_rev.is_some() {
+                self.invalidate_probe_cache(None);
+            }
+            self.local_scan_rev = Some(scan_rev);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_count(&self) -> u64 {
+        self.probe_count
+    }
+
     pub fn refresh_if_needed(
         &mut self,
         app_id: AppId,
@@ -1175,11 +1515,19 @@ impl ManageState {
         busy: bool,
     ) {
         let app_changed = self.app_id != Some(app_id);
-        if !app_changed && self.probed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(10))
-            && self.cache_key.as_ref().is_some_and(|(app, paths, size, stamp, roots, was_busy)| {
+        let installed = installed.filter(|g| g.app_id == app_id);
+        let copy_source = installed.map(|g| (g.app_id, g.library.clone(), g.install_dir.clone()));
+        let manifest_probe = installed.map(probe_manifest_build);
+        let manifest_stamp = manifest_probe.as_ref().and_then(|(stamp, _)| stamp.clone());
+        if !app_changed
+            && self.probed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+            && self.installed_build_source == copy_source
+            && self.manifest_stamp == manifest_stamp
+            && self.cache_key.as_ref().is_some_and(|(app, paths, size, stamp, install_state, roots, was_busy)| {
                 *app == app_id && *was_busy == busy && roots.as_slice() == libraries
                     && *size == installed.map_or(0, |g| g.size_on_disk)
                     && *stamp == installed.and_then(|g| g.last_updated)
+                    && *install_state == installed.map(|g| g.state)
                     && paths.as_ref().map(|(root, dir)| (root, dir)) == installed.map(|g| (&g.library, &g.install_dir))
             })
         {
@@ -1190,6 +1538,7 @@ impl ManageState {
             installed.map(|g| (g.library.clone(), g.install_dir.clone())),
             installed.map_or(0, |g| g.size_on_disk),
             installed.and_then(|g| g.last_updated),
+            installed.map(|g| g.state),
             libraries.to_vec(),
             busy,
         );
@@ -1198,6 +1547,9 @@ impl ManageState {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { self.review = None; self.next_focus = None; self.repair = None; }
             self.app_id = Some(app_id);
+            self.installed_build_source = None;
+            self.manifest_stamp = None;
+            self.betas_probe_visit = None;
             self.revoke_uninstall_grant();
             self.confirm_uninstall = false;
             self.uninstall_focus = None;
@@ -1226,8 +1578,14 @@ impl ManageState {
         }
         self.cache_key = Some(key);
         self.probed_at = Some(Instant::now());
+        #[cfg(test)]
+        {
+            self.probe_count = self.probe_count.saturating_add(1);
+        }
         if let Some(g) = installed {
-            self.installed_build = local::manage::installed_build(g);
+            self.installed_build = manifest_probe.map_or_else(|| (0, "public".into()), |(_, build)| build);
+            self.installed_build_source = copy_source;
+            self.manifest_stamp = manifest_stamp;
             self.language_content = client::ipc::manifest_language_content(g.app_id, &g.install_dir);
             self.installed_depots = local::manage::installed_depots(g);
             self.move_targets = libraries
@@ -1243,6 +1601,8 @@ impl ManageState {
                 .collect();
         } else {
             self.installed_build = (0, "public".into());
+            self.installed_build_source = None;
+            self.manifest_stamp = None;
             self.language_content = None;
             self.installed_depots.clear();
             self.move_targets.clear();
@@ -2292,6 +2652,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let defer_copy = false;
     let offline_apply = client::STANDALONE_ARM && !f.app.state.online();
+    bp.manage.observe_local_scan_rev(f.app.local_rev);
     bp.manage.refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
     if bp.manage.arm_gear_uninstall_review(f.app.state.steam_id, id, installed.as_ref().filter(|_| !secondary)) {
         bp.manage.uninstall_focus = Some(Id::unique(("bp-manage-uninst-cancel", id)));
@@ -4204,5 +4565,174 @@ mod dlc_tests {
         assert!(state.cancel_inline_confirm(&mut focus));
         assert_eq!(state.property_tab, super::GamePropertiesTab::InstalledFiles);
         assert!(!state.confirm_uninstall);
+    }
+
+    #[test]
+    fn m29yn_betas_reopen_and_same_size_manifest_refresh_within_10s() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_a = dir.path().join("lib_a");
+        let lib_b = dir.path().join("lib_b");
+        let apps_a = lib_a.join("steamapps");
+        let apps_b = lib_b.join("steamapps");
+        let install_a = apps_a.join("common").join("SampleGame");
+        let install_b = apps_b.join("common").join("SampleGame");
+        std::fs::create_dir_all(&install_a).unwrap();
+        std::fs::create_dir_all(&install_b).unwrap();
+
+        let acf_a = apps_a.join("appmanifest_42.acf");
+        let acf_b = apps_b.join("appmanifest_42.acf");
+        let v1 = "\"AppState\"\n{\n\t\"appid\"\t\t\"42\"\n\t\"buildid\"\t\t\"1001\"\n\t\"UserConfig\"\n\t{\n\t\t\"BetaKey\"\t\t\"alpha\"\n\t}\n}\n";
+        let v2 = "\"AppState\"\n{\n\t\"appid\"\t\t\"42\"\n\t\"buildid\"\t\t\"1002\"\n\t\"UserConfig\"\n\t{\n\t\t\"BetaKey\"\t\t\"bravo\"\n\t}\n}\n";
+        let v3 = "\"AppState\"\n{\n\t\"appid\"\t\t\"42\"\n\t\"buildid\"\t\t\"1003\"\n\t\"UserConfig\"\n\t{\n\t\t\"BetaKey\"\t\t\"\"\n\t}\n}\n";
+        let vb = "\"AppState\"\n{\n\t\"appid\"\t\t\"42\"\n\t\"buildid\"\t\t\"2001\"\n\t\"UserConfig\"\n\t{\n\t\t\"BetaKey\"\t\t\"nightly\"\n\t}\n}\n";
+        assert_eq!(v1.len(), v2.len(), "regression requires identical manifest byte length");
+        std::fs::write(&acf_a, v1).unwrap();
+        std::fs::write(&acf_b, vb).unwrap();
+
+        let make_copy = |library: &std::path::Path, install_dir: &std::path::Path| model::InstalledGame {
+            app_id: 42,
+            name: "SampleGame".into(),
+            library: library.to_path_buf(),
+            install_dir: install_dir.to_path_buf(),
+            size_on_disk: 8192,
+            last_updated: Some(1_700_000_000),
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let copy_a = make_copy(&lib_a, &install_a);
+        let copy_b = make_copy(&lib_b, &install_b);
+        let libs = vec![lib_a.clone(), lib_b.clone()];
+
+        let mut state = super::ManageState::default();
+        state.refresh_if_needed(42, Some(&copy_a), &libs, false);
+        state.refresh_betas_manifest_on_entry(42, Some(&copy_a), &libs, false, (100, 1), 10);
+        assert_eq!(state.installed_build, (1001, "alpha".into()));
+        assert_eq!(state.installed_build_for_copy(42, Some(&copy_a)), Some((1001, "alpha")));
+        assert_eq!(state.installed_build_for_copy(42, Some(&copy_b)), None, "must not bind copy_a build to copy_b");
+
+        // Overwrite manifest with same InstalledGame size_on_disk, same last_updated,
+        // and identical manifest byte length well within the 10s cache window.
+        std::fs::write(&acf_a, v2).unwrap();
+        state.refresh_if_needed(42, Some(&copy_a), &libs, false);
+        assert_eq!(state.installed_build, (1002, "bravo".into()));
+        assert_eq!(state.installed_build_for_copy(42, Some(&copy_a)), Some((1002, "bravo")));
+
+        // Exit Betas (tab switch / subpage return within 10s) and re-enter after manifest change.
+        state.clear_betas_visit();
+        std::fs::write(&acf_a, v3).unwrap();
+        state.refresh_betas_manifest_on_entry(42, Some(&copy_a), &libs, false, (100, 2), 14);
+        assert_eq!(state.installed_build, (1003, "public".into()));
+        assert_eq!(state.installed_build_for_copy(42, Some(&copy_a)), Some((1003, "public")));
+
+        // Switching to copy_b immediately invalidates copy_a's cached reading.
+        state.refresh_betas_manifest_on_entry(42, Some(&copy_b), &libs, false, (100, 2), 15);
+        assert_eq!(state.installed_build, (2001, "nightly".into()));
+        assert_eq!(state.installed_build_for_copy(42, Some(&copy_b)), Some((2001, "nightly")));
+        assert_eq!(state.installed_build_for_copy(42, Some(&copy_a)), None);
+
+        // Removing the manifest fails closed within 10s instead of reusing stale build/branch.
+        std::fs::remove_file(&acf_b).unwrap();
+        state.refresh_if_needed(42, Some(&copy_b), &libs, false);
+        assert_eq!(state.installed_build, (0, "public".into()));
+        assert_eq!(state.installed_build_for_copy(42, Some(&copy_b)), None);
+    }
+
+    #[test]
+    fn m29yd_download_finished_and_local_scan_rev_invalidate_installed_depots_without_10s_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().to_path_buf();
+        let steamapps = lib.join("steamapps");
+        std::fs::create_dir_all(&steamapps).unwrap();
+        let manifest_path = steamapps.join("appmanifest_4242.acf");
+        let write_manifest = |depots: &[(u32, u64, u64, Option<u32>)]| {
+            let mut body = String::from("\"AppState\"\n{\n\t\"appid\"\t\"4242\"\n\t\"buildid\"\t\"1001\"\n\t\"InstalledDepots\"\n\t{\n");
+            for &(depot, manifest, size, dlc) in depots {
+                body.push_str(&format!("\t\t\"{depot}\"\n\t\t{{\n\t\t\t\"manifest\"\t\"{manifest}\"\n\t\t\t\"size\"\t\"{size}\"\n"));
+                if let Some(dlc_id) = dlc {
+                    body.push_str(&format!("\t\t\t\"dlcappid\"\t\"{dlc_id}\"\n"));
+                }
+                body.push_str("\t\t}\n");
+            }
+            body.push_str("\t}\n}\n");
+            std::fs::write(&manifest_path, body).unwrap();
+        };
+        let game = model::InstalledGame {
+            app_id: 4242,
+            name: "FixtureGame".into(),
+            library: lib.clone(),
+            install_dir: steamapps.join("common").join("FixtureGame"),
+            size_on_disk: 9_216,
+            last_updated: Some(1_700_000_000),
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        write_manifest(&[(100, 11, 8_192, None), (101, 21, 1_024, Some(5001))]);
+
+        let mut bp = super::super::BigPicture::default();
+        let libraries = vec![lib.clone()];
+        bp.manage.observe_local_scan_rev(1);
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 1);
+        assert!(bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5001) && d.size == 1_024));
+        assert!(!bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5002)));
+
+        // Truly unchanged manifest and metadata still use the existing 10s cache.
+        bp.manage.observe_local_scan_rev(1);
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 1, "steady frames stay cached inside 10s window");
+
+        // Unrelated app DownloadFinished must not invalidate app 4242's cache.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut actions = Vec::new();
+        bp.on_event(
+            &client::Event::DownloadFinished { app_id: 9999, result: Ok(String::new()) },
+            &client,
+            7,
+            &mut actions,
+        );
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 1);
+
+        // DownloadFinished for app 4242 invalidates immediately without waiting 10s.
+        write_manifest(&[
+            (100, 11, 8_192, None),
+            (101, 21, 1_024, Some(5001)),
+            (102, 22, 4_096, Some(5002)),
+        ]);
+        bp.on_event(
+            &client::Event::DownloadFinished { app_id: 4242, result: Ok(String::new()) },
+            &client,
+            7,
+            &mut actions,
+        );
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 2);
+        assert!(bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5002) && d.size == 4_096));
+
+        // Local scan revision bump also invalidates immediately even with unchanged metadata.
+        write_manifest(&[(100, 11, 8_192, None), (101, 21, 2_048, Some(5001))]);
+        bp.manage.observe_local_scan_rev(2);
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 3);
+        assert!(bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5001) && d.size == 2_048));
+        assert!(!bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5002)));
+
+        // Beta's byte fingerprint must also refresh DLC rows without an event.
+        write_manifest(&[(100, 11, 8_192, None), (101, 21, 3_072, Some(5001))]);
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 4);
+        assert!(bp.manage.installed_depots.iter().any(|d| d.dlc_app == Some(5001) && d.size == 3_072));
+        // Same bytes, explicit completion for this app: invalidate and re-probe.
+        bp.on_event(
+            &client::Event::DownloadFinished { app_id: 4242, result: Ok(String::new()) },
+            &client, 7, &mut actions,
+        );
+        bp.manage.refresh_if_needed(4242, Some(&game), &libraries, false);
+        assert_eq!(bp.manage.probe_count(), 5);
     }
 }

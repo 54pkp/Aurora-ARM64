@@ -251,7 +251,7 @@ fn re5_left(page: &Page, group: SteamHeaderGroup, signed_in: bool, browser: bool
     if !blank && title.is_some_and(|s| !s.is_empty()) { return Re5Left::Title; }
     if matches!(page, Page::Tab(Tab::Library) | Page::Search | Page::HiddenGames(_)) { return Re5Left::Expanded; }
     #[cfg(all(target_os="linux", target_arch="aarch64"))]
-    if matches!(page, Page::LocalCollections(..) | Page::DeviceCollections(..)) { return Re5Left::Expanded; }
+    if matches!(page, Page::LocalCollections(..) | Page::LocalCollectionEdit(..) | Page::DeviceCollections(..)) { return Re5Left::Expanded; }
     Re5Left::Icon
 }
 
@@ -808,7 +808,7 @@ impl SteamHeaderGroup {
                 Self::ScrollFade { left: ExpandedSearch }
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Page::LocalCollections(..) | Page::DeviceCollections(..) => {
+            Page::LocalCollections(..) | Page::LocalCollectionEdit(..) | Page::DeviceCollections(..) => {
                 Self::ScrollFade { left: ExpandedSearch }
             }
             Page::Settings | Page::GameManage(_) | Page::GameLanguage(_) => {

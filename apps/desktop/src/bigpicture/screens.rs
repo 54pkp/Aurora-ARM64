@@ -225,6 +225,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::LocalCollections(owner, id) => super::collections::page(bp, ui, f, top, owner, id),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::LocalCollectionEdit(owner, origin) => super::collections::local_edit_page(bp, ui, f, top, owner, origin),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::DeviceCollections(owner, group) => {
             if group.is_none() && let Some(height) = dynamic_filter_editor::draw(bp,ui,f,owner) {
                 height
@@ -417,7 +419,7 @@ pub fn x_hint(bp: &BigPicture) -> Option<String> {
         Page::Tab(Tab::Downloads) if steam_skin => Some(t!("Options").into()),
         Page::HiddenGames(_) if steam_skin => Some(t!("Filter").into()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        Page::LocalCollections(..) if steam_skin && !bp.library_search_open => {
+        Page::LocalCollections(..) | Page::LocalCollectionEdit(..) if steam_skin && !bp.library_search_open => {
             Some(t!("Options").into())
         }
         Page::Tab(Tab::Friends) if steam_skin => Some(
@@ -7913,6 +7915,8 @@ struct SteamLibrarySources {
     collection_catalog: Option<std::sync::Arc<Vec<super::collections::CollectionCatalogRow>>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     collection_catalog_version: u64,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    manual_catalog: Option<std::sync::Arc<Vec<super::collections::CollectionCatalogRow>>>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7930,6 +7934,9 @@ struct BpCollectionCatalogStamp {
     private_games_rev: u64,
     import_revision: Option<u64>,
     shortcut_stamp: u64,
+    // A stable displayed key/name does not establish the exact typed member.
+    // Compare only shortcut identities (not the entire Steam catalog).
+    typed_shortcuts: Option<std::sync::Arc<Vec<crate::builtin::library::CollectionShortcutRow>>>,
     local_rev: u64,
     steam_root: std::path::PathBuf,
     libraries_len: usize,
@@ -7946,12 +7953,48 @@ struct BpCollectionCatalogStamp {
 struct BpCollectionCatalogCache {
     stamp: BpCollectionCatalogStamp,
     rows: Option<std::sync::Arc<Vec<super::collections::CollectionCatalogRow>>>,
+    manual_rows: Option<std::sync::Arc<Vec<super::collections::CollectionCatalogRow>>>,
     version: u64,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 static NEXT_COLLECTION_CATALOG_VERSION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn m29yy_manual_catalog_cache_retires_same_route_changed_exact_identity() {
+    use client::collections::member_identity::{Member, ShortcutSource};
+    use crate::builtin::library::CollectionShortcutRow;
+    use std::sync::Arc;
+    let row = |source, entity: &str| CollectionShortcutRow {
+        member: Member::Shortcut { owner: 41, app_id: 42, source, entity: entity.repeat(64) },
+        key: Id::new("synthetic-stable-route"), title: "Same label".into(),
+    };
+    let mut stamp = BpCollectionCatalogStamp {
+        owner: 41, viewer: Some(41), login: 7, demo: false, exiting: false,
+        apps_rev: 1, apps_len: Some(5000), coverage: client::StoreOsCoverage::Complete,
+        collections_generation: 2, private_games_rev: 3, import_revision: Some(4),
+        shortcut_stamp: 5, typed_shortcuts: Some(Arc::new(vec![row(ShortcutSource::UserImport, "a")])),
+        local_rev: 6, steam_root: Default::default(), libraries_len: 1,
+        incomplete_scans: Vec::new(), folders_fingerprint: 8, folders_ready_ptr: 9,
+        folders_ready_set: true, folders_all_ready_ptr: 10, folders_all_ready_set: true,
+    };
+    let cached = BpCollectionCatalogCache { stamp: stamp.clone(), rows: None, manual_rows: None, version: 1 };
+    assert!(cached.stamp == stamp);
+    // Same route/display/count and import generation, but a replaced identity.
+    stamp.typed_shortcuts = Some(Arc::new(vec![row(ShortcutSource::UserImport, "b")]));
+    assert!(cached.stamp != stamp);
+    stamp.typed_shortcuts = Some(Arc::new(vec![row(ShortcutSource::Plugin, "a")]));
+    assert!(cached.stamp != stamp);
+    stamp.typed_shortcuts = Some(Arc::new(Vec::new()));
+    assert!(cached.stamp != stamp);
+    stamp.typed_shortcuts = None;
+    assert!(cached.stamp != stamp);
+    stamp.typed_shortcuts = Some(Arc::new(vec![row(ShortcutSource::UserImport, "a")]));
+    stamp.login += 1;
+    assert!(cached.stamp != stamp);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LibraryFolderDigestKey {
@@ -8405,7 +8448,7 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
         (rows, names)
     } else { (Vec::new(), Default::default()) };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (collection_catalog, collection_catalog_version) =
+    let (collection_catalog, manual_catalog, collection_catalog_version) =
         if bp.steam_library_tab == super::steam_ui::library::LibraryTab::Collections {
             use std::hash::{Hash, Hasher};
             let mut sh = std::collections::hash_map::DefaultHasher::new();
@@ -8413,6 +8456,13 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
             for row in &shortcut_rows {
                 (row.key, &row.name, shortcut_sort_names.get(&row.key)).hash(&mut sh);
             }
+            let typed_shortcuts = if imported.is_some() && visible {
+                with_library(f.app, f.actions, |lib, cx| {
+                    (super::identity::viewer(cx.state) == Some(owner)
+                        && lib.bp_shortcut_count_for(owner).is_some())
+                        .then(|| std::sync::Arc::new(lib.collection_shortcut_members(owner)))
+                }).flatten()
+            } else { None };
             let stamp = BpCollectionCatalogStamp {
                 owner,
                 viewer: super::identity::viewer(&f.app.state),
@@ -8426,6 +8476,7 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
                 private_games_rev,
                 import_revision,
                 shortcut_stamp: sh.finish(),
+                typed_shortcuts,
                 local_rev: f.app.local_rev,
                 steam_root: f.app.local.steam_root.clone(),
                 libraries_len: f.app.local.libraries.len(),
@@ -8440,17 +8491,18 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
             if let Some(cached) = ui.ctx().data(|d| d.get_temp::<BpCollectionCatalogCache>(cache_id))
                 && cached.stamp == stamp
             {
-                (cached.rows, cached.version)
+                (cached.rows, cached.manual_rows, cached.version)
             } else {
                 let rows = dynamic_filter_editor::catalog(ui, f, owner).map(std::sync::Arc::new);
+                let manual_rows = dynamic_filter_editor::manual_catalog(ui, f, owner).map(std::sync::Arc::new);
                 let version = NEXT_COLLECTION_CATALOG_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ui.ctx().data_mut(|d| d.insert_temp(cache_id, BpCollectionCatalogCache {
-                    stamp, rows: rows.clone(), version,
+                    stamp, rows: rows.clone(), manual_rows: manual_rows.clone(), version,
                 }));
-                (rows, version)
+                (rows, manual_rows, version)
             }
         } else {
-            (None, 0)
+            (None, None, 0)
         };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let shortcut_stops = if !bp.in_game() && shortcut_rows.iter().any(|row| row.running) {
@@ -8484,6 +8536,7 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
         shortcut_rows, shortcut_sort_names, shortcut_stops, shortcut_history,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog_version,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] manual_catalog,
     }
 }
 
@@ -8806,7 +8859,7 @@ fn steam_library_fingerprint(bp: &BigPicture, ui: &Ui, f: &Frame, inputs: &Steam
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] {
         (client::collections::local::revision(), bp.local_groups.revision(),
             f.app.local.installations.len(),
-            sources.collection_catalog.is_some(), sources.collection_catalog_version).hash(&mut h);
+            sources.collection_catalog.is_some(), sources.manual_catalog.is_some(), sources.collection_catalog_version).hash(&mut h);
     }
     if library_uses_achievements(inputs.steam_filter.sort_mode, inputs.explicit_search_sort) {
         for row in &f.app.state.achievements { row.hash(&mut h); }
@@ -9377,6 +9430,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         shortcut_rows, shortcut_sort_names, shortcut_stops, shortcut_history,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog_version: _,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] manual_catalog,
     } = sources;
     let favorites = collections_snapshot.favorites.as_ref();
     let hidden = collections_snapshot.hidden.as_ref();
@@ -9392,7 +9446,8 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     if !f.app.demo && owner != 0 {
         for (id, name, _, _) in bp.local_groups.local_collection_entries(owner, 0) {
             let key = CollectionKey::LocalGroup { owner, id };
-            let current = collection_catalog.as_deref().and_then(|catalog|
+            let selected_catalog=if bp.local_groups.manual_group_generation(owner,id).is_some(){manual_catalog.as_deref()}else{collection_catalog.as_deref()};
+            let current = selected_catalog.and_then(|catalog|
                 bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{id}", char::from(0u8)), catalog));
             if let Some(current) = current {
                 let rows = current.rows;
@@ -9846,6 +9901,11 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                 });
             }
             typed_members.set_plan(candidates);
+            if let CollectionKey::LocalGroup{owner,id}=collection {
+                typed_members.generation=bp.local_groups.group_generation(*owner,*id);
+                typed_members.login=f.app.state.launch_epoch;
+                typed_members.manual=bp.local_groups.manual_group_generation(*owner,*id).is_some();
+            }
         }
     }
     let games: Vec<LibraryCapsuleItem> = raw_games.into_iter().map(|r| r.item).collect();
@@ -10099,14 +10159,25 @@ mod dynamic_filter_editor {
     /// installation provider exists here: unknown is not proof of absence.
     pub(super) fn catalog(ui: &Ui, f: &mut Frame, owner: u64)
         -> Option<Vec<groups::CollectionCatalogRow>> {
-        let mut rows = groups::collection_catalog(f, owner)?;
+        let rows=groups::collection_catalog(f,owner)?;
+        Some(bind_catalog_install(ui,f,owner,rows))
+    }
+
+    // Explicit typed manual membership shares the same installation
+    // observation, but never widens dynamic or import creation authority.
+    pub(super) fn manual_catalog(ui:&Ui,f:&mut Frame,owner:u64)->Option<Vec<groups::CollectionCatalogRow>> {
+        let rows=groups::manual_collection_catalog(f,owner)?;
+        Some(bind_catalog_install(ui,f,owner,rows))
+    }
+
+    fn bind_catalog_install(ui:&Ui,f:&mut Frame,owner:u64,mut rows:Vec<groups::CollectionCatalogRow>)->Vec<groups::CollectionCatalogRow>{
         let folders = check_folders(ui, f.app);
         let ready = (!f.app.local.steam_root.as_os_str().is_empty()
             && folders.all_ready.get().is_some()).then(|| folders.ready.get()).flatten();
         let complete = !f.app.local.libraries.is_empty() && f.app.local.incomplete_scans.is_empty();
         groups::bind_dynamic_install(&mut rows, owner, |id|
             (local_observation(ready.map(|m| m.contains_key(&id)), complete), None));
-        Some(rows)
+        rows
     }
 
     fn local_observation(found: Option<bool>, complete: bool) -> Option<bool> {
@@ -10454,13 +10525,72 @@ pub(crate) fn apply_library_action(
         }
         LibraryAction::GameOptions(id) => bp.open_game_gear_menu(id, f.now),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        LibraryAction::OpenMixedShortcutOptions(ticket) => {
+            if ticket.opened_stamp!=(ui.ctx().cumulative_frame_nr(),ui.ctx().cumulative_pass_nr()){return;}
+            if library_filter_scope(bp,f)!=Some(ticket.scope) || f.app.state.launch_epoch!=ticket.login
+                || f.app.demo || f.app.exiting || bp.in_game() || !bp.is_steam_skin() || bp.pin_modal_open() || bp.is_lock_screen_active() || !super::handoff::focused(ui.ctx()) || !ui.is_enabled() || ui.ctx().will_discard()
+            { return; }
+            let current=cached_library_model(bp,ui,f,false);
+            if ticket.target(&current).is_none(){return;}
+            let mut drawer=super::steam_ui::library::LibraryFilterDrawerState::options_menu(f.now);
+            drawer.bind_scope(ticket.scope);
+            drawer.bind_collection_scope(Some(&ticket.collection));
+            drawer.bind_mixed_shortcut(ticket);
+            bp.library_filter_drawer=Some(drawer);
+            bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenModal);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        LibraryAction::MixedShortcutCommand{ticket,command} => {
+            if library_filter_scope(bp,f)!=Some(ticket.scope) || f.app.state.launch_epoch!=ticket.login
+                || f.app.demo || f.app.exiting || bp.in_game() || !bp.is_steam_skin() || bp.pin_modal_open() || bp.is_lock_screen_active() || !super::handoff::focused(ui.ctx()) || ui.ctx().will_discard() {return;}
+            let current=cached_library_model(bp,ui,f,false);
+            if ticket.target(&current).is_none(){return;}
+            match *command {
+                LibraryAction::SetShortcutCover{owner,key} if owner==ticket.scope.owner && key==ticket.key=>{
+                    if let Some(row)=super::shortcuts::scoped_shortcut_row(f,owner,key){super::shortcuts::open_cover_browser(bp,ui,f,&row);}
+                }
+                LibraryAction::ClearShortcutCover{owner,key} if owner==ticket.scope.owner && key==ticket.key=>{
+                    if super::shortcuts::scoped_shortcut_row(f,owner,key).is_some(){super::shortcuts::clear_shortcut_cover(bp,ui,f,key);}
+                }
+                LibraryAction::StopShortcut{owner,key,launch_id} if owner==ticket.scope.owner && key==ticket.key=>{
+                    super::shortcuts::stop_lepton(bp,ui,f,key,owner,launch_id);
+                }
+                LibraryAction::EditMixedMembership(wanted) if wanted==ticket=>{
+                    let super::steam_ui::library::CollectionKey::LocalGroup{owner,id}=ticket.collection else{return;};
+                    if bp.local_groups.manual_group_generation(owner,id)!=Some(ticket.generation){return;}
+                    bp.open(Page::LocalCollectionEdit(owner,super::collections::CollectionEditOrigin::Shortcut{
+                        group:id,key:ticket.key,member:ticket.member,generation:ticket.generation,login:ticket.login
+                    }),f.now);
+                }
+                _=>{}
+            }
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        LibraryAction::EditMixedMembership(_) => return,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        LibraryAction::EditRootCollection{scope,key,generation,login}=>{
+            use super::steam_ui::library::CollectionKey;
+            let CollectionKey::LocalGroup{owner,id}=&key else{return;};
+            if !super::steam_ui::library::take_root_edit_receipt(bp,ui,scope,&key,generation,login)
+                || library_filter_scope(bp,f)!=Some(scope) || f.app.state.launch_epoch!=login
+                || *owner!=scope.owner || login==0 || f.app.demo || f.app.exiting || bp.in_game() || !bp.is_steam_skin() || bp.pin_modal_open() || bp.is_lock_screen_active() || !super::handoff::focused(ui.ctx())
+                || bp.steam_library_tab!=LibraryTab::Collections || bp.steam_library_collection.is_some()
+                || !ui.is_enabled() || ui.ctx().will_discard() || bp.local_groups.group_generation(*owner,*id)!=Some(generation)
+            {return;}
+            let model=cached_library_model(bp,ui,f,false);
+            if model.collections.iter().filter(|card|card.key==key).count()!=1{return;}
+            bp.open(Page::LocalCollectionEdit(*owner,super::collections::CollectionEditOrigin::Root{key:*id,generation,login}),f.now);
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         LibraryAction::OpenCollectionMember { collection, member } => {
             use super::collections::{resolve_collection_member, CollectionMemberRoute};
             use super::steam_ui::library::CollectionKey;
             let CollectionKey::LocalGroup { owner: expected, id: group } = &collection else { return; };
             if owner == 0 || *expected != owner || bp.steam_library_tab != LibraryTab::Collections
                 || bp.steam_library_collection.as_ref().map(|(key, _)| key) != Some(&collection) { return; }
-            let Some(catalog) = dynamic_filter_editor::catalog(ui,f,owner) else { return; };
+            let catalog=if bp.local_groups.manual_group_generation(owner,*group).is_some(){dynamic_filter_editor::manual_catalog(ui,f,owner)}else{dynamic_filter_editor::catalog(ui,f,owner)};
+            let Some(catalog)=catalog else{return;};
             let Some(group) = bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{group}",char::from(0u8)), &catalog) else { return; };
             let Some(row) = resolve_collection_member(owner, &member, &catalog) else { return; };
             if !group.rows.iter().any(|current| current.member == row.member && current.route == row.route) { return; }
@@ -10492,7 +10622,8 @@ pub(crate) fn apply_library_action(
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let super::steam_ui::library::CollectionKey::LocalGroup { id, .. } = &key {
-                let Some(catalog) = dynamic_filter_editor::catalog(ui,f,owner) else { return; };
+                let catalog=if bp.local_groups.manual_group_generation(owner,*id).is_some(){dynamic_filter_editor::manual_catalog(ui,f,owner)}else{dynamic_filter_editor::catalog(ui,f,owner)};
+                let Some(catalog)=catalog else{return;};
                 if bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{id}",char::from(0u8)), &catalog).is_none() { return; }
             }
             remember_collection_return(bp, ui.ctx(), f.app.state.launch_epoch, &key);

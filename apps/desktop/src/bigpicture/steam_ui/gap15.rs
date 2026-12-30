@@ -1048,9 +1048,32 @@ fn hero_file(root: &Path, app: model::AppId, lang: &str) -> Option<String> {
     cached_game_file(root, app, kind, lang, &catalog)
 }
 
-/// Prefer verified app-local Hero art. Do not start a CDN request while the
-/// local probe runs; a missing/failed local asset can then fall back to CDN.
-pub(in super::super) fn hero_urls(
+// A registered Properties override is owner-admitted and versioned. Its
+// URI, not an arbitrary local path or other art slot, is the priority source.
+fn admitted_registered_hero(
+    account: u32, app: model::AppId, lookup: impl FnOnce() -> Option<String>,
+    registered: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    if account == 0 || app == 0 { return None; }
+    lookup().filter(|uri| uri.starts_with("file:///aurora-local-art/") && registered(uri))
+}
+
+pub(in super::super) fn registered_hero_url(art: Option<PortraitArt<'_>>, app: model::AppId) -> Option<String> {
+    admitted_registered_hero(art.map_or(0, |(_,_,account)| account), app,
+        || crate::builtin::library::custom_art(app, "hero"), crate::local_art::is_registered_uri)
+}
+
+pub(in super::super) fn is_registered_hero_source(uri: &str) -> bool {
+    let source = ui::widgets::parse_sized(uri).map_or(uri, |(source,_,_,_)| source);
+    source.starts_with("file:///aurora-local-art/")
+}
+
+pub(in super::super) fn registered_hero_source_current(uri: &str) -> bool {
+    let source = ui::widgets::parse_sized(uri).map_or(uri, |(source,_,_,_)| source);
+    !is_registered_hero_source(uri) || crate::local_art::is_registered_uri(source)
+}
+
+fn hero_stock_urls(
     ui: &Ui, art: Option<(&Path, &Handle)>, app: model::AppId,
 ) -> Vec<String> {
     if app == 0 { return Vec::new(); }
@@ -1096,6 +1119,28 @@ pub(in super::super) fn hero_urls(
         ctx.request_repaint();
     });
     Vec::new()
+}
+
+/// Prefer the registered exact override, then verified local Steam cache and
+/// CDN. A pending stock probe is still pending when an override candidate
+/// exists but fails its landscape/decode check.
+pub(in super::super) fn hero_lookup(
+    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId, registered: Option<String>,
+) -> (Vec<String>, bool) {
+    let stock = hero_stock_urls(ui, art.map(|(root,rt,_)| (root,rt)), app);
+    let pending = app != 0 && stock.is_empty();
+    (hero_candidates(registered, stock), pending)
+}
+
+fn hero_candidates(registered: Option<String>, stock: Vec<String>) -> Vec<String> {
+    registered.into_iter().chain(stock).collect()
+}
+
+#[cfg(test)]
+pub(in super::super) fn hero_urls(
+    ui: &Ui, art: Option<PortraitArt<'_>>, app: model::AppId,
+) -> Vec<String> {
+    hero_lookup(ui,art,app,registered_hero_url(art,app)).0
 }
 
 // No raw installed or cache path enters the loader URI. Keep the original
@@ -1649,6 +1694,20 @@ mod tests {
     }
 
     #[test]
+    fn m29yg_registered_hero_precedes_stock_only_for_admitted_owner_and_uri() {
+        let uri = "file:///aurora-local-art/synthetic-hero-version";
+        let make = || Some(uri.to_owned());
+        assert_eq!(admitted_registered_hero(0, 42, || panic!("no owner lookup"), |_| true), None);
+        assert_eq!(admitted_registered_hero(7, 0, || panic!("no app lookup"), |_| true), None);
+        assert_eq!(admitted_registered_hero(7, 42, || Some("file:///arbitrary.png".into()), |_| true), None);
+        assert_eq!(admitted_registered_hero(7, 42, make, |_| false), None);
+        let hero = admitted_registered_hero(7, 42, make, |candidate| candidate == uri);
+        assert_eq!(hero_candidates(hero, vec!["local-stock".into(), "remote-stock".into()]),
+            vec![uri.to_owned(), "local-stock".into(), "remote-stock".into()]);
+        assert_eq!(hero_candidates(None, vec!["remote-stock".into()]), vec!["remote-stock".to_owned()]);
+    }
+
+    #[test]
     fn home_hero_loads_only_selected_local_art_and_recovers_after_reset() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -1670,7 +1729,7 @@ mod tests {
         let frame_urls = |textures: &mut crate::test_textures::FrameTextures| {
             let mut urls = Vec::new();
             let mut frame = ctx.run_ui(Default::default(), |ui| {
-                urls = hero_urls(ui, Some((root, rt.handle())), app);
+                urls = hero_urls(ui, Some((root, rt.handle(), 0)), app);
             });
             textures.finish(&mut frame);
             urls

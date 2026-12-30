@@ -292,6 +292,8 @@ pub(crate) enum Page {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     LocalCollections(SteamId, AppId),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    LocalCollectionEdit(SteamId, collections::CollectionEditOrigin),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     DeviceCollections(SteamId, Option<usize>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Workshop(SteamId, AppId, Option<u64>),
@@ -466,7 +468,7 @@ fn launcher_pinyin_search_field(page: &Page, library_open: bool, status_typing: 
 impl Page {
     fn library_field(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if matches!(self, Self::LocalCollections(..)) { return true; }
+        if matches!(self, Self::LocalCollections(..) | Self::LocalCollectionEdit(..)) { return true; }
         self == &Self::Tab(Tab::Library)
     }
 
@@ -2444,6 +2446,17 @@ impl BigPicture {
         if let client::Event::Achievements { app_id, .. } = event {
             self.asked.remove(app_id);
         }
+        match event {
+            client::Event::DownloadFinished { app_id, .. }
+            | client::Event::MoveFinished { app_id, .. }
+            | client::Event::VerifyFinished { app_id, .. } => {
+                self.manage.invalidate_probe_cache(Some(*app_id));
+            }
+            client::Event::RestoreFinished { .. } => {
+                self.manage.invalidate_probe_cache(None);
+            }
+            _ => {}
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.workshop.event(event);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3692,6 +3705,8 @@ impl BigPicture {
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Page::LocalCollections(..) if self.local_groups.deleting() => false,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Page::LocalCollectionEdit(..) if !self.local_groups.typed_keyboard_allowed() => false,
                 p if p.library_field() => {
                     self.library_search_open = true;
                     self.osk.reset_focus();
@@ -4530,7 +4545,7 @@ impl BigPicture {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if matches!(self.page(), Page::LocalCollections(..)) && self.local_groups.cancel() {
+        if matches!(self.page(), Page::LocalCollections(..) | Page::LocalCollectionEdit(..)) && self.local_groups.cancel() {
             self.library_search_open = false;
             self.osk.reset_focus();
             self.focus.current = None;
@@ -5273,42 +5288,134 @@ pub(crate) fn publish_qam_configure_generation(ctx: &egui::Context, generation: 
 }
 
 #[derive(Default)]
-struct PrivateBetaInputBatch {
-    parent: Option<(Press, bool)>,
-    dir: Option<Dir>,
-    confirm: bool,
+pub(in crate::bigpicture) struct PrivateBetaInputBatch {
+    pub(in crate::bigpicture) parent: Option<(Press, bool)>,
+    #[cfg(test)]
+    pub(in crate::bigpicture) dir: Option<Dir>,
+    #[cfg(test)]
+    pub(in crate::bigpicture) confirm: bool,
+    pub(in crate::bigpicture) osk: osk::OskInput,
 }
 
+#[cfg(test)]
 fn private_beta_input_batch(presses: &[(Press, bool)]) -> PrivateBetaInputBatch {
-    let parent = presses.iter().copied().find(|(press, _)| *press == Press::B)
-        .or_else(|| presses.iter().copied().find(|(press, _)|
-            matches!(press, Press::Guide | Press::QuickAccess)));
-    if parent.is_some() { return PrivateBetaInputBatch { parent, ..Default::default() }; }
+    private_beta_input_batch_for(presses, false)
+}
+
+pub(in crate::bigpicture) fn private_beta_input_batch_for(
+    presses: &[(Press, bool)],
+    local_back: bool,
+) -> PrivateBetaInputBatch {
+    let cover = presses
+        .iter()
+        .copied()
+        .find(|(press, _)| matches!(press, Press::Guide | Press::QuickAccess));
+    let back = presses.iter().copied().find(|(press, _)| *press == Press::B);
+    if local_back {
+        if cover.is_some() {
+            return PrivateBetaInputBatch { parent: cover, ..Default::default() };
+        }
+        if back.is_some() {
+            return PrivateBetaInputBatch {
+                osk: osk::OskInput { back: true, ..Default::default() },
+                ..Default::default()
+            };
+        }
+    } else {
+        let parent = back.or(cover);
+        if parent.is_some() {
+            return PrivateBetaInputBatch { parent, ..Default::default() };
+        }
+    }
     let dir = presses.iter().rev().find_map(|(press, _)| match *press {
         Press::Move(dir) => Some(dir),
         _ => None,
     });
-    PrivateBetaInputBatch { parent: None, dir,
-        confirm: dir.is_none() && presses.iter().filter(|(p, _)| *p == Press::A).count() == 1 }
+    let confirm = dir.is_none()
+        && presses.iter().filter(|(p, _)| *p == Press::A).count() == 1;
+    let mut osk = osk::OskInput { dir, confirm, ..Default::default() };
+    for &(press, from_keys) in presses {
+        match press {
+            Press::X => osk.x = true,
+            Press::Y => osk.y = true,
+            Press::Lt => {
+                osk.lt = true;
+                osk.physical_triggers[0] |= !from_keys;
+            }
+            Press::Rt => {
+                osk.rt = true;
+                osk.physical_triggers[1] |= !from_keys;
+            }
+            Press::Lb => osk.lb = true,
+            Press::Rb => osk.rb = true,
+            Press::L3 => osk.l3 = true,
+            _ => {}
+        }
+    }
+    PrivateBetaInputBatch {
+        parent: None,
+        #[cfg(test)]
+        dir,
+        #[cfg(test)]
+        confirm,
+        osk,
+    }
 }
 
 #[test]
 fn w17_private_beta_batch_keeps_only_local_controls_and_one_parent_exit() {
     let local = private_beta_input_batch(&[(Press::Lt, false), (Press::A, false), (Press::ToggleOsk, true)]);
     assert!(local.parent.is_none() && local.dir.is_none() && local.confirm);
+    assert!(local.osk.lt && local.osk.physical_triggers == [true, false] && local.osk.confirm && !local.osk.toggle);
     let moving = private_beta_input_batch(&[(Press::A, false), (Press::Move(Dir::Down), false)]);
     assert_eq!(moving.dir, Some(Dir::Down));
     assert!(!moving.confirm);
+    assert_eq!(moving.osk.dir, Some(Dir::Down));
+    assert!(!moving.osk.confirm);
     for batch in [[(Press::ToggleOsk, true), (Press::B, false)],
                   [(Press::B, false), (Press::A, false)],
                   [(Press::QuickAccess, false), (Press::B, false)]] {
         let routed = private_beta_input_batch(&batch);
         assert_eq!(routed.parent, Some((Press::B, false)));
-        assert!(!routed.confirm && routed.dir.is_none());
+        assert!(!routed.confirm && routed.dir.is_none() && !routed.osk.back && !routed.osk.x && !routed.osk.rt);
     }
     let covered = private_beta_input_batch(&[(Press::A, false), (Press::QuickAccess, false)]);
     assert_eq!(covered.parent, Some((Press::QuickAccess, false)));
-    assert!(!covered.confirm);
+    assert!(!covered.confirm && !covered.osk.confirm);
+
+    // Full OSK shortcuts (X/Y/LT/RT/LB/RB/L3) forward locally without leaking to parent.
+    let shortcuts = private_beta_input_batch(&[
+        (Press::X, false),
+        (Press::Y, false),
+        (Press::Lt, false),
+        (Press::Rt, false),
+        (Press::Lb, false),
+        (Press::Rb, false),
+        (Press::L3, false),
+        (Press::Start, false),
+        (Press::Select, false),
+        (Press::ToggleOsk, false),
+    ]);
+    assert!(shortcuts.parent.is_none());
+    assert!(shortcuts.osk.x && shortcuts.osk.y && shortcuts.osk.lt && shortcuts.osk.rt);
+    assert!(shortcuts.osk.lb && shortcuts.osk.rb && shortcuts.osk.l3);
+    assert_eq!(shortcuts.osk.physical_triggers, [true, true]);
+    assert!(!shortcuts.osk.toggle && !shortcuts.osk.back);
+
+    // When composing pinyin or showing an extended popup, B stays inside the
+    // local OSK overlay instead of closing the editor or leaking to Properties.
+    let local_back = private_beta_input_batch_for(&[(Press::B, false), (Press::X, false), (Press::Rt, false)], true);
+    assert!(local_back.parent.is_none());
+    assert!(local_back.osk.back);
+    assert!(!local_back.osk.x && !local_back.osk.rt && !local_back.confirm && local_back.dir.is_none());
+
+    // Guide / QAM still preempt and revoke even when local_back is active.
+    let qam_cover = private_beta_input_batch_for(&[(Press::QuickAccess, false), (Press::B, false)], true);
+    assert_eq!(qam_cover.parent, Some((Press::QuickAccess, false)));
+    assert!(!qam_cover.osk.back);
+    let guide_cover = private_beta_input_batch_for(&[(Press::Guide, false), (Press::B, false)], true);
+    assert_eq!(guide_cover.parent, Some((Press::Guide, false)));
+    assert!(!guide_cover.osk.back);
 }
 
 fn qam_visible_configure_generation(ctx: &egui::Context, native: bool) -> Option<u64> {
@@ -5513,10 +5620,17 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     // poll() runs even when ROOT is hidden. Stop playback/old preview without
     // waiting for a renderer, and retire the previous account/game scope.
     bp.startup_movie.check_login(ctx,app.state.steam_id,app.state.launch_epoch);
-    if !signed_in || !app.state.online() || !bp.active || playing || app.exiting || app.demo {
+    bp.startup_movie.watch_entry_login((signed_in && app.state.steam_id != 0)
+        .then_some(app.state.steam_id), app.state.launch_epoch, std::time::Instant::now());
+    if !bp.active || playing || app.exiting || app.demo {
+        bp.startup_movie.leave(ctx);
+    } else if signed_in && (bp.is_lock_screen_active() || bp.pin_modal_open()) {
         bp.startup_movie.retire(ctx);
     } else if !focused {
         bp.startup_movie.hide(ctx);
+        if !signed_in || !app.state.online() { bp.startup_movie.wait_for_live_login(ctx); }
+    } else if !signed_in || !app.state.online() {
+        bp.startup_movie.wait_for_live_login(ctx);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if signed_in && !app.demo && !app.exiting && (bp.active || playing) {
@@ -12722,7 +12836,16 @@ impl BigPicture {
         let preview_visit=(self.page()==Page::Settings && self.settings.is_section(settings::APPEARANCE))
             .then_some(self.page_focus_epoch);
         let mut movie_guide = None;
-        if self.startup_movie.prepare(app,&ctx,movie_safe,preview_visit) {
+        let launch_home = self.page() == Page::Tab(Tab::Home);
+        // A fresh Home navigation/action before authentication completes
+        // wins over a delayed first-entry movie. Do not swallow that input.
+        let movie_entry_interacted = !self.queued.is_empty() || self.pointer_hint.is_some()
+            || ctx.input(|i| i.events.iter().any(|event| matches!(event,
+                egui::Event::Key { pressed: true, .. }
+                | egui::Event::PointerButton { pressed: true, .. }
+                | egui::Event::MouseWheel { .. }
+                | egui::Event::Touch { phase: egui::TouchPhase::Start, .. })));
+        if self.startup_movie.prepare(app,&ctx,movie_safe,preview_visit,launch_home,movie_entry_interacted) {
             dispatch_accessibility_reader(focus::reader::revoke_frame(&ctx));
             settings::quick_chat_host::retire_for_cover(self,&ctx);
             let mut cancel=false;
@@ -12820,7 +12943,7 @@ impl BigPicture {
         let native_chat_back = chat && self.is_steam_skin();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let collection_page = self.is_steam_skin() && !self.in_game()
-            && matches!(page, Page::DeviceCollections(..) | Page::LocalCollections(..));
+            && matches!(page, Page::DeviceCollections(..) | Page::LocalCollections(..) | Page::LocalCollectionEdit(..));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let collection_page = false;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -13267,7 +13390,9 @@ impl BigPicture {
             self.bridge_family_controls(&ctx, &mut presses, now, embedded_typing);
         }
         if private_beta_owned {
-            let routed = private_beta_input_batch(&presses);
+            let local_back = steam_ui::game_menus::private_beta_editor_consumes_back(
+                self, &ctx, signed_private_owner, app.state.launch_epoch);
+            let routed = private_beta_input_batch_for(&presses, local_back);
             presses.clear();
             if let Some(edge) = routed.parent {
                 if edge.0 != Press::B {
@@ -13278,7 +13403,7 @@ impl BigPicture {
                 }
                 presses.push(edge);
             } else {
-                steam_ui::game_menus::route_private_beta_edges(&ctx, routed.dir, routed.confirm);
+                steam_ui::game_menus::route_private_beta_osk(&ctx, routed.osk);
             }
         } else if private_beta_fenced {
             presses.clear();
@@ -17177,6 +17302,8 @@ fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
         Page::Chat(target) => Some(Id::unique(("bp-osk-chat", target))),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::LocalCollections(owner, app) if bp.library_search_open => Some(Id::unique(("local-name", owner, app))),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::LocalCollectionEdit(owner, origin) if bp.library_search_open && bp.local_groups.typed_keyboard_allowed() => Some(Id::unique(("typed-local-name", owner, format!("{origin:?}")))),
         Page::Tab(Tab::Library) if bp.library_search_open => Some(Id::unique("bp-osk-lib")),
         _ => bp.profile.active_target_id(page),
     }
@@ -17188,7 +17315,7 @@ fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut o
         return Some((&mut bp.osk, field));
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if matches!(page, Page::LocalCollections(..)) && bp.library_search_open {
+    if (matches!(page, Page::LocalCollections(..)) || (matches!(page,Page::LocalCollectionEdit(..)) && bp.local_groups.typed_keyboard_allowed())) && bp.library_search_open {
         return Some((&mut bp.osk, &mut bp.local_groups.draft));
     }
     if let Page::GameManage(id) = page {
@@ -23427,7 +23554,7 @@ mod qa_state {
             Page::GameLanguage(..) => "GameLanguage",
             Page::HiddenGames(..) => "HiddenGames",
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Page::LocalCollections(..) => "LocalCollections",
+            Page::LocalCollections(..) | Page::LocalCollectionEdit(..) => "LocalCollections",
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Page::DeviceCollections(..) => "DeviceCollections",
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

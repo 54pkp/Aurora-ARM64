@@ -1476,6 +1476,8 @@ pub mod local {
         Create(&'a str, AppId),
         CreateMany(&'a str, Vec<AppId>),
         Set(u64, AppId, bool),
+        /// Exact typed shortcut toggle; never aliases a numeric Steam AppID.
+        SetShortcut(u64, Member, bool),
         SetMany(u64, Vec<AppId>),
         /// Exact membership replacement, including clearing an existing group.
         ReplaceMembers(u64, std::collections::BTreeSet<AppId>),
@@ -1788,7 +1790,7 @@ pub mod local {
         fn edited(&self, owner: u64, edit: Edit<'_>) -> Result<Self, Error> {
             if owner == 0 || owner != self.owner { return Err(Error::Account); }
             match &edit {
-                Edit::Set(id, ..) | Edit::ReplaceMembers(id, ..) | Edit::SetMany(id, ..)
+                Edit::Set(id, ..) | Edit::SetShortcut(id, ..) | Edit::ReplaceMembers(id, ..) | Edit::SetMany(id, ..)
                     if self.title_rules.contains_key(id) || self.facet_rules.contains_key(id) => return Err(Error::Stale),
                 _ => {}
             }
@@ -1851,6 +1853,17 @@ pub mod local {
                         if Member::Legacy(id).native_projection().is_some() { members.remove(&Member::Legacy(id)); }
                         members.remove(&Member::Steam(id));
                     }
+                    if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
+                    next.set_members(key, members)?;
+                }
+                Edit::SetShortcut(key, member, add) => {
+                    if !matches!(&member, Member::Shortcut { .. }) || !member.valid(owner) {
+                        return Err(Error::Stale);
+                    }
+                    let mut members = self.members(key)?;
+                    // The prior typed state and complete shelf generation
+                    // are verified by the caller and the existing locked CAS.
+                    if add { members.insert(member); } else { members.remove(&member); }
                     if members.len() > MAX_CREATE_MEMBERS { return Err(Error::Limit); }
                     next.set_members(key, members)?;
                 }
@@ -2646,6 +2659,25 @@ pub mod local {
             assert_eq!(again, first);
             first.apply_at(41, Edit::Delete(id), &path, write).unwrap();
             assert!(Shelf::decode(41, std::fs::read(&path)).unwrap().groups().is_empty());
+        }
+
+        #[test]
+        fn m29p_typed_shortcut_membership_never_aliases_steam_or_other_source() {
+            let mut shelf = empty(41).edited(41, Edit::Create("Mixed", 7)).unwrap();
+            let key = shelf.id(0);
+            let steam = Member::Steam(7);
+            let a = Member::Shortcut { owner:41, app_id:7, source:ShortcutSource::UserImport, entity:"a".repeat(64) };
+            let b = Member::Shortcut { owner:41, app_id:7, source:ShortcutSource::Plugin, entity:"a".repeat(64) };
+            let c = Member::Shortcut { owner:41, app_id:7, source:ShortcutSource::Plugin, entity:"b".repeat(64) };
+            for item in [&a,&b,&c] { shelf = shelf.edited(41, Edit::SetShortcut(key,item.clone(),true)).unwrap(); }
+            assert_eq!(shelf.members(key).unwrap(), [steam.clone(),a.clone(),b.clone(),c.clone()].into_iter().collect());
+            assert_eq!(shelf.native_member_ids(key).unwrap(), [7].into_iter().collect());
+            let removed=shelf.edited(41, Edit::SetShortcut(key,b.clone(),false)).unwrap();
+            assert_eq!(removed.members(key).unwrap(), [steam.clone(),a.clone(),c.clone()].into_iter().collect());
+            assert_eq!(removed.generation(),shelf.generation()+1);
+            assert!(removed.edited(42,Edit::SetShortcut(key,b.clone(),true)).is_err());
+            assert!(removed.edited(41,Edit::SetShortcut(key,steam,false)).is_err());
+            assert!(removed.edited(41,Edit::SetShortcut(key+1,b,true)).is_err());
         }
 
         #[test]
