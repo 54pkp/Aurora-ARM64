@@ -497,6 +497,16 @@ impl Stage {
     fn phase(&self) -> u8 {
         match self { Self::Picking(_) | Self::Selected(..) => 0, Self::Copying { .. } => 1, Self::Finished(_) => 2 }
     }
+
+    fn copy_candidate(&self, action: &ModalAction, live_pass: bool, permit_open: bool)
+        -> Option<(&Path, Instant)>
+    {
+        match self {
+            Self::Selected(path, at) if *action == ModalAction::Stay && live_pass && permit_open =>
+                Some((path, *at)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -678,40 +688,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
     let has_window = window_live(ui);
     let pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
 
+    let was_selected = matches!(&modal.stage, Stage::Selected(..));
     let selection_window = modal.selection.as_ref().map(|selection| selection.window);
     let new_stage = match &mut modal.stage {
         Stage::Picking(rx) => poll_pick(rx, selection_window, Instant::now()),
         Stage::Selected(_, at) if !selection_window.is_some_and(|window|
             window.accepts(*at, Instant::now())) => Some(Stage::Finished(Outcome::Cancelled)),
-        Stage::Selected(path, at) if has_window && pass && modal.permit.open() => {
-            let selected_at = *at;
-            // Promotion races only the selecting deadline/revocation CAS, not
-            // the existing final publication CLAIMED permit.
-            if let Some((window, worker_slot)) = modal.selection.as_ref().and_then(|selection|
-                selection.promote(selected_at, Instant::now())) {
-                modal.permit.pulse();
-                let source = Source { key: modal.source.key.clone(), dir: Arc::clone(&modal.source.dir) };
-                let path = path.clone();
-                let permit = Arc::clone(&modal.permit);
-                let wake = ui.ctx().clone();
-                let (tx, rx) = oneshot::channel();
-                let (grant, permission) = std::sync::mpsc::sync_channel(1);
-                f.app._rt.spawn_blocking(move || {
-                    // A delayed blocking executor must not start IO for an
-                    // expired selecting ticket. Once started, the original
-                    // independent copy timeout and publication gates apply.
-                    let result = if window.accepts(selected_at, Instant::now()) {
-                        run_copy(source, path, &permit, permission, &wake).err().unwrap_or(Outcome::Saved)
-                    } else { Outcome::Cancelled };
-                    // Advertise the terminal result only once the old
-                    // worker is finished and its exclusive slot is released.
-                    drop(worker_slot);
-                    let _ = tx.send(result);
-                    wake.request_repaint();
-                });
-                Some(Stage::Copying { outcome: rx, allow_link: Some(grant) })
-            } else { Some(Stage::Finished(Outcome::Cancelled)) }
-        }
         Stage::Copying { outcome, .. } => {
             if has_window && pass { modal.permit.pulse(); }
             match outcome.try_recv() {
@@ -854,6 +836,44 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
         // begin projects the current exact clip again and opens a fresh
         // chooser/slot/permit. No previous path or confirmation is reused.
         if begin(bp, ui, f, id) { return true; }
+    } else if let Some((path, selected_at)) = modal.stage.copy_candidate(
+        &action, was_selected && has_window && pass && !ui.ctx().will_discard(), modal.permit.open())
+    {
+        // The copy must not start on the same pass as dismissal (even
+        // though the final link permit would still protect publication).
+        // Promotion rechecks picker expiry and revocation independently.
+        modal.stage = if let Some((window, worker_slot)) = modal.selection.as_ref()
+            .and_then(|selection| selection.promote(selected_at, Instant::now()))
+        {
+            modal.permit.pulse();
+            let source = Source { key: modal.source.key.clone(), dir: Arc::clone(&modal.source.dir) };
+            let path = path.to_path_buf();
+            let permit = Arc::clone(&modal.permit);
+            let wake = ui.ctx().clone();
+            let (tx, rx) = oneshot::channel();
+            let (grant, permission) = std::sync::mpsc::sync_channel(1);
+            f.app._rt.spawn_blocking(move || {
+                // A delayed blocking executor must not start IO for an
+                // expired selecting ticket. Once started, the original
+                // independent copy timeout and publication gates apply.
+                let result = if window.accepts(selected_at, Instant::now()) {
+                    run_copy(source, path, &permit, permission, &wake).err().unwrap_or(Outcome::Saved)
+                } else { Outcome::Cancelled };
+                // Advertise the terminal result only once the old
+                // worker is finished and its exclusive slot is released.
+                drop(worker_slot);
+                let _ = tx.send(result);
+                wake.request_repaint();
+            });
+            Stage::Copying { outcome: rx, allow_link: Some(grant) }
+        } else {
+            Stage::Finished(Outcome::Cancelled)
+        };
+        // The promoted worker alone retains the exclusive slot.
+        drop(modal.selection.take());
+        restore_focus(&mut bp.focus, modal.button());
+        bp.focus.take_press();
+        ui.ctx().request_repaint();
     } else if ready && modal.permit.open() && modal.permit.staged.load(Ordering::Acquire)
         && media_d01_visible(ui, card, clip)
         && let Stage::Copying { allow_link, .. } = &mut modal.stage
@@ -1078,6 +1098,25 @@ mod tests {
             Some(Stage::Selected(path,at)) if path==synthetic&&at==before));
         assert!(matches!(poll_pick(&mut rx,Some(window),before),
             Some(Stage::Finished(Outcome::CopyFailed)))); // single receive
+    }
+
+    #[test]
+    fn w53_buffered_destination_is_not_admitted_on_the_cancel_pass() {
+        let opened = Instant::now();
+        let picked = opened + Duration::from_millis(1);
+        let path = PathBuf::from("synthetic-destination.mp4");
+        let (tx, mut rx) = oneshot::channel();
+        tx.send(Ok(Some((path.clone(), picked)))).unwrap();
+        let selected = poll_pick(&mut rx, Some(PickWindow::new(opened)), picked).unwrap();
+
+        // The exact selector used by page before promotion and worker spawn.
+        // A competing retry/confirm cannot win against the dismiss edge.
+        let cancel = modal_action(true, true, None);
+        assert_eq!(selected.copy_candidate(&cancel, true, true), None);
+        let stay = modal_action(false, false, None);
+        assert_eq!(selected.copy_candidate(&stay, false, true), None);
+        assert_eq!(selected.copy_candidate(&stay, true, false), None);
+        assert_eq!(selected.copy_candidate(&stay, true, true), Some((path.as_path(), picked)));
     }
 
     #[test]
