@@ -112,6 +112,8 @@ pub(crate) struct MainMenuRunningGame {
     pub in_game: bool,
     /// True only when closing this overlay returns to this Steam app.
     pub can_resume: bool,
+    /// True while the actor reports `GameExitStatus::Closing` for this launch.
+    pub closing: bool,
     /// None is the unchanged non-native route; native readiness includes the
     /// signed reader generation, not merely a connected icon.
     pub guides: Result<Option<u64>, RunningGuidesBlock>,
@@ -431,10 +433,12 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
             id, icon, label: label.to_owned(), end_mark: "", active_route: false, danger, target,
         });
     };
-    if running.in_game && running.can_resume {
+    if running.in_game && running.can_resume && !running.closing {
         add("resume-game", icons::PLAY, t!("Resume game"), Target::ResumeGame(id), false);
     }
-    add("controller", icons::CONTROLLER, t!("Controller settings"), Target::ControllerSettings(id), false);
+    if !running.closing {
+        add("controller", icons::CONTROLLER, t!("Controller settings"), Target::ControllerSettings(id), false);
+    }
     add("game", icons::INFO, t!("View game details"), Target::GameDetails(id), false);
     match running.achievement_notice {
         None => add("running-achievements", icons::TROPHY, t!("Achievements"), Target::Achievements(id), false),
@@ -478,7 +482,11 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
     if running.can_switch_windows {
         add("running-windows", icons::MONITOR, t!("Switch Windows"), Target::SwitchWindows(id), false);
     }
-    add("stop", icons::STOP, t!("Exit game"), Target::ExitGame(id), true);
+    if running.closing {
+        add("stop", icons::STOP, t!("Exiting game..."), Target::ExitGame(id), false);
+    } else {
+        add("stop", icons::STOP, t!("Exit game"), Target::ExitGame(id), true);
+    }
     rows
 }
 
@@ -528,7 +536,7 @@ struct MenuPresentation {
     frame: u64,
     scope: MainMenuScope,
     viewport: egui::ViewportId,
-    running: Option<(AppId, bool)>,
+    running: Option<(AppId, bool, bool, bool)>,
     shortcut: Option<(ShortcutRunningIdentity, bool, bool)>,
     right_pane: bool,
     in_game_drawer: bool,
@@ -612,11 +620,14 @@ impl MainMenuSelection {
         }
 
         // The first idle/running frame cannot spend an edge against a list
-        // with a different owner. Ordinary rows keep their semantic focus.
+        // with a different owner. Ordinary rows keep their semantic focus,
+        // and gamepad focus-follow reveals them if the running card shifted layout.
         focus.take_press();
         if old.opener().is_some_and(|opener| focus.current == Some(opener)) {
             focus.current = Some(fallback);
             focus.by_pointer = false;
+            focus.moved = true;
+        } else if !focus.by_pointer {
             focus.moved = true;
         }
         true
@@ -978,7 +989,7 @@ pub(crate) fn draw_with_shortcut(
     let idle_rows = build_idle_menu_rows(model);
     let fallback = idle_rows.iter().find(|row|row.active_route).map_or(main_menu_item_id("home"),|row|row.id);
     let mut stage_changed = false;
-    if active && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard() {
+    if ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard() {
         let owner = RunningRootOwner {
             owner: scope.owner,
             login: scope.login,
@@ -1203,7 +1214,7 @@ pub(crate) fn draw_with_shortcut(
         frame: ui.ctx().cumulative_frame_nr(),
         scope,
         viewport: ui.ctx().viewport_id(),
-        running: model.running_game.as_ref().map(|game| (game.app_id, game.in_game)),
+        running: model.running_game.as_ref().map(|game| (game.app_id, game.in_game, game.can_resume, game.closing)),
         shortcut: shortcut.map(|game| (game.identity, game.in_game, game.details_available)),
         right_pane: running_panel,
         in_game_drawer: is_ingame_drawer,
@@ -1300,6 +1311,11 @@ pub(crate) fn draw_with_shortcut(
             focus.by_pointer=false;
             focus.moved=true;
             activated=None;
+        } else if focus.current.is_some_and(|id| !focus.exists(id)) {
+            // A vanished row (e.g. Resume or Controller on Closing) must not
+            // spend a queued press on the replacement first row.
+            focus.take_press();
+            activated = None;
         }
         focus.end(&[first], first);
         if focus_pass {
@@ -1498,7 +1514,7 @@ mod tests {
         let mut model=sample_idle_model(MainMenuRoute::Home);
         let launch=(101,42,12);
         let ticket=std::time::Instant::now();
-        model.running_game=Some(MainMenuRunningGame{app_id:42,name:"Synthetic".into(),icon_uri:None,in_game:true,can_resume:true,
+        model.running_game=Some(MainMenuRunningGame{app_id:42,name:"Synthetic".into(),icon_uri:None,in_game:true,can_resume:true,closing:false,
             guides: Ok(None), achievement_notice: None, notes_available:false,recording_available:true,recording:Some(RunningRecording{launch,
                 sealed_ticket:Some(ticket),savable_ms:Some(3000),recent:None}),can_switch_windows:false});
         let replay=main_menu_item_id("running-save-replay").with((launch,ticket));
@@ -1537,7 +1553,7 @@ mod tests {
             let ticket = Instant::now();
             let replacement = ticket + Duration::from_millis(1);
             model.running_game = Some(MainMenuRunningGame {
-                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true,
+                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false,
                 guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: true, can_switch_windows: false,
                 recording: Some(RunningRecording { launch, sealed_ticket: Some(ticket),
                     savable_ms: Some(3000), recent: None }),
@@ -1596,7 +1612,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
         let model = MainMenuModel {
             running_game: Some(MainMenuRunningGame {
-                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true,
+                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false,
                 guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
             }), ..sample_idle_model(MainMenuRoute::Home)
         };
@@ -1641,7 +1657,7 @@ mod tests {
         let idle = sample_idle_model(MainMenuRoute::Home);
         let running = MainMenuModel {
             running_game: Some(MainMenuRunningGame {
-                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true,
+                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false,
                 guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None,
                 can_switch_windows: false,
             }), ..sample_idle_model(MainMenuRoute::Home)
@@ -1697,7 +1713,7 @@ mod tests {
             app_id,
             name: "Synthetic".into(),
             icon_uri: None,
-            in_game: true, can_resume: true,
+            in_game: true, can_resume: true, closing: false,
             guides: Ok(None), achievement_notice: None, notes_available: false,
             recording_available: false,
             recording: None,
@@ -1779,7 +1795,7 @@ mod tests {
             let screen = Rect::from_min_size(pos2(19.0, 13.0), vec2(1024.0, 640.0));
             let model = |app: Option<AppId>| MainMenuModel {
                 running_game: app.map(|app_id| MainMenuRunningGame {
-                    app_id, name: "Same synthetic title".into(), icon_uri: None, in_game: true, can_resume: true,
+                    app_id, name: "Same synthetic title".into(), icon_uri: None, in_game: true, can_resume: true, closing: false,
                     guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false,
                     recording: None, can_switch_windows: false,
                 }),
@@ -1833,7 +1849,7 @@ mod tests {
             app_id: 42,
             name: "Synthetic".into(),
             icon_uri: None,
-            in_game: true, can_resume: true,
+            in_game: true, can_resume: true, closing: false,
             guides: Ok(None), achievement_notice: None, notes_available: true,
             recording_available: true,
             recording: None,
@@ -1896,7 +1912,7 @@ mod tests {
         let host = Rect::from_min_max(screen.min + vec2(12.0, 9.0), screen.max - vec2(27.0, 52.0));
         let game = MainMenuRunningGame {
             app_id: 42, name: "Synthetic long game title for clipped viewport".repeat(3),
-            icon_uri: None, in_game: true, can_resume: true, guides: Ok(None), achievement_notice: None, notes_available: true,
+            icon_uri: None, in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: true,
             recording_available: true, recording: None, can_switch_windows: false,
         };
         let rows = build_running_game_rows(&game);
@@ -1969,7 +1985,7 @@ mod tests {
         let title = "Synthetic long game title ".repeat(24);
         let running = MainMenuRunningGame {
             app_id: 42, name: title.clone(), icon_uri: None,
-            in_game: true, can_resume: true, guides: Ok(None), achievement_notice: None, notes_available: true,
+            in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: true,
             recording_available: true, recording: None, can_switch_windows: false,
         };
         let game_rows = build_running_game_rows(&running);
@@ -2166,6 +2182,126 @@ mod tests {
     }
 
     #[test]
+    fn m28c_closing_game_hides_controller_and_invalidates_stale_press_at_142_and_150() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let scope = MainMenuScope { owner: 101, login: 7, playing_revision: 12, page: 8, account: None };
+        for s in [1.42_f32, 1.50_f32] {
+            let ctx = egui::Context::default();
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut running = MainMenuRunningGame {
+                app_id: 42,
+                name: "超长游戏名 Long Running Game ".repeat(8),
+                icon_uri: None,
+                in_game: true,
+                can_resume: true,
+                closing: false,
+                guides: Ok(None),
+                achievement_notice: None,
+                notes_available: true,
+                recording_available: true,
+                recording: None,
+                can_switch_windows: false,
+            };
+            assert!(running_controller_row(&running).is_some());
+            let mut focus = Focus::default();
+            focus.current = Some(main_menu_item_id("controller"));
+            let mut scroll = Scroller::default();
+            let mut selection = MainMenuSelection::default();
+            let mut time = 0.0;
+            let mut frame = |running: &MainMenuRunningGame, dir, press| {
+                time += 1.0 / 30.0;
+                let model = MainMenuModel {
+                    running_game: Some(running.clone()),
+                    ..sample_idle_model(MainMenuRoute::Library)
+                };
+                let mut target = None;
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), ..Default::default()
+                }, |ui| {
+                    focus.begin_drawer(ui, dir, press, |_| false, true);
+                    target = draw(
+                        &mut focus, &mut scroll, &mut selection, scope, ui, screen, s, 1.0,
+                        0.0, false, true, true, true, &model, None,
+                    ).0;
+                }).textures_delta.clear();
+                (target, focus.current, focus.focused().map(|(r, _)| r), scroll.pos)
+            };
+            assert_eq!(frame(&running, None, false).1, Some(main_menu_item_id("controller")));
+            assert_eq!(frame(&running, None, false).1, Some(main_menu_item_id("controller")));
+            // Transition to Closing: Resume and Controller vanish, stop becomes non-danger Closing.
+            running.can_resume = false;
+            running.closing = true;
+            assert!(running_controller_row(&running).is_none());
+            let rows = build_running_game_rows(&running);
+            assert!(rows.iter().all(|r| !matches!(r.target, MainMenuTarget::ResumeGame(_) | MainMenuTarget::ControllerSettings(_))));
+            let stop_row = rows.last().expect("closing status stop row");
+            assert_eq!(stop_row.target, MainMenuTarget::ExitGame(42));
+            assert!(!stop_row.danger);
+            assert_eq!(stop_row.label, t!("Exiting game..."));
+            // A queued Press::A on the transition frame must NOT activate the shifted first row.
+            let (act, current, _, _) = frame(&running, None, true);
+            assert_eq!(act, None, "closing transition must reject stale press at s={s}");
+            assert_eq!(current, Some(main_menu_item_id("game")));
+            // Gamepad scrolling down to Closing… keeps it inside bounds at 1.42/1.50.
+            let bounds = compute_main_menu_bounds(screen, s, true);
+            for row in &rows[1..] {
+                let (act, current, _, _) = frame(&running, Some(Dir::Down), false);
+                assert_eq!(act, None);
+                assert_eq!(current, Some(row.id));
+            }
+            for _ in 0..90 { frame(&running, None, false); }
+            let (_, current, rect, pos) = frame(&running, None, false);
+            assert_eq!(current, Some(main_menu_item_id("stop")));
+            assert!(pos > 0.0, "expected scrolling at s={s}");
+            assert!(bounds.contains_rect(rect.expect("visible closing stop row")), "s={s}");
+        }
+    }
+
+    #[test]
+    fn m28c_fenced_return_from_running_pane_hands_off_immediately_on_exit_or_switch() {
+        let root = running_game_item_id();
+        let library = main_menu_item_id("library");
+        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4, account: None };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for s in [1.42_f32, 1.50_f32] {
+            for next_app in [None, Some(43)] {
+                let ctx = egui::Context::default();
+                let make_model = |app: Option<AppId>| MainMenuModel {
+                    running_game: app.map(|app_id| MainMenuRunningGame {
+                        app_id, name: "Synthetic".into(), icon_uri: None, in_game: true,
+                        can_resume: true, closing: false, guides: Ok(None), achievement_notice: None,
+                        notes_available: false, recording_available: false, recording: None,
+                        can_switch_windows: false,
+                    }),
+                    ..sample_idle_model(MainMenuRoute::Library)
+                };
+                let mut selection = MainMenuSelection::default();
+                let mut focus = Focus::default();
+                focus.current = Some(main_menu_item_id("resume-game"));
+                let mut scroll = Scroller::default();
+                let mut draw_frame = |model: &MainMenuModel, sc, active, right, press| {
+                    let mut result = None;
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        focus.begin_drawer(ui, None, press, |_| false, true);
+                        result = draw(&mut focus, &mut scroll, &mut selection, sc, ui, screen, s,
+                            1.0, 0.0, false, active, true, right, model, None).0;
+                    }).textures_delta.clear();
+                    result
+                };
+                assert_eq!(draw_frame(&make_model(Some(42)), scope, true, true, false), None);
+                // Simulate B/Left returning to root (`active = false` fenced frame) while game exits or switches.
+                selection.clear();
+                focus = Focus::default();
+                focus.current = Some(root);
+                let next_scope = MainMenuScope { playing_revision: 4, ..scope };
+                assert_eq!(draw_frame(&make_model(next_app), next_scope, false, false, true), None);
+                assert_eq!(focus.current, Some(library),
+                    "fenced return must immediately land on active route Library, not next game card or Home (s={s}, next={next_app:?})");
+            }
+        }
+    }
+
+    #[test]
     fn m25a_running_owner_replacement_restores_active_route_not_home() {
         let mut selection=MainMenuSelection::default();
         let mut focus=Focus::default();
@@ -2193,7 +2329,7 @@ mod tests {
                 paint::set_reduced_motion_ctx(&ctx,true);
                 let model=MainMenuModel{running_game:running.then(||MainMenuRunningGame{
                     app_id:42,name:"Synthetic long game title ".repeat(10),icon_uri:None,
-                    in_game:false,can_resume:true,guides: Ok(None), achievement_notice: None, notes_available:false,recording_available:false,
+                    in_game:false,can_resume:true,closing:false,guides: Ok(None), achievement_notice: None, notes_available:false,recording_available:false,
                     recording:None,can_switch_windows:false,
                 }),..sample_idle_model(MainMenuRoute::Home)};
                 let rows=build_idle_menu_rows(&model);
@@ -2420,7 +2556,7 @@ mod tests {
                 app_id: 440,
                 name: "Running game".to_owned(),
                 icon_uri: None,
-                in_game: true, can_resume: true,
+                in_game: true, can_resume: true, closing: false,
                 guides: Ok(None), achievement_notice: None, notes_available: false,
                 recording_available: false,
                 recording: None,
@@ -2618,7 +2754,7 @@ mod tests {
         use MainMenuTarget as T;
         use RunningGuidesBlock as Block;
         let mut game = MainMenuRunningGame { app_id: 42, name: "Synthetic".into(),
-            icon_uri: None, in_game: true, can_resume: true, guides: Ok(Some(9)),
+            icon_uri: None, in_game: true, can_resume: true, closing: false, guides: Ok(Some(9)),
             achievement_notice: None, notes_available: false, recording_available: false,
             recording: None, can_switch_windows: false };
         let row = |g: &MainMenuRunningGame, key| build_running_game_rows(g).into_iter()
@@ -2653,7 +2789,7 @@ mod tests {
     fn w29_long_running_title_stays_on_one_line_before_the_caret() {
         let running = MainMenuRunningGame {
             app_id: 440, name: "正在运行的超长游戏名称".repeat(32), icon_uri: None,
-            in_game: true, can_resume: true, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
+            in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
         };
         let entry = running_game_entry(&running, false);
         let ctx = egui::Context::default();
@@ -2684,7 +2820,7 @@ mod tests {
     fn w42_running_menu_receipt_shows_safe_failure_and_new_saving_without_media_success() {
         use crate::app::client_lifecycle::{RecentRecordingState as Recent, RecordingSaveFailure as Failure};
         let mut running = MainMenuRunningGame {
-            app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true,
+            app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true, closing: false,
             guides: Ok(None), achievement_notice: None, notes_available: false, recording_available: true, can_switch_windows: false,
             recording: Some(RunningRecording { launch: (7, 42, 3), sealed_ticket: None, savable_ms: None,
                 recent: Some(Recent::Failed { reason: Failure::Writeback }) }),
@@ -2710,7 +2846,7 @@ mod tests {
         let app = 440;
         let mut running = MainMenuRunningGame {
             app_id: app, name: "Team Fortress 2".to_owned(), icon_uri: None,
-            in_game: true, can_resume: true, guides: Ok(None), achievement_notice: None, notes_available: true, recording_available: true, recording: None, can_switch_windows: false,
+            in_game: true, can_resume: true, closing: false, guides: Ok(None), achievement_notice: None, notes_available: true, recording_available: true, recording: None, can_switch_windows: false,
         };
         let normal = [
             Target::ResumeGame(app), Target::ControllerSettings(app), Target::GameDetails(app),
