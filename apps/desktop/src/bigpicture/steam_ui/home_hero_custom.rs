@@ -129,7 +129,7 @@ fn replace_ready(slot: &mut State, mut ready: Option<Asset>) -> State {
 }
 struct Entry {
     key: Key,
-    stamp: Instant,
+    stamp: Option<Instant>,
     playback: bool,
     working: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<Mutex<State>>,
@@ -149,6 +149,30 @@ impl Default for Cache {
 }
 
 impl Cache {
+    /// Revoke each affected worker's generation. Transfer already published CPU/GPU
+    /// pixels into a different result cell: even a finishing stale worker cannot
+    /// replace that poster with a miss or claim its resumed viewport's wake.
+    fn interrupt_decodes(&mut self, animated_only: bool) {
+        use std::sync::atomic::Ordering;
+        self.entries.retain_mut(|entry| {
+            if (animated_only && !entry.playback) || !entry.working.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+            let retained = match entry.state.lock() {
+                Ok(mut slot) => std::mem::replace(&mut *slot, State::Loading),
+                Err(_) => return false,
+            };
+            let State::Ready(Some(asset)) = retained else {
+                // An interrupted cold probe is not a cached negative lookup.
+                return false;
+            };
+            entry.playback = asset.clip.samples.len() > 1;
+            entry.stamp = None; // an interrupted reread did not verify its source
+            entry.state = Arc::new(Mutex::new(State::Ready(Some(asset))));
+            true
+        });
+    }
+
     fn take_completion_view(&mut self, result: &ResultWitness) -> Option<egui::ViewportId> {
         if !self.wake_allowed || !self.foreground.as_ref().is_some_and(|(cell, _)| cell.ptr_eq(result)) {
             return None;
@@ -174,7 +198,11 @@ pub(super) fn set_wake_allowed(ctx: &Context, allowed: bool) {
     let cache = ctx.data_mut(|d| d.get_temp_mut_or_insert_with(cache_id(), || Arc::new(Mutex::new(Cache::default()))).clone());
     if let Ok(mut cache) = cache.lock() {
         cache.wake_allowed = allowed;
-        if !allowed { cache.foreground = None; cache.last_focus = None; }
+        if !allowed {
+            cache.foreground = None;
+            cache.last_focus = None;
+            cache.interrupt_decodes(false);
+        }
     };
 }
 
@@ -279,6 +307,11 @@ fn frame_with_refresh(
     });
     let mut c = cache.lock().map_err(|_| ())?;
     let animate = paint.wants_animation();
+    if matches!(paint, Paint::Still) {
+        // Reduced motion still needs a current poster, but not the old animation
+        // tail. A speculative neighbor's poster probe is not a mode change.
+        c.interrupt_decodes(true);
+    }
     let selected = c.wake_allowed && !paint.is_preload();
     let returning = selected && c.last_focus.as_ref() != Some(&key);
     if returning { c.last_focus = Some(key.clone()); }
@@ -296,7 +329,7 @@ fn frame_with_refresh(
         let interval = if returning { REVISIT_RECHECK }
             else if selected { VISIBLE_RECHECK } else { Duration::from_secs(180) };
         let working = entry.working.load(std::sync::atomic::Ordering::Acquire);
-        let valid = working || entry.stamp.elapsed() < interval;
+        let valid = working || entry.stamp.is_some_and(|stamp| stamp.elapsed() < interval);
         // Upgrade a static probe on the first visible frame only when it
         // actually found custom art. Cache misses remain valid.
         let needs_upgrade = !working && animate
@@ -305,7 +338,7 @@ fn frame_with_refresh(
                 .state
                 .lock()
                 .ok()
-                .is_some_and(|s| matches!(&*s, State::Ready(Some(a)) if a.clip.can_play));
+                .is_some_and(|s| matches!(&*s, State::Ready(Some(a)) if a.clip.can_play && a.clip.samples.len() == 1));
         if valid && !needs_upgrade {
             state = Some(entry.state.clone());
             c.entries.push_back(entry);
@@ -346,7 +379,6 @@ fn frame_with_refresh(
         let permit = permit.map_err(|_| ())?;
         // Carry the last ready texture forward without sharing the old job's
         // result cell. A timed-out job must not publish over its replacement.
-        let animate = animate || previous.as_ref().is_some_and(|e| e.playback);
         let prior = previous
             .and_then(|entry| {
                 let mut slot = entry.state.lock().ok()?;
@@ -366,7 +398,7 @@ fn frame_with_refresh(
         c.entries.push_back(Entry {
             working: Arc::clone(&working),
             key: key.clone(),
-            stamp: Instant::now(),
+            stamp: Some(Instant::now()),
             playback: animate,
             state: entry.clone(),
         });
@@ -376,7 +408,8 @@ fn frame_with_refresh(
         job = Some(Box::new(move || {
             // Do not keep the cache cell alive during I/O, decoding or resize.
             // Leaving Home, a scope change or eviction invalidates the job.
-            let live = || weak.strong_count() != 0;
+            let live = || working.load(std::sync::atomic::Ordering::Acquire)
+                && weak.strong_count() != 0;
             let wake_current = || {
                 let view = wake_cache.upgrade().and_then(|cache| {
                     let mut cache = cache.lock().ok()?;
@@ -1026,7 +1059,7 @@ mod tests {
             let c = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())).unwrap();
             let mut cache = c.lock().unwrap();
             cache.entries.iter_mut().find(|e| e.key == key).unwrap().stamp =
-                Instant::now() - VISIBLE_RECHECK - Duration::from_secs(1);
+                Some(Instant::now() - VISIBLE_RECHECK - Duration::from_secs(1));
         };
         let original = render(0.0);
         assert_eq!(render(0.132).id(), original.id());
@@ -1127,6 +1160,109 @@ mod tests {
             assert_eq!(uploaded_frame(&ctx, &key), Some(0), "decoding time did not consume frames");
             paint(follow(20.15)).unwrap().unwrap();
             assert_eq!(uploaded_frame(&ctx, &key), Some(1));
+        }
+    }
+
+    #[test]
+    fn w52_covered_or_reduced_hero_cancels_decode_tail_and_resumes_real_poster() {
+        use std::{cell::RefCell, sync::mpsc, thread};
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        for bytes in [APNG, WEBP] {
+            for reduced in [false, true] {
+                let ctx = Context::default();
+                let key = (std::path::PathBuf::from("fixture"), 7, 41);
+                let jobs = RefCell::new(VecDeque::<Box<dyn FnOnce() + Send>>::new());
+                let enqueue = |job| jobs.borrow_mut().push_back(job);
+                let pop = || jobs.borrow_mut().pop_front().expect("expected a decoder job");
+                let make = move |clip| Asset {
+                    uri: "fixture:hero".into(), source_digest: Sha256::digest(bytes).into(),
+                    clip, phase: Phase::default(), gpu: None,
+                };
+                let follow = |elapsed| Paint::Follow { elapsed, continuing: true, source: None };
+                let timeout = Duration::from_secs(5);
+                let (first_tx, first_rx) = mpsc::channel();
+                let (go_tx, go_rx) = mpsc::channel();
+                assert!(frame_with_staged_decoder(&ctx, key.clone(), follow(0.0), [None; 2],
+                    &POOL, enqueue, move |_, play, live, publish| {
+                        let clip = decode_staged(bytes, play, live, &|poster| {
+                            publish(make(poster));
+                            first_tx.send(()).unwrap();
+                            go_rx.recv_timeout(timeout).unwrap();
+                        });
+                        assert!(!live() && clip.is_none(), "do not advance the next codec frame");
+                        None
+                    }).is_err());
+                let worker = thread::spawn(pop());
+                first_rx.recv_timeout(timeout).unwrap();
+                let draw = |mode| frame_with_refresh(&ctx, key.clone(), mode, [None; 2],
+                    &POOL, enqueue, move |_, play, live, _, prior| {
+                        if prior.is_some() {
+                            assert!(!play, "a reduced same-version recheck only needs a poster");
+                            Some(Load::Unchanged)
+                        } else {
+                            assert!(play);
+                            decode(bytes, play, live).map(|clip| Load::New(make(clip)))
+                        }
+                    }).unwrap().unwrap().1;
+                let held = draw(follow(1.0));
+                assert_eq!(uploaded_frame(&ctx, &key), Some(0));
+                if reduced {
+                    assert_eq!(draw(Paint::Still).id(), held.id());
+                } else {
+                    set_wake_allowed(&ctx, false);
+                    assert!(jobs.borrow().is_empty(), "no hidden retry");
+                }
+                go_tx.send(()).unwrap();
+                worker.join().unwrap();
+                assert_eq!(uploaded_frame(&ctx, &key), Some(0));
+                if reduced { pop()(); } else { set_wake_allowed(&ctx, true); }
+                assert_eq!(draw(follow(600.0)).id(), held.id());
+                pop()(); // only foreground demand can upgrade the retained poster
+                assert_eq!(draw(follow(600.0)).id(), held.id());
+                assert_eq!(uploaded_frame(&ctx, &key), Some(0), "no wall-clock catch-up");
+                assert_eq!(draw(follow(600.15)).id(), held.id());
+                assert_eq!(uploaded_frame(&ctx, &key), Some(1));
+                assert!(jobs.borrow().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn w52_hero_static_recheck_decodes_only_changed_poster_and_keeps_unchanged_full_clip() {
+        use std::cell::RefCell;
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        for changed in [false, true] {
+            let ctx = Context::default();
+            let key = (std::path::PathBuf::from("fixture"), 7, 41);
+            let jobs = RefCell::new(VecDeque::<Box<dyn FnOnce() + Send>>::new());
+            let run = || jobs.borrow_mut().pop_front().expect("expected a decode")();
+            let follow = Paint::Follow { elapsed: 0.0, continuing: false, source: None };
+            let sample = |mode: Paint, bytes: &'static [u8]| frame_with_refresh(
+                &ctx, key.clone(), mode, [None; 2], &POOL, |job| jobs.borrow_mut().push_back(job),
+                move |_, play, live, _, prior| {
+                    assert_eq!(play, mode.wants_animation(), "use current demand, not old playback");
+                    let digest: [u8; 32] = Sha256::digest(bytes).into();
+                    if prior.is_some_and(|(_, old)| old == &digest) { return Some(Load::Unchanged); }
+                    Some(Load::New(Asset { uri: "fixture:hero".into(), source_digest: digest,
+                        clip: decode(bytes, play, live)?, phase: Phase::default(), gpu: None }))
+                },
+            );
+            assert!(sample(follow, APNG).is_err());
+            run();
+            let original = sample(follow, APNG).unwrap().unwrap().1;
+            let cache = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())).unwrap();
+            cache.lock().unwrap().entries.front_mut().unwrap().stamp = None;
+            let next = if changed { WEBP } else { APNG };
+            assert_eq!(sample(Paint::Still, next).unwrap().unwrap().1.id(), original.id());
+            run();
+            let static_texture = sample(Paint::Still, next).unwrap().unwrap().1;
+            assert_eq!(original.id() != static_texture.id(), changed);
+            assert!(jobs.borrow().is_empty());
+            let resumed = sample(follow, next).unwrap().unwrap().1;
+            assert_eq!(resumed.id(), static_texture.id());
+            assert_eq!(jobs.borrow().len(), usize::from(changed),
+                "upgrade a replacement poster once; do not re-decode unchanged full frames");
+            if changed { run(); }
         }
     }
 
