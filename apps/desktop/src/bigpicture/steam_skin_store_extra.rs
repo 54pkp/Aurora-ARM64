@@ -228,9 +228,15 @@ pub(crate) struct EditionRowLayout {
     amount_pos: Pos2,
 }
 
-fn edition_text(p: &Painter, value: &str, font: egui::FontId, width: f32) -> std::sync::Arc<egui::Galley> {
+impl EditionRowLayout {
+    pub(crate) fn name_elided(&self) -> bool { self.name.elided }
+}
+
+fn edition_text(p: &Painter, value: &str, font: egui::FontId, width: f32, max_rows: usize) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(value.to_owned(), font, Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.max_rows = max_rows;
     job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
     p.layout_job(job)
 }
 
@@ -239,7 +245,7 @@ pub(crate) fn paint_edition_caption(p: &Painter, at: Pos2, width: f32, scale: f3
 {
     let s = sanitize_scale(scale);
     let font = if title { w::font_semibold(20.0 * s) } else { w::font(16.0 * s) };
-    let galley = edition_text(p, value, font, width);
+    let galley = edition_text(p, value, font, width, usize::MAX);
     let height = galley.size().y;
     let ink = if title { STEAM_STORE_PALETTE.text_primary } else { STEAM_STORE_PALETTE.text_secondary };
     let clip = Rect::from_min_size(at, vec2(width.max(1.0), height.max(1.0)));
@@ -266,8 +272,11 @@ pub(crate) fn layout_edition_row(p: &Painter, at: Pos2, width: f32, scale: f32,
     let stack = inner < 380.0 * s || amount_natural > inner * 0.40;
     let amount_w = if stack { inner } else { amount_natural.max(120.0 * s).min(inner * 0.40) };
     let name_w = if stack { inner } else { (inner - amount_w - gap).max(1.0) };
-    let name = edition_text(p, name, name_font, name_w);
-    let amount = edition_text(p, amount, amount_font, amount_w);
+    // The comparison is a list, not a page-sized focus target. A provider
+    // caption must not push its own quote (or the next action) below it.
+    // Only the name elides; keep every price digit and the currency visible.
+    let name = edition_text(p, name, name_font, name_w, 2);
+    let amount = edition_text(p, amount, amount_font, amount_w, usize::MAX);
     let content_h = if stack { name.size().y + gap + amount.size().y }
         else { name.size().y.max(amount.size().y) };
     let height = (content_h + 2.0 * pad).max((52.0 * s).max(paint::MIN_HIT_TARGET_PX));
@@ -319,6 +328,40 @@ fn w52_native_edition_row_wraps_long_names_and_amounts_at_all_scales() {
     });
     out.drop_without_applying_deltas();
 }
+#[cfg(test)]
+#[test]
+fn w52_edition_sizing_bounds_extreme_names_without_eliding_the_live_quote() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let out = ctx.run_ui(Default::default(), |ui| {
+        let long_name = "真正的超长版本名称 / Super-long localized edition ".repeat(32);
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for width in [240.0, 480.0, 960.0] {
+                for quote in ["Price: 0.00 USD", "Price: 19.99 USD", "Price: Unknown",
+                    "Price: 92233720368547758.07 USD"] {
+                    let row = layout_edition_row(ui.painter(), pos2(31.0, 57.0),
+                        width, scale, &long_name, quote).unwrap();
+                    assert!(row.name_elided() && row.name.rows.len() == 2);
+                    assert_eq!(row.name.text(), long_name); // full provider name for the tooltip
+                    assert_eq!(row.amount.text(), quote);
+                    assert!(!row.amount.elided);
+                    let name = Rect::from_min_size(row.name_pos, row.name.size());
+                    let amount = Rect::from_min_size(row.amount_pos, row.amount.size());
+                    assert!(row.rect.expand(0.5).contains_rect(name));
+                    assert!(row.rect.expand(0.5).contains_rect(amount));
+                    assert!(!name.intersect(amount).is_positive());
+                    assert!(row.rect.height() >= paint::MIN_HIT_TARGET_PX);
+                    assert!(row.rect.bottom() <= row.rect.top() + 240.0 * scale);
+                }
+                let short = layout_edition_row(ui.painter(), pos2(31.0,57.0),
+                    width,scale,"Base","0.00 USD").unwrap();
+                assert!(!short.name_elided());
+            }
+        }
+    });
+    out.drop_without_applying_deltas();
+}
+
 // ============================================================================
 // 1. Discovery Queue Card (N01.07)
 // ============================================================================
