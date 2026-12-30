@@ -5365,29 +5365,149 @@ fn paint_steam_launcher_osk_gutters(p: &Painter, screen: Rect, panel: Rect) {
     steam_osk::wash::paint_osk_wash(p, screen, panel, 1.0, false, |_, _, _, _| {});
 }
 
-/// Paint actual native caps with a fresh isolated state. No overlay host, target,
-/// input, global focus, shell reservation, assets, preference sync or writes.
-/// The unarmed renderer returns before any dispatch or retained input.
+/// One visit's isolated sample and input method. This state has no real
+/// edit target, clipboard/asset owner, preference writer or live input host.
+pub(super) struct ThemePreviewState {
+    state: OskState,
+    sample: String,
+}
+
+impl ThemePreviewState {
+    fn make(prefs: &OskPreferences, interactive: bool) -> Self {
+        let mut state = OskState::default();
+        state.preview_only = true;
+        state.nav_sounds = false;
+        state.instant_menus = true;
+        // Preview permits the configured Pinyin layout, not just layouts
+        // usable by a protected live input field.
+        state.chinese_layout = interactive;
+        let mut local = prefs.clone();
+        local.key_hover_haptics = false;
+        local.trigger_clicks = false;
+        state.apply_preferences(local);
+        Self { state, sample: String::new() }
+    }
+
+    pub(super) fn new(prefs: &OskPreferences) -> Self {
+        Self::make(prefs, true)
+    }
+
+    pub(super) fn sample(&self) -> &str { &self.sample }
+
+    fn append(&mut self, text: &str) {
+        let room = 32usize.saturating_sub(self.sample.chars().count());
+        self.sample.extend(text.chars().filter(|ch| !ch.is_control()).take(room));
+    }
+
+    fn choose(&mut self, index: usize) {
+        if let Some(word) = self.state.pinyin.commit(index) {
+            self.append(word);
+        } else if index == 0 && !self.state.pinyin.is_empty() {
+            let raw = self.state.pinyin.preedit().to_owned();
+            self.state.pinyin.clear();
+            self.append(&raw);
+        }
+    }
+
+    /// Intentionally does not dispatch KeyOp or return OverlayAction to a
+    /// caller. Only a closed list of paint-derived operations can reach here.
+    pub(super) fn activate(&mut self, hit: ThemePreviewHit) -> bool {
+        use ThemePreviewOp::*;
+        match hit.op {
+            Char(ch) if self.state.pinyin_enabled &&
+                (ch.is_ascii_alphabetic() || (ch == '\'' && !self.state.pinyin.is_empty())) => {
+                self.state.pinyin.push(ch.to_ascii_lowercase());
+            }
+            Char(' ') | Done if !self.state.pinyin.is_empty() => self.choose(0),
+            Char(ch) => {
+                let mut utf8 = [0; 4];
+                if !self.state.pinyin.is_empty() { self.choose(0); }
+                self.append(ch.encode_utf8(&mut utf8));
+            }
+            Text(text) => self.append(text),
+            Erase if !self.state.pinyin.is_empty() => { self.state.pinyin.backspace(); }
+            Erase => { self.sample.pop(); }
+            Pick(index) => self.choose(index),
+            Previous => { self.state.pinyin.prev_page(); }
+            Next => { self.state.pinyin.next_page(); }
+            Layout => self.state.switch_layout(),
+            Done => return true,
+        }
+        false
+    }
+
+    pub(super) fn paint(
+        &mut self, ui: &mut Ui, t: &Theme, screen: Rect, scale: f32,
+    ) -> Option<ThemePreviewPaint> {
+        paint_theme_preview_state(ui, t, screen, scale, &mut self.state, true)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemePreviewOp {
+    Char(char),
+    Text(&'static str),
+    Erase,
+    Pick(usize),
+    Previous,
+    Next,
+    Layout,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ThemePreviewHit {
+    pub(super) id: Id,
+    pub(super) rect: Rect,
+    op: ThemePreviewOp,
+}
+
+impl ThemePreviewHit {
+    fn from_cap(cap: &RenderedCap, rect: Rect) -> Option<Self> {
+        use OverlayAction as A;
+        use ThemePreviewOp as P;
+        let op = match cap.op {
+            KeyOp::Action(A::Char(ch)) => P::Char(ch),
+            KeyOp::InsertText(text) => P::Text(text),
+            KeyOp::Action(A::Backspace | A::ForwardDelete) => P::Erase,
+            KeyOp::Candidate(index) => P::Pick(index),
+            KeyOp::Action(A::PageUp) => P::Previous,
+            KeyOp::Action(A::PageDown) => P::Next,
+            KeyOp::ToggleLang => P::Layout,
+            KeyOp::Action(A::Submit | A::Hide) => P::Done,
+            // Clipboard, shortcuts, external links and non-editing caps
+            // cannot become interactions in the Settings preview.
+            _ => return None,
+        };
+        Some(Self { id: cap.id, rect, op })
+    }
+}
+
+pub(super) struct ThemePreviewPaint {
+    panel: Rect,
+    pub(super) layout: OskInputLanguage,
+    pub(super) composition_revision: u64,
+    pub(super) hits: Vec<ThemePreviewHit>,
+}
+
+/// Retain the paint-only API used by existing layout and frozen-theme tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn paint_theme_preview(
     ui: &mut Ui, t: &Theme, screen: Rect, scale: f32, prefs: &OskPreferences,
 ) -> Option<Rect> {
+    let mut preview = ThemePreviewState::make(prefs, false);
+    paint_theme_preview_state(ui, t, screen, scale, &mut preview.state, false)
+        .map(|paint| paint.panel)
+}
+
+fn paint_theme_preview_state(
+    ui: &mut Ui, t: &Theme, screen: Rect, scale: f32, state: &mut OskState, interactive: bool,
+) -> Option<ThemePreviewPaint> {
     if !screen.is_finite() || !screen.is_positive() || !is_steam_skin(ui.ctx()) { return None; }
-    let mut state = OskState::default();
-    state.preview_only = true;
-    state.nav_sounds = false;
-    state.instant_menus = true;
-    let mut local = prefs.clone();
-    local.key_hover_haptics = false;
-    local.trigger_clicks = false;
-    state.apply_preferences(local);
-    // Choose the real overlay scale against its viewport, not the smaller
-    // preview aperture; the native geometry applies the OSK preference once.
-    let overlay_s = effective_steam_osk_scale(ui.ctx(), ui.ctx().content_rect(), scale, &state);
-    let s = fit_steam_osk_height(screen, overlay_s, &state);
-    let g = SteamOskGeometry::measure(s, &state);
-    // Five interactive rows have a minimum height. When the full native grid
-    // cannot fit even at minimum scale, shrink its PAINT only, including Done.
-    // No live key geometry or hit target is changed or made interactive.
+    // Choose against the actual viewport; apply the OSK preference only once.
+    let overlay_s = effective_steam_osk_scale(ui.ctx(), ui.ctx().content_rect(), scale, state);
+    let s = fit_steam_osk_height(screen, overlay_s, state);
+    let g = SteamOskGeometry::measure(s, state);
     let factor = (screen.height() / g.total).min(1.0);
     if !factor.is_finite() || factor <= 0.0 { return None; }
     let (source, tr) = if factor < 1.0 {
@@ -5397,19 +5517,93 @@ pub(super) fn paint_theme_preview(
     if !source.is_finite() || !source.is_positive() { return None; }
     let panel = g.panel(source, false);
     let clip = tr.inverse().mul_rect(screen.intersect(ui.clip_rect())).intersect(source);
+    let mut scratch = OskPassScratch::default();
     let mut render = |ui: &mut Ui| {
         let mut picked = None;
-        let mut scratch = OskPassScratch::default();
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("settings-keyboard-theme-preview").max_rect(source));
         child.set_clip_rect(clip);
-        let actions = draw_panel(&mut state, &mut child, t, s, source, panel, false,
+        let actions = draw_panel(state, &mut child, t, s, source, panel, false,
             g.key, g.utility, g.row_gap, g.top, Some(g), 0.0, t!("Done"),
             OskInput::default(), None, [false; 2], false, false, false, None, None,
             &mut picked, &mut scratch);
         debug_assert!(actions.is_empty() && picked.is_none());
     };
     if factor < 1.0 { ui.with_visual_transform(tr, render); } else { render(ui); }
-    Some(tr.mul_rect(panel).intersect(screen))
+    // The hit geometry travels through exactly the same transformation as
+    // the ink, and only completely painted, actionable caps are admitted.
+    let hits = if interactive {
+        let cap_clip = panel.intersect(clip);
+        let physical_clip = screen.intersect(ui.clip_rect());
+        scratch.caps.iter().filter(|cap| complete_cap(cap.rect, cap_clip))
+            .filter_map(|cap| {
+                let rect = tr.mul_rect(cap.rect);
+                physical_clip.contains_rect(rect).then_some(())?;
+                ThemePreviewHit::from_cap(cap, rect)
+            }).collect()
+    } else {
+        Vec::new()
+    };
+    Some(ThemePreviewPaint {
+        panel: tr.mul_rect(panel).intersect(screen),
+        layout: state.current_language(),
+        composition_revision: state.pinyin.revision(),
+        hits,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn w52_theme_preview_native_candidates_switch_and_clip_without_live_edit() {
+    let ctx = egui::Context::default();
+    crate::ui::install_fonts(&ctx);
+    let before = OskPreferences {
+        current_layout: Some(OskInputLanguage::ZhCnPinyin),
+        enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+        scale_pct: 125,
+        ..Default::default()
+    };
+    let underlying = OskPreferences { scale_pct: 75, ..Default::default() };
+    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), underlying.clone()));
+    let mut local = ThemePreviewState::new(&before);
+    let viewport = Rect::from_min_size(pos2(10., 11.), vec2(800., 570.));
+    let board = Rect::from_min_size(pos2(35., 65.), vec2(540., 185.));
+    let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+    let theme = Theme::default();
+    let mut frame = ctx.run_ui(raw.clone(), |ui| {
+        let caps = local.paint(ui, &theme, board, 1.5).expect("native mini-board");
+        assert_eq!(caps.layout, OskInputLanguage::ZhCnPinyin);
+        let key = |ch| *caps.hits.iter().find(|h| h.op == ThemePreviewOp::Char(ch)).unwrap();
+        assert!(!local.activate(key('n')));
+        assert!(!local.activate(key('i')));
+        assert!(local.sample().is_empty() && painted_keyboard_rect(ui.ctx()).is_none());
+    });
+    frame.textures_delta.clear();
+    let mut frame = ctx.run_ui(raw.clone(), |ui| {
+        let caps = local.paint(ui, &theme, board, 1.5).unwrap();
+        let words: Vec<_> = caps.hits.iter().filter(|h| matches!(h.op, ThemePreviewOp::Pick(_))).collect();
+        assert!(!words.is_empty() && words.iter().all(|h| h.rect.is_positive() && board.contains_rect(h.rect)));
+        assert!(words.windows(2).all(|w| w[0].rect.right() <= w[1].rect.left()));
+        let word = *words[0];
+        let lang = *caps.hits.iter().find(|h| h.op == ThemePreviewOp::Layout).unwrap();
+        assert!(!local.activate(word));
+        assert!(!local.sample().is_empty());
+        assert!(!local.activate(lang));
+        assert!(local.state.pinyin.is_empty());
+        assert_eq!(local.state.prefs.current_layout, before.current_layout);
+    });
+    frame.textures_delta.clear();
+    let mut frame = ctx.run_ui(raw, |ui| {
+        let clip = Rect::from_min_max(board.min, pos2(board.center().x, board.bottom()));
+        ui.set_clip_rect(clip);
+        let caps = local.paint(ui, &theme, board, 1.5).unwrap();
+        assert_eq!(caps.layout, OskInputLanguage::EnUsQwerty);
+        assert!(!caps.hits.is_empty());
+        assert!(caps.hits.iter().all(|h| clip.contains_rect(h.rect) && !matches!(h.op, ThemePreviewOp::Pick(_))));
+        assert!(painted_keyboard_rect(ui.ctx()).is_none());
+    });
+    frame.textures_delta.clear();
+    assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(underlying));
 }
 
 #[allow(clippy::too_many_arguments)]
