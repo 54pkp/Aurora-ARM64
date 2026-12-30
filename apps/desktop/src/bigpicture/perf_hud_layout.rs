@@ -1510,6 +1510,7 @@ fn paint_perf_hud_with_observation(
     // viewport or draft. Viewport/DPR scaling remains independent.
     apply_hud_text_factor(&mut layout, viewport, corner, super::level_hud::passive_hud_text_factor(ctx));
     reflow_hud_rows(ctx, &mut layout, viewport, corner);
+    if !fit_short_hud_rows(ctx, &mut layout) { return None; }
     if let Some(scope) = native {
         avoid_native_notice_bounds(&mut layout, viewport, scope.reserved);
     }
@@ -1539,6 +1540,7 @@ pub(super) fn paint_qam_layout_preview(
     let mut layout = compute_perf_hud_layout(level, &snapshot, viewport, corner, locale)?;
     apply_hud_text_factor(&mut layout, viewport, corner, factor);
     reflow_hud_rows(painter.ctx(), &mut layout, viewport, corner);
+    if !fit_short_hud_rows(painter.ctx(), &mut layout) { return None; }
     let clip = painter.clip_rect().intersect(layout.panel_rect);
     if clip.is_positive() {
         paint_layout_contents(&painter.with_clip_rect(clip), &layout, &snapshot);
@@ -1830,6 +1832,30 @@ fn reclaim_unpainted_plot(layout:&mut PerfHudLayout,viewport:Rect,corner:HudCorn
     }
     layout.bar_plot_below=false;
     layout.row_height=row_h.min(layout.content_rect.height()/rows);
+}
+
+// When a short output cannot show all the readings even at the painter's
+// minimum font, preserve whole, ordered rows instead of compressing every
+// metric below the paint cutoff. Graphs are optional; admit text first.
+fn fit_short_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout) -> bool {
+    let minimum = 7.0 + 2.0 * hud_raster_guard(ctx.pixels_per_point());
+    let capacity = |height: f32| (height / minimum).floor() as usize;
+    if layout.rows.len() <= capacity(hud_text_rect(layout).height()) {
+        return true;
+    }
+    layout.sparkline_rect = None;
+    layout.bar_plot_below = false;
+    let room = capacity(layout.content_rect.height());
+    if room == 0 {
+        return false;
+    }
+    layout.rows.truncate(room);
+    let row_height = (22.0 * layout.scale * layout.text_factor).round();
+    layout.row_height = row_height.min(layout.content_rect.height() / layout.rows.len() as f32);
+    // The original plan may already have scaled the font for too many rows.
+    // Let the painter fit actual glyphs into the newly available row height.
+    layout.font_size = (13.5 * layout.scale).round() * layout.text_factor;
+    true
 }
 
 fn ellipsize_hud_text(
@@ -2244,6 +2270,62 @@ mod tests {
             let text = flat_text(&layout);
             assert!(text.contains(&format!("{native} --")) && text.contains(&format!("{generated} 84")), "{text}");
             assert!(!text.contains(&format!("{native} 84")));
+        }
+    }
+
+    #[test]
+    fn m26b_short_hud_keeps_current_readings_across_level_and_launch_changes() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(pos2(3.25, 7.75), vec2(260.0, 62.0));
+        let old = HudObservation {
+            launch: (7, 3), native_mfps: Some(71_000), output_mfps: None,
+            generated: None, direct: None, upscale: Default::default(),
+        };
+        let next = HudObservation { launch: (7, 4), native_mfps: Some(41_000), ..old };
+        for (level, receipt, launch, expected) in [
+            (PerfOverlayLevel::FpsOnly, old, old.launch, Some("71")),
+            (PerfOverlayLevel::HorizontalBar, old, old.launch, Some("71")),
+            (PerfOverlayLevel::DetailVertical, old, old.launch, Some("71")),
+            (PerfOverlayLevel::FullVertical, old, old.launch, Some("71")),
+            (PerfOverlayLevel::FullVertical, old, next.launch, Some(MISSING_METRIC)),
+            (PerfOverlayLevel::FullVertical, next, next.launch, Some("41")),
+            (PerfOverlayLevel::Off, next, next.launch, None),
+            (PerfOverlayLevel::DetailVertical, next, (0, 0), Some(MISSING_METRIC)),
+        ] {
+            let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+            let output = ctx.run_ui(raw, |ui| {
+                let ctx = ui.ctx();
+                super::super::level_hud::publish_native_passive_text_factor(ctx, 1.5);
+                stage_standalone_observation(ctx, Some(receipt));
+                let draw = paint_with_staged_observation(ctx, || {
+                    paint_perf_hud_with_observation(
+                        ctx, level, &PerfHudSnapshot::default(), HudCorner::TopLeft,
+                        HudLocale::En, managed_standalone_observation(ctx, launch),
+                        launch.0 != 0 && launch.1 != 0,
+                    )
+                });
+                assert_eq!(draw.is_some(), expected.is_some());
+                if let Some(draw) = draw {
+                    assert!(viewport.contains_rect(draw.panel_rect));
+                    assert!(draw.panel_rect.contains_rect(hud_text_rect(&draw)));
+                    assert!(draw.rows[0].joined().contains(expected.unwrap()));
+                    if level >= PerfOverlayLevel::DetailVertical {
+                        assert!(draw.rows.len() > 1);
+                        assert!(draw.sparkline_rect.is_none());
+                    }
+                }
+            });
+            let painted = |candidate| output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) => text.galley.text() == candidate,
+                _ => false,
+            });
+            assert_eq!(painted("Native FPS"), expected.is_some(), "{level:?}, {launch:?}");
+            if let Some(expected) = expected {
+                assert!(painted(expected), "{level:?}, {launch:?}");
+            }
+            assert_eq!(painted("71"), expected == Some("71"));
+            assert_eq!(painted("41"), expected == Some("41"));
         }
     }
 
