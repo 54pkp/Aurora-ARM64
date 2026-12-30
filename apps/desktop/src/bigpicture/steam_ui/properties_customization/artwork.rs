@@ -7,6 +7,50 @@ use crate::local_art::{
 };
 
 type Receipt = Option<(ChangeOperation, ChangeStatus)>;
+type PreviewImage = (egui::load::SizedTexture, Rect);
+
+#[derive(PartialEq, Eq)]
+struct PreviewVersion {
+    app: AppId,
+    kind: &'static str,
+    custom: Option<String>,
+    receipt: Receipt,
+}
+
+impl PreviewVersion {
+    fn read(app: AppId, kind: &'static str, bound: bool, feedback: Option<&ChangeFeedback>) -> Self {
+        // Read status before the source, and only probe the bound app/type.
+        let receipt = feedback.and_then(|view| view.status(kind));
+        let custom = bound.then(|| custom_art(app, kind)).flatten();
+        Self { app, kind, custom, receipt }
+    }
+
+    fn source(&self) -> Option<std::borrow::Cow<'_, str>> {
+        use std::borrow::Cow;
+        if is_pending(self.receipt) {
+            return None;
+        }
+        if let Some(custom) = self.custom.as_deref() {
+            // An unregistered custom source never falls back to a default.
+            return Some(Cow::Borrowed(custom));
+        }
+        Some(Cow::Owned(match self.kind {
+            "capsule" => model::art::capsule(self.app),
+            "hero" => model::art::hero(self.app),
+            "logo" => model::art::logo(self.app),
+            _ => return None,
+        }))
+    }
+
+    fn still_current(
+        &self,
+        latest: &Self,
+        uri: &str,
+        registered: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        self == latest && !is_pending(latest.receipt) && registered(uri)
+    }
+}
 
 fn contain(bounds: Rect, size: Vec2) -> Option<Rect> {
     if !bounds.is_positive()
@@ -69,18 +113,27 @@ fn receipt_label(
     }
 }
 
+fn resolve_preview(ui: &Ui, bounds: Rect, visible: Rect, uri: Option<&str>) -> Option<PreviewImage> {
+    if !visible.is_positive() {
+        return None;
+    }
+    let uri = uri.filter(|uri| is_registered_uri(uri))?;
+    let texture = w::load_contained_texture(ui, uri, bounds.size())?;
+    let target = contain(bounds, texture.size)?;
+    target.intersect(visible).is_positive().then_some((texture, target))
+}
+
 fn draw_preview(
     ui: &Ui,
     bounds: Rect,
-    clip: Rect,
-    uri: Option<&str>,
-    pending: bool,
+    visible: Rect,
+    image: Option<PreviewImage>,
+    placeholder: &str,
     card: bool,
     s: f32,
-) -> bool {
-    let visible = bounds.intersect(clip).intersect(ui.clip_rect());
+) {
     if !visible.is_positive() {
-        return false;
+        return;
     }
     let painter = ui.painter().with_clip_rect(visible);
     let (corner, fill) = if card {
@@ -89,34 +142,22 @@ fn draw_preview(
         (CornerRadius::ZERO, SpPalette::GREYNEUTRAL_5)
     };
     painter.rect_filled(bounds, corner, fill);
-    if let Some((texture, target)) = uri
-        .filter(|uri| is_registered_uri(uri))
-        .and_then(|uri| w::load_contained_texture(ui, uri, bounds.size()))
-        .and_then(|texture| contain(bounds, texture.size).map(|target| (texture, target)))
-        && target.intersect(visible).is_positive()
-        && uri.is_some_and(is_registered_uri)
-    {
+    if let Some((texture, target)) = image {
         painter.image(
             texture.id,
             target,
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
             Color32::WHITE,
         );
-        return visible.contains(bounds.min) && visible.contains(bounds.max);
+        return;
     }
-    let message = if pending {
-        t!("Saving…")
-    } else {
-        t!("Preview unavailable")
-    };
     painter.text(
         bounds.center(),
         Align2::CENTER_CENTER,
-        message,
+        placeholder,
         egui::FontId::proportional(11.0 * s),
         Color32::WHITE,
     );
-    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -172,27 +213,19 @@ pub(in crate::bigpicture) fn draw(
         ("hero", t!("Custom background")),
         ("logo", t!("Custom logo")),
     ] {
-        // Read status before the source. Pending deliberately shows neither
-        // the old custom source nor a default pretending to have been restored.
-        let receipt = feedback.as_ref().and_then(|view| view.status(kind));
+        let version = PreviewVersion::read(app, kind, binding.is_some(), feedback.as_ref());
+        let receipt = version.receipt;
         let pending = is_pending(receipt);
-        let custom = binding.and_then(|_| custom_art(app, kind));
+        let custom = &version.custom;
         let preview =
             Rect::from_min_size(pos2(left, y), vec2((width * 0.34).min(214.0 * s), 58.0 * s));
-        let default;
-        let uri = if pending {
-            None
-        } else if let Some(uri) = custom.as_deref() {
-            Some(uri) // A corrupt/unregistered custom source never falls back to a default.
-        } else {
-            default = match kind {
-                "capsule" => model::art::capsule(app),
-                "hero" => model::art::hero(app),
-                _ => model::art::logo(app),
-            };
-            Some(default.as_str())
-        };
-        let preview_drawn = draw_preview(ui, preview, clip, uri, pending, odin_body, s);
+        let visible = preview.intersect(clip).intersect(ui.clip_rect());
+        let source = version.source();
+        let image = resolve_preview(ui, preview, visible, source.as_deref());
+        let preview_ready = image.is_some()
+            && source.as_deref().is_some_and(is_registered_uri)
+            && visible.contains(preview.min)
+            && visible.contains(preview.max);
         y += if odin_body {
             58.0 * s + card_gap
         } else {
@@ -217,9 +250,9 @@ pub(in crate::bigpicture) fn draw(
         let reason = if sort_blocks_art {
             None
         } else {
-            receipt_label(receipt, applied_to_current, preview_drawn)
+            receipt_label(receipt, applied_to_current, preview_ready)
                 .or_else(|| (!available).then(|| t!("Unavailable")))
-                .or_else(|| (preview_drawn && custom.is_none()).then(|| t!("Default")))
+                .or_else(|| (preview_ready && custom.is_none()).then(|| t!("Default")))
         };
 
         let draw_row = |ui: &mut Ui,
@@ -314,7 +347,7 @@ pub(in crate::bigpicture) fn draw(
             t!("Change"),
             icons::IMAGE,
             t!("Change"),
-        ) && custom_art(app, kind) == custom
+        ) && custom_art(app, kind).as_deref() == custom.as_deref()
             && let Some(view) = feedback.as_mut()
         {
             match choose_custom_art(ui.ctx(), app, kind) {
@@ -340,7 +373,7 @@ pub(in crate::bigpicture) fn draw(
             t!("Reset"),
             icons::RESTORE,
             label,
-        ) && custom_art(app, kind) == custom
+        ) && custom_art(app, kind).as_deref() == custom.as_deref()
             && let Some(view) = feedback.as_mut()
             && !is_pending(view.status(kind))
         {
@@ -350,6 +383,31 @@ pub(in crate::bigpicture) fn draw(
                 clear_custom_art(ui.ctx(), app, kind),
             );
         }
+
+        // Change/Reset can invalidate a candidate in this very pass. A worker
+        // can also publish a new custom source while the old/default texture
+        // resolves. Only submit a texture once the same app/type still selects
+        // it, even when the old URI remains registered or is a default URL.
+        let (image, paint_pending, source_changed) =
+            if let Some(uri) = source.as_deref().filter(|_| image.is_some()) {
+                let latest = PreviewVersion::read(app, kind, binding.is_some(), feedback.as_ref());
+                let current = version.still_current(&latest, uri, is_registered_uri);
+                if !current {
+                    ui.ctx().request_repaint();
+                }
+                (image.filter(|_| current), is_pending(latest.receipt), !current)
+            } else {
+                let latest_receipt = feedback.as_ref().and_then(|view| view.status(kind));
+                (None, is_pending(latest_receipt), false)
+            };
+        let placeholder = if paint_pending {
+            t!("Saving…")
+        } else if source_changed {
+            t!("Loading…")
+        } else {
+            t!("Preview unavailable")
+        };
+        draw_preview(ui, preview, visible, image, placeholder, odin_body, s);
     }
     if let Some(feedback) = feedback {
         feedback.save(ui.ctx());
@@ -402,6 +460,59 @@ mod tests {
             Some(t!("Default artwork restored"))
         );
         assert_eq!(receipt_label(reset, false, true), None);
+    }
+
+    #[test]
+    fn rapid_art_changes_reject_late_textures_and_keep_exact_app_and_type() {
+        let app = 410;
+        for kind in ["capsule", "hero", "logo"] {
+            let version = |custom: Option<&str>, receipt| PreviewVersion {
+                app, kind, custom: custom.map(str::to_owned), receipt,
+            };
+            let default = version(None, None);
+            let selected = version(Some("synthetic:first"), None);
+            let importing = version(
+                Some("synthetic:first"),
+                Some((ChangeOperation::Import, ChangeStatus::Pending)),
+            );
+            let replaced = version(
+                Some("synthetic:second"),
+                Some((ChangeOperation::Import, ChangeStatus::Applied)),
+            );
+            let clearing = version(
+                Some("synthetic:second"),
+                Some((ChangeOperation::Reset, ChangeStatus::Pending)),
+            );
+            let cleared = version(None, Some((ChangeOperation::Reset, ChangeStatus::Applied)));
+            let current = |seen: &PreviewVersion, latest: &PreviewVersion| {
+                seen.source().is_some_and(|uri| seen.still_current(latest, &uri, |_| true))
+            };
+
+            // A cold default's completion cannot displace newly selected art.
+            assert!(!current(&default, &selected));
+            // Same-frame change, cancellation (no receipt change), and late
+            // completion after replacement, even if the first URI is live.
+            assert!(!current(&selected, &importing));
+            assert!(importing.source().is_none());
+            assert!(current(&selected, &selected));
+            assert!(!current(&selected, &replaced));
+            assert!(current(&replaced, &replaced));
+            assert!(!replaced.still_current(&replaced, "synthetic:second", |_| false));
+
+            // Reset suppresses old custom art before absence is read back.
+            assert!(!current(&replaced, &clearing));
+            assert!(clearing.source().is_none());
+            assert!(!current(&replaced, &cleared));
+            assert_eq!(cleared.source(), default.source());
+            assert!(current(&cleared, &cleared));
+
+            let other_app = PreviewVersion { app: app + 1, ..version(Some("synthetic:first"), None) };
+            assert!(!current(&selected, &other_app));
+            for other_kind in ["capsule", "hero", "logo"].into_iter().filter(|other| *other != kind) {
+                let other = PreviewVersion { kind: other_kind, ..version(Some("synthetic:first"), None) };
+                assert!(!current(&selected, &other));
+            }
+        }
     }
 
     #[test]
