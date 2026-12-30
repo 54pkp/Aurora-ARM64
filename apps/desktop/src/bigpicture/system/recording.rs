@@ -1515,7 +1515,14 @@ impl ReplayAudioWindow {
         let start_ok=if self.generation==0&&begin_ms==0 {
             self.start_ns-origin<=GAME_PCM_EDGE_NS
         }else{self.start_ns<=begin};
-        start_ok&&end<=self.end_ns.saturating_add(if live_edge {GAME_PCM_EDGE_NS}else{0})
+        // The bounded start/edge allowances cannot create audio where the
+        // actual accepted PCM does not overlap this short video interval.
+        // Keep the same substantial real-content floor as final AAC proof;
+        // a live edge may await its remaining PCM, not manufacture a token.
+        let span=end-begin;
+        let overlap=self.end_ns.min(end).saturating_sub(self.start_ns.max(begin));
+        start_ok && overlap>0 && overlap>=span.div_ceil(2)
+            && end<=self.end_ns.saturating_add(if live_edge {GAME_PCM_EDGE_NS}else{0})
     }
 }
 
@@ -2011,6 +2018,17 @@ fn current_closed_replay_ms(state: &ReplayLedgerState) -> u64 {
 #[derive(Debug, PartialEq, Eq)]
 struct ReplaySourceCoverage { pts_ms:Box<[u64]> }
 
+/// A frozen half-open video cut must have real adjacent presentations,
+/// including both edges. This also fences the export from malformed or
+/// stale coverage passed independently of the live producer's gap gate.
+#[cfg(any(target_os="linux",test))]
+fn replay_pts_span_valid(pts:&[u64],begin:u64,end:u64)->bool {
+    let (Some(&first),Some(&last))=(pts.first(),pts.last()) else{return false;};
+    end>begin && first>=begin && last<end
+        && first-begin<=MAX_CAPTURE_GAP_MS && end-last<=MAX_CAPTURE_GAP_MS
+        && pts.windows(2).all(|pair|pair[1].checked_sub(pair[0])
+            .is_some_and(|gap|gap>0 && gap<=MAX_CAPTURE_GAP_MS))
+}
 #[cfg(any(target_os="linux",test))]
 fn replay_source_coverage(state:&ReplayLedgerState,begin:u64,end:u64)->Option<ReplaySourceCoverage>{
     if end<=begin || *state.accepted_source_ms.front()?>begin
@@ -2022,7 +2040,7 @@ fn replay_source_coverage(state:&ReplayLedgerState,begin:u64,end:u64)->Option<Re
         if pts_ms.last().is_some_and(|&previous|ms<=previous){return None;}
         pts_ms.push(ms);
     }
-    (!pts_ms.is_empty()).then(||ReplaySourceCoverage{pts_ms:pts_ms.into_boxed_slice()})
+    replay_pts_span_valid(&pts_ms,begin,end).then(||ReplaySourceCoverage{pts_ms:pts_ms.into_boxed_slice()})
 }
 
 #[cfg(any(target_os="linux",test))]
@@ -7637,8 +7655,7 @@ fn replay_export_cut(source:&ReplaySourceCoverage,begin:u64,end:u64,
     let requested=end.checked_sub(begin)?;
     if requested==0 || requested>u64::from(DEFAULT_CLIP_DURATION_SECS)*1000{return None;}
     let first=*source.pts_ms.first()?;
-    let last=*source.pts_ms.last()?;
-    if first<begin || first>last || last>=end{return None;}
+    if !replay_pts_span_valid(&source.pts_ms,begin,end){return None;}
     let start=if expected_audio {
         let lead=first.checked_sub(begin)?;
         if lead>MAX_CAPTURE_GAP_MS || lead>requested/2{return None;}
@@ -11194,6 +11211,107 @@ mod ui_w10_rolling_replay_tests{
         assert_eq!((tail.begin,tail.end),(1000,2000));
         assert_eq!(tail.wait_closed().unwrap().iter().map(|s|s.seq).collect::<Vec<_>>(),[0]);
         assert!(l.admit(30).is_err());
+    }
+    #[test]
+    fn w52_replay_audio_short_tail_requires_real_overlap_before_admission() {
+        let origin=9_000_000_000;
+        let window=|start:u64,end:u64|ReplayAudioWindow{
+            generation:0,origin_ns:origin,start_ns:origin+start*1_000_000,end_ns:origin+end*1_000_000,
+        };
+        for live in [false,true] {
+            assert!(!window(40,60).covers(origin,0,20,30_000,live),
+                "startup head allowance cannot be entirely after the video");
+            assert!(!window(30,60).covers(origin,0,40,30_000,live),
+                "token overlap is not a short AV clip");
+            assert!(window(20,60).covers(origin,0,40,30_000,live));
+            assert!(!window(0,1).covers(origin,0,20,30_000,live));
+        }
+        assert!(window(0,20).covers(origin,0,40,30_000,true));
+        assert!(!window(0,20).covers(origin,0,40,30_000,false));
+        assert!(!window(0,20).covers(origin,0,41,30_000,true));
+        assert!(!window(0,40).covers(origin+1,0,40,30_000,true));
+    }
+
+    #[test]
+    fn w52_replay_cut_refuses_interior_gap_and_unproved_short_end() {
+        let clean=[100,133,166,199];
+        assert!(replay_pts_span_valid(&clean,100,232));
+        assert!(replay_pts_span_valid(&[100,250],100,400)); // existing exact bound
+        for pts in [vec![100,251],vec![100,100,133],vec![100,99,133],vec![]] {
+            assert!(!replay_pts_span_valid(&pts,100,400));
+        }
+        assert!(!replay_pts_span_valid(&[251,280],100,300));
+        assert!(!replay_pts_span_valid(&[100,133],100,284));
+        let source=|pts:&[u64]|ReplaySourceCoverage{pts_ms:pts.into()};
+        for audio in [false,true] {
+            assert_eq!(replay_export_cut(&source(&clean),100,232,100,audio),Some((0,132)));
+            assert!(replay_export_cut(&source(&[100,251,280]),100,300,100,audio).is_none());
+            assert!(replay_export_cut(&source(&[100,133]),100,284,100,audio).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_replay_old_complete_audio_ticket_is_frozen_but_pending_edge_cannot_cross_rejoin() {
+        let l=ledger(Path::new("memory-only"));
+        let now=Instant::now();
+        let origin=9_000_000_000;
+        for ms in (0..=30_000).step_by(100) {
+            l.note_source_frame(now,origin+ms*1_000_000).unwrap();
+        }
+        let initial=ReplayAudioWindow{generation:0,origin_ns:origin,start_ns:origin,
+            end_ns:origin+30_000_000_000};
+        {
+            let mut state=l.state.lock().unwrap();
+            for seq in 0..15 {state.closed.push_back(memory_segment(seq,seq*2000,(seq+1)*2000,now));}
+            state.next_seq=15;state.last_end=Some(30_000);
+            state.fixture_audio=Some(Some(initial));
+        }
+        let complete=l.admit_at(30,now).unwrap();
+        let frozen=complete.wait_closed().unwrap();
+        assert_eq!((complete.begin,complete.end),(0,30_000));
+        assert_eq!(frozen.len(),15);
+        assert_eq!(complete.ticket.as_ref().unwrap().pending_audio_generation,None);
+        l.state.lock().unwrap().fixture_audio=Some(Some(ReplayAudioWindow{
+            end_ns:initial.end_ns-20_000_000,..initial}));
+        let pending=l.admit_at(30,now).unwrap();
+        assert_eq!(pending.ticket.as_ref().unwrap().pending_audio_generation,Some(0));
+        {
+            let mut state=l.state.lock().unwrap();
+            state.fixture_audio=Some(None); // route paused, no sound proof
+            let ticket=pending.ticket.as_ref().unwrap();
+            ticket.deadline.set(now+Duration::from_secs(6)).unwrap();
+            assert!(ticket.proved_segments(&state,now).unwrap().is_none());
+            assert_eq!(complete.ticket.as_ref().unwrap().proved_segments(&state,now).unwrap().unwrap().len(),15);
+            state.fixture_audio=Some(Some(ReplayAudioWindow{generation:1,origin_ns:origin,
+                start_ns:origin+30_001_000_000,end_ns:origin+30_021_000_000}));
+            assert_eq!(ticket.proved_segments(&state,now).unwrap_err(),"Replay game audio continuity was interrupted");
+            assert_eq!(complete.ticket.as_ref().unwrap().proved_segments(&state,now).unwrap().unwrap().len(),15);
+        }
+        let mut first=ReplaySegmentSave::claim(&l,frozen.last().unwrap().seq).unwrap();
+        first.mark_linked();
+        assert!(l.admit_at(30,now).is_err()); // not another old/partial episode
+        assert_eq!(ReplaySegmentSave::claim(&l,frozen.last().unwrap().seq).err(),Some(REPLAY_SEGMENT_REQUESTED));
+        assert!(complete.wait_closed_while(&||false).is_err(),"revocation still dominates a frozen interval");
+        // A new fully proved episode can save the next physical fragment
+        // without stealing the already linked old tail or shortening across
+        // the gap. The final fragment may itself be a short close receipt.
+        for ms in (30_100..=60_100).step_by(100) {
+            l.note_source_frame(now,origin+ms*1_000_000).unwrap();
+        }
+        {
+            let mut state=l.state.lock().unwrap();
+            for seq in 15..30 {state.closed.push_back(memory_segment(seq,seq*2000,(seq+1)*2000,now));}
+            state.closed.push_back(memory_segment(30,60_000,60_100,now));
+            state.next_seq=31;state.last_end=Some(60_100);
+            state.fixture_audio=Some(Some(ReplayAudioWindow{generation:1,origin_ns:origin,
+                start_ns:origin+30_100_000_000,end_ns:origin+60_100_000_000}));
+        }
+        let next=l.admit_at(30,now).unwrap();
+        assert_eq!((next.begin,next.end),(30_100,60_100));
+        let selected=next.wait_closed().unwrap();
+        assert_eq!(selected.last().unwrap().seq,30);
+        assert!(ReplaySegmentSave::claim(&l,30).is_ok());
+        assert_eq!(complete.wait_closed().unwrap().last().unwrap().seq,14);
     }
     #[test]
     fn w52_replay_audio_rejoin_blocks_open_gap_until_full_current_window() {
