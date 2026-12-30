@@ -354,6 +354,35 @@ pub(super) fn finish(ticket: Ticket) {
     else{DEFERRED_FINISH.fetch_max(ticket.serial,Ordering::AcqRel);}
 }
 
+// Only fixed message classes may leave a game screenshot publication worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommitFailure {
+    Revoked,
+    Unavailable,
+    Encode,
+    Publish,
+}
+
+impl CommitFailure {
+    pub(super) fn message(self) -> String {
+        self.message_for(i18n::language()).into()
+    }
+
+    fn message_for(self, language: i18n::Lang) -> &'static str {
+        let key = match self {
+            Self::Revoked => "Game screenshot permission missing or expired.",
+            Self::Unavailable => "Game frame unavailable or recording busy.",
+            Self::Encode => "Could not encode the game screenshot.",
+            Self::Publish => "Screenshot save worker stopped.",
+        };
+        i18n::tr_for_language(language, key)
+    }
+
+    pub(super) fn discard_detail<T, E>(self, result: Result<T, E>) -> Result<T, Self> {
+        result.map_err(|_| self)
+    }
+}
+
 fn public_commit_proven(r:&Route,ticket:Ticket,proof:PublicProof,now:Instant,parent:bool,deferred:bool)->bool{
     parent&&!deferred&&r.public_saving_allowed(ticket,proof,now)
 }
@@ -362,25 +391,25 @@ fn public_commit_proven(r:&Route,ticket:Ticket,proof:PublicProof,now:Instant,par
 /// The worker has already completed all memory encoding. The predicate is
 /// rechecked at each write/publish boundary without trying to relock Route.
 pub(super) fn commit_public_save<T>(ticket:Ticket,proof:PublicProof,
-    commit:impl FnOnce(&dyn Fn()->bool)->Result<T,String>)->Result<T,String>{
-    let r=try_route().ok_or("public screenshot route busy")?;
+    commit:impl FnOnce(&dyn Fn()->bool)->Result<T,CommitFailure>)->Result<T,CommitFailure>{
+    let r=try_route().ok_or(CommitFailure::Unavailable)?;
     let now=Instant::now();
     if !public_commit_proven(&r,ticket,proof,now,client::ingame::parent_screenshot_allowed(),deferred_denies(ticket)){
-        return Err("public screenshot ticket revoked".into());
+        return Err(CommitFailure::Revoked);
     }
     let Some((_,scope,expires,ActivePath::Public{saving:true,synced_at,..}))=r.active.as_ref()else{
-        return Err("public screenshot ticket unavailable".into());
+        return Err(CommitFailure::Unavailable);
     };
     {
-        let mut marker=publication().try_lock().map_err(|_|"public screenshot publication busy")?;
-        if marker.is_some(){return Err("public screenshot publication busy".into());}
+        let mut marker=publication().try_lock().map_err(|_|CommitFailure::Unavailable)?;
+        if marker.is_some(){return Err(CommitFailure::Unavailable);}
         *marker=Some(PublicationWitness{ticket,scope:scope.clone(),
             path:ActivePath::Public{proof,saving:true,synced_at:*synced_at},expires:*expires,synced_at:*synced_at});
     }
     let _marker=PublicationMarker;
     let allowed=||public_commit_proven(&r,ticket,proof,Instant::now(),
         client::ingame::parent_screenshot_allowed(),deferred_denies(ticket));
-    if !allowed(){return Err("public screenshot ticket revoked".into());}
+    if !allowed(){return Err(CommitFailure::Revoked);}
     commit(&allowed)
 }
 
@@ -394,25 +423,25 @@ fn native_commit_proven(r:&Route,ticket:Ticket,scope:&RecordingScope,
 /// revoke/finish while the writer is active. The actual same-surface
 /// snapshot and receiver deadline are additionally checked by its caller.
 pub(super) fn commit_native_save<T>(ticket:Ticket,scope:&RecordingScope,
-    commit:impl FnOnce(&dyn Fn()->bool)->Result<T,String>)->Result<T,String>{
-    let r=try_route().ok_or("game screenshot route busy")?;
+    commit:impl FnOnce(&dyn Fn()->bool)->Result<T,CommitFailure>)->Result<T,CommitFailure>{
+    let r=try_route().ok_or(CommitFailure::Unavailable)?;
     let now=Instant::now();
     if !native_commit_proven(&r,ticket,scope,now,client::ingame::parent_screenshot_allowed(),deferred_denies(ticket)){
-        return Err("game screenshot ticket revoked".into());
+        return Err(CommitFailure::Revoked);
     }
     let Some((_,live,expires,ActivePath::Native))=r.active.as_ref()else{
-        return Err("game screenshot ticket unavailable".into());
+        return Err(CommitFailure::Unavailable);
     };
-    let Some((_,synced_at))=r.current else{return Err("game screenshot route unavailable".into());};
+    let Some((_,synced_at))=r.current else{return Err(CommitFailure::Unavailable);};
     {
-        let mut marker=publication().try_lock().map_err(|_|"game screenshot publication busy")?;
-        if marker.is_some(){return Err("game screenshot publication busy".into());}
+        let mut marker=publication().try_lock().map_err(|_|CommitFailure::Unavailable)?;
+        if marker.is_some(){return Err(CommitFailure::Unavailable);}
         *marker=Some(PublicationWitness{ticket,scope:live.clone(),path:ActivePath::Native,expires:*expires,synced_at});
     }
     let _marker=PublicationMarker;
     let allowed=||native_commit_proven(&r,ticket,scope,Instant::now(),
         client::ingame::parent_screenshot_allowed(),deferred_denies(ticket));
-    if !allowed(){return Err("game screenshot ticket revoked".into());}
+    if !allowed(){return Err(CommitFailure::Revoked);}
     commit(&allowed)
 }
 
@@ -656,6 +685,29 @@ mod tests {
         assert!(!route.public_saving_allowed(ticket,proof(),t+ROOT_TTL));
         assert!(route.refresh_public(ticket,&scope(),proof(),t+ROOT_TTL));
         assert!(route.public_saving_allowed(ticket,proof(),t+ROOT_TTL));
+    }
+
+    #[test]
+    fn w53_shot_commit_errors_use_localized_safe_messages_without_raw_paths() {
+        let cases = [
+            (CommitFailure::Revoked, "Game screenshot permission missing or expired."),
+            (CommitFailure::Unavailable, "Game frame unavailable or recording busy."),
+            (CommitFailure::Encode, "Could not encode the game screenshot."),
+            (CommitFailure::Publish, "Screenshot save worker stopped."),
+        ];
+        for locale in ["en", "zh-CN", "fr", "ru"] {
+            let lang = i18n::Lang::from_code(locale).unwrap();
+            let mut distinct = std::collections::BTreeSet::new();
+            for (category, english) in cases {
+                let raw = r"public screenshot route busy: H:\fixture\private\capture.png";
+                let safe = category.discard_detail::<(), _>(Err(raw)).unwrap_err().message_for(lang);
+                assert_eq!(safe, i18n::tr_for_language(lang, english));
+                assert_eq!(safe == english, locale == "en");
+                assert!(!safe.contains("fixture") && !safe.contains("route busy"));
+                assert!(distinct.insert(safe));
+                assert_eq!(category.discard_detail::<_, &str>(Ok(7)), Ok(7));
+            }
+        }
     }
 
     #[test]

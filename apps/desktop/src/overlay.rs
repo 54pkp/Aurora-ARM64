@@ -4850,7 +4850,9 @@ fn start_public_shot_save(app: &mut SteamApp,ctx:&egui::Context,ticket:shot_rout
             }
             // JPEG and thumbnail are entirely memory-only, outside Route.
             // A revoked scope during CPU work cannot create a gallery file.
-            let prepared=client::ingame::prepare_public_shot_rgb(w,h,rgb)?;
+            let prepared=shot_route::CommitFailure::Encode
+                .discard_detail(client::ingame::prepare_public_shot_rgb(w,h,rgb))
+                .map_err(shot_route::CommitFailure::message)?;
             if !allowed(){return Err(t!("Screenshot save worker stopped.").into());}
             let expected=screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false)
                 .map_err(|e|e.detail())?;
@@ -4860,12 +4862,13 @@ fn start_public_shot_save(app: &mut SteamApp,ctx:&egui::Context,ticket:shot_rout
                 // No UI data reads, no encoding and no re-lock of Route.
                 let final_allowed=||!tx.is_closed()&&Instant::now()<deadline&&scope_allowed()
                     &&client::ingame::parent_screenshot_allowed();
-                if !final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
-                let target=screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false)
-                    .map_err(|e|e.detail())?;
-                if target!=expected||!final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
-                client::ingame::publish_prepared_public_shot_rgb(&target,prepared,&final_allowed)
-            })
+                if !final_allowed(){return Err(shot_route::CommitFailure::Revoked);}
+                let target=shot_route::CommitFailure::Publish.discard_detail(
+                    screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false))?;
+                if target!=expected||!final_allowed(){return Err(shot_route::CommitFailure::Revoked);}
+                shot_route::CommitFailure::Publish.discard_detail(
+                    client::ingame::publish_prepared_public_shot_rgb(&target,prepared,&final_allowed))
+            }).map_err(shot_route::CommitFailure::message)
         })();
         // The active proof lives through delivery, not just until the worker
         // sends a result. ROOT consumes once after its next real sync.
@@ -5151,20 +5154,21 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
             // Preserve the same lossless game PNG. The original live
             // compositor snapshot owns the frame through preparation and
             // final publication; never re-acquire from a newer window.
-            let prepared=client::ingame::prepare_native_shot_png(png)
-                .map_err(|_|t!("Screenshot save worker stopped.").to_owned())?;
+            let prepared=shot_route::CommitFailure::Encode
+                .discard_detail(client::ingame::prepare_native_shot_png(png))
+                .map_err(shot_route::CommitFailure::message)?;
             if !allowed()||!captured.is_live(){return Err(t!("Screenshot save worker stopped.").into());}
             shot_route::commit_native_save(ticket,&scope,|scope_allowed|{
                 let final_allowed=||!tx.is_closed()&&Instant::now()<deadline
                     && client::ingame::parent_screenshot_allowed()
                     && captured.is_live()&&scope_allowed();
-                if !final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
-                let target=screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false)
-                    .map_err(|e|e.detail())?;
-                if target!=expected||!final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
-                client::ingame::publish_prepared_native_shot_png(&target,prepared,&final_allowed)
-                    .map_err(|_|t!("Screenshot save worker stopped.").to_owned())
-            })
+                if !final_allowed(){return Err(shot_route::CommitFailure::Revoked);}
+                let target=shot_route::CommitFailure::Publish.discard_detail(
+                    screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false))?;
+                if target!=expected||!final_allowed(){return Err(shot_route::CommitFailure::Revoked);}
+                shot_route::CommitFailure::Publish.discard_detail(
+                    client::ingame::publish_prepared_native_shot_png(&target,prepared,&final_allowed))
+            }).map_err(shot_route::CommitFailure::message)
         })();
         shot_route::finish(ticket);
         let _ = tx.send(res);
