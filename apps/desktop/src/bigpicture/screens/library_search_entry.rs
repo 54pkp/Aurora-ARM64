@@ -285,6 +285,22 @@ impl SearchIme {
         self.retired_boundary = false;
     }
 
+    fn retire_explicit_replacement(&mut self) {
+        if self.preediting {
+            // Known candidate retirement must not rearm on a second terminal.
+            self.retire_candidate();
+        } else if self.retired || self.needs_new_preedit {
+            // A previously drained terminal remains a valid boundary across
+            // an explicit clear; still require positive fresh preedit.
+            self.retired = true;
+            self.needs_new_preedit = true;
+        } else {
+            // Preserve direct-commit IMEs when there was no known candidate.
+            self.retired = true;
+            self.retired_boundary = false;
+        }
+    }
+
     fn leave_tab(&mut self) {
         // A forced Hidden fallback may interrupt live preedit. A direct late
         // commit on the first paint of a different tab is not a new editor edge.
@@ -2276,6 +2292,56 @@ mod card_activation_tests {
     }
 
     #[test]
+    fn m24s_explicit_replacement_retires_candidate_echoes_and_allows_new_preedit() {
+        use egui::{Event, ImeEvent};
+        let scope = SearchImeScope { visit: 5, account: 42, session: (1, 2),
+            language: "schinese", edit_epoch: 3 };
+        let changed = SearchImeScope { edit_epoch: 4, ..scope };
+        let preedit = || Event::Ime(ImeEvent::Preedit { text: "fixture".into(), active_range_chars: None });
+        let terminal = || Event::Ime(ImeEvent::Commit("\u{65e7}".into()));
+        let mut ext = SearchTabExt::default();
+        ext.ime.take(scope, 0, true, &mut vec![]);
+        assert!(ext.ime.take(scope, 1, true, &mut vec![preedit()]).1);
+        ext.ime.retire_explicit_replacement();
+        ext.ime.fenced = true;
+        ext.ime.frame = Some(2);
+        assert_eq!(ext.ime.take(changed, 2, true, &mut vec![terminal()]), (String::new(), true));
+        assert_eq!(ext.ime.take(changed, 3, true, &mut vec![terminal()]), (String::new(), true));
+        assert_eq!(ext.ime.take(changed, 4, true, &mut vec![terminal()]), (String::new(), true));
+        let candidate = "\u{65b0}\u{4eba}";
+        assert_eq!(ext.ime.take(changed, 5, true, &mut vec![preedit(), Event::Ime(ImeEvent::Commit(candidate.into()))]),
+            (candidate.into(), true));
+    }
+
+    #[test]
+    fn m24s_reopened_search_replaces_long_cjk_emoji_selection_without_scalar_offset() {
+        use crate::bigpicture::osk::ActivityCursor;
+        let prefix = "\u{4f60}\u{597d}".repeat(60);
+        let tail = "\u{1f469}\u{200d}\u{1f680}\u{6587}";
+        let mut bp = BigPicture::default();
+        bp.query = format!("{prefix}{tail}Z");
+        let start = prefix.chars().count();
+        // Restore the exact committed selection, not a candidate generated
+        // in a prior editor. Select the whole joined emoji plus one Han glyph.
+        let cursor = ActivityCursor::capture(&bp.query, start + tail.chars().count(), Some(start), false);
+        let target = Id::unique("bp-osk-search");
+        bp.osk.sync_target(target, &bp.query);
+        bp.osk.restore_activity_cursor(&bp.query, cursor);
+        let replacement = "\u{65b0}\u{1f642}";
+        assert!(crate::bigpicture::osk::insert_text_at_caret(
+            &mut bp.osk, &mut bp.query, replacement, None, false));
+        assert_eq!(bp.query, format!("{prefix}{replacement}Z"));
+        assert_eq!(bp.osk.caret, start + replacement.chars().count());
+        assert!(bp.osk.activity_selection_range(&bp.query).is_none());
+        bp.osk.reset_focus();
+        bp.osk.sync_target(target, &bp.query);
+        assert_eq!(bp.osk.caret, start + replacement.chars().count());
+        crate::bigpicture::osk::apply_overlay_action(&mut bp.osk, &mut bp.query,
+            crate::bigpicture::osk::OverlayAction::CaretLeft, None, false);
+        assert_eq!(bp.osk.caret, start + 1);
+    }
+
+    #[test]
     fn m21_search_candidate_back_owns_one_frame_and_discards_late_commit() {
         use egui::{Event, ImeEvent};
         let preedit = || Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None });
@@ -3093,8 +3159,7 @@ impl Entry {
         if replacement && ext.ime.frame != Some(frame) {
             // The physical editor already applied the explicit replacement;
             // a late candidate from the previous field must not amend it.
-            ext.ime.retired = true;
-            ext.ime.retired_boundary = false;
+            ext.ime.retire_explicit_replacement();
         }
         let (committed, ime_fenced) = ctx.input_mut(|input| {
             ext.ime.take(ime_scope, frame, owns_editor, &mut input.events)
@@ -3223,6 +3288,20 @@ impl Entry {
             keyboard_result,
             prepared_edit_epoch,
         }
+    }
+
+    /// An explicit Clear is a new edit, not a continuation of the previous
+    /// system candidate or a pending keyboard/result return. Save the fence
+    /// before the parent prepares a second pass for the blank query.
+    pub(in crate::bigpicture::screens) fn fence_clear(&mut self, ctx: &egui::Context) {
+        self.ext.ime.retire_explicit_replacement();
+        self.ext.ime.fenced = true;
+        self.ext.ime.frame = Some(ctx.cumulative_frame_nr());
+        self.ext.keyboard_result = None;
+        self.ext.keyboard_return_pending = false;
+        self.ext.grid_focus = None;
+        self.ext.transition_in_frame(ctx.cumulative_frame_nr(), true);
+        ctx.data_mut(|data| data.insert_temp(ext_key(), self.ext.clone()));
     }
 
     /// A query/Back transition or IME owns the old A, X and click edges.
