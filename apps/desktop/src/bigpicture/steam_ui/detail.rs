@@ -1192,6 +1192,14 @@ pub(crate) struct GameDetailModel {
     pub has_community_news_page: bool,
     pub controller_summary: String,
     pub developer_publisher: String,
+    pub game_info_summary: Option<DetailGameInfoSummary>,
+}
+
+/// Current already-authorized same-App store summary, no new network art.
+#[derive(Clone, Debug)]
+pub(crate) struct DetailGameInfoSummary {
+    pub description: String,
+    pub cover: String,
 }
 
 /// Pure user intent returned by [`draw`] and executed by `screens::apply_game_detail_action`.
@@ -1439,7 +1447,10 @@ pub(crate) fn draw(
     top: f32,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
-    ui.ctx().data_mut(|d|d.remove::<PresentedDetailTab>(detail_tab_presented_key()));
+    ui.ctx().data_mut(|d|{
+        d.remove::<PresentedDetailTab>(detail_tab_presented_key());
+        d.remove::<TabReadGeometry>(resume_geometry_slot(ui.ctx()));
+    });
     // A real scoped comments visit owns the whole detail body, not a fake
     // Home post or a drawer over actionable underlying rows.
     if let Some(height) = status_thread::page(bp, ui, f, top, model) {
@@ -1586,6 +1597,7 @@ pub(crate) fn draw(
     } else { None };
     let navigation = DetailNavView {
         community_read: DetailCommunityRead { gallery_notice, workshop_notice, workshop_entry,
+            reader: Some(game_notes::detail_community_reader_entry(&f.app.state,f.app.demo,model.app_id,model.is_soundtrack)),
             compact_gallery: interface_high_contrast != Some(false) || !super::gap2_wide(f.view, f.s) },
         family_review_binding,
         recent_playtime: recent_playtime.as_deref(),
@@ -1713,7 +1725,10 @@ pub(crate) fn draw(
         if current && !workshop_current {
             f.actions.push(extensions::Action::Toast(t!("Unavailable").into()));
         }
-        if !current || !shot_current || !workshop_current { action = None; }
+        let reader_current = !action.as_ref().is_some_and(is_community_reader_action)
+            || navigation.community_read.reader.is_some_and(|old|old.reason().is_none()
+                && old==game_notes::detail_community_reader_entry(&f.app.state,f.app.demo,model.app_id,model.is_soundtrack));
+        if !current || !shot_current || !workshop_current || !reader_current { action = None; }
     }
 
     // The row receipt is visit-local. Recheck the live binding immediately
@@ -1879,7 +1894,9 @@ pub(crate) fn draw(
             pass:ui.ctx().cumulative_pass_nr(),visit:detail_tab_view_key(bp,f.app,model.app_id,DetailTab::Activity),
             selected:model.active_tab,switching_to};
         ui.ctx().data_mut(|d|d.insert_temp(detail_tab_presented_key(),proof));
+        if action.is_none(){observe_detail_tab_read(bp,ui,f,model);}
     }
+    finish_detail_tab_resume(bp,ui,f,model);
     (height, action)
 }
 
@@ -2007,6 +2024,214 @@ pub(in crate::bigpicture) fn current_presented_tab(bp:&BigPicture,app:&SteamApp,
     let proof=ctx.data(|d|d.get_temp::<PresentedDetailTab>(detail_tab_presented_key()))?;
     proof.current(ctx.viewport_id(),ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr(),
         detail_tab_view_key(bp,app,id,DetailTab::Activity),bp.steam_detail_tab).then_some(proof)
+}
+
+// One account/visit-local set of four explicit read positions, never a
+// second page scroller. Scope changes retire all old anchors. Pending entry
+// changes only the existing page scroller before its real body paint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DetailResumeShape {
+    width:u32,height:u32,scale:u32,dpr:u32,text:u8,language:Id,
+}
+fn detail_resume_shape(_bp:&BigPicture,ctx:&egui::Context,view:Rect,s:f32)->DetailResumeShape{
+    DetailResumeShape{width:view.width().to_bits(),height:view.height().to_bits(),
+        scale:s.to_bits(),dpr:ctx.pixels_per_point().to_bits(),
+        text:super::settings_paint::native_text_scale_pct(ctx),
+        language:Id::new(i18n::language().steam_name())}
+}
+#[derive(Clone, Copy, Debug)]
+struct TabReadPoint {pos:f32,anchor:Option<Id>}
+#[derive(Clone, Copy, Debug)]
+struct TabLanding {tab:DetailTab, point:TabReadPoint, fallback:f32, revisit:bool}
+#[derive(Clone)]
+struct DetailTabResume {
+    scope:Id, app:AppId, shape:DetailResumeShape,
+    points:[Option<TabReadPoint>;4],
+    waiting:Option<TabLanding>, validating:Option<(u64,TabLanding)>,
+}
+impl DetailTabResume{
+    fn new(scope:Id,app:AppId,shape:DetailResumeShape)->Self{
+        Self{scope,app,shape,points:[None;4],waiting:None,validating:None}
+    }
+    fn switch(&mut self,from:DetailTab,to:DetailTab,paint:TabReadPoint,title:f32){
+        let saved=self.points[from.index()].filter(|p|(p.pos-paint.pos).abs()<1.0);
+        self.points[from.index()]=Some(TabReadPoint{anchor:paint.anchor.or(saved.and_then(|p|p.anchor)),..paint});
+        let revisit=self.points[to.index()].is_some();
+        let point=self.points[to.index()].unwrap_or(TabReadPoint{pos:title,anchor:None});
+        self.waiting=Some(TabLanding{tab:to,point,fallback:title,revisit});
+    }
+    fn take_landing(&mut self,scope:Id,shape:DetailResumeShape,tab:DetailTab)->Option<TabLanding>{
+        let mut landing=self.waiting.take()?;
+        if landing.tab!=tab{return None;}
+        if self.scope!=scope || self.shape!=shape {
+            self.scope=scope;self.shape=shape;self.points=[None;4];
+            landing.point=TabReadPoint{pos:0.0,anchor:None};
+            landing.fallback=0.0;
+            landing.revisit=false;
+        }
+        Some(landing)
+    }
+}
+#[derive(Clone,Copy)]
+struct TabReadGeometry{
+    app:AppId,tab:DetailTab,epoch:u64,frame:u64,pass:u64,
+    scroll:f32,title:f32,body:Rect,
+}
+fn mark_detail_tab_transition(bp:&BigPicture, ctx:&egui::Context, app:AppId){
+    let key=Id::new(("m29v-detail-tab-transition",ctx.viewport_id()));
+    let stamp=(app,bp.page_focus_epoch,ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
+    ctx.data_mut(|d|d.insert_temp(key,stamp));
+}
+
+/// The existing root post-paint scroll consumer must not feed the retired
+/// tab's reveal/clamp into the destination. This proof has no next-frame life.
+pub(in crate::bigpicture) fn detail_tab_transition_frame(bp:&BigPicture,ctx:&egui::Context)->bool{
+    let Page::Game(app)=bp.page() else{return false;};
+    let key=Id::new(("m29v-detail-tab-transition",ctx.viewport_id()));
+    let stamp=(app,bp.page_focus_epoch,ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
+    ctx.data(|d|d.get_temp::<(AppId,u64,u64,u64)>(key))==Some(stamp)
+}
+fn resume_slot(ctx:&egui::Context)->Id{Id::new(("m29v-detail-tab-resume",ctx.viewport_id()))}
+fn resume_geometry_slot(ctx:&egui::Context)->Id{Id::new(("m29v-detail-tab-geometry",ctx.viewport_id()))}
+fn resume_geometry(bp:&BigPicture,ctx:&egui::Context,app:AppId,tab:DetailTab)->Option<TabReadGeometry>{
+    let key=resume_geometry_slot(ctx);
+    ctx.data(|d|d.get_temp::<TabReadGeometry>(key)).filter(|g|
+        g.app==app&&g.tab==tab&&g.epoch==bp.page_focus_epoch&&g.frame==ctx.cumulative_frame_nr()
+        &&g.pass==ctx.cumulative_pass_nr()&&g.scroll.is_finite()&&g.title.is_finite()&&g.body.is_finite())
+}
+fn current_tab_readpoint(bp:&BigPicture,g:TabReadGeometry)->TabReadPoint{
+    let anchor=bp.focus.current.filter(|id|
+        !DetailTab::ALL.iter().any(|tab|tab.id()==*id)
+        && ![detail_play_id(g.app),detail_stop_id(g.app),detail_controller_id(g.app),detail_gear_id(g.app),detail_favorite_id(g.app)].contains(id)
+        &&bp.focus.focused().is_some_and(|(r,place)|place==super::super::focus::Place::Page
+            &&r.is_positive()&&g.body.contains_rect(r)));
+    TabReadPoint{pos:g.scroll.max(0.0),anchor}
+}
+fn observe_detail_tab_read(bp:&BigPicture,ui:&Ui,f:&Frame<'_>,model:&GameDetailModel){
+    let Some(g)=resume_geometry(bp,ui.ctx(),model.app_id,model.active_tab)else{return;};
+    let scope=detail_tab_view_key(bp,f.app,model.app_id,DetailTab::Activity);
+    let shape=detail_resume_shape(bp,ui.ctx(),f.view,f.s);
+    let key=resume_slot(ui.ctx());
+    let mut memory=ui.ctx().data(|d|d.get_temp::<DetailTabResume>(key))
+        .filter(|m|m.scope==scope&&m.shape==shape)
+        .unwrap_or_else(||DetailTabResume::new(scope,model.app_id,shape));
+    memory.points[model.active_tab.index()]=Some(current_tab_readpoint(bp,g));
+    ui.ctx().data_mut(|d|d.insert_temp(key,memory));
+}
+
+pub(in crate::bigpicture) fn save_detail_tab_switch(bp:&mut BigPicture,ui:&Ui,f:&Frame<'_>,app:AppId,to:DetailTab){
+    let from=bp.steam_detail_tab;
+    let ctx=ui.ctx();
+    let scope=detail_tab_view_key(bp,f.app,app,DetailTab::Activity);
+    let proof=ctx.data(|d|d.get_temp::<PresentedDetailTab>(detail_tab_presented_key()));
+    if from==to || !proof.is_some_and(|p|p.selected==from&&p.switching_to==Some(to)
+        &&p.current(ctx.viewport_id(),ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr(),scope,to)){
+        return;
+    }
+    let Some(g)=resume_geometry(bp,ctx,app,from)else{return;};
+    let shape=detail_resume_shape(bp,ctx,f.view,f.s);
+    let key=resume_slot(ctx);
+    let mut memory=ctx.data(|d|d.get_temp::<DetailTabResume>(key))
+        .filter(|m|m.scope==scope&&m.shape==shape)
+        .unwrap_or_else(||DetailTabResume::new(scope,app,shape));
+    memory.switch(from,to,current_tab_readpoint(bp,g),g.title.max(0.0));
+    mark_detail_tab_transition(bp,ctx,app);
+    ctx.data_mut(|d|d.insert_temp(key,memory));
+    // The preceding tab's geometry and remaining contacts cannot own a
+    // confirmation after the accepted tab action.
+    bp.focus.clear_page_geometry();
+    bp.focus.current=Some(to.id());
+    ctx.request_repaint();
+}
+
+/// Called by screens::draw before deriving its actual body top. Both the
+/// current Scroller and the value consumed by the native renderer change
+/// together. No other page's scroll key or actor permission changes.
+pub(in crate::bigpicture) fn prepare_detail_tab_resume(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,pos:f32)->f32{
+    let ctx=ui.ctx().clone();
+    let key=resume_slot(&ctx);
+    let Page::Game(app)=bp.page() else{ctx.data_mut(|d|d.remove::<DetailTabResume>(key));return pos;};
+    if !bp.is_steam_skin()||bp.in_game()||app==0||f.app.demo||f.app.exiting {
+        ctx.data_mut(|d|d.remove::<DetailTabResume>(key));return pos;
+    }
+    let scope=detail_tab_view_key(bp,f.app,app,DetailTab::Activity);
+    let shape=detail_resume_shape(bp,&ctx,f.view,f.s);
+    let Some(mut memory)=ctx.data(|d|d.get_temp::<DetailTabResume>(key)) else{return pos;};
+    if memory.app!=app{ctx.data_mut(|d|d.remove::<DetailTabResume>(key));return pos;}
+    if ctx.will_discard()||ctx.current_pass_index()!=0||!ui.is_enabled()||!detail_tab_public_surface(bp,f.app,&ctx){
+        // No private/covered frame can apply a new anchor.
+        if memory.scope!=scope{ctx.data_mut(|d|d.remove::<DetailTabResume>(key));}
+        return pos;
+    }
+    let tab=bp.steam_detail_tab;
+    if memory.scope!=scope||memory.shape!=shape {
+        // Changed account/scale invalidates even a pending old tab row.
+        memory=DetailTabResume::new(scope,app,shape);
+        memory.waiting=Some(TabLanding{tab,point:TabReadPoint{pos:0.0,anchor:None},fallback:0.0,revisit:false});
+    }
+    let Some(landing)=memory.take_landing(scope,shape,tab)else{
+        ctx.data_mut(|d|d.insert_temp(key,memory));return pos;
+    };
+    let scroll=if landing.point.pos.is_finite(){landing.point.pos.max(0.0)}else{0.0};
+    let sc=bp.scroller("page");sc.pos=scroll;sc.target=scroll;
+    memory.validating=Some((ctx.cumulative_frame_nr(),landing));
+    mark_detail_tab_transition(bp,&ctx,app);
+    ctx.data_mut(|d|d.insert_temp(key,memory));
+    bp.focus.clear_page_geometry();
+    bp.focus.current=Some(landing.point.anchor.unwrap_or(tab.id()));
+    // No old A, pointer release, or body shortcut may cross this frame.
+    bp.focus.moved=true;
+    (f.x,f.y,f.lt,f.rt,f.lb,f.rb,f.start)=(false,false,false,false,false,false,false);
+    f.stick_scroll=0.0;
+    ui.disable();
+    ctx.request_repaint();
+    scroll
+}
+
+fn finish_detail_tab_resume(bp:&mut BigPicture,ui:&Ui,f:&Frame<'_>,model:&GameDetailModel){
+    let ctx=ui.ctx();let key=resume_slot(ctx);
+    let Some(mut memory)=ctx.data(|d|d.get_temp::<DetailTabResume>(key))else{return;};
+    let Some((frame,landing))=memory.validating.take()else{return;};
+    if frame!=ctx.cumulative_frame_nr()||memory.scope!=detail_tab_view_key(bp,f.app,model.app_id,DetailTab::Activity)
+        ||landing.tab!=model.active_tab{
+        ctx.data_mut(|d|d.remove::<DetailTabResume>(key));return;
+    }
+    if let Some(g)=resume_geometry(bp,ctx,model.app_id,model.active_tab){
+        let anchor_live=landing.point.anchor.is_some_and(|id|bp.focus.current==Some(id)
+            &&bp.focus.exists(id)&&bp.focus.focused().is_some_and(|(r,_)|g.body.contains_rect(r)));
+        if !anchor_live {
+            let target=g.title.max(0.0);
+            let sc=bp.scroller("page");sc.pos=target;sc.target=target;
+            bp.focus.current=Some(model.active_tab.id());
+        }
+    }else{
+        // No real destination body was painted. Never keep an unproved row.
+        let sc=bp.scroller("page");sc.pos=landing.fallback.max(0.0);sc.target=sc.pos;
+        bp.focus.current=Some(model.active_tab.id());
+    }
+    ctx.data_mut(|d|d.insert_temp(key,memory));
+    ctx.request_repaint();
+}
+
+#[test]
+fn m29v_detail_tab_return_restores_same_visit_only(){
+    let scope=Id::new("same visit");
+    let shape=DetailResumeShape{width:1,height:2,scale:3,dpr:4,text:100,language:Id::new("en")};
+    let mut memory=DetailTabResume::new(scope,7,shape);
+    let anchor=Id::new("activity exact row");
+    memory.switch(DetailTab::Activity,DetailTab::Community,TabReadPoint{pos:1450.0,anchor:Some(anchor)},470.0);
+    assert_eq!(memory.take_landing(scope,shape,DetailTab::Community).unwrap().point.pos,470.0);
+    memory.switch(DetailTab::Community,DetailTab::GameInfo,TabReadPoint{pos:480.0,anchor:None},470.0);
+    assert_eq!(memory.take_landing(scope,shape,DetailTab::GameInfo).unwrap().point.pos,470.0);
+    memory.switch(DetailTab::GameInfo,DetailTab::Activity,TabReadPoint{pos:500.0,anchor:None},470.0);
+    let saved=memory.take_landing(scope,shape,DetailTab::Activity).unwrap();
+    assert_eq!((saved.point.pos,saved.point.anchor),(1450.0,Some(anchor)));
+    assert!(saved.revisit);
+    memory.switch(DetailTab::Activity,DetailTab::Community,saved.point,470.0);
+    let fresh=memory.take_landing(Id::new("new account"),shape,DetailTab::Community).unwrap();
+    assert_eq!((fresh.point.pos,fresh.point.anchor),(0.0,None));
+    assert!(!fresh.revisit);
+    assert!(memory.points.iter().all(Option::is_none));
 }
 
 fn detail_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
@@ -3775,6 +4000,13 @@ fn draw_inner_observed(
     };
     let (tab_bar_rect, body_clip) = gap2_strip_and_clip(natural_band, clip, view, sticky_tabs);
     let pinned = sticky_tabs && tab_bar_rect.top() > natural_band.top();
+    if input.steam_launcher && !fixture {
+        let g=TabReadGeometry{app:model.app_id,tab:model.active_tab,epoch:bp.page_focus_epoch,
+            frame:ui.ctx().cumulative_frame_nr(),pass:ui.ctx().cumulative_pass_nr(),
+            scroll:view.top()-top,title:natural_band.top()-top,body:body_clip};
+        let geometry_key=resume_geometry_slot(ui.ctx());
+        ui.ctx().data_mut(|d|d.insert_temp(geometry_key,g));
+    }
     let band = Rect::from_min_max(pos2(view.left(), tab_bar_rect.top()), pos2(view.right(), tab_bar_rect.bottom()));
     let live_surface = input.steam_launcher && input.interface_high_contrast.is_some()
         && !gear_owns_input && ui.is_enabled() && ui.opacity() >= 0.999
@@ -7774,8 +8006,7 @@ fn body_detail_hit(bp: &mut BigPicture, ui: &Ui, id: Id, scope: Option<Id>, acti
 }
 
 fn community_row_hit(bp: &mut BigPicture, ui: &Ui, id: Id, row: Rect, clip: Rect,
-    label: &str, s: f32) -> (Rect, super::super::focus::Hit) {
-    let hint = t!("Open");
+    label: &str, hint: &str, s: f32) -> (Rect, super::super::focus::Hit) {
     let Some((title, value)) = photo_meta_wrap(ui.painter(), row.width(), label, hint, s) else {
         let hit = primitives::sp_row_action(ui, &mut bp.focus, id, row, clip,
             label, None, Some(hint), false, s);
@@ -7819,6 +8050,23 @@ struct DetailCommunityRead {
     gallery_notice: Option<GalleryNotice>,
     workshop_notice: Option<&'static str>,
     compact_gallery: bool,
+    reader: Option<game_notes::DetailCommunityEntry>,
+}
+
+fn is_community_reader_action(action:&GameDetailAction)->bool{
+    matches!(action,GameDetailAction::OpenCommunityHub|GameDetailAction::OpenGuides|GameDetailAction::OpenDiscussions)
+}
+
+fn community_reader_row(admission:Option<CommunityAdmission>, read:DetailCommunityRead, action:&GameDetailAction)
+    ->(Option<CommunityAdmission>,Option<&'static str>){
+    if !is_community_reader_action(action){return (admission,None);}
+    // None is retained only for the pre-existing isolated geometry fixtures.
+    let Some(entry)=read.reader else{return (admission,None);};
+    let scope=match entry{
+        game_notes::DetailCommunityEntry::Ready{owner,generation}=>admission.and_then(|a|a.scope).map(|s|s.with((owner,generation))),
+        _=>None,
+    };
+    (admission.map(|a|CommunityAdmission{scope,..a}),entry.reason())
 }
 
 fn detail_store_gallery(feed: StoreShotFeed, app: AppId) -> (Vec<StoreShot>, Option<GalleryNotice>) {
@@ -7917,6 +8165,9 @@ fn draw_community_tab_observed(
         bp.focus.moved = true;
     }
 
+    if let Some(reason)=read.reader.and_then(|reader|reader.reason()) {
+        y += detail_note_body(ui,clip,left,y,width,s,reason);
+    }
     if let Some(label) = read.workshop_notice {
         let notice = format!("{}: {}", t!("Workshop"), label);
         y += detail_note_body(ui, clip, left, y, width, s, &notice);
@@ -7942,7 +8193,7 @@ fn draw_community_tab_observed(
                 (rect, gap2_card_painted(bp, ui, rect, clip, id, label, None, icons::CAMERA,
                     Some(&shot.key.thumb), s, Some((&tile.caption, tile.footer))))
             } else {
-                community_row_hit(bp, ui, id, Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, label, s)
+                community_row_hit(bp, ui, id, Rect::from_min_size(pos2(left, y), vec2(width, row_h)), clip, label, t!("Open"), s)
             };
             let current = admission.is_none() || community_shot_current(ui, id, shot);
             if community_route_hit(ui, id, admission, DetailSecondaryAction::Community(CommunityRoute::StoreShot),
@@ -7972,11 +8223,12 @@ fn draw_community_tab_observed(
             };
             let controller = detail_secondary_controller(bp, id);
             let navigated = bp.focus.last_dir.is_some();
-            let hit = gap2_card_painted(bp, ui, rect, clip, id, label, None, icon, None, s,
+            let (row_admission,reason)=community_reader_row(admission,read,&act);
+            let hit = gap2_card_painted(bp, ui, rect, clip, id, label, reason, icon, None, s,
                 Some((&tile.caption, tile.footer)));
             let activated = community_route_action(&act).is_some_and(|route|
-                community_route_hit(ui, id, admission, route, rect, clip, &hit,
-                    action.is_none(), controller, navigated));
+                community_route_hit(ui, id, row_admission, route, rect, clip, &hit,
+                    action.is_none() && reason.is_none(), controller, navigated));
             if activated && action.is_none() { action = Some(act); }
             y = rect.bottom();
         }
@@ -7987,15 +8239,92 @@ fn draw_community_tab_observed(
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let controller = detail_secondary_controller(bp, id);
         let navigated = bp.focus.last_dir.is_some();
-        let (rect, hit) = community_row_hit(bp, ui, id, rect, clip, label, s);
+        let (row_admission,reason)=community_reader_row(admission,read,&act);
+        let (rect, hit) = community_row_hit(bp, ui, id, rect, clip, label, reason.unwrap_or_else(||t!("Open")), s);
         let activated = community_route_action(&act).is_some_and(|route|
-            community_route_hit(ui, id, admission, route, rect, clip, &hit,
-                action.is_none(), controller, navigated));
+            community_route_hit(ui, id, row_admission, route, rect, clip, &hit,
+                action.is_none() && reason.is_none(), controller, navigated));
         if activated && action.is_none() { action = Some(act); }
         y = rect.bottom();
     }
 
     (y - area.top(), action)
+}
+
+fn paint_game_info_badges(ui:&Ui,clip:Rect,left:f32,y:f32,width:f32,s:f32,badges:&[&str],cols:usize)->f32{
+        let p = ui.painter().with_clip_rect(clip);
+        let col_gap = 16.0 * s;
+        let col_w = ((width - col_gap * (cols - 1) as f32) / cols as f32).max(1.0);
+        let item_h = 26.0 * s;
+        let icon_col = SpPalette::GREYNEUTRAL_11;
+        let pad_x = 12.0 * s;
+        for (idx, &label) in badges.iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let cell = Rect::from_min_size(
+                pos2(left + col as f32 * (col_w + col_gap), y + row as f32 * item_h),
+                vec2(col_w, item_h),
+            );
+            let icon = if label == t!("Full controller support") || label == t!("Partial controller support") {
+                icons::CONTROLLER
+            } else if label == t!("Achievements") {
+                icons::TROPHY
+            } else if label == t!("Steam Cloud") {
+                icons::CLOUD_CHECK
+            } else if label == t!("Single-player") {
+                icons::USER
+            } else if label == t!("Workshop") {
+                icons::PUZZLE
+            } else if label == t!("Steam Trading Cards") {
+                icons::TAG
+            } else {
+                icons::USERS
+            };
+            let cy = cell.center().y;
+            p.text(
+                pos2(cell.left() + pad_x + 8.0 * s, cy),
+                Align2::CENTER_CENTER,
+                icon,
+                w::font(14.0 * s),
+                icon_col,
+            );
+            let _ = paint::line(
+                &p,
+                pos2(cell.left() + pad_x + 24.0 * s, cy),
+                Align2::LEFT_CENTER,
+                label,
+                w::font(13.0 * s),
+                icon_col,
+                (cell.width() - pad_x - 28.0 * s).max(1.0),
+            );
+        }
+        badges.len().div_ceil(cols) as f32 * item_h
+}
+
+fn paint_game_info_summary(ui:&Ui,area:Rect,clip:Rect,model:&GameDetailModel,s:f32)->(f32,bool){
+    let Some(summary)=model.game_info_summary.as_ref() else{return (0.0,false);};
+    let badges=if model.is_soundtrack{&[][..]}else{model.category_badges.as_slice()};
+    let Some(layout)=super::detail_body_paint::game_info_summary_layout(ui.painter(),area,&summary.description,s,badges.len()) else{return (0.0,false);};
+    if layout.cover.intersect(clip).is_positive(){
+        let p=ui.painter().with_clip_rect(clip.intersect(layout.cover));
+        p.rect_filled(layout.cover,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_5);
+        if summary.cover.starts_with(crate::image_cache::CACHED_ART_PREFIX) &&
+            w::paint_contain(ui,layout.cover,&summary.cover,Align2::CENTER_CENTER) {
+            // The real cached source supplied a decoded portrait.
+        } else {
+            let status=if summary.cover.starts_with(crate::image_cache::CACHED_ART_PREFIX)
+                && w::image_state(ui,&summary.cover)==w::ImageState::Loading {t!("Loading…")}else{t!("Unavailable")};
+            let _=paint::line(&p,layout.cover.center(),Align2::CENTER_CENTER,status,w::font(13.0*s),
+                SpPalette::GREYNEUTRAL_11,(layout.cover.width()-8.0*s).max(1.0));
+        }
+    }
+    if layout.text.intersect(clip).is_positive(){
+        ui.painter().with_clip_rect(clip.intersect(layout.text)).galley(layout.text.min,layout.galley,SpPalette::HIGH_EMPHASIS);
+    }
+    if let Some(rect)=layout.badges{
+        paint_game_info_badges(ui,clip,rect.left(),rect.top(),rect.width(),s,badges,1);
+    }
+    (layout.height,layout.badges.is_some())
 }
 
 fn draw_game_info_tab(
@@ -8016,6 +8345,9 @@ fn draw_game_info_tab(
     let header_gap = if stock_heading { 10.0 * s } else { 4.0 * s };
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let sub_row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT + 16.0, s);
+
+    let (summary_h,summary_badges)=paint_game_info_summary(ui,area,clip,model,s);
+    y+=summary_h;
 
     // Compatibility section (STRICTLY hidden on Soundtracks).
     if !model.is_soundtrack {
@@ -8154,60 +8486,10 @@ fn draw_game_info_tab(
         y += row_h;
     }
 
-    if !model.is_soundtrack && !model.category_badges.is_empty() {
-        // Official tb1d1.detail.tabs.gameinfo.layout.json Nodes 54-66:
-        // clean 24 CSS px muted icon + 13px #919191 feature rows (controller support,
-        // achievements, Steam Cloud, single/multi-player), avoiding heavy pill boxes.
-        y += 6.0 * s;
-        let p = ui.painter().with_clip_rect(clip);
-        let cols = if width >= 480.0 * s { 2usize } else { 1usize };
-        let col_gap = 16.0 * s;
-        let col_w = ((width - col_gap * (cols - 1) as f32) / cols as f32).max(1.0);
-        let item_h = 26.0 * s;
-        let icon_col = SpPalette::GREYNEUTRAL_11;
-        let pad_x = 12.0 * s;
-        for (idx, &label) in model.category_badges.iter().enumerate() {
-            let col = idx % cols;
-            let row = idx / cols;
-            let cell = Rect::from_min_size(
-                pos2(left + col as f32 * (col_w + col_gap), y + row as f32 * item_h),
-                vec2(col_w, item_h),
-            );
-            let icon = if label == t!("Full controller support") || label == t!("Partial controller support") {
-                icons::CONTROLLER
-            } else if label == t!("Achievements") {
-                icons::TROPHY
-            } else if label == t!("Steam Cloud") {
-                icons::CLOUD_CHECK
-            } else if label == t!("Single-player") {
-                icons::USER
-            } else if label == t!("Workshop") {
-                icons::PUZZLE
-            } else if label == t!("Steam Trading Cards") {
-                icons::TAG
-            } else {
-                icons::USERS
-            };
-            let cy = cell.center().y;
-            p.text(
-                pos2(cell.left() + pad_x + 8.0 * s, cy),
-                Align2::CENTER_CENTER,
-                icon,
-                w::font(14.0 * s),
-                icon_col,
-            );
-            let _ = paint::line(
-                &p,
-                pos2(cell.left() + pad_x + 24.0 * s, cy),
-                Align2::LEFT_CENTER,
-                label,
-                w::font(13.0 * s),
-                icon_col,
-                (cell.width() - pad_x - 28.0 * s).max(1.0),
-            );
-        }
-        let rows_count = model.category_badges.len().div_ceil(cols);
-        y += rows_count as f32 * item_h + 6.0 * s;
+    if !model.is_soundtrack && !model.category_badges.is_empty() && !summary_badges {
+        y += 6.0*s;
+        let cols=if width>=480.0*s{2}else{1};
+        y += paint_game_info_badges(ui,clip,left,y,width,s,&model.category_badges,cols)+6.0*s;
     }
 
     // Quick links (`Store Page`, `Support`, and `Properties` for non-soundtracks only).
@@ -12890,6 +13172,7 @@ mod tests {
             has_community_news_page: true,
             controller_summary: "Full controller support".into(),
             developer_publisher: "Supergiant Games".into(),
+            game_info_summary: None,
         }
     }
 
@@ -12924,6 +13207,7 @@ mod tests {
             has_community_news_page: false,
             controller_summary: String::new(),
             developer_publisher: "Team Cherry".into(),
+            game_info_summary: None,
         }
     }
 

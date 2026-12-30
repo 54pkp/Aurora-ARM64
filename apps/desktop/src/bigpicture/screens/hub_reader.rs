@@ -110,7 +110,11 @@ pub(super) fn open(bp: &mut BigPicture, f: &mut Frame, id: AppId, target: Target
     if id == 0 || bp.page() != Page::Game(id) {
         return;
     }
-    let generation = hub::native_reader_owner(&f.app.state).map_or(0, |(_, g)| g);
+    let entry=super::detail_community_reader_entry(&f.app.state,f.app.demo,id,false);
+    let super::DetailCommunityEntry::Ready{generation,..}=entry else{
+        if let Some(reason)=entry.reason(){f.actions.push(extensions::Action::Toast(reason.into()));}
+        return;
+    };
     let visit = Visit {
         app: id,
         target,
@@ -591,17 +595,19 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         return f.view.height();
     }
     let running = running.filter(|_| visit.running);
+    let entry=super::detail_community_reader_entry(&f.app.state,f.app.demo,visit.app,false);
     let owner = hub::native_reader_owner(&f.app.state);
-    if f.app.demo || owner.map(|(_, g)| g) != Some(visit.generation) {
+    let revoke_slot=Id::new((ROUTE,"revoked-native",ctx.viewport_id()));
+    let revoked=ctx.data(|d|d.get_temp::<Visit>(revoke_slot))==Some(visit);
+    if revoked || entry.reason().is_some() || owner.map(|(_, g)| g) != Some(visit.generation) {
         ctx.data_mut(|d| {
             d.remove::<Arc<Mutex<Reader>>>(slot);
+            if !visit.running {d.insert_temp(revoke_slot,visit);}
         });
         child.add_space(14.0);
-        child.label(w::text(
-            t!("Sign in to Steam to read community content. Go back and reopen this page."),
-            15.0,
-            f.t.text_dim,
-        ));
+        child.label(w::text(entry.reason().unwrap_or_else(||t!("Unavailable")),15.0,f.t.text_dim));
+        // The original host Back stack remains usable, but this expired
+        // instance never admits another reader even if a ticket later returns.
         return f.view.height();
     }
     let Some((actual_owner,_))=owner else{return f.view.height();};
