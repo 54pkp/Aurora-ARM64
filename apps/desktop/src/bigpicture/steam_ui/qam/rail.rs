@@ -178,6 +178,63 @@ pub(crate) fn compute_calibrated_rail_slots<T: Copy>(
         .collect()
 }
 
+/// The actual painted rail belongs to one drawer/surface and one ordered
+/// sequence of logical IDs, including the real clipped viewport. A new set or
+/// geometry cannot inherit the old pointer release (nor a queued controller
+/// confirm). The host still owns tab availability and B routing.
+#[derive(Default)]
+pub(crate) struct RailPresentation {
+    last: Option<RailPresentationFrame>,
+}
+#[derive(PartialEq)]
+struct RailPresentationFrame {
+    scope: Id,
+    visit: u64,
+    frame: u64,
+    clip: Rect,
+    slots: Vec<QamRailSlot<Id>>,
+}
+impl RailPresentation {
+    pub(crate) fn retire(&mut self) { self.last=None; }
+    /// (same visit, same actual geometry into an adjacent visit). The
+    /// second arm is for the already-confirmed Decky focus-only handoff,
+    /// never a fresh click or controller confirm.
+    pub(crate) fn observe(&mut self, scope: Id, visit: u64, frame: u64, clip: Rect,
+        slots: Vec<QamRailSlot<Id>>, live: bool) -> (bool, bool)
+    {
+        if !live || !clip.is_positive() || !primitives::rect_is_finite(clip) || slots.is_empty() {
+            self.retire();
+            return (false, false);
+        }
+        let continuous = self.last.as_ref().filter(|old| old.scope == scope
+            && old.frame.checked_add(1) == Some(frame) && old.clip == clip && old.slots == slots);
+        let ready = continuous.is_some_and(|old| old.visit == visit);
+        let handoff = continuous.is_some_and(|old| old.visit.wrapping_add(1).max(1) == visit);
+        self.last = Some(RailPresentationFrame { scope, visit, frame, clip, slots });
+        (ready, handoff)
+    }
+}
+
+/// Virtual rail geometry remains registered for logical focus; the actual
+/// visible whole slot is the only touch or controller-confirm target.
+pub(crate) fn complete_rail_slot(rect:Rect, clip:Rect, paint_clip:Rect)->bool {
+    primitives::rect_is_finite(rect)&&primitives::rect_is_finite(clip)
+        &&primitives::rect_is_finite(paint_clip)&&rect.is_positive()
+        &&clip.contains_rect(rect)&&paint_clip.contains_rect(rect)
+}
+
+pub(crate) fn register_rail_slot(ui:&Ui,focus:&mut Focus,id:Id,rect:Rect,clip:Rect,paint_clip:Rect,active:bool)
+    -> (super::super::super::focus::Hit,bool)
+{
+    let complete=active&&ui.is_enabled()&&ui.is_visible()&&!ui.ctx().will_discard()
+        &&complete_rail_slot(rect,clip.intersect(ui.clip_rect()),paint_clip);
+    // Focus::item intentionally accepts controller on virtual rows for reveal;
+    // rail has no reveal action, so consume the clipped A before registering.
+    if !complete && focus.current==Some(id){focus.take_press();}
+    let hit=focus.item(ui,id,rect,if complete{clip.intersect(paint_clip)}else{Rect::NOTHING},Place::Bar);
+    (hit,complete)
+}
+
 /// The right-hand QAM drawer and its inner-left rail.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct QamLayout {
@@ -485,6 +542,21 @@ pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> R
     let previous_focus = focus.current;
     let aurora_close = Id::unique(("bp-qa", "close"));
     let was_rail = previous_focus.is_some_and(|id| input.visible_tabs.contains(&id));
+    // The last real Bar may have vanished as Voice/Decky availability
+    // contracts. Its ID is not a steppable body control, even though it
+    // is absent from today's active list. Do not step its former geometry.
+    let retired_rail=!input.decky_subpage
+        && (!input.visible_tabs.contains(&input.active_tab)
+            || (!was_rail && previous_focus.is_some() && focus.current_place()==Some(Place::Bar)));
+    if retired_rail {
+        focus.begin_drawer(ui,None,false,|id|!input.visible_tabs.contains(&id),false);
+        focus.current=input.visible_tabs.contains(&input.active_tab).then_some(input.active_tab);
+        focus.by_pointer=false;
+        focus.moved=true;
+        focus.take_press();
+        focus.retire_drawer_pointer_for_repaint();
+        return RailFrame{entered_empty:false,previous_focus,step:(None,0)};
+    }
     let steppable = previous_focus.is_some_and(|id| focus.was_steppable(id));
     let dir = input.dir.filter(|_| input.active);
     let revealing = super::quick_settings::observe_reveal_rail(
@@ -557,6 +629,112 @@ mod tests {
     use egui::{Pos2, vec2};
 
     use super::*;
+
+    #[test]
+    fn w52_qam_rail_presentation_retires_old_scope_geometry_and_set() {
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let ids:Vec<_>=(0..7).map(Id::new).collect();
+        let mut witness=RailPresentation::default();
+        let scope=Id::new("native fixture");
+        let (layout,s)=compute_calibrated_qam_layout(screen,1.0,1.0,100,false,1.0,true);
+        let slots=compute_calibrated_rail_slots(layout.rail_rect,&ids,s);
+        let clip=layout.visible_panel();
+        assert_eq!(witness.observe(scope,7,1,clip,slots.clone(),true),(false,false));
+        assert_eq!(witness.observe(scope,7,2,clip,slots.clone(),true),(true,false));
+        assert_eq!(witness.observe(scope,7,2,clip,slots.clone(),true),(false,false),"replay cannot authorize a second action");
+        let reduced=compute_calibrated_rail_slots(layout.rail_rect,&ids[..6],s);
+        assert_eq!(witness.observe(scope,7,3,clip,reduced.clone(),true),(false,false));
+        assert_eq!(witness.observe(scope,7,4,clip,reduced.clone(),true),(true,false));
+        assert_eq!(witness.observe(scope,8,5,clip,reduced.clone(),true),(false,true),"only already-confirmed focus handoff");
+        assert_eq!(witness.observe(scope,8,6,clip,reduced.clone(),true),(true,false));
+        assert_eq!(witness.observe(scope,10,7,clip,reduced,true),(false,false),"skipped visit cannot borrow handoff");
+        let launcher=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
+        let (g,s)=compute_calibrated_qam_layout(launcher,1.0,1.42,150,false,1.0,false);
+        let next=compute_calibrated_rail_slots(g.rail_rect,&ids,s);
+        let launcher_scope=Id::new("launcher fixture");
+        assert_eq!(witness.observe(launcher_scope,10,8,g.visible_panel(),next.clone(),true),(false,false));
+        assert_eq!(witness.observe(launcher_scope,10,9,g.visible_panel(),next.clone(),true),(true,false));
+        assert_eq!(witness.observe(launcher_scope,10,10,g.visible_panel(),next.clone(),false),(false,false));
+        assert_eq!(witness.observe(launcher_scope,11,11,g.visible_panel(),next,true),(false,false));
+        assert!(complete_rail_slot(slots[6].rect,clip,clip));
+        let cut=Rect::from_min_max(clip.min,pos2(clip.right(),slots[6].rect.center().y));
+        assert!(!complete_rail_slot(slots[6].rect,cut,clip));
+    }
+
+    #[test]
+    fn w52_qam_removed_actual_bar_focus_cannot_step_or_activate_old_body() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(900.0,500.0));
+        let mut focus=Focus::default();
+        let current=Id::new("current tab");
+        let old=Id::new("removed tab");
+        let body=Id::new("body");
+        let mut now=1.0;
+        let mut frame=|focus:&mut Focus,tabs:&[Id],active:Id,dir:Option<Dir>,pressed:bool|{
+            now+=0.1;
+            let mut hit=false;
+            let mut step=0;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,..Default::default()},|ui|{
+                let r=begin_focus(ui,focus,RailInput{preferred_entry:&[body],visible_tabs:tabs,active_tab:active,
+                    decky_subpage:false,dir,pressed,active:true});
+                step=r.step.1;
+                for (i,&id) in tabs.iter().enumerate(){
+                    let rect=Rect::from_min_size(pos2(0.0,i as f32*60.0),vec2(60.0,60.0));
+                    let (h,complete)=register_rail_slot(ui,focus,id,rect,screen,screen,true);
+                    hit|=h.activated&&complete;
+                }
+                let h=focus.item(ui,body,Rect::from_min_size(pos2(70.0,0.0),vec2(200.0,50.0)),screen,Place::Page);
+                hit|=h.activated;
+                focus.mark_steppable(body);
+                focus.end(&[current],current);
+            });
+            out.textures_delta.clear();
+            (hit,step,focus.current)
+        };
+        focus.current=Some(old);
+        frame(&mut focus,&[current,old],current,None,false);
+        assert_eq!(frame(&mut focus,&[current],current,Some(Dir::Left),true),(false,0,Some(current)));
+        assert_eq!(frame(&mut focus,&[current],current,None,false),(false,0,Some(current)));
+        assert_eq!(frame(&mut focus,&[current],current,None,true),(true,0,Some(current)));
+    }
+
+    #[test]
+    fn w52_qam_partial_slot_is_neither_touch_nor_confirm_target() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(700.0, 500.0));
+        let rect = Rect::from_min_size(pos2(70.0, 350.0), vec2(60.0, 60.0));
+        let short = Rect::from_min_max(screen.min, pos2(screen.right(), 400.0));
+        let id = Id::new("last rail slot");
+        let inside = pos2(rect.center().x, 380.0);
+        let mut focus = Focus::default();
+        focus.current = Some(id);
+        let mut now = 1.0;
+        let mut paint = |focus: &mut Focus, clip: Rect, confirm: bool, events: Vec<egui::Event>| {
+            now += 0.1;
+            let mut hit = (false, false);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, events,
+                ..Default::default()
+            }, |ui| {
+                focus.begin_drawer(ui, None, confirm, |_| false, false);
+                let (actual, complete) = register_rail_slot(ui, focus, id, rect, clip, clip, true);
+                hit = (actual.activated, complete);
+                focus.end(&[id], id);
+            });
+            out.textures_delta.clear();
+            hit
+        };
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: inside, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(paint(&mut focus, short, false, vec![]), (false, false));
+        assert_eq!(paint(&mut focus, short, true, vec![]), (false, false));
+        assert_eq!(paint(&mut focus, short, false, vec![egui::Event::PointerMoved(inside), pointer(true)]), (false, false));
+        assert_eq!(paint(&mut focus, screen, false, vec![pointer(false)]), (false, true));
+        assert_eq!(paint(&mut focus, screen, false, vec![]), (false, true));
+        assert_eq!(paint(&mut focus, screen, false, vec![pointer(true)]), (false, true));
+        assert_eq!(paint(&mut focus, screen, false, vec![pointer(false)]), (true, true));
+    }
 
     #[test]
     fn wave35a_rows_outside_the_scissor_do_not_layout_text() {
