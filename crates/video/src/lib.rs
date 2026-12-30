@@ -59,11 +59,19 @@ pub enum Source {
     Hls(String),
     /// A plain MP4 file.
     Mp4(String),
+    /// Official Steam CDN startup movie MP4 anchored to its canonical item key.
+    /// Fails closed for unapproved URLs, cross-item redirects, or mismatched responses.
+    SteamMp4(String),
     /// Short official Steam CDN startup movie. Fails closed for unsupported inputs.
     Webm(String),
 }
 
 impl Source {
+    /// Validate the public item identity before building a Steam startup MP4 source.
+    /// Direct construction is checked identically by the player before its first GET.
+    pub fn steam_mp4(url: &str) -> Result<Self, &'static str> {
+        steam_startup_source_url(url, SteamStartupMedia::Mp4).map(|_| Source::SteamMp4(url.to_owned()))
+    }
     /// Validate the public item identity before building a WebM source. Direct
     /// construction is checked identically by the player before its first GET.
     pub fn steam_webm(url: &str) -> Result<Self, &'static str> {
@@ -71,7 +79,7 @@ impl Source {
     }
     pub fn url(&self) -> &str {
         match self {
-            Source::Hls(u) | Source::Mp4(u) | Source::Webm(u) => u,
+            Source::Hls(u) | Source::Mp4(u) | Source::SteamMp4(u) | Source::Webm(u) => u,
         }
     }
 }
@@ -441,14 +449,19 @@ impl Player {
             let mut player = Self::from_shared(sh, download_task);
             player.webm = true;
             return player;
-        } else if !supported() {
-            sh.fail(i18n::t!("Trailers need FFmpeg. Install the ffmpeg package, then restart Aurora."));
-        } else {
-            if !Self::start_workers(&sh) {
-                sh.fail("could not start decoder threads");
-            } else if !sh.stopped() {
-                download_task = Some(CancelOnDrop(rt.spawn(download(sh.clone(), source))));
+        }
+        if let Source::SteamMp4(ref raw) = source {
+            if let Err(e) = steam_startup_source_url(raw, SteamStartupMedia::Mp4) {
+                sh.fail(e);
+                return Self::from_shared(sh, None);
             }
+        }
+        if !supported() {
+            sh.fail(i18n::t!("Trailers need FFmpeg. Install the ffmpeg package, then restart Aurora."));
+        } else if !Self::start_workers(&sh) {
+            sh.fail("could not start decoder threads");
+        } else if !sh.stopped() {
+            download_task = Some(CancelOnDrop(rt.spawn(download(sh.clone(), source))));
         }
         Self::from_shared(sh, download_task)
     }
@@ -1002,10 +1015,168 @@ impl reqwest::dns::Resolve for TrustedSteamCdnDnsResolver {
     }
 }
 
+const STEAM_STARTUP_SOURCE_ERR: &str = "Requires an official HTTPS Steam CDN startup movie URL";
+const STEAM_STARTUP_MAX_REDIRECTS: usize = 3;
+const STEAM_STARTUP_CDN_PREFIXES: [&str; 3] = [
+    "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/",
+    "https://shared.akamai.steamstatic.com/community_assets/images/items/",
+    "https://shared.fastly.steamstatic.com/community_assets/images/items/",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteamStartupMedia {
+    Mp4,
+    Webm,
+}
+
+impl SteamStartupMedia {
+    const fn suffix(self) -> &'static str {
+        match self {
+            Self::Mp4 => ".mp4",
+            Self::Webm => ".webm",
+        }
+    }
+}
+
+/// Same canonical public identity as `model::art::startup_movie_url`.
+/// CDN migration can only switch between recognized prefixes, never change the
+/// AppID, item filename, extension, or attach query/fragment/userinfo/port overrides.
+pub(crate) fn steam_startup_item_key(
+    raw: &str,
+    media: SteamStartupMedia,
+) -> Result<&str, &'static str> {
+    if raw.len() > 2048 {
+        return Err(STEAM_STARTUP_SOURCE_ERR);
+    }
+    let key = STEAM_STARTUP_CDN_PREFIXES
+        .iter()
+        .find_map(|p| raw.strip_prefix(*p))
+        .ok_or(STEAM_STARTUP_SOURCE_ERR)?;
+    let (app, file) = key.split_once('/').ok_or(STEAM_STARTUP_SOURCE_ERR)?;
+    let n = app.parse::<u32>().map_err(|_| STEAM_STARTUP_SOURCE_ERR)?;
+    let stem = file
+        .strip_suffix(media.suffix())
+        .ok_or(STEAM_STARTUP_SOURCE_ERR)?;
+    if n == 0
+        || n.to_string() != app
+        || stem.is_empty()
+        || file.len() > 255
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(STEAM_STARTUP_SOURCE_ERR);
+    }
+    Ok(key)
+}
+
+pub(crate) fn steam_startup_source_url(
+    raw: &str,
+    media: SteamStartupMedia,
+) -> Result<reqwest::Url, &'static str> {
+    steam_startup_item_key(raw, media)?;
+    let url = reqwest::Url::parse(raw).map_err(|_| STEAM_STARTUP_SOURCE_ERR)?;
+    if url.as_str() != raw
+        || validate_media_url(&url).is_err()
+        || !is_trusted_https_steam_cdn_url(&url)
+    {
+        return Err(STEAM_STARTUP_SOURCE_ERR);
+    }
+    Ok(url)
+}
+
+pub(crate) fn steam_startup_same_item(
+    raw: &str,
+    expected: &str,
+    media: SteamStartupMedia,
+) -> bool {
+    steam_startup_item_key(raw, media).is_ok_and(|key| key == expected)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SteamStartupAnchor {
+    media: SteamStartupMedia,
+    key: Arc<str>,
+}
+
+impl SteamStartupAnchor {
+    pub(crate) fn parse(
+        raw: &str,
+        media: SteamStartupMedia,
+    ) -> Result<(reqwest::Url, Self), &'static str> {
+        let key = steam_startup_item_key(raw, media)?;
+        let url = steam_startup_source_url(raw, media)?;
+        Ok((url, Self { media, key: Arc::from(key) }))
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub(crate) fn allow_redirect(&self, previous_hops: usize, target: &reqwest::Url) -> bool {
+        previous_hops < STEAM_STARTUP_MAX_REDIRECTS
+            && target.query().is_none()
+            && target.fragment().is_none()
+            && validate_media_url(target).is_ok()
+            && is_trusted_https_steam_cdn_url(target)
+            && steam_startup_same_item(target.as_str(), &self.key, self.media)
+    }
+
+    pub(crate) fn verify_final_response(
+        &self,
+        status: reqwest::StatusCode,
+        final_url: &reqwest::Url,
+        remote_addr: Option<std::net::SocketAddr>,
+    ) -> Result<(), &'static str> {
+        let ok_status = match self.media {
+            SteamStartupMedia::Mp4 => {
+                matches!(status, reqwest::StatusCode::OK | reqwest::StatusCode::PARTIAL_CONTENT)
+            }
+            SteamStartupMedia::Webm => status == reqwest::StatusCode::OK,
+        };
+        if !ok_status
+            || final_url.query().is_some()
+            || final_url.fragment().is_some()
+            || validate_media_url(final_url).is_err()
+            || !is_trusted_https_steam_cdn_url(final_url)
+            || !steam_startup_same_item(final_url.as_str(), &self.key, self.media)
+            || remote_addr.is_none_or(|a| !is_allowed_trusted_cdn_ip(a.ip()))
+        {
+            return Err(match self.media {
+                SteamStartupMedia::Mp4 => "Rejected Steam startup MP4 HTTPS response",
+                SteamStartupMedia::Webm => "Rejected WebM HTTPS response",
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn redirect_policy(&self) -> reqwest::redirect::Policy {
+        let anchor = self.clone();
+        let err = match self.media {
+            SteamStartupMedia::Mp4 => "Blocked Steam startup MP4 redirect",
+            SteamStartupMedia::Webm => "Blocked WebM redirect",
+        };
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if anchor.allow_redirect(attempt.previous().len(), attempt.url()) {
+                attempt.follow()
+            } else {
+                tracing::warn!("video: {err} to {}", attempt.url());
+                attempt.error(err)
+            }
+        })
+    }
+}
+
 #[derive(Clone)]
-struct HttpClients {
-    public: reqwest::Client,
-    trusted_https: reqwest::Client,
+enum HttpClients {
+    Generic {
+        public: reqwest::Client,
+        trusted_https: reqwest::Client,
+    },
+    SteamStartupMp4 {
+        client: reqwest::Client,
+        anchor: SteamStartupAnchor,
+    },
 }
 
 impl HttpClients {
@@ -1063,14 +1234,41 @@ impl HttpClients {
             .dns_resolver(Arc::new(TrustedSteamCdnDnsResolver))
             .build()
             .unwrap_or_default();
-        Self { public, trusted_https }
+        Self::Generic { public, trusted_https }
+    }
+
+    fn build_steam_startup_mp4(raw: &str) -> Result<Self, String> {
+        let (_url, anchor) = SteamStartupAnchor::parse(raw, SteamStartupMedia::Mp4)
+            .map_err(str::to_string)?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(15))
+            .https_only(true)
+            .no_proxy()
+            .redirect(anchor.redirect_policy())
+            .dns_resolver(Arc::new(TrustedSteamCdnDnsResolver))
+            .build()
+            .map_err(|_| "Steam startup MP4 HTTPS client unavailable".to_string())?;
+        Ok(Self::SteamStartupMp4 { client, anchor })
     }
 
     fn for_url(&self, url: &reqwest::Url) -> &reqwest::Client {
-        if is_trusted_https_steam_cdn_url(url) {
-            &self.trusted_https
-        } else {
-            &self.public
+        match self {
+            Self::Generic { public, trusted_https } => {
+                if is_trusted_https_steam_cdn_url(url) {
+                    trusted_https
+                } else {
+                    public
+                }
+            }
+            Self::SteamStartupMp4 { client, .. } => client,
+        }
+    }
+
+    fn steam_startup_anchor(&self) -> Option<&SteamStartupAnchor> {
+        match self {
+            Self::Generic { .. } => None,
+            Self::SteamStartupMp4 { anchor, .. } => Some(anchor),
         }
     }
 }
@@ -1094,13 +1292,24 @@ async fn fetch(
     require_partial: bool,
     enforce_public_ip: bool,
 ) -> Result<(Vec<u8>, Option<u64>), String> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
-    if enforce_public_ip {
-        if let Err(err) = validate_media_url(&parsed) {
-            tracing::warn!("video: blocked media URL {url}: {err}");
-            return Err(err);
+    let parsed = if let Some(anchor) = http.steam_startup_anchor() {
+        let expected = steam_startup_source_url(url, SteamStartupMedia::Mp4)
+            .map_err(str::to_string)?;
+        if !steam_startup_same_item(expected.as_str(), anchor.key(), SteamStartupMedia::Mp4) {
+            tracing::warn!("video: blocked mismatched Steam startup MP4 URL {url}");
+            return Err("Rejected Steam startup MP4 URL".into());
         }
-    }
+        expected
+    } else {
+        let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
+        if enforce_public_ip {
+            if let Err(err) = validate_media_url(&parsed) {
+                tracing::warn!("video: blocked media URL {url}: {err}");
+                return Err(err);
+            }
+        }
+        parsed
+    };
     let client = http.for_url(&parsed);
     let mut last = String::new();
     for attempt in 0..4u32 {
@@ -1116,7 +1325,18 @@ async fn fetch(
         }
         match req.send().await.and_then(|r| r.error_for_status()) {
             Ok(mut r) => {
-                if enforce_public_ip
+                if let Some(anchor) = http.steam_startup_anchor() {
+                    if let Err(err) =
+                        anchor.verify_final_response(r.status(), r.url(), r.remote_addr())
+                    {
+                        tracing::warn!(
+                            "video: {err} (final_url={}, remote={:?})",
+                            r.url(),
+                            r.remote_addr()
+                        );
+                        return Err(err.into());
+                    }
+                } else if enforce_public_ip
                     && r.remote_addr().is_some_and(|a| {
                         if is_trusted_https_steam_cdn_url(r.url()) {
                             !is_allowed_trusted_cdn_ip(a.ip())
@@ -1180,7 +1400,12 @@ async fn fetch(
                     }
                 }
             }
-            Err(e) => last = e.to_string(),
+            Err(e) => {
+                if http.steam_startup_anchor().is_some() && e.is_redirect() {
+                    return Err(e.to_string());
+                }
+                last = e.to_string();
+            }
         }
     }
     Err(last)
@@ -1235,7 +1460,18 @@ async fn media_plan(http: &HttpClients, sh: &Arc<Shared>, url: &str) -> Result<P
 async fn download(sh: Arc<Shared>, source: Source) {
     // One client pair for all players: later trailers reuse warm connections.
     static HTTP: std::sync::OnceLock<HttpClients> = std::sync::OnceLock::new();
-    let http = HTTP.get_or_init(HttpClients::build).clone();
+    let http = match &source {
+        Source::SteamMp4(raw) => match HttpClients::build_steam_startup_mp4(raw) {
+            Ok(http) => http,
+            Err(e) => {
+                if !sh.stopped() {
+                    sh.fail(e);
+                }
+                return;
+            }
+        },
+        _ => HTTP.get_or_init(HttpClients::build).clone(),
+    };
     if let Err(e) = load(&http, &sh, &source).await {
         if !sh.stopped() {
             sh.fail(e);
@@ -1377,6 +1613,22 @@ async fn load(http: &HttpClients, sh: &Arc<Shared>, source: &Source) -> Result<(
         Source::Webm(_) => return Err("WebM cannot be loaded as an MP4/HLS media plan".into()),
         Source::Mp4(url) => {
             let plan = Arc::new(Plan { init: None, segs: vec![Seg { url: url.clone(), start: 0.0, dur: 0.0 }], single: true });
+            (plan.clone(), Some(plan), Vec::new(), 0)
+        }
+        Source::SteamMp4(url) => {
+            let validated = steam_startup_source_url(url, SteamStartupMedia::Mp4)
+                .map_err(str::to_string)?;
+            let Some(anchor) = http.steam_startup_anchor() else {
+                return Err("Steam startup MP4 requires an anchored HTTPS client".into());
+            };
+            if !steam_startup_same_item(validated.as_str(), anchor.key(), SteamStartupMedia::Mp4) {
+                return Err("Rejected Steam startup MP4 URL".into());
+            }
+            let plan = Arc::new(Plan {
+                init: None,
+                segs: vec![Seg { url: validated.as_str().to_owned(), start: 0.0, dur: 0.0 }],
+                single: true,
+            });
             (plan.clone(), Some(plan), Vec::new(), 0)
         }
         Source::Hls(url) => {
@@ -1558,7 +1810,7 @@ mod tests {
         });
 
         let raw = reqwest::Client::new();
-        let http = HttpClients { public: raw.clone(), trusted_https: raw };
+        let http = HttpClients::Generic { public: raw.clone(), trusted_https: raw };
         let sh = test_shared();
         // Production get() must reject loopback URLs (SSRF).
         let ssrf = get(http.clone(), sh.clone(), format!("http://{addr}/ok")).await;
@@ -1613,5 +1865,224 @@ mod tests {
         assert!(resolve_public_addrs("198.18.0.1").is_err());
         assert!(resolve_trusted_cdn_addrs("198.18.0.1").is_err());
         assert!(resolve_trusted_cdn_addrs("127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn w53_steam_startup_mp4_anchored_item_redirect_and_final_receipt() {
+        let cdn_akamai = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/7/hero_1-a.mp4";
+        let shared_akamai = "https://shared.akamai.steamstatic.com/community_assets/images/items/7/hero_1-a.mp4";
+        let shared_fastly = "https://shared.fastly.steamstatic.com/community_assets/images/items/7/hero_1-a.mp4";
+
+        for valid in [cdn_akamai, shared_akamai, shared_fastly] {
+            let src = Source::steam_mp4(valid).expect("canonical Steam startup MP4 must be admitted");
+            assert_eq!(src, Source::SteamMp4(valid.to_owned()));
+            assert_eq!(src.url(), valid);
+            let (parsed, anchor) = SteamStartupAnchor::parse(valid, SteamStartupMedia::Mp4).unwrap();
+            assert_eq!(parsed.as_str(), valid);
+            assert_eq!(anchor.key(), "7/hero_1-a.mp4");
+        }
+
+        let overlong_file = format!(
+            "https://shared.fastly.steamstatic.com/community_assets/images/items/7/{}.mp4",
+            "a".repeat(252)
+        );
+        for bad in [
+            shared_fastly.replace("https:", "http:"),
+            shared_fastly.replace(".com/", ".com:8443/"),
+            shared_fastly.replace(".com/", ".com:443/"),
+            shared_fastly.replace(".com/", ".com.example/"),
+            shared_fastly.replace("shared.fastly.steamstatic.com", "video.fastly.steamstatic.com"),
+            shared_fastly.replace("shared.fastly.steamstatic.com", "media.steampowered.com"),
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/7/hero_1-a.mp4".into(),
+            "https://cdn.akamai.steamstatic.com/community_assets/images/items/7/hero_1-a.mp4".into(),
+            "https://shared.fastly.steamstatic.com/steamcommunity/public/images/items/7/hero_1-a.mp4".into(),
+            shared_fastly.replace("https://", "https://a:b@"),
+            shared_fastly.replace("https://", "https://@"),
+            shared_fastly.replace("/7/", "/0/"),
+            shared_fastly.replace("/7/", "/07/"),
+            shared_fastly.replace("/7/", "/6/../7/"),
+            shared_fastly.replace("/7/", "/7/%2e%2e/7/"),
+            shared_fastly.replace("/7/", "/7/%2F"),
+            shared_fastly.replace("hero_1-a.mp4", "sub/hero_1-a.mp4"),
+            shared_fastly.replace("hero_1-a.mp4", ".mp4"),
+            shared_fastly.replace(".mp4", ".webm"),
+            shared_fastly.replace(".mp4", ".MP4"),
+            format!("{shared_fastly}?key=1"),
+            format!("{shared_fastly}?"),
+            format!("{shared_fastly}?x=.mp4"),
+            format!("{shared_fastly}#clip"),
+            format!("{shared_fastly}/"),
+            format!("{shared_fastly}/extra"),
+            overlong_file,
+            "file:///x.mp4".into(),
+            "https://127.0.0.1/community_assets/images/items/7/hero_1-a.mp4".into(),
+        ] {
+            assert!(Source::steam_mp4(&bad).is_err(), "must reject invalid startup MP4: {bad}");
+        }
+
+        let (_url, anchor) = SteamStartupAnchor::parse(cdn_akamai, SteamStartupMedia::Mp4).unwrap();
+        // Same canonical item across sanctioned host aliases is allowed within the hop bound.
+        for alias in [cdn_akamai, shared_akamai, shared_fastly] {
+            let target = reqwest::Url::parse(alias).unwrap();
+            assert!(anchor.allow_redirect(1, &target), "hop 1 alias must be allowed: {alias}");
+            assert!(anchor.allow_redirect(2, &target), "hop 2 alias must be allowed: {alias}");
+            assert!(!anchor.allow_redirect(3, &target), "hop 3 must exceed redirect bound: {alias}");
+        }
+        // Redirects to another AppID, filename, path, query, fragment, container, host, port or scheme fail closed.
+        for blocked_redirect in [
+            shared_fastly.replace("/7/", "/8/"),
+            shared_fastly.replace("hero_1-a.mp4", "other.mp4"),
+            shared_fastly.replace("hero_1-a.mp4", "HERO_1-A.mp4"),
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/7/hero_1-a.mp4".into(),
+            "https://cdn.akamai.steamstatic.com/community_assets/images/items/7/hero_1-a.mp4".into(),
+            "https://shared.fastly.steamstatic.com/steamcommunity/public/images/items/7/hero_1-a.mp4".into(),
+            "https://video.fastly.steamstatic.com/community_assets/images/items/7/hero_1-a.mp4".into(),
+            shared_fastly.replace(".mp4", ".webm"),
+            format!("{shared_fastly}?v=2"),
+            format!("{shared_fastly}?"),
+            format!("{shared_fastly}?x=.mp4"),
+            format!("{shared_fastly}#t=1"),
+            format!("{shared_fastly}/extra"),
+            shared_fastly.replace("https:", "http:"),
+            shared_fastly.replace(".com/", ".com:8443/"),
+            shared_fastly.replace("https://", "https://user@"),
+            shared_fastly.replace(".com/", ".com.example/"),
+            "https://127.0.0.1/community_assets/images/items/7/hero_1-a.mp4".into(),
+            "https://169.254.169.254/community_assets/images/items/7/hero_1-a.mp4".into(),
+        ] {
+            let target = reqwest::Url::parse(&blocked_redirect).unwrap();
+            assert!(!anchor.allow_redirect(1, &target), "must block redirect: {blocked_redirect}");
+        }
+
+        // Final response receipt checks status, canonical URL identity, and allowed peer IP.
+        let ok_public: std::net::SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let ok_tun: std::net::SocketAddr = "198.18.0.1:443".parse().unwrap();
+        let ok_tun_v6: std::net::SocketAddr = "[fc00::1]:443".parse().unwrap();
+        for final_alias in [cdn_akamai, shared_akamai, shared_fastly] {
+            let final_url = reqwest::Url::parse(final_alias).unwrap();
+            for status in [reqwest::StatusCode::OK, reqwest::StatusCode::PARTIAL_CONTENT] {
+                for addr in [ok_public, ok_tun, ok_tun_v6] {
+                    assert!(
+                        anchor.verify_final_response(status, &final_url, Some(addr)).is_ok(),
+                        "expected valid final receipt for {status} {final_alias} @ {addr}"
+                    );
+                }
+            }
+        }
+        let valid_final = reqwest::Url::parse(shared_fastly).unwrap();
+        for bad_status in [
+            reqwest::StatusCode::NO_CONTENT,
+            reqwest::StatusCode::FOUND,
+            reqwest::StatusCode::FORBIDDEN,
+        ] {
+            assert!(anchor.verify_final_response(bad_status, &valid_final, Some(ok_public)).is_err());
+        }
+        assert!(anchor.verify_final_response(reqwest::StatusCode::OK, &valid_final, None).is_err());
+        for bad_ip in [
+            "127.0.0.1:443",
+            "[::1]:443",
+            "[::ffff:127.0.0.1]:443",
+            "169.254.169.254:443",
+            "[fe80::1]:443",
+            "0.0.0.0:443",
+        ] {
+            let addr: std::net::SocketAddr = bad_ip.parse().unwrap();
+            assert!(
+                anchor.verify_final_response(reqwest::StatusCode::OK, &valid_final, Some(addr)).is_err(),
+                "must reject disallowed remote IP: {bad_ip}"
+            );
+        }
+        for mismatched_final in [
+            shared_fastly.replace("/7/", "/8/"),
+            shared_fastly.replace("hero_1-a.mp4", "other.mp4"),
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/7/hero_1-a.mp4".into(),
+            "https://video.fastly.steamstatic.com/community_assets/images/items/7/hero_1-a.mp4".into(),
+            format!("{shared_fastly}?override=1"),
+            format!("{shared_fastly}#frag"),
+            shared_fastly.replace(".mp4", ".webm"),
+        ] {
+            let url = reqwest::Url::parse(&mismatched_final).unwrap();
+            assert!(
+                anchor.verify_final_response(reqwest::StatusCode::OK, &url, Some(ok_public)).is_err(),
+                "must reject mismatched final response URL: {mismatched_final}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn w53_steam_startup_mp4_route_fails_closed_without_touching_generic_mp4() {
+        let valid_mp4 = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/10/owned.mp4";
+        let other_app_mp4 = "https://shared.fastly.steamstatic.com/community_assets/images/items/11/owned.mp4";
+        let other_item_mp4 = "https://shared.fastly.steamstatic.com/community_assets/images/items/10/other.mp4";
+        let trailer_mp4 = "https://video.fastly.steamstatic.com/store_trailers/1/movie.mp4";
+
+        // Direct construction of an invalid SteamMp4 or Webm source fails closed in Player::new.
+        let rt = tokio::runtime::Handle::current();
+        let ctx = egui::Context::default();
+        let mut bad_mp4 = Player::new(&rt, &ctx, Source::SteamMp4(trailer_mp4.into()), Options::default());
+        bad_mp4.poll(&ctx);
+        assert_eq!(bad_mp4.status(), Status::Failed);
+        assert!(bad_mp4.error().is_some());
+
+        let mut bad_webm = Player::new(&rt, &ctx, Source::Webm(valid_mp4.into()), Options::default());
+        bad_webm.poll(&ctx);
+        assert_eq!(bad_webm.status(), Status::Failed);
+        assert!(bad_webm.error().is_some());
+
+        // SteamMp4 refuses the generic HttpClients pair, while generic MP4 trailers remain unaffected.
+        let generic_http = HttpClients::build();
+        let sh_generic = test_shared();
+        assert!(load(&generic_http, &sh_generic, &Source::SteamMp4(valid_mp4.into())).await.is_err());
+        assert!(load(&generic_http, &sh_generic, &Source::Mp4(trailer_mp4.into())).await.is_ok());
+        assert_eq!(sh_generic.lock().video.as_ref().unwrap().segs[0].url, trailer_mp4);
+
+        // Anchored SteamMp4 client loads only its anchored canonical item and rejects mismatched URLs before any GET.
+        let anchored_http = HttpClients::build_steam_startup_mp4(valid_mp4).unwrap();
+        let sh_anchored = test_shared();
+        assert!(load(&anchored_http, &sh_anchored, &Source::SteamMp4(valid_mp4.into())).await.is_ok());
+        assert_eq!(sh_anchored.lock().video.as_ref().unwrap().segs[0].url, valid_mp4);
+        assert!(load(&anchored_http, &sh_anchored, &Source::SteamMp4(other_app_mp4.into())).await.is_err());
+        assert!(fetch(&anchored_http, &sh_anchored, other_app_mp4, None, false, true).await.is_err());
+        assert!(fetch(&anchored_http, &sh_anchored, other_item_mp4, None, false, true).await.is_err());
+        assert!(fetch(&anchored_http, &sh_anchored, &format!("{valid_mp4}?x=1"), None, false, true).await.is_err());
+
+        // Exercise the actual reqwest::redirect::Policy closure offline against local 302 targets.
+        let (_url, anchor) = SteamStartupAnchor::parse(valid_mp4, SteamStartupMedia::Mp4).unwrap();
+        let blocked_targets = [
+            other_app_mp4.to_owned(),
+            other_item_mp4.to_owned(),
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/10/owned.mp4".into(),
+            format!("{valid_mp4}?override=1"),
+            "http://shared.fastly.steamstatic.com/community_assets/images/items/10/owned.mp4".into(),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = blocked_targets.len();
+        let targets_srv = blocked_targets.clone();
+        let srv = std::thread::spawn(move || {
+            for target in targets_srv {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let policy_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(anchor.redirect_policy())
+            .build()
+            .unwrap();
+        for i in 0..count {
+            let err = policy_client
+                .get(format!("http://{addr}/step-{i}"))
+                .send()
+                .await
+                .unwrap_err();
+            assert!(err.is_redirect(), "blocked startup MP4 redirect must fail policy, got {err}");
+        }
+        tokio::task::spawn_blocking(move || srv.join().unwrap()).await.unwrap();
     }
 }
