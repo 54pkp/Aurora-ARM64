@@ -646,9 +646,29 @@ impl Catalog {
                 // The viewer's copy can be proven occupied either by an exact
                 // holder or by a full pool, without attributing a player in
                 // the latter case. Spare copies never free the required one.
-                if viewer(state).is_some_and(|me| pool.copy_use(me) == CopyUse::InUse) {
+                let viewer_copy = viewer(state).filter(|me| title.owners.binary_search(me).is_ok());
+                let conflict = if viewer_copy.is_some_and(|me| pool.copy_use(me) == CopyUse::InUse) {
+                    Some(t!("Your copy is in use"))
+                } else if viewer_copy.is_none() && n > 1 {
+                    // Spare pool capacity is not a substitute for the saved
+                    // borrowing choice. Only report a blocked preferred copy
+                    // when this exact, fresh app row names its holder.
+                    if pool.in_use_by_others() == n {
+                        Some(t!("All family copies in use"))
+                    } else if matches!(client::family::copy_source(state, title.app_id),
+                        client::family::CopySource::Preferred(lender)
+                            if pool.reported_holder(lender).is_some())
+                    {
+                        Some(t!("Preferred copy in use"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(conflict) = conflict {
                     value.push('\n');
-                    value.push_str(t!("Your copy is in use"));
+                    value.push_str(conflict);
                 }
                 // The total still describes occupied capacity. An anonymous
                 // playing record cannot say which remaining copy is unused.
@@ -825,6 +845,61 @@ mod tests {
         assert!(!read(&mut page, &state).iter().any(|(label,_)|label=="Shared fixture"));
         apply(&mut page, &mut state, Event::Link(Link::Offline), None, now);
         assert!(!read(&mut page, &state).iter().any(|(label, _)| label == "Shared fixture"));
+    }
+
+    #[test]
+    fn w52_m28k_family_settings_distinguishes_borrowing_conflict_from_spare_capacity() {
+        let ctx = egui::Context::default();
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let mut status = fixture("Shared fixture", 7);
+        let group = status.family.as_mut().unwrap();
+        group.members.extend([8, 10, 11].map(|steam_id| FamilyMember {
+            steam_id, role: FamilyRole::Adult, ..Default::default()
+        }));
+        group.shared[0].owners = vec![9, 8];
+        group.preferred = vec![(71, 8)];
+        let roster = |status| Event::Family { steam_id: 7, result: Ok(status) };
+        let report = |playing_members| Event::FamilyRunningApps {
+            steam_id: 7, family_id: 41, apps: vec![model::FamilyRunningApp { app_id: 71, playing_members }],
+        };
+        let a = model::FamilyPlayingMember { member: 10, owner: 8 };
+        let b = model::FamilyPlayingMember { member: 11, owner: 9 };
+        let read = |page: &mut FamilyReadout, state: &State| english(|| page.rows(&ctx, state, now))
+            .into_iter().find_map(|(label, value)| (label == "Shared fixture").then_some(value));
+        for event in [login(7), Event::Link(Link::Online),
+            Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }] {
+            apply(&mut page, &mut state, event, None, now);
+        }
+        apply(&mut page, &mut state, roster(status.clone()), Some(now), now);
+        apply(&mut page, &mut state, report(vec![a]), None, now);
+        let one_left = read(&mut page, &state).unwrap();
+        assert!(one_left.contains("1 of 2") && one_left.contains("Preferred copy in use"));
+
+        apply(&mut page, &mut state, report(vec![a, b]), None, now);
+        let full = read(&mut page, &state).unwrap();
+        assert!(full.contains("0 of 2") && full.contains("All family copies in use"));
+        assert!(!full.contains("Preferred copy in use"));
+
+        apply(&mut page, &mut state,
+            report(vec![a, model::FamilyPlayingMember { owner: 8, ..b }]), None, now);
+        let unknown = "2 copies · Copy use not verified";
+        assert_eq!(read(&mut page, &state).as_deref(), Some(unknown));
+        apply(&mut page, &mut state,
+            report(vec![model::FamilyPlayingMember { owner: 0, ..a }]), None, now);
+        let anonymous = read(&mut page, &state).unwrap();
+        assert!(anonymous.contains("1 of 2") && anonymous.contains("Copy use not verified"));
+        assert!(!anonymous.contains("Preferred copy in use"));
+
+        status.family.as_mut().unwrap().members.retain(|m| m.steam_id != 11);
+        apply(&mut page, &mut state, roster(status), Some(now), now);
+        apply(&mut page, &mut state, report(vec![a, b]), None, now);
+        assert_eq!(read(&mut page, &state).as_deref(), Some(unknown));
+        apply(&mut page, &mut state, report(vec![a]), None, now);
+        assert_eq!(read(&mut page, &state).as_deref(), Some(one_left.as_str()));
+        apply(&mut page, &mut state, Event::Link(Link::Offline), None, now);
+        assert!(read(&mut page, &state).is_none());
     }
 
     #[test]

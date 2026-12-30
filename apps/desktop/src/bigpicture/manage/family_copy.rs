@@ -3632,6 +3632,61 @@ mod tests {
     }
 
     #[test]
+    fn w52_m28k_last_borrowable_copy_retires_armed_review_and_live_detail() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let key = (7, 91);
+        let (mut state, mut group) = w47_copy_fixture(&[8, 9]);
+        let mut projection = identity::FamilyRecheck::default();
+        let a = model::FamilyPlayingMember { member: 8, owner: 8 };
+        let b = model::FamilyPlayingMember { member: 9, owner: 9 };
+
+        w47_copy_running(&mut state, key.1, vec![a]);
+        let one_left = Catalog::read(&state, key).unwrap();
+        assert_eq!(chooser_actions(&one_left), vec![9]);
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::PreferredLenderBusy));
+        let mut panel = Panel { fresh_for: Some(key.0), catalog: Some(one_left), ..Default::default() };
+        panel.select(9, 10, None);
+        assert!(panel.review.is_some());
+
+        w47_copy_running(&mut state, key.1, vec![a, b]);
+        let full = Catalog::read(&state, key).unwrap();
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+        assert_eq!(full.occupancy_remedy(), Some(OccupancyRemedy::WaitForAvailability));
+        assert!(chooser_actions(&full).is_empty());
+        assert!(panel.confirm(Some(&full), 11, None).is_none());
+        assert!(panel.pending.is_none());
+        let detail = identity::family_detail(&state, key.1, &mut projection).unwrap();
+        assert_eq!(detail.occupancy, t!("All family copies in use"));
+        assert!(detail.needs_family);
+
+        w47_copy_running(&mut state, key.1, vec![a, model::FamilyPlayingMember { owner: 8, ..b }]);
+        let invalid = Catalog::read(&state, key).unwrap();
+        assert!(invalid.occupancy.is_none() && chooser_actions(&invalid).is_empty());
+        let detail = identity::family_detail(&state, key.1, &mut projection).unwrap();
+        assert_eq!(detail.occupancy, t!("Copy availability unknown"));
+        assert!(detail.remedy.is_some(), "an invalid row is not a free copy");
+
+        group.members.retain(|member| member.steam_id != 9);
+        group.shared[0].owners = vec![8];
+        group.preferred.clear();
+        w47_copy_catalogue(&mut state, &group);
+        assert!(panel.refresh_roster(&state));
+        w47_copy_running(&mut state, key.1, vec![a, b]);
+        let reduced = visible_copies(&state, key);
+        assert!(reduced.report.is_none());
+        assert_eq!(reduced.sole.unwrap().usage, CopyUse::Unknown);
+        assert!(Catalog::read(&state, key).is_none(), "a sole owner has no chooser");
+
+        w47_copy_running(&mut state, key.1, vec![a]);
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+        state.apply(&Event::Link(client::Link::Offline));
+        let detail = identity::family_detail(&state, key.1, &mut projection).unwrap();
+        assert_eq!(detail.occupancy, t!("Family sharing cannot be checked offline."));
+        assert_eq!(detail.remedy, Some(identity::FamilyRemedy::NoAction));
+        assert!(visible_copies(&state, key).report.is_none());
+    }
+
+    #[test]
     fn w52_borrowed_reconnect_cannot_inherit_confirm_or_assume_a_first_report() {
         let key = (7, 91);
         let (mut state, group) = w47_copy_fixture(&[8, 9]);
