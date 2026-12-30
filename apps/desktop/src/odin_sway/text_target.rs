@@ -1052,6 +1052,9 @@ pub(crate) fn reserve_focus_ticket(owner: Owner) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut slot = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner());
+    // Same lock as ordinary Overlay close: an OSK visit always supersedes a
+    // queued generic return; the keyboard's exact-ticket rules do not change.
+    revoke_overlay_focus_return();
     let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
     *slot = Some(ReturnFocus::pending(ticket, app));
     ticket
@@ -1186,6 +1189,18 @@ fn take_focus_return(
 fn return_ticket_current(record: Option<&ReturnFocus>, ticket: u64, now: std::time::Instant) -> bool {
     record.is_some_and(|r| r.ticket == ticket && r.revoked && r.original.is_none()
         && r.retired.is_none_or(|at| now.saturating_duration_since(at) <= Duration::from_secs(3)))
+}
+
+pub(crate) fn revoke_overlay_focus_return() {
+    focus::revoke_overlay_focus_return();
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn close_overlay_focus_via_sway(app: u32) {
+    let mut slot = RETURN_FOCUS.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(take_focus_return(&mut slot, Some(app), None, std::time::Instant::now()), FocusReturn::NotKeyboard) {
+        focus::queue_overlay_focus_return(app, || drop(slot));
+    }
 }
 
 #[cfg(target_os = "linux")]

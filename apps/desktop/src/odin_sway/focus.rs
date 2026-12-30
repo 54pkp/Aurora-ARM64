@@ -2136,50 +2136,165 @@ const FOCUS_GET_SEATS: u32 = 101;
 pub(super) struct FocusToken(u64);
 
 pub(super) struct FocusTokenGate {
-    generation: std::sync::atomic::AtomicU64,
+    generation: std::sync::Mutex<u64>,
+}
+
+impl FocusToken {
+    fn next(self) -> Self { Self(self.0.wrapping_add(1).max(1)) }
 }
 
 impl FocusTokenGate {
-    pub(super) const fn new() -> Self {
-        Self {
-            generation: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
+    pub(super) const fn new() -> Self { Self { generation: std::sync::Mutex::new(0) } }
 
     pub(super) fn issue(&self) -> FocusToken {
-        use std::sync::atomic::Ordering;
-        let next = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let next = if next == 0 {
-            self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
-        } else {
-            next
-        };
-        FocusToken(next)
+        let mut generation = self.generation.lock().unwrap_or_else(|p| p.into_inner());
+        let next = FocusToken(*generation).next();
+        *generation = next.0;
+        next
     }
-
-    pub(super) fn revoke(&self) {
-        let _ = self.issue();
-    }
-
+    pub(super) fn revoke(&self) { self.issue(); }
     pub(super) fn is_current(&self, token: FocusToken) -> bool {
-        use std::sync::atomic::Ordering;
-        token.0 != 0 && self.generation.load(Ordering::Acquire) == token.0
+        self.if_current(token, || ()).is_some()
     }
-
+    fn if_current<R>(&self, token: FocusToken, f: impl FnOnce() -> R) -> Option<R> {
+        let generation = self.generation.lock().unwrap_or_else(|p| p.into_inner());
+        (token.0 != 0 && *generation == token.0).then(f)
+    }
+    fn consume_with<R>(&self, token: FocusToken, f: impl FnOnce() -> R) -> Option<R> {
+        let mut generation = self.generation.lock().unwrap_or_else(|p| p.into_inner());
+        if token.0 == 0 || *generation != token.0 { return None; }
+        *generation = token.next().0;
+        Some(f())
+    }
     pub(super) fn consume(&self, token: FocusToken) -> bool {
-        use std::sync::atomic::Ordering;
-        if token.0 == 0 {
-            return false;
-        }
-        let next = token.0.wrapping_add(1);
-        let next = if next == 0 { 1 } else { next };
-        self.generation
-            .compare_exchange(token.0, next, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        self.consume_with(token, || ()).is_some()
     }
 }
 
 static FOCUS_RETURN_GATE: FocusTokenGate = FocusTokenGate::new();
+
+// The generic token also observes the existing menu/QAM fence. The second
+// gate is ordinary-Overlay-only: keyboard issuance or game/renderer teardown
+// must not invalidate the exact OSK ticket or unrelated synchronous callers.
+static OVERLAY_VISIT_GATE: FocusTokenGate = FocusTokenGate::new();
+const OVERLAY_RETURN_BUDGET: Duration = Duration::from_millis(250);
+pub(super) fn revoke_overlay_focus_return() { OVERLAY_VISIT_GATE.revoke(); }
+
+#[derive(Clone, Copy)]
+struct OverlayReturn {
+    token: FocusToken,
+    visit: FocusToken,
+    app: u32,
+    deadline: Instant,
+}
+
+fn submit_overlay_return(
+    common: &FocusTokenGate, visits: &FocusTokenGate, app: u32, now: Instant,
+    enqueue: impl FnOnce(OverlayReturn),
+) {
+    enqueue(OverlayReturn { token: common.issue(), visit: visits.issue(), app, deadline: now + OVERLAY_RETURN_BUDGET });
+}
+
+impl OverlayReturn {
+    // Called after the normal matcher has consumed the common token. The
+    // final deadline/generations and one nonblocking write are ordered with
+    // revocation. Never hold these locks across connect, writable(), or a reply.
+    fn publish<R>(self, common: &FocusTokenGate, visits: &FocusTokenGate,
+                  clock: impl FnOnce() -> Instant, send: impl FnOnce() -> Option<R>) -> Option<R> {
+        common.if_current(self.token.next(), || {
+            visits.consume_with(self.visit, || (clock() < self.deadline).then(send).flatten()).flatten()
+        }).flatten()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn queue_overlay_focus_return(app: u32, release_keyboard_guard: impl FnOnce()) {
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    type Envelope = (OverlayReturn, std::ffi::OsString, Option<i32>);
+    type Mailbox = Arc<(Mutex<Option<Envelope>>, Condvar)>;
+    static BOX: OnceLock<Option<Mailbox>> = OnceLock::new();
+    submit_overlay_return(&FOCUS_RETURN_GATE, &OVERLAY_VISIT_GATE, app, Instant::now(), |job| {
+        // The OSK lock guards only issuance. Never hold it while retiring a
+        // gyro target, starting a worker, or waiting for the mailbox.
+        release_keyboard_guard();
+        super::game_input::revoke();
+        let Some(path) = std::env::var_os("SWAYSOCK").filter(|p| !p.is_empty()) else { return; };
+        // Pin the original endpoint, not the environment at worker start.
+        let peer = match std::env::var_os("AURORA_SWAY_PID") {
+            None => None,
+            Some(pid) => match pid.to_str().and_then(|s| s.parse::<i32>().ok()).filter(|pid| *pid > 0) {
+                Some(pid) => Some(pid), None => return,
+            }
+        };
+        let Some(mailbox) = BOX.get_or_init(|| {
+            let mailbox: Mailbox = Arc::new((Mutex::new(None), Condvar::new()));
+            let inbox = mailbox.clone();
+            let _worker = std::thread::Builder::new().name("overlay-focus-return".into()).spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build() else { return };
+                loop {
+                    let (job, path, peer) = {
+                        let slot = inbox.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut slot = inbox.1.wait_while(slot, |s| s.is_none()).unwrap_or_else(|e| e.into_inner());
+                        slot.take().expect("mailbox signalled")
+                    };
+                    let _ = run_overlay_return(&rt, job, path, peer);
+                }
+            }).ok()?;
+            Some(mailbox)
+        }) else { return };
+        // At most one running and one pending; a burst replaces old work.
+        let mut slot = mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !FOCUS_RETURN_GATE.is_current(job.token) || !OVERLAY_VISIT_GATE.is_current(job.visit) { return; }
+        *slot = Some((job, path, peer));
+        mailbox.1.notify_one();
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn run_overlay_return(rt: &tokio::runtime::Runtime, job: OverlayReturn, path: std::ffi::OsString, peer: Option<i32>) -> Option<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+    use tokio::time::timeout_at;
+    let limit = tokio::time::Instant::from_std(job.deadline);
+    let live = || Instant::now() < job.deadline && OVERLAY_VISIT_GATE.is_current(job.visit);
+    if !live() || !FOCUS_RETURN_GATE.is_current(job.token) { return None; }
+    let mut socket = rt.block_on(async { timeout_at(limit, UnixStream::connect(std::path::PathBuf::from(path))).await }).ok()?.ok()?;
+    let cred = socket.peer_cred().ok()?;
+    // SAFETY: geteuid has no preconditions. A configured supervisor PID is
+    // strict, including a malformed value; never send to an unrelated peer.
+    if cred.uid() != unsafe { libc::geteuid() } { return None; }
+    if peer.is_some_and(|pid| cred.pid() != Some(pid)) { return None; }
+    let launcher = std::process::id();
+    let request = |kind: u32, payload: &[u8]| -> Option<Value> {
+        if !live() { return None; }
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.extend_from_slice(b"i3-ipc");
+        frame.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
+        frame.extend_from_slice(&kind.to_ne_bytes());
+        frame.extend_from_slice(payload);
+        rt.block_on(async { timeout_at(limit, async {
+            if kind == FOCUS_RUN_COMMAND {
+                socket.writable().await.ok()?;
+                job.publish(&FOCUS_RETURN_GATE, &OVERLAY_VISIT_GATE, Instant::now,
+                    || (socket.try_write(&frame).ok()? == frame.len()).then_some(()))?;
+            } else {
+                socket.write_all(&frame).await.ok()?;
+            }
+            let mut header = [0u8; 14];
+            socket.read_exact(&mut header).await.ok()?;
+            if &header[..6] != b"i3-ipc" || u32::from_ne_bytes(header[10..14].try_into().ok()?) != kind { return None; }
+            let len = u32::from_ne_bytes(header[6..10].try_into().ok()?) as usize;
+            if len > 2 * 1024 * 1024 { return None; }
+            let mut body = vec![0u8; len];
+            socket.read_exact(&mut body).await.ok()?;
+            if Instant::now() >= job.deadline { return None; }
+            let reply = serde_json::from_slice(&body).ok()?;
+            (Instant::now() < job.deadline).then_some(reply)
+        }).await.ok().flatten() })
+    };
+    restore_game_focus_with_token(&FOCUS_RETURN_GATE, job.token, launcher, Some(job.app), true,
+        |pid| process(pid, launcher), request).then_some(())
+}
 
 fn single_seat_focus(seats: &Value) -> Option<(&str, u64)> {
     let [seat] = seats.as_array()?.as_slice() else { return None };
@@ -2758,6 +2873,62 @@ mod robustness_tests {
             }
         });
         (ok, trace)
+    }
+
+    #[test]
+    fn w53_native_overlay_close_does_not_wait_for_sway_queries() {
+        use std::cell::Cell;
+        let start = Instant::now();
+        let home = json!({"id":11,"pid":APP,"type":"con","shell":"xdg_shell","focused":true,
+            "visible":true,"app_id":"SteamInRust"});
+        let main = json!({"id":201,"pid":8123,"type":"con","shell":"xdg_shell","app_id":"VVVVVV",
+            "fullscreen_mode":0,"focused":false,"rect":{"width":960,"height":1080}});
+        for scenario in ["timely", "timeout", "menu", "replacement", "seat", "late-reopen", "late-common", "late-clock"] {
+            let common = FocusTokenGate::new();
+            let visits = FocusTokenGate::new();
+            let clock = Cell::new(start);
+            let mut pending = None;
+            let mut trace = Vec::new();
+            let mut sent = Vec::new();
+            // Production close submits only this envelope. The compositor/clock
+            // are not available to the caller; no query is made until dispatch.
+            submit_overlay_return(&common, &visits, 70300, start, |job| pending = Some(job));
+            assert!(trace.is_empty() && sent.is_empty() && clock.get() == start);
+            let job = pending.take().unwrap();
+            let identify = |pid| (pid == 8123).then(|| Process::test_game("app.slice/app-aurora-game70300-57.scope",1));
+            let ok = restore_game_focus_with_token(&common, job.token, APP, Some(job.app), true, identify, |kind, payload| {
+                if kind == FOCUS_RUN_COMMAND {
+                    if scenario == "late-reopen" { visits.revoke(); }
+                    if scenario == "late-common" { common.revoke(); }
+                    if scenario == "late-clock" { clock.set(job.deadline); }
+                    return job.publish(&common, &visits, || clock.get(), || {
+                        sent.push(String::from_utf8(payload.to_vec()).unwrap());
+                        Some(json!([{"success":true}]))
+                    });
+                }
+                if !visits.is_current(job.visit) || clock.get() >= job.deadline { return None; }
+                trace.push(kind);
+                clock.set(clock.get()+Duration::from_millis(if scenario=="timeout" {70} else {55}));
+                if clock.get() >= job.deadline { return None; }
+                if trace.len()==3 && scenario=="menu" { common.revoke(); }
+                match kind {
+                    FOCUS_GET_SEATS => Some(json!([{"name": if trace.len()==4 && scenario=="seat" {"new-seat"} else {"seat0"}, "focus":11}])),
+                    FOCUS_GET_TREE => {
+                        let mut view = main.clone();
+                        if trace.len()==3 && scenario=="replacement" { view["id"]=202.into(); }
+                        Some(json!({"type":"root","nodes":[{"type":"workspace","id":10,"nodes":[home.clone(),view]}]}))
+                    }
+                    _ => panic!("unexpected query"),
+                }
+            });
+            assert_eq!(ok, scenario=="timely", "{scenario}");
+            if ok {
+                assert_eq!(trace, [FOCUS_GET_SEATS,FOCUS_GET_TREE,FOCUS_GET_TREE,FOCUS_GET_SEATS]);
+                assert_eq!(clock.get()-start,Duration::from_millis(220));
+                assert_eq!(sent,["[con_id=201 pid=8123] focus"]);
+                assert!(job.publish(&common,&visits,||clock.get(),||Some(())).is_none());
+            } else { assert!(sent.is_empty(), "{scenario}"); }
+        }
     }
 
     #[test]
