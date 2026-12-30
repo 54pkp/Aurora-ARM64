@@ -327,6 +327,26 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(sum(e["selected"] for e in self.events if e["event"] == "group_result"),
                          8586)
 
+    def test_hero_texture_expected_panic_is_one_actual_outcome(self):
+        # --list omits the annotation that libtest adds to --format pretty.
+        case = ("bigpicture::steam_ui::home::hero_motion::tests::"
+                "w52_hero_texture_frame_checks_later_patch_not_just_first_delta")
+        pretty = case + " - should panic"
+        self.assertEqual(replay.display_name(pretty), "selector#3078faa22357")
+        summary = ("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                   "0 filtered out; finished in 0.01s")
+        def run(*lines, rc=0, last=summary, selected=case):
+            return replay.audit(["running 1 test", *lines, last], [selected], rc, "exited")
+        ok = f"test {pretty} ... ok"
+        self.assertEqual(run(ok), ("passed", 1, 0, 0, 0, []))
+        self.assertEqual(run(ok, selected=pretty), ("passed", 1, 0, 0, 0, []))
+        self.assertEqual(run(ok, f"test {case} ... ok")[0], "failed")
+        self.assertEqual(run(f"test {pretty} (wrong) ... ok")[0], "failed")
+        self.assertEqual(run(f"test {pretty} - should panic ... ok")[0], "failed")
+        failed = summary.replace("ok. 1 passed; 0 failed", "FAILED. 0 passed; 1 failed")
+        self.assertEqual(run(f"test {pretty} ... FAILED", rc=101, last=failed)[:5],
+                         ("failed", 0, 1, 0, 0))
+
     def test_list_and_outcome_corruption_fail_closed(self):
         for lines in (["x: test", "x: test", "2 tests, 0 benchmarks"],
                       ["x: test", "2 tests, 0 benchmarks"],

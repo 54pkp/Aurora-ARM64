@@ -555,6 +555,15 @@ def failure_details(lines, names):
             + (" at " + where if where else "") for n, (where, why) in details.items()]
 
 
+def listed_case(label, expected):
+    """Resolve libtest's display-only panic suffix against the exact inventory."""
+    if label not in expected and label.endswith(" - should panic"):
+        bare = label.removesuffix(" - should panic")
+        if bare in expected:
+            return bare
+    return label
+
+
 def audit(lines, names, rc, state, review_ignored=None):
     """Keep partial outcomes on crashes/timeouts, never turn them into green."""
 
@@ -580,12 +589,13 @@ def audit(lines, names, rc, state, review_ignored=None):
             terminal = True
         partial = line.rstrip()
         if not terminal and partial.startswith("test ") and partial.endswith(" ..."):
-            name = partial[5:-4]
+            name = listed_case(partial[5:-4], expected)
             if name in expected and name not in statuses:
                 last_started = name
         m = OUTCOME.fullmatch(line)
         if m and not terminal:
             name, result = m.groups()
+            name = listed_case(name, expected)
             if name not in expected or name in statuses:
                 if len(issues) < 4:
                     issues.append(f"unexpected/duplicate outcome: {display_name(name)}")

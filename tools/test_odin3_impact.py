@@ -7,10 +7,12 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import odin3_impact as impact
 
 
@@ -316,6 +318,17 @@ class ImpactTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("ODIN_IMPACT_SOURCE_ROOT") and os.environ.get("ODIN_IMPACT_ISOLATION_LOG"),
                      "requires local Git anchors and original ARM job 52847565375 group results")
 class ActualIgnoredReview(unittest.TestCase):
+    def test_windows_controller_requires_both_original_marker_and_matching_suite(self):
+        root = pathlib.Path(os.environ["ODIN_IMPACT_SOURCE_ROOT"])
+        case = "launch::tests::windows_drm_controller_launch"
+        for sha in impact._ISOLATION_ANCHORS:
+            marked = impact.classify_ignored(root, sha, "client", [case], {case: "ignored"})
+            self.assertIn("Windows controller", marked.known_unexecuted[case].prerequisite)
+            other = impact.classify_ignored(root, sha, "aurora", [case], {case: "ignored"})
+            self.assertEqual(other.unexpected_ignored, [case])
+            bad = impact.classify_ignored(root, sha, "client", [case], {case: "FAILED"})
+            self.assertEqual((bad.failed, bad.known_unexecuted), ([case], {}))
+
     def test_original_arm_eight_names_are_retained_and_have_common_marker_ownership(self):
         root = pathlib.Path(os.environ["ODIN_IMPACT_SOURCE_ROOT"])
         log = pathlib.Path(os.environ["ODIN_IMPACT_ISOLATION_LOG"]).read_text(encoding="utf-8", errors="strict")
@@ -336,7 +349,8 @@ class ActualIgnoredReview(unittest.TestCase):
             self.assertNotIn(suite, groups)
             results[suite], groups[suite] = row, names
         self.assertEqual({s: len(ns) for s, ns in groups.items()}, {"client": 6, "aurora": 1, "video": 1})
-        self.assertEqual(set(impact._ISOLATED), {(s, n) for s, names in groups.items() for n in names})
+        arm = {(s, n) for s, names in groups.items() for n in names}
+        self.assertEqual(set(impact._ISOLATED), arm | {("client", "launch::tests::windows_drm_controller_launch")})
         self.assertEqual(tuple(results["video"][k] for k in ("selected", "passed", "failed", "ignored", "returncode")),
                          (77, 76, 0, 1, 0))
         a, b = impact._ISOLATION_ANCHORS

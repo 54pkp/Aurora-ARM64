@@ -214,7 +214,7 @@ def _inventory(available):
     return out
 
 
-# Subset observed in ARM job 52847565375, NOT a list of all #[ignore]s.
+# Observed in ARM run 52847565375 and Windows job 163633920019.
 # Both Git revisions must attribute the marker and test declaration to the
 # same original lines. Neither a source grep nor an aggregate count is an
 # observed outcome. Keep this entirely separate from select() and audit().
@@ -241,6 +241,10 @@ def _dedicated(suite, name, source, prerequisite, runner=None):
 
 
 _ISOLATED = dict((
+    _dedicated("client", "launch::tests::windows_drm_controller_launch",
+               "crates/client/src/launch.rs",
+               "Explicit Windows controller, Steam installation and isolated launcher fixtures "
+               "with AURORA_TEST_CONNECTED_PAD set by the test owner"),
     _dedicated("client", "cloud::tests::s4_3_mock_cloud_list_failure_and_recovery_preserve_fixture_save",
                "crates/client/src/cloud.rs", "Linux ARM64; approved hash-pinned test binaries and "
                "S4-3 private tmpfs/bwrap runner (no home, real saves or network)",
