@@ -2490,3 +2490,580 @@ fn revoked_native_birth_cannot_be_bypassed_by_a_measured_title() {
     watch.consume(reason);
     assert!(matches!(watch.poll_late_native(&scene, now), late::Poll::Stop));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn m29d_rapid_native_switch_blocks_delayed_previous_game_focus_and_preserves_new_foreground() {
+    use super::super::ipc::Events;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+        time::timeout,
+    };
+
+    const HOME: View = View { id: 7, pid: APP };
+    const GAME_A: View = View { id: 216, pid: 201 };
+    const GAME_A_CHILD: View = View { id: 217, pid: 201 };
+    const GAME_B: View = View { id: 220, pid: 202 };
+    const WINDOW: u32 = 0x80000003;
+    const RUN_COMMAND: u32 = 0;
+    const GET_TREE: u32 = 4;
+
+    let identify = |pid: u32| match pid {
+        201 => Some(Process::test_game("app.slice/app-aurora-game42-57.scope", 201)),
+        202 => Some(Process::test_game("app.slice/app-aurora-game99-57.scope", 202)),
+        _ => None,
+    };
+    let home_node = |fs: u8, focused: bool| {
+        json!({
+            "id": HOME.id, "pid": HOME.pid, "type": "con", "shell": "xdg_shell",
+            "app_id": "SteamInRust", "focused": focused, "visible": focused || fs == 1,
+            "fullscreen_mode": fs, "border": "none", "deco_rect": {"height": 0},
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "nodes": [], "floating_nodes": []
+        })
+    };
+    let game_node = |v: View, app: u32, fs: u8, focused: bool, visible: bool| {
+        json!({
+            "id": v.id, "pid": v.pid, "type": "con", "shell": "xdg_shell",
+            "app_id": format!("steam_app_{app}"), "focused": focused, "visible": visible,
+            "fullscreen_mode": fs, "border": "none", "deco_rect": {"height": 0},
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "nodes": [], "floating_nodes": []
+        })
+    };
+    let pkt = |change: &str, container: Value| json!({"change": change, "container": container});
+
+    // Part 1: Direct Watch state machine checks across rapid game switch.
+    let now = Instant::now();
+    let mut watch = Watch::new(APP, identify);
+    watch.enable_original_home();
+    assert_eq!(watch.event(&pkt("focus", home_node(1, true)), now), None);
+    let a_new = watch.event(&pkt("new", game_node(GAME_A, 42, 0, false, false)), now).unwrap();
+    assert_eq!(a_new, Reason::PromoteGameFullscreen { game: GAME_A });
+    let ws_a = json!({
+        "type": "root", "nodes": [{
+            "type": "output", "name": "DSI-1", "active": true, "current_workspace": "1",
+            "nodes": [{
+                "type": "workspace", "id": 4, "name": "1", "output": "DSI-1", "layout": "stacked",
+                "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                "nodes": [home_node(1, true), game_node(GAME_A, 42, 0, false, false)],
+                "floating_nodes": []
+            }]
+        }]
+    });
+    let orig_a = watch.original_home_witness(&ws_a, GAME_A, HOME).unwrap();
+    watch.remember_original_home(Some(orig_a));
+    watch.consume(a_new);
+    assert_eq!(watch.event(&pkt("fullscreen_mode", game_node(GAME_A, 42, 1, true, true)), now), None);
+    assert_eq!(watch.event(&pkt("new", game_node(GAME_A_CHILD, 42, 0, false, false)), now),
+        Some(Reason::PromoteGameFullscreen { game: GAME_A_CHILD }));
+    watch.consume(Reason::PromoteGameFullscreen { game: GAME_A_CHILD });
+
+    // Direct rapid launch of Game B (even without an intervening Home focus)
+    // invalidates Game A's deferred OriginalHome witness.
+    let mut watch_direct = Watch::new(APP, identify);
+    watch_direct.enable_original_home();
+    assert_eq!(watch_direct.event(&pkt("focus", home_node(1, true)), now), None);
+    let a_direct = watch_direct.event(&pkt("new", game_node(GAME_A, 42, 0, false, false)), now).unwrap();
+    let orig_direct = watch_direct.original_home_witness(&ws_a, GAME_A, HOME).unwrap();
+    watch_direct.remember_original_home(Some(orig_direct));
+    watch_direct.consume(a_direct);
+    assert_eq!(watch_direct.event(&pkt("new", game_node(GAME_B, 99, 0, false, false)), now),
+        Some(Reason::PromoteGameFullscreen { game: GAME_B }));
+    assert!(watch_direct.original_home_on_close(&pkt("close", game_node(GAME_A, 42, 0, false, false))).is_none());
+
+    // Return to Home and rapidly launch Game B before Game A finishes closing.
+    assert_eq!(watch.event(&pkt("focus", home_node(1, true)), now), None);
+    let b_new = watch.event(&pkt("new", game_node(GAME_B, 99, 0, false, false)), now).unwrap();
+    assert_eq!(b_new, Reason::PromoteGameFullscreen { game: GAME_B });
+
+    // Delayed focus, stacking_drop, self-unset, title/floating, and sibling close
+    // from previous Game A MUST NOT steal foreground or wipe launcher_focused.
+    assert!(watch.stacking_drop(&pkt("fullscreen_mode", game_node(GAME_A, 42, 0, false, true))).is_none());
+    assert_eq!(watch.event(&pkt("focus", game_node(GAME_A, 42, 0, true, true)), now), None);
+    assert_eq!(watch.event(&pkt("fullscreen_mode", game_node(GAME_A, 42, 0, true, true)), now), None);
+    assert_eq!(watch.event(&pkt("title", game_node(GAME_A, 42, 0, false, true)), now), None);
+    assert_eq!(watch.event(&pkt("close", game_node(GAME_A_CHILD, 42, 0, false, false)), now), None);
+    assert!(watch.original_home_on_close(&pkt("close", game_node(GAME_A, 42, 0, false, false))).is_none());
+
+    // Even a stale RefocusGame reason for Game A is rejected while Game B is active.
+    let stale_scene_a = json!({
+        "type": "workspace", "output": "DSI-1", "layout": "stacked",
+        "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+        "nodes": [home_node(0, false), game_node(GAME_A, 42, 0, true, true)],
+        "floating_nodes": []
+    });
+    assert_eq!(watch.select(&stale_scene_a, Reason::RefocusGame { game: GAME_A }, now), None);
+
+    // Close Game A; a delayed focus packet for withdrawn Game A must NOT wipe
+    // Home focus or corrupt last_focused.
+    assert_eq!(watch.event(&pkt("close", game_node(GAME_A, 42, 0, false, false)), now), None);
+    assert!(watch.launcher_focused);
+    assert_eq!(watch.last_focused, Some(HOME));
+    assert_eq!(watch.event(&pkt("focus", game_node(GAME_A, 42, 0, true, true)), now), None);
+    assert!(watch.launcher_focused);
+    assert_eq!(watch.last_focused, Some(HOME));
+
+    // Game B finishes promotion and later exits cleanly, resetting active_scope.
+    watch.consume(b_new);
+    assert_eq!(watch.event(&pkt("fullscreen_mode", game_node(GAME_B, 99, 1, true, true)), now), None);
+    assert_eq!(watch.event(&pkt("close", game_node(GAME_B, 99, 0, false, false)), now), None);
+    assert!(!watch.has_real_game_windows());
+
+    // Part 2: End-to-end in-memory Sway IPC observer verifies that a delayed
+    // focus event from Game A during Game B's debounce window never cancels or
+    // replaces Game B's borderless fullscreen promotion.
+    fn ipc_packet(kind: u32, value: &Value) -> Vec<u8> {
+        let raw = serde_json::to_vec(value).unwrap();
+        [b"i3-ipc".as_slice(), &(raw.len() as u32).to_ne_bytes(), &kind.to_ne_bytes(), &raw].concat()
+    }
+    async fn exchange(command: &mut DuplexStream, kind: u32, want: &str, response: &Value) {
+        let mut header = [0u8; 14];
+        timeout(Duration::from_secs(2), command.read_exact(&mut header)).await.unwrap().unwrap();
+        assert_eq!(&header[..6], b"i3-ipc");
+        assert_eq!(u32::from_ne_bytes(header[10..14].try_into().unwrap()), kind);
+        assert_eq!(u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize, want.len());
+        let mut body = vec![0u8; want.len()];
+        command.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, want.as_bytes());
+        command.write_all(&ipc_packet(kind, response)).await.unwrap();
+    }
+
+    let (mut compositor, stream) = duplex(64 * 1024);
+    let (mut control, commands) = duplex(64 * 1024);
+    let mut events = Events::mock_connection(stream, commands);
+    let ws_b = json!({
+        "type": "workspace", "id": 4, "name": "1", "output": "DSI-1", "layout": "stacked",
+        "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+        "nodes": [home_node(1, true), game_node(GAME_B, 99, 0, false, false)],
+        "floating_nodes": []
+    });
+    let scenario = async {
+        compositor.write_all(&ipc_packet(WINDOW, &pkt("new", game_node(GAME_A, 42, 1, true, true)))).await.unwrap();
+        compositor.write_all(&ipc_packet(WINDOW, &pkt("focus", home_node(1, true)))).await.unwrap();
+        compositor.write_all(&ipc_packet(WINDOW, &pkt("new", game_node(GAME_B, 99, 0, false, false)))).await.unwrap();
+        // Delayed focus from previous Game A arrives during Game B's debounce window!
+        compositor.write_all(&ipc_packet(WINDOW, &pkt("focus", game_node(GAME_A, 42, 0, true, true)))).await.unwrap();
+        // Game B still gets promoted; zero commands ever target Game A.
+        exchange(&mut control, GET_TREE, "", &ws_b).await;
+        exchange(&mut control, GET_TREE, "", &ws_b).await;
+        exchange(&mut control, RUN_COMMAND, "[con_id=220 pid=202] border none, fullscreen enable", &json!([{"success": true}])).await;
+        assert!(timeout(Duration::from_millis(120), control.read_u8()).await.is_err());
+    };
+    tokio::select! {
+        state = events.run_with(APP, Watch::new(APP, identify), false) => panic!("observer ended early: {state:?}"),
+        done = timeout(Duration::from_secs(4), scenario) => done.expect("rapid switch IPC timed out"),
+    }
+}
+
+#[test]
+fn m29d_popup_and_previous_game_close_order_keeps_late_native_birth_intact() {
+    const HOME: View = View { id: 7, pid: APP };
+    const GAME_A: View = View { id: 216, pid: 201 };
+    const GAME_B: View = View { id: 220, pid: 202 };
+    const POPUP: View = View { id: 301, pid: APP };
+    const IME_PANEL: View = View { id: 302, pid: 500 };
+
+    let now = Instant::now();
+    let b_owned = std::cell::Cell::new(false);
+    let mut watch = Watch::new(APP, |pid| match pid {
+        201 => Some(Process::test_game("app.slice/app-aurora-game42-57.scope", 201)),
+        202 if b_owned.get() => Some(Process::test_game("app.slice/app-aurora-game99-57.scope", 202)),
+        _ => None,
+    });
+    watch.enable_late_native(|pid, launcher| (launcher == APP && pid == 202).then_some(202));
+
+    let home = json!({
+        "id": HOME.id, "pid": HOME.pid, "type": "con", "shell": "xdg_shell",
+        "app_id": "SteamInRust", "fullscreen_mode": 1, "focused": true, "visible": true,
+        "border": "none", "deco_rect": {"height": 0},
+        "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}
+    });
+    let game_a = json!({
+        "id": GAME_A.id, "pid": GAME_A.pid, "type": "con", "shell": "xdg_shell",
+        "app_id": "steam_app_42", "fullscreen_mode": 1, "focused": true, "visible": true,
+        "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}
+    });
+    let early_b = json!({
+        "id": GAME_B.id, "pid": GAME_B.pid, "type": "con", "shell": "xdg_shell",
+        "app_id": null, "fullscreen_mode": 0, "focused": false, "visible": false,
+        "rect": {"width": 1, "height": 1}
+    });
+
+    // Game A was running; user returned to fullscreen Home and started Game B.
+    assert_eq!(watch.event(&json!({"change": "new", "container": game_a}), now), None);
+    assert_eq!(watch.event(&json!({"change": "focus", "container": home}), now), None);
+    let new_b = json!({"change": "new", "container": early_b});
+    watch.reserve_late_native(&new_b, now);
+    assert_eq!(watch.late_native_target(), Some(GAME_B));
+    assert_eq!(watch.event(&new_b, now), None);
+
+    // Out-of-order popup/IME card close, redundant fullscreen Home focus,
+    // previous Game A delayed focus & close, and post-close withdrawn focus
+    // MUST NOT revoke Game B's late_native reservation or wipe Home focus.
+    let popup = json!({
+        "id": POPUP.id, "pid": POPUP.pid, "type": "floating_con", "shell": "xdg_shell",
+        "xdg_role": "xdg_popup", "popup": true, "fullscreen_mode": 0, "focused": true
+    });
+    let ime = json!({
+        "id": IME_PANEL.id, "pid": IME_PANEL.pid, "type": "floating_con", "shell": "xdg_shell",
+        "shell_role": "input_panel", "fullscreen_mode": 0, "focused": true
+    });
+    for benign in [
+        json!({"change": "focus", "container": popup}),
+        json!({"change": "close", "container": popup}),
+        json!({"change": "focus", "container": ime}),
+        json!({"change": "close", "container": ime}),
+        json!({"change": "focus", "container": home}),
+        json!({"change": "focus", "container": {"id": GAME_A.id, "pid": GAME_A.pid, "type": "con", "shell": "xdg_shell", "fullscreen_mode": 0, "rect": {"width": 1920, "height": 1080}}}),
+        json!({"change": "close", "container": game_a}),
+        json!({"change": "focus", "container": {"id": GAME_A.id, "pid": GAME_A.pid, "type": "con", "shell": "xdg_shell", "fullscreen_mode": 0, "rect": {"width": 1920, "height": 1080}}}),
+    ] {
+        assert!(!watch.revoke_late_native_on_event(&benign), "must keep late_native across {benign}");
+        assert_eq!(watch.event(&benign, now), None, "must not steal focus on {benign}");
+    }
+    assert_eq!(watch.late_native_target(), Some(GAME_B));
+    assert!(watch.launcher_focused);
+    assert_eq!(watch.last_focused, Some(HOME));
+
+    // Game B matures with scope + label + full size and promotes cleanly.
+    b_owned.set(true);
+    let mut mature_b = early_b.clone();
+    mature_b["app_id"] = json!("steam_app_99");
+    mature_b["rect"] = json!({"x": 0, "y": 0, "width": 1920, "height": 1080});
+    let scene = json!({
+        "id": 4, "type": "workspace", "name": "1", "output": "DSI-1", "layout": "stacked",
+        "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+        "nodes": [home.clone(), mature_b]
+    });
+    let late::Poll::Ready(reason) = watch.poll_late_native(&scene, now) else {
+        panic!("expected Game B to mature cleanly after popup/previous-game teardown")
+    };
+    assert_eq!(reason, Reason::PromoteGameFullscreen { game: GAME_B });
+    assert_eq!(watch.late_presentation(&scene, reason, now).unwrap().target, GAME_B);
+    watch.consume(reason);
+
+    // Real invalidations still revoke immediately, and an expired reservation
+    // never blocks a subsequent native birth.
+    let mut watch2 = Watch::new(APP, |_| None);
+    watch2.enable_late_native(|pid, launcher| (launcher == APP && pid == 202).then_some(202));
+    watch2.event(&json!({"change": "focus", "container": home}), now);
+    watch2.reserve_late_native(&new_b, now);
+    assert_eq!(watch2.late_native_target(), Some(GAME_B));
+    let mut home_unfs = home.clone();
+    home_unfs["fullscreen_mode"] = json!(0);
+    assert!(watch2.revoke_late_native_on_event(&json!({"change": "focus", "container": home_unfs})));
+    assert_eq!(watch2.late_native_target(), None);
+
+    // Expired reservation clears cleanly so a newer container can reserve.
+    let mut b2 = early_b;
+    b2["id"] = json!(221);
+    let mut b3 = b2.clone();
+    b3["id"] = json!(222);
+    watch2.reserve_late_native(&json!({"change": "new", "container": b2}), now);
+    assert_eq!(watch2.late_native_target(), Some(View { id: 221, pid: 202 }));
+    watch2.reserve_late_native(&json!({"change": "new", "container": b3}), now + Duration::from_secs(5));
+    assert_eq!(watch2.late_native_target(), Some(View { id: 222, pid: 202 }));
+}
+
+#[test]
+fn m29d_multiple_focus_tokens_and_qam_reopen_return_only_to_live_window_without_seat_switch() {
+    const HOME_ID: u64 = 11;
+    const GAME_ID: u64 = 201;
+    const GAME_PID: u32 = 8123;
+    const APP_ID: u32 = 70300;
+
+    let identify = |pid| {
+        (pid == GAME_PID).then(|| Process::test_game("app.slice/app-aurora-game70300-57.scope", 77))
+    };
+    let make_tree = |home_focused: bool, game_focused: bool, active_out: bool, cur_ws: &str, extra: Option<Value>| {
+        let mut nodes = vec![
+            json!({
+                "id": HOME_ID, "pid": APP, "type": "con", "shell": "xdg_shell",
+                "app_id": "SteamInRust", "focused": home_focused, "visible": true,
+                "fullscreen_mode": 0, "border": "none", "deco_rect": {"height": 0},
+                "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}
+            }),
+            json!({
+                "id": GAME_ID, "pid": GAME_PID, "type": "con", "shell": "xdg_shell",
+                "app_id": "steam_app_70300", "focused": game_focused, "visible": true,
+                "fullscreen_mode": 0, "border": "none", "deco_rect": {"height": 0},
+                "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}
+            }),
+        ];
+        if let Some(node) = extra {
+            nodes.push(node);
+        }
+        json!({
+            "type": "root",
+            "nodes": [{
+                "type": "output", "name": "DSI-1", "active": active_out,
+                "current_workspace": cur_ws,
+                "nodes": [{
+                    "type": "workspace", "id": 10, "name": "1", "output": "DSI-1",
+                    "layout": "stacked", "visible": true,
+                    "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                    "nodes": nodes, "floating_nodes": []
+                }]
+            }]
+        })
+    };
+
+    let home_tree = make_tree(true, false, true, "1", None);
+    let seat_home = json!([{"name": "seat0", "focus": HOME_ID}]);
+    let seat_game = json!([{"name": "seat0", "focus": GAME_ID}]);
+
+    // 1. Multiple focus tokens: minting token_2 supersedes token_1 immediately.
+    //    token_1 emits ZERO Sway IPC commands; token_2 commits once and cannot replay.
+    let gate = FocusTokenGate::new();
+    let token_1 = gate.issue();
+    let token_2 = gate.issue();
+    let mut trace_1 = Vec::new();
+    assert!(!restore_game_focus_with_token(&gate, token_1, APP, Some(APP_ID), true, identify, |k, _| {
+        trace_1.push(k);
+        None
+    }));
+    assert!(trace_1.is_empty(), "superseded focus token must abort before IPC");
+
+    let mut trace_2 = Vec::new();
+    assert!(restore_game_focus_with_token(&gate, token_2, APP, Some(APP_ID), true, identify, |kind, payload| {
+        trace_2.push((kind, String::from_utf8(payload.to_vec()).unwrap()));
+        match kind {
+            FOCUS_GET_SEATS => Some(seat_home.clone()),
+            FOCUS_GET_TREE => Some(home_tree.clone()),
+            FOCUS_RUN_COMMAND => Some(json!([{"success": true}])),
+            _ => panic!("unexpected packet {kind}"),
+        }
+    }));
+    assert_eq!(trace_2, [
+        (FOCUS_GET_SEATS, String::new()),
+        (FOCUS_GET_TREE, String::new()),
+        (FOCUS_GET_TREE, String::new()),
+        (FOCUS_GET_SEATS, String::new()),
+        (FOCUS_RUN_COMMAND, format!("[con_id={GAME_ID} pid={GAME_PID}] focus")),
+    ]);
+    // Replaying token_2 after consumption emits ZERO commands.
+    let mut replay_trace = Vec::new();
+    assert!(!restore_game_focus_with_token(&gate, token_2, APP, Some(APP_ID), true, identify, |k, _| {
+        replay_trace.push(k);
+        None
+    }));
+    assert!(replay_trace.is_empty());
+
+    // 2. Closing then reopening QAM mid-flight revokes the in-flight token before RUN_COMMAND.
+    let token_qam = gate.issue();
+    let mut qam_trace = Vec::new();
+    let mut tree_reads = 0;
+    assert!(!restore_game_focus_with_token(&gate, token_qam, APP, Some(APP_ID), true, identify, |kind, _| {
+        qam_trace.push(kind);
+        match kind {
+            FOCUS_GET_SEATS => Some(seat_home.clone()),
+            FOCUS_GET_TREE => {
+                tree_reads += 1;
+                if tree_reads == 1 {
+                    // QAM reopens while first close-return is in flight.
+                    gate.revoke();
+                }
+                Some(home_tree.clone())
+            }
+            FOCUS_RUN_COMMAND => panic!("revoked token must never issue RUN_COMMAND"),
+            _ => panic!("unexpected packet {kind}"),
+        }
+    }));
+    assert!(!qam_trace.contains(&FOCUS_RUN_COMMAND));
+
+    // 3. Already-focused live native game returns true with ZERO RUN_COMMAND
+    //    so active IME / text-input focus is preserved without re-entering seat.
+    let already_game = make_tree(false, true, true, "1", None);
+    let token_ime = gate.issue();
+    let mut ime_trace = Vec::new();
+    assert!(restore_game_focus_with_token(&gate, token_ime, APP, Some(APP_ID), true, identify, |kind, _| {
+        ime_trace.push(kind);
+        match kind {
+            FOCUS_GET_SEATS => Some(seat_game.clone()),
+            FOCUS_GET_TREE => Some(already_game.clone()),
+            FOCUS_RUN_COMMAND => panic!("already-focused game must preserve IME focus without RUN_COMMAND"),
+            _ => panic!("unexpected packet {kind}"),
+        }
+    }));
+    assert_eq!(ime_trace, [FOCUS_GET_SEATS, FOCUS_GET_TREE]);
+
+    // 4. Multi-seat, seat switch, exclusive layer (seat.focus=0), focused IME popup,
+    //    inactive output, and background workspace all refuse with ZERO RUN_COMMAND.
+    let ime_focused_tree = make_tree(false, false, true, "1", Some(json!({
+        "id": 401, "pid": 900, "type": "floating_con", "shell": "xdg_shell",
+        "shell_role": "input_panel", "focused": true, "visible": true,
+        "rect": {"x": 0, "y": 700, "width": 1920, "height": 380}
+    })));
+    for (label, seats_1, seats_2, tree) in [
+        ("multi_seat", json!([{"name": "seat0", "focus": HOME_ID}, {"name": "seat1", "focus": 99}]), seat_home.clone(), home_tree.clone()),
+        ("seat_switched", seat_home.clone(), json!([{"name": "seat1", "focus": HOME_ID}]), home_tree.clone()),
+        ("exclusive_layer", json!([{"name": "seat0", "focus": 0}]), seat_home.clone(), home_tree.clone()),
+        ("focused_ime_panel", json!([{"name": "seat0", "focus": 401}]), seat_home.clone(), ime_focused_tree),
+        ("inactive_output", seat_home.clone(), seat_home.clone(), make_tree(true, false, false, "1", None)),
+        ("background_workspace", seat_home.clone(), seat_home.clone(), make_tree(true, false, true, "2", None)),
+    ] {
+        let token = gate.issue();
+        let mut seat_calls = 0;
+        let mut calls = Vec::new();
+        assert!(!restore_game_focus_with_token(&gate, token, APP, Some(APP_ID), true, identify, |kind, _| {
+            calls.push(kind);
+            match kind {
+                FOCUS_GET_SEATS => {
+                    seat_calls += 1;
+                    Some(if seat_calls == 1 { seats_1.clone() } else { seats_2.clone() })
+                }
+                FOCUS_GET_TREE => Some(tree.clone()),
+                FOCUS_RUN_COMMAND => panic!("{label}: must never emit RUN_COMMAND"),
+                _ => panic!("unexpected packet {kind}"),
+            }
+        }), "{label}");
+        assert!(!calls.contains(&FOCUS_RUN_COMMAND), "{label}");
+    }
+
+    // 5. XWayland game must not steal focus from a focused IME panel or another
+    //    live game, and preserves focus without RUN_COMMAND when already focused.
+    let xw_identify = |pid| match pid {
+        GAME_PID => Some(Process::test_game("app.slice/app-aurora-game70300-57.scope", 77)),
+        9001 => Some(Process::test_game("app.slice/app-aurora-game99-57.scope", 99)),
+        _ => None,
+    };
+    let xw_game = |focused: bool| json!({
+        "id": GAME_ID, "pid": GAME_PID, "type": "con", "shell": "xwayland",
+        "window_properties": {"class": "steam_app_70300", "window_type": "normal", "transient_for": null},
+        "focused": focused, "visible": true, "fullscreen_mode": 0,
+        "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}
+    });
+    let xw_ws = |nodes: Vec<Value>| json!({
+        "type": "root",
+        "nodes": [{
+            "type": "output", "name": "DSI-1", "active": true, "current_workspace": "1",
+            "nodes": [{
+                "type": "workspace", "id": 10, "name": "1", "output": "DSI-1",
+                "layout": "stacked", "visible": true,
+                "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                "nodes": nodes, "floating_nodes": []
+            }]
+        }]
+    });
+    let xw_already = xw_ws(vec![xw_game(true)]);
+    let tok_xw_ok = gate.issue();
+    assert!(restore_game_focus_with_token(&gate, tok_xw_ok, APP, Some(APP_ID), true, xw_identify, |kind, _| match kind {
+        FOCUS_GET_SEATS => Some(seat_game.clone()),
+        FOCUS_GET_TREE => Some(xw_already.clone()),
+        FOCUS_RUN_COMMAND => panic!("already-focused XWayland game must not re-issue focus"),
+        _ => panic!("unexpected packet {kind}"),
+    }));
+    let xw_with_other_game = xw_ws(vec![
+        xw_game(false),
+        json!({
+            "id": 900, "pid": 9001, "type": "con", "shell": "xdg_shell",
+            "app_id": "steam_app_99", "focused": true, "visible": true, "fullscreen_mode": 1,
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}
+        }),
+    ]);
+    let xw_with_ime = xw_ws(vec![
+        xw_game(false),
+        json!({
+            "id": 401, "pid": 900, "type": "floating_con", "shell": "xdg_shell",
+            "shell_role": "input_panel", "focused": true, "visible": true,
+            "rect": {"x": 0, "y": 700, "width": 1920, "height": 380}
+        }),
+    ]);
+    for (label, tree, seat_id) in [
+        ("xw_other_game_focused", xw_with_other_game, 900_u64),
+        ("xw_ime_focused", xw_with_ime, 401_u64),
+    ] {
+        let tok = gate.issue();
+        assert!(!restore_game_focus_with_token(&gate, tok, APP, Some(APP_ID), true, xw_identify, |kind, _| match kind {
+            FOCUS_GET_SEATS => Some(json!([{"name": "seat0", "focus": seat_id}])),
+            FOCUS_GET_TREE => Some(tree.clone()),
+            FOCUS_RUN_COMMAND => panic!("{label}: must not steal focus"),
+            _ => panic!("unexpected packet {kind}"),
+        }), "{label}");
+    }
+}
+
+#[test]
+fn m29d_qam_close_reopen_titleless_stacking_rejects_half_screen_and_titlebar_and_preserves_ime() {
+    let identify = |pid| (pid == 201).then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", 17));
+    let titleless_tree = |full: u64, exclusive: bool, wrapper_layout: &str, border: &str, deco_h: u64, width: u64| {
+        let home = json!({
+            "id": 1218, "pid": APP, "type": "con", "shell": "xdg_shell", "app_id": "SteamInRust",
+            "fullscreen_mode": 0, "focused": false, "visible": false,
+            "border": "none", "deco_rect": {"height": 0},
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080}
+        });
+        let game = json!({
+            "id": 1225, "pid": 201, "type": "con", "shell": "xdg_shell", "app_id": "steam_app_42",
+            "fullscreen_mode": full, "focused": !exclusive, "visible": true,
+            "border": border, "deco_rect": {"height": deco_h},
+            "rect": {"x": 0, "y": 0, "width": width, "height": 1080}
+        });
+        json!({
+            "id": 1, "type": "root", "focus": [2],
+            "nodes": [{
+                "id": 2, "type": "output", "name": "DSI-1",
+                "active": true, "current_workspace": "1", "focus": [4],
+                "nodes": [{
+                    "id": 4, "type": "workspace", "name": "1", "output": "DSI-1",
+                    "layout": "stacked", "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                    "focus": [1219],
+                    "nodes": [{
+                        "id": 1219, "type": "con", "layout": wrapper_layout,
+                        "focus": [1225, 1218], "nodes": [home, game], "floating_nodes": []
+                    }],
+                    "floating_nodes": []
+                }]
+            }]
+        })
+    };
+
+    // Titleless stacking full lifecycle: Before (fs=1) -> Exclusive (fs=0, no titlebar) -> Returned (fs=0, focused).
+    let before = titleless_tree(1, false, "stacked", "none", 0, 1920);
+    let exclusive = titleless_tree(0, true, "stacked", "none", 0, 1920);
+    let returned = titleless_tree(0, false, "stacked", "none", 0, 1920);
+
+    // Opening QAM revokes any outstanding process-wide focus-return token.
+    let stale_global_token = FOCUS_RETURN_GATE.issue();
+    let original = managed_menu_scene(&before, APP, None, MenuPhase::Before, identify)
+        .expect("Before phase on fullscreen native game");
+    assert!(!FOCUS_RETURN_GATE.is_current(stale_global_token), "QAM open must revoke older focus token");
+    assert!(managed_menu_scene(&exclusive, APP, Some(&original), MenuPhase::Exclusive, identify).is_some());
+    assert!(managed_menu_scene(&returned, APP, Some(&original), MenuPhase::Returned, identify).is_some());
+    assert!(managed_menu_scene(&returned, APP, None, MenuPhase::Before, identify).is_none());
+
+    // Half-screen, nested splith wrapper, and titled/bordered full-rect scenes are rejected.
+    for (label, bad) in [
+        ("half_screen", titleless_tree(0, false, "stacked", "none", 0, 960)),
+        ("nested_splith", titleless_tree(0, false, "splith", "none", 0, 1920)),
+        ("bordered_normal", titleless_tree(0, false, "stacked", "normal", 0, 1920)),
+        ("nonzero_titlebar", titleless_tree(0, false, "stacked", "none", 27, 1920)),
+    ] {
+        assert!(managed_menu_scene(&bad, APP, Some(&original), MenuPhase::Returned, identify).is_none(), "{label}");
+    }
+
+    // IME / input-method / launcher popup surfaces never clobber Home focus or OriginalHome.
+    for ime_node in [
+        json!({"id": 410, "pid": 201, "type": "floating_con", "shell": "xdg_shell", "shell_role": "input_panel"}),
+        json!({"id": 411, "pid": 201, "type": "floating_con", "shell": "xdg_shell", "xdg_role": "input_method"}),
+        json!({"id": 412, "pid": 201, "type": "floating_con", "shell": "xdg_shell", "window_role": "ime"}),
+        json!({"id": 413, "pid": 201, "type": "floating_con", "shell": "xdg_shell", "ime": true}),
+        json!({"id": 414, "pid": 201, "type": "floating_con", "shell": "xwayland", "window_properties": {"window_type": "dropdown_menu"}}),
+        json!({"id": 415, "pid": 201, "type": "floating_con", "shell": "xwayland", "window_properties": {"window_type": "combo"}}),
+    ] {
+        assert!(is_transient_or_placeholder_focus(&ime_node), "{ime_node}");
+    }
+
+    let now = Instant::now();
+    let mut watch = Watch::new(APP, identify);
+    let home = json!({"id": 7, "pid": APP, "type": "con", "shell": "xdg_shell", "app_id": "SteamInRust", "fullscreen_mode": 1});
+    let launcher_popup = json!({"id": 77, "pid": APP, "type": "floating_con", "shell": "xdg_shell", "xdg_role": "xdg_popup", "popup": true});
+    let game_ime = json!({"id": 88, "pid": 201, "type": "floating_con", "shell": "xdg_shell", "shell_role": "input_panel"});
+    watch.event(&json!({"change": "focus", "container": home}), now);
+    assert!(watch.launcher_focused);
+    assert_eq!(watch.last_focused, Some(View { id: 7, pid: APP }));
+    assert_eq!(watch.event(&json!({"change": "focus", "container": launcher_popup}), now), None);
+    assert_eq!(watch.event(&json!({"change": "focus", "container": game_ime}), now), None);
+    assert!(watch.launcher_focused);
+    assert_eq!(watch.last_focused, Some(View { id: 7, pid: APP }));
+}
