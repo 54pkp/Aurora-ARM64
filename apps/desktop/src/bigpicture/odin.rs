@@ -253,6 +253,25 @@ impl NativeRepaint {
     }
 }
 
+// An egui Context outlives the native seat epoch when pooled. Releases from
+// the old epoch are deliberately withheld by seat.rs. Reset InputState (also
+// its private touch history and inertial wheel), not the context/texture store.
+fn retire_native_seat_input(ctx: &Context, time: f64) {
+    ctx.stop_dragging();
+    ctx.input_mut(|i| {
+        let ppp = i.pixels_per_point;
+        *i = Default::default();
+        i.time = time;
+        i.pixels_per_point = ppp;
+    });
+}
+
+fn set_drawer_seat_focus(raw: &mut egui::RawInput, keyboard_focus: Option<bool>) {
+    let focused = keyboard_focus != Some(false);
+    raw.focused = focused;
+    raw.viewports.entry(ViewportId::ROOT).or_default().focused = Some(focused);
+}
+
 struct WarmLayer {
     host: Host,
     ctx: Context,
@@ -2006,6 +2025,7 @@ impl Drawer {
 
     fn take_warm(&mut self) -> Option<WarmLayer> {
         if let Some(rt)=&self.runtime {
+            retire_native_seat_input(&rt.ctx, 0.0);
             clear_qam_configure_generation(&rt.ctx);
             nav_sound::clear_input_policy(&rt.ctx);
         }
@@ -2109,6 +2129,40 @@ impl Drawer {
         self.osk_after_close.is_some() || (!was_closing && self.replacement_capture.is_some())
     }
 
+    fn release_root_focus(&self, root: &mut BigPicture) {
+        if !self.focus_returned_on_dismiss {
+            root.apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
+        }
+    }
+
+    // Shared by normal worker retirement and synchronous loss of the guard.
+    // A known replacement window or a surviving navigation lease must not
+    // trigger a second compositor focus command.
+    fn game_return(&self, root: &BigPicture, playing: Playback, was_closing: bool,
+        revision: u64, probe: bool) -> Option<(u32, bool)> {
+        if self.focus_returned_on_dismiss || root.focus_arbitrator.active_layer().is_overlay() {
+            return None;
+        }
+        let app_id = root.focus_arbitrator.active_game_for_focus_restore().or_else(|| playing.profile())?;
+        let switched = was_closing && self.switched_window_revision == Some(revision);
+        let refocus = !probe && !switched && !self.navigation.as_ref().is_some_and(odin_layer::Navigation::granted);
+        Some((app_id, refocus))
+    }
+
+    fn finish_bridge_loss(mut self, root: &mut BigPicture, target: Playback,
+        playing: Playback, revision: u64, probe: bool)
+        -> (Option<game_keyboard::SteamworksTextReply>, Option<(u32, bool)>)
+    {
+        let was_closing = self.closing;
+        if self.idle_close_deadline.is_some() && target != Playback::Idle {
+            self.focus_returned_on_dismiss = true; // late teardown of a previous title
+        }
+        self.disallow_warm();
+        let reply = self.close(None);
+        self.release_root_focus(root);
+        (reply, self.game_return(root, playing, was_closing, revision, probe))
+    }
+
     // Call only after the outgoing layer reports that it is gone. Replace,
     // rather than stack, the logical focus so closing the OSK returns to game.
     fn finish(
@@ -2118,9 +2172,7 @@ impl Drawer {
         open_osk: impl FnOnce(Owner, bool) -> std::io::Result<Self>,
     ) -> std::io::Result<Option<Self>> {
         use super::focus_arbitrator::FocusEvent;
-        if !self.focus_returned_on_dismiss {
-            root.apply_focus_event(FocusEvent::CloseTopOverlay);
-        }
+        self.release_root_focus(root);
         let Some(handoff) = self.osk_after_close.take().filter(|handoff| can_open_overlay && handoff.is_live()) else {
             return Ok(None);
         };
@@ -2285,6 +2337,7 @@ impl Drawer {
                         Ok(_) => {}
                     }
                 }
+                retire_native_seat_input(&cached.ctx, 0.0);
                 clear_qam_configure_generation(&cached.ctx);
                 nav_sound::clear_input_policy(&cached.ctx);
                 if !cached.host.show(trace) {
@@ -2510,12 +2563,10 @@ impl Drawer {
                         self.keys.truncate(1);
                         self.keys.retain(|k|overlay_trigger(*k).is_some());
                     } else {self.keys.clear();}
-                    // Cancel a contact from the previous egui geometry before
-                    // any newly stamped touch can reach a changed row.
-                    self.events.push(egui::Event::PointerGone);
-                    self.events.push(egui::Event::PointerButton {pos:egui::pos2(-100.0,-100.0),
-                        button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE});
+                    // A synthetic button-up can turn an old press into a click.
+                    // Forget the previous seat without injecting any input.
                     if let Some(rt)=&self.runtime {
+                        retire_native_seat_input(&rt.ctx, self.started.elapsed().as_secs_f64());
                         nav_sound::clear_input_policy(&rt.ctx);
                         rt.ctx.data_mut(|d|d.insert_temp(qam_epoch_id(),epoch));
                         super::publish_qam_configure_generation(&rt.ctx,Some(epoch));
@@ -2581,12 +2632,21 @@ impl Drawer {
                 }
                 Ok(Message::KeyboardFocus(focus)) => {
                     if focus != Some(true) { media.clear(); }
+                    if self.keyboard_focus != focus {
+                        self.keyboard_focus = focus;
+                        self.dirty = true;
+                        if focus == Some(false) {
+                            self.events.clear();
+                            if let Some(rt) = &self.runtime {
+                                retire_native_seat_input(&rt.ctx, self.started.elapsed().as_secs_f64());
+                            }
+                        }
+                    }
                     // The game text editor intentionally leaves focus with
                     // the game and uses text-input-v3 activation instead.
                     if !self.closing && self.editor.is_none()
                         && !self.navigation.as_ref().is_some_and(odin_layer::Navigation::granted)
                     {
-                        self.keyboard_focus = focus;
                         if focus == Some(false) {
                             super::input::revoke_voice_input(main);
                             self.events.clear();
@@ -2795,7 +2855,6 @@ impl Drawer {
         let mut raw = egui::RawInput {
             screen_rect: Some(screen),
             time: Some(now),
-            focused: true,
             events,
             max_texture_side: Some(8192),
             ..Default::default()
@@ -2803,7 +2862,7 @@ impl Drawer {
         let vp = raw.viewports.entry(ViewportId::ROOT).or_default();
         vp.native_pixels_per_point = Some(target_ppp);
         vp.monitor_size = Some(screen.size());
-        vp.focused = Some(true);
+        set_drawer_seat_focus(&mut raw, self.keyboard_focus);
         // The root can keep receiving compositor frames while a layer is up.
         // Share the control worker but never share page stacks or egui ids.
         let sound_front = !probe && root.active && !app.demo && !app.exiting
@@ -4858,6 +4917,26 @@ fn flush_pending_text_replies(
     }
 }
 
+fn publish_drawer_return(client: &client::Client, plan: Option<(u32, bool)>) {
+    if let Some((app_id, refocus)) = plan {
+        client.send(client::Command::OverlayActivated { app_id, active: false, user_initiated: true });
+        if refocus {
+            let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id));
+        }
+    }
+}
+
+fn install_game_keyboard(root: &mut BigPicture, keyboard: Drawer) {
+    if let Some(prev) = root.odin.drawer.replace(keyboard) {
+        // A new worker replaces, rather than covers, the previous native
+        // drawer. No intermediate deactivation/refocus while handing over.
+        if prev.idle_close_deadline.is_none() {
+            prev.release_root_focus(root);
+        }
+    }
+    root.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenOsk);
+}
+
 pub(crate) fn open_game_keyboard_for_request(
     app: &mut SteamApp,
     main: &Context,
@@ -4900,9 +4979,7 @@ pub(crate) fn open_game_keyboard_for_request(
             {
                 tl.close();
             }
-            app.bigpicture.odin.drawer = Some(drawer);
-            app.bigpicture
-                .apply_focus_event(super::focus_arbitrator::FocusEvent::OpenOsk);
+            install_game_keyboard(&mut app.bigpicture, drawer);
             app.client.send(client::Command::OverlayActivated {
                 app_id,
                 active: true,
@@ -5419,12 +5496,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         // authenticated source and must still be drained on this wake.
         buttons.retain(|(_, from_bridge, _, _, _)| !*from_bridge);
         bridge_pressed = false;
-        if state.drawer.as_ref().is_some_and(|drawer| drawer.bridge_owned)
-            && let Some(mut drawer) = state.drawer.take()
-            && let Some(reply) = drawer.close(None)
-        {
-            send_steamworks_text_reply(&app.client, reply);
-        }
+        let failed_drawer = state.drawer.take_if(|drawer| drawer.bridge_owned);
         state.toast_layer = None;
         state.warm = None;
         state.controller = None;
@@ -5439,6 +5511,12 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             false
         };
         let should_return = !has_sway && !has_replay && state.drawer.is_none();
+        if let Some(retired) = failed_drawer {
+            let (reply, plan) = retired.finish_bridge_loss(&mut app.bigpicture, target,
+                playing, app.state.playing_revision, probe);
+            if let Some(reply) = reply { send_steamworks_text_reply(&app.client, reply); }
+            publish_drawer_return(&app.client, plan);
+        }
         if warn {
             app.toast(
                 main.input(|i| i.time),
@@ -5837,24 +5915,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             // A successful handoff keeps the existing game overlay activation
             // and InputPlumber capture until the new keyboard closes.
             if layer.drawer.is_none() {
-                if !retired.focus_returned_on_dismiss && let Some(app_id) = bp
-                    .focus_arbitrator
-                    .active_game_for_focus_restore()
-                    .or_else(|| playing.profile())
-                {
-                    app.client.send(client::Command::OverlayActivated {
-                        app_id,
-                        active: false,
-                        user_initiated: true,
-                    });
-                    // A verified same-launch window choice survives teardown.
-                    // Leave the OSK handoff, activation and capture release unchanged.
-                    let switched = was_closing
-                        && retired.switched_window_revision == Some(app.state.playing_revision);
-                    if !probe && !switched && !retired.navigation.as_ref().is_some_and(odin_layer::Navigation::granted) {
-                        let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id));
-                    }
-                }
+                publish_drawer_return(&app.client, retired.game_return(&bp,
+                    playing, was_closing, app.state.playing_revision, probe));
                 if bridge_owned
                     && let Some(bridge) = &mut layer.controller
                 {
@@ -7814,6 +7876,88 @@ mod tests {
 
     fn test_steamworks_drawer(req: SteamworksTextInputRequest) -> Drawer {
         test_drawer(Some(game_keyboard::Editor::for_steamworks(req)))
+    }
+
+    #[test]
+    fn m29h_bridge_failure_unwinds_drawer_focus_and_overlay_state() {
+        use super::super::focus_arbitrator::{FocusEvent, InputRoutingTarget};
+        let game = Playback::Steam(17);
+        for open in [FocusEvent::OpenLeftMenu, FocusEvent::OpenRightQam] {
+            let mut root = BigPicture::default();
+            root.apply_focus_event(FocusEvent::GameStarted { app_id: 17 });
+            root.apply_focus_event(open);
+            let mut drawer = test_drawer(None);
+            drawer.bridge_owned = true;
+            let (reply, game_return) = drawer.finish_bridge_loss(&mut root, game, game, 1, false);
+            assert!(reply.is_none());
+            assert_eq!(game_return, Some((17, true)));
+            assert_eq!(root.focus_arbitrator.overlay_active_for_game(), None);
+            assert_eq!(root.focus_arbitrator.routing_target(), InputRoutingTarget::RunningGame);
+            // Late retirement after a game-initiated dismiss must not undo
+            // a newer overlay, send a duplicate callback or refocus the game.
+            root.apply_focus_event(open);
+            let mut stale = test_drawer(None);
+            stale.focus_returned_on_dismiss = true;
+            assert_eq!(stale.finish_bridge_loss(&mut root, game, game, 1, false).1, None);
+            assert_eq!(root.focus_arbitrator.overlay_active_for_game(), Some(17));
+        }
+    }
+
+    #[test]
+    fn m29h_steamworks_keyboard_replacing_qam_restores_game_focus_on_back() {
+        use super::super::focus_arbitrator::{FocusEvent, ForegroundLayer};
+        let mut root = BigPicture::default();
+        let game = Playback::Steam(17);
+        root.apply_focus_event(FocusEvent::GameStarted { app_id: 17 });
+        root.apply_focus_event(FocusEvent::OpenRightQam);
+        root.odin.drawer = Some(test_drawer(None));
+        assert!(root.odin.drawer.as_mut().unwrap().close(None).is_none());
+        let keyboard = test_steamworks_drawer(SteamworksTextInputRequest {
+            app_id: 17, token: "fixture".into(), pid: 1, request_id: 2, floating: false,
+            password: false, multiline: false, description: String::new(),
+            char_max: 12, existing_text: String::new(), rect: None,
+        });
+        install_game_keyboard(&mut root, keyboard);
+        assert_eq!(root.focus_arbitrator.active_layer(), ForegroundLayer::OnScreenKeyboard);
+        assert!(!root.focus_arbitrator.layer_stack().contains(&ForegroundLayer::RightQam));
+        let mut retired = root.odin.drawer.take().unwrap();
+        let DrawerEdge::Retired(Some(reply)) = retired.route_edge(Press::B) else { panic!("Back ignored") };
+        assert!(!reply.submitted);
+        assert!(retired.finish(&mut root, true, |_, _| panic!("stale OSK")).unwrap().is_none());
+        assert_eq!(retired.game_return(&root, game, true, 1, false), Some((17, true)));
+        assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(17));
+    }
+
+    #[test]
+    fn m29h_warm_ctx_reset_clears_held_keys_and_tracks_focus() {
+        let ctx = Context::default();
+        let mut raw = egui::RawInput::default();
+        set_drawer_seat_focus(&mut raw, Some(true));
+        raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        for key in [egui::Key::Escape, egui::Key::Enter, egui::Key::ArrowDown] {
+            raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::SHIFT });
+        }
+        raw.events.push(egui::Event::PointerButton { pos: egui::pos2(12.0, 12.0),
+            button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::SHIFT });
+        raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 4.0), phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE });
+        ctx.run_ui(raw, |_| {}).textures_delta.clear();
+        ctx.input(|i| {
+            assert!(i.key_down(egui::Key::Escape) && i.modifiers.shift && i.pointer.primary_down());
+        });
+        retire_native_seat_input(&ctx, 0.0);
+        for focus in [Some(false), Some(true), None] {
+            let mut raw = egui::RawInput::default();
+            set_drawer_seat_focus(&mut raw, focus);
+            ctx.run_ui(raw, |ui| ui.ctx().input(|i| {
+                assert!(i.keys_down.is_empty() && i.modifiers == egui::Modifiers::NONE);
+                assert!(!i.pointer.any_down() && i.smooth_scroll_delta == Vec2::ZERO);
+                assert_eq!(i.focused, focus != Some(false));
+                assert_eq!(i.viewport().focused, Some(i.focused));
+            })).textures_delta.clear();
+        }
     }
 
     #[test]
