@@ -1017,6 +1017,28 @@ pub(super) mod rail {
         (clip.top(), height - reserve)
     }
 
+    /// Reserve the next actionable category and a little context below it,
+    /// using the real laid-out slots (including intervening group gaps).
+    /// A compact aperture must still prioritize the current complete row.
+    fn launcher_rail_context_end(
+        slots: &[steam_theme_nav::RailSlot], selected: usize, view: f32, margin: f32,
+    ) -> f32 {
+        let current = slots[selected];
+        let end = current.top + current.height;
+        let Some(next) = slots[selected + 1..].iter().find(|slot| slot.entry.section().is_some()) else {
+            return end;
+        };
+        let next_end = next.top + next.height;
+        let room_below = view - 2.0 * margin - (next_end - current.top);
+        if room_below.is_finite() && room_below >= 0.0 {
+            // The reference also gives a glimpse of what follows. Cap that
+            // lookahead by the actual aperture, not a fixed device pixel offset.
+            next_end + room_below.min(next.height * 0.25)
+        } else {
+            end
+        }
+    }
+
     /// A cut-off neighbor is paint only for the pointer. The real row rect
     /// is still passed to Focus::item for D-pad travel and subsequent reveal.
     fn launcher_hit_clip(row: Rect, clip: Rect) -> Rect {
@@ -1089,6 +1111,54 @@ pub(super) mod rail {
             }
         }
 
+
+        #[test]
+        fn w53_settings_rail_reveal_keeps_next_live_row_outside_footer() {
+            let view = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1022.0));
+            for (user, css, ppp) in [(1.0, Some(1.42), 1.0), (1.15, None, 1.42),
+                (1.25, None, 1.0), (1.5, None, 1.5)] {
+                let s = 1.38 * user;
+                let layout = steam_settings_paint_layout(view, s, true, css);
+                let h = layout.rail_row_height(ppp);
+                let (slots, extent) = steam_theme_nav::layout_launcher_rail_rows(
+                    steam_theme_nav::launcher_rail_entries().map(|e| gap1a::reference_slot(e, true)),
+                    h, layout.rail_scale);
+                let sections = [OVERLAY, GAME_RECORDING, #[cfg(target_os = "linux")] COMPATIBILITY];
+                let margin = 16.0 * s;
+                for section in sections {
+                    let index = slots.iter().position(|slot| slot.entry.section() == Some(section)).unwrap();
+                    let current = slots[index];
+                    let next = slots[index + 1..].iter().find(|slot| slot.entry.section().is_some()).unwrap();
+                    let clip = layout.list.shrink2(vec2(0.0, 6.0 * s)); // a real parent clip, above footer
+                    let (origin, visible) = launcher_rail_view(clip, h, layout.rail_scale);
+                    let end = launcher_rail_context_end(&slots, index, visible, margin);
+                    assert!(end >= next.top + next.height);
+                    let mut sc = Scroller::default();
+                    sc.reveal(current.top, end, visible, margin);
+                    sc.clamp(extent + 40.0 * s, visible);
+                    for slot in [current, *next] {
+                        let rect = crate::bigpicture::steam_ui::settings_paint::rail_row(
+                            layout.rail, origin + slot.top - sc.target, slot.height);
+                        assert!(clip.expand(0.001).contains_rect(rect), "section={section} user={user}");
+                        assert!(launcher_hit_clip(rect, clip).is_positive());
+                    }
+                    // An aperture only big enough for the focus target must
+                    // not trade away that row to make a neighbor look visible.
+                    let thin = Rect::from_min_size(clip.min, vec2(clip.width(), h + 1.0));
+                    let (top, visible) = launcher_rail_view(thin, h, layout.rail_scale);
+                    let end = launcher_rail_context_end(&slots, index, visible, margin);
+                    assert_eq!(end, current.top + current.height);
+                    sc.reveal(current.top, end, visible, margin);
+                    sc.clamp(extent + 40.0 * s, visible);
+                    let rect = crate::bigpicture::steam_ui::settings_paint::rail_row(
+                        layout.rail, top + current.top - sc.target, h);
+                    assert!(thin.expand(0.001).contains_rect(rect));
+                }
+                let last = slots.iter().rposition(|slot| slot.entry.section().is_some()).unwrap();
+                assert_eq!(launcher_rail_context_end(&slots, last, layout.list.height(), margin),
+                    slots[last].top + slots[last].height);
+            }
+        }
 
         #[test]
         fn w52_settings_rail_fit_localized_category_text_stays_inside_the_real_row() {
@@ -1215,9 +1285,11 @@ pub(super) mod rail {
         let (followed_section, manual, navigating) = rail_follow_intent(
             &bp.focus, bp.settings.section, list.len(), reference_rail_icons, nav_wheel,
         );
-        let followed = followed_section.and_then(|section| {
-            nav_slots.iter().find(|slot| slot.entry.section() == Some(section))
-                .map(|slot| (nav_id(section), slot.top, slot.top + slot.height))
+        let followed_index = followed_section.and_then(|section|
+            nav_slots.iter().position(|slot| slot.entry.section() == Some(section)));
+        let followed = followed_section.zip(followed_index).map(|(section, index)| {
+            let slot = nav_slots[index];
+            (nav_id(section), slot.top, slot.top + slot.height)
         });
         let nav_active = !skin_overlay && (!reference_rail_icons || nav_clip.is_positive());
         let nav_reveal = if nav_active {
@@ -1234,7 +1306,11 @@ pub(super) mod rail {
         if nav_active {
             nsc.target -= nav_wheel;
             if let Some((a, b)) = nav_reveal {
-                nsc.reveal(a, b, nav_view, 16.0 * s);
+                let margin = 16.0 * s;
+                let end = if reference_rail_icons && let Some(index) = followed_index {
+                    launcher_rail_context_end(&nav_slots, index, nav_view, margin)
+                } else { b };
+                nsc.reveal(a, end, nav_view, margin);
             }
             let tail_pad = if steam_skin { 40.0 * s } else { 0.0 };
             nsc.clamp(nav_extent + tail_pad, nav_view);
