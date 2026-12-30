@@ -444,7 +444,18 @@ impl Reader {
                     }
                     Some(Ok(_)) | Some(Err(FriendThreadReadError::PageChanged)) => self.set_failed(Stage::Changed),
                     Some(Err(FriendThreadReadError::Unavailable)) => self.set_failed(Stage::Unavailable),
-                    Some(Err(FriendThreadReadError::Unverified)) => self.set_failed(Stage::Error),
+                    Some(Err(FriendThreadReadError::OlderPageTimeout))
+                        if self.stage.retains_on_older_timeout(self.cursor.is_some(),
+                            self.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current))
+                            && !self.actions.engaged() =>
+                    {
+                        // Keep the exact verified projection and cursor. This
+                        // receipt cannot reauthorize any reply or reaction.
+                        self.access = Some(access);
+                        self.stage = Stage::OlderTimeout;
+                    }
+                    Some(Err(FriendThreadReadError::Unverified | FriendThreadReadError::OlderPageTimeout)) =>
+                        self.set_failed(Stage::Error),
                     None | Some(Err(FriendThreadReadError::Retired)) => self.set_failed(Stage::Unknown),
                 }
             }
@@ -521,7 +532,7 @@ impl Reader {
     }
     fn action_choice(&mut self,choice:Choice,bp:&mut BigPicture,f:&Frame,ctx:&Context) {
         if !real_pass(ctx) || !uncovered(bp,f.app,ctx) || self.pending.is_some()
-            || !self.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current) {return;}
+            || self.stage.retries_older() || !self.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current) {return;}
         let Some(post)=self.origin.source(bp,f.app).filter(|post|self.visit.is_current(&f.app.state,post,self.origin.language)) else{return;};
         if choice==Choice::Cancel {
             let focus=self.cancel_action(ctx); bp.focus.current=Some(focus);
@@ -695,7 +706,7 @@ pub(super) fn page(
     let revision=reader.revision;
     let source=origin.source(bp,f.app);
     let mut selection=None;
-    let action_active=display && real_pass && reader.pending.is_none();
+    let action_active=display && !stage.retries_older() && real_pass && reader.pending.is_none();
     let (height, action) = status_thread::draw_home_scoped_with_prefix(bp,ui,f,top,screen,revision,
         stage,rows,display&&reader.cursor.is_some(),real_pass&&!reader.actions.engaged(),
         |bp,ui,f,left,width,y,bounds|{
@@ -715,8 +726,9 @@ pub(super) fn page(
             Some(Action::Older) if display && matches!(stage, Stage::Ready | Stage::Filtered) =>
                 reader.begin(f, ui.ctx(), true),
             Some(Action::Retry) if stage.retryable() => {
-                reader.actions.feedback=None;
-                reader.begin(f, ui.ctx(), false);
+                let older = stage.retries_older();
+                if !older { reader.actions.feedback = None; }
+                reader.begin(f, ui.ctx(), older);
             }
             _ => {}
         }}
@@ -899,6 +911,8 @@ mod tests {
         assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Ready,&rows,true),
             Some(scope.with((30u64,0i32))));
         assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Filtered,&rows[..2],true),Some(anchor));
+        assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::OlderTimeout,&rows[..2],true),Some(anchor));
+        assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::OlderTimeout,&rows[..2],false),None);
         assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Limit,&rows,true),
             Some(scope.with((30u64,0i32))));
         assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Unknown,&[],true),Some(scope.with("heading")));

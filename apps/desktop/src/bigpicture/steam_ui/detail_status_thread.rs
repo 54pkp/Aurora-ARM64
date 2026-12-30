@@ -293,7 +293,18 @@ impl Reader {
                     }
                     Some(Ok(_)) | Some(Err(FriendThreadReadError::PageChanged)) => self.fail(Stage::Changed),
                     Some(Err(FriendThreadReadError::Unavailable)) => self.fail(Stage::Unavailable),
-                    Some(Err(FriendThreadReadError::Unverified)) => self.fail(Stage::Error),
+                    Some(Err(FriendThreadReadError::OlderPageTimeout))
+                        if self.stage.retains_on_older_timeout(self.cursor.is_some(),
+                            self.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current))
+                            && !self.actions.engaged() =>
+                    {
+                        // Keep the exact verified projection and cursor. This
+                        // receipt cannot reauthorize any reply or reaction.
+                        self.access = Some(access);
+                        self.stage = Stage::OlderTimeout;
+                    }
+                    Some(Err(FriendThreadReadError::Unverified | FriendThreadReadError::OlderPageTimeout)) =>
+                        self.fail(Stage::Error),
                     None | Some(Err(FriendThreadReadError::Retired)) => self.fail(Stage::Unknown),
                 }
             }
@@ -359,7 +370,7 @@ impl Reader {
 
     fn action_choice(&mut self, choice:Choice, bp:&mut BigPicture, f:&Frame,ctx:&Context) {
         if !current_source(self,f.app) || !self.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
-            || self.pending.is_some() {return;}
+            || self.pending.is_some() || self.stage.retries_older() {return;}
         if choice==Choice::Cancel {
             let uncertain=self.actions.sending;
             self.visit.cancel_actions();
@@ -724,7 +735,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         model::detail_social::AppUserNewsKind::UserStatus(text)=>Some(text.as_str()),_=>None
     });
     let mut selection=None;
-    let action_active=display && real_pass(ctx) && reader.pending.is_none();
+    let action_active=display && !stage.retries_older() && real_pass(ctx) && reader.pending.is_none();
     let (height, action) = painter::draw_scoped_with_prefix(bp, ui, f, top, screen, revision,
         stage, rows, display && reader.cursor.is_some(), real_pass(ctx) && !reader.actions.engaged(),
         |bp,ui,f,left,width,y,bounds|{
@@ -747,7 +758,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         } else { match action {
             Some(Action::Older) if display && matches!(stage, Stage::Ready | Stage::Filtered) =>
                 reader.begin(f, ctx, true),
-            Some(Action::Retry) if stage.retryable() => reader.begin(f, ctx, false),
+            Some(Action::Retry) if stage.retryable() => reader.begin(f, ctx, stage.retries_older()),
             _ => {}
         }}
     }

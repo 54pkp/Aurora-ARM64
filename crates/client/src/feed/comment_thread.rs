@@ -263,6 +263,9 @@ pub enum FriendThreadReadError {
     Unavailable,
     /// No exact successful receipt. Never treat as empty or automatically retry.
     Unverified,
+    /// Only a timed-out older-page RPC after re-verifying its visible parent.
+    /// Not a successful page, not a fresh action witness.
+    OlderPageTimeout,
     /// Paging window or cursor changed; the old page must not be appended.
     PageChanged,
     /// Retired account/transport/reader. This outcome is never delivered.
@@ -418,6 +421,16 @@ async fn cm_read<Req: Message, Resp: Message + Default>(
     method: &'static str,
     req: &Req,
 ) -> Result<Resp, Failure> {
+    cm_read_with_timeout(conn, viewer, method, req, Failure::Unverified).await
+}
+
+async fn cm_read_with_timeout<Req: Message, Resp: Message + Default>(
+    conn: &Connection,
+    viewer: SteamId,
+    method: &'static str,
+    req: &Req,
+    on_timeout: Failure,
+) -> Result<Resp, Failure> {
     // This primitive never asks Connection::call to choose its anonymous
     // mode. The same authenticated CM connection supplies the session header.
     if !conn.is_logged_on() || conn.is_closed() || conn.steam_id() != viewer {
@@ -426,7 +439,7 @@ async fn cm_read<Req: Message, Resp: Message + Default>(
     let header = CMsgProtoBufHeader { target_job_name: Some(method.into()), ..Default::default() };
     let packet = tokio::time::timeout(READ_TIMEOUT, conn.request_with(
         emsg::SERVICE_METHOD_CALL_FROM_CLIENT, header, req,
-    )).await.map_err(|_| Failure::Unverified)?.map_err(|_| Failure::Unverified)?;
+    )).await.map_err(|_| on_timeout)?.map_err(|_| Failure::Unverified)?;
     decode_reply(packet)
 }
 
@@ -555,7 +568,12 @@ where
     if !live() {
         return Err(Failure::Retired);
     }
-    let result = checked_page(target, cursor, body?);
+    let result = match body {
+        // A first-page attempt has no previously verified rows to retain.
+        Err(Failure::OlderPageTimeout) if cursor.is_none() => Err(Failure::Unverified),
+        Ok(body) => checked_page(target, cursor, body),
+        Err(error) => Err(error),
+    };
     if !live() {
         return Err(Failure::Retired);
     }
@@ -577,7 +595,10 @@ pub async fn read_friend_status_thread(
         && current().is_some_and(|(owner, id)| owner == *target && id == attempt);
     let result = read_scoped(target, cursor, live,
         |req| async move { cm_read(conn, viewer, POST_METHOD, &req).await },
-        |req| async move { cm_read(conn, viewer, THREAD_METHOD, &req).await },
+        |req| async move {
+            let on_timeout = if cursor.is_some() { Failure::OlderPageTimeout } else { Failure::Unverified };
+            cm_read_with_timeout(conn, viewer, THREAD_METHOD, &req, on_timeout).await
+        },
     ).await;
     FriendThreadReceipt { owner: target.clone(), attempt, result }
 }
@@ -850,6 +871,43 @@ mod tests {
         live.set(true);
         assert!(matches!(read_scoped(&exact, None, || live.get(), &status_rpc, &thread_rpc).await, Err(Failure::Retired)));
         assert_eq!(calls.get(), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn w53_history_timeout_requires_exact_visible_parent_and_live_attempt() {
+        let exact = target();
+        let cursor = checked_page(&exact, None, page(0, 18, (1..=16).map(row).collect()))
+            .unwrap().next.unwrap();
+        let live = Cell::new(true);
+        let calls = Cell::new(0);
+        let status_rpc = |_: CPlayerGetPostedStatusRequest| ready(Ok(status()));
+        let thread = |req: GetThread| {
+            assert_eq!(req.start, Some(cursor.start));
+            calls.set(calls.get() + 1);
+            ready(Err(Failure::OlderPageTimeout))
+        };
+        assert!(matches!(read_scoped(&exact, Some(&cursor), || live.get(), &status_rpc, &thread)
+            .await, Err(Failure::OlderPageTimeout)));
+        let deleted = |_: CPlayerGetPostedStatusRequest|
+            ready(Ok(CPlayerGetPostedStatusResponse { deleted: Some(true), ..status() }));
+        assert!(matches!(read_scoped(&exact, Some(&cursor), || live.get(), deleted, &thread)
+            .await, Err(Failure::Unavailable)));
+        let unknown_parent = |_: CPlayerGetPostedStatusRequest| ready(Err(Failure::Unverified));
+        assert!(matches!(read_scoped(&exact, Some(&cursor), || live.get(), unknown_parent, &thread)
+            .await, Err(Failure::Unverified)));
+        assert_eq!(calls.get(), 1);
+        let unavailable = |_: GetThread| ready(Err(Failure::Unavailable));
+        assert!(matches!(read_scoped(&exact, Some(&cursor), || live.get(), &status_rpc, unavailable)
+            .await, Err(Failure::Unavailable)));
+        let retired = |_: GetThread| {
+            live.set(false);
+            ready(Err(Failure::OlderPageTimeout))
+        };
+        assert!(matches!(read_scoped(&exact, Some(&cursor), || live.get(), &status_rpc, retired)
+            .await, Err(Failure::Retired)));
+        let first = |_: GetThread| ready(Err(Failure::OlderPageTimeout));
+        assert!(matches!(read_scoped(&exact, None, || true, status_rpc, first)
+            .await, Err(Failure::Unverified)));
     }
 
     #[tokio::test]

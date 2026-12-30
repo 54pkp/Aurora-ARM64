@@ -47,7 +47,7 @@ impl From<Failure> for Error {
         match error {
             Failure::Unavailable => Self::Unavailable,
             Failure::PageChanged => Self::Changed,
-            Failure::Unverified => Self::Unverified,
+            Failure::Unverified | Failure::OlderPageTimeout => Self::Unverified,
             Failure::Retired => Self::Retired,
         }
     }
