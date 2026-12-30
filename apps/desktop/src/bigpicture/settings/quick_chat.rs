@@ -58,6 +58,7 @@ fn draft_witness<T: Eq>(before: &T, observed: Option<&T>) -> DraftWitness {
 #[derive(Clone)]
 struct Draft {
     slot: usize,
+    return_scroll: (f32, f32),
     before: QuickSet,
     text: String,
     keyboard: Arc<Mutex<osk::OskState>>,
@@ -174,7 +175,7 @@ pub(in crate::bigpicture) fn prepare_state(bp: &mut BigPicture, state: &client::
 fn refresh_visit(scope: Scope, pass: Pass, current: Option<QuickSet>, previous: Option<Visit>) -> Visit {
     let (draft, changed) = previous.filter(|v| v.scope == scope && pass.follows(v.pass))
         .map_or((None, false), |v| {
-            let changed = v.changed || v.draft.as_ref().is_some_and(|d|
+            let changed = v.draft.as_ref().is_some_and(|d| v.changed ||
                 draft_witness(&d.before, current.as_ref()) == DraftWitness::Superseded);
             // A failed explicit CAS can be followed by a successful read of a
             // different revision. Keep the user's local edit visible for this
@@ -205,8 +206,12 @@ fn option_label(slot: usize) -> String {
 pub(in crate::bigpicture) fn field_value(bp: &BigPicture, ctx: &egui::Context, key: &str) -> Option<String> {
     let slot = slot(key)?;
     let view = prepared(bp, ctx)?;
-    let current = view.current.as_ref()?;
-    Some(view.draft.filter(|d| d.slot == slot).map_or_else(|| current.slots[slot].clone(), |d| d.text))
+    if let Some(draft) = view.draft.filter(|d| d.slot == slot) {
+        // A transient unavailable readback cannot erase this exact local
+        // editor value. The disabled underlay still cannot open/save it.
+        return Some(draft.text);
+    }
+    Some(view.current.as_ref()?.slots[slot].clone())
 }
 
 fn open(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, slot: usize) {
@@ -214,8 +219,12 @@ fn open(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, slot: usize) {
     let Some(mut view) = prepared(bp, ctx) else { return; };
     if scope(bp, f, ctx) != Some(view.scope) || view.draft.is_some() { return; }
     let Some(before) = view.current.clone() else { return; };
+    let return_scroll = {
+        let rows = bp.scroller("rows");
+        (rows.pos, rows.target)
+    };
     view.draft = Some(Draft {
-        slot, text: before.slots[slot].clone(), before,
+        slot, return_scroll, text: before.slots[slot].clone(), before,
         keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
         opened_frame: view.pass.frame, preedit_back_frame: None, failed: false,
     });
@@ -232,15 +241,17 @@ pub(super) fn append_rows(bp: &BigPicture, ctx: &egui::Context, rows: &mut Vec<R
     if !host_prepared(bp, ctx) { return; }
     rows.push(Row::Info { label: t!("Quick Chat Options").into(), value: String::new() });
     let view = prepared(bp, ctx);
-    if view.as_ref().is_none_or(|v| v.current.is_none()) {
-        rows.push(Row::Info { label: t!("Quick chat options unavailable.").into(), value: String::new() });
-    } else if view.as_ref().is_some_and(|v| v.changed) {
-        rows.push(Row::Info { label: t!("Quick chat options changed. Reopen to edit.").into(), value: String::new() });
-    }
     for (i, key) in KEYS.into_iter().enumerate() {
         // Actual text fields are registered/painted by the native host. The
         // dispatch label is public only; disabled/unavailable fields cannot edit.
         rows.push(action_row(key, "", &option_label(i), act(move |bp, f, ctx| open(bp, f, ctx, i))));
+    }
+    // A transient read or a changed before-image must not move the actual
+    // numbered fields underneath the remembered origin/scroll position.
+    if view.as_ref().is_none_or(|v| v.current.is_none()) {
+        rows.push(Row::Info { label: t!("Quick chat options unavailable.").into(), value: String::new() });
+    } else if view.as_ref().is_some_and(|v| v.changed) {
+        rows.push(Row::Info { label: t!("Quick chat options changed. Reopen to edit.").into(), value: String::new() });
     }
 }
 
@@ -248,10 +259,25 @@ pub(in crate::bigpicture) fn is_editing(bp: &BigPicture, ctx: &egui::Context) ->
     prepared(bp, ctx).is_some_and(|v| v.draft.is_some())
 }
 
-fn restore(bp: &mut BigPicture, ctx: &egui::Context, slot: usize) {
+fn restore_rows(scroll: &mut crate::bigpicture::focus::Scroller, origin: (f32, f32)) {
+    // The source is the actual same-visit settings scroller. The ordinary
+    // Settings body clamps and reveals it against current layout on return.
+    if origin.0.is_finite() && origin.1.is_finite() && origin.0 >= 0.0 && origin.1 >= 0.0 {
+        (scroll.pos, scroll.target) = origin;
+    }
+}
+
+fn restore(bp: &mut BigPicture, ctx: &egui::Context, draft: &Draft) {
+    restore_rows(bp.scroller("rows"), draft.return_scroll);
+    let id = field_id(draft.slot);
     bp.focus.pause_frame();
-    bp.focus.current = Some(field_id(slot));
-    bp.preferred = Some(field_id(slot));
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.current = Some(id);
+    bp.preferred = Some(id);
+    bp.settings.last_focus = Some(id);
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
+    bp.settings.pending_step = None;
     ctx.request_repaint();
 }
 
@@ -312,8 +338,9 @@ fn consume_draft_back(bp: &mut BigPicture, ctx: &egui::Context, force: bool) -> 
         }
         BackDisposition::Close => {
             drop(state);
+            view.changed = false;
             write(ctx, view);
-            restore(bp, ctx, draft.slot);
+            restore(bp, ctx, &draft);
         }
     }
     true
@@ -350,20 +377,27 @@ fn apply_draft_actions(
     state: &mut osk::OskState, text: &mut String, ctx: &egui::Context,
     actions: Vec<osk::OverlayAction>,
 ) -> bool {
-    let mut edited = state.physical_draft_frame(ctx);
+    use osk::OverlayAction as A;
+    // Inspect the entire batch, not just the prefix before Submit. A clear,
+    // candidate insertion, caret movement, no-op Delete or forbidden
+    // clipboard action is an independent intent, never a Save receipt.
+    let mut competing = state.physical_draft_frame(ctx);
+    let mut submits = 0usize;
     for action in actions {
-        if matches!(action, osk::OverlayAction::Copy | osk::OverlayAction::Cut |
-            osk::OverlayAction::Paste | osk::OverlayAction::Tab |
-            osk::OverlayAction::BackTab | osk::OverlayAction::FunctionKey(_)) { continue; }
-        let outcome = osk::apply_overlay_action(state, text, action, None, false);
-        edited |= outcome.changed;
-        if outcome.submitted {
-            // The visible draft must get its own fresh Save. In particular
-            // a clear must not reset the slot using a competing old press.
-            return !edited;
+        match action {
+            A::Submit => { submits += 1; }
+            A::Hide | A::Escape => { return false; }
+            A::Copy | A::Cut | A::Paste | A::Tab | A::BackTab | A::FunctionKey(_) => {
+                competing = true;
+            }
+            _ => {
+                competing = true;
+                let _ = osk::apply_overlay_action(state, text, action, None, false);
+            }
         }
     }
-    false
+    submits == 1 && !competing && !state.composing()
+        && osk::apply_overlay_action(state, text, A::Submit, None, false).submitted
 }
 
 fn valid_phrase(text: &str) -> bool {
@@ -498,10 +532,16 @@ fn paint_draft_card(painter: &egui::Painter, theme: &Theme, now: f64, scale: f32
     Some(layout)
 }
 
+fn visible_save_request(submit: bool, preview: Option<DraftCardContent>) -> bool {
+    // A key can still be visible on an extremely compact candidate panel
+    // when its owner's draft isn't. Never commit an unseen edit.
+    submit && preview.is_some()
+}
+
 /// Host calls with the exclusive OSK input, after row content paint and
 /// before dispatching any underlying row/rail/chrome input. Never send text.
 pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame,
-    nav: osk::OskInput, preedit_back_draining: bool) {
+    nav: osk::OskInput, input_draining: bool, preedit_back_draining: bool) {
     let ctx = ui.ctx();
     let Some(mut view) = prepared(bp, ctx) else { return; };
     if !ui.is_enabled() || !ui.is_visible() || scope(bp, f, ctx) != Some(view.scope) {
@@ -510,7 +550,7 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     // Cancel beats simultaneous confirmation, even before the OSK paints.
     // ROOT may already have consumed this exact preedit Back.
-    if !preedit_back_draining && (nav.back || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+    if !input_draining && !preedit_back_draining && (nav.back || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
         consume_back(bp, ctx);
         return;
     }
@@ -530,9 +570,15 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     state.configure_private_field_pinyin(true, i18n::language() == i18n::Lang::SimplifiedChinese);
     state.sync_target(field_id(draft.slot), &draft.text);
     let prior_cursor = (state.caret, state.selected_all);
-    let can_input = !preedit_back_draining && view.pass.frame > draft.opened_frame
+    let can_input = !input_draining && !preedit_back_draining && view.pass.frame > draft.opened_frame
         && draft.preedit_back_frame != Some(view.pass.frame)
         && !ctx.will_discard() && ctx.current_pass_index() == 0;
+    // The root neutral/drain receipt gates both physical text and raw OSK
+    // contacts. A default controller-nav struct alone is not this boundary.
+    if input_draining {
+        state.reserve_physical_draft_frame(ctx);
+        state.discard_presses();
+    }
     // Local composition without external clipboard or chat assets.
     if can_input {
         edit_physical_draft(&mut state, &mut draft.text, ctx,
@@ -553,8 +599,9 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     let keyboard = osk::painted_keyboard_rect(ctx).map_or(keyboard, |painted| keyboard.union(painted));
     if can_input && actions.iter().any(|a| matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape)) {
         drop(state);
+        view.changed = false;
         write(ctx, view);
-        restore(bp, ctx, draft.slot);
+        restore(bp, ctx, &draft);
         return;
     }
     let mut submit = false;
@@ -578,9 +625,18 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     let (caret, selected_all) = (state.caret, state.selected_all);
     drop(state);
-    if let Some(card) = draft_card_rect(screen, keyboard, top, f.s) {
-        let _ = paint_draft_card(surface.painter(), &f.t, f.now, f.s, card,
-            &option_label(draft.slot), &draft.text, caret, selected_all);
+    let preview = draft_card_rect(screen, keyboard, top, f.s).and_then(|card|
+        paint_draft_card(surface.painter(), &f.t, f.now, f.s, card,
+            &option_label(draft.slot), &draft.text, caret, selected_all));
+    if submit && !visible_save_request(submit, preview) {
+        // A later resize may restore the preview, but not this old Save
+        // gesture. Keep the draft and require a newly armed physical edge.
+        let mut state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
+        state.cancel_confirm();
+        state.discard_presses();
+        drop(state);
+        draft.failed = true;
+        submit = false;
     }
     if submit {
         // Recheck the actual live owner and pass after the local edit. The
@@ -593,8 +649,9 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         match save_draft(&view, &draft) {
             Ok(()) => {
                 view.current = prefs::snapshot(view.scope.owner);
+                view.changed = false;
                 write(ctx, view);
-                restore(bp, ctx, draft.slot);
+                restore(bp, ctx, &draft);
                 return;
             }
             Err(_) => { draft.failed = true; }
@@ -769,6 +826,94 @@ mod tests {
     }
 
     #[test]
+    fn w52_quick_chat_submit_before_delete_or_candidate_never_saves_old_draft() {
+        use osk::OverlayAction::{Char, ForwardDelete, SelectAll, Submit, CaretLeft, Paste};
+        let ctx = egui::Context::default();
+        for actions in [vec![Submit, SelectAll, ForwardDelete],
+            vec![SelectAll, Submit, ForwardDelete], vec![SelectAll, ForwardDelete, Submit]]
+        {
+            let mut state = osk::OskState::local_draft();
+            let mut text = "\u{5408}\u{6210}".to_owned();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                state.sync_target(field_id(7), &text);
+                assert!(!apply_draft_actions(&mut state, &mut text, ui.ctx(), actions.clone()));
+                assert!(text.is_empty(), "the actual last numbered slot is cleared locally");
+            });
+            out.textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(!apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit, Char('\u{5b57}')]));
+                assert_eq!(text, "\u{5b57}");
+                assert!(!apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit, CaretLeft]));
+                assert!(!apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit, Paste]));
+                assert!(!apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit, Submit]));
+            });
+            out.textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(apply_draft_actions(&mut state,&mut text,ui.ctx(),vec![Submit]));
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_quick_chat_cancel_restore_keeps_numbered_slot_and_original_rows_scroll() {
+        let scope=Scope { owner:7, epoch:3, visit:8, viewport:egui::ViewportId::ROOT };
+        let pass=|frame| Pass { frame, pass:frame };
+        let mut before=prefs::synthetic_snapshot(7,1,"synthetic");
+        before.slots[6]="synthetic seventh".into();
+        before.slots[7]="synthetic eighth".into();
+        let mut reordered=before.clone();
+        reordered.slots.swap(6,7);
+        let mut view=refresh_visit(scope,pass(1),Some(before.clone()),None);
+        view.draft=Some(Draft { slot:7,return_scroll:(321.0,328.0),before:before.clone(),
+            text:String::new(), keyboard:Arc::new(Mutex::new(osk::OskState::local_draft())),
+            opened_frame:1,preedit_back_frame:None,failed:false });
+        let view=refresh_visit(scope,pass(2),Some(reordered.clone()),Some(view));
+        assert!(view.changed);
+        let mut view=refresh_visit(scope,pass(3),None,Some(view));
+        assert_eq!(view.draft.as_ref().unwrap().text,"");
+        assert!(save_draft(&view,view.draft.as_ref().unwrap()).is_err());
+        let cancelled=view.draft.take().unwrap();
+        let mut scroll=crate::bigpicture::focus::Scroller::default();
+        (scroll.pos,scroll.target)=(20.0,40.0);
+        restore_rows(&mut scroll,cancelled.return_scroll);
+        assert_eq!((scroll.pos,scroll.target),(321.0,328.0));
+        assert_eq!(field_id(cancelled.slot),field_id(7));
+        restore_rows(&mut scroll,(f32::NAN,0.0));
+        assert_eq!((scroll.pos,scroll.target),(321.0,328.0));
+        let next=refresh_visit(scope,pass(4),Some(reordered.clone()),Some(view));
+        assert!(!next.changed && next.draft.is_none());
+        assert_eq!(next.current.as_ref(),Some(&reordered));
+        assert_ne!(next.current.as_ref(),Some(&before));
+    }
+
+    #[test]
+    fn w52_quick_chat_compact_150_percent_requires_actual_visible_draft_before_save() {
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(760.0,480.0));
+        let scale=1.5*1.42;
+        for top in [true,false] {
+            let fully_occupied=screen;
+            assert!(draft_card_rect(screen,fully_occupied,top,scale).is_none());
+            assert!(!visible_save_request(true,None));
+            let panel=if top { Rect::from_min_max(screen.min,pos2(screen.right(),350.0)) }
+                else { Rect::from_min_max(pos2(screen.left(),130.0),screen.max) };
+            let card=draft_card_rect(screen,panel,top,scale).unwrap();
+            assert!(!card.intersect(panel).is_positive());
+            let ctx=egui::Context::default();
+            let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
+                let synthetic="\u{5408}\u{6210}".repeat(120);
+                let content=paint_draft_card(ui.painter(),&Theme::default(),1.0,scale,card,
+                    "Option 8",&synthetic,synthetic.chars().count(),false);
+                assert!(visible_save_request(true,content));
+                assert!(!visible_save_request(false,content));
+                let layout=content.unwrap();
+                assert!(card.contains_rect(layout.field) && !layout.field.intersect(panel).is_positive());
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w52_quick_chat_rejected_mixed_script_edit_keeps_caret_and_selection() {
         use osk::OverlayAction::{Char, Submit};
         let ctx = egui::Context::default();
@@ -906,6 +1051,8 @@ mod tests {
                     assert!(screen.contains_rect(card) && !card.intersect(occupied).is_positive());
                     let layout = paint_draft_card(surface.painter(), &theme, now, scale,
                         card, "Synthetic option 8", &value, state.caret, true).expect("both ink regions");
+                    assert!(visible_save_request(true,Some(layout)),
+                        "a real settled candidate/preview still allows a fresh explicit Save");
                     assert!(!layout.stacked);
                     if top {
                         assert!(!body.contains_rect(layout.field), "reproduces former body-clipped preview");
@@ -967,7 +1114,7 @@ mod tests {
         for edit in ["synthetic rename \u{5408}\u{5c3e}", ""] {
             let mut view = refresh_visit(scope, pass(1), Some(before.clone()), None);
             view.draft = Some(Draft {
-                slot: 7, before: before.clone(), text: edit.to_owned(),
+                slot: 7, return_scroll: (235.0, 241.0), before: before.clone(), text: edit.to_owned(),
                 keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())), opened_frame: 0,
                 preedit_back_frame: None, failed: false,
             });
@@ -994,6 +1141,7 @@ mod tests {
             assert_eq!(view.draft.take().unwrap().text, edit);
             let view = refresh_visit(scope, pass(5), Some(next.clone()), Some(view));
             assert!(view.draft.is_none());
+            assert!(!view.changed, "a discarded before-image cannot leave an active conflict");
             assert_eq!(view.current.as_ref().unwrap().slots[7], "synthetic newer");
         }
     }

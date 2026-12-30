@@ -3859,7 +3859,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                 // repopulate the retired in-game receipt log. A known duplicate
                 // named success must not replay a toast or overwrite newer feedback.
                 let newly_saved=(current||launcher_shot)
-                    && app.overlay.screenshot_receipts.record_saved(origin_app,origin_account,Some(path));
+                    && app.overlay.screenshot_receipts.record_saved(origin_app,origin_account,Some(path.clone()));
                 if newly_saved {
                     app.overlay.last_shot_origin=Some((key,source));
                     if current && let Some(start)=launch {
@@ -3879,7 +3879,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
                 if newly_saved || late.open_gallery || native_late_saved {
-                    present_saved_screenshot(app, key, source, now, &detail);
+                    present_saved_screenshot(app, key, source, now, &detail, Some(&path));
                 }
             }
             Err(e) => {
@@ -4247,7 +4247,7 @@ fn play_local_achievement_sound(app: &SteamApp) {
 
 // Only a completed, owner/launch-validated screenshot receipt reaches this function.
 fn present_saved_screenshot(app: &mut SteamApp, key: screenshot_receipts::CaptureKey,
-    origin: ShotOrigin, now: f64, detail: &str) {
+    origin: ShotOrigin, now: f64, detail: &str, _saved_path: Option<&std::path::Path>) {
     use crate::app::ScreenshotNoticeReceipt;
     if key.game == 0 {
         app.toast_screenshot_result(now, true, detail);
@@ -4268,6 +4268,15 @@ fn present_saved_screenshot(app: &mut SteamApp, key: screenshot_receipts::Captur
             ShotOrigin::RendererFrame | ShotOrigin::ComposedOutput => ScreenshotNoticeReceipt::AdmittedNamed,
             ShotOrigin::RendererReceipt => ScreenshotNoticeReceipt::Anonymous,
         };
+        #[cfg(target_os = "linux")]
+        if let Some(path) = _saved_path
+            && let (ShotOrigin::NativeGameFrame { ticket } | ShotOrigin::PublicPerformanceHud { ticket, .. }) = origin
+        {
+            // Only these receipts carry the capture-time login. A renderer's
+            // anonymous/launch-only receipt must not refresh a later visit.
+            app.bigpicture.note_local_screenshot_saved(ticket.identity.owner, ticket.identity.login,
+                &app.local.steam_root, key.game, path);
+        }
         app.toast_verified_screenshot(now, key.game, launch, receipt, detail);
     }
 }
@@ -4320,7 +4329,7 @@ fn deliver_capture_owned(
                 app.overlay.post_game_shots.record(origin_app, account_id, since);
             }
             app.overlay.last_shot_origin = Some((key, ShotOrigin::RendererReceipt));
-            present_saved_screenshot(app, key, ShotOrigin::RendererReceipt, now, "");
+            present_saved_screenshot(app, key, ShotOrigin::RendererReceipt, now, "", None);
         } else {
             #[cfg(target_os = "linux")]
             let fell_back = spawn_wayland_screenshot_capture(app, ctx, origin_app);

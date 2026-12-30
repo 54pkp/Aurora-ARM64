@@ -3456,6 +3456,7 @@ pub struct QuickAccess {
     steam_mode: bool,
     tab_motion: QamTabMotion,
     rail_icon_tweens: [Option<QamRailIconTween>; STEAM_RAIL_TABS_WITH_VOICE.len()],
+    rail_presentation: rail::RailPresentation,
     body_input_gate: QamBodyInputGate,
     scoped_input: QamPresentedGate<QamInputScope>,
     pending_sound: Option<Cue>,
@@ -3598,6 +3599,7 @@ impl QuickAccess {
             steam_mode: super::steam_skin_switch::ActiveSkin::default().is_steam_game_mode(),
             tab_motion: QamTabMotion::default(),
             rail_icon_tweens: [None; STEAM_RAIL_TABS_WITH_VOICE.len()],
+            rail_presentation: rail::RailPresentation::default(),
             body_input_gate: QamBodyInputGate::default(),
             scoped_input: QamPresentedGate::default(),
             pending_sound: None,
@@ -3802,6 +3804,7 @@ impl QuickAccess {
         }
         self.tab_motion = QamTabMotion::default();
         self.rail_icon_tweens.fill(None);
+        self.rail_presentation.retire();
         self.body_input_gate = QamBodyInputGate::default();
         self.scoped_input = QamPresentedGate::default();
         self.closing.get_or_insert(now);
@@ -3899,6 +3902,35 @@ impl QuickAccess {
         }
     }
 
+    /// A retired conditional tab must not look like a body target. Preserve
+    /// the current offered section, or return to a stock section if it vanished.
+    fn reconcile_steam_rail(&mut self) -> bool {
+        if !self.steam_mode { return false; }
+        let previous = self.active_steam_tab();
+        let tabs = self.steam_rail_tabs();
+        let missing_active = !tabs.contains(&previous);
+        let missing_focus = self.active_focus().current.is_some_and(|id|
+            is_qa_tab(id) && !tabs.iter().any(|tab| tab.tab_id() == id));
+        if !missing_active && !missing_focus { return false; }
+        if missing_active {
+            let pending_cue = self.pending_sound.take();
+            self.select(if previous == SteamRailTab::Voice { Section::Friends } else { Section::System });
+            self.pending_sound = pending_cue;
+            self.tab_motion = QamTabMotion::default();
+            self.rail_icon_tweens.fill(None);
+        }
+        let tab = self.active_steam_tab();
+        let focus = self.active_focus_mut();
+        focus.current = Some(tab.tab_id());
+        focus.by_pointer = false;
+        focus.take_press();
+        self.pending = PendingInput::default();
+        self.block_navigation_activation();
+        self.body_input_gate.selected(tab);
+        self.rail_presentation.retire();
+        true
+    }
+
     fn sync_voice_view(&mut self, next: Option<voice::View>) {
         if self.voice_view == next { return; }
         let availability_changed = self.voice_view.is_some() != next.is_some();
@@ -3906,7 +3938,10 @@ impl QuickAccess {
         self.voice_controls.retire();
         // An outgoing animation must not replay a retired caller's contents.
         self.tab_motion = QamTabMotion::default();
-        if availability_changed { self.rail_icon_tweens.fill(None); }
+        if availability_changed {
+            self.rail_icon_tweens.fill(None);
+            self.rail_presentation.retire();
+        }
         if self.voice_active {
             // A replacement, logout or completed call never inherits the old
             // body's controller focus, touch release, or outgoing animation.
@@ -4241,7 +4276,7 @@ impl QuickAccess {
     }
 
     fn select_steam_tab(&mut self, tab: SteamRailTab) {
-        if self.active_steam_tab() == tab || tab == SteamRailTab::Voice && self.voice_view.is_none() {
+        if self.active_steam_tab() == tab || !self.steam_rail_tabs().contains(&tab) {
             return;
         }
         if let Some(section) = tab.section() {
@@ -4311,6 +4346,7 @@ impl QuickAccess {
 
     fn apply_steam_rail_selection(&mut self, action: SteamRailActivation) -> bool {
         let tab = action.tab;
+        if self.reconcile_steam_rail() || !self.steam_rail_tabs().contains(&tab) { return false; }
         let changed = self.active_steam_tab() != tab || self.active_focus().current != Some(tab.tab_id());
         self.select_steam_tab(tab);
         self.pending.enter_decky_body = action.enter_decky_body;
@@ -4323,6 +4359,7 @@ impl QuickAccess {
 
     fn step_section(&mut self, delta: i32, wrap: bool) {
         if self.steam_mode {
+            if self.reconcile_steam_rail() { return; }
             let previous = self.active_steam_tab();
             let current = self.active_focus().current;
             let rail = self.steam_rail_tabs();
@@ -4359,6 +4396,7 @@ impl QuickAccess {
     // accompanying navigation must not reach a row that was not yet shown.
     pub(super) fn resume_after_voice(&mut self) {
         self.visit = self.visit.saturating_add(1);
+        self.rail_presentation.retire();
         self.stop.0 = None;
         self.closing = None;
         self.voice_controls.retire();
@@ -4722,6 +4760,14 @@ impl QuickAccess {
             }
             return;
         }
+        // A removed rail target cannot dispatch a buffered A to its former
+        // Decky/body or a replacement row. Preserve the genuine close keys.
+        if self.reconcile_steam_rail() {
+            if presses.iter().any(|&(p, _)| matches!(p, Press::B | Press::QuickAccess)) {
+                self.close(now);
+            }
+            return;
+        }
         // Before receipt/preset/direct plugin routes, which may otherwise
         // receive an edge even without the drawer painting a body control.
         if self.steam_mode && self.body_input_gate.blocked() {
@@ -4885,7 +4931,8 @@ impl QuickAccess {
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Press::B if !self.help_active && self.section == Section::System && self.controls.dismiss_mixer() => {
-                    self.sections[Section::System.index()].focus.current = Some(host_controls::Panel::mixer_button_id());
+                    app_volume_target::restore_mixer_parent(&mut self.sections[Section::System.index()],
+                        host_controls::Panel::mixer_button_id());
                     self.pending = PendingInput { block_activate: true, ..Default::default() };
                     return;
                 }
@@ -5163,6 +5210,14 @@ fn decky_rail_entry_focus(
         let _ = (active, subpage, input, tabs, current);
         None
     }
+}
+
+fn defer_decky_rail_focus_handoff(
+    adjacent_inert_paint: bool, subpage: bool, input: &PendingInput, tabs: &[SteamRailTab],
+    current: Option<Id>, complete_ids: &[Id],
+) -> bool {
+    input.enter_decky_body && decky_rail_entry_focus(adjacent_inert_paint, subpage, input, tabs, current)
+        .is_some_and(|id| complete_ids.contains(&id))
 }
 
 fn finish_decky_rail_entry(
@@ -5922,6 +5977,71 @@ fn w52_qam_voice_tab_stays_conditional_and_keeps_stock_back_at_100_and_150() {
     assert_eq!(drawer.steam_rail_tabs(), stock.as_slice());
 }
 
+#[test]
+fn w52_qam_rail_contraction_reanchors_current_without_replaying_confirm() {
+    let mut drawer = QuickAccess::new(0.0, Section::Friends);
+    drawer.steam_mode = true;
+    let hidden = SteamRailTab::Voice;
+    assert!(!drawer.steam_rail_tabs().contains(&hidden));
+    drawer.active_focus_mut().current = Some(hidden.tab_id());
+    drawer.input(&[(Press::A, false)], 1.0);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Friends);
+    assert_eq!(drawer.active_focus().current, Some(SteamRailTab::Friends.tab_id()));
+    assert!(drawer.body_input_gate.blocked());
+    assert!(!drawer.pending.press && !drawer.pending.enter_decky_body);
+    assert!(!drawer.apply_steam_rail_selection(SteamRailActivation { tab: hidden, enter_decky_body: false }));
+    drawer.input(&[(Press::Move(Dir::Down), false)], 1.1);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Settings);
+    assert_eq!(drawer.active_focus().current, Some(SteamRailTab::Settings.tab_id()));
+    drawer.input(&[(Press::A, false)], 1.2);
+    assert!(!drawer.pending.press);
+    drawer.input(&[(Press::B, false)], 1.3);
+    assert!(drawer.closing.is_some());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn w52_qam_decky_focus_only_handoff_waits_one_real_inert_visit() {
+    let tab = SteamRailTab::Decky;
+    let id = tab.tab_id();
+    let tabs = [SteamRailTab::Settings, tab];
+    let mut input = PendingInput { enter_decky_body: true, ..Default::default() };
+    assert!(defer_decky_rail_focus_handoff(true, false, &input, &tabs, Some(id), &[id]));
+    assert!(!defer_decky_rail_focus_handoff(false, false, &input, &tabs, Some(id), &[id]));
+    assert!(!defer_decky_rail_focus_handoff(true, true, &input, &tabs, Some(id), &[id]));
+    assert!(!defer_decky_rail_focus_handoff(true, false, &input, &tabs, Some(id), &[]));
+    assert!(!defer_decky_rail_focus_handoff(true, false, &input, &tabs[..1], Some(id), &[id]));
+    assert!(!defer_decky_rail_focus_handoff(true, false, &input, &tabs, Some(tabs[0].tab_id()), &[id]));
+    input.block_activate = true;
+    assert!(!defer_decky_rail_focus_handoff(true, false, &input, &tabs, Some(id), &[id]));
+    input.block_activate = false;
+    input.enter_decky_body = false;
+    input.press = true;
+    assert!(!defer_decky_rail_focus_handoff(true, false, &input, &tabs, Some(id), &[id]));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn w52_qam_retired_decky_cannot_enter_hidden_body_or_replay_a() {
+    let mut drawer = QuickAccess::new(0.0, Section::System);
+    drawer.steam_mode = true;
+    drawer.tabs = SECTIONS;
+    drawer.select_steam_tab(SteamRailTab::Decky);
+    assert_eq!(drawer.section, Section::Decky);
+    drawer.active_focus_mut().current = Some(SteamRailTab::Decky.tab_id());
+    drawer.pending.enter_decky_body = true;
+    drawer.tabs = &SECTIONS[..Section::Decky.index()];
+    drawer.input(&[(Press::A, false)], 1.0);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Settings);
+    assert_eq!(drawer.active_focus().current, Some(SteamRailTab::Settings.tab_id()));
+    assert!(!drawer.pending.press && !drawer.pending.enter_decky_body);
+    drawer.select_steam_tab(SteamRailTab::Decky);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Settings);
+    assert!(!drawer.apply_steam_rail_selection(SteamRailActivation { tab: SteamRailTab::Decky, enter_decky_body: true }));
+    drawer.input(&[(Press::B, false)], 2.0);
+    assert!(drawer.closing.is_some());
+}
+
 #[cfg(test)]
 fn visible_rail_ids(count: usize) -> &'static [Id] {
     static IDS: std::sync::LazyLock<[Id; STEAM_RAIL_TABS.len()]> =
@@ -6559,6 +6679,7 @@ fn show_with_geometry(
         && !f.app.login.cancelling && f.app.login.signing_in.is_none())
         .then(|| voice::View::current(&f.app.state)).flatten();
     drawer.sync_voice_view(voice_view);
+    drawer.reconcile_steam_rail();
     if !steam_skin || drawer.section != Section::Performance || drawer.help_active || drawer.closing.is_some() {
         input::paint_qam_fps_pad(ui.ctx(), None);
     }
@@ -6568,6 +6689,7 @@ fn show_with_geometry(
     drawer.perf_profile.offer_hud_edit(bp.managed_game_hud_profile.edit_for(hud_scope));
     if !steam_skin {
         drawer.body_input_gate = QamBodyInputGate::default();
+        drawer.rail_presentation.retire();
     }
     if !steam_skin && drawer.section == Section::Media { drawer.select(Section::System); }
     if !steam_skin && drawer.help_active {
@@ -6837,6 +6959,29 @@ fn show_with_geometry(
     let rail_ids: [Id; STEAM_RAIL_TABS_WITH_VOICE.len()] =
         std::array::from_fn(|i| active_rail_tabs.get(i).map_or(SteamRailTab::Help.tab_id(), |tab| tab.tab_id()));
     let active_rail_ids = &rail_ids[..active_rail_tabs.len()];
+    // Same actual slot geometry drives painting, touch, controller confirm
+    // and the optional Decky handoff. A new surface, scale, clipping or tab
+    // set retires the previous presentation, even when the logical ID survives.
+    let (rail_ready, rail_focus_handoff, complete_rail_ids) = if let Some(layout) = steam_layout {
+        let clip = layout.visible_panel().intersect(ui.clip_rect());
+        let paint_clip = layout.content_pane.union(layout.rail_rect).intersect(clip);
+        let slots = rail::compute_calibrated_rail_slots(layout.rail_rect, active_rail_ids, s);
+        let complete = slots.iter().filter(|slot| rail::complete_rail_slot(slot.rect, clip, paint_clip))
+            .map(|slot| slot.tab).collect::<Vec<_>>();
+        let scope = Id::new((drawer.instance, scope_login, scope_game_instance,
+            preset_scope.owner, preset_scope.launch_epoch, preset_scope.playing, preset_scope.revision,
+            preset_scope.page_epoch, preset_scope.wake_epoch, drawer_surface, ui.ctx().viewport_id()));
+        // Native scoped_input can intentionally make the first newly selected
+        // visit inert. Observe its real geometry without granting any input.
+        let live = source_active && ui.is_visible() && ui.is_enabled()
+            && !ui.is_sizing_pass() && ui.opacity() >= 0.99 && !ui.ctx().will_discard();
+        let (ready, focus_handoff) = drawer.rail_presentation.observe(scope, drawer.visit, input_frame, clip, slots, live);
+        if live && !ready && !complete.is_empty() { ui.ctx().request_repaint(); }
+        (ready, focus_handoff, complete)
+    } else {
+        drawer.rail_presentation.retire();
+        (false, false, Vec::new())
+    };
     let active_steam_tab = drawer.active_steam_tab();
     let was_basic = drawer.perf_profile.steam_basic_view();
     let help_active = drawer.help_active;
@@ -6944,12 +7089,29 @@ fn show_with_geometry(
         section.focus.by_pointer = false;
     }
     let playing = f.app.state.playing;
+    if steam_skin && !rail_ready {
+        if !rail_focus_handoff { input.enter_decky_body = false; }
+        if section.focus.current.is_some_and(is_qa_tab) { input.press = false; }
+    }
+    // The native owner gate has to see a neutral new-visit paint before
+    // accepting input. Retain an already-confirmed *focus-only* entry for
+    // that single adjacent inert paint, never an A or pointer action.
+    let pointer_neutral = ui.input(|i| !i.pointer.any_down()
+        && !i.pointer.any_pressed() && !i.pointer.any_released());
+    if defer_decky_rail_focus_handoff(
+        steam_skin && source_active && !scoped_input_active && rail_focus_handoff && pointer_neutral,
+        decky_subpage, &input, active_rail_tabs, section.focus.current, &complete_rail_ids,
+    ) {
+        drawer.pending.enter_decky_body = true;
+        input.enter_decky_body = false;
+        ui.ctx().request_repaint();
+    }
     let decky_rail_focus = decky_rail_entry_focus(
-        steam_skin && active && bp.active && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        steam_skin && (rail_ready || (rail_focus_handoff && input.enter_decky_body)) && active && bp.active && !bp.pin_modal_open() && !bp.is_lock_screen_active()
             && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
             && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none(),
         decky_subpage, &input, active_rail_tabs, section.focus.current,
-    );
+    ).filter(|id| complete_rail_ids.contains(id));
     let help_focus = if help_active && drawer.group_visit.is_open() {
         Some(drawer.group_visit.focus())
     } else if help_active && matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
@@ -6985,8 +7147,11 @@ fn show_with_geometry(
             active,
         },
     );
-    if native_recalling || settings_recalling {
+    if native_recalling || settings_recalling || (steam_skin && !rail_ready) {
         section.focus.retire_drawer_pointer_for_repaint();
+    }
+    if steam_skin && !rail_ready && section.focus.current.is_some_and(is_qa_tab) {
+        section.focus.take_press();
     }
     let outer_clip = steam_layout.map_or(screen, |l| l.bounds);
     let header_clip = steam_layout.map_or_else(|| panel.intersect(outer_clip), |l| l.visible_panel());
@@ -8690,10 +8855,10 @@ fn draw_steam_header_and_rail_calibrated(
     for (index, rail::QamRailSlot { tab, rect }) in slots.into_iter().enumerate() {
         let id = tab.tab_id();
         let enter_decky_body = decky_rail_focus == Some(id)
-            && rect.intersect(clip).is_positive()
+            && rail::complete_rail_slot(rect, clip, p.clip_rect())
             && focus.controller_press_on(id);
-        let hit = focus.item(ui, id, rect, clip, Place::Bar);
-        if active && hit.focused && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
+        let (hit, complete) = rail::register_rail_slot(ui, focus, id, rect, clip, p.clip_rect(), active);
+        if complete && hit.focused && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
             && clip.contains_rect(rect) && p.clip_rect().contains_rect(rect)
             && matches!(tab, SteamRailTab::Notifications | SteamRailTab::Friends | SteamRailTab::Settings
                 | SteamRailTab::Performance | SteamRailTab::Media | SteamRailTab::Help | SteamRailTab::Voice)
@@ -8703,7 +8868,7 @@ fn draw_steam_header_and_rail_calibrated(
         if let Some(response) = hit.response {
             response.on_hover_text(tab.title());
         }
-        if hit.activated && (tab != active_tab || enter_decky_body) {
+        if complete && hit.activated && (tab != active_tab || enter_decky_body) {
             clicked = Some(SteamRailActivation { tab, enter_decky_body });
         }
         let selected = tab == active_tab;
