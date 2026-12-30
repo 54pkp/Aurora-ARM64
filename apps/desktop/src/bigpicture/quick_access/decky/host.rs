@@ -149,6 +149,17 @@ pub(super) enum Notice {
     Back,
     Failure(Fault),
 }
+// Normal notifications retain the original bound. The final authenticated
+// failure still fits when that bound is full, preserving order with Back,
+// consent and frame-related notices without awaiting the UI.
+const HOST_NOTICE_CAPACITY: usize = 32;
+
+fn host_notice_channel() -> (mpsc::Sender<Notice>, mpsc::Receiver<Notice>, mpsc::OwnedPermit<Notice>) {
+    let (send, events) = mpsc::channel(HOST_NOTICE_CAPACITY + 1);
+    let terminal = send.clone().try_reserve_owned().ok().expect("fresh host notice queue");
+    (send, events, terminal)
+}
+
 // A per-host queue for launch options only: hide can retire every outstanding
 // request without changing the ordering or permission of unrelated host actions.
 const LAUNCH_OPTIONS_QUEUE: usize = 16;
@@ -536,8 +547,8 @@ pub(super) struct Host {
     // Presentation only: no RPC is approved, sent, or removed by this timer.
     session_sweep: Option<(Instant, Vec<u64>)>,
     failure: Option<Fault>,
-    renderer_recovery_focus_pending: bool,
-    renderer_reconnect_sent: bool,
+    recovery_focus_pending: bool,
+    reconnect_sent: bool,
     size: [u32; 2],
     socket_warning: bool,
     warning: bool,
@@ -824,6 +835,19 @@ fn bridge_text(status: BridgeStatus) -> &'static str {
     }
 }
 
+fn host_error_text(fault: Fault) -> &'static str {
+    use super::loader::Failure;
+    match fault {
+        Fault::Source => t!("The plugin interface could not be verified. Refresh the plugin list."),
+        Fault::Renderer => t!("The isolated plugin view stopped. Select Reconnect Decky to continue."),
+        // The host watchdog includes startup and first paint, so a timeout
+        // does not prove that the Loader itself was contacted.
+        Fault::Loader(Failure::Timeout) => t!("The plugin or Decky Loader did not respond in time. Select Reconnect Decky to continue."),
+        Fault::Loader(Failure::Interrupted) => t!("Connection to Decky Loader was lost. Select Reconnect Decky to continue."),
+        Fault::Loader(failure) => error_text(failure),
+    }
+}
+
 impl Host {
     pub(super) fn start(
         f: &mut Frame<'_>,
@@ -896,7 +920,7 @@ impl Host {
         let plugin = plugin.clone();
         let frames = Arc::new(Mutex::new(None));
         let (actions, recv) = mpsc::channel(40);
-        let (send, events) = mpsc::channel(32);
+        let (send, events, terminal) = host_notice_channel();
         let (ui_tx, ui_actions) = mpsc::channel(16);
         let (launch_tx, launch_options) = LaunchOptionsInbox::new(
             if !read_only && !isolated && allow_runtime { LaunchOptionsOwner::live(f) } else { None });
@@ -1029,17 +1053,15 @@ impl Host {
             })),
         };
         f.app._rt.spawn(async move {
-            if !allow_runtime {
-                let _ = client.post(Notice::Failure(Fault::Loader(super::loader::Failure::Session)));
-                client.ctx.request_repaint();
-                return;
-            }
-            if let Err(fault) = runtime::run_with_hooks(
-                plugin, info, preview, fixture, bridge_ok, size, recv, &client, owner, hooks,
-            )
-            .await
-            {
-                let _ = client.post(Notice::Failure(fault));
+            let fault = if allow_runtime {
+                runtime::run_with_hooks(
+                    plugin, info, preview, fixture, bridge_ok, size, recv, &client, owner, hooks,
+                ).await.err()
+            } else {
+                Some(Fault::Loader(super::loader::Failure::Session))
+            };
+            if let Some(fault) = fault {
+                let _ = terminal.send(Notice::Failure(fault));
             }
             client.ctx.request_repaint();
         });
@@ -1061,8 +1083,8 @@ impl Host {
             focused_review: None,
             session_sweep: None,
             failure: None,
-            renderer_recovery_focus_pending: false,
-            renderer_reconnect_sent: false,
+            recovery_focus_pending: false,
+            reconnect_sent: false,
             size,
             socket_warning: false,
             warning: false,
@@ -1286,37 +1308,34 @@ impl Host {
         }
     }
     pub(super) fn recoverable_focus(&self) -> Option<&'static str> {
-        match self.failure {
-            Some(Fault::Renderer) if !self.renderer_reconnect_sent =>
-                Some(super::HOST_RECONNECT_FOCUS),
-            Some(Fault::Loader(reason)) if super::is_recoverable_failure(reason) =>
-                Some(super::HOST_RECONNECT_FOCUS),
-            _ => None,
-        }
+        let recoverable = match self.failure {
+            Some(Fault::Renderer) => true,
+            Some(Fault::Loader(reason)) => super::is_recoverable_failure(reason),
+            _ => false,
+        };
+        (recoverable && !self.reconnect_sent).then_some(super::HOST_RECONNECT_FOCUS)
     }
-    fn take_renderer_recovery_focus(&mut self) -> Option<Navigation> {
-        // The first confirmed isolated renderer failure owns one native focus
-        // handoff, including a send-side failure observed before update().
-        if std::mem::take(&mut self.renderer_recovery_focus_pending) {
+    fn take_recovery_focus(&mut self) -> Option<Navigation> {
+        // Both actor failures and the local startup watchdog use the same
+        // single native focus handoff; the retired page cannot handle it.
+        if std::mem::take(&mut self.recovery_focus_pending) {
             self.recoverable_focus().map(Navigation::Focus)
         } else { None }
     }
     fn explicit_reconnect(&mut self, activated: bool) -> Option<Navigation> {
         if !activated || self.recoverable_focus().is_none() { return None; }
-        if self.failure == Some(Fault::Renderer) {
-            self.renderer_reconnect_sent = true;
-            self.renderer_recovery_focus_pending = false;
-        }
-        // Panel owns the existing choice: drop this host and its old native
-        // approval state, re-probe, and return to the plugin list. No replay.
+        self.reconnect_sent = true;
+        self.recovery_focus_pending = false;
+        // Panel drops this host and its old native approval state, re-probes
+        // the current session, and returns to the plugin list. No replay.
         Some(Navigation::Reconnect)
     }
     fn fail(&mut self, fault: Fault) {
-        if self.failure.is_none() && fault == Fault::Renderer {
-            self.renderer_recovery_focus_pending = true;
+        if self.failure.is_none() {
+            self.failure = Some(fault);
+            self.recovery_focus_pending = self.recoverable_focus().is_some();
             self.ctx.request_repaint();
         }
-        self.failure.get_or_insert(fault);
         self.teardown();
     }
     fn check_startup_timeout(&mut self, now: Instant) -> bool {
@@ -1628,7 +1647,7 @@ impl Host {
     }
     fn update(&mut self, ctx: &egui::Context) -> Option<Navigation> {
         if self.failure.is_some() {
-            return self.take_renderer_recovery_focus();
+            return self.take_recovery_focus();
         }
         // Snapshot only the already waiting bounded batch. An Ask or
         // keyboard request preceding a terminal notice in that same batch
@@ -1656,8 +1675,7 @@ impl Host {
                 Some(Notice::Back)=>{self.teardown();return Some(Navigation::Back);}
                 Some(Notice::Failure(f))=>{
                     self.fail(f);
-                    return if f==Fault::Renderer{self.take_renderer_recovery_focus()}
-                        else{self.recoverable_focus().map(Navigation::Focus)};
+                    return self.take_recovery_focus();
                 }
                 _=>{}
             }
@@ -1666,7 +1684,7 @@ impl Host {
         // keyboard reply, even if its last nonterminal notices remain.
         if disconnected{
             self.fail(Fault::Renderer);
-            return self.take_renderer_recovery_focus();
+            return self.take_recovery_focus();
         }
         while let Some(event) = self.pending_notices.pop_front() {
             if matches!(&event, Notice::Back | Notice::Failure(_) | Notice::Ask(_) | Notice::Keyboard(_)) {
@@ -1679,9 +1697,7 @@ impl Host {
                 }
                 Notice::Failure(f) => {
                     self.fail(f);
-                    return if f == Fault::Renderer {
-                        self.take_renderer_recovery_focus()
-                    } else { self.recoverable_focus().map(Navigation::Focus) };
+                    return self.take_recovery_focus();
                 }
                 Notice::Ask(r) => {
                     // A native sheet takes the page's pointer immediately,
@@ -1710,7 +1726,7 @@ impl Host {
         }
         if self.events.is_closed() && self.events.is_empty() && self.pending_notices.is_empty() {
             self.fail(Fault::Renderer);
-            return self.take_renderer_recovery_focus();
+            return self.take_recovery_focus();
         }
         // Notices racing this snapshot belong to the next update. Ask the
         // host to repaint even if their producer has not yet done so.
@@ -1737,7 +1753,7 @@ impl Host {
             }
         }
         if self.check_startup_timeout(Instant::now()) {
-            return None;
+            return self.take_recovery_focus();
         }
         if self.session_sweep.as_ref().is_some_and(|(until, ids)|
             *until <= Instant::now() || !self.reviews.iter().any(|r| ids.contains(&r.id))) {
@@ -2456,11 +2472,7 @@ impl Host {
                     return Some(Navigation::Back);
                 }
                 if let Some(err) = self.failure {
-                    body.note(match err {
-                        Fault::Source => t!("The plugin interface could not be verified. Refresh the plugin list."),
-                        Fault::Renderer => t!("The isolated plugin view stopped. Reopen the plugin to try again."),
-                        Fault::Loader(failure) => error_text(failure),
-                    });
+                    body.note(host_error_text(err));
                     if let Some(target) = self.recoverable_focus() {
                         let activated = super::reconnect_button(body, qa_id(target));
                         return self.explicit_reconnect(activated);
@@ -2532,11 +2544,7 @@ impl Host {
             return Some(Navigation::Back);
         }
         if let Some(err) = self.failure {
-            rows.note(match err {
-                Fault::Source => t!("The plugin interface could not be verified. Refresh the plugin list."),
-                Fault::Renderer => t!("The isolated plugin view stopped. Reopen the plugin to try again."),
-                Fault::Loader(failure) => error_text(failure),
-            });
+            rows.note(host_error_text(err));
             if let Some(target) = self.recoverable_focus() {
                 let activated = super::reconnect_button(rows, qa_id(target));
                 return self.explicit_reconnect(activated);
@@ -2809,8 +2817,8 @@ mod tests {
             focused_review: None,
             session_sweep: None,
             failure: None,
-            renderer_recovery_focus_pending: false,
-            renderer_reconnect_sent: false,
+            recovery_focus_pending: false,
+            reconnect_sent: false,
             size: [400, 320],
             socket_warning: false,
             warning: false,
@@ -3780,6 +3788,40 @@ mod tests {
         assert!(matches!(host.update(&ctx), Some(Navigation::Focus("decky-host-reconnect"))));
         assert_eq!(host.recoverable_focus(), Some("decky-host-reconnect"));
         assert!(host.update(&ctx).is_none());
+        assert!(host.explicit_reconnect(false).is_none());
+        assert!(matches!(host.explicit_reconnect(true), Some(Navigation::Reconnect)));
+        assert!(host.explicit_reconnect(true).is_none());
+    }
+
+    #[test]
+    fn w53_decky_full_notice_queue_preserves_terminal_session_reason() {
+        use super::super::loader::Failure;
+        let ctx = egui::Context::default();
+        let (mut host, _test_notices, actions) = harness();
+        let (send, events, terminal) = host_notice_channel();
+        host.events = events;
+        host.pointer = Some(touch::Contact::new([10, 10], Rect::EVERYTHING));
+        let old_frames = host.frames.clone();
+        for _ in 0..HOST_NOTICE_CAPACITY {
+            assert!(send.try_send(Notice::Ask(Review::bridge(
+                9, Instant::now() + Duration::from_secs(5), false, "", false,
+            ))).is_ok());
+        }
+        assert!(matches!(send.try_send(Notice::Warning(false)), Err(mpsc::error::TrySendError::Full(_))));
+        let _ = terminal.send(Notice::Failure(Fault::Loader(Failure::Session)));
+        drop(send);
+
+        assert!(host.update(&ctx).is_none());
+        assert_eq!(host.failure, Some(Fault::Loader(Failure::Session)));
+        assert!(host.recoverable_focus().is_none() && host.explicit_reconnect(true).is_none());
+        assert!(host.reviews.is_empty() && host.pointer.is_none());
+        assert!(actions.is_closed() && actions.is_empty());
+        assert!(host.pending_notices.is_empty());
+        assert!(!Arc::ptr_eq(&host.frames, &old_frames));
+        let (mut replacement, _notices, _actions) = harness();
+        *old_frames.lock().unwrap() = Some(ColorImage::filled([2, 2], Color32::BLACK));
+        assert!(replacement.update(&ctx).is_none());
+        assert!(replacement.image.is_none() && replacement.failure.is_none());
     }
 
     #[test]
@@ -4375,11 +4417,14 @@ mod tests {
         h.startup_timeout = Duration::ZERO;
         *h.frames.lock().unwrap() = None;
 
-        assert!(h.update(&ctx).is_none());
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus(super::super::HOST_RECONNECT_FOCUS))));
         assert_eq!(h.failure, Some(Fault::Loader(super::super::loader::Failure::Timeout)));
         assert!(events.is_closed());
-        assert!(input.is_closed());
+        assert!(input.is_closed() && input.is_empty());
         assert!(!h.input(Press::A));
+        assert!(h.update(&ctx).is_none());
+        assert!(matches!(h.explicit_reconnect(true), Some(Navigation::Reconnect)));
+        assert!(h.explicit_reconnect(true).is_none());
 
         // Once a frame has been received, startup timeout never triggers spuriously.
         let (mut h2, events2, _input2) = harness();
