@@ -113,6 +113,13 @@ impl TrackClockView {
     }
 }
 
+// The standalone detail page observes state and timing from one actor lock.
+// Waiting is focus-only: it exposes neither actionable state nor old timing.
+pub(super) enum DetailReadback {
+    Ready(Snapshot, TrackClockView),
+    Awaiting(Transport),
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Grant {
     owner: u64,
@@ -180,6 +187,10 @@ struct Active {
     clock: Option<TrackClockView>,
     latest_generation:Option<u64>,
     latest_seen:Option<Instant>,
+    // Ending or positively replacing a player closes its readback generation
+    // before a successor has anything to report.
+    #[cfg(any(target_os = "linux", test))]
+    closed_generation: Option<u64>,
     pending: Option<PendingTransport>,
     // A manual skip rejected before any player replacement. Only a new
     // positive readback from that same generation can release its wait.
@@ -196,6 +207,8 @@ impl Active {
             token,
             view: None,
             clock:None,latest_generation:None,latest_seen:None,
+            #[cfg(any(target_os = "linux", test))]
+            closed_generation: None,
             pending: None,
             #[cfg(any(target_os = "linux", test))]
             rejected_skip: None,
@@ -220,8 +233,23 @@ impl Active {
         if !self.album_end_is_current(token, grant, now) {
             return false;
         }
+        if let Some(generation) = self.latest_generation {
+            self.close_readback(generation);
+        } else {
+            self.view = None;
+            self.clock = None;
+        }
+        true
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn close_readback(&mut self, generation: u64) -> bool {
+        if self.latest_generation != Some(generation) {
+            return false;
+        }
+        self.closed_generation = Some(generation);
         self.view = None;
-        self.clock=None;
+        self.clock = None;
         true
     }
 
@@ -252,8 +280,10 @@ impl Active {
         if !defer {
             // Close admission for the ended track under the same lock, before
             // advance rechecks the grant. No new command can enter the gap.
-            self.view = None;
-            self.clock=None;
+            if !self.close_readback(generation) {
+                self.view = None;
+                self.clock = None;
+            }
         }
         defer
     }
@@ -288,6 +318,27 @@ impl Active {
         let generation=self.published_view_at(now)?.generation;
         self.clock.as_ref().filter(|clock|clock.generation==generation&&now.fresh_since(clock.seen))
     }
+    fn detail_view(
+        &mut self,
+        app_id: u32,
+        contains: impl Fn(&TrackClockView) -> bool,
+        now: ClockStamp,
+    ) -> Option<DetailReadback> {
+        if self.grant.app_id != app_id {
+            return None;
+        }
+        let snapshot = self.published_view_at(now).cloned();
+        let clock = self.clock.as_ref().filter(|clock| now.fresh_since(clock.seen) && contains(clock))?;
+        if let Some(snapshot) = snapshot {
+            return (snapshot.generation == clock.generation)
+                .then(|| DetailReadback::Ready(snapshot, clock.clone()));
+        }
+        let pending = self.pending?;
+        (pending.generation == clock.generation
+            && matches!(pending.action, Transport::Pause | Transport::Resume | Transport::Seek(_)))
+            .then_some(DetailReadback::Awaiting(pending.action))
+    }
+
     fn admits_seek(&self,generation:u64,action:Transport,now:ClockStamp)->bool{
         match action{
             Transport::Seek(target)=>self.clock.as_ref().is_some_and(|clock|
@@ -357,7 +408,8 @@ impl Active {
         if self.token != token || &self.grant != grant
             || self.latest_seen.is_some_and(|old|seen<old)
             || view.as_ref().is_some_and(|v|v.app_id!=grant.app_id||v.generation==0
-                ||self.latest_generation.is_some_and(|old|v.generation<old)) {
+                ||self.latest_generation.is_some_and(|old|v.generation<old)
+                ||self.closed_generation.is_some_and(|old|v.generation<=old)) {
             return false;
         }
         if let Some((ticket, rejected_at)) = self.rejected_skip {
@@ -393,7 +445,11 @@ impl Active {
     fn worker_clock_readback(&mut self,token:u64,grant:&Grant,generation:u64,view:Option<Snapshot>,
         relative:&Path,values:Option<ClockValues>,seen:ClockStamp)->bool{
         if self.latest_generation.is_some_and(|old|generation<old)
-            ||view.as_ref().is_some_and(|v|v.generation!=generation){return false;}
+            || self.closed_generation.is_some_and(|old| generation <= old)
+            || view.as_ref().is_some_and(|v| v.generation != generation)
+        {
+            return false;
+        }
         if !self.worker_readback(token,grant,view,seen.mono){return false;}
         if self.rejected_skip.is_none(){self.latest_generation=Some(generation);}
         if self.view.as_ref().is_some_and(|(v,at)|v.generation==generation&&*at==seen.mono)
@@ -532,11 +588,19 @@ pub(crate) fn snapshot(app: &SteamApp) -> Option<Snapshot> {
     v.as_mut()?.published_view_at(ClockStamp::now()).cloned()
 }
 
-pub(crate) fn track_clock(app:&SteamApp)->Option<TrackClockView>{
-    let s=SERVICE.get()?.as_ref()?;
-    let mut active=s.state.lock().ok()?;
-    retain_grant(&mut active,|old|grant(app,old.app_id,&old.root));
-    active.as_mut()?.clock_view(ClockStamp::now()).cloned()
+pub(super) fn detail_readback(
+    app: &SteamApp,
+    app_id: u32,
+    album: &local::soundtrack::SoundtrackAlbum,
+) -> Option<DetailReadback> {
+    let s = SERVICE.get()?.as_ref()?;
+    let mut active = s.state.lock().ok()?;
+    retain_grant(&mut active, |old| grant(app, old.app_id, &old.root));
+    active.as_mut()?.detail_view(
+        app_id,
+        |clock| album.tracks.iter().any(|track| clock.matches_track(&album.root_dir, &track.path)),
+        ClockStamp::now(),
+    )
 }
 
 // An actual surface press captures only an existing current session. The
@@ -802,6 +866,78 @@ mod tests {
         let invalid=active.clock_view(clock(250,120_150)).unwrap();
         assert_eq!(invalid.position_ms,None);
         assert!(!invalid.seekable);
+    }
+
+    #[test]
+    fn m24l_late_synthetic_clock_stays_hidden_across_pause_eof_and_manual_handoff() {
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None),
+        };
+        let mut active = Active::new(grant.clone(), 5);
+        let start = active.grant_seen_at;
+        let stamp = |ms| ClockStamp::from(start + Duration::from_millis(ms));
+        let a = Path::new("disc-a/same.silent");
+        let b = Path::new("disc-b/same.silent");
+        let snapshot = |generation, paused| Snapshot {
+            app_id: 4, title: "Same title".into(), paused,
+            can_next: true, can_previous: true, generation,
+        };
+        let sample = |state: &mut Active, generation, path: &Path, paused, ms, at| {
+            state.worker_clock_readback(5, &grant, generation, Some(snapshot(generation, paused)),
+                path, Some(ClockValues::new(Some(ms), Some(60_000), true)), stamp(at))
+        };
+        let admit = |state: &mut Active, generation, action, at| {
+            state.pending = Some(PendingTransport {
+                generation, action, queued_at: stamp(at).mono, started_at: None,
+            });
+            state.begin_pending_at(generation, action, stamp(at))
+        };
+
+        assert!(sample(&mut active, 6, a, false, 22_000, 1));
+        assert!(admit(&mut active, 6, Transport::Pause, 2));
+        let in_album = |clock: &TrackClockView| [a, b].iter().any(|path|
+            clock.matches_track(&grant.root, &grant.root.join(path)));
+        assert!(active.clock_view(stamp(2)).is_none()); // Queue is not pause proof.
+        assert!(matches!(active.detail_view(4, in_album, stamp(2)),
+            Some(DetailReadback::Awaiting(Transport::Pause))));
+        assert!(active.detail_view(4, |_| false, stamp(2)).is_none()); // Empty/other album.
+        assert!(sample(&mut active, 6, a, true, 22_000, 3));
+        assert!(active.published_view_at(stamp(90)).unwrap().paused);
+        assert_eq!(active.clock_view(stamp(90)).unwrap().position_ms, Some(22_000));
+        assert!(matches!(active.detail_view(4, in_album, stamp(90)),
+            Some(DetailReadback::Ready(snapshot, clock))
+                if snapshot.paused && clock.position_ms == Some(22_000)));
+        assert!(active.detail_view(99, in_album, stamp(90)).is_none());
+        assert!(active.detail_view(4, |_| false, stamp(90)).is_none());
+        // Returning to the same album can only read the current confirmed pair.
+        assert!(matches!(active.detail_view(4, in_album, stamp(91)),
+            Some(DetailReadback::Ready(snapshot, clock))
+                if snapshot.paused && snapshot.generation == clock.generation));
+        assert!(admit(&mut active, 6, Transport::Resume, 91));
+        assert!(sample(&mut active, 6, a, false, 59_990, 92));
+
+        assert_eq!(PlaybackIntent::Album.after_eof(0, 2), Some(1));
+        assert!(!active.defer_album_end_for_skip(5, &grant, 6, stamp(93).mono));
+        assert!(active.claim_album_end(5, &grant, stamp(94).mono));
+        assert!(!sample(&mut active, 6, a, false, 59_999, 95));
+        assert!(active.published_view_at(stamp(95)).is_none());
+        assert!(active.clock_view(stamp(95)).is_none()); // Successor not observed yet.
+        assert!(sample(&mut active, 7, b, false, 18, 96));
+        assert!(!sample(&mut active, 6, a, false, 60_000, 97));
+        let current = active.clock_view(stamp(97)).unwrap();
+        assert!(current.matches_track(&grant.root, &grant.root.join(b)));
+        assert_eq!(current.position_ms, Some(18));
+
+        assert!(admit(&mut active, 7, Transport::Previous, 98));
+        assert!(active.close_readback(7)); // Simulate positive fake-player retirement.
+        assert!(!active.worker_clock_readback(5, &grant, 7, None, b, None, stamp(99)));
+        assert!(!sample(&mut active, 7, b, false, 19, 100));
+        assert!(sample(&mut active, 8, a, false, 0, 101));
+        let current = active.clock_view(stamp(102)).unwrap();
+        assert!(current.matches_track(&grant.root, &grant.root.join(a)));
+        assert_eq!(current.position_ms, Some(0)); // Same path as before, new generation.
+        assert_eq!(PlaybackIntent::Album.after_eof(1, 2), None); // No implicit wrap.
     }
 
     #[test]
