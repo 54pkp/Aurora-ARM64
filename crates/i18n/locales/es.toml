@@ -1793,6 +1793,8 @@
 "Use" = "Usar"
 "That isn't a trade URL. Find yours on Steam under Inventory › Trade Offers › Who can send me Trade Offers." = "Eso no es un enlace de intercambio. El tuyo está en Steam, en Inventario › Ofertas de intercambio › ¿Quién puede enviarme ofertas de intercambio?"
 "Loading items…" = "Cargando objetos…"
+"The linked item is not in this inventory." = "El objeto del enlace no está en este inventario."
+"The loaded inventory does not yet confirm the linked item." = "Los datos de inventario cargados aún no permiten confirmar el objeto del enlace."
 "This inventory is private." = "Este inventario es privado."
 "No tradable items in this game." = "No hay objetos intercambiables en este juego."
 "Non-Steam games from Steam" = "Juegos ajenos a Steam desde Steam"

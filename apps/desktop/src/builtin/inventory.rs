@@ -311,8 +311,42 @@ fn linked_inventory_item(
     inv.items.iter().find(|i| i.asset_id == asset && i.context_id == cx)
 }
 
-fn has_inventory_rows(inv: &model::Inventory, cx: u64) -> bool {
-    inv.items.iter().any(|i| i.asset_id != 0 && i.context_id == cx)
+fn in_inventory_context(item: &InventoryItem, cx: u64) -> bool {
+    item.asset_id != 0 && item.context_id == cx
+}
+
+// First matching row wins before search, tag filters or grouping. Two assets
+// with the same name still count separately; a repeated page never counts twice.
+fn exact_inventory_rows(inv: &model::Inventory, cx: u64) -> Vec<&InventoryItem> {
+    let mut assets = HashSet::new();
+    inv.items.iter().filter(|i| in_inventory_context(i, cx) && assets.insert(i.asset_id)).collect()
+}
+
+fn linked_item_missing_message(inv: &model::Inventory, cx: u64, rows: &[&InventoryItem]) -> &'static str {
+    // A failed load, missing rows or mismatched context cannot prove absence.
+    if inv.error.is_none() && rows.len() == inv.total as usize
+        && inv.items.iter().all(|i| in_inventory_context(i, cx))
+    {
+        t!("The linked item is not in this inventory.")
+    } else {
+        t!("The loaded inventory does not yet confirm the linked item.")
+    }
+}
+
+type TagCounts<'a> = BTreeMap<&'a str, BTreeMap<&'a str, (usize, Option<&'a str>)>>;
+
+fn tag_counts<'a>(rows: &[&'a InventoryItem]) -> TagCounts<'a> {
+    let mut cats = TagCounts::new();
+    for &item in rows {
+        let mut seen = HashSet::new();
+        for (c, v, color) in &item.tags {
+            let (c, v) = (c.as_str(), v.as_str());
+            if !c.is_empty() && !v.is_empty() && seen.insert((c, v)) {
+                cats.entry(c).or_default().entry(v).or_insert((0, color.as_deref())).0 += 1;
+            }
+        }
+    }
+    cats
 }
 
 /// Similar class IDs are not evidence of equal per-asset trade or market holds.
@@ -440,9 +474,10 @@ impl Extension for Inventory {
         let listed = ctx.state.inventory_apps.get(&owner);
         let fallback = !matches!(listed, Some(Ok(_)));
         let tabs = inventory_tabs(ctx.state, owner);
-        // Await the directory before speculative probing; already-loaded sections
-        // remain usable immediately, even while the directory itself is pending.
-        if listed.is_none() && !tabs.iter().any(|(a, c, _, _)| {
+        let exact_category = self.want_asset.is_some() && self.app.is_some();
+        // Explicit asset routes already know the category. Only speculative
+        // probing has to await the directory.
+        if !exact_category && listed.is_none() && !tabs.iter().any(|(a, c, _, _)| {
             scoped_inventory(ctx.state, owner, *a, *c).is_some_and(|i| i.error.is_none() && !i.items.is_empty())
         }) {
             self.select_item(None);
@@ -491,7 +526,7 @@ impl Extension for Inventory {
                 self.app = Some((753, 6));
             }
         }
-        if tabs.is_empty() && !fallback {
+        if tabs.is_empty() && !fallback && !exact_category {
             self.select_item(None);
             egui::Frame::new().inner_margin(Margin::symmetric(28, 22)).show(ui, |ui| {
                 self.header(ui, &t, ctx, owner, mine, &tabs);
@@ -573,6 +608,9 @@ impl Extension for Inventory {
 
             let Some(inv) = scoped_inventory(ctx.state, owner, app, cx).cloned() else {
                 self.select_item(None);
+                if self.want_asset.is_some() {
+                    ui.label(w::text(t!("Loading items…"), 13.5, t.text_faint));
+                }
                 skeleton_grid(ui, &t);
                 return;
             };
@@ -596,9 +634,12 @@ impl Extension for Inventory {
                 }
                 return;
             }
-            if !has_inventory_rows(&inv, cx) {
+            let rows = exact_inventory_rows(&inv, cx);
+            if rows.is_empty() {
                 self.select_item(None);
-                if inv.total == 0 && inv.items.is_empty() {
+                if self.want_asset.is_some() {
+                    ui.label(w::text(linked_item_missing_message(&inv, cx, &rows), 13.5, t.text_faint).strong());
+                } else if inv.total == 0 && inv.items.is_empty() {
                     w::empty(ui, &t, icons::BACKPACK, t!("No items here"), t!("Items from this game will show up here."));
                 } else {
                     // A positive count or out-of-scope rows do not prove an
@@ -630,7 +671,7 @@ impl Extension for Inventory {
                 egui::Popup::from_toggle_button_response(&r)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .width(520.0)
-                    .show(|ui| self.tag_filters(ui, &t, &inv.items));
+                    .show(|ui| self.tag_filters(ui, &t, &rows));
                 if w::chip(ui, &t, &format!("{}  {}", icons::COINS, t!("Show prices")), self.show_prices).on_hover_text(t!("Look up each item's market price (a few per second, so Steam doesn't block it)")).clicked() {
                     self.show_prices = !self.show_prices;
                 }
@@ -647,7 +688,7 @@ impl Extension for Inventory {
             let state = ctx.state;
             let prices = &state.market_prices;
             let price_of = |i: &InventoryItem| inventory_price(state, app, i, currency);
-            let items = self.visible_tiles(&inv, cx, &price_of);
+            let items = self.visible_tiles_from_rows(&rows, &price_of);
             let linked = self.want_asset.and_then(|id| linked_inventory_item(&inv, owner, app, cx, id));
             if self.want_asset.is_some() {
                 self.select_item(linked.map(|i| i.asset_id));
@@ -740,6 +781,8 @@ impl Extension for Inventory {
                         let item = item.clone();
                         egui::ScrollArea::vertical().id_salt(("inv-detail", ctx.state.steam_id, owner, app, cx, item.asset_id))
                             .auto_shrink([false, false]).show(ui, |ui| self.detail(ui, &t, ctx, &item, count, app, mine));
+                    } else if self.want_asset.is_some() {
+                        ui.label(w::text(linked_item_missing_message(&inv, cx, &rows), 13.5, t.text_faint).strong());
                     }
                 });
             });
@@ -838,8 +881,8 @@ impl Inventory {
             && self.view == View::Items && self.app.unwrap_or((753, 6)) == (app, cx)
     }
 
-    fn item_visible(&self, i: &InventoryItem, cx: u64, q: &str) -> bool {
-        i.asset_id != 0 && i.context_id == cx && (!self.tradable_only || i.tradable)
+    fn item_visible(&self, i: &InventoryItem, q: &str) -> bool {
+        (!self.tradable_only || i.tradable)
             && (!self.marketable_only || i.marketable)
             && (q.is_empty() || i.name.to_lowercase().contains(q) || i.kind.to_lowercase().contains(q))
             && self.tags.iter().all(|(cat, vals)| vals.is_empty() ||
@@ -849,17 +892,18 @@ impl Inventory {
     /// This exact tile list drives both the embedded grid and its controller strip.
     fn visible_tiles<'a>(&self, inv: &'a model::Inventory, cx: u64,
         price_of: impl Fn(&InventoryItem) -> Option<u64>) -> Vec<(&'a InventoryItem, u64)> {
+        if inv.error.is_some() {
+            return Vec::new();
+        }
+        self.visible_tiles_from_rows(&exact_inventory_rows(inv, cx), price_of)
+    }
+
+    fn visible_tiles_from_rows<'a>(&self, rows: &[&'a InventoryItem],
+        price_of: impl Fn(&InventoryItem) -> Option<u64>) -> Vec<(&'a InventoryItem, u64)> {
         let q = self.search.trim().to_lowercase();
-        // Keep the first row for each exact asset, before any viewer filter.
-        // A repeated page must not double the amount or replace a hidden row;
-        // identical names for two different asset IDs remain distinct here.
-        let mut assets = HashSet::new();
-        let filtered: Vec<_> = inv.items.iter().filter(|i| {
-            i.context_id == cx && i.asset_id != 0 && assets.insert(i.asset_id)
-                && self.item_visible(i, cx, &q)
-        }).collect();
+        let filtered: Vec<_> = rows.iter().copied().filter(|i| self.item_visible(i, &q)).collect();
         // Optionally stack identical items (preserving market identity, tradability, and marketability) into one tile with a count.
-        let linked_visible = self.want_asset.is_some_and(|asset| filtered.iter().any(|i| i.asset_id == asset));
+        let linked = self.want_asset.and_then(|asset| filtered.iter().copied().find(|i| i.asset_id == asset));
         let mut items: Vec<(&InventoryItem, u64)> = Vec::new();
         if self.group {
             let mut index: std::collections::HashMap<StackKey<'_>, usize> = Default::default();
@@ -882,10 +926,9 @@ impl Inventory {
             Sort::Kind => items.sort_by(|a, b| a.0.kind.cmp(&b.0.kind).then_with(|| a.0.name.cmp(&b.0.name))),
             Sort::Price => items.sort_by_key(|(i, n)| std::cmp::Reverse(price_of(i).map(|p| p.saturating_mul(*n)))),
         }
-        let linked = self.want_asset.and_then(|id| linked_inventory_item(inv, inv.steam_id, inv.app_id, cx, id));
         // Grouping may show a sibling with the same name/class. Point
         // the stack at the exact requested asset, never its lookalike.
-        if self.group && linked_visible && let Some(exact) = linked
+        if self.group && let Some(exact) = linked
             && let Some((representative, _)) = items.iter_mut().find(|(i, _)| stack_key(i) == stack_key(exact))
         {
             *representative = exact;
@@ -1280,17 +1323,8 @@ impl Inventory {
 
     /// Filters built from the tags this game puts on its items (hero, rarity,
     /// exterior, card set, ...), so every game gets its own.
-    fn tag_filters(&mut self, ui: &mut Ui, t: &Theme, items: &[InventoryItem]) {
-        let mut cats: BTreeMap<&str, BTreeMap<&str, (usize, Option<&str>)>> = BTreeMap::new();
-        for i in items {
-            for (c, v, color) in &i.tags {
-                if c.is_empty() || v.is_empty() {
-                    continue;
-                }
-                let e = cats.entry(c.as_str()).or_default().entry(v.as_str()).or_insert((0, color.as_deref()));
-                e.0 += 1;
-            }
-        }
+    fn tag_filters(&mut self, ui: &mut Ui, t: &Theme, rows: &[&InventoryItem]) {
+        let cats = tag_counts(rows);
         egui::Frame::new().inner_margin(Margin::same(6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1560,6 +1594,168 @@ mod inventory_write_tests {
     }
 
     #[test]
+    fn inventory_tag_counts_use_the_same_exact_rows_as_tiles() {
+        let tags = |values: &[&str]| values.iter().map(|&v| ("Rarity".into(), v.into(), None)).collect();
+        let mut first = sample_item(41);
+        first.tags = tags(&["Rare", "Rare"]);
+        let mut replay = first.clone();
+        replay.tags = tags(&["Replayed"]);
+        let mut sibling = sample_item(42);
+        sibling.tags = tags(&["Rare", "Common"]);
+        let mut other_context = sample_item(41);
+        other_context.context_id = 4;
+        other_context.tags = tags(&["Other context"]);
+        let mut zero = sample_item(0);
+        zero.tags = tags(&["Invalid"]);
+        let snapshot = model::Inventory { items: vec![other_context, first, replay, sibling, zero], ..Default::default() };
+        let rows = exact_inventory_rows(&snapshot, 2);
+        let page = Inventory { group: false, ..Default::default() };
+        let projected = page.visible_tiles_from_rows(&rows, |_| None);
+        assert_eq!(projected.iter().map(|(i, n)| (i.asset_id, *n)).collect::<Vec<_>>(), vec![(41, 2), (42, 2)]);
+        let cats = tag_counts(&rows);
+        assert_eq!(cats["Rarity"], BTreeMap::from([("Common", (1, None)), ("Rare", (2, None))]));
+    }
+
+    #[test]
+    fn inventory_exact_preview_reports_absent_without_replacing_asset() {
+        const KEY: (SteamId, AppId, u64) = (90, 730, 2);
+        let mut sibling = sample_item(41);
+        sibling.kind = "Sibling detail in fixture".into();
+        let mut exact = sample_item(42);
+        exact.kind = "Exact detail in fixture".into();
+        let mut wrong_item_context = exact.clone();
+        wrong_item_context.context_id = 4;
+
+        for (lang, absent, partial) in [
+            (i18n::Lang::English,
+                "The linked item is not in this inventory.",
+                "The loaded inventory does not yet confirm the linked item."),
+            (i18n::Lang::SimplifiedChinese,
+                "此库存中没有此链接对应的物品。",
+                "已加载的库存数据尚无法确认此链接对应的物品。"),
+        ] {
+            for zoom in [1.0, 1.25] {
+                crate::builtin::with_language(lang, || {
+                    let gui = egui::Context::default();
+                    gui.set_zoom_factor(zoom);
+                    ui::theme::install_fonts(&gui);
+                    let theme = Theme::default();
+                    theme.apply(&gui);
+                    let local = Default::default();
+                    let (tx, _unread_commands) = tokio::sync::mpsc::unbounded_channel();
+                    let client = client::Client::from_sender(tx);
+                    let mut registry = extensions::Registry::default();
+                    registry.register(Inventory::default());
+                    registry.navigate("inventory", Some("90/730/@2/42"));
+                    let mut state = client::State::default();
+                    state.steam_id = 91;
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 500.0));
+                    // The pinned baseline predates M28LM. Keep a real CPU texture
+                    // sink across frames; migrate this fixture to FrameTextures
+                    // once that shared test helper is available on the base.
+                    let mut textures = std::collections::HashMap::<egui::TextureId, egui::epaint::ColorImage>::new();
+                    let mut frame = |state: &client::State, registry: &mut extensions::Registry,
+                                     wanted: u64, selected: Option<u64>| {
+                        let mut out = gui.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                            let env = extensions::Env { state, local: &local, theme: &theme, zoom, client: &client, actions: &mut Vec::new() };
+                            assert!(registry.show_page("inventory", ui, env));
+                        });
+                        let mut delta = std::mem::take(&mut out.textures_delta);
+                        for (id, changes) in delta.set.drain() {
+                            for change in changes {
+                                let egui::epaint::ImageData::Color(image) = change.image;
+                                if let Some([x, y]) = change.pos {
+                                    let atlas = textures.get_mut(&id).expect("partial upload requires a texture");
+                                    let [w, h] = image.size;
+                                    assert!(x + w <= atlas.size[0] && y + h <= atlas.size[1]);
+                                    for row in 0..h {
+                                        let start = (y + row) * atlas.size[0] + x;
+                                        atlas.pixels[start..start + w].copy_from_slice(&image.pixels[row*w..(row + 1)*w]);
+                                    }
+                                } else {
+                                    textures.insert(id, (*image).clone());
+                                }
+                            }
+                        }
+
+                        let mut texts = Vec::new();
+                        let mut pending: Vec<_> = out.shapes.iter().map(|s| &s.shape).collect();
+                        while let Some(shape) = pending.pop() {
+                            match shape {
+                                egui::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+                                egui::Shape::Vec(shapes) => pending.extend(shapes),
+                                _ => {}
+                            }
+                        }
+                        let meshes = gui.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+                        let painted_atlas = meshes.iter().any(|m| matches!(&m.primitive, egui::epaint::Primitive::Mesh(mesh)
+                            if !mesh.indices.is_empty() && mesh.texture_id == egui::TextureId::Managed(0)
+                                && textures.get(&mesh.texture_id).is_some_and(|image| image.pixels.iter().any(|p| p.a() != 0))));
+                        for id in delta.free.drain() {
+                            textures.remove(&id);
+                        }
+                        assert_eq!(out.pixels_per_point, zoom);
+                        assert!(painted_atlas);
+                        let env = extensions::Env { state, local: &local, theme: &theme, zoom, client: &client, actions: &mut Vec::new() };
+                        assert_eq!(registry.with_ext::<Inventory, _>("inventory", env, |page, _|
+                            (page.want_asset, page.selected)), Some((Some(wanted), selected)));
+                        assert!(!texts.iter().any(|t| t == "Sibling detail in fixture"));
+                        texts
+                    };
+                    let has = |texts: Vec<String>, expected: &str| {
+                        assert!(texts.iter().any(|s| s == expected), "Missing {expected:?} at {lang:?}/{zoom}: {texts:?}");
+                    };
+                    has(frame(&state, &mut registry, 42, None), t!("Loading items…"));
+
+                    // An empty directory does not veto a fully scoped asset link.
+                    state.inventory_apps.insert(KEY.0, Ok(Vec::new()));
+                    for (steam_id, app_id, context_id) in [(92, 730, 2), (90, 440, 2), (90, 730, 4)] {
+                        state.inventories.insert(KEY, model::Inventory {
+                            steam_id, app_id, context_id, items: vec![exact.clone()], total: 1, error: None,
+                        });
+                        has(frame(&state, &mut registry, 42, None), t!("Loading items…"));
+                    }
+                    let snapshot = |total, items, error| model::Inventory {
+                        steam_id: KEY.0, app_id: KEY.1, context_id: KEY.2, total, items, error,
+                    };
+                    state.inventories.insert(KEY, snapshot(3, vec![sibling.clone(), sibling.clone(), wrong_item_context.clone()], None));
+                    let labels = frame(&state, &mut registry, 42, None);
+                    assert!(!labels.iter().any(|s| s == absent));
+                    has(labels, partial);
+
+                    state.inventories.insert(KEY, snapshot(1, vec![exact.clone()], Some("private".into())));
+                    let labels = frame(&state, &mut registry, 42, None);
+                    assert!(!labels.iter().any(|s| s == absent || s == partial));
+                    has(labels, t!("This inventory is private"));
+
+                    state.inventories.insert(KEY, snapshot(1, vec![exact.clone()], Some("Synthetic page fetch failure".into())));
+                    let labels = frame(&state, &mut registry, 42, None);
+                    assert!(!labels.iter().any(|s| s == absent || s == partial));
+                    has(labels, t!("Couldn't load this inventory"));
+
+                    state.inventories.insert(KEY, snapshot(3, vec![], None));
+                    has(frame(&state, &mut registry, 42, None), partial);
+                    state.inventories.insert(KEY, snapshot(0, vec![], None));
+                    has(frame(&state, &mut registry, 42, None), absent);
+
+                    state.inventories.insert(KEY, snapshot(1, vec![sibling.clone(), sibling.clone()], None));
+                    has(frame(&state, &mut registry, 42, None), absent);
+
+                    state.inventories.insert(KEY, snapshot(2, vec![sibling.clone(), exact.clone()], None));
+                    let labels = frame(&state, &mut registry, 42, Some(42));
+                    assert!(!labels.iter().any(|s| s == absent || s == partial));
+                    has(labels, "Exact detail in fixture");
+
+                    registry.navigate("inventory", Some("90/730/@2/43"));
+                    has(frame(&state, &mut registry, 43, None), absent);
+                    registry.navigate("inventory", Some("90/730/@2/42"));
+                    has(frame(&state, &mut registry, 42, Some(42)), "Exact detail in fixture");
+                });
+            }
+        }
+    }
+
+    #[test]
     fn tab_chip_transition_rejects_the_previous_items_pass() {
         let mut page = Inventory {
             active_account: 90, rendered_owner: 91, owner: Some(91), app: Some((730, 2)),
@@ -1679,10 +1875,10 @@ mod inventory_write_tests {
         let mut snapshot = model::Inventory {
             steam_id: 91, app_id: 730, context_id: 4, total: 8, ..Default::default()
         };
-        assert!(!has_inventory_rows(&snapshot, 4));
+        assert!(exact_inventory_rows(&snapshot, 4).is_empty());
         assert!(linked_inventory_item(&snapshot, 91, 730, 4, 42).is_none());
         snapshot.items.push(current);
-        assert!(has_inventory_rows(&snapshot, 4));
+        assert!(!exact_inventory_rows(&snapshot, 4).is_empty());
         assert_eq!(linked_inventory_item(&snapshot, 91, 730, 4, 42).unwrap().owner_notes[0],
             "restriction from current category");
         assert_eq!(inventory_location(Some("91/730/@4")), (Some(91), Some(730), Some(4), None));
