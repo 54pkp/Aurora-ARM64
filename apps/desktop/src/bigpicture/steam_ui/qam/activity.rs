@@ -18,7 +18,7 @@ use super::super::primitives;
 // only complete visible rows paint/resolve media, every valid slot navigates.
 pub(crate) const MAX_NOTIFICATIONS: usize = 512;
 
-/// Accept only the exact visible slot and ID from the current account snapshot.
+/// Accept only the exact original slot and ID from the current account snapshot.
 /// A refresh/reorder invalidates the old selection; do not search by ID.
 pub(crate) fn matching_notice<T>(
     actor_matches: bool,
@@ -27,7 +27,7 @@ pub(crate) fn matching_notice<T>(
     index: usize,
     id_of: impl Fn(&T) -> u64,
 ) -> Option<&T> {
-    if !actor_matches || id == 0 || index >= MAX_NOTIFICATIONS {
+    if !actor_matches || id == 0 {
         return None;
     }
     let item = current.get(index).filter(|item| id_of(item) == id)?;
@@ -204,10 +204,12 @@ fn order_notice_rows(
     items: &[NotificationRowItem],
     day_of: impl Fn(u64) -> Option<u64>,
 ) -> Vec<(Option<u64>, &NotificationRowItem)> {
-    let mut rows: Vec<_> = items.iter().take(MAX_NOTIFICATIONS)
+    let mut rows: Vec<_> = items.iter()
         .map(|row| (day_of(row.time), row)).collect();
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.time.cmp(&a.1.time))
+    rows.sort_by(|a, b| b.1.time.cmp(&a.1.time)
+        .then_with(|| b.0.cmp(&a.0))
         .then_with(|| a.1.index.cmp(&b.1.index)));
+    rows.truncate(MAX_NOTIFICATIONS);
     rows
 }
 
@@ -220,7 +222,7 @@ fn selectable_notice_slots(items: &[NotificationRowItem]) -> std::collections::H
     for item in items {
         if !seen.insert(item.id) { duplicates.insert(item.id); }
     }
-    items.iter().take(MAX_NOTIFICATIONS).enumerate()
+    items.iter().enumerate()
         .filter(|(slot, item)| item.index == *slot && item.id != 0 && !duplicates.contains(&item.id))
         .map(|(slot, _)| slot).collect()
 }
@@ -1832,8 +1834,10 @@ mod tests {
         assert_eq!(matching_notice(true, &model.items, tail_id, original_tail, |n| n.id).map(|n| n.id), Some(tail_id));
         assert!(matching_notice(false, &model.items, tail_id, original_tail, |n| n.id).is_none());
         assert!(matching_notice(true, &model.items, tail_id, original_tail - 1, |n| n.id).is_none());
+        assert_eq!(matching_notice(true, &model.items, model.items[MAX_NOTIFICATIONS].id,
+            MAX_NOTIFICATIONS, |n| n.id).map(|n| n.id), Some(model.items[MAX_NOTIFICATIONS].id));
         assert!(matching_notice(true, &model.items, model.items[MAX_NOTIFICATIONS].id,
-            MAX_NOTIFICATIONS, |n| n.id).is_none());
+            model.items.len(), |n| n.id).is_none());
         model.items[MAX_NOTIFICATIONS].id = tail_id;
         model.items[42].id = 0;
         model.items[44].index = 43;
@@ -3570,5 +3574,158 @@ mod tests {
         );
         assert_eq!(avatars.get(), 5);
         assert_eq!(model.friends[0].unread, 2);
+    }
+
+    #[test]
+    fn m27l_qam_notice_timeline_sorts_before_truncating_and_preserves_identity() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let midnight = 1_767_225_600u64; // 2026-01-01 00:00:00 UTC
+        let day_utc = |time: u64| (time != 0).then_some(time / 86400 * 86400);
+
+        // 1. Over-limit multi-page snapshot: a late-arriving unread item beyond
+        //    MAX_NOTIFICATIONS must sort to the top instead of being dropped.
+        let mut model = w52_long_notice_fixture(MAX_NOTIFICATIONS + 4);
+        for (slot, item) in model.items.iter_mut().enumerate() {
+            item.index = slot;
+            item.time = midnight - 10 - slot as u64;
+            item.read = true;
+        }
+        let late_slot = MAX_NOTIFICATIONS + 2;
+        let late_id = 9_900_001;
+        model.items[late_slot].id = late_id;
+        model.items[late_slot].time = midnight + 5;
+        model.items[late_slot].read = false;
+        let oldest_id = model.items[MAX_NOTIFICATIONS + 3].id;
+
+        let ordered = order_notice_rows(&model.items, day_utc);
+        assert_eq!(ordered.len(), MAX_NOTIFICATIONS);
+        assert_eq!((ordered[0].0, ordered[0].1.id, ordered[0].1.index), (Some(midnight), late_id, late_slot));
+        assert!(ordered.iter().all(|(_, row)| row.id != oldest_id));
+        let slots = selectable_notice_slots(&model.items);
+        assert!(slots.contains(&late_slot));
+        assert_eq!(
+            matching_notice(true, &model.items, late_id, late_slot, |n| n.id).map(|n| n.id),
+            Some(late_id),
+        );
+
+        // 2. Unknown timezone (all None, or partial None on the newest item):
+        //    the newest unread row still stays first and is not displaced.
+        let ordered_unknown_all = order_notice_rows(&model.items, |_| None);
+        assert_eq!(ordered_unknown_all.len(), MAX_NOTIFICATIONS);
+        assert_eq!((ordered_unknown_all[0].0, ordered_unknown_all[0].1.id, ordered_unknown_all[0].1.index),
+            (None, late_id, late_slot));
+        let ordered_partial_tz = order_notice_rows(&model.items, |t| (t < midnight).then_some(t / 86400 * 86400));
+        assert_eq!(ordered_partial_tz.len(), MAX_NOTIFICATIONS);
+        assert_eq!((ordered_partial_tz[0].0, ordered_partial_tz[0].1.id, ordered_partial_tz[0].1.index),
+            (None, late_id, late_slot));
+
+        // 3. Same-second cross-day reorder: focus stays on the same logical
+        //    notification identity across day-group and slot changes, and a
+        //    held confirm/pointer edge cannot activate or mark a newcomer read.
+        let mut same_sec = w52_long_notice_fixture(3);
+        same_sec.items[0].id = 501;
+        same_sec.items[0].time = midnight;
+        same_sec.items[0].read = false;
+        same_sec.items[1].id = 502;
+        same_sec.items[1].time = midnight;
+        same_sec.items[1].read = false;
+        same_sec.items[2].id = 503;
+        same_sec.items[2].time = midnight - 1;
+        same_sec.items[2].read = true;
+        let day_prev = |time: u64| (time != 0).then_some(midnight - 86400);
+        let roster_before = NoticeRoster::from_model(&same_sec, &order_notice_rows(&same_sec.items, day_prev));
+        // Same-second newcomer arrives at index 0 while day boundary flips to `midnight`.
+        let mut arrived = same_sec.items[0].clone();
+        arrived.id = 500;
+        arrived.time = midnight;
+        arrived.read = false;
+        same_sec.items.insert(0, arrived);
+        for (slot, item) in same_sec.items.iter_mut().enumerate() { item.index = slot; }
+        same_sec.refresh += 1;
+        let roster_after = NoticeRoster::from_model(&same_sec, &order_notice_rows(&same_sec.items, day_utc));
+        assert_eq!(roster_after.resolve_focus(&roster_before, notice_id(501, 0)), Some(notice_id(501, 1)));
+        assert_eq!(roster_after.resolve_focus(&roster_before, notice_id(502, 1)), Some(notice_id(502, 2)));
+
+        // End-to-end draw_notifications check: late unread arrival at slot >= MAX_NOTIFICATIONS
+        // must retire an in-flight press/confirm, keep focus on the tracked row by identity,
+        // and never mis-mark or open the newly arrived unread notification.
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let pane = Rect::from_min_max(pos2(620.0, 80.0), pos2(1180.0, 740.0));
+        let span = Rangef::new(642.0, 1158.0);
+        let mut live = w52_long_notice_fixture(MAX_NOTIFICATIONS + 1);
+        for (slot, item) in live.items.iter_mut().enumerate() {
+            item.index = slot;
+            item.time = midnight - 5 - slot as u64;
+            item.read = false;
+        }
+        let tracked_id = live.items[0].id;
+        let mut focus = Focus::default();
+        focus.current = Some(notice_id(tracked_id, 0));
+        let frame = |focus: &mut Focus, model: &NotificationsModel, pressed, events, time| {
+            let mut result = None;
+            let mut pictures = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() },
+                |ui| {
+                    if result.is_some() { return; }
+                    focus.begin(ui, None, pressed);
+                    let action = draw_notifications(ui, focus, pane, span, pane.top(), 1.0, true,
+                        Place::Page, model, false, |_, id, index, rect| pictures.push((id, index, rect))).1;
+                    result = Some((action, focus.focused().map(|(rect, _)| rect)));
+                },
+            );
+            out.textures_delta.clear();
+            let (action, focused_rect) = result.unwrap();
+            (action, focused_rect, pictures)
+        };
+        let (act0, rect0, pics0) = frame(&mut focus, &live, false, vec![], 1.0);
+        assert_eq!(act0, None);
+        let tracked_pos = rect0.expect("tracked top row visible").center();
+        assert!(pics0.iter().any(|(id, slot, _)| (*id, *slot) == (tracked_id, 0)));
+        let click = |pressed| vec![Event::PointerButton {
+            pos: tracked_pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        }];
+        assert_eq!(frame(&mut focus, &live, false, vec![Event::PointerMoved(tracked_pos)], 1.1).0, None);
+        assert_eq!(frame(&mut focus, &live, false, click(true), 1.2).0, None);
+
+        // Late-arriving newest unread lands past MAX_NOTIFICATIONS at tail, sorting to top.
+        let mut newcomer = live.items[0].clone();
+        newcomer.id = 9_900_099;
+        newcomer.index = live.items.len();
+        newcomer.time = midnight + 60;
+        newcomer.read = false;
+        let newcomer_slot = newcomer.index;
+        live.items.push(newcomer);
+        live.unread += 1;
+        live.refresh += 1;
+        let (act_reorder, _, pics_reorder) = frame(&mut focus, &live, true, click(false), 1.3);
+        assert_eq!(act_reorder, None, "reorder/arrival must retire press and never open or mark newcomer read");
+        assert!(!read_after_open(act_reorder.is_some(), true, false));
+        assert_eq!(focus.current, Some(notice_id(tracked_id, 0)), "focus stays on tracked identity");
+        assert!(pics_reorder.iter().any(|(id, slot, _)| (*id, *slot) == (9_900_099, newcomer_slot)));
+
+        // Deliberate focus and confirm on the promoted tail item opens its exact original slot.
+        focus.current = Some(notice_id(9_900_099, newcomer_slot));
+        assert_eq!(frame(&mut focus, &live, false, vec![], 1.4).0, None);
+        assert_eq!(
+            frame(&mut focus, &live, true, vec![], 1.5).0,
+            Some(ActivityAction::OpenNotification { id: 9_900_099, index: newcomer_slot }),
+        );
+
+        // 4. Duplicate ID across the MAX_NOTIFICATIONS boundary disables both slots
+        //    and prevents media painting, opening, or focus retention.
+        live.items[10].id = 9_900_099;
+        live.refresh += 1;
+        assert!(matching_notice(true, &live.items, 9_900_099, newcomer_slot, |n| n.id).is_none());
+        assert!(matching_notice(true, &live.items, 9_900_099, 10, |n| n.id).is_none());
+        let dup_slots = selectable_notice_slots(&live.items);
+        assert!(!dup_slots.contains(&newcomer_slot) && !dup_slots.contains(&10));
+        let (act_dup, _, pics_dup) = frame(&mut focus, &live, true, vec![], 1.6);
+        assert_eq!(act_dup, None);
+        assert_eq!(focus.current, Some(qa_id("notification-preferences")));
+        assert!(!pics_dup.iter().any(|(id, _, _)| *id == 9_900_099));
     }
 }
