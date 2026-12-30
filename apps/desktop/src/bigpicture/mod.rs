@@ -7272,6 +7272,11 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 app.recording_ui.clear_seal();
                 manager.clear_sealed_replay();
             }
+            if app.recording_ui.target(launch) != Some(scope) {
+                // Retire published UI from a replaced output *before* any
+                // host paints this observed frame. Do not revoke a real asset.
+                app.toasts.retain(|toast| toast.replay_source_matches(Some(scope)));
+            }
             app.recording_ui.observe(scope);
         }
         if covered && !hard {
@@ -8103,9 +8108,26 @@ fn recording_controls_snapshot(
     }
 }
 
-pub(crate) fn recording_game_status(app: &SteamApp) -> (bool, u64) {
-    let snapshot = recording_controls(app, RecordingSurface::QuickAccess);
-    (matches!(snapshot.state, Some(RecordingState::Recording { .. })), snapshot.elapsed)
+pub(crate) fn recording_game_hud(app: &SteamApp, presentation: &BigPicture, game: Option<u32>) -> Option<crate::overlay::RecordingHud> {
+    let launch = recording_identity(app)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if recording_private_cover(app, presentation) { return None; }
+    if game != Some(launch.1) || app.demo || app.exiting || presentation.recording_drawer_blocked()
+        || app.recording_private_surface()
+        || !app.recording_ui.matches_session(launch.0, app.state.launch_epoch, Some(launch))
+    {
+        return None;
+    }
+    let expected = app.recording_ui.target(Some(launch))?;
+    let manager = RecordingManager::try_global()?.try_lock().ok()?;
+    let live = manager.running_scope();
+    if live.is_some() {
+        return crate::overlay::RecordingHud::for_source(Some(expected), live.as_ref(),
+            system::recording::now_unix_secs(), |scope| manager.scope_capability_readback(scope));
+    }
+    crate::overlay::RecordingHud::from_seal(expected,
+        app.recording_ui.sealed_for_save(Some(launch), Instant::now()), manager.covered_replay_scope(),
+        |scope| manager.covered_replay_offer_ms(scope))
 }
 
 pub(crate) fn request_recording_control(app: &mut SteamApp, surface: RecordingSurface,
