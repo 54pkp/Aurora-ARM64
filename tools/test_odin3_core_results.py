@@ -57,6 +57,83 @@ class Results(unittest.TestCase):
                 self.assertIn(name, self.check(suite, fixture(others + [name + "_other"]), 1))
                 self.assertIn(name, self.check(suite, fixture(others, [name]), 1))
 
+    def test_w52_checked_new_synthetic_selectors_remain_in_existing_lanes(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/linux-arm64.yml").read_text(encoding="utf-8")
+        flat = re.sub('\\\\\\n[ \\t]*', " ", workflow)
+        core = re.search('(?m)^[ \\t]+core_filters=\\(([^)\\n]+)\\)[ \\t]*$', flat)
+        desktop = re.search('(?m)^[ \\t]+checked aurora -p aurora --bin aurora -- ([^\\n]+)$', flat)
+        self.assertIsNotNone(core)
+        self.assertIsNotNone(desktop)
+        self.assertIn('for pkg in local client depot; do', workflow)
+        self.assertIn('checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"', workflow)
+        self.assertEqual(len(re.findall('(?m)^\\s+checked aurora -p aurora --bin aurora -- ', workflow)), 1)
+        filters = {"core": core[1].split(), "aurora": desktop[1].split()}
+        # Exact new fixture names, not an open-ended w52_ prefix.
+        expected = {
+            "core": (
+                "w52_qam_group_routes_are_typed_and_fixed_and_response_is_exact",
+                "w52_qam_group_real_row_ids_not_titles_and_verified_next",
+                "w52_qam_group_empty_login_blocked_and_wrong_board_are_distinct",
+                "w52_qam_group_overlay_actual_href_exactly_matches_positive_id",
+                "w52_qam_group_thread_requires_board_op_reply_and_page_bound",
+                "w52_qam_group_chrome_json_is_inert_and_bound_to_comment_container",
+                "w52_qam_group_forged_structures_controls_and_limits_fail_closed",
+                "w52_touch_sources_sparse_legacy_and_exact_scoped_readback",
+                "w52_stick_ring_wire_slots_preserve_old_sparse_bindings_and_scoped_commands",
+                "w52_fallback_quicktest_exact_roster_current_hold_release_and_expiry",
+                "w52_fallback_quicktest_missing_ambiguous_disconnect_and_reopen_revoke",
+                "w52_touch_sources_probe_count_click_slots_and_failed_sample",
+                "w52_touch_sources_independent_release_failure_generation_and_program_slots",
+                "w52_touch_sources_explicit_dual_modes_continuous_gain_manual_priority_and_lift",
+                "w52_stick_ring_live_route_menu_gap_collision_and_receipt_gate",
+                "w52_stick_ring_eight_directions_and_radial_hysteresis",
+                "w52_stick_ring_dual_menu_retirement_requires_real_neutral",
+                "w52_friend_groups_full_and_roster_arrive_in_either_order",
+                "w52_friend_groups_unknown_empty_invalid_and_incremental_are_distinct",
+                "w52_friend_groups_readd_never_revives_old_relation_including_pre_roster",
+                "w52_friend_groups_old_scope_and_old_turn_cannot_restore_after_retirement",
+                "w52_group_read_exact_wire_minimal_projection_never_defaults",
+                "w52_group_read_envelope_and_parental_hints_are_only_revocation",
+                "w52_group_read_explicit_one_shot_same_visit_url_and_local_gates",
+                "w52_group_read_clock_reconnect_and_revoked_receipts_fail_closed",
+                "w52_store_os_manual_resume_preserves_deadline_budget_projection_and_one_use",
+                "w52_store_os_manual_resume_denials_expiry_and_exhausted_budget_are_terminal",
+                "w52_store_os_resume_offer_is_current_and_consumed_once",
+                "w52_profile_avatar_motion_witness_retires_on_same_account_and_transport_loss",
+                "w52_media_lost_settles_pending_device_tickets_before_back_and_late_receipts",
+                "w52_ready_manifest_exact_copy_uncached_same_shape_and_unknowns",
+            ),
+            "aurora": (
+                "w52_friend_avatar_motion_save_readback_keeps_previous_on_failure",
+                "w52_friend_avatar_motion_exact_eframe_storage_readback",
+                "w52_chat_restore_pref_is_opt_in_typed_bounded_and_only_clears_owner",
+                "w52_chat_restore_request_is_inert_until_fresh_roster_and_explicit_close",
+                "w52_chat_restore_friend_removal_between_roster_receipts_retires_local_bookmark",
+                "w52_chat_restore_relogin_raw_group_merge_and_permission_loss_do_not_revive",
+                "w52_manual_clip_key_alternate_review_return_holds_original_expiry_and_default_unchanged",
+                "w52_ready_read_cache_warms_unchanged_scan_and_expires_exactly",
+                "w52_ready_old_scan_or_owner_receipt_never_publishes_or_starts_second_flight",
+                "w52_ready_copy_volume_removal_duplicate_and_failed_read_fail_closed",
+                "w52_ready_reader_is_bounded_and_retires_only_exact_active_rows",
+                "w52_detail_pending_update_remains_unattributed_until_current_copy_tick",
+                "w52_detail_integrity_is_independent_read_only_and_running_has_priority",
+                "w52_micro_scope_accepts_the_real_login_sequence_and_rejects_reconnect_gap",
+                "w52_micro_real_auth_retirement_clears_autoplay_tags_and_search_lease",
+                "w52_theme_entry_real_reconnect_gap_and_late_shelf_reply_are_retired",
+            ),
+        }
+        for suite, tests in expected.items():
+            for name in tests:
+                with self.subTest(suite=suite, name=name):
+                    self.assertEqual(filters[suite].count(name), 1)
+                    self.assertNotIn(name, filters["aurora" if suite == "core" else "core"])
+        self.assertIn("bigpicture::", filters["aurora"])
+        general = "builtin::store::tests::w52_saver_shot_general_receipt_requires_current_nonempty_known_descriptors"
+        self.assertTrue(any(selector in general for selector in filters["aurora"]))
+        self.assertNotIn("w52_", filters["core"])
+        self.assertNotIn("w52_", filters["aurora"])
+        self.assertNotIn("w52_saver_shot_general_", filters["aurora"])
+
     def test_tb0_five_artwork_boundaries_and_account_cases_stay_required(self):
         root = Path(__file__).resolve().parents[1]
         workflow = (root / ".github/workflows/linux-arm64.yml").read_text(encoding="utf-8")
