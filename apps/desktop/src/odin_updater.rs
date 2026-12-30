@@ -14,53 +14,159 @@ const ARCHIVE: &str = "Aurora-Linux-aarch64.tar.gz";
 const WORKFLOW: &str = "54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/heads/codex/linux-arm64";
 const WORKFLOW_URL: &str = "github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml";
 
-// Build labels only. They do not authenticate an archive or authorize an update.
-// Never display an unchecked environment string or invent a local revision.
-fn identity(workflow: Option<&str>, sha: Option<&'static str>) -> (&'static str, Option<&'static str>) {
-    match (workflow, sha) {
-        (Some(WORKFLOW), Some(s))
-            if s.len() == 40
-                && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                && s.bytes().any(|b| b != b'0') =>
-        {
-            (REPOSITORY, Some(&s[..12]))
+// Build labels only. They do not authenticate an archive, attest to a CI
+// run, or authorize an update. The repository label identifies the source,
+// not whether it was built on the mainline or a validated candidate branch.
+//
+// Normalize at const evaluation, not at runtime. Only this small value and
+// the short SHA are retained by product display; the workflow reference and
+// volatile run/attempt counters are not inputs to the executable's UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildOrigin {
+    Repository([u8; 12]),
+    Local,
+    Unknown,
+}
+
+const CANDIDATE_WORKFLOW_PREFIX: &[u8] =
+    b"54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/heads/int/aurora-m";
+
+const fn matches_bytes(input: &[u8], start: usize, expected: &[u8]) -> bool {
+    if start > input.len() || expected.len() > input.len() - start {
+        return false;
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if input[start + i] != expected[i] {
+            return false;
         }
-        (None, None) => (t!("Local build"), None),
-        _ => (t!("Unknown"), None),
+        i += 1;
     }
+    true
 }
 
-// Workflow counters distinguish builds that share the same package version.
-// They are labels, never a version ordering or proof of an available update.
-fn run_label(number: Option<&str>, attempt: Option<&str>) -> Option<String> {
-    fn counter(value: &str) -> Option<u64> {
-        let n = value.parse::<u64>().ok()?;
-        (n > 0 && value == n.to_string()).then_some(n)
-    }
-    let run = counter(number?)?;
-    let attempt = counter(attempt?)?;
-    Some(t!("Run #{run} (attempt {attempt})", run = run, attempt = attempt))
+const fn exact_bytes(input: &[u8], expected: &[u8]) -> bool {
+    input.len() == expected.len() && matches_bytes(input, 0, expected)
 }
 
-fn details_for(
-    version: &str,
-    workflow: Option<&str>,
-    sha: Option<&'static str>,
-    run_number: Option<&str>,
-    run_attempt: Option<&str>,
-) -> [(String, String); 3] {
-    let (source, revision) = identity(workflow, sha);
-    let source = match revision.and_then(|_| run_label(run_number, run_attempt)) {
-        Some(label) => format!("{source} · {label}"),
-        None => source.to_owned(),
+// Canonical positive ASCII decimal; no sign, leading zero, whitespace,
+// overflowing integer or ignored tail. The caller consumes the delimiter.
+const fn positive_decimal(input: &[u8], mut cursor: usize) -> Option<(usize, u64)> {
+    if cursor >= input.len() || input[cursor] < b'1' || input[cursor] > b'9' {
+        return None;
+    }
+    let mut value = 0u64;
+    while cursor < input.len() && input[cursor] >= b'0' && input[cursor] <= b'9' {
+        let Some(tenfold) = value.checked_mul(10) else { return None; };
+        let Some(next) = tenfold.checked_add((input[cursor] - b'0') as u64) else {
+            return None;
+        };
+        value = next;
+        cursor += 1;
+    }
+    Some((cursor, value))
+}
+
+// This is a display-only SHA check, separate from the existing release
+// manifest validation/authorization path.
+const fn display_sha_valid(sha: &[u8]) -> bool {
+    if sha.len() != 40 {
+        return false;
+    }
+    let mut i = 0;
+    let mut nonzero = false;
+    while i < sha.len() {
+        let b = sha[i];
+        if !((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')) {
+            return false;
+        }
+        nonzero = nonzero || b != b'0';
+        i += 1;
+    }
+    nonzero
+}
+
+// The actual integration convention is m<positive number>[a-z]*-w<positive
+// decimal wave>-<the first 8 digits of this exact SHA>. Experimental names,
+// other workflows/refs, partial matches, and trailing characters stay unknown.
+const fn candidate_workflow(workflow: &[u8], sha: &[u8]) -> bool {
+    if !matches_bytes(workflow, 0, CANDIDATE_WORKFLOW_PREFIX) {
+        return false;
+    }
+    let Some((mut cursor, _)) = positive_decimal(workflow, CANDIDATE_WORKFLOW_PREFIX.len()) else {
+        return false;
     };
-    let build = match revision {
-        Some(short) => format!("{version} · {short}"),
-        None => version.to_owned(),
+    while cursor < workflow.len() && workflow[cursor] >= b'a' && workflow[cursor] <= b'z' {
+        cursor += 1;
+    }
+    if !matches_bytes(workflow, cursor, b"-w") {
+        return false;
+    }
+    let Some((cursor, wave)) = positive_decimal(workflow, cursor + 2) else {
+        return false;
+    };
+    if wave < 52 || workflow.len() - cursor != 9 || workflow[cursor] != b'-' || sha.len() != 40 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 8 {
+        if workflow[cursor + 1 + i] != sha[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn build_origin(
+    repository: Option<&str>,
+    workflow: Option<&str>,
+    sha: Option<&str>,
+) -> BuildOrigin {
+    match (repository, workflow, sha) {
+        (None, None, None) => BuildOrigin::Local,
+        (Some(repo), Some(reference), Some(revision)) => {
+            let revision = revision.as_bytes();
+            if !exact_bytes(repo.as_bytes(), REPOSITORY.as_bytes()) || !display_sha_valid(revision) {
+                return BuildOrigin::Unknown;
+            }
+            let reference = reference.as_bytes();
+            if !exact_bytes(reference, WORKFLOW.as_bytes()) && !candidate_workflow(reference, revision) {
+                return BuildOrigin::Unknown;
+            }
+            let mut short = [0; 12];
+            let mut i = 0;
+            while i < short.len() {
+                short[i] = revision[i];
+                i += 1;
+            }
+            BuildOrigin::Repository(short)
+        }
+        _ => BuildOrigin::Unknown,
+    }
+}
+
+// No reference to workflow/run metadata escapes the const expression. The
+// two approved ref forms yield identical values for an identical source SHA.
+const COMPILED_ORIGIN: BuildOrigin = build_origin(
+    option_env!("GITHUB_REPOSITORY"),
+    option_env!("GITHUB_WORKFLOW_REF"),
+    option_env!("GITHUB_SHA"),
+);
+
+fn details_for(version: &str, origin: BuildOrigin) -> [(String, String); 3] {
+    let (source, build) = match origin {
+        BuildOrigin::Repository(short) => {
+            // Only validated lowercase hexadecimal ASCII is constructed here.
+            let short = std::str::from_utf8(&short).expect("validated build revision");
+            (REPOSITORY, format!("{version} · {short}"))
+        }
+        BuildOrigin::Local => (t!("Local build"), version.to_owned()),
+        BuildOrigin::Unknown => (t!("Unknown"), version.to_owned()),
     };
     [
         (format!("{} · Linux ARM64", t!("Aurora version")), build),
-        (t!("Build source").into(), source),
+        (t!("Build source").into(), source.to_owned()),
         (t!("Updates").into(), t!("Manual updates only").into()),
     ]
 }
@@ -113,13 +219,7 @@ pub fn manual_check() -> [(&'static str, &'static str); 5] {
 }
 
 pub fn details() -> [(String, String); 3] {
-    details_for(
-        env!("CARGO_PKG_VERSION"),
-        option_env!("GITHUB_WORKFLOW_REF"),
-        option_env!("GITHUB_SHA"),
-        option_env!("GITHUB_RUN_NUMBER"),
-        option_env!("GITHUB_RUN_ATTEMPT"),
-    )
+    details_for(env!("CARGO_PKG_VERSION"), COMPILED_ORIGIN)
 }
 
 pub fn about() -> extensions::Action {
@@ -1392,65 +1492,152 @@ mod tests {
     const REV: &str = "0123456789abcdef0123456789abcdef01234567";
     const ZERO_REV: &str = "0000000000000000000000000000000000000000";
 
+    const CANDIDATE: &str =
+        "54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/heads/int/aurora-m18g-w52-01234567";
+
     #[test]
     fn shows_only_matching_workflow_and_full_revision() {
-        assert_eq!(identity(Some(WORKFLOW), Some(REV)), (REPOSITORY, Some("0123456789ab")));
-        for invalid in [
-            (Some(WORKFLOW), Some("950ada7")),
-            (Some(WORKFLOW), Some("0123456789abcdef0123456789abcdef0123456g")),
-            (Some(WORKFLOW), Some("0123456789ABCDEF0123456789ABCDEF01234567")),
-            (Some(WORKFLOW), Some(ZERO_REV)),
-            (Some(WORKFLOW), Some("0123456789abcdef0123456789abcdef0123456\n")),
-            (Some(WORKFLOW), None),
-            (None, Some(REV)),
-            (
-                Some("54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/heads/main"),
-                Some(REV),
-            ),
-            (
-                Some("other/repo/.github/workflows/linux-arm64.yml@refs/heads/codex/linux-arm64"),
-                Some(REV),
-            ),
-        ] {
-            assert_ne!(identity(invalid.0, invalid.1).0, REPOSITORY);
-            assert!(identity(invalid.0, invalid.1).1.is_none());
+        // Exercise compile-time evaluation itself, not a second runtime
+        // approximation of the value retained in the executable.
+        const MAIN: BuildOrigin = build_origin(Some(REPOSITORY), Some(WORKFLOW), Some(REV));
+        const INTEGRATION: BuildOrigin = build_origin(Some(REPOSITORY), Some(CANDIDATE), Some(REV));
+        assert_eq!(MAIN, BuildOrigin::Repository(*b"0123456789ab"));
+        assert_eq!(MAIN, INTEGRATION);
+        for workflow in [WORKFLOW, CANDIDATE] {
+            for invalid in [
+                "950ada7",
+                "0123456789abcdef0123456789abcdef0123456g",
+                "0123456789ABCDEF0123456789ABCDEF01234567",
+                ZERO_REV,
+                "0123456789abcdef0123456789abcdef0123456\n",
+                "",
+                "0123456789abcdef0123456789abcdef012345678",
+            ] {
+                assert_eq!(build_origin(Some(REPOSITORY), Some(workflow), Some(invalid)), BuildOrigin::Unknown);
+            }
+            assert_eq!(build_origin(Some(REPOSITORY), Some(workflow), None), BuildOrigin::Unknown);
         }
-        assert_ne!(identity(None, None).0, REPOSITORY);
+        for (repo, workflow, sha) in [
+            (Some(REPOSITORY), None, Some(REV)),
+            (None, Some(WORKFLOW), Some(REV)),
+            (Some("other/repo"), Some(WORKFLOW), Some(REV)),
+            (Some("54pkp/aurora-arm64"), Some(CANDIDATE), Some(REV)),
+            (Some(REPOSITORY), Some("54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/heads/main"), Some(REV)),
+            (Some(REPOSITORY), Some("other/repo/.github/workflows/linux-arm64.yml@refs/heads/codex/linux-arm64"), Some(REV)),
+            (None, None, Some(REV)),
+            (None, Some(CANDIDATE), None),
+            (Some(REPOSITORY), None, None),
+            (Some(""), Some(CANDIDATE), Some(REV)),
+        ] {
+            assert_eq!(build_origin(repo, workflow, sha), BuildOrigin::Unknown);
+        }
+        assert_eq!(build_origin(None, None, None), BuildOrigin::Local);
     }
 
     #[test]
-    fn run_and_attempt_are_canonical_positive_counters() {
-        let first = run_label(Some("42"), Some("1")).unwrap();
-        assert!(first.contains("42"));
-        assert_ne!(Some(first), run_label(Some("42"), Some("2")));
-        for bad in [None, Some(""), Some("0"), Some("-1"), Some("+4"), Some("04"),
-            Some("1 "), Some("1\n"), Some("18446744073709551616")] {
-            assert!(run_label(bad, Some("1")).is_none());
-            assert!(run_label(Some("42"), bad).is_none());
+    fn candidate_build_origin_rejects_spoofed_names_refs_and_sha_binding() {
+        for branch in [
+            "m1-w52-01234567",
+            "m18g-w52-01234567",
+            "m4r-w53-01234567",
+            "m19aa-w102-01234567",
+        ] {
+            let reference = format!("54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/heads/int/aurora-{branch}");
+            assert_eq!(build_origin(Some(REPOSITORY), Some(&reference), Some(REV)),
+                BuildOrigin::Repository(*b"0123456789ab"), "{branch}");
+        }
+        const ACTUAL: BuildOrigin = build_origin(
+            Some(REPOSITORY),
+            Some("54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/heads/int/aurora-m18g-w52-5c05177d"),
+            Some("5c05177d96d548ac79b87e259a7dd88e38d18b1d"),
+        );
+        assert_eq!(ACTUAL, BuildOrigin::Repository(*b"5c05177d96d5"));
+        for branch in [
+            "m-w52-01234567", "m0-w52-01234567", "m018g-w52-01234567",
+            "m18G-w52-01234567", "m18g1-w52-01234567", "m18-g-w52-01234567",
+            "m18g-sway-w52-01234567", "m18446744073709551616-w52-01234567",
+            "m18g-w51-01234567", "m18g-w0-01234567", "m18g-w052-01234567",
+            "m18g-w+52-01234567", "m18g-w52a-01234567", "m18g-w18446744073709551616-01234567",
+            "m18g-w52-0123456", "m18g-w52-012345678", "m18g-w52-11234567",
+            "m18g-w52-0123456G", "m18g-w52-01234567-extra", "m18g-w52-01234567/extra",
+            "m18g-w52-01234567 ", "m18g-w52-01234567\n", "/m18g-w52-01234567",
+            "m１８g-w52-01234567", "m18g-w５２-01234567",
+        ] {
+            let reference = format!("54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/heads/int/aurora-{branch}");
+            assert_eq!(build_origin(Some(REPOSITORY), Some(&reference), Some(REV)),
+                BuildOrigin::Unknown, "{branch:?}");
+        }
+        for reference in [
+            "other/repo/.github/workflows/linux-arm64.yml@refs/heads/int/aurora-m18g-w52-01234567",
+            "54pkp/Aurora-ARM64evil/.github/workflows/linux-arm64.yml@refs/heads/int/aurora-m18g-w52-01234567",
+            "54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yaml@refs/heads/int/aurora-m18g-w52-01234567",
+            "54pkp/Aurora-ARM64/.github/workflows/../workflows/linux-arm64.yml@refs/heads/int/aurora-m18g-w52-01234567",
+            "54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/tags/int/aurora-m18g-w52-01234567",
+            "54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/heads/qa/aurora-arm-tests-w52-01234567",
+            "54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/heads/int/other/aurora-m18g-w52-01234567",
+            "54pkp/Aurora-ARM64/.github/workflows/linux-arm64.yml@refs/heads/codex/linux-arm64-spoof",
+        ] {
+            assert_eq!(build_origin(Some(REPOSITORY), Some(reference), Some(REV)),
+                BuildOrigin::Unknown, "{reference:?}");
+        }
+        let same_prefix_other_sha = "01234567aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(build_origin(Some(REPOSITORY), Some(CANDIDATE), Some(same_prefix_other_sha)),
+            BuildOrigin::Repository(*b"01234567aaaa"));
+        assert_eq!(build_origin(Some(REPOSITORY), Some(CANDIDATE), Some("1123456789abcdef0123456789abcdef01234567")),
+            BuildOrigin::Unknown);
+    }
+
+    #[test]
+    fn same_source_main_or_candidate_details_ignore_run_and_attempt() {
+        assert_eq!(details(), details_for(env!("CARGO_PKG_VERSION"), COMPILED_ORIGIN));
+        let main = details_for("0.9.1", build_origin(Some(REPOSITORY), Some(WORKFLOW), Some(REV)));
+        let candidate = details_for("0.9.1", build_origin(Some(REPOSITORY), Some(CANDIDATE), Some(REV)));
+        assert_eq!(main, candidate);
+        assert_eq!(main[0].1, "0.9.1 · 0123456789ab");
+        assert_eq!(main[1].1, REPOSITORY);
+
+        // Run number and attempt remain independent CI evidence. Neither
+        // valid nor malformed legacy counter values can participate in the
+        // product identity: its actual API only accepts normalized origin.
+        for run in [None, Some("42"), Some(""), Some("0"), Some("-1"), Some("+4"),
+            Some("04"), Some("1 "), Some("1\n"), Some("18446744073709551616")] {
+            for attempt in [None, Some("1"), Some("2"), Some(""), Some("0"), Some("-1"),
+                Some("+4"), Some("04"), Some("1 "), Some("1\n"), Some("18446744073709551616")] {
+                let independent_ci_evidence = (Some(REPOSITORY), Some(CANDIDATE), Some(REV), run, attempt);
+                let origin = build_origin(independent_ci_evidence.0, independent_ci_evidence.1, independent_ci_evidence.2);
+                assert_eq!(details_for("0.9.1", origin), main);
+            }
         }
         assert_eq!(manual_check()[2].1, ARCHIVE);
     }
 
     #[test]
     fn details_separate_verified_ci_build_from_local_and_untrusted_builds() {
-        let ci = details_for("0.9.1", Some(WORKFLOW), Some(REV), Some("42"), Some("3"));
+        let ci = details_for("0.9.1", build_origin(Some(REPOSITORY), Some(WORKFLOW), Some(REV)));
         assert_eq!(ci[0].1, "0.9.1 · 0123456789ab");
-        assert!(ci[1].1.starts_with(REPOSITORY));
-        assert!(ci[1].1.contains("42"));
-        assert!(ci[1].1.contains('3'));
+        assert_eq!(ci[1].1, REPOSITORY);
 
-        // Local builds never invent a commit revision or attach spoofed run counters.
-        let local = details_for("0.9.1", None, None, Some("42"), Some("1"));
+        let local = details_for("0.9.1", build_origin(None, None, None));
         assert_eq!(local[0].1, "0.9.1");
+        assert_eq!(local[1].1, t!("Local build"));
         assert!(!local[1].1.contains(REPOSITORY));
         assert!(!local[1].1.contains("42"));
 
-        // Mismatched workflows or all-zero SHAs never appear as verified CI builds.
-        let untrusted = details_for("0.9.1", Some(WORKFLOW), Some(ZERO_REV), Some("42"), Some("1"));
-        assert_eq!(untrusted[0].1, "0.9.1");
-        assert!(!untrusted[1].1.contains(REPOSITORY));
-        assert!(!untrusted[1].1.contains("42"));
-        assert_ne!(local[1].1, untrusted[1].1);
+        // Same repository string cannot be used to endorse a malformed
+        // source reference or SHA; neither attaches unverified counters.
+        for origin in [
+            build_origin(Some(REPOSITORY), Some(WORKFLOW), Some(ZERO_REV)),
+            build_origin(Some(REPOSITORY), Some(CANDIDATE), Some(ZERO_REV)),
+            build_origin(Some("other/repo"), Some(WORKFLOW), Some(REV)),
+            build_origin(Some(REPOSITORY), Some("refs/heads/main"), Some(REV)),
+        ] {
+            let untrusted = details_for("0.9.1", origin);
+            assert_eq!(untrusted[0].1, "0.9.1");
+            assert_eq!(untrusted[1].1, t!("Unknown"));
+            assert!(!untrusted[1].1.contains(REPOSITORY));
+            assert!(!untrusted[1].1.contains("42"));
+            assert_ne!(local[1].1, untrusted[1].1);
+        }
     }
 
     #[test]
