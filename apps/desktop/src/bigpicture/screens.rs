@@ -10574,6 +10574,8 @@ fn detail_catalog_license(state:&client::State,id:AppId)->bool {
 pub(super) struct DetailPrimaryScope {
     pub(super) key: Id,
     pub(super) actionable: bool,
+    // Only ordinary Play/Install/Update may be replaced by a family remedy.
+    family_start: bool,
     cancel_scope: Option<client::LaunchScope>,
 }
 
@@ -10672,7 +10674,17 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
             cancel_scope.map(client::LaunchScope::turn_key),
             detail_operation_receipt(action,pending_worker,integrity)),
     ));
-    DetailPrimaryScope { key, actionable: allowed, cancel_scope }
+    let family_start = !soundtrack && target == GameButton::Normal
+        && matches!(action, MainAction::Play | MainAction::Install | MainAction::Update);
+    DetailPrimaryScope { key, actionable: allowed, family_start, cancel_scope }
+}
+
+#[cfg(test)]
+pub(super) fn synthetic_family_detail_scope(state: &client::State, app: AppId) -> DetailPrimaryScope {
+    // The renderer fixture supplies only synthetic installation/route data;
+    // the family generation is the same live reducer fingerprint as above.
+    DetailPrimaryScope { key: Id::unique(("detail-family-fixture", app, client::family::state_fingerprint(state))),
+        actionable: detail_catalog_license(state, app), family_start: true, cancel_scope: None }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -10851,6 +10863,17 @@ pub(crate) fn apply_game_detail_action(
         let current = detail_primary_scope(bp, f, id);
         if !detail_primary_release_matches(receipt,current.key,
             action != GameDetailAction::PrimaryCta || current.actionable) {
+            return;
+        }
+        // The raw reducer fingerprint cannot see a report's display deadline
+        // cross during this very frame. Re-evaluate the exact same detail
+        // family projection at the dispatch boundary, not a second licence
+        // rule or an optimistic CTA/retry conversion. Resume/Stop/download
+        // and the legacy skin are intentionally outside this admission.
+        if current.family_start && !super::steam_ui::detail::family_primary_release_current(
+            bp, ui, f, id, action == GameDetailAction::OpenStorePage)
+        {
+            ui.ctx().request_repaint();
             return;
         }
         current.cancel_scope
