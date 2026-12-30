@@ -944,7 +944,20 @@ jobs:
             ipc::right_transport::tests::linux_native_right_unix_revoke_wakes_idle_reader ipc::right_transport::tests::linux_native_right_unix_sdk_worker_retires_after_revoke \
             voice::local_monitor::tests::w52_local_mic_handoff_revokes_actor_and_needs_fresh_gesture_after_occupancy voice::tests::w52_local_monitor_deferred_ring_expires_and_never_replays_retired_invite \
             voice::tests::w52_monitor_handoff_ring_engine_require_release_and_use_current_output_without_retargeting pads::odin_gyro::analog_consumer::native_sample_rejects_revoked_settings_before_ttl \
-            pads::odin_gyro::analog_consumer::tests::native_sample_to_real_wire_and_getter_contract_without_transport_io pads::odin_gyro::analog_consumer::tests::native_physical_or_remapped_pair_wins_through_release)
+            pads::odin_gyro::analog_consumer::tests::native_sample_to_real_wire_and_getter_contract_without_transport_io pads::odin_gyro::analog_consumer::tests::native_physical_or_remapped_pair_wins_through_release \
+            chat_policy::tests::w52_chat_policy_edit_is_one_review_exact_connection_and_lane chat_policy::tests::w52_chat_policy_edit_rejects_changed_hint_offline_and_untrusted_custom_sender \
+            chat_policy::tests::w52_chat_policy_edit_timeout_is_unconfirmed_and_cannot_replay download::schedule::deferred_time::tests::overnight_and_exact_half_open_boundaries \
+            download::schedule::deferred_time::tests::spring_gap_and_repeated_hour_are_actual_utc_instants download::schedule::deferred_time::tests::timezone_edit_window_edit_disabled_or_missing_clock \
+            download::schedule::tests::m23_deferred_actor_deadline_binding_revoke_and_same_game_replacement download::schedule::tests::w52_deferred_automatic_candidate_same_owner_epoch_generation_release_only \
+            download::schedule::tests::w52_window_offer_binds_publisher_app_login_and_release_and_delayed_replacements session::chat_policy::tests::w52_chat_policy_edit_preserves_every_unselected_wire_field_and_requires_fresh_readback \
+            session::chat_policy::tests::w52_chat_policy_set_ack_never_claims_new_values_or_fakes_success session::desktop_chat_restore_fixture::tests::w52_dm_restore_actor_reducer_trace_has_typed_boundaries \
+            session::desktop_chat_restore_fixture::tests::w52_dm_restore_rejects_malformed_friend_publication session::notifications::tests::w52_pending_account_popup_is_revoked_without_replaying_feed \
+            session::store_preferences::tests::m24_store_preference_read_generation_retires_before_or_during_read session::store_preferences::tests::m24_store_preferences_hint_is_exact_authenticated_and_never_decodes_values \
+            session::w32_stop_review_registry_tests::controlled_exit_current_requires_original_consumed_review_and_same_worker session::w32_stop_review_registry_tests::w32_stop_review_epoch_rebind_requires_same_live_worker \
+            session::w52_nickname_list_observation_requires_current_friend_scope_value_and_deadline state::store_preferences_refresh_tests::m24_store_preference_refresh_coalesces_without_delaying_first_deadline \
+            state::store_preferences_refresh_tests::m24_store_preferences_receive_only_on_current_accepted_epoch state::w32_stop_review_state_tests::controlled_exit_ticket_requires_closing_and_rejects_replay_across_revocation_or_relaunch \
+            state::w32_stop_review_state_tests::m24h_wake_or_remote_occupation_retires_even_a_late_secondary_offer_only voice::local_monitor::tests::w52_local_mic_actor_claim_is_single_gesture_and_exact_inventory \
+            w52_nickname_request_claim_is_once_and_debug_does_not_reveal_draft)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
@@ -1017,7 +1030,17 @@ jobs:
             overlay::replay_hud_source_tests::w52_replay_hud_switch_retires_prior_output_before_probe overlay::overlay_page_tests::g12_achievement_and_system_toasts_share_corner_anchor_and_dnd_suppression overlay::overlay_page_tests::toasts_hud_renders_shapes_while_ingame_taken_and_uses_main_clock \
             overlay::screenshot_receipts::w52_native_receipt_cannot_be_relabelled_after_login_game_or_launcher_change overlay::screenshot_receipts::w39_retired_renderer_must_have_original_admitted_scope overlay::session_isolation::tests::g13_overlay_session_isolation_clears_achievements_and_receipts_on_exit_or_switch \
             overlay::session_isolation::tests::w52_achievement_queue_renderer_boundary_keeps_same_launch_delivery_only overlay::shot_route::tests::w52_native_publication_requires_exact_live_scope_and_no_deferred_revoke overlay::shot_route::tests::final_public_saving_marker_is_non_authorizing_and_exact \
-            shell::w52_settings_target_toast_follows_actual_scroll_popup_replacement_and_expiry shell::w50_toast_paint_receipts_retire_across_actual_multipass_but_union_within_pass
+            shell::w52_settings_target_toast_follows_actual_scroll_popup_replacement_and_expiry shell::w50_toast_paint_receipts_retire_across_actual_multipass_but_union_within_pass \
+            app::chat_tab_restore::tests::w52_restore_reader_opt_in_generation_never_revives_or_serializes_position app::chat_tab_restore::tests::w52_restore_readers_are_dormant_across_reconnect_and_retire_exact_membership \
+            app::client_lifecycle::recording_ui::tests::w52_settings_save_reentry_is_same_job_and_never_restores_cancel_after_suspend app::client_lifecycle::recording_ui::tests::w52_settings_save_reentry_retires_old_output_owner_or_game \
+            builtin::downloads::capsule_tests::ui_w13_capsule_keeps_network_disk_offline_paused_unknown_and_publish_distinct builtin::downloads::capsule_tests::ui_w13_capsule_retired_failure_is_owned_bounded_and_never_actionable \
+            builtin::library::launch_hint::tests::w52_compat_missing_preview_keeps_exact_reason_and_pending_separate builtin::store::m24c_excluded_tags_are_positive_evidence_not_a_descriptor_override \
+            builtin::store::micro::preference_tests::m24_micro_change_stops_cached_permission_and_rejects_queued_old_reply builtin::store::micro::preference_tests::m24c_current_tag_projection_retires_discovery_and_old_micro_reply \
+            image_cache::tests::w52_scroll_texture_keeps_one_owner_and_never_masks_errors launch_popup::w52_app_failure_detail_preserves_scoped_terminal_and_filters_unbound_payload \
+            launch_popup::w52_app_failure_technical_toggle_is_read_only_and_retires_on_new_visit offline_ui::w52_picker_session_notice_distinguishes_expiry_network_and_offline \
+            offline_ui::w52_picker_session_notice_only_uses_fixed_terminal_copy overlay::w15_managed_game_hud_tests::w52_m24i_retired_native_resource_clears_only_exact_presented_witness \
+            overlay::w52_overlay_capture_lifecycle_uses_actor_and_original_game_never_an_old_window overlay::w52_overlay_guide_dismissal_never_replays_capture_or_confirm \
+            sized_images::admission_tests::w52_scroll_adjacent_portrait_size_does_not_duplicate_a_live_decode
           checked ui -p ui --lib -- w114_ w119_
           checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
             reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text

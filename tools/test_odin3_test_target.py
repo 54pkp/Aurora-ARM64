@@ -12,13 +12,13 @@ ROOT = Path.cwd()
 HASH = "bcaedacc330055aa"
 
 
-def example(name, shared=False):
+def example(name, shared=False, profile="release"):
     folder = runner.package_dir(ROOT, name)
     binary = name == "aurora"
     kind = ["bin"] if binary else ["lib"]
     if name == "steamclient":
         kind = ["cdylib", "rlib"]
-    base = ROOT / "target/release"
+    base = ROOT / "target" / profile
     path = base / "deps" if shared else base / "build" / name / HASH / "out"
     exe = str(path / (name + "-" + HASH))
     return dict(reason="compiler-artifact", profile={"test": True}, executable=exe,
@@ -65,6 +65,21 @@ class TestTarget(unittest.TestCase):
             rows[0].update(bad)
             with self.assertRaises(ValueError):
                 read([*rows, self.end])
+
+    def test_chat_roster_fixture_is_client_debug_test_only(self):
+        rows = [example(name, profile="debug") for name in sorted(runner.PACKAGES)]
+        client = next(row for row in rows if row["target"]["name"] == "client")
+        client["features"] = ["desktop-chat-roster-test"]
+        table = runner.artifacts(map(json.dumps, [*rows, self.end]), ROOT, "debug")
+        self.assertIn("client", table)
+        foreign = next(row for row in rows if row["target"]["name"] == "aurora")
+        foreign["features"] = ["desktop-chat-roster-test"]
+        with self.assertRaises(ValueError):
+            runner.artifacts(map(json.dumps, [*rows, self.end]), ROOT, "debug")
+        release = copy.deepcopy(self.items)
+        next(row for row in release if row["target"]["name"] == "client")["features"] = ["desktop-chat-roster-test"]
+        with self.assertRaises(ValueError):
+            read([*release, self.end])
 
     def test_unit_hash_and_location_match(self):
         item = example("client")

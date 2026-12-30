@@ -57,11 +57,16 @@ def artifacts(lines, root, profile="release"):
         if name == "steamclient":
             valid_kind |= sorted(kinds) == ["cdylib", "rlib"]
         exe = message["executable"]
+        features = message["features"]
         if not (valid_kind and target["test"] is True
                 and message["manifest_path"] == str(folder / "Cargo.toml")
                 and target["src_path"] == str(folder / ("src/main.rs" if binary else "src/lib.rs"))
                 and message["package_id"].startswith("path+" + folder.as_uri() + "#")
-                and isinstance(message["features"], list) and "odin-standalone" not in message["features"]
+                and isinstance(features, list) and "odin-standalone" not in features
+                # This fixture is a desktop dev-dependency, never a release
+                # test artifact capability or another package's feature.
+                and ("desktop-chat-roster-test" not in features
+                     or (name == "client" and profile == "debug"))
                 and isinstance(exe, str) and isinstance(message["filenames"], list) and exe in message["filenames"]
                 and output_path(root, name, exe, profile)):
             raise ValueError("unrecognized unit-test artifact")

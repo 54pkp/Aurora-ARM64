@@ -72,6 +72,124 @@ exit "$failures"
         ], output)
 
 
+    def test_m24l_delta_uses_missing_exact_cases_on_correct_existing_targets(self):
+        spec = importlib.util.spec_from_file_location("target", ROOT / "tools/odin3-test-target.py")
+        target = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(target)
+        flat = re.sub(re.escape(chr(92) + "\n") + r"[ \t]*", " ", WORKFLOW.read_text("utf-8"))
+        core = re.search(r"(?m)^ +core_filters=\(([^)]+)\)$", flat)
+        desktop = re.search(r"(?m)^ +checked aurora -p aurora --bin aurora -- (.+)$", flat)
+        self.assertIsNotNone(core)
+        self.assertIsNotNone(desktop)
+        selectors = {"client": core[1].split(), "aurora": desktop[1].split()}
+        proof_spec = importlib.util.spec_from_file_location("proof", ROOT / "tools/odin3-core-results.py")
+        proof = importlib.util.module_from_spec(proof_spec)
+        proof_spec.loader.exec_module(proof)
+        def fixture(names):
+            rows = [f"running {len(names)} tests", *(f"test {n} ... ok" for n in names),
+                    f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; "
+                    "0 measured; 0 filtered out; finished in 0.00s"]
+            return io.BytesIO(("\n".join(rows) + "\n").encode())
+        expected = {
+            "aurora": (
+                "app::chat_tab_restore::tests::w52_restore_reader_opt_in_generation_never_revives_or_serializes_position",
+                "app::chat_tab_restore::tests::w52_restore_readers_are_dormant_across_reconnect_and_retire_exact_membership",
+                "app::client_lifecycle::recording_ui::tests::w52_settings_save_reentry_is_same_job_and_never_restores_cancel_after_suspend",
+                "app::client_lifecycle::recording_ui::tests::w52_settings_save_reentry_retires_old_output_owner_or_game",
+                "builtin::downloads::capsule_tests::ui_w13_capsule_keeps_network_disk_offline_paused_unknown_and_publish_distinct",
+                "builtin::downloads::capsule_tests::ui_w13_capsule_retired_failure_is_owned_bounded_and_never_actionable",
+                "builtin::library::launch_hint::tests::w52_compat_missing_preview_keeps_exact_reason_and_pending_separate",
+                "builtin::store::m24c_excluded_tags_are_positive_evidence_not_a_descriptor_override",
+                "builtin::store::micro::preference_tests::m24_micro_change_stops_cached_permission_and_rejects_queued_old_reply",
+                "builtin::store::micro::preference_tests::m24c_current_tag_projection_retires_discovery_and_old_micro_reply",
+                "image_cache::tests::w52_scroll_texture_keeps_one_owner_and_never_masks_errors",
+                "launch_popup::w52_app_failure_detail_preserves_scoped_terminal_and_filters_unbound_payload",
+                "launch_popup::w52_app_failure_technical_toggle_is_read_only_and_retires_on_new_visit",
+                "offline_ui::w52_picker_session_notice_distinguishes_expiry_network_and_offline",
+                "offline_ui::w52_picker_session_notice_only_uses_fixed_terminal_copy",
+                "overlay::w15_managed_game_hud_tests::w52_m24i_retired_native_resource_clears_only_exact_presented_witness",
+                "overlay::w52_overlay_capture_lifecycle_uses_actor_and_original_game_never_an_old_window",
+                "overlay::w52_overlay_guide_dismissal_never_replays_capture_or_confirm",
+                "sized_images::admission_tests::w52_scroll_adjacent_portrait_size_does_not_duplicate_a_live_decode",
+            ),
+            "client": (
+                "chat_policy::tests::w52_chat_policy_edit_is_one_review_exact_connection_and_lane",
+                "chat_policy::tests::w52_chat_policy_edit_rejects_changed_hint_offline_and_untrusted_custom_sender",
+                "chat_policy::tests::w52_chat_policy_edit_timeout_is_unconfirmed_and_cannot_replay",
+                "download::schedule::deferred_time::tests::overnight_and_exact_half_open_boundaries",
+                "download::schedule::deferred_time::tests::spring_gap_and_repeated_hour_are_actual_utc_instants",
+                "download::schedule::deferred_time::tests::timezone_edit_window_edit_disabled_or_missing_clock",
+                "download::schedule::tests::m23_deferred_actor_deadline_binding_revoke_and_same_game_replacement",
+                "download::schedule::tests::w52_deferred_automatic_candidate_same_owner_epoch_generation_release_only",
+                "download::schedule::tests::w52_window_offer_binds_publisher_app_login_and_release_and_delayed_replacements",
+                "session::chat_policy::tests::w52_chat_policy_edit_preserves_every_unselected_wire_field_and_requires_fresh_readback",
+                "session::chat_policy::tests::w52_chat_policy_set_ack_never_claims_new_values_or_fakes_success",
+                "session::desktop_chat_restore_fixture::tests::w52_dm_restore_actor_reducer_trace_has_typed_boundaries",
+                "session::desktop_chat_restore_fixture::tests::w52_dm_restore_rejects_malformed_friend_publication",
+                "session::notifications::tests::w52_pending_account_popup_is_revoked_without_replaying_feed",
+                "session::store_preferences::tests::m24_store_preference_read_generation_retires_before_or_during_read",
+                "session::store_preferences::tests::m24_store_preferences_hint_is_exact_authenticated_and_never_decodes_values",
+                "session::w32_stop_review_registry_tests::controlled_exit_current_requires_original_consumed_review_and_same_worker",
+                "session::w32_stop_review_registry_tests::w32_stop_review_epoch_rebind_requires_same_live_worker",
+                "session::w52_nickname_list_observation_requires_current_friend_scope_value_and_deadline",
+                "state::store_preferences_refresh_tests::m24_store_preference_refresh_coalesces_without_delaying_first_deadline",
+                "state::store_preferences_refresh_tests::m24_store_preferences_receive_only_on_current_accepted_epoch",
+                "state::w32_stop_review_state_tests::controlled_exit_ticket_requires_closing_and_rejects_replay_across_revocation_or_relaunch",
+                "state::w32_stop_review_state_tests::m24h_wake_or_remote_occupation_retires_even_a_late_secondary_offer_only",
+                "voice::local_monitor::tests::w52_local_mic_actor_claim_is_single_gesture_and_exact_inventory",
+                "w52_nickname_request_claim_is_once_and_debug_does_not_reveal_draft",
+            ),
+        }
+        for name, cases in expected.items():
+            filters = selectors[name]
+            self.assertEqual(len(cases), len(set(cases)))
+            args = ["-p", name, * (["--bin", "aurora"] if name == "aurora" else ["--lib"]), "--"]
+            _, argv = target.select(ROOT, {name: "synthetic-exe"}, name, [*args, *filters])
+            self.assertEqual(argv[:1 + len(filters)], ["synthetic-exe", *filters])
+            required = sorted(set(proof.REQUIRED[name]))
+            self.assertEqual(proof.check(name, fixture(required)), 0)
+            for case in cases:
+                with self.subTest(package=name, case=case):
+                    # A pre-existing broad selector would already have
+                    # covered this exact name; do not duplicate it.
+                    self.assertEqual([f for f in filters if f in case], [case])
+                    other = "aurora" if name == "client" else "client"
+                    self.assertNotIn(case, selectors[other])
+                    self.assertEqual(proof.REQUIRED[name].count(case), 1)
+                    self.assertNotIn(case, proof.REQUIRED[other])
+                    # Neither aggregate success nor an identically prefixed
+                    # successor test may stand for this required exact case.
+                    with patch("sys.stderr", new_callable=io.StringIO):
+                        self.assertEqual(proof.check(name, fixture([n for n in required if n != case])), 1)
+                        self.assertEqual(proof.check(name, fixture([
+                            n + "_other" if n == case else n for n in required])), 1)
+        self.assertEqual(selectors["aurora"].count("bigpicture::"), 1)
+        self.assertEqual(selectors["client"].count("collections::local::"), 1)
+        self.assertFalse(any(f in target.ISOLATED_CHILD for f in selectors["client"]))
+        self.assertIn("--skip", target.select(ROOT, {"client": "synthetic-exe"}, "client",
+            ["-p", "client", "--lib", "--", "ipc::right_transport::tests::"])[1])
+
+    def test_desktop_chat_roster_fixture_remains_dev_only(self):
+        # Actual manifests in this checkout: do not turn the synthetic
+        # roster provider into a production runtime capability.
+        def section(text, name):
+            match = re.search(r"(?ms)^\[" + re.escape(name) + r"\]\n(.*?)(?=^\[|\Z)", text)
+            self.assertIsNotNone(match, name)
+            return match[1]
+        desktop = (ROOT / "apps/desktop/Cargo.toml").read_text("utf-8")
+        client = (ROOT / "crates/client/Cargo.toml").read_text("utf-8")
+        dev = section(desktop, "dev-dependencies")
+        self.assertRegex(dev, r'(?m)^client\s*=\s*\{[^\n]*features\s*=\s*\["desktop-chat-roster-test"\][^\n]*\}$')
+        self.assertNotIn("desktop-chat-roster-test", section(desktop, "dependencies"))
+        features = section(client, "features")
+        self.assertRegex(features, r'(?m)^desktop-chat-roster-test\s*=\s*\[\s*\]$')
+        self.assertNotRegex(features, r'(?m)^default\s*=.*desktop-chat-roster-test')
+        source = (ROOT / "crates/client/src/session.rs").read_text("utf-8")
+        self.assertRegex(source, r'#\[cfg\(any\(test, all\(debug_assertions, feature = "desktop-chat-roster-test"\)\)\)\]\s*#\[doc\(hidden\)\]\s*pub mod desktop_chat_restore_fixture;')
+        workflow = WORKFLOW.read_text("utf-8")
+        self.assertNotIn("desktop-chat-roster-test", workflow)
+        self.assertIn("ODIN3_TEST_PROFILE: debug", workflow)
+
     def test_native_synthetic_coverage_uses_the_same_checked_selectors(self):
         def load(name):
             spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / name)
