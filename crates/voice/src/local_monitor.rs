@@ -47,6 +47,10 @@ impl Data {
 
 struct Gate {
     cancelled: AtomicBool,
+    // Cancellation seals admission first. A different thread can finish
+    // worker teardown while the winning canceller still retires handles.
+    // Both proofs are required before a replacement may claim release.
+    stop_complete: AtomicBool,
     done: AtomicBool,
     monitoring: bool,
     data: Mutex<Data>,
@@ -57,7 +61,8 @@ struct Gate {
 impl Gate {
     fn new(monitoring: bool, now: PcmTime) -> Self {
         Self {
-            cancelled: AtomicBool::new(false), done: AtomicBool::new(false), monitoring,
+            cancelled: AtomicBool::new(false), stop_complete: AtomicBool::new(false),
+            done: AtomicBool::new(false), monitoring,
             #[cfg(test)]
             clock_fixture: None,
             data: Mutex::new(Data {
@@ -89,8 +94,15 @@ impl Gate {
             data.level = None;
             (data.input.take(), data.output.take())
         };
-        if let Some(input) = input { input.retire(); }
+        // Seal output first so an already-pulled sidetone frame cannot
+        // enter another write while the capture handle is retiring.
         if let Some(output) = output { output.retire(); }
+        if let Some(input) = input { input.retire(); }
+        self.stop_complete.store(true, Ordering::Release);
+    }
+
+    fn released(&self) -> bool {
+        self.done.load(Ordering::Acquire) && self.stop_complete.load(Ordering::Acquire)
     }
 
     fn current_at(&self, now: PcmTime) -> bool {
@@ -190,8 +202,8 @@ impl Gate {
     fn readback(&self, now: PcmTime) -> Readback {
         self.check_at(now);
         self.data.lock().map_or(Readback {
-            phase: Phase::Unavailable, level: None, monitoring: self.monitoring,
-            released: self.done.load(Ordering::Acquire),
+            phase: Phase::Unavailable, level: None, monitoring: false,
+            released: self.released(),
         }, |data| {
             let cancelled = self.cancelled.load(Ordering::Acquire);
             Readback {
@@ -202,7 +214,8 @@ impl Gate {
                     data.level.filter(|(at, _)| now.monotonic >= at.monotonic
                         && !now.exceeds(*at, SAMPLE_AGE)).map(|(_, value)| value)
                 },
-                monitoring: self.monitoring, released: self.done.load(Ordering::Acquire),
+                monitoring: !cancelled && data.phase == Phase::Running && self.monitoring,
+                released: self.released(),
             }
         })
     }
@@ -332,6 +345,9 @@ impl Monitor {
 
     pub fn keep_visible(&self) -> bool { self.gate.keep_at(PcmTime::now()) }
     pub fn readback(&self) -> Readback { self.gate.readback(PcmTime::now()) }
+    /// True only when cancellation retirement and exact worker teardown have
+    /// both completed. No heartbeat, device access or consent is granted.
+    pub fn released(&self) -> bool { self.gate.released() }
     pub fn stop(&self) { self.gate.stop(Phase::Stopped); }
 }
 impl Drop for Monitor {
@@ -482,6 +498,50 @@ mod tests {
         assert!(replaced.output_retired.load(Ordering::Acquire));
         replaced.emit(&[1.0; SAMPLES]);
         assert!(replaced.play().iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn w52_local_mic_handoff_waits_for_both_stop_proofs_and_never_replays_old_pcm() {
+        let now = PcmTime::now();
+        let old = Fake::default();
+        let gate = Arc::new(Gate::fixture(true, now));
+        let worker = WorkerDone(gate.clone());
+        let pair = open_pair(&old, gate.clone(), "fixture-mic", Some("fixture-out")).unwrap();
+        old.emit(&[0.8; SAMPLES]);
+        assert!(gate.readback(now).monitoring);
+        // Device removal is observed before any successor is allowed.
+        old.input_retired.store(true, Ordering::Release);
+        assert!(!pair.live());
+        gate.stop(Phase::Unavailable);
+        assert!(!gate.readback(now).monitoring);
+        assert!(gate.readback(now).level.is_none() && !gate.released());
+        assert!(old.output_retired.load(Ordering::Acquire));
+        old.emit(&[0.9; SAMPLES]);
+        assert!(old.play().iter().all(|&x| x == 0.0));
+        drop(pair);
+        assert!(!gate.released(), "stream Drop alone is not the worker receipt");
+        drop(worker);
+        assert!(gate.released());
+        // New independently admitted worker and memory buffers; old
+        // callbacks cannot fill, retire, or meter the replacement.
+        let fresh = Fake::default();
+        let new_gate = Arc::new(Gate::fixture(true, now));
+        let new_pair = open_pair(&fresh, new_gate.clone(), "fixture-mic", Some("fixture-out")).unwrap();
+        old.emit(&[1.0; SAMPLES]);
+        assert!(fresh.play().iter().all(|&x| x == 0.0));
+        assert!(new_gate.readback(now).level.is_none() && new_pair.live());
+        fresh.emit(&[0.2; SAMPLES]);
+        assert!(fresh.play().iter().all(|&x| (x - 0.2 * MONITOR_GAIN).abs() < 0.0001));
+        assert!(old.play().iter().all(|&x| x == 0.0));
+
+        // Force the otherwise tiny race between the cancellation CAS and
+        // synchronous retirement completion, with no threads or devices.
+        let raced = Arc::new(Gate::fixture(false, now));
+        raced.cancelled.store(true, Ordering::Release);
+        drop(WorkerDone(raced.clone()));
+        assert!(!raced.released(), "worker done cannot overtake stop completion");
+        raced.stop_complete.store(true, Ordering::Release);
+        assert!(raced.released());
     }
 
     fn after(at: PcmTime, delta: Duration) -> PcmTime {

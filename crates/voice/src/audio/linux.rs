@@ -1488,6 +1488,35 @@ mod tests {
     }
 
     #[test]
+    fn w52_local_monitor_pinned_default_change_removal_and_old_playout_never_retarget() {
+        let mut graph=Graph::parse(GRAPH).unwrap();
+        let chosen=graph.pick(Direction::Input,Some("mic.usb")).unwrap().clone();
+        let pin=graph.route(&chosen).unwrap();
+        graph.default_input=Some("mic.builtin".into());
+        assert!(graph.check_route(&chosen,&pin,false).is_ok());
+        assert_ne!(graph.pick(Direction::Input,None).unwrap().serial, pin.serial);
+        graph.endpoints.retain(|p|p.serial!=pin.serial);
+        assert!(graph.check_route(&chosen,&pin,false).is_err());
+        assert!(graph.pick(Direction::Input,Some("mic.usb")).is_err());
+
+        // Synthetic write admission only. A pending old sidetone buffer is
+        // not transferable to a fresh output; no actual device/PCM I/O.
+        let old=Signal::default();
+        assert!(old.verify());
+        let epoch=old.playback_epoch.load(Ordering::Acquire);
+        let invited=old.admit_playback_callback(epoch).unwrap();
+        old.retire();
+        drop(invited);
+        assert!(old.admit_playback_callback(epoch).is_none());
+        assert!(old.admit_media().is_none());
+        let replacement=Signal::default();
+        assert!(replacement.verify());
+        assert!(replacement.admit_playback_callback(0).is_some());
+        old.retire();
+        assert!(replacement.live());
+    }
+
+    #[test]
     fn w49_pipewire_conflicting_default_never_selects_by_dump_order_or_revives_after_removal() {
         use serde_json::json;
         let base = Graph::parse(GRAPH).unwrap();
