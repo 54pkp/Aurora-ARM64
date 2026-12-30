@@ -1399,6 +1399,8 @@ pub(super) struct ListedDropdown {
     pub(super) mode_preview: Option<ModePreviewUi>,
     // The global game-cap catalog has nonpersistent More options. Keep the
     // exact reviewed full origin while changing only the visible sheet.
+    // Merely visiting an hour never writes a preference.
+    night_draft_hour: Option<u8>,
     pub(super) resolution_more: bool,
     resolution_more_parent: Option<usize>,
     resolution_back_frame: Option<u64>,
@@ -1558,6 +1560,7 @@ impl ListedDropdown {
         self.resolution_back_frame = None;
         // A saved child value selects its real parent More entry, not a
         // parentless expanded sheet or a duplicated primary option.
+        self.night_draft_hour = None;
         self.resolution_more = false;
         self.context = Some(ctx.clone());
         self.reader_language_owner = None;
@@ -1582,6 +1585,7 @@ impl ListedDropdown {
         self.fresh = None;
         self.reader_language_owner = None;
         self.reader_language_paint = None;
+        self.night_draft_hour = None;
         self.resolution_more=false;
         self.resolution_more_parent = None;
         self.resolution_back_frame = None;
@@ -1694,8 +1698,20 @@ impl ListedDropdown {
             // receive a release that belongs to the previous sheet geometry.
             self.focus.suppress_drawer_pointer();
         }
-        let names: Vec<_> = origin.options.entries.iter().map(|(_, label)| label.as_str()).collect();
-        let selected = origin.options.selected.unwrap_or(names.len());
+        let night_window = origin.section == DISPLAY
+            && ["disp-night-from", "disp-night-to"].iter().any(|k| origin.row == Id::unique(("bp-set-row", DISPLAY, *k)))
+            && origin.options.entries.len() == 24 && origin.options.entries.first().is_some_and(|(k,_)| k.starts_with("night-window:"));
+        let draft = self.night_draft_hour.filter(|_| night_window);
+        let minutes: Vec<_> = draft.map(|hour| (0u8..60)
+            .map(|m| super::display::night_hour_label(hour, m)).collect()).unwrap_or_default();
+        let names: Vec<_> = if draft.is_some() { minutes.iter().map(String::as_str).collect() }
+            else { origin.options.entries.iter().map(|(_, label)| label.as_str()).collect() };
+        let checked_option = if draft.is_some() {
+            names.iter().position(|&label| label == origin.value.as_str())
+        } else { origin.options.selected };
+        let stage_title = night_window.then(|| super::display::night_picker_title(&origin.title, draft.is_some()));
+        let title = stage_title.as_deref().unwrap_or(&origin.title);
+        let selected = checked_option.unwrap_or(names.len());
         let outcome = if let Some(menu) = menu {
             let unit = unit.expect("adaptive sheet unit");
             // Only explicit picks from the fresh authoritative option snapshot may reach the backend.
@@ -1703,7 +1719,7 @@ impl ListedDropdown {
             // child values. Its scrim/Back returns to the parent launcher.
             let mut visible: Vec<_> = indices.as_ref().map_or_else(||names.clone(),|indices|
                 indices.iter().map(|&i|names[i]).collect());
-            let checked = indices.as_ref().map_or(origin.options.selected, |indices|
+            let checked = indices.as_ref().map_or(checked_option, |indices|
                 origin.options.selected.filter(|&selected| selected < names.len()).and_then(|selected|
                     indices.iter().position(|i| *i==selected).or(more_index)));
             if more_index.is_some() { visible.push(t!("More options")); }
@@ -1726,7 +1742,7 @@ impl ListedDropdown {
                     more_index, cancel_index)
             } else {
                 crate::bigpicture::steam_ui::gap5_picker::show_with_title(ui, &mut self.focus, screen, sheet_id, menu,
-                    &visible, checked, unit, s, &origin.title)
+                    &visible, checked, unit, s, title)
             };
             let allowed_horizontal = enter_more && matches!(shown, primitives::SpDropdownOutcome::Selected(i) if Some(i)==more_index);
             if (blocked_choice && !allowed_horizontal && matches!(shown, primitives::SpDropdownOutcome::Selected(_)))
@@ -1766,7 +1782,7 @@ impl ListedDropdown {
                 outcome => outcome,
             }
         } else {
-            primitives::sp_dropdown_overlay_owned(ui, &mut self.focus, screen, &origin.title, &names,
+            primitives::sp_dropdown_overlay_owned(ui, &mut self.focus, screen, title, &names,
                 selected, s, sheet_id, origin.row, false)
         };
         if outcome == primitives::SpDropdownOutcome::Open && public_reader_language_catalogue(origin) {
@@ -1795,8 +1811,16 @@ impl ListedDropdown {
                     ctx.request_repaint();
                     return None;
                 }
-                let valid = index < names.len() && Some(index) != origin.options.selected;
-                let pick = self.fresh.take().filter(|_| valid).map(|(_, step)| (step, index));
+                if night_window && draft.is_none() && index < 24 {
+                    self.night_draft_hour = Some(index as u8);
+                    self.focus = crate::bigpicture::focus::Focus::default();
+                    if let Some((_, at)) = self.opened.as_mut() { *at = frame; }
+                    ctx.request_repaint();
+                    return None;
+                }
+                let valid = index < names.len() && Some(index) != checked_option;
+                let value = draft.and_then(|h| u8::try_from(index).ok().and_then(|m| super::display::night_minute_key(h, m))).unwrap_or(index);
+                let pick = self.fresh.take().filter(|_| valid).map(|(_, step)| (step, value));
                 self.close(ctx).map(|(section, row)| (section, row, pick))
             }
         }
@@ -5425,6 +5449,56 @@ fn w52_night_time_faces_fit_scaled_clock_values_without_joining_the_two_carets()
 }
 
 #[test]
+fn night_picker_navigates_hour_then_minute_at_wide_and_large_text_sizes() {
+    let source = Id::unique(("bp-set-row",DISPLAY,"disp-night-from"));
+    for (title, lang, size, scale) in [
+        ("From", i18n::Lang::English, vec2(1280.0,720.0),1.0),
+        ("从", i18n::Lang::SimplifiedChinese, vec2(800.0,540.0),1.5),
+    ] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes=1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0,0.0),size);
+        let mut sheet = ListedDropdown::default();
+        let mut tick = 0u32;
+        assert!(super::display::night_picker_title_for(lang,title,true).ends_with(if title=="从" {"分钟"} else {"Minute"}));
+        let mut drive = |sheet:&mut ListedDropdown, open, dir:Option<Dir>, confirm| {
+            tick += 1;
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput { focused:true, screen_rect:Some(screen),
+                time:Some(f64::from(tick)*0.10), ..Default::default() }, |ui| {
+                let step = keyed_menu_step((0u8..24).map(|h| (format!("night-window:7:1:1:1349:405:{h}"),super::display::night_hour_label(h,0))),
+                    Some(22),|_,_,_,_| panic!("drawing or navigating cannot write"));
+                let origin = ListedChoiceOrigin {section:DISPLAY,row:source,title:title.into(),
+                    value:super::display::night_hour_label(22,29),options:step.menu.clone().unwrap()};
+                sheet.route_row(&ctx,origin,step,open);
+                let input=SettingsDropdownFrame {dir,confirm,raw_move:dir.is_some(),..Default::default()};
+                result=sheet.draw(ui,screen,scale,&input,None).map(|(section,row,pick)| {
+                    assert_eq!((section,row),(DISPLAY,source));
+                    pick.map(|(_,key)| key)
+                });
+            });
+            crate::test_textures::finish_frame(&ctx,&mut output);
+            result
+        };
+        assert_eq!(drive(&mut sheet,true,None,false),None);
+        for _ in 0..4 { assert_eq!(drive(&mut sheet,false,None,false),None); }
+        assert_eq!(drive(&mut sheet,false,None,true),None);
+        for _ in 0..12 {
+            if sheet.night_draft_hour.is_some() {break;}
+            assert_eq!(drive(&mut sheet,false,None,false),None);
+        }
+        assert_eq!(sheet.night_draft_hour,Some(22),"same hour opens minutes; not a preference commit");
+        for _ in 0..4 { assert_eq!(drive(&mut sheet,false,None,false),None); }
+        assert_eq!(drive(&mut sheet,false,Some(Dir::Down),false),None);
+        let mut result=drive(&mut sheet,false,None,true);
+        for _ in 0..12 { if result.is_some(){break;} result=drive(&mut sheet,false,None,false); }
+        assert_eq!(result,Some(super::display::night_minute_key(22,30)));
+        assert!(!sheet.is_open());
+    }
+}
+
+#[test]
 fn w52_disabling_schedule_retires_only_the_matching_time_picker() {
     let ctx = egui::Context::default();
     let row = |key: &str| Id::unique(("bp-set-row", DISPLAY, key));
@@ -5437,10 +5511,13 @@ fn w52_disabling_schedule_retires_only_the_matching_time_picker() {
         let origin = ListedChoiceOrigin { section: DISPLAY, row: this, title: "time".into(),
             value: "00:15".into(), options: step.menu.clone().unwrap() };
         picker.route_row(&ctx, origin, step, true);
+        picker.night_draft_hour = Some(22);
         picker.retire_row(DISPLAY, other);
-        assert!(picker.fresh.is_some());
+        assert!(picker.fresh.is_some() && picker.night_draft_hour == Some(22));
         picker.retire_row(DISPLAY, this);
         assert!(picker.fresh.is_none());
+        assert_eq!(picker.close(&ctx),Some((DISPLAY,this)));
+        assert!(picker.night_draft_hour.is_none(), "returning to the row cannot inherit a minute draft");
     }
 }
 

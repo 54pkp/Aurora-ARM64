@@ -717,6 +717,13 @@ impl NightModeSchedule {
         Self { end_minute: (hour as u16 % 24) * 60 + self.end_minute() % 60, ..self }
     }
 
+    /// Accept only an exact, validated endpoint; retain the other end and manual override.
+    pub(crate) fn with_exact_endpoint(mut self, start: bool, minute: u16) -> Option<Self> {
+        if minute >= MINUTES_PER_DAY { return None; }
+        if start { self.start_minute = minute; } else { self.end_minute = minute; }
+        Some(self)
+    }
+
     /// Returns `true` if `minute_of_day` (normalized modulo `1440`) falls inside
     /// `start_minute..end_minute`, handling midnight wrap-around cleanly.
     pub(crate) const fn is_active_at(&self, minute_of_day: u16) -> bool {
@@ -2802,6 +2809,22 @@ pub(crate) fn commit_accessibility_appearance(
 fn commit_accessibility_appearance_at(
     path: &Path, expected: &AccessibilityConfig, desired: &AccessibilityConfig, qa: bool,
 ) -> std::io::Result<AccessibilityConfig> {
+    commit_guarded_appearance_at(path, expected, desired, qa, None)
+}
+
+pub(crate) fn commit_magnifier_appearance(expected: &AccessibilityConfig, desired: &AccessibilityConfig,
+    cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<AccessibilityConfig> {
+    with_accessibility_root(|dir, qa| commit_guarded_appearance_at(&dir.join("accessibility.json"), expected, desired, qa, Some(cancel)))
+}
+
+#[cfg(test)]
+pub(crate) fn test_magnifier_write_at(path: &Path, expected: &AccessibilityConfig, desired: &AccessibilityConfig,
+    cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<AccessibilityConfig> {
+    commit_guarded_appearance_at(path, expected, desired, false, Some(cancel))
+}
+
+fn commit_guarded_appearance_at(path: &Path, expected: &AccessibilityConfig, desired: &AccessibilityConfig,
+    qa: bool, lens: Option<&std::sync::atomic::AtomicBool>) -> std::io::Result<AccessibilityConfig> {
     use std::io::{Error, ErrorKind};
     let _guard = ACCESSIBILITY_PREFS_WRITE.lock().map_err(|_| Error::other("accessibility store unavailable"))?;
     if desired.ui_view_scale != expected.ui_view_scale {
@@ -2809,7 +2832,14 @@ fn commit_accessibility_appearance_at(
     }
     // A changed V can invalidate the coordinates/focus of the initiating
     // control; require a fresh action. Other unrelated appearance fields merge.
-    if read_accessibility_preferences_at(path, true, qa)?.ui_view_scale != expected.ui_view_scale {
+    let disk = read_accessibility_preferences_at(path, true, qa)?;
+    if let Some(cancel) = lens
+        && (cancel.load(std::sync::atomic::Ordering::Acquire) || disk.ui_text_scale_pct != expected.ui_text_scale_pct
+            || disk.magnifier_zoom != expected.magnifier_zoom
+            || super::accessibility::effective_magnifier_zoom(&disk) != super::accessibility::effective_magnifier_zoom(expected)) {
+        return Err(Error::new(ErrorKind::WouldBlock, "magnifier edit owner changed"));
+    }
+    if disk.ui_view_scale != expected.ui_view_scale {
         return Err(Error::new(ErrorKind::WouldBlock, "interface scale preference changed"));
     }
     persist_preference_fields_at(path, &expected.clone().sanitized(), &desired.clone().sanitized(),
@@ -3108,6 +3138,11 @@ mod w08_responsive_scale_tests {
         let updated = later.with_end_hour(8);
         assert_eq!(updated.start_minute(), 23 * 60 + 37);
         assert_eq!(updated.end_minute(), 8 * 60 + 19);
+        let edited = updated.with_exact_endpoint(true, 22 * 60 + 30).unwrap();
+        assert_eq!(edited.end_minute(), updated.end_minute());
+        let edited = edited.with_exact_endpoint(false, 6 * 60 + 45).unwrap();
+        assert_eq!(edited.start_minute(), 22 * 60 + 30);
+        assert!(edited.with_exact_endpoint(true, 1440).is_none());
         assert!(updated.is_active_at(0));
         assert!(!updated.is_active_at(8 * 60 + 19));
     }

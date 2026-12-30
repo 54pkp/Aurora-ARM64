@@ -122,7 +122,57 @@ fn test_night_sample(minute: u16) -> Option<NightWallTime> {
     NightWallTime::from_parts(i64::from(minute) * 60, minute)
 }
 
-fn night_hour_label(hour_of_day: u8, minute: u8) -> String {
+// Below 24 is the hour-navigation stage; only an explicit minute pick commits.
+pub(super) const NIGHT_MINUTE_PICK: usize = 24;
+pub(super) const fn night_minute_key(hour: u8, minute: u8) -> Option<usize> {
+    if hour < 24 && minute < 60 { Some(NIGHT_MINUTE_PICK + hour as usize * 60 + minute as usize) } else { None }
+}
+const fn decode_night_minute(index: usize) -> Option<u16> {
+    if index >= NIGHT_MINUTE_PICK && index < NIGHT_MINUTE_PICK + 1440 { Some((index - NIGHT_MINUTE_PICK) as u16) } else { None }
+}
+fn night_window_pick(change: ChoiceChange, shown: u16) -> Option<u16> {
+    let next = match change {
+        ChoiceChange::Pick(i) => decode_night_minute(i)?,
+        ChoiceChange::Step(delta) => i32::from(shown).saturating_add(delta.signum()).clamp(0, 1439) as u16,
+    };
+    (next < 1440 && next != shown).then_some(next)
+}
+
+fn night_window_note(sdr_editable: bool, cfg: display_ergonomics::NightModeConfig) -> Option<&'static str> {
+    let window = cfg.schedule;
+    if !sdr_editable {
+        Some(night_feedback_text("Schedule locked: confirmed SDR and readable preferences required", "Horaire verrouillé : SDR non confirmé", "Horario bloqueado: SDR sin confirmar", "Расписание заблокировано: SDR не подтверждён", "定时不可编辑：需要确认 SDR 输出并读取已保存设置"))
+    } else if !cfg.schedule_enabled() {
+        Some(night_feedback_text("Turn on the schedule to edit times", "Activez l’horaire pour modifier les heures", "Activa el horario para editar las horas", "Включите расписание для изменения времени", "开启定时后可编辑起止时间"))
+    } else if window.start_minute() == window.end_minute() {
+        Some(night_feedback_text("Equal times: Night Mode will not turn on automatically", "Heures identiques : activation automatique désactivée", "Horas iguales: no se activará automáticamente", "При одинаковом времени автоматического включения не будет", "起止时间相同：夜间模式不会自动启用"))
+    } else { None }
+}
+
+fn night_window_candidate(painted: ColorEditWitness, live: ColorEditWitness, visit: (u64, u64),
+    wake: (u64, u64), enabled: bool, is_start: bool, change: ChoiceChange) -> Option<display_ergonomics::NightModeSchedule> {
+    if !enabled || visit.0 != visit.1 || wake.0 != wake.1 || painted != live || !live.night_mode.schedule_enabled() {
+        return None;
+    }
+    let window = live.night_mode.schedule;
+    let shown = if is_start { window.start_minute() } else { window.end_minute() };
+    window.with_exact_endpoint(is_start, night_window_pick(change, shown)?)
+}
+
+pub(super) fn night_picker_title(title: &str, minutes: bool) -> String {
+    night_picker_title_for(i18n::language(), title, minutes)
+}
+
+pub(super) fn night_picker_title_for(lang: i18n::Lang, title: &str, minutes: bool) -> String {
+    let units = match lang {
+        i18n::Lang::English => ["Hour","Minute"], i18n::Lang::French => ["Heure","Minute"],
+        i18n::Lang::Spanish => ["Hora","Minuto"], i18n::Lang::Russian => ["Час","Минута"],
+        i18n::Lang::SimplifiedChinese => ["小时","分钟"],
+    };
+    format!("{title}: {}", units[usize::from(minutes)])
+}
+
+pub(super) fn night_hour_label(hour_of_day: u8, minute: u8) -> String {
     if minute == 0 {
         hour(hour_of_day)
     } else {
@@ -317,15 +367,8 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     let night_time = night_cfg.requires_wall_clock().then(|| night_wall_time(ctx, night_wake)).flatten();
     let manual_active = night_cfg.manual_active_at(night_time);
     let schedule_enabled = night_cfg.schedule_enabled();
-    let preview_night_strength = night_mode_strength_at(night_cfg, night_time);
-    let preview_params = bp
-        .settings
-        .color_engine
-        .to_pass_params(preview_night_strength.is_some(), preview_night_strength.unwrap_or_default())
-        .with_colorblind(
-            bp.settings.accessibility_cfg.colorblind_mode,
-            bp.settings.accessibility_cfg.colorblind_strength,
-        );
+    let preview_params = confirmed_night_inputs(&bp.settings.color_engine, night_cfg, night_time,
+        &bp.settings.accessibility_cfg).basic;
     if let Some(rx) = &bp.settings.dock_rx {
         match rx.try_recv() {
             Ok((revision, persisted, _probes)) => {
@@ -530,46 +573,40 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     ];
     if schedule_enabled || (steam_skin && !bp.in_game()) {
         let (start, end) = (night_cfg.schedule.start_minute(), night_cfg.schedule.end_minute());
-        let (start_h, end_h) = ((start / 60) as u8, (end / 60) as u8);
-        let (start_m, end_m) = ((start % 60) as u8, (end % 60) as u8);
-        out.push(choice(
-            "disp-night-from",
-            t!("From"),
-            t!("Night Mode Schedule"),
-            night_hour_label(start_h, start_m),
-            !schedule_enabled || start_h == 0,
-            !schedule_enabled || start_h == 23,
-            menu_step((0u8..24).map(|h| night_hour_label(h, start_m)), Some(start_h as usize), move |bp, f, ctx, change| {
-                if !color_paint.night_mode.schedule_enabled() || !bp.settings.night_mode_config().schedule_enabled() {
-                    return;
-                }
-                let next = change.index(24, usize::from(start_h)) as u8;
-                if next != start_h {
-                    edit_display_from_settings(bp, f, ctx, color_paint, Some(night_wake), |_, night| {
-                        night.schedule = night.schedule.with_start_hour(next);
-                    });
-                }
-            }),
-        ));
-        out.push(choice(
-            "disp-night-to",
-            t!("To"),
-            t!("Night Mode Schedule"),
-            night_hour_label(end_h, end_m),
-            !schedule_enabled || end_h == 0,
-            !schedule_enabled || end_h == 23,
-            menu_step((0u8..24).map(|h| night_hour_label(h, end_m)), Some(end_h as usize), move |bp, f, ctx, change| {
-                if !color_paint.night_mode.schedule_enabled() || !bp.settings.night_mode_config().schedule_enabled() {
-                    return;
-                }
-                let next = change.index(24, usize::from(end_h)) as u8;
-                if next != end_h {
-                    edit_display_from_settings(bp, f, ctx, color_paint, Some(night_wake), |_, night| {
-                        night.schedule = night.schedule.with_end_hour(next);
-                    });
-                }
-            }),
-        ));
+        let visit = bp.page_focus_epoch;
+        let paired = steam_skin && !bp.in_game();
+        for (is_start, key, label, shown) in [
+            (true, "disp-night-from", t!("From"), start),
+            (false, "disp-night-to", t!("To"), end),
+        ] {
+            let hour = (shown / 60) as u8;
+            let minute = (shown % 60) as u8;
+            let enabled = schedule_enabled && !hdr_protected && !color_read_unavailable();
+            // Include BOTH endpoints and all edit generations. Identical visible
+            // labels on another profile/wake must not adopt a stale minute dialog.
+            let options = (0u8..24).map(|h| if paired {
+                (format!("night-window:{visit}:{night_wake}:{}:{start}:{end}:{h}", color_paint.revision()), night_hour_label(h, 0))
+            } else { (h.to_string(),night_hour_label(h,minute)) });
+            out.push(choice(key, label, t!("Night Mode Schedule"), night_hour_label(hour, minute),
+                !enabled || if paired { shown == 0 } else { hour == 0 },
+                !enabled || if paired { shown == 1439 } else { hour == 23 },
+                keyed_menu_step(options, Some(usize::from(hour)), move |bp, f, ctx, change| {
+                    if bp.settings.section != DISPLAY { return; }
+                    let change = if paired { change } else {
+                        // The pre-existing non-launcher controls step by hours.
+                        let h = change.index(24,usize::from(hour)) as u8;
+                        let Some(key) = night_minute_key(h,minute) else { return; };
+                        ChoiceChange::Pick(key)
+                    };
+                    refresh_display_feedback(ctx);
+                    if let Some(window) = night_window_candidate(color_paint, bp.settings.color_edit_witness(),
+                        (visit, bp.page_focus_epoch), (night_wake, current_wake_epoch()), enabled && !bp.settings.display_hdr_protected(),
+                        is_start, change) {
+                        edit_display_from_settings(bp, f, ctx, color_paint, Some(night_wake),
+                            |_, night| night.schedule = window);
+                    }
+                })));
+        }
     }
     if manual_active != Some(false) || schedule_enabled || (steam_skin && !bp.in_game()) {
         out.push(choice(
@@ -717,9 +754,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 launcher_scope, dock_visible);
             insert_night_advanced(&mut rows, bp.page_focus_epoch, ctx, color_paint, night_wake,
                 color_known && !bp.settings.display_hdr_protected() && !f.app.demo && !f.app.exiting);
-            if let Some(index) = rows.iter().position(|row| matches!(row, Row::Button {key, ..} if key == ADVANCED_VIEW)) {
+            let lens_at = rows.iter().position(|row| matches!(row, Row::Button {key, ..} if key == ADVANCED_VIEW));
+            let lens_scope = lens_at.and_then(|_| DisplayScaleAnchorScope::live(bp, f, ctx));
+            let lens_pending = poll_magnifier_row(bp, f, ctx, lens_scope);
+            if let Some(index) = lens_at {
                 rows.insert(index + 1, magnifier_scale_row(&bp.settings.accessibility_cfg,
-                    bp.page_focus_epoch, !f.app.demo && !f.app.exiting));
+                    bp.page_focus_epoch, lens_scope.is_some() && !lens_pending, lens_scope, night_wake));
             }
             if let Some(index) = rows.iter().position(|row| matches!(row, Row::Choice {key, ..} if key == "disp-acc-text-scale")) {
                 rows.insert(index + 1, super::account::view_scale_row(bp, f, Some(ctx)));
@@ -1803,6 +1843,11 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
         Row::Info { label, .. } if label == t!("Enable Night Mode Until Morning") => 3,
         _ => 4,
     });
+    let window_note = night_window_note(sdr_editable, painted.night_mode);
+    if let Some(reason) = window_note {
+        let at = night.iter().rposition(|r| matches!(r, Row::Choice { key, .. } if key == "disp-night-to")).map_or(night.len(), |n| n + 1);
+        night.insert(at, Row::Info { label: t!("Night Mode Schedule").into(), value: reason.into() });
+    }
     brightness.extend(night);
     brightness.extend(advanced);
     brightness
@@ -1830,14 +1875,120 @@ fn save_magnifier_scale(
         return Err(Error::new(ErrorKind::InvalidInput, "invalid magnifier scale"));
     }
     let observed = persist(&expected, &desired)?;
-    if magnifier_pct(&observed) != next {
+    if magnifier_pct(&observed) != next || observed.ui_view_scale != expected.ui_view_scale
+        || observed.ui_text_scale_pct != expected.ui_text_scale_pct || observed.magnifier_zoom != expected.magnifier_zoom {
         return Err(Error::new(ErrorKind::WouldBlock, "magnifier scale not confirmed"));
     }
     *live = observed;
     Ok(true)
 }
 
-fn magnifier_scale_row(cfg: &accessibility::AccessibilityConfig, visit: u64, enabled: bool) -> Row {
+#[derive(Clone)]
+struct LensWrite {
+    scope: DisplayScaleAnchorScope,
+    wake: u64,
+    expected: accessibility::AccessibilityConfig,
+    shown: u16,
+    reconciliation: bool,
+    result: std::sync::Arc<std::sync::OnceLock<Result<u16, std::io::ErrorKind>>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LensWrite {
+    fn current(&self, scope: Option<DisplayScaleAnchorScope>, wake: u64,
+        live: &accessibility::AccessibilityConfig) -> bool {
+        Some(self.scope) == scope && self.wake == wake && magnifier_pct(live) == self.shown
+            && self.expected.magnifier_zoom == live.magnifier_zoom
+            && self.expected.ui_view_scale == live.ui_view_scale && self.expected.ui_text_scale_pct == live.ui_text_scale_pct
+    }
+
+    fn start(scope: DisplayScaleAnchorScope, wake: u64, cfg: &accessibility::AccessibilityConfig,
+        shown: u16, next: u16, notify: impl FnOnce() + Send + 'static,
+        persist: impl FnOnce(&accessibility::AccessibilityConfig, &accessibility::AccessibilityConfig,
+            &std::sync::atomic::AtomicBool) -> std::io::Result<accessibility::AccessibilityConfig> + Send + 'static
+    ) -> std::io::Result<Self> {
+        let request = Self { scope, wake, expected: cfg.clone(), shown, reconciliation: false, result: Default::default(), cancelled: Default::default() };
+        let job = request.clone();
+        std::thread::Builder::new().name("magnifier-preference".into()).spawn(move || {
+            let mut confirmed = job.expected;
+            let result = save_magnifier_scale(&mut confirmed, shown, next, |from, to|
+                persist(from, to, &job.cancelled)).and_then(|changed| if changed { Ok(next) }
+                    else { Err(std::io::ErrorKind::InvalidInput.into()) }).map_err(|e| e.kind());
+            let _ = job.result.set(result);
+            notify();
+        })?;
+        Ok(request)
+    }
+
+    // If an old job already reached durable storage just before departure, do
+    // not replay that job in the new visit. Independently read the store on a
+    // new worker, under the current owner/row, without blocking navigation.
+    fn readback(scope: DisplayScaleAnchorScope, wake: u64, cfg: &accessibility::AccessibilityConfig,
+        notify: egui::Context) -> std::io::Result<Self> {
+        let request = Self { scope, wake, expected: cfg.clone(), shown: magnifier_pct(cfg), reconciliation: true,
+            result: Default::default(), cancelled: Default::default() };
+        let job = request.clone();
+        std::thread::Builder::new().name("magnifier-readback".into()).spawn(move || {
+            let outcome = display_ergonomics::with_accessibility_root(|dir,qa|
+                display_ergonomics::read_accessibility_preferences_at(&dir.join("accessibility.json"),false,qa))
+                .and_then(|observed| {
+                    if observed.ui_view_scale == job.expected.ui_view_scale && observed.ui_text_scale_pct == job.expected.ui_text_scale_pct
+                        && observed.magnifier_zoom == job.expected.magnifier_zoom { Ok(magnifier_pct(&observed)) }
+                    else { Err(std::io::ErrorKind::WouldBlock.into()) }
+                }).map_err(|e| e.kind());
+            let _ = job.result.set(outcome);
+            notify.request_repaint();
+        })?;
+        Ok(request)
+    }
+
+    // None means pending, never success. A stale completion cannot mutate any field.
+    fn poll(&self, scope: Option<DisplayScaleAnchorScope>, wake: u64, live: &mut accessibility::AccessibilityConfig)
+        -> Option<std::io::Result<bool>> {
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) || !self.current(scope, wake, live) {
+            self.cancelled.store(true, std::sync::atomic::Ordering::Release);
+            return Some(Ok(false));
+        }
+        let outcome = *self.result.get()?;
+        Some(outcome.map(|confirmed| confirmed != self.shown && live.set_magnifier_zoom_pct(confirmed)).map_err(std::io::Error::from))
+    }
+}
+
+fn lens_write_key() -> Id { Id::unique(("settings-display-lens-write", MAGNIFIER_SCALE)) }
+
+fn poll_magnifier_row(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, scope: Option<DisplayScaleAnchorScope>) -> bool {
+    let Some(job) = ctx.data(|d| d.get_temp::<LensWrite>(lens_write_key())) else { return false; };
+    let wake = current_wake_epoch();
+    let current = !job.cancelled.load(std::sync::atomic::Ordering::Acquire) && job.current(scope,wake,&bp.settings.accessibility_cfg);
+    if !current {
+        job.cancelled.store(true,std::sync::atomic::Ordering::Release);
+        // A job waiting for the shared storage lock will now fail its guard.
+        // Keep its slot until completion so re-entry cannot start an overlapping write.
+        if job.result.get().is_none() { return true; }
+    }
+    match job.poll(scope, wake, &mut bp.settings.accessibility_cfg) {
+        None => true, // navigate normally, but keep the confirmed lens and do not queue another write.
+        Some(result) => {
+            ctx.data_mut(|d| d.remove::<LensWrite>(lens_write_key()));
+            let needs_readback = !job.reconciliation && (result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                || (!current && job.result.get().is_some_and(Result::is_ok)));
+            if let Err(error) = result {
+                if !job.reconciliation { display_save_error(f.actions, t!("Could not save accessibility settings."), error); }
+            }
+            if let Some(new_scope) = scope.filter(|s| needs_readback && s.owner == job.scope.owner && s.login == job.scope.login)
+                && let Ok(refresh) = LensWrite::readback(new_scope,wake,&bp.settings.accessibility_cfg,ctx.clone()) {
+                ctx.data_mut(|d| d.insert_temp(lens_write_key(),refresh));
+                return true;
+            }
+            ctx.request_repaint();
+            false
+        }
+    }
+}
+
+fn magnifier_scale_row(cfg: &accessibility::AccessibilityConfig, visit: u64, enabled: bool,
+    painted_scope: Option<DisplayScaleAnchorScope>, painted_wake: u64) -> Row {
+    let (painted_view, painted_text, painted_lens) = (cfg.ui_view_scale, cfg.ui_text_scale_pct, cfg.magnifier_zoom);
     let levels = accessibility::MAGNIFIER_ZOOM_STEPS;
     let shown = magnifier_pct(cfg);
     let selected = levels.iter().position(|&level| level == shown);
@@ -1850,9 +2001,17 @@ fn magnifier_scale_row(cfg: &accessibility::AccessibilityConfig, visit: u64, ena
             || !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx))
         { return; }
         let next = levels[change.index(levels.len(), index)];
-        if let Err(error) = save_magnifier_scale(&mut bp.settings.accessibility_cfg, shown, next,
-            display_ergonomics::commit_accessibility_appearance) {
-            display_save_error(f.actions, t!("Could not save accessibility settings."), error);
+        let Some(scope) = DisplayScaleAnchorScope::live(bp, f, ctx) else { return; };
+        let live = &bp.settings.accessibility_cfg;
+        if Some(scope) != painted_scope || painted_wake != current_wake_epoch() || live.ui_view_scale != painted_view
+            || live.ui_text_scale_pct != painted_text || live.magnifier_zoom != painted_lens
+            || next == shown || magnifier_pct(live) != shown
+            || ctx.data(|d| d.get_temp::<LensWrite>(lens_write_key()).is_some()) { return; }
+        let notify = ctx.clone();
+        match LensWrite::start(scope, current_wake_epoch(), &bp.settings.accessibility_cfg, shown, next,
+            move || notify.request_repaint(), display_ergonomics::commit_magnifier_appearance) {
+            Ok(job) => ctx.data_mut(|d| d.insert_temp(lens_write_key(), job)),
+            Err(error) => display_save_error(f.actions, t!("Could not save accessibility settings."), error),
         }
         ctx.request_repaint();
     }) };
@@ -1964,18 +2123,42 @@ impl TintAxis {
 /// target locally while the scheduled effect is off.
 pub(super) fn night_ramp(ctx: &egui::Context, cfg: display_ergonomics::NightModeConfig) -> [[u8; 3]; 16] {
     let time = cfg.requires_wall_clock().then(|| night_wall_time(ctx, current_wake_epoch())).flatten();
-    let live = night_mode_strength_at(cfg, time).is_some();
+    // A timer says when the effect is wanted, not whether it reached the
+    // screen. A neutral ramp is used both for confirmed output (no second
+    // tint) and a paused, explicitly unconfirmed preview.
+    let preview = night_preview_state(cfg, time,
+        |tint, strength| color_pass::advanced_night_applied(ctx, tint, strength));
     let matrix = color_pass::compute_ctm_3x3(&color_pass::DisplayColorParams {
         temperature_k: u32::from(cfg.clamped_kelvin()), ..Default::default()
     });
     std::array::from_fn(|i| {
         let pixel = [i as u8 * 17; 3];
-        if live { return pixel; }
+        if preview != NightPreview::Modelled { return pixel; }
         if let Some(tint) = cfg.advanced {
             return color_pass::advanced_night_sample(pixel, tint, night_kelvin_strength(cfg));
         }
         color_pass::apply_ctm_to_srgb(&matrix, pixel)
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NightPreview { Modelled, Paused, Applied }
+
+fn night_preview_state(cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
+    applied: impl FnOnce(NightTint, f32) -> bool) -> NightPreview {
+    match cfg.configured_state_at(time) {
+        Some(false) => NightPreview::Modelled,
+        Some(true) if cfg.advanced.is_some_and(|tint| applied(tint, night_kelvin_strength(cfg))) => NightPreview::Applied,
+        _ => NightPreview::Paused,
+    }
+}
+
+fn night_preview_label(state: NightPreview) -> &'static str {
+    match state {
+        NightPreview::Modelled => night_feedback_text("Modelled target", "Cible modélisée", "Objetivo simulado", "Модель цели", "目标效果模拟"),
+        NightPreview::Paused => night_feedback_text("Preview paused: output unconfirmed", "Aperçu en pause : sortie non confirmée", "Vista previa en pausa: salida sin confirmar", "Предпросмотр приостановлен: вывод не подтверждён", "预览暂停：尚未确认实际输出"),
+        NightPreview::Applied => t!("Applied in this window"),
+    }
 }
 
 fn night_feedback_text(en: &'static str, fr: &'static str, es: &'static str,
@@ -2049,7 +2232,13 @@ fn insert_night_advanced(rows: &mut Vec<Row>, visit: u64, ctx: &egui::Context,
                 }
             })));
     let available = supports_night_tint(ctx);
-    let mut at = index + 2;
+    let cfg = painted.night_mode;
+    let time = cfg.requires_wall_clock().then(|| night_wall_time(ctx, wake)).flatten();
+    let preview = night_preview_state(cfg, time, |tint, strength|
+        wake == current_wake_epoch() && color_pass::advanced_night_applied(ctx, tint, strength));
+    rows.insert(index + 2, Row::Info { label: t!("Night Mode Tint").into(),
+        value: night_preview_label(preview).into() });
+    let mut at = index + 3;
     if available || painted.night_mode.advanced.is_some() {
         for axis in [TintAxis::Hue, TintAxis::Peak, TintAxis::Shadow] {
             rows.insert(at, axis.row(painted, visit, wake, available));
@@ -2203,7 +2392,7 @@ mod w06_display_controls_tests {
             assert_eq!(cfg.magnifier_zoom, original.magnifier_zoom);
             assert_eq!(magnifier_pct(&cfg), next);
             let Row::Choice { key, value, wide_slider: Some(slider), slider_fraction, .. }
-                = magnifier_scale_row(&cfg, 3, true) else { panic!() };
+                = magnifier_scale_row(&cfg, 3, true, None, 0) else { panic!() };
             assert_eq!(key, MAGNIFIER_SCALE);
             assert_eq!(value, format!("{next}%"));
             assert_eq!(slider.kind, WideSliderKind::Magnifier);
@@ -2348,7 +2537,9 @@ mod w06_display_controls_tests {
         };
         assert_eq!(night_tint_status(&ctx, cfg, 0, false), t!("Unavailable"));
         assert_eq!(night_tint_status(&ctx, cfg, 0, true), t!("Saved · effect unconfirmed"));
-        assert_eq!(night_ramp(&ctx, cfg)[8], [136; 3], "do not double tint active samples");
+        assert_eq!(night_preview_state(cfg, None, |_, _| false), NightPreview::Paused);
+        assert_eq!(night_preview_state(cfg, None, |t, s| t == tint && s == 1.0), NightPreview::Applied);
+        assert_eq!(night_ramp(&ctx, cfg)[8], [136; 3], "unconfirmed active output stays paused, not labelled applied");
         cfg.enabled = false;
         assert_eq!(night_tint_status(&ctx, cfg, 0, true), t!("Saved · inactive"));
         assert_eq!(night_ramp(&ctx, cfg)[8], color_pass::advanced_night_sample([136; 3], tint, 1.0));
@@ -3100,6 +3291,84 @@ mod w09_st04_scale_tests {
         assert!(ScaleRowPaint::capture(&bp, &ctx).current(&bp, &ctx));
     }
 
+    #[test]
+    fn m29ye_magnifier_slider_does_not_block_paint_and_routes_only_current_receipt() {
+        use crate::bigpicture::focus::{Focus, Place};
+        use std::sync::mpsc::{channel, sync_channel};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accessibility.json");
+        let wait = Duration::from_secs(5);
+        let scope = w52_display_anchor_scope(7);
+        let mut live = accessibility::AccessibilityConfig::default();
+        live.ui_view_scale = Some(ViewScalePreference::Manual(1.25));
+        live.set_ui_text_scale_pct(140);
+        std::fs::write(&path, live.to_json_pretty().unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut focus = Focus::default();
+        let lens = Id::unique(MAGNIFIER_SCALE);
+        let other = Id::unique("next-real-display-row");
+        for (shown,next) in [(150,200),(200,300)] {
+            let (entered, entered_rx) = channel();
+            let (release, latch) = sync_channel(1);
+            let (done, done_rx) = channel();
+            let file = path.clone();
+            let job = LensWrite::start(scope,9,&live,shown,next,move || { let _ = done.send(()); },
+                move |from,to,cancel| {
+                    entered.send(()).unwrap();
+                    latch.recv_timeout(wait).map_err(|_| std::io::ErrorKind::TimedOut)?;
+                    display_ergonomics::test_magnifier_write_at(&file,from,to,cancel)
+                }).unwrap();
+            entered_rx.recv_timeout(wait).expect("worker reached storage; latch still closed");
+            focus.current = Some(lens);
+            for direction in [None, Some(crate::bigpicture::focus::Dir::Down)] {
+                let mut output = ctx.run_ui(egui::RawInput { focused:true, screen_rect:Some(scope.bounds), ..Default::default() }, |ui| {
+                    assert!(job.poll(Some(scope),9,&mut live).is_none(), "paint did not wait for the store");
+                    assert_eq!(magnifier_pct(&live),shown);
+                    focus.begin_drawer(ui,direction,false,|_| false,false);
+                    for (id,y) in [(lens,30.0),(other,100.0)] {
+                        focus.item(ui,id,Rect::from_min_size(pos2(20.0,y),vec2(220.0,48.0)),scope.bounds,Place::Page);
+                    }
+                    focus.end(&[lens],lens);
+                });
+                crate::test_textures::finish_frame(&ctx,&mut output);
+            }
+            assert_eq!(focus.current,Some(other),"the next frame can navigate before storage is released");
+            release.send(()).unwrap(); done_rx.recv_timeout(wait).unwrap();
+            assert_eq!(magnifier_pct(&live),shown,"worker cannot mutate the UI lens");
+            let new_visit = DisplayScaleAnchorScope { visit:scope.visit + 1, ..scope };
+            // A genuinely completed write still needs the correct row owner, visit,
+            // wake, current thumb and independent appearance state to be published.
+            assert!(!job.current(Some(new_visit),9,&live));
+            assert!(!job.current(Some(DisplayScaleAnchorScope { owner:scope.owner+1,..scope }),9,&live));
+            assert!(!job.current(Some(scope),10,&live));
+            let mut changed = live.clone(); changed.set_ui_text_scale_pct(125);
+            assert!(!job.current(Some(scope),9,&changed));
+            changed = live.clone(); changed.ui_view_scale = None;
+            assert!(!job.current(Some(scope),9,&changed));
+            assert!(job.poll(Some(scope),9,&mut live).unwrap().unwrap());
+            assert_eq!(magnifier_pct(&live),next);
+            assert_eq!(live.ui_view_scale,Some(ViewScalePreference::Manual(1.25)));
+            assert_eq!(live.ui_text_scale_pct,140);
+            assert_eq!(display_ergonomics::read_accessibility_preferences_at(&path,false,false).unwrap(),live);
+        }
+        let not_saved = live.clone();
+        let (notify, done) = channel();
+        let failure = LensWrite::start(scope,9,&live,300,150,move || {let _=notify.send(());},
+            |_,_,_| Err(std::io::ErrorKind::PermissionDenied.into())).unwrap();
+        done.recv_timeout(wait).unwrap();
+        assert_eq!(failure.poll(Some(scope),9,&mut live).unwrap().unwrap_err().kind(),std::io::ErrorKind::PermissionDenied);
+        // A receipt from the old visit is discarded even if its disk write succeeded.
+        let (notify,done)=channel();
+        let file=path.clone();
+        let retired = LensWrite::start(scope,9,&live,300,150,move || {let _=notify.send(());},
+            move |from,to,cancel| display_ergonomics::test_magnifier_write_at(&file,from,to,cancel)).unwrap();
+        done.recv_timeout(wait).unwrap();
+        assert!(!retired.poll(Some(DisplayScaleAnchorScope {visit:8,..scope}),9,&mut live).unwrap().unwrap());
+        assert!(!retired.poll(Some(scope),9,&mut live).unwrap().unwrap());
+        assert_eq!(live,not_saved);
+    }
+
     fn w52_display_anchor_scope(visit: u64) -> DisplayScaleAnchorScope {
         DisplayScaleAnchorScope {
             owner: 42, login: 3, connection: Some(4), visit, opened: 5, wake: 6,
@@ -3705,6 +3974,19 @@ fn night_mode_strength_at(cfg: display_ergonomics::NightModeConfig, time: Option
         return None;
     }
     Some(night_kelvin_strength(cfg))
+}
+
+struct ConfirmedNightInputs {
+    basic: color_pass::DisplayColorParams,
+    curve: color_pass::DisplayColorParams,
+    strength: Option<f32>,
+}
+fn confirmed_night_inputs(engine: &color_pass::DisplayColorEngine, cfg: display_ergonomics::NightModeConfig,
+    time: Option<NightWallTime>, appearance: &accessibility::AccessibilityConfig) -> ConfirmedNightInputs {
+    let strength = night_mode_strength_at(cfg, time);
+    let curve = engine.to_pass_params(strength.is_some(), strength.unwrap_or_default())
+        .with_colorblind(appearance.colorblind_mode, appearance.colorblind_strength);
+    ConfirmedNightInputs { basic: curve.with_confirmed_night_target(cfg.clamped_kelvin()), curve, strength }
 }
 
 fn night_kelvin_strength(cfg: display_ergonomics::NightModeConfig) -> f32 {
@@ -7450,21 +7732,15 @@ impl SettingsState {
         let cfg = self.night_mode_config();
         let time = cfg.requires_wall_clock().then(|| night_wall_time(ctx, wake_epoch)).flatten();
         self.last_wake_epoch = wake_epoch;
-        let strength = night_mode_strength_at(cfg, time);
-        let params = self
-            .color_engine
-            .to_pass_params(strength.is_some(), strength.unwrap_or_default())
-            .with_colorblind(
-                self.accessibility_cfg.colorblind_mode,
-                self.accessibility_cfg.colorblind_strength,
-            );
+        let ConfirmedNightInputs { basic, curve, strength } = confirmed_night_inputs(&self.color_engine,
+            cfg, time, &self.accessibility_cfg);
         let plan = color_pass::evaluate_color_pipeline_for_scanout(
-            &params,
+            &basic,
             hdr_or_auto_hdr_active || current_wake_epoch() != wake_epoch,
             color_pass::live_compositor_supports_ctm(),
             direct_scanout_protected(feedback, color_pass::live_direct_scanout_active()),
         );
-        color_pass::with_advanced_night(ctx, plan, cfg.advanced, strength, &params)
+        color_pass::with_advanced_night(ctx, plan, cfg.advanced, strength, &curve)
     }
 }
 
@@ -7611,6 +7887,77 @@ mod w27_night_mode_tests {
     }
 
     #[test]
+    fn night_target_kelvin_does_not_drift_with_daytime_white_point() {
+        use color_pass::{ColorPassPlan, DisplayColorParams, evaluate_color_pipeline_for_scanout as evaluate};
+        COLOR_PREFERENCE_RECEIPT.set(None);
+        let ctx = egui::Context::default();
+        let mut state = SettingsState::default();
+        for (day, target, expected) in [(8000,4000,4000),(5000,4000,4000),(3500,4000,3500),(8000,6500,8000)] {
+            let mut disk = DisplayColorPersist::default();
+            disk.color_settings.set_temperature_k(day);
+            disk.night_mode.enabled = true;
+            disk.night_mode.use_schedule = true;
+            disk.night_mode.schedule = display_ergonomics::NightModeSchedule::from_hm(22,30,6,45);
+            disk.night_mode.color_temp_kelvin = target;
+            publish_display_readback(&mut state, &ctx, disk);
+            let cfg = state.night_mode_config();
+            for (minute, white) in [(1439,expected), (405,day), (1350,expected)] {
+                let input = confirmed_night_inputs(&state.color_engine, cfg, test_night_sample(minute), &state.accessibility_cfg);
+                assert_eq!(input.curve.temperature_k, day, "custom curves retain their daytime base");
+                assert_eq!(input.basic.temperature_k, white);
+                let reference = DisplayColorParams { temperature_k: white, ..DisplayColorParams::default() };
+                assert_eq!(color_pass::compute_ctm_3x3(&input.basic), color_pass::compute_ctm_3x3(&reference));
+                assert_eq!(evaluate(&input.basic,false,true,false),evaluate(&reference,false,true,false));
+                assert_eq!(evaluate(&input.basic,false,false,false),evaluate(&reference,false,false,false), "Tier2 is an approximation");
+                let unknown = RuntimeOutputFeedback { managed: true, mapping: color_pass::OutputColorMapping::Unconfirmed, ..Default::default() };
+                assert_eq!(evaluate(&input.basic,hdr_feedback_protected(unknown,false,false),true,false),ColorPassPlan::BypassedForHdr);
+                assert_eq!(evaluate(&input.basic,false,false,true),ColorPassPlan::BypassedForDirectScanout);
+            }
+        }
+        COLOR_PREFERENCE_RECEIPT.set(None);
+    }
+
+    #[test]
+    fn night_window_exact_minutes_commit_and_cancel() {
+        use display_ergonomics::NightModeSchedule;
+        COLOR_PREFERENCE_RECEIPT.set(None);
+        let ctx = egui::Context::default();
+        let mut state = SettingsState::default();
+        let mut disk = DisplayColorPersist::default();
+        disk.night_mode.enabled = true; disk.night_mode.use_schedule = true;
+        disk.night_mode.schedule = NightModeSchedule::from_hm(21,0,6,0);
+        publish_display_readback(&mut state, &ctx, disk);
+        let mut writes = 0;
+        for (start,h,m) in [(true,22,30),(false,6,45)] {
+            let old = state.color_edit_witness();
+            let change = ChoiceChange::Pick(night_minute_key(h,m).unwrap());
+            let select = |visit, wake, enabled, c| night_window_candidate(old,old,visit,wake,enabled,start,c);
+            assert!(select((7,7),(1,1),true,ChoiceChange::Pick(usize::from(h))).is_none(), "opening an hour cannot save");
+            assert!(select((7,8),(1,1),true,change).is_none());
+            assert!(select((7,7),(1,2),true,change).is_none());
+            assert!(select((7,7),(1,1),false,change).is_none());
+            let next = select((7,7),(1,1),true,change).unwrap();
+            assert!(commit_confirmed_display(&mut state,&ctx,old,|_,n| n.schedule = next,|from,to| {
+                assert_eq!(*from,disk); writes += 1; disk = *to; Ok(disk)
+            }).unwrap());
+            assert!(night_window_candidate(old,state.color_edit_witness(),(7,7),(1,1),true,start,change).is_none());
+        }
+        assert_eq!(writes,2);
+        let reopened: DisplayColorPersist = serde_json::from_slice(&serde_json::to_vec(&disk).unwrap()).unwrap();
+        let window = reopened.night_mode.schedule;
+        assert_eq!((window.start_minute(),window.end_minute()),(1350,405));
+        assert_eq!(window.format_window(), "22:30 - 06:45");
+        for (m,active) in [(1349,false),(1350,true),(404,true),(405,false)] { assert_eq!(window.is_active_at(m),active); }
+        let equal = window.with_exact_endpoint(false,1350).unwrap();
+        assert!(!(0..1440).any(|m| equal.is_active_at(m)));
+        let mut cfg = reopened.night_mode; cfg.schedule = equal;
+        assert!(night_window_note(true,cfg).is_some());
+        assert!(night_window_note(true,reopened.night_mode).is_none());
+        assert!(night_window_note(false,reopened.night_mode).is_some());
+        COLOR_PREFERENCE_RECEIPT.set(None);
+    }
+
+    #[test]
     fn w52_night_kelvin_confirmed_profile_roundtrip_rejects_old_paint_and_exact_noop() {
         COLOR_PREFERENCE_RECEIPT.set(None);
         let ctx = egui::Context::default();
@@ -7634,6 +7981,9 @@ mod w27_night_mode_tests {
         assert_eq!(writes, 1);
         let fresh = companion.color_edit_witness();
         assert_eq!(fresh.night_mode.color_temp_kelvin, 6500);
+        let neutral = confirmed_night_inputs(&companion.color_engine, fresh.night_mode, test_night_sample(0),
+            &companion.accessibility_cfg);
+        assert_eq!(neutral.basic.temperature_k, companion.color_engine.settings.sanitized().temperature_k);
         assert_eq!(night_warmth_target(fresh.night_mode.clamped_kelvin(), ChoiceChange::Pick(0)), None);
         assert!(commit_confirmed_display(&mut companion, &ctx, old,
             |_, night| night.color_temp_kelvin = 2800, |_, _| panic!("old paint may not write")).is_err());

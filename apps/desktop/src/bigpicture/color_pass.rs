@@ -604,7 +604,24 @@ impl Default for DisplayColorParams {
     }
 }
 
+/// A neutral night leaves the independently configured daytime white point intact.
+const fn confirmed_night_white_point(day: u32, target: u32, active: bool) -> u32 {
+    if !active || target >= TEMPERATURE_DEFAULT_K || day <= target { return day; }
+    if target < TEMPERATURE_MIN_K { TEMPERATURE_MIN_K } else { target }
+}
+
 impl DisplayColorParams {
+    /// Resolve the confirmed basic target once, before either SDR tier samples it.
+    /// Advanced curves separately receive the original unmodified daytime inputs.
+    pub(crate) fn with_confirmed_night_target(self, kelvin: u16) -> Self {
+        let mut p = self.sanitized();
+        p.temperature_k = confirmed_night_white_point(p.temperature_k, u32::from(kelvin),
+            p.night_mode_enabled && p.night_mode_strength > 0.0);
+        p.night_mode_enabled = false;
+        p.night_mode_strength = 0.0;
+        p
+    }
+
     /// Attach a colorblind filter mode and strength (`0.0..=1.0`), returning sanitized params.
     pub fn with_colorblind(mut self, mode: ColorblindFilterMode, strength: f32) -> Self {
         self.colorblind_mode = mode;
