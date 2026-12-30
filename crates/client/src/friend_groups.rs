@@ -119,13 +119,19 @@ impl ReadState {
             Update::Bound=>{}
             Update::Observed{turn,groups} if self.scope==Some(scope) && *turn>self.turn => {
                 self.turn=*turn;
-                self.revision=self.revision.saturating_add(1);
                 // The actor sends the already intersected current roster. If
                 // this reducer has not yet seen the same current relation,
                 // never turn a partial intersection into confirmed filters.
-                self.current=groups.as_ref().filter(|groups|groups.iter().all(|g|
-                    g.members.iter().all(|id|*id!=owner && friends.get(id)==Some(&Relationship::Friend))
-                )).map(|groups| {
+                let visible = groups.as_ref().filter(|groups| groups.iter().all(|g|
+                    g.members.iter().all(|id| *id != owner && friends.get(id) == Some(&Relationship::Friend))
+                ));
+                // A newer receipt still advances the replay floor, but an
+                // identical current projection must not retire rendered rows.
+                if visible == self.current.as_ref().map(|snapshot| &snapshot.groups) {
+                    return;
+                }
+                self.revision=self.revision.saturating_add(1);
+                self.current=visible.map(|groups| {
                     let mut snapshot=FriendGroupsSnapshot{scope,revision:self.revision,
                         groups:groups.to_vec(),classified:Vec::new()};
                     snapshot.rebuild_union();snapshot
@@ -154,5 +160,47 @@ impl ReadState {
         let snapshot=self.current.as_ref()?;
         (live && owner!=0 && login!=0 && snapshot.scope.owner==owner && snapshot.scope.login==login
             && self.scope==Some(snapshot.scope)).then_some(snapshot)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m26b_friend_group_revision_changes_only_for_visible_changes() {
+        let first = Scope::current(1, 10, 0, true).unwrap();
+        let next = Scope::current(1, 11, 2, true).unwrap();
+        let other = Scope::current(9, 12, 0, true).unwrap();
+        let members = HashMap::from([(2, Relationship::Friend)]);
+        let groups = vec![FriendGroup { id: 3, name: "same".into(), members: vec![2] }];
+        let mut state = ReadState::default();
+        state.receive(&FriendGroupsReceipt::bound(first), 1, 10, true, &members);
+        let known = |scope, turn| FriendGroupsReceipt::observed(scope, turn, Some(groups.clone()));
+        state.receive(&known(first, 1), 1, 10, true, &members);
+        let key = state.current(1, 10, true).unwrap().revision_key();
+        assert_eq!(key.2, 0);
+        state.receive(&known(first, 3), 1, 10, true, &members);
+        assert_eq!(state.current(1, 10, true).unwrap().revision_key(), key);
+
+        // Even unchanged content consumes its turn so a late older unknown
+        // cannot hide the row or reset the focus after a reconnect.
+        state.receive(&FriendGroupsReceipt::observed(first, 2, None), 1, 10, true, &members);
+        assert_eq!(state.current(1, 10, true).unwrap().revision_key(), key);
+        state.prune(&HashMap::new());
+        let pruned = state.current(1, 10, true).unwrap().revision_key();
+        assert_ne!(pruned, key);
+        state.receive(&known(first, 3), 1, 10, true, &members);
+        assert!(state.current(1, 10, true).unwrap().classified_members().is_empty());
+
+        state.receive(&FriendGroupsReceipt::bound(next), 1, 11, true, &members);
+        state.receive(&known(first, 50), 1, 11, true, &members);
+        assert!(state.current(1, 11, true).is_none());
+        state.receive(&known(next, 1), 1, 11, true, &members);
+        assert_eq!(state.current(1, 11, true).unwrap().revision_key().2, 2);
+        state.receive(&FriendGroupsReceipt::bound(other), 9, 12, true, &members);
+        state.receive(&known(next, 99), 9, 12, true, &members);
+        assert!(state.current(9, 12, true).is_none());
     }
 }

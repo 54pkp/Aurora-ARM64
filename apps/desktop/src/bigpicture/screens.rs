@@ -25851,8 +25851,10 @@ fn friend_roster(
 fn current_friend_category_snapshot(state:&client::State,owner:Option<u64>)->Option<&client::FriendGroupsSnapshot>{
     let owner=owner.filter(|id|*id!=0)?;
     let snapshot=state.friend_groups_snapshot()?;
-    let (current,login,connection,revision)=snapshot.revision_key();
-    (owner==current&&state.steam_id==owner&&state.launch_epoch==login&&login!=0&&connection!=0&&revision!=0)
+    let revision=snapshot.revision_key();
+    let (current,login,_,_)=revision;
+    (owner==current&&state.steam_id==owner&&state.launch_epoch==login
+        &&friend_categories::valid_revision(revision))
         .then_some(snapshot)
 }
 
