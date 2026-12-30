@@ -173,6 +173,19 @@ impl MenuCard {
     }
 }
 
+// A secondary click synthesized by egui from a long touch is not a
+// raw secondary mouse edge. Keep the exact original raw touch contact
+// tied to the same complete card; scroll/repack cannot transfer it.
+fn menu_touch_edges(card: MenuCard, prior: Option<(MenuCard, crate::bigpicture::RecordingContactDown)>,
+    events: &[egui::Event]) -> (Option<crate::bigpicture::RecordingContactDown>, bool) {
+    let down = prior.filter(|(old, down)| *old == card
+        && matches!(down.contact, crate::bigpicture::RecordingContact::Touch(..))).map(|(_, down)| down);
+    if down.is_none() && !events.iter().any(|event| matches!(event, egui::Event::Touch { .. })) {
+        return (None, false);
+    }
+    crate::bigpicture::recording_contact_edges(events, card.hit, down, true)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct MenuPaint {
     stamp: (u64, u64),
@@ -189,7 +202,7 @@ impl MenuPaint {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod native {
-    use super::{Candidate, MenuCard, MenuPaint, Packed, Plan, Rank, Source};
+    use super::{Candidate, MenuCard, MenuPaint, Packed, Plan, Rank, Source, menu_touch_edges};
     use super::super::*;
     use std::collections::HashMap;
     use client::collections::local::Member;
@@ -253,6 +266,7 @@ mod native {
         frame: u64,
         scope: Id,
         card: MenuCard,
+        touch: Option<crate::bigpicture::RecordingContactDown>,
     }
 
     #[derive(Default)]
@@ -449,12 +463,22 @@ mod native {
         let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-collection-mixed",paging);
         activation.active &= !ui.ctx().will_discard();
         let secondary = Secondary::read(ui);
+        let (touch_event, touch_start) = ui.input(|input| {
+            let events = &input.raw.events;
+            (events.iter().any(|event| matches!(event, egui::Event::Touch { .. })),
+                events.iter().find_map(|event| match event {
+                    egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } => Some(*pos),
+                    _ => None,
+                }))
+        });
+        let touch_active = touch_event || before_contact.is_some_and(|c| c.touch.is_some());
         let menu_allowed = interactive && activation.active && activation.resting && !manual
-            && !activation.pointer_busy && !secondary.invalid && !restored && !returning
+            && (!activation.pointer_busy || touch_active) && !secondary.invalid && !restored && !returning
             && empty_return.is_none() && !old_removed && recovering.is_none();
         let stamp = (ui.ctx().cumulative_frame_nr(), ui.ctx().cumulative_pass_nr());
         let menu_scope = activation.paint.current.epoch.map(|(_, scope)| scope);
         let before_contact = before_contact.filter(|c| menu_allowed && secondary.press.is_none()
+            && c.touch.is_some() == touch_active
             && Some(c.scope) == menu_scope
             && (c.frame == stamp.0 || c.frame.checked_add(1) == Some(stamp.0)));
         let mut next_contact = None;
@@ -472,7 +496,8 @@ mod native {
             if recovering==Some(r.focus)&&manual&&hit.focused{bp.focus.moved=false;}
             let identity = r.focus.with((&r.key,r.return_route));
             let allowed=activation.allow(bp,ui,identity,hit_rect,body,&hit);
-            if allowed&&!secondary.busy()&&!restored&&!returning&&empty_return.is_none()&&!old_removed&&recovering!=Some(r.focus)&&action.is_none()&&r.key.valid(collection.owner()){
+            let touch_secondary = touch_active && hit.response.as_ref().is_some_and(|r| r.secondary_clicked());
+            if allowed&&!secondary.busy()&&!touch_secondary&&!restored&&!returning&&empty_return.is_none()&&!old_removed&&recovering!=Some(r.focus)&&action.is_none()&&r.key.valid(collection.owner()){
                 action=Some(LibraryAction::OpenCollectionMember{collection:collection.clone(),member:r.key.clone()});
                 if let Some(raw)=r.return_route {
                     ui.data_mut(|d|d.insert_temp(return_key,ReturnRoute{scope,collection:collection.clone(),typed:r.focus,member:r.key.clone(),raw}));
@@ -480,8 +505,9 @@ mod native {
             }
             // Only the secondary contact's actual row needs this lookup.
             // Keyboard/controller evidence is made once, from final focus below.
-            let menu_card = if menu_allowed && secondary.busy()
+            let menu_card = if menu_allowed && (secondary.busy() || touch_active)
                 && (secondary.press.is_some_and(|p| hit_rect.contains(p))
+                    || touch_start.is_some_and(|p| hit_rect.contains(p))
                     || before_contact.is_some_and(|contact| contact.card.focus == r.focus))
                 && r.key.valid(collection.owner())
             {
@@ -489,13 +515,24 @@ mod native {
                     MenuCard::presented(r.focus, app, hit_rect, body, activation.paint.previous.complete.get(&identity).copied()))
             } else { None };
             if let (Some(card), Some(scope), Some(response)) = (menu_card, menu_scope, hit.response.as_ref()) {
-                let fresh = response.enabled() && secondary.press.is_some_and(|pos| card.hit.contains(pos));
-                let continuous = before_contact.is_some_and(|contact| contact.card == card);
-                if (fresh || continuous) && response.enabled() {
-                    if secondary.release.is_some_and(|pos| card.hit.contains(pos)) && response.secondary_clicked() {
+                if touch_active && response.enabled() {
+                    let prior = before_contact.and_then(|contact| contact.touch.map(|down| (contact.card, down)));
+                    let (down, released) = ui.input(|input|
+                        menu_touch_edges(card, prior, &input.raw.events));
+                    if response.secondary_clicked() && (released || down.is_some()) {
                         clicked_menu = Some(card);
-                    } else if secondary.down {
-                        next_contact = Some(MenuContact { frame: stamp.0, scope, card });
+                    } else if let Some(down) = down {
+                        next_contact = Some(MenuContact { frame: stamp.0, scope, card, touch: Some(down) });
+                    }
+                } else {
+                    let fresh = response.enabled() && secondary.press.is_some_and(|pos| card.hit.contains(pos));
+                    let continuous = before_contact.is_some_and(|contact| contact.card == card);
+                    if (fresh || continuous) && response.enabled() {
+                        if secondary.release.is_some_and(|pos| card.hit.contains(pos)) && response.secondary_clicked() {
+                            clicked_menu = Some(card);
+                        } else if secondary.down {
+                            next_contact = Some(MenuContact { frame: stamp.0, scope, card, touch: None });
+                        }
                     }
                 }
             }
@@ -538,7 +575,7 @@ mod native {
         }
         paint_focus_last(&mut visible, |(i, ..)| Some(*i) == focus_index);
         let menu_card = if menu_allowed && action.is_none() && !bp.focus.moved {
-            if secondary.busy() {
+            if secondary.busy() || touch_active {
                 clicked_menu
             } else {
                 focus_index.and_then(|i| {
@@ -692,6 +729,36 @@ mod tests{
         proof.secondary=true;
         assert_eq!(proof.admit((12,19),Some(steam),Some(42),false),Some(42));
         assert_eq!(proof.admit((13,20),Some(steam),Some(42),false),None);
+    }
+
+    #[test]
+    fn m24s_mixed_long_touch_does_not_transfer_after_reorder_or_scroll() {
+        use egui::{Event, TouchDeviceId, TouchId, TouchPhase, pos2, vec2, Rect};
+        let hit = Rect::from_min_size(pos2(20.0, 20.0), vec2(90.0, 140.0));
+        let body = hit.expand(15.0);
+        let card = MenuCard::presented(Id::new("steam-10"), 10, hit, body, Some(hit)).unwrap();
+        let touch = |phase, pos| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
+            phase, pos, force: None };
+        let start = touch(TouchPhase::Start, hit.center());
+        let end = touch(TouchPhase::End, hit.center());
+        assert!(!menu_touch_edges(card, None, &[end.clone()]).1);
+        let mouse = Event::PointerButton { pos: hit.center(), button: egui::PointerButton::Primary,
+            pressed: true, modifiers: egui::Modifiers::NONE };
+        assert!(menu_touch_edges(card, None, &[mouse]).0.is_none());
+        let (down, released) = menu_touch_edges(card, None, &[start.clone()]);
+        assert!(!released);
+        let down = down.unwrap();
+        assert!(menu_touch_edges(card, Some((card, down)), &[]).0.is_some());
+        assert!(menu_touch_edges(card, Some((card, down)), &[end.clone()]).1);
+        let other = MenuCard::presented(Id::new("steam-11"), 11, hit, body, Some(hit)).unwrap();
+        assert!(!menu_touch_edges(other, Some((card, down)), &[end.clone()]).1);
+        let moved = hit.translate(vec2(0.0, 2.0));
+        let reordered = MenuCard::presented(card.focus, card.app, moved, body, Some(moved)).unwrap();
+        assert!(!menu_touch_edges(reordered, Some((card, down)), &[end.clone()]).1);
+        let (now, released) = menu_touch_edges(card, Some((card, down)),
+            &[touch(TouchPhase::Move, hit.center() + vec2(0.0, 20.0))]);
+        assert!(now.is_none() && !released);
+        assert!(!menu_touch_edges(card, now.map(|down| (card, down)), &[end]).1);
     }
 
     #[test]
