@@ -10524,6 +10524,18 @@ impl BigPicture {
         matches!(page, Page::Voice(session, _) if steam_ui::voice_session(state) == Some(session))
     }
 
+    fn detail_reader_scope(&self,ctx:&egui::Context,app:&SteamApp)->Option<focus::reader::Scope>{
+        if ctx.viewport_id()!=egui::ViewportId::ROOT || !handoff::focused(ctx)
+            || !self.active || !self.is_steam_skin() || self.in_game() || app.demo || app.exiting
+            || !focus::reader::preference_read_known(ctx) || self.reader_private_owner(ctx,app)
+            || app.overlay.is_visible() || self.menu.is_some() || self.quick_access.is_some()
+            || self.focus_arbitrator.active_layer()!=focus_arbitrator::ForegroundLayer::LauncherBase
+            || !matches!(self.page(),Page::Game(id) if id!=0) || app.state.launch_epoch==0
+        {return None;}
+        Some(focus::reader::Scope{owner:crate::offline_ui::session_owner(&app.state)?,
+            login:app.state.launch_epoch,visit:self.page_focus_epoch,layer:focus::reader::Layer::Page})
+    }
+
     fn public_reader_scope(&self, ctx: &egui::Context, app: &SteamApp,
         layer: focus::reader::Layer) -> Option<focus::reader::Scope> {
         use focus::reader::Layer;
@@ -12340,6 +12352,9 @@ impl BigPicture {
         let speech_page_scope = (!speech_sensitive_at_start && !overlay_blocks_bg && !view_layout_frame)
             .then(|| self.public_reader_scope(&ctx, f.app, focus::reader::Layer::Page)).flatten();
         focus::reader::begin_layer(&ctx, speech_page_scope);
+        let detail_scope=(!speech_sensitive_at_start && !overlay_blocks_bg && !view_layout_frame)
+            .then(||self.detail_reader_scope(&ctx,f.app)).flatten();
+        focus::reader::begin_detail_selection(&ctx,detail_scope);
         let motion_layer=content.layer_id();
         let top_paint=self.top_level_motion.scope.is_some().then(||ctx.graphics_mut(|g| {
             let list=g.entry(motion_layer);
@@ -13276,12 +13291,27 @@ impl BigPicture {
         } else {
             (self.public_reader_scope(&ctx, f.app, SpeechLayer::Page), Some(&self.focus))
         };
-        dispatch_accessibility_reader(focus::reader::select_public(
-            &ctx,
-            speech_scope,
-            public_focus.and_then(|focus| focus.current),
-            public_focus.and_then(|focus| focus.reader_visible_focus(&ctx)),
-        ));
+        // Do not impersonate the controller's focus when LB/RB switches a
+        // lower tab. Only a completed selected-label paint may compete on
+        // the same actual uncovered Detail visit. Menu/QAM/private owner
+        // remain the normal, strictly higher priority routes.
+        let detail=(!speech_sensitive_at_start && !modal_covers_drawers && !osk_active
+            && !view_layout_transition && !private_beta_fenced
+            && self.page_focus_frame_current(&painted_page,painted_focus_epoch)
+            && speech_scope.is_none())
+            .then(||self.detail_reader_scope(&ctx,f.app).zip(steam_ui::detail::current_presented_tab(self,f.app,&ctx)))
+            .flatten();
+        let effect=if let Some((scope,proof))=detail{
+            use focus::reader::DetailPresentation as P;
+            let presented=proof.switching_to.map_or(P::Painted(proof.selected.reader_selection()),|to|
+                P::Switching{from:proof.selected.reader_selection(),to:to.reader_selection()});
+            focus::reader::select_detail_selection(&ctx,Some(scope),proof.visit(),presented)
+        }else{
+            focus::reader::select_public(&ctx,speech_scope,
+                public_focus.and_then(|focus|focus.current),
+                public_focus.and_then(|focus|focus.reader_visible_focus(&ctx)))
+        };
+        dispatch_accessibility_reader(effect);
         if self.magnifier_active && let Some(scope)=lens_start
             && !speech_sensitive_at_start && !modal_covers_drawers && !osk_active
             && !view_layout_transition && !private_beta_fenced
@@ -19587,6 +19617,10 @@ mod qa_state {
         }
     }
 
+    #[derive(Clone,Copy,PartialEq,Eq,Serialize)]
+    #[serde(rename_all="snake_case")]
+    pub(in crate::bigpicture) enum DetailTabSection {Activity,YourStuff,Community,GameInfo}
+
     #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
     #[serde(tag = "surface", rename_all = "snake_case")]
     pub(in crate::bigpicture) enum NativeVisit {
@@ -19603,6 +19637,7 @@ mod qa_state {
             selected_index: Option<usize>,
             total: usize,
         },
+        DetailTabs {selected:DetailTabSection},
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19613,7 +19648,9 @@ mod qa_state {
         visit: u64,
         owner: model::SteamId,
         login: u64,
-        focus: egui::Id,
+        // Focus-bound storage/editor reports retain their original exact
+        // witness. Detail uses its own typed current selected paint only.
+        focus: Option<egui::Id>,
         editor_epoch: Option<u64>,
     }
 
@@ -19649,7 +19686,7 @@ mod qa_state {
     }
 
     fn native_visit_stamp(bp: &BigPicture, state: &client::State, ctx: &egui::Context,
-        focus: egui::Id, editor_epoch: Option<u64>) -> NativeVisitStamp
+        focus: Option<egui::Id>, editor_epoch: Option<u64>) -> NativeVisitStamp
     {
         NativeVisitStamp { viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr(),
             pass: ctx.cumulative_pass_nr(), visit: bp.page_focus_epoch,
@@ -19674,7 +19711,7 @@ mod qa_state {
             || bp.focus.reader_visible_focus(ui.ctx()) != Some(focus)
         { return; }
         let candidate = NativeVisitReport {
-            stamp: native_visit_stamp(bp, &app.state, ui.ctx(), focus, editor_epoch), public,
+            stamp: native_visit_stamp(bp, &app.state, ui.ctx(), Some(focus), editor_epoch), public,
         };
         NATIVE_VISIT_CANDIDATE.set(match NATIVE_VISIT_CANDIDATE.get() {
             NativeVisitCandidate::None => NativeVisitCandidate::Painted(candidate),
@@ -19684,18 +19721,37 @@ mod qa_state {
 
     fn native_visit_matches(candidate: NativeVisitReport, observed: NativeVisitStamp,
         visible_focus: Option<egui::Id>) -> bool {
-        candidate.stamp == observed && visible_focus == Some(candidate.stamp.focus)
+        candidate.stamp == observed && candidate.stamp.focus.is_some() && visible_focus == candidate.stamp.focus
     }
 
     fn current_native_visit(bp: &BigPicture, app: &SteamApp, ctx: &egui::Context,
         capture: bool) -> Option<NativeVisitReport>
     {
-        let NativeVisitCandidate::Painted(candidate) =
-            NATIVE_VISIT_CANDIDATE.replace(NativeVisitCandidate::None) else { return None };
-        if !capture || app.demo || app.exiting || !native_visit_public_scope(bp, &app.state, ctx)
-            || !native_visit_matches(candidate, native_visit_stamp(bp, &app.state, ctx,
-                candidate.stamp.focus, candidate.stamp.editor_epoch), bp.focus.reader_visible_focus(ctx))
-        { return None; }
+        let candidate=NATIVE_VISIT_CANDIDATE.replace(NativeVisitCandidate::None);
+        if !capture || app.demo || app.exiting || !native_visit_public_scope(bp, &app.state, ctx) {return None;}
+        let candidate=match candidate {
+            NativeVisitCandidate::None=>{
+                // Detail selection is not inferred from logical/painted
+                // focus or the host enum alone. Reuse the same current
+                // completed label receipt the reader consumes.
+                let proof=super::steam_ui::detail::current_presented_tab(bp,app,ctx)?;
+                if proof.switching_to.is_some(){return None;}
+                use super::steam_ui::detail::DetailTab as T;
+                let selected=match proof.selected {
+                    T::Activity=>DetailTabSection::Activity,
+                    T::YourStuff=>DetailTabSection::YourStuff,
+                    T::Community=>DetailTabSection::Community,
+                    T::GameInfo=>DetailTabSection::GameInfo,
+                };
+                return Some(NativeVisitReport{stamp:native_visit_stamp(bp,&app.state,ctx,None,None),
+                    public:NativeVisit::DetailTabs{selected}});
+            }
+            NativeVisitCandidate::Painted(candidate)=>candidate,
+            NativeVisitCandidate::Ambiguous=>return None,
+        };
+        if !native_visit_matches(candidate, native_visit_stamp(bp, &app.state, ctx,
+            candidate.stamp.focus, candidate.stamp.editor_epoch), bp.focus.reader_visible_focus(ctx))
+        {return None;}
         let same_surface = match candidate.public {
             NativeVisit::StorageVolumes { .. } => candidate.stamp.editor_epoch.is_none()
                 && bp.storage_shortcut_page() && bp.w21_settings_body_confirm_scope(),
@@ -19706,6 +19762,7 @@ mod qa_state {
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 { let _ = section; false }
             }
+            NativeVisit::DetailTabs{..}=>false, // Never via focus-bound registration.
         };
         same_surface.then_some(candidate)
     }
@@ -19715,7 +19772,7 @@ mod qa_state {
     fn w52_json_visit_public_projection_and_retirement_never_export_private_stamp() {
         let stamp = NativeVisitStamp {
             viewport: egui::ViewportId::ROOT, frame: 123, pass: 456, visit: 789,
-            owner: 987654321, login: 23456789, focus: egui::Id::new("synthetic-private-device-path"),
+            owner: 987654321, login: 23456789, focus: Some(egui::Id::new("synthetic-private-device-path")),
             editor_epoch: Some(3456789),
         };
         let candidate = NativeVisitReport {
@@ -19726,15 +19783,24 @@ mod qa_state {
             "surface": "controller_editor", "section": "gyro", "section_index": 5,
             "section_count": 8, "focused_section": "buttons"
         }));
-        assert!(native_visit_matches(candidate, stamp, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { pass: 457, ..stamp }, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { frame: 124, ..stamp }, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { visit: 790, ..stamp }, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { login: 1, ..stamp }, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { owner: 1, ..stamp }, Some(stamp.focus)));
-        assert!(!native_visit_matches(candidate, NativeVisitStamp { editor_epoch: Some(7), ..stamp }, Some(stamp.focus)));
+        assert!(native_visit_matches(candidate, stamp, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { pass: 457, ..stamp }, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { frame: 124, ..stamp }, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { visit: 790, ..stamp }, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { login: 1, ..stamp }, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { owner: 1, ..stamp }, stamp.focus));
+        assert!(!native_visit_matches(candidate, NativeVisitStamp { editor_epoch: Some(7), ..stamp }, stamp.focus));
         assert!(!native_visit_matches(candidate, stamp, None));
         assert!(!native_visit_matches(candidate, stamp, Some(egui::Id::new("other-private-focus"))));
+        // The detail report is the same explicit painted enum, not an
+        // exported AppId, text, focus id, frame, visit or account.
+        for (selected,code) in [(DetailTabSection::Activity,"activity"),(DetailTabSection::YourStuff,"your_stuff"),
+            (DetailTabSection::Community,"community"),(DetailTabSection::GameInfo,"game_info")]{
+            let report=NativeVisitReport{stamp:NativeVisitStamp{focus:None,editor_epoch:None,..stamp},
+                public:NativeVisit::DetailTabs{selected}};
+            assert_eq!(serde_json::to_value(report).unwrap(),serde_json::json!({"surface":"detail_tabs","selected":code}));
+            assert!(!native_visit_matches(report,report.stamp,None),"detail is never a fabricated focus witness");
+        }
         let mut mailbox = Latest::default();
         update_running(&mut mailbox.root, None);
         mailbox.root.as_mut().unwrap().native_visit = Some(candidate);
