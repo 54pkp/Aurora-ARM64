@@ -2792,11 +2792,8 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             }
             if let Some(rep) = report.as_ref().filter(|r| !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some()) {
                 let drive = super::cloud_conflict::DriveLocation::for_install(f.app, &g.install_dir);
-                let conflict_line = if rep.conflicts.len() == 1 {
-                    format!("{} · {}", t!("1 conflicting file · Review before syncing"), drive.label())
-                } else {
-                    format!("{} · {}", t!("{n} conflicting files · Review before syncing", n = rep.conflicts.len()), drive.label())
-                };
+                let conflict_line = format!("{} · {}",
+                    i18n::counts::CONFLICT_REVIEW.format(rep.conflicts.len() as u64), drive.label());
                 paint::line(
                     ui.painter(),
                     pos2(left + 4.0 * s, y),

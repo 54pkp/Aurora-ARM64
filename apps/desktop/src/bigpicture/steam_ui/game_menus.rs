@@ -10981,22 +10981,11 @@ fn draw_properties_inner(
                             f.app,
                             &g.install_dir,
                         );
-                        let conflict_sub = if rep.conflicts.len() == 1 {
-                            format!(
-                                "{} · {}",
-                                t!("1 conflicting file · Review before syncing"),
-                                drive.label()
-                            )
-                        } else {
-                            format!(
-                                "{} · {}",
-                                t!(
-                                    "{n} conflicting files · Review before syncing",
-                                    n = rep.conflicts.len()
-                                ),
-                                drive.label()
-                            )
-                        };
+                        let conflict_sub = format!(
+                            "{} · {}",
+                            i18n::counts::CONFLICT_REVIEW.format(rep.conflicts.len() as u64),
+                            drive.label()
+                        );
                         let conflict_act = if cloud_locked || sync_act {
                             let h = if odin_body { card_detail_h } else { row_h + 12.0 * s };
                             let r = Rect::from_min_size(pos2(left, y), vec2(width, h));

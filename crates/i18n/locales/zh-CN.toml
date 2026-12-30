@@ -7663,3 +7663,11 @@
 "Unverified" = "未验证"
 "The required space is unknown" = "所需空间未知"
 "Haptics" = "触觉反馈"
+
+# Integer count forms for relative time and cloud file labels.
+"{n} day ago" = "{n} 天前"
+"{n} month ago" = "{n} 个月前"
+"{n} year ago" = "{n} 年前"
+"{n} file" = "{n} 个文件"
+"and {n} more file" = "另有 {n} 个文件"
+"{n} conflicting file · Review before syncing" = "{n} 个冲突文件 · 同步前请先查看"
