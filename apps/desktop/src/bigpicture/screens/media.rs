@@ -11888,6 +11888,7 @@ mod tests {
         let (path, album, index) = w52_viewer_fixture(tmp.path());
         let scope = index.scope.clone();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut g = Gallery {
             album: Some(album), viewer_index: Some(index), fullscreen: true, ..Default::default()
         };
@@ -11949,7 +11950,7 @@ mod tests {
         // No renderer in this synthetic fixture: consume every actual tex delta.
         drop(g);
         let mut out = ctx.run_ui(Default::default(), |_| {});
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -12432,11 +12433,12 @@ mod tests {
         let after = media_d01_rows_identity(&[after]);
         assert_ne!(before, after);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let mut focus = crate::bigpicture::focus::Focus::default();
         let mut keys = MediaD01KeyFence::default();
         let mut frame = |id, now, events| {
-            w112_media_d01_frame(&ctx, &mut focus, &mut keys, id, now, false, false, false, events)
+            w112_media_d01_frame(&mut textures, &ctx, &mut focus, &mut keys, id, now, false, false, false, events)
         };
         let point = frame(before, 1.0, vec![]).2.center();
         let pointer = |pressed| egui::Event::PointerButton {
@@ -12459,6 +12461,7 @@ mod tests {
     fn w52_media_short_replay_narrow_menu_keeps_duration_and_cancel_visible() {
         use super::*;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let ticket = std::time::Instant::now();
         for (width, scale) in [(180.0, 1.0f32), (200.0, 1.25), (220.0, 1.5)] {
             let layout = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 420.0));
@@ -12484,7 +12487,7 @@ mod tests {
                         row.label.clone(), w::font(16.0 * scale), Color32::PLACEHOLDER));
                     measured = Some((g.text().to_owned(), g.elided, g.size(), row_height));
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let (visible_text, elided, glyphs, row_height) = measured.unwrap();
                 assert_eq!(visible_text, row.label);
                 assert!(!elided);
@@ -12628,6 +12631,7 @@ mod tests {
         for (scale,lang) in [(1.0_f32,i18n::Lang::English),(1.42,i18n::Lang::SimplifiedChinese),
             (1.5,i18n::Lang::French),(1.5,i18n::Lang::Russian)]{
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let view=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,360.0));
             let (mut gallery,mut focus,menu,projection)=w52_manual_discard_fixture(77);
@@ -12670,7 +12674,7 @@ mod tests {
                     let _=focus.item(ui,cancel_id,cancel_rect,view,Place::Page);
                     if first{accepted=result;}
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 actual.push(accepted);
             }
             assert_eq!(actual,[false,false,false,false,true],"{lang:?} at {scale}");
@@ -12680,6 +12684,7 @@ mod tests {
     #[test]
     fn w52_manual_discard_review_actual_pointer_click_only_after_separate_contact() {
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,480.0));
         let rect=Rect::from_min_size(pos2(100.0,130.0),vec2(360.0,60.0));
         let cancel_rect=rect.translate(vec2(0.0,64.0));
@@ -12713,7 +12718,7 @@ mod tests {
                 let _=focus.item(ui,cancel_id,cancel_rect,view,Place::Page);
                 if first{accepted=result;}
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             actual.push(accepted);
         }
         assert_eq!(actual,[false,false,false,false,false,true]);
@@ -13088,6 +13093,7 @@ mod tests {
         use super::*;
         let mut gallery = Gallery::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 240.0));
         let tile = Id::new("synthetic media tile");
         for scale in [1.0_f32, 1.42, 1.50] {
@@ -13105,7 +13111,7 @@ mod tests {
                     assert!(!hit.activated, "old tab confirm cannot activate its tile");
                     focus.end(&[tile], tile);
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
             }
         }
         let mut focus = crate::bigpicture::focus::Focus::default();
@@ -13263,11 +13269,12 @@ mod tests {
         assert_ne!(before, after);
         assert_ne!(before, media_d01_rows_identity(&[row(20), row(31)]));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
         let mut focus = crate::bigpicture::focus::Focus::default();
         let mut keys = MediaD01KeyFence::default();
         let mut frame = |identity, now, events| {
-            w112_media_d01_frame(&ctx, &mut focus, &mut keys, identity, now, false, false, false, events)
+            w112_media_d01_frame(&mut textures, &ctx, &mut focus, &mut keys, identity, now, false, false, false, events)
         };
         let point = frame(before, 1.0, vec![]).2.center();
         let pointer = |pressed| egui::Event::PointerButton {
@@ -13314,6 +13321,7 @@ mod tests {
     // clipboard, recording or service operations.
     #[allow(clippy::too_many_arguments)]
     fn w112_media_d01_frame(
+        textures: &mut crate::test_textures::FrameTextures,
         ctx: &egui::Context, focus: &mut crate::bigpicture::focus::Focus,
         keys: &mut MediaD01KeyFence, identity: Id, now: f64,
         button_path: bool, press: bool, cancel: bool, events: Vec<egui::Event>,
@@ -13351,7 +13359,7 @@ mod tests {
             assert!(!focus.take_press(), "blocked input not retained");
             result = Some((positive, cancelled, ok_rect));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         result.expect("media in-memory D01 painted")
     }
 
@@ -13359,10 +13367,11 @@ mod tests {
     fn w112_media_both_d01_entries_wait_500ms_and_completed_review_but_cancel_immediately() {
         for button in [true, false] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let id = Id::new(("media-500ms-fixture", button));
             let mut focus = crate::bigpicture::focus::Focus::default();
             let mut keys = MediaD01KeyFence::default();
-            let mut frame = |now, press, cancel| w112_media_d01_frame(&ctx, &mut focus, &mut keys,
+            let mut frame = |now, press, cancel| w112_media_d01_frame(&mut textures, &ctx, &mut focus, &mut keys,
                 id, now, button, press, cancel, vec![]);
             // Default motion on real launcher: 0,250 and first settled frame
             // must not authorize. Software/Eco is the same reviewed static fallback.
@@ -13387,11 +13396,12 @@ mod tests {
     fn w112_media_both_d01_entries_same_point_pointer_release_and_held_key_are_not_replayed() {
         for button in [true, false] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
             let mut focus = crate::bigpicture::focus::Focus::default();
             let mut keys = MediaD01KeyFence::default();
             let id = Id::new(("media-same-point", button));
-            let mut frame = |id, t, press, events| w112_media_d01_frame(&ctx, &mut focus, &mut keys,
+            let mut frame = |id, t, press, events| w112_media_d01_frame(&mut textures, &ctx, &mut focus, &mut keys,
                 id, t, button, press, false, events);
             let first = frame(id, 1.0, true, vec![]);
             assert!(!first.0, "reduced motion still needs review");
@@ -13658,6 +13668,7 @@ mod tests {
     #[test]
     fn w52_card_window_retires_late_success_and_failure_without_gpu_upload() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut cache = CardThumbCache::default();
         let key = |ns| CardThumbKey {
             path: PathBuf::from("/fixture/same.png"),
@@ -13678,7 +13689,10 @@ mod tests {
         });
         let id = cache.get_or_request(&new, |_| panic!("decoded again")).texture().unwrap().0;
         assert!(out.textures_delta.set.iter().any(|(updated, _)| *updated == id));
-        out.textures_delta.clear();
+        textures.with_frame(&mut out, |frame, _| {
+            let image = frame.image(id).expect("authoritative thumbnail was uploaded");
+            assert_eq!(image.pixels[0], Color32::BLUE);
+        });
 
         late.unwrap().send(Ok(egui::ColorImage::filled([2, 2], Color32::RED))).unwrap();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -13688,7 +13702,10 @@ mod tests {
         assert_eq!(cache.get_or_request(&new, |_| panic!()).texture().unwrap().0, id);
         assert!(out.textures_delta.set.iter().all(|(updated, _)| *updated == egui::TextureId::default())
             && !out.textures_delta.free.contains(&id));
-        out.textures_delta.clear();
+        textures.with_frame(&mut out, |frame, _| {
+            let image = frame.image(id).expect("authoritative thumbnail remains resident");
+            assert_eq!(image.pixels[0], Color32::BLUE);
+        });
 
         let mut failure = None;
         cache.get_or_request(&old, |tx| failure = Some(tx));
@@ -14347,6 +14364,7 @@ mod tests {
         crate::builtin::with_language(i18n::Lang::English, || {
             for scale in [1.0_f32, 1.25, 1.5] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 600.0));
                 let title = "Long synthetic recording title ".repeat(8);
@@ -14360,9 +14378,9 @@ mod tests {
                         "Modified: 2026-12-28 23:30", None, true, false, scale,
                     );
                 });
+                textures.finish(&mut out);
                 let mut text = Vec::new();
                 for shape in &out.shapes { collect_text(&shape.shape, &mut text); }
-                out.textures_delta.clear();
                 assert!(text.iter().any(|t| t.contains("Exact game fixture")));
                 assert!(text.iter().any(|t| t.contains("Modified: 2026-12-28 23:30")));
                 assert!(text.iter().any(|t| t.contains("2:59 · 42 MB")));
@@ -14976,6 +14994,7 @@ mod tests {
         let small = Rect::from_min_size(pos2(0.0, top), vec2(screen.width(), grid.stride * 1.5));
         let height = official.last().unwrap().rect.bottom() - top;
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut focus = Focus::default();
         let mut offset = 0.0;
         // Drive the same focus graph and clipped rectangle window used by page_steam,
@@ -14999,7 +15018,7 @@ mod tests {
                 focus.end(&[rows[0].focus_id()], rows[0].focus_id());
                 assert_eq!(focus.current, Some(rows[expected].focus_id()));
             });
-            rendered.textures_delta.clear();
+            textures.finish(&mut rendered);
         }
         assert!(offset > grid.stride * 2.0);
         let big = SteamGridWindow::new(screen, 10_000, 1.0);
@@ -15135,6 +15154,7 @@ mod tests {
         assert_eq!(pose.resolve(&[], true), (shot_focus_id(), None, None), "a visible Retry uses its own ID");
         assert_eq!(pose.resolve(&[&replacement], false), (neutral, None, None));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 440.0));
         let mut focus = Focus::default();
         focus.current = Some(replacement.focus_id());
@@ -15149,7 +15169,7 @@ mod tests {
             focus.end(&[replacement.focus_id()], replacement.focus_id());
             assert_eq!(focus.current, Some(neutral));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -15889,10 +15909,11 @@ mod tests {
             (vec![touch(a,TouchPhase::Cancel)],false),
         ] {
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut observed=None;
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),events,focused:true,..Default::default()},
                 |ui| if observed.is_none() { observed=Some(TimelinePointerSample::read(ui,hit,screen,None)); });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let sample=observed.unwrap();
             assert_eq!(sample.live,want);
             if want { assert_eq!(sample.touch,Some((device,a))); assert!(sample.touch_start); }
@@ -16665,12 +16686,13 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0., 0.), vec2(720., 400.));
         for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
             let mut bp = BigPicture::default();
             bp.focus.current = Some(control_id(2));
             for (dir, expected) in [(None, 2), (Some(Dir::Right), 3),
                 (Some(Dir::Right), 3), (Some(Dir::Left), 2)] {
-                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     bp.focus.begin(ui, dir, false);
                     screenshot_action_direction(&mut bp.focus, true, true);
                     let rect = |x, y| Rect::from_min_size(pos2(x, y), vec2(100., 42.));
@@ -16681,6 +16703,7 @@ mod tests {
                     }
                     bp.focus.end(&[control_id(0)], control_id(0));
                 });
+                textures.finish(&mut out);
                 assert_eq!(bp.focus.current, Some(control_id(expected)));
             }
         }
@@ -16690,6 +16713,7 @@ mod tests {
     fn w26b_media_navigation_does_not_capture_steam_tabs_or_grid() {
         let mut gallery = Gallery::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 120.0));
         let mut bp = BigPicture::default();
         bp.focus.current = Some(media_tab_id(MediaTab::All));
@@ -16703,7 +16727,7 @@ mod tests {
                     bp.focus.item(ui, media_tab_id(*tab), rect, screen, Place::Page);
                 }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert_eq!(bp.focus.current, Some(media_tab_id(expected)));
         }
         assert!(!carousel_owns_arrow(1, 3, false, false, true, true));

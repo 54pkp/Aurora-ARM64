@@ -1308,6 +1308,7 @@ mod tests {
     #[test]
     fn w40_performance_unavailable_reason_wraps_under_label_not_glyph_or_toggle() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -1328,7 +1329,7 @@ mod tests {
                 assert!(compact.height() > wide.height());
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -1343,6 +1344,7 @@ mod tests {
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
             for (width, title, reason, stacked) in fixtures {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let mut rail_clip = Rect::NOTHING;
                 let mut out = ctx.run_ui(
@@ -1356,7 +1358,7 @@ mod tests {
                         caption.paint(ui.painter(), row, 1.0);
                     },
                 );
-                out.textures_delta.clear(); // Keep paint shapes; this fixture has no renderer.
+                textures.finish(&mut out);
                 let find = |value| out.shapes.iter().find_map(|shape| match &shape.shape {
                     Shape::Text(t) if t.galley.text() == value => {
                         Some((t.galley.rect.translate(t.pos.to_vec2()), shape.clip_rect, &t.galley))
@@ -1384,6 +1386,7 @@ mod tests {
     #[test]
     fn w40_overlay_slider_keeps_five_real_travel_centers_inside_raised_visible_rail() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 720.0));
         for s in [1.0_f32, 1.25, 1.42, 1.4375, 1.5] {
@@ -1433,7 +1436,7 @@ mod tests {
                     assert_eq!(paint_hud_overlay_slider(&ui.painter().with_clip_rect(cut), row, title, "Off",
                         0.0, &ticks, false, s, None), Rect::NOTHING);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let painted_title = out.shapes.iter().any(|shape| match &shape.shape {
                     Shape::Text(t) if t.galley.text() == title => {
                         let ink = t.galley.rect.translate(t.pos.to_vec2());
@@ -1467,6 +1470,7 @@ mod tests {
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
             for width in [128.0_f32, 299.0, 402.0] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0));
                 let row = Rect::from_min_size(pos2(30.0, 40.0), vec2(width * s, 76.0 * s));
@@ -1477,7 +1481,7 @@ mod tests {
                     track = paint_hud_overlay_slider(ui.painter(), row, "Overlay level", "REDUNDANT",
                         0.5, &["Off", "1", "2", "3", "4"], false, s, None);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!((track.left() - (left + 12.0 * s)).abs() < 0.001);
                 assert!((track.right() - (right - 12.0 * s)).abs() < 0.001);
                 let rail = out.shapes.iter().find_map(|draw| match &draw.shape {
@@ -1504,6 +1508,7 @@ mod tests {
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
             for width in [129.0, 299.0, 402.0] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let value = "120 FPS (119.88 Hz)";
                 let title = "FPS limit";
@@ -1527,7 +1532,7 @@ mod tests {
                                 &["Off", "1", "2", "3", "4"], false, s, None);
                         }
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let rail = out.shapes.iter().find_map(|draw| match &draw.shape {
                         Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED
                             && row.contains_rect(r.rect) && (r.rect.height() - 6.0 * s).abs() < 0.001 => Some(r.rect),
@@ -1570,6 +1575,7 @@ mod tests {
     #[test]
     fn w50_hud_localized_title_allocates_full_ink_and_real_five_stops() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
         for s in [1.0_f32, 1.42, 1.5] {
@@ -1592,7 +1598,7 @@ mod tests {
                         assert_eq!(paint_hud_overlay_slider(&ui.painter().with_clip_rect(cut), row,
                             title, "", 0.5, &["Off", "1", "2", "3", "4"], false, s, None), Rect::NOTHING);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let title_at = out.shapes.iter().find_map(|shape| match &shape.shape {
                         Shape::Text(t) if t.galley.text() == title => {
                             let bounds = t.galley.rect.translate(t.pos.to_vec2());
@@ -1618,6 +1624,7 @@ mod tests {
     #[test]
     fn w41_clipped_hud_slider_returns_no_edit_travel_even_with_visible_centers() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
         let mut out = ctx.run_ui(egui::RawInput {
@@ -1645,12 +1652,13 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w48_stock_qam_gray_reason_keeps_the_control_lane_short_without_faking_a_value() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -1673,7 +1681,7 @@ mod tests {
                 wide.paint(ui.painter(), rect, icons::CLOCK, None, 1.0);
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         // The thermometer/clock dial has a small pivot; unknown toggle
         // state must never paint a white switched On or Off handle.
         assert!(!out.shapes.iter().any(|draw| matches!(&draw.shape,
@@ -1720,6 +1728,7 @@ mod tests {
     #[test]
     fn w52_focused_mode_uses_clipped_full_pane_while_face_stays_inset() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
@@ -1737,7 +1746,7 @@ mod tests {
                     expected.max.x = child.max_rect().right();
                     draw_view_mode_button(&child, row, face, clip, s, focused, t!("Advanced View"), false);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let wrapper = out.shapes.iter().find(|shape| matches!(&shape.shape,
                     Shape::Rect(r) if r.rect == expected && r.fill == QamPalette::SURFACE_15));
                 assert_eq!(wrapper.is_some(), focused);
@@ -1753,6 +1762,7 @@ mod tests {
     #[test]
     fn w52_view_action_requires_current_visible_focused_static_face() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
         let row = Rect::from_min_size(pos2(30.0, 80.0), vec2(400.0, VIEW_MODE_ROW_HEIGHT));
@@ -1776,10 +1786,11 @@ mod tests {
                 }
                 draw_view_mode_button(ui, row, face, screen, 1.0, true, label, advanced);
             });
-            out.textures_delta.clear();
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            textures.finish(&mut out);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 assert_eq!(take_view_mode_label(ui, face, true), None);
             });
+            textures.finish(&mut out);
         }
     }
 
@@ -1803,6 +1814,7 @@ mod tests {
             assert!(!face.contains(pos2(face.center().x, row.top() + s)));
             assert!(!face.contains(pos2(face.center().x, row.bottom() - s)));
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
             for (label, advanced) in [("Basic View", true), ("Advanced View", false)] {
@@ -1817,7 +1829,7 @@ mod tests {
                         assert!(expected.is_positive());
                         draw_view_mode_button(ui,row,face,clip,s,false,label,advanced);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let painted = out.shapes.iter().find_map(|shape| match &shape.shape {
                         Shape::Rect(r) if r.rect == face => Some(shape.clip_rect),
                         _ => None,
@@ -1832,6 +1844,7 @@ mod tests {
     fn w52_performance_mode_label_preserves_reference_inks_and_focus_face() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 750.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
             for advanced in [false, true] {
@@ -1850,7 +1863,7 @@ mod tests {
                         draw_view_mode_button(ui, row, face, screen, s, focused, label, advanced);
                         assert_eq!(take_view_mode_label(ui, face, true), focused.then_some(label));
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let mut text = out.shapes.iter().filter_map(|draw| match &draw.shape {
                         Shape::Text(t) if t.galley.text() == label => Some((t, draw.clip_rect)),
                         _ => None,
@@ -1873,6 +1886,7 @@ mod tests {
     fn w52_performance_stock_glyph_distinguishes_available_off_on_focus_and_unknown() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 750.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let palette = SteamSkinPalette::steam_deck_dark();
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
@@ -1897,7 +1911,7 @@ mod tests {
                             "Disable Frame Limit", on, focused, s, &palette);
                     }
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 // The real FrameLimit painter contributes four narrow
                 // 13-CSS-high bars, all clipped to the same dedicated lane.
                 let bars: Vec<_> = out.shapes.iter().filter_map(|draw| match &draw.shape {
@@ -1933,13 +1947,14 @@ mod tests {
                 let cut = Rect::from_min_max(screen.min, pos2(screen.right(), face.center().y));
                 for (focused, clip) in [(false, screen), (true, screen), (true, cut)] {
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     ui::install_fonts(&ctx);
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         draw_view_mode_button(ui, row, face, clip, s, focused, t!("Basic View"), true);
                         let label = take_view_mode_label(ui, face, true);
                         assert_eq!(label.is_some(), focused && clip.contains_rect(face));
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let mut shadows = out.shapes.iter().filter_map(|shape| match &shape.shape {
                         Shape::Rect(r) if r.fill == Color32::from_black_alpha(64) => Some((shape.clip_rect, r.rect)),
                         _ => None,
@@ -1962,6 +1977,7 @@ mod tests {
         for s in [1.0_f32, 1.42, 1.5] {
             for advanced in [false, true] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 750.0));
                 let row = Rect::from_min_size(pos2(60.0, 60.0), vec2(268.0*s, VIEW_MODE_ROW_HEIGHT*s));
@@ -1969,13 +1985,12 @@ mod tests {
                 let heading = Rect::from_min_size(
                     pos2(row.left(), row.bottom() + PERFORMANCE_SETTINGS_SECTION_GAP*s),
                     vec2(row.width(), PERFORMANCE_SETTINGS_HEADER_HEIGHT*s));
-                let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     draw_view_mode_button(ui, row, face, screen, s, false,
                         if advanced { "Basic View" } else { "Advanced View" }, advanced);
                     if advanced { draw_performance_settings_title(ui, heading, screen, s, "Performance settings"); }
                 });
-                let mut frame = frame;
-                frame.textures_delta.clear();
+                textures.finish(&mut frame);
                 let separators: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
                     Shape::Rect(r) if r.fill == QamPalette::HAIRLINE => Some(r.rect),
                     _ => None,
@@ -2011,6 +2026,7 @@ mod tests {
     #[test]
     fn preset_browser_only_dismisses_and_does_not_change_the_checked_preset() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024., 640.));
         let mut menu = PresetPreview::default();
@@ -2023,7 +2039,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 closed = menu.draw(ui, screen, 1.0, ["Eco", "Balanced", "Performance"]);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             closed
         };
         assert!(!frame(&mut menu, None));
@@ -2038,6 +2054,7 @@ mod tests {
     #[test]
     fn preset_browser_keeps_cancel_reachable_in_a_short_view() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 180.0));
         assert!(preset_dropdown_scale(screen, 3.0).is_some_and(|s| s < 3.0));
@@ -2051,7 +2068,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 closed = menu.draw(ui, screen, 3.0, ["Eco", "Balanced", "Performance"]);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             closed
         };
         assert!(!frame(&mut menu, screen, None));
@@ -2090,6 +2107,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(1380., 224.), vec2(509.2, 66.0 * s));
         for focused in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut fonts = egui::FontDefinitions::default();
             let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
             fonts.families.insert(w::font_medium(14.).family, fallback);
@@ -2099,7 +2117,7 @@ mod tests {
                     percent: Some(75), full: false, charging: false, fault: false, low: false, ac: None,
                 });
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut fills = 0;
             let mut edges = 0;
             for entry in &out.shapes {
@@ -2170,6 +2188,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         for width in [382.0, 155.0] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let scale = 1.42;
             let pane = Rect::from_min_size(pos2(1518.0, 141.0), vec2(width, 66.0 * scale));
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -2177,7 +2196,7 @@ mod tests {
                     percent: Some(100), full: true, charging: false, fault: false, low: false, ac: Some(true),
                 });
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(out.shapes.iter().any(|item| has_full_visible_text(
                 &item.shape, item.clip_rect.expand(0.01), &battery_full_label(),
             )));
@@ -2222,12 +2241,13 @@ mod tests {
             (Some(100), true, t!("Battery fault")),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(pane), ..Default::default() }, |ui| {
                 draw_battery_hero(ui, pane, pane, 1.0, false, &BatteryHero {
                     percent, full: fault, charging: false, fault, low: false, ac: None,
                 });
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(out.shapes.iter().any(|item| has_full_visible_text(
                 &item.shape, item.clip_rect.expand(0.01), expected,
             )));
@@ -2243,6 +2263,7 @@ mod tests {
         let row_id = Id::unique(("bp-qa", "perf-thermals"));
         for thermal_status in ["CPU 48.3 °C · GPU 52.4 °C", t!("Unavailable")] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let model = PerformanceModel {
                 thermal_status: thermal_status.to_owned(),
             };
@@ -2257,6 +2278,7 @@ mod tests {
             };
 
             let mut visible = frame(screen);
+            textures.finish(&mut visible);
             assert!(visible.shapes.iter().any(|item| has_full_visible_text(
                 &item.shape,
                 item.clip_rect,
@@ -2266,15 +2288,14 @@ mod tests {
                 ctx.read_response(row_id).is_none(),
                 "the renderer must not add a second, actionable row"
             );
-            visible.textures_delta.clear();
 
             let mut clipped = frame(Rect::NOTHING);
+            textures.finish(&mut clipped);
             assert!(!clipped.shapes.iter().any(|item| has_full_visible_text(
                 &item.shape,
                 item.clip_rect,
                 thermal_status
             )));
-            clipped.textures_delta.clear();
         }
     }
 
@@ -2283,6 +2304,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let rect = Rect::from_min_size(Pos2::new(320.0, 100.0), vec2(116.0, 66.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let model = PerformanceModel {
             thermal_status: "CPU 48.3 °C · GPU 52.4 °C".to_owned(),
         };
@@ -2293,6 +2315,7 @@ mod tests {
             },
             |ui| draw(ui, rect, screen, 1.0, &model),
         );
+        textures.finish(&mut output);
         for value in ["CPU 48.3 °C", "GPU 52.4 °C"] {
             assert!(
                 output.shapes.iter().any(|item| has_full_visible_text(
@@ -2303,7 +2326,6 @@ mod tests {
                 "missing or clipped temperature group: {value}"
             );
         }
-        output.textures_delta.clear();
     }
 
     #[test]
@@ -2327,6 +2349,7 @@ mod tests {
                 let row = Rangef::new(span.min - 16.0*s, span.max + 16.0*s);
                 for focused in [false, true] {
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     ui::install_fonts(&ctx);
                     let mut bounds = Rect::NOTHING;
                     let mut compact_height = 0.0;
@@ -2340,7 +2363,7 @@ mod tests {
                             vec2(row.span(), height*s));
                         pp::paint_qam_dropdown_row(&p, bounds, span, title, value, focused, s);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     if zoom == 100 {
                         assert!((compact_height - 86.0).abs() < 0.01);
                     }
@@ -2377,7 +2400,7 @@ mod tests {
                             &ui.painter().with_clip_rect(layout.viewport),
                             cut, span, title, value, focused, s,
                         ));
-                        clipped.textures_delta.clear();
+                        textures.finish(&mut clipped);
                         let field_shapes: Vec<_> = clipped.shapes.iter().filter(|shape| match &shape.shape {
                             Shape::Text(t) => t.galley.job.text == title || t.galley.job.text == value,
                             Shape::Path(path) => path.points.len() == 3,
@@ -2402,6 +2425,7 @@ mod tests {
             let (layout, s) = rail::compute_calibrated_qam_layout(screen, 1.90, 1.0, zoom, false, 1.0, true);
             let span = pp::qam_content_span(layout.content_pane, s);
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut bounds = Rect::NOTHING;
             let mut out = ctx.run_ui(egui::RawInput {
@@ -2413,7 +2437,7 @@ mod tests {
                 let model = PerformanceReadout { kind: ReadoutKind::PerGameProfile, value, alert: false };
                 draw_readout(ui, bounds, layout.viewport, s, true, &model);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(bounds.bottom() <= layout.viewport.bottom());
             if zoom == 200 {
                 assert!(bounds.height() > 64.0*s);
@@ -2490,6 +2514,7 @@ mod tests {
         ] {
             for focused in [false, true] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let model = PerformanceReadout { kind, value, alert };
                 let mut output = ctx.run_ui(
                     egui::RawInput {
@@ -2498,6 +2523,7 @@ mod tests {
                     },
                     |ui| draw_readout(ui, rect, screen, 1.0, focused, &model),
                 );
+                textures.finish(&mut output);
                 assert!(
                     output.shapes.iter().any(|item| has_full_visible_text(
                         &item.shape,
@@ -2507,7 +2533,6 @@ mod tests {
                     "{row} dropped host value {value:?}"
                 );
                 assert!(ctx.read_response(Id::unique(("bp-qa", row))).is_none());
-                output.textures_delta.clear();
             }
         }
     }
