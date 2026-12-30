@@ -2614,7 +2614,7 @@ impl PinPointerAim {
             Self { hover: i.pointer.hover_pos(), release }
         });
         ctx.data_mut(|d| match held {
-            Some(path) => d.insert_temp(key, (frame, surface, path)),
+            Some(path) => { d.insert_temp(key, (frame, surface, path)); },
             None => d.remove::<Hold>(key),
         });
         aim
