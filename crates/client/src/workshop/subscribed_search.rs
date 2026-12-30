@@ -85,6 +85,8 @@ fn get_user_files(request: SubscribedSearchRequest<'_>, page: u32) -> CPublished
         page: Some(page),
         numperpage: Some(PAGE_SIZE as u32),
         r#type: Some("mysubscriptions".into()),
+        filetype: Some(0),
+        excluded_content_descriptors: crate::hub::MATURE.to_vec(),
         ids_only: Some(false),
         return_previews: Some(true),
         return_short_description: Some(true),
@@ -165,11 +167,11 @@ fn visible(row: &PublishedFileDetails, app_id: AppId) -> Result<bool, Subscribed
     if row.consumer_appid.is_some_and(|received| received != app_id) {
         return Err(SubscribedSearchError::Incomplete);
     }
-    if row.result() == 15 {
-        return Ok(false);
-    }
-    if row.result() != 1 {
-        return Err(SubscribedSearchError::Incomplete);
+    match row.result {
+        Some(1) => {}
+        // A missing or inaccessible item is a raw subscription, not a hit.
+        Some(9 | 15) => return Ok(false),
+        _ => return Err(SubscribedSearchError::Incomplete),
     }
     if row.banned()
         || row.maybe_inappropriate_sex()
@@ -181,7 +183,9 @@ fn visible(row: &PublishedFileDetails, app_id: AppId) -> Result<bool, Subscribed
     if row.consumer_appid != Some(app_id) {
         return Err(SubscribedSearchError::Incomplete);
     }
-    Ok(true)
+    // Match the public Workshop page's admission rule. Absent proto
+    // scalars must not default to the public file type or visibility.
+    Ok(row.file_type == Some(0) && row.visibility == Some(0))
 }
 
 // Preserve the native policy: case-folded title, short description and ID.
@@ -241,6 +245,8 @@ mod tests {
             result: Some(1),
             publishedfileid: Some(id),
             consumer_appid: Some(APP),
+            file_type: Some(0),
+            visibility: Some(0),
             title: Some(title.into()),
             ..Default::default()
         }
@@ -286,6 +292,8 @@ mod tests {
                 assert_eq!(rq.appid, Some(APP));
                 assert_eq!(rq.numperpage, Some(30));
                 assert_eq!(rq.r#type.as_deref(), Some("mysubscriptions"));
+                assert_eq!(rq.filetype, Some(0));
+                assert_eq!(rq.excluded_content_descriptors.as_slice(), crate::hub::MATURE);
                 assert_eq!(rq.language, Some(crate::hub::language_id("schinese")));
                 assert_eq!(rq.cache_max_age_seconds, Some(0));
                 assert_eq!(rq.ids_only, Some(false));
@@ -363,6 +371,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((zero.total, ids(&zero)), (0, Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn workshop_subscribed_search_filters_missing_non_public_and_non_workshop_raw_rows() {
+        let first_packet = || {
+            let mut page = rows(1..=30, "hit");
+            page[0].result = Some(9);
+            page[0].consumer_appid = None; // Tombstone can have only result + ID.
+            page[1].file_type = Some(2);
+            page[2].file_type = None;
+            page[3].visibility = Some(1);
+            page[4].visibility = Some(2);
+            page[5].visibility = Some(3);
+            page[6].visibility = None;
+            page[7].visibility = Some(4); // Unknown, never positive evidence.
+            packet(Some(31), Some(0), page)
+        };
+
+        let found = scan(
+            request("hit", 1),
+            [Ok(first_packet()), Ok(packet(Some(31), Some(30), rows([31], "hit")))].into_iter(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.total, 23);
+        assert_eq!(ids(&found), (9..=31).collect::<Vec<_>>());
+
+        // Filtering the first raw row must not make its ID available again.
+        let duplicate = scan(
+            request("hit", 1),
+            [Ok(first_packet()), Ok(packet(Some(31), Some(30), rows([1], "hit")))].into_iter(),
+        )
+        .await;
+        assert_eq!(duplicate.unwrap_err(), SubscribedSearchError::Incomplete);
     }
 
     #[tokio::test]
