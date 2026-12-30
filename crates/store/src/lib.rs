@@ -1248,6 +1248,42 @@ mod tests {
     }
 
     #[test]
+    fn w53_raw_details_independent_packages_do_not_inherit_the_app_price() {
+        use super::edition_options::EditionOptions;
+        for amount in [None, Some(0)] {
+            let mut payload = serde_json::json!({
+                "steam_appid": 42,
+                "is_free": false,
+                "price_overview": {"currency": "USD"},
+                "package_groups": [{"subs": [
+                    {"packageid": 101, "option_text": "<b>Expansion</b>", "price_in_cents_with_discount": 2499},
+                    {"packageid": 102, "option_text": "Wrong currency", "currency": "EUR",
+                        "price_in_cents_with_discount": 899},
+                    {"packageid": 103, "option_text": "Unknown"},
+                    {"packageid": 104, "option_text": "Explicit zero", "price_in_cents_with_discount": 0}
+                ]}]
+            });
+            if let Some(amount) = amount {
+                payload["price_overview"]["final"] = serde_json::json!(amount);
+            }
+            let raw: super::RawDetails = serde_json::from_value(payload).unwrap();
+            let options = EditionOptions::from_app_details(42, "US", "schinese", &raw);
+            assert!(!raw.is_free);
+            assert!(EditionOptions::from_app_details(43, "US", "schinese", &raw)
+                .for_current(43, "US", "USD").is_none());
+            let packages = &options.for_current(42, "US", "USD").unwrap()[0].packages;
+            assert_eq!(packages[0].name.as_deref(), Some("Expansion"));
+            assert_eq!(packages.iter().map(|row| row.price.as_ref()
+                .and_then(|price| price.amount_for_currency("USD"))).collect::<Vec<_>>(),
+                [Some(2499), None, None, Some(0)]);
+            assert!(options.package_query(42, "US", "USD", "schinese", 101).is_some());
+            assert!(options.package_query(42, "US", "USD", "russian", 101).is_none());
+            assert!(options.for_current(42, "DE", "EUR").is_none());
+            assert_eq!(raw.price_overview.unwrap().into_price().final_, amount);
+        }
+    }
+
+    #[test]
     fn discount_math() {
         assert_eq!(super::discount(2000, 1000), 50);
         assert_eq!(super::discount(0, 0), 0);

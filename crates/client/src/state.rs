@@ -300,6 +300,10 @@ pub struct State {
     pub reviews: crate::read_cache::ReadCache<(SteamId, u32), Result<model::UserReviews, String>, 64>,
     /// Reviews of games by filter (summary and pages loaded so far).
     pub app_reviews: crate::read_cache::ReadCache<(AppId, model::ReviewFilter), Result<model::AppReviews, String>, 64>,
+    /// Claimable scoped receipts; intentionally not part of the unscoped review cache.
+    #[doc(hidden)]
+    pub scoped_app_reviews: crate::read_cache::ReadCache<usize,
+        (std::sync::Weak<()>, Result<model::AppReviews, String>), 16>,
     /// Games you marked "Not interested" in the store.
     pub ignored_apps: std::collections::HashSet<AppId>,
     /// Your Steam Points Shop balance, when loaded.
@@ -1129,6 +1133,16 @@ impl State {
             && self.launch_outcome.as_ref() == Some(outcome)
     }
 
+    /// Respond only to the owner of an exact live request, not another
+    /// cursor, language, filter, page visit, or signed-in viewer.
+    pub fn scoped_app_reviews_for(&self, request: &std::sync::Arc<()>)
+        -> Option<&Result<model::AppReviews, String>>
+    {
+        let key = std::sync::Arc::as_ptr(request) as usize;
+        let (receipt, result) = self.scoped_app_reviews.get(&key)?;
+        receipt.ptr_eq(&std::sync::Arc::downgrade(request)).then_some(result)
+    }
+
     /// New rows cannot reuse a receipt rendered for another installed copy.
     /// The actor provides the selected and canonical paths; this read does no I/O.
     pub fn launch_preparation_for(&self, app_id: AppId, install_dir: &std::path::Path)
@@ -1655,8 +1669,14 @@ impl State {
             Event::Reviews { steam_id, page, result } => {
                 self.reviews.insert((*steam_id, *page), result.clone());
             }
-            // Scoped pages belong only to their requesting window, never to Store's shared cache.
-            Event::AppReviewsScoped { .. } => {}
+            // Scoped pages belong only to their request, never to the shared
+            // snapshot. A weak key must not keep a cancelled request alive.
+            Event::AppReviewsScoped { request, result } => {
+                self.scoped_app_reviews.retain(|_, (ticket, _)| ticket.strong_count() > 0);
+                if request.strong_count() > 0 {
+                    self.scoped_app_reviews.insert(request.as_ptr() as usize, (request.clone(), result.clone()));
+                }
+            }
             Event::AppReviews { app_id, filter, more, result } => match (result, self.app_reviews.get_mut(&(*app_id, *filter))) {
                 (Ok(page), Some(Ok(have))) if *more => {
                     have.items.extend(page.items.iter().cloned());
@@ -7124,6 +7144,33 @@ mod w16_scoped_launch_preparation {
     use std::path::PathBuf;
 
     #[test]
+    fn w53_launch_preparation_stages_are_bound_to_selected_app_copy_and_turn() {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 23, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 23, epoch: 7 });
+        state.apply(&Event::Link(crate::Link::Online));
+        let scope = LaunchScope { owner: 23, login_epoch: 7, app_id: 42, turn: 6, phase: LaunchPhase::Prepare };
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun });
+        let a = PathBuf::from("/fixture/a");
+        let b = PathBuf::from("/fixture/b");
+        let ticket = ShaderPreparationTicket { scope, worker: 1, connection: 4, canonical_copy: a.clone() };
+        for (sequence, stage) in [
+            (1, LaunchPreparationStage::RuntimePreparing),
+            (2, LaunchPreparationStage::InstallPreparing),
+            (3, LaunchPreparationStage::ShaderCompiling { done: 1, total: 4 }),
+        ] {
+            state.apply(&Event::LaunchPreparation(LaunchPreparationReceipt {
+                stage, skip: None, ticket: ticket.clone(), selected_dir: a.clone(), sequence,
+            }));
+            assert_eq!(state.launch_preparation_for(42, &a).map(|view| view.stage), Some(stage));
+            assert!(state.launch_preparation_for(42, &b).is_none());
+            assert!(state.launch_preparation_for(43, &a).is_none());
+        }
+        state.apply(&Event::LaunchEpoch { owner: 23, epoch: 8 });
+        assert!(state.launch_preparation_for(42, &a).is_none());
+    }
+
+    #[test]
     fn exact_copy_and_original_worker_are_required_for_skip_and_late_reap() {
         let mut state = State::default();
         state.apply(&Event::LoggedIn { steam_id: 23, account: "fixture".into() });
@@ -8206,6 +8253,8 @@ mod m29b_review_cache_tests {
             result: Ok(scoped_page.clone()),
         });
         assert!(state.app_reviews.is_empty());
+        assert_eq!(state.scoped_app_reviews_for(&owner), Some(&Ok(scoped_page.clone())));
+        assert!(state.scoped_app_reviews_for(&Arc::new(())).is_none());
 
         let filter = model::ReviewFilter::default();
         let store_page = model::AppReviews { label: "store".into(), ..Default::default() };
@@ -8234,6 +8283,7 @@ mod m29b_review_cache_tests {
             request: request.clone(),
             result: Err("late window".into()),
         });
+        assert!(state.scoped_app_reviews.is_empty());
         assert_eq!(state.app_reviews.len(), 1);
         assert_eq!(state.app_reviews.get(&(41, filter)), Some(&expected_store));
         assert_eq!(review_cache_entries(&state), before);
