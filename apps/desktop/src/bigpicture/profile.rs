@@ -4442,7 +4442,6 @@ fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let skin_t = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
-    let pt = skin_t.as_ref().unwrap_or(&f.t);
     let saving = bp.profile.edit.saving();
     let mut d = match bp.profile.edit.draft.clone() {
         Some(d) => d,
@@ -4457,7 +4456,7 @@ fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
     y += prev_r.height() + 18.0 * s;
 
     if d.themes.is_empty() {
-        paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("No themes available."), w::font(18.0 * s), pt.text_faint, width);
+        paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("No themes available."), w::font(18.0 * s), skin_t.as_ref().unwrap_or(&f.t).text_faint, width);
         y += 38.0 * s;
     } else {
         let list = editor_theme_choices(&d.themes);
@@ -4473,6 +4472,7 @@ fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
                 let on = tid == d.theme.as_str() || (tid.is_empty() && d.theme.eq_ignore_ascii_case("Default"));
                 let hit = bp.focus.item(ui, Id::unique(("bp-pedit-theme", tid)), r, clip, Place::Page);
                 if r.intersects(clip) {
+                    let pt = skin_t.as_ref().unwrap_or(&f.t);
                     let p = ui.painter();
                     p.rect_filled(r, paint::radius(tile_r), surface_row_fill(&f.t, steam_skin, 0.82, hit.glow));
                     if on {
@@ -4517,6 +4517,7 @@ fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
         bp.profile.send_saves(f, vec![Command::SetProfileTheme(d.theme.clone())], vec![]);
     }
     if prev_r.intersects(clip) {
+        let pt = skin_t.as_ref().unwrap_or(&f.t);
         paint_theme_preview(ui, pt, prev_r, &f.app.state, &d, s, steam_skin);
     }
     bp.profile.edit.draft = Some(d);
