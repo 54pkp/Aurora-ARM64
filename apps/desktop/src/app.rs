@@ -1103,6 +1103,9 @@ pub struct Prefs {
     #[serde(skip)]
     friends_avatar_motion_failed: bool,
     pub qam_friends_compact: bool,
+    /// Local Home favorites density, scoped to its owner. Missing legacy preferences keep the original layout.
+    #[serde(default)]
+    favorite_friends_compact_by_account: std::collections::BTreeSet<u64>,
     pub(crate) chat_font_size: ChatFontSize,
     chat_disable_inline_media: bool,
     #[serde(skip)]
@@ -2156,6 +2159,21 @@ impl Prefs {
         true
     }
 
+    /// Only the exact current account's local presentation choice. Never
+    /// consult or mutate the legacy favorites or another owner's list.
+    pub(crate) fn favorite_friends_compact(&self, owner: Option<u64>) -> bool {
+        owner.filter(|id| *id != 0).is_some_and(|id| self.favorite_friends_compact_by_account.contains(&id))
+    }
+
+    pub(crate) fn set_favorite_friends_compact(&mut self, owner:u64, before:bool, next:bool) -> bool {
+        if owner==0 || before==next || self.favorite_friends_compact(Some(owner))!=before {
+            return false;
+        }
+        if next {self.favorite_friends_compact_by_account.insert(owner);}
+        else {self.favorite_friends_compact_by_account.remove(&owner);}
+        true
+    }
+
     /// Migrate any legacy global `favorite_friends` entries into the signed-in account's
     /// scoped bucket once so other accounts never inherit them.
     pub fn migrate_legacy_favorite_friends(&mut self, account: u64) {
@@ -2242,6 +2260,7 @@ impl Default for Prefs {
             friends_avatar_motion_pending: None,
             friends_avatar_motion_failed: false,
             qam_friends_compact: false,
+            favorite_friends_compact_by_account: Default::default(),
             chat_font_size: ChatFontSize::default(),
             chat_disable_inline_media: false,
             chat_inline_policy_revision: 0,
