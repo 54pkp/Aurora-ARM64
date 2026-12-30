@@ -1906,6 +1906,7 @@ impl HeaderVoiceTarget {
 
 #[derive(Clone, Copy, Default)]
 struct HeaderStatusIdentity {
+    avatar: Option<(model::SteamId, u64)>,
     connection: Option<(SteamConnectionStatus, u64)>,
     voice: Option<HeaderVoiceTarget>,
     download: Option<CapsuleWorker>,
@@ -1964,6 +1965,9 @@ impl HeaderStatusGate {
         }
         if voice_changed {
             self.retire(HeaderStatusAction::Voice);
+        }
+        if self.identity.avatar != identity.avatar {
+            self.retire(HeaderStatusAction::Avatar);
         }
         if self.identity.download != identity.download {
             self.retire(HeaderStatusAction::Download);
@@ -2514,6 +2518,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     // Scoped current-user data only: never show another scanned profile's VAC status,
     // a group-chat unread count as a DM, or somebody else's group voice presence.
     let owner = f.app.state.steam_id;
+    let conceal_avatar = bp.pin_modal_open() || f.app.login.cancelling || f.app.login.signing_in.is_some();
+    let avatar_target = super::super::settings::account_avatar_snapshot(&f.app.state, f.app.demo, conceal_avatar)
+        .map(|(target, _)| target);
+    let avatar_owner = avatar_target.map(|(owner, _)| owner);
     let dm_sender = signed_in.then(|| f.app.state.unread.iter().filter(|(id,n)|
         **n > 0 && **id != owner && f.app.state.friends.get(*id) == Some(&model::Relationship::Friend))
         .map(|(id,_)| *id).min()).flatten();
@@ -2633,7 +2641,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         if voice_link.is_some() && voice_key.is_some() && voice_bar_interactive(bp, ui, &route_page) {
             targets[Status::Voice as usize] = layout.live.and_then(|cells| cells.party).and_then(visible);
         }
-        if signed_in {
+        if avatar_owner.is_some() {
             targets[Status::Avatar as usize] = layout.live.and_then(|cells| cells.avatar_hit).and_then(visible);
         }
         collect_home_status_targets(bp, ui, &layout, initial_group, clip, &mut targets);
@@ -2666,15 +2674,21 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let mut contacts = ui.ctx().data(|data| data.get_temp::<HeaderStatusGate>(contacts_id)).unwrap_or_default();
     let connection_id = Status::Connection.id();
     let connection_transport = f.app.state.launch_epoch;
+    let avatar_replaced = contacts.identity.avatar != avatar_target || contacts.scope.is_some_and(|(_, old_owner, old_epoch)|
+        (old_owner, old_epoch) != (owner, connection_transport));
     let connection_key=targets[Status::Connection as usize].map(|_|(steam_status,f.app.qam_identity_epochs().0));
     let (connection_changed, voice_changed) = contacts.show_with_identity(
         ui.ctx().cumulative_frame_nr(), (visit, owner, connection_transport), targets, pressed_at,
         HeaderStatusIdentity {
-            connection: connection_key, voice: voice_key,
+            avatar: avatar_target, connection: connection_key, voice: voice_key,
             download: link.map(|(_, worker, _)| worker),
         },
     );
     retire_header_status_confirm(&mut bp.focus, &contacts);
+    if bp.focus.current == Some(top_avatar_id()) && (avatar_replaced || avatar_owner.is_none()) {
+        bp.focus.current = None;
+        ui.memory_mut(|m| m.surrender_focus(top_avatar_id()));
+    }
     if bp.focus.current == Some(connection_id)
         && (connection_changed || contacts.visible(Status::Connection).is_none())
     {
@@ -2848,7 +2862,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         }
 
         // An anonymous avatar is a status icon, not a dead-end profile button.
-        if register_right && let Some(rect) = contacts.visible(Status::Avatar)
+        if register_right && let Some(avatar_owner) = avatar_owner
+            && let Some(rect) = contacts.visible(Status::Avatar)
         {
             let hit = header_status_hit(&mut bp.focus, ui, Status::Avatar, rect, clip, &contacts, pointer_at);
             if hit.focused {
@@ -2856,7 +2871,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             }
             if hit.activated {
                 register_right = false;
-                bp.open(Page::Profile(owner), f.now);
+                bp.open(Page::Profile(avatar_owner), f.now);
             }
             avatar_focused = hit.focused;
         }
@@ -3003,12 +3018,17 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     // Keep the independently observed signal, never inferred from Steam.
     let wifi_strength = header_wifi.strength();
 
-    let me = f.app.state.me();
+    let me = super::super::settings::account_avatar_snapshot(&f.app.state, f.app.demo,
+        bp.pin_modal_open() || f.app.login.cancelling || f.app.login.signing_in.is_some())
+        .and_then(|(_, persona)| persona);
     let initials: String = me
-        .and_then(|m| m.name.chars().find(|c| !c.is_whitespace()))
+        .map(|m| m.name.trim())
+        .filter(|name| !name.eq_ignore_ascii_case(f.app.state.account.trim()))
+        .and_then(|name| name.chars().next())
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_default();
-    let presence = if f.app.state.playing.is_some() || me.is_some_and(|m| m.in_game()) {
+    // The process-wide playing app can outlive an account replacement.
+    let presence = if me.is_some_and(|m| m.in_game()) {
         UserPresence::InGame
     } else if let Some(m) = me {
         match m.state {
@@ -3016,8 +3036,6 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             model::PersonaState::Away | model::PersonaState::Snooze => UserPresence::Away,
             _ => UserPresence::Online,
         }
-    } else if f.app.state.online() {
-        UserPresence::Online
     } else {
         UserPresence::Offline
     };
@@ -5104,7 +5122,38 @@ mod tests {
         }
     }
 
-#[test]
+    #[test]
+    fn w52_header_avatar_old_press_never_opens_replacement_owner_or_returning_cell() {
+        let action = HeaderStatusAction::Avatar;
+        let mut cells = [None; HeaderStatusAction::ALL.len()];
+        let point = pos2(54.0, 40.0);
+        cells[action as usize] = Some(Rect::from_center_size(point, vec2(48.0,48.0)));
+        let mut gate = HeaderStatusGate::default();
+        gate.show(1,(1,7,4),cells,None);
+        gate.show(2,(1,7,4),cells,Some(point));
+        assert!(gate.accepts(action,true,Some(point)));
+        let blank = [None; HeaderStatusAction::ALL.len()];
+        gate.show(3,(1,7,4),blank,None); // PIN/auth transition, same slot
+        gate.show(4,(1,7,4),cells,None);
+        assert!(!gate.accepts(action,true,Some(point)) && !gate.accepts(action,false,None));
+        gate.show(5,(1,7,4),cells,Some(point));
+        gate.show(6,(1,8,5),cells,None); // no blank frame between identities
+        assert!(!gate.accepts(action,true,Some(point)) && !gate.accepts(action,false,None));
+        gate.show(7,(1,8,5),cells,None);
+        assert!(!gate.accepts(action,true,Some(point)));
+        gate.show(8,(1,8,5),cells,Some(point));
+        assert!(gate.accepts(action,true,Some(point)));
+        // Reconnecting -> Online entirely between paints; numeric epoch/owner
+        // may be unchanged but the old physical press must stay retired.
+        let target = |generation| HeaderStatusIdentity { avatar: Some((8,generation)), ..Default::default() };
+        gate.show_with_identity(9,(1,8,5),cells,None,target(10));
+        gate.show_with_identity(10,(1,8,5),cells,Some(point),target(10));
+        assert!(gate.accepts(action,true,Some(point)));
+        gate.show_with_identity(11,(1,8,5),cells,None,target(12));
+        assert!(!gate.accepts(action,true,Some(point)) && !gate.accepts(action,false,None));
+    }
+
+    #[test]
     fn w52w_home_avatar_ink_fits_reserved_hit_slot_and_always_uses_32css_scale() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -7659,6 +7708,7 @@ mod tests {
             let pos = common.center();
 
             let identity = HeaderStatusIdentity {
+                avatar: Some((7, 1)),
                 connection: Some((SteamConnectionStatus::NetworkUnreachable, 20)),
                 voice: Some(HeaderVoiceTarget::Call(VoiceCallScope {
                     session: VoiceSessionScope { account: 7, epoch: 20 },
