@@ -3795,6 +3795,7 @@ impl QamFooterScope {
 #[derive(Clone, Copy)]
 struct QamFooterWitness {
     frame: u64,
+    pass: u64,
     viewport: egui::ViewportId,
     scope: QamFooterScope,
 }
@@ -4586,15 +4587,34 @@ impl QuickAccess {
             return;
         };
         let clip = match place { Place::Page => body_clip, Place::Bar => panel_clip };
-        let Some(response) = ctx.read_response(id).filter(|r| r.enabled()) else { return; };
-        let rect = response.interact_rect.intersect(row_rect).intersect(clip).intersect(ui.clip_rect());
+        // read_response falls back to last pass: a partly clipped Help Back can
+        // still overlap its old hitbox after it has stopped accepting Select.
+        let hit_rect = if self.help_shortcuts_open() {
+            ctx.viewport(|v| v.this_pass.widgets.get(id).filter(|w| w.enabled).map(|w| w.interact_rect))
+        } else {
+            ctx.read_response(id).filter(|r| r.enabled()).map(|r| r.interact_rect)
+        };
+        let Some(hit_rect) = hit_rect else { return; };
+        let rect = hit_rect.intersect(row_rect).intersect(clip).intersect(ui.clip_rect());
         if !rect.is_finite() || !rect.is_positive() {
             return;
         }
         scope.target = Some([rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits));
         self.footer_witness = Some(QamFooterWitness {
-            frame: ctx.cumulative_frame_nr(), viewport: ctx.viewport_id(), scope,
+            frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
+            viewport: ctx.viewport_id(), scope,
         });
+    }
+
+    fn help_shortcuts_open(&self) -> bool {
+        self.help_active && matches!(self.help_visit, HelpVisit::Guide { shortcuts: true })
+    }
+
+    /// Both Help legends must paint the current action, not a previous frame's input ticket.
+    /// Leave all other visits' existing hint policies alone.
+    pub(super) fn help_guide_allows_select_hint(&self, ctx: &egui::Context) -> bool {
+        !self.help_shortcuts_open() || (self.footer_witness.is_some_and(|w| w.pass == ctx.cumulative_pass_nr())
+            && self.footer_scope(ctx).target_rect().is_some())
     }
 
     pub(super) fn footer_scope(&self, ctx: &egui::Context) -> QamFooterScope {
@@ -19050,6 +19070,75 @@ fn draw_help_visit(
     if back { Some(HelpNav::Back) } else { next }
 }
 
+
+#[test]
+fn m28li_help_partial_back_retires_footer_select_before_reveal() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+    let clip = Rect::from_min_size(pos2(400.0, 80.0), vec2(240.0, 180.0));
+    let style = Gap12::for_surface(screen, clip, 1.0, 1.495, true).unwrap();
+    let theme = Theme::daylight();
+    let back = qa_id("help-detail-back");
+    let mut drawer = QuickAccess::new(0.0, Section::System);
+    drawer.steam_mode = true;
+    drawer.help_active = true;
+    drawer.help_visit = HelpVisit::Guide { shortcuts: true };
+    let mut bp = BigPicture::default();
+    bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
+    bp.focus_arbitrator.apply_event(super::focus_arbitrator::FocusEvent::OpenRightQam);
+    bp.quick_access = Some(drawer);
+    let model = HelpRoute {
+        launcher: true, running_game: true, page_keyboard: true, game_keyboard: false,
+        screenshot_route: true, clip_exporter: true, brightness_control: true,
+    }.model(paint::GlyphFamily::Xbox, false, false);
+    let chord = qa_id("help-chord-0");
+
+    let mut frame = |offset: f32, current: Id, press: bool| {
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            focused: true, screen_rect: Some(screen), ..Default::default()
+        }, |ui| {
+            let body = clipped_child(ui, clip, clip);
+            let drawer = bp.quick_access.as_mut().unwrap();
+            let focus = drawer.active_focus_mut();
+            focus.current = Some(current);
+            focus.begin(&body, None, press);
+            let mut rows = DrawerRows {
+                ui: &body, theme: &theme, focus, clip, span: clip.x_range(),
+                y: clip.top() - offset, s: 1.495, active: true, place: Place::Page, open_style: true,
+            };
+            let activated = help_button(&mut rows, Some(style), back, t!("Back"));
+            qam::help::draw_help(rows.ui, rows.focus, clip, rows.span, rows.y, rows.s, true, Place::Page, &model);
+            rows.focus.end(&[back], back);
+            assert_eq!(rows.focus.current, Some(current));
+            let row = rows.focus.focused().expect("logical row remains registered for reveal").0;
+            drawer.record_footer_focus(ui, clip, screen, true);
+            result = Some((activated, row, drawer.footer_scope(ui.ctx()).target_rect()));
+            super::steam_ui::chrome::draw_footer_items(&mut bp, ui, 1.0, screen, true, 0.0,
+                &[(Press::A, t!("Select").into()), (Press::B, t!("Back").into())]);
+        });
+        out.textures_delta.clear();
+        let result = result.unwrap();
+        let caption = t!("Select").to_uppercase();
+        let select_ink = out.shapes.iter().any(|s|
+            matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == caption.as_str()));
+        assert_eq!(select_ink, result.2.is_some(), "the launcher legend must agree with its target");
+        result
+    };
+
+    let (activated, original, target) = frame(0.0, back, false);
+    assert!(!activated && clip.contains_rect(original));
+    assert_eq!(target, Some(original));
+    let (activated, clipped, target) = frame(8.0, back, true);
+    assert!(!clip.contains_rect(clipped) && original.intersect(clipped).intersect(clip).is_positive());
+    assert_eq!((activated, target), (false, None), "overlap with the previous Back is not Select");
+    assert_eq!(frame(0.0, back, false), (false, original, Some(original)), "reveal cannot replay A");
+    assert_eq!(frame(0.0, back, true), (true, original, Some(original)), "fresh A activates Back");
+    let (activated, row, target) = frame(115.0, chord, true);
+    assert!(row.intersects(clip), "a visible shortcut is a real scroll anchor, not an action");
+    assert_eq!((activated, target), (false, None));
+}
 
 #[test]
 fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {

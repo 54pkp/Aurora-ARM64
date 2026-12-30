@@ -1206,7 +1206,8 @@ mod tests {
                         true,
                         back_style(scale),
                     );
-                    back_has_response = body.ctx().read_response(back_id).is_some();
+                    // Inspect this paint, not read_response's fallback to the previous one.
+                    back_has_response = body.ctx().viewport(|v| v.this_pass.widgets.get(back_id).is_some());
                     help_bottom = draw_help(
                         rows_ctx.ui,
                         rows_ctx.focus,
@@ -1219,10 +1220,10 @@ mod tests {
                         model,
                     );
                     rows_ctx.focus.end(&[back_id], back_id);
-                    any_shortcut_response = (0..7)
-                        .map(id)
-                        .chain(std::iter::once(reason_id))
-                        .any(|row_id| body.ctx().read_response(row_id).is_some());
+                    any_shortcut_response = body.ctx().viewport(|v| {
+                        (0..7).map(id).chain(std::iter::once(reason_id))
+                            .any(|row_id| v.this_pass.widgets.get(row_id).is_some())
+                    });
                 },
             );
             out.textures_delta.clear();
