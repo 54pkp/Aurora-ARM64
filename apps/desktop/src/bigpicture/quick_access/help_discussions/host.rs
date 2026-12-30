@@ -699,7 +699,7 @@ mod tests {
                         }
                         focus.end(&[landing.focus], landing.focus);
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     if step == 1 {
                         assert_ne!(focus.current, Some(landing.focus), "Down should focus Load");
                     }
@@ -749,7 +749,7 @@ mod tests {
                 assert!(host.is_open(), "phase={phase} pass={pass}: host must remain open");
                 focus.end(&[host.focus()], host.focus());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(passes, vec![0, 1], "request_discard must trigger second pass");
             assert!(host.is_open());
             assert!(host.probe.flight.is_none() && host.probe.last.is_none(), "no Probe side effects");
@@ -777,7 +777,7 @@ mod tests {
                 assert!(host.is_open(), "phase={phase}: host must survive sizing pass");
                 focus.end(&[host.focus()], host.focus());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(saw_sizing && host.is_open());
             assert!(host.probe.flight.is_none() && host.probe.last.is_none());
             assert!(cmd_rx.try_recv().is_err());
@@ -799,7 +799,7 @@ mod tests {
                     &mut rows, None, identity, clear, false, true, false, 0.0, &state, &client, &rt,
                 );
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(matches!(exit_nav, Some(Navigation::Exit(pos)) if pos == opener));
             assert!(!host.is_open() && host.board.is_none());
         }
@@ -856,7 +856,7 @@ mod tests {
                 }
                 focus.end(&[landing.focus], landing.focus);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
         let ticket = ticket.expect("thread load ticket");
         assert!(host.view.complete(ticket, Ok(&thread_page)).is_some());
@@ -879,7 +879,7 @@ mod tests {
             host.record_post_anchors(scope, Some(1), rows.focus);
             focus.end(&[host.focus()], host.focus());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let op_anchor = Host::post_anchor_id(scope, host.view_revision, 0);
         let reply_anchor = Host::post_anchor_id(scope, host.view_revision, 1);
         assert!(host.is_read_only_focus(op_anchor));

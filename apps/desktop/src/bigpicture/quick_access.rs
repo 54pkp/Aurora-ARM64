@@ -20375,7 +20375,7 @@ fn w53_qam_help_report_review_and_copy_require_real_pad_key_neutral_and_first_pa
                         egui::OutputCommand::CopyText(text) => Some(text),
                         _ => None,
                     }).collect();
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     (nav, copies)
                 };
 
@@ -20452,7 +20452,7 @@ fn w53_qam_help_report_review_and_copy_require_real_pad_key_neutral_and_first_pa
                     ui.ctx().request_discard("synthetic multipass review");
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(passes, vec![0, 1]);
             assert_eq!(report.stage, Stage::Review);
 
@@ -20472,7 +20472,7 @@ fn w53_qam_help_report_review_and_copy_require_real_pad_key_neutral_and_first_pa
                 assert!(nav.is_none());
                 state.focus.end(&[confirm_id], confirm_id);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(report.stage, Stage::Review, "second pass must not pollute Review Presentation");
         }
     });
