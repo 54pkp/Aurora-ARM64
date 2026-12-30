@@ -69,13 +69,60 @@ struct Draft {
     swap: Option<SwapEdit>,
 }
 
+// A deliberate Back may suspend one unsaved edit while the same private
+// Settings visit stays live. Never park the keyboard, its composition,
+// pointer/release proof, or a stale write authorization.
+#[derive(Clone)]
+struct ParkedDraft {
+    slot: usize,
+    before: QuickSet,
+    text: String,
+    swap: Option<SwapEdit>,
+}
+
+impl ParkedDraft {
+    fn capture(draft: &Draft) -> Option<Self> {
+        let swap = draft.swap.as_ref().map(|edit| SwapEdit {
+            first: edit.first, second: edit.second, focus: edit.focus,
+            ..SwapEdit::default()
+        });
+        let dirty = match &swap {
+            Some(edit) => edit.first.is_some(),
+            None => draft.text != draft.before.slots[draft.slot],
+        };
+        dirty.then(|| Self {
+            slot: draft.slot, before: draft.before.clone(), text: draft.text.clone(), swap,
+        })
+    }
+
+    fn matches(&self, slot: usize, swapping: bool, before: &QuickSet) -> bool {
+        self.slot == slot && self.swap.is_some() == swapping && &self.before == before
+    }
+}
+
 #[derive(Clone)]
 struct Visit {
     scope: Scope,
     pass: Pass,
     current: Option<QuickSet>,
     draft: Option<Draft>,
+    parked: Option<ParkedDraft>,
     changed: bool,
+}
+
+impl Visit {
+    fn park_on_back(&mut self, draft: &Draft, force: bool) {
+        if force {
+            self.parked = None;
+        } else if !self.changed && let Some(parked) = ParkedDraft::capture(draft) {
+            self.parked = Some(parked);
+        }
+    }
+
+    fn take_parked(&mut self, slot: usize, swapping: bool, before: &QuickSet) -> Option<ParkedDraft> {
+        if self.current.as_ref() != Some(before) { return None; }
+        self.parked.take_if(|d| d.matches(slot, swapping, before))
+    }
 }
 
 fn visit_id(ctx: &egui::Context) -> Id {
@@ -175,16 +222,18 @@ pub(in crate::bigpicture) fn prepare_state(bp: &mut BigPicture, state: &client::
 }
 
 fn refresh_visit(scope: Scope, pass: Pass, current: Option<QuickSet>, previous: Option<Visit>) -> Visit {
-    let (draft, changed) = previous.filter(|v| v.scope == scope && pass.follows(v.pass))
-        .map_or((None, false), |v| {
+    let (draft, parked, changed) = previous.filter(|v| v.scope == scope && pass.follows(v.pass))
+        .map_or((None, None, false), |v| {
             let changed = v.draft.as_ref().is_some_and(|d| v.changed ||
                 draft_witness(&d.before, current.as_ref()) == DraftWitness::Superseded);
             // A failed explicit CAS can be followed by a successful read of a
             // different revision. Keep the user's local edit visible for this
             // live visit; never update its before-image or reauthorize Save.
-            (v.draft, changed)
+            let parked = v.parked.filter(|d|
+                draft_witness(&d.before, current.as_ref()) != DraftWitness::Superseded);
+            (v.draft, parked, changed)
         });
-    Visit { scope, pass, current, draft, changed }
+    Visit { scope, pass, current, draft, parked, changed }
 }
 
 pub(in crate::bigpicture) fn is_field_key(key: &str) -> bool {
@@ -232,10 +281,15 @@ fn open(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, slot: usize, sw
         let rows = bp.scroller("rows");
         (rows.pos, rows.target)
     };
+    let parked = view.take_parked(slot, swapping, &before);
+    let (text, swap) = parked.map_or_else(
+        || (before.slots[slot].clone(), swapping.then(SwapEdit::default)),
+        |parked| (parked.text, parked.swap),
+    );
     view.draft = Some(Draft {
-        slot, return_scroll, text: before.slots[slot].clone(), before,
+        slot, return_scroll, text, before,
         keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
-        opened_frame: view.pass.frame, preedit_back_frame: None, failed: false, swap: swapping.then(SwapEdit::default),
+        opened_frame: view.pass.frame, preedit_back_frame: None, failed: false, swap,
     });
     view.changed = false;
     write(ctx, view);
@@ -304,14 +358,14 @@ fn back_disposition(frame: u64, previous: Option<u64>, composing: bool, force: b
     else { BackDisposition::Close }
 }
 
-/// The first B/Escape cancels an uncommitted spelling, as on the ordinary
-/// OSK. Another independent Back cancels the entire local draft. Neither
-/// branch ever saves or lets the initiating edge reach the Settings rail.
+/// The first B/Escape cancels an uncommitted spelling. Another independent
+/// Back returns to the numbered fields, parking unsaved work only for this
+/// same live visit. Neither branch saves or lets the edge reach the rail.
 pub(in crate::bigpicture) fn consume_back(bp: &mut BigPicture, ctx: &egui::Context) -> bool {
     consume_draft_back(bp, ctx, false)
 }
 
-/// Higher layer transitions never keep a draft, even during composition.
+/// Forced exits never suspend a draft, even during composition.
 pub(in crate::bigpicture) fn cancel_editor(bp: &mut BigPicture, ctx: &egui::Context) -> bool {
     consume_draft_back(bp, ctx, true)
 }
@@ -351,6 +405,7 @@ fn consume_draft_back(bp: &mut BigPicture, ctx: &egui::Context, force: bool) -> 
         }
         BackDisposition::Close => {
             drop(state);
+            view.park_on_back(&draft, force);
             view.changed = false;
             write(ctx, view);
             restore(bp, ctx, &draft);
@@ -760,6 +815,7 @@ fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
             Ok(())=>{
                 draft.swap=Some(edit);
                 view.current=prefs::snapshot(view.scope.owner);
+                view.parked = None;
                 view.changed=false;
                 write(ctx,view);
                 restore(bp,ctx,&draft);
@@ -892,6 +948,7 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         match save_draft(&view, &draft) {
             Ok(()) => {
                 view.current = prefs::snapshot(view.scope.owner);
+                view.parked = None;
                 view.changed = false;
                 write(ctx, view);
                 restore(bp, ctx, &draft);
@@ -1467,6 +1524,65 @@ mod tests {
         restore_rows(&mut scroll,draft.return_scroll);
         assert_eq!((scroll.pos,scroll.target),(320.0,340.0));
     }
+    #[test]
+    fn quick_chat_back_parks_only_on_same_live_visit_and_before_image() {
+        let scope = Scope { owner: 7, epoch: 3, visit: 9, viewport: egui::ViewportId::ROOT };
+        let before = prefs::synthetic_snapshot(scope.owner, 41, "synthetic original");
+        let newer = prefs::synthetic_snapshot(scope.owner, 42, "synthetic newer");
+        let pass = |frame| Pass { frame, pass: frame };
+        let phrase = "a\u{5408}\u{1f469}\u{200d}\u{1f4bb}e\u{301}".repeat(36);
+        for text in [phrase.as_str(), ""] {
+            let draft = Draft {
+                slot: 7, return_scroll: (235.0, 241.0), before: before.clone(),
+                text: text.to_owned(), keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
+                opened_frame: 0, preedit_back_frame: None, failed: false, swap: None,
+            };
+            let mut visit = refresh_visit(scope, pass(1), Some(before.clone()), None);
+            visit.park_on_back(&draft, false);
+            assert!(visit.draft.is_none());
+            let mut pending = refresh_visit(scope, pass(2), None, Some(visit.clone()));
+            assert!(pending.take_parked(7, false, &before).is_none());
+            let mut same = refresh_visit(scope, pass(3), Some(before.clone()), Some(pending));
+            assert!(same.take_parked(6, false, &before).is_none());
+            assert!(same.take_parked(7, true, &before).is_none());
+            assert_eq!(same.take_parked(7, false, &before).unwrap().text, text);
+            assert!(same.take_parked(7, false, &before).is_none());
+
+            let mut changed = refresh_visit(scope, pass(2), Some(newer.clone()), Some(visit.clone()));
+            assert!(changed.take_parked(7, false, &newer).is_none());
+            assert!(refresh_visit(scope, pass(3), Some(before.clone()), Some(changed)).parked.is_none());
+            for other in [Scope { owner: 8, ..scope }, Scope { epoch: 4, ..scope },
+                          Scope { visit: 10, ..scope }] {
+                assert!(refresh_visit(other, pass(2), None, Some(visit.clone())).parked.is_none());
+            }
+            assert!(refresh_visit(scope, pass(3), None, Some(visit.clone())).parked.is_none());
+            visit.park_on_back(&draft, true);
+            assert!(visit.parked.is_none());
+        }
+    }
+
+    #[test]
+    fn quick_chat_back_preserves_ordinals_but_not_swap_gesture() {
+        let scope = Scope { owner: 7, epoch: 3, visit: 9, viewport: egui::ViewportId::ROOT };
+        let before = prefs::synthetic_snapshot(scope.owner, 41, "duplicate");
+        let mut visit = refresh_visit(scope, Pass { frame: 10, pass: 10 }, Some(before.clone()), None);
+        let draft = Draft {
+            slot: 0, return_scroll: (0.0, 0.0), before: before.clone(),
+            text: before.slots[0].clone(), keyboard: Arc::new(Mutex::new(osk::OskState::local_draft())),
+            opened_frame: 4, preedit_back_frame: None, failed: false,
+            swap: Some(SwapEdit {
+                first: Some(7), second: Some(1), focus: 8,
+                painted: Some((10, [Rect::NOTHING; 10])), press: Some(8),
+            }),
+        };
+        visit.park_on_back(&draft, false);
+        let mut same = refresh_visit(scope, Pass { frame: 11, pass: 11 }, Some(before.clone()), Some(visit));
+        let restored = same.take_parked(0, true, &before).unwrap().swap.unwrap();
+        assert_eq!(restored.pair(), Some((7, 1)));
+        assert_eq!(restored.focus, 8);
+        assert!(restored.painted.is_none() && restored.press.is_none());
+    }
+
     #[test]
     fn quick_chat_pass_continuity_does_not_revive_reopened_drafts() {
         let a = Pass { frame: 10, pass: 13 };

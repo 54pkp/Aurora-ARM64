@@ -951,6 +951,11 @@ impl ReviewSession {
         .into_iter()
         .filter(|action| action_allowed(*action, &self.report, held))
         .collect();
+        // A measured shortage disables cloud restore, not the existing read-only
+        // recheck. Freeing space must not require uploading the local copy.
+        if self.report.restore_space().is_some_and(model::RestoreSpace::insufficient) {
+            out.push(ConflictAction::CheckAgain);
+        }
         if self.family_block.is_some() {
             out.retain(|action| *action==ConflictAction::Cancel || *action==ConflictAction::CheckAgain);
             if self.origin.is_some() && report_ready(&self.report) && !out.contains(&ConflictAction::CheckAgain) {
@@ -1097,6 +1102,14 @@ impl ReviewSession {
         self.reset_controls(frame);
     }
 
+    fn refresh_presented_capacity(&mut self, current: &CloudReport, frame: u64) {
+        // The capacity receipt is advisory and may change without changing
+        // the compared rows. Do not rotate other readers' review identity.
+        if self.report.restore_space() != current.restore_space() {
+            self.replace_presented_report(current.clone(), frame);
+        }
+    }
+
     fn pointer_control_id(&self, presentation: Id, control: ReviewControl, rect: Rect) -> Id {
         // Continue cannot reuse a down gesture after a different (or
         // re-staged) source choice, even if every control stays put.
@@ -1130,7 +1143,10 @@ impl ReviewSession {
         if action == ConflictAction::Cancel { return true }
         if !live || owner == 0 || owner != self.owner || !self.can_apply(action) { return false }
         action == ConflictAction::CheckAgain || latest.is_some_and(|r| {
-            report_ready(r) && self.same_receipt(owner, self.app_id, r)
+            self.same_receipt(owner, self.app_id, r)
+                && (action != ConflictAction::UseCloudWithBackup
+                    || (self.report.restore_space() == r.restore_space()
+                        && action_allowed(action, r, self.held_launch.is_some())))
         })
     }
 
@@ -1620,6 +1636,8 @@ impl ReviewModal {
                         drive,
                         frame,
                     ));
+                } else if let Some(session) = self.session.as_mut() {
+                    session.refresh_presented_capacity(&report, frame);
                 }
             }
             None => {
@@ -1699,7 +1717,11 @@ impl ReviewModal {
         }
         // The library's held launch and the currently authenticated report must
         // agree, just like a manual review. Neither one grants consent alone.
-        if !latest_report(session.app_id).is_some_and(|rep| session.same_receipt(owner, session.app_id, rep)) {
+        if let Some(rep) = latest_report(session.app_id)
+            .filter(|rep| session.same_receipt(owner, session.app_id, rep))
+        {
+            session.refresh_presented_capacity(rep, frame);
+        } else {
             self.session = None;
         }
     }
@@ -2463,6 +2485,7 @@ pub(crate) fn show(
     let warning_h = warning.size().y.max(20.0 * s) + 10.0 * s;
     let gap = if steam_skin { zoo::MODAL_DUAL_COLUMN_GAP_CSS * s } else { 16.0 * s };
     let col_w = ((inner_w - gap) / 2.0).max(1.0);
+    let narrow_comparison = stack_review_comparison(inner_w, gap, text_s);
     let cloud_files = if summary.cloud_file_count == 0 { t!("No cloud copy").to_string() }
         else { file_count_label(summary.cloud_file_count) };
     let local_metadata = [
@@ -2613,7 +2636,7 @@ pub(crate) fn show(
     let warning_rect = review_warning_rect(inner, buttons_top, &warning, s);
     let body = review_body_scroll(inner, inner.top() + header_h, warning_rect.top(), 16.0 * s,
         fixed_read_h + if ideal_files > 0 { file_row_h + file_gap } else { 0.0 },
-        compact_source_h, game_name.galley.elided);
+        compact_source_h, game_name.galley.elided || narrow_comparison);
     let reading_id = session.reading_id();
     let control_identity = identity.with(body.source_strip.is_some());
     let modal_clip = card.intersect(screen).intersect(ui.clip_rect());
@@ -2694,11 +2717,15 @@ pub(crate) fn show(
         files_ui.set_clip_rect(modal_clip);
         review_scroller(&mut files_ui, body.reading, reading_id, scroll, page, s, |ui| {
             let width = ui.available_width().max(1.0);
-            let columns = ((width - gap) / 2.0).max(1.0);
+            let stacked = stack_review_comparison(width, gap, text_s);
+            let card_width = if stacked { width } else { ((width - gap) / 2.0).max(1.0) };
             let note = review_wrapped(ui.painter(), &note_text, w::font(15.5 * text_s), note_color, width - 26.0 * s);
-            let cloud = ReviewMetaCard::measure(ui.painter(), t, s, text_s, columns, cloud_title, &cloud_metadata);
-            let local = ReviewMetaCard::measure(ui.painter(), t, s, text_s, columns, local_title, &local_metadata);
-            let compare = cloud.height.max(local.height);
+            let cloud = ReviewMetaCard::measure(ui.painter(), t, s, text_s, card_width, cloud_title, &cloud_metadata);
+            let local = ReviewMetaCard::measure(ui.painter(), t, s, text_s, card_width, local_title, &local_metadata);
+            let (cloud_rect, local_rect) = reading_comparison_cards(
+                card_width, gap, cloud.height, local.height, stacked,
+            );
+            let compare = local_rect.bottom();
             let full_name = game_name.full_reading(ui.painter(), width, text_s, t.text_dim);
             let note_y = full_name.as_ref().map_or(0.0, |name| name.size().y + 8.0 * s);
             let compare_y = note_y + if note_text.is_empty() { 0.0 }
@@ -2712,10 +2739,9 @@ pub(crate) fn show(
             if !note_text.is_empty() {
                 paint_review_note(p, rect.min + vec2(0.0, note_y), s, note_icon, note, note_color);
             }
-            let left = Rect::from_min_size(rect.min + vec2(0.0, compare_y), vec2(columns, compare));
-            cloud.paint(p, t, s, steam_skin, left, icons::CLOUD_CHECK, cloud_accent);
-            local.paint(p, t, s, steam_skin, left.translate(vec2(columns + gap, 0.0)),
-                icons::DESKTOP, local_accent);
+            let offset = rect.min.to_vec2() + vec2(0.0, compare_y);
+            cloud.paint(p, t, s, steam_skin, cloud_rect.translate(offset), icons::CLOUD_CHECK, cloud_accent);
+            local.paint(p, t, s, steam_skin, local_rect.translate(offset), icons::DESKTOP, local_accent);
             session.reading.reflow(true, width, text_s, prefix_h);
             paint_conflict_content(ui, &session.report, &mut session.reading, text_s, t.text, t.text_dim, t.accent);
         });
@@ -3095,6 +3121,31 @@ fn review_cloud_file_label(c: &model::CloudConflict, remote: Option<&model::Clou
     format!("{} \u{00b7} {}", timestamp_label(reviewed_cloud_time(c, remote)), review_size_label(size))
 }
 
+fn stack_review_comparison(width: f32, gap: f32, text_s: f32) -> bool {
+    // Keep approximately the same amount of text per line when text scales
+    // independently of the viewport. Only the reading surface stacks; source
+    // navigation and the Cancel/Continue bar keep their own rectangles.
+    width < gap + 2.0 * 220.0 * text_s
+}
+
+fn reading_comparison_cards(
+    width: f32, gap: f32, cloud_h: f32, local_h: f32, stacked: bool,
+) -> (Rect, Rect) {
+    let top = pos2(0.0, 0.0);
+    if stacked {
+        (
+            Rect::from_min_size(top, vec2(width, cloud_h)),
+            Rect::from_min_size(pos2(0.0, cloud_h + gap), vec2(width, local_h)),
+        )
+    } else {
+        let size = vec2(width, cloud_h.max(local_h));
+        (
+            Rect::from_min_size(top, size),
+            Rect::from_min_size(pos2(width + gap, 0.0), size),
+        )
+    }
+}
+
 fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, reading: &mut ReviewReading,
     s: f32, text: Color32, dim: Color32, accent: Color32) {
     let remote: BTreeMap<_, _> = report.files.iter().map(|f| (f.name.as_str(), f)).collect();
@@ -3115,15 +3166,22 @@ fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, reading: &mut Revie
             // The exact current remote row distinguishes known zero from
             // unavailable size; keep this signed readback inside C54's anchor.
             let cloud = review_cloud_file_label(c, remote.get(c.name.as_str()).copied());
-            ui.columns(2, |columns| {
-                let versions = [(t!("Cloud saves"), cloud), (t!("Local saves"), local)];
-                for (column, (label, value)) in columns.iter_mut().zip(versions) {
-                    column.add(egui::Label::new(egui::RichText::new(label)
-                        .font(w::font_semibold(14.5 * s)).color(text)).wrap().selectable(false));
-                    column.add(egui::Label::new(egui::RichText::new(value)
-                        .font(w::font(14.5 * s)).color(dim)).wrap().selectable(false));
-                }
-            });
+            let versions = [(t!("Cloud saves"), cloud), (t!("Local saves"), local)];
+            let paint_version = |ui: &mut Ui, (label, value): (&str, String)| {
+                ui.add(egui::Label::new(egui::RichText::new(label)
+                    .font(w::font_semibold(14.5 * s)).color(text)).wrap().selectable(false));
+                ui.add(egui::Label::new(egui::RichText::new(value)
+                    .font(w::font(14.5 * s)).color(dim)).wrap().selectable(false));
+            };
+            if stack_review_comparison(ui.available_width(), ui.spacing().item_spacing.x, s) {
+                for version in versions { paint_version(ui, version); }
+            } else {
+                ui.columns(2, |columns| {
+                    for (column, version) in columns.iter_mut().zip(versions) {
+                        paint_version(column, version);
+                    }
+                });
+            }
         }).response.rect;
         if first_visible.is_none() && row.intersect(ui.clip_rect()).is_positive() {
             first_visible = Some(c.name.clone());
@@ -4209,6 +4267,68 @@ mod tests {
             review: Some(Arc::new(())),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn w52_cloud_capacity_refresh_retires_confirmation_and_allows_a_read_only_recheck() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        use model::RestoreSpace;
+        let mut modal = inert_launch_review();
+        let exact = RestoreSpace::Measured { required: 121, available: 121 };
+        let short = RestoreSpace::Measured { required: 121, available: 0 };
+        let session = modal.session.as_mut().unwrap();
+        session.report.bind_restore_space(exact);
+        let mut denied = session.report.clone();
+        denied.bind_restore_space(short);
+        assert!(session.same_receipt(1, 440, &denied));
+
+        assert_eq!(session.click_control(Action(UseCloudWithBackup), 11), None);
+        assert_eq!(session.selected_source(), Some(UseCloudWithBackup));
+        assert!(!session.admits_dispatch(UseCloudWithBackup, 1, true, Some(&denied)));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+        let identity = session.presentation_identity(0, 1, 0, screen, 1.0, true);
+        let stale_down = session.pointer_control_id(identity, Continue, screen);
+
+        modal.revalidate(12, 1, true, |_| false, None, None, |_| Some(&denied));
+        let session = modal.session.as_mut().expect("keep the exact review open");
+        assert_eq!(session.report.restore_space(), Some(short));
+        assert_ne!(session.pointer_control_id(identity, Continue, screen), stale_down);
+        assert_eq!(session.focused_control(), Action(Cancel));
+        assert!(!session.control_enabled(Continue));
+        assert!(!session.can_apply(UseCloudWithBackup));
+        assert!(session.can_apply(KeepLocalUpload));
+        assert!(session.can_apply(CheckAgain));
+        assert_eq!(session.click_control(Continue, 12), None);
+
+        let mut recovered = denied.clone();
+        recovered.bind_restore_space(exact);
+        modal.revalidate(13, 1, true, |_| false, None, None, |_| Some(&recovered));
+        let session = modal.session.as_mut().unwrap();
+        assert_eq!(session.report.restore_space(), Some(exact));
+        assert!(!session.can_apply(CheckAgain));
+        assert_eq!(session.click_control(Continue, 14), None);
+        assert_eq!(session.click_control(Action(UseCloudWithBackup), 14), None);
+        assert_eq!(session.click_control(Continue, 14), None);
+        assert_eq!(session.click_control(Continue, 15), Some(UseCloudWithBackup));
+        assert!(session.admits_dispatch(UseCloudWithBackup, 1, true, Some(&recovered)));
+    }
+
+    #[test]
+    fn w52_cloud_large_text_comparison_stacks_only_the_reading_cards() {
+        let (width, gap) = (550.0, 16.0);
+        assert!(!stack_review_comparison(width, gap, 1.0));
+        assert!(stack_review_comparison(width, gap, 1.5));
+        assert!(!stack_review_comparison(800.0, gap, 1.5));
+        let (cloud, local) = reading_comparison_cards(width, gap, 208.0, 240.0, true);
+        assert_eq!(cloud.width(), width);
+        assert_eq!(local.width(), width);
+        assert_eq!(local.top() - cloud.bottom(), gap);
+        assert_eq!(local.bottom(), 208.0 + gap + 240.0);
+        let (cloud, local) = reading_comparison_cards((width - gap) / 2.0, gap, 212.0, 248.0, false);
+        assert_eq!(local.left() - cloud.right(), gap);
+        assert_eq!(local.right(), width);
+        assert_eq!(cloud.bottom(), local.bottom());
     }
 
     #[test]

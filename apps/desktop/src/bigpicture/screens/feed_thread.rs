@@ -86,8 +86,26 @@ struct Reader {
     actions: Actions,
     intent: Option<ActionIntent>,
     resume: Option<ParkedReply>,
+    suspended: Option<SuspendedReply>,
     editor_scroll: Option<ThreadScroll>,
     scale: f32,
+}
+
+// An exact reader whose access witness was retired may retain only local,
+// never-submitted text until its next explicit read. No input or review survives.
+struct SuspendedReply {
+    text: String,
+    cursor: Option<ActivityCursor>,
+    scroll: ThreadScroll,
+}
+
+fn may_suspend_draft(actions: &Actions) -> bool {
+    !actions.sending && actions.pending.is_none() && actions.offer.is_none()
+        && card::valid_reply(&actions.draft)
+}
+
+fn may_restore_suspended_reply(can_post: Option<bool>, verified_read: bool, reading: bool) -> bool {
+    can_post == Some(true) && verified_read && !reading
 }
 
 // A Home parent may hold at most one settled, local draft. The handoff
@@ -242,9 +260,9 @@ pub(super) fn capture_editor(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,
     let private=reader.actions.engaged();
     let access=reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
     if owned && cover.is_none() && private && !access {
-        // Same still-exact visit, but authority was withdrawn. Forget old
-        // content/review and allow only a separate explicit read Retry.
-        reader.set_failed(Stage::Unknown);
+        // Exact scope survives, but its read/access proof does not.
+        let scroll = ThreadScroll::capture(bp.scroller("page"), reader.scale);
+        reader.suspend_for_readback(scroll);
         reader.revision=reader.revision.saturating_add(1);
         bp.focus.current=Some(reader.origin.screen(ctx.viewport_id()).with("heading"));
         bp.focus.by_pointer=false; bp.focus.take_press(); bp.recording_fresh_a=false;
@@ -344,7 +362,7 @@ pub(super) fn open(
     ui.ctx().data_mut(|d| d.insert_temp(key, Arc::new(Mutex::new(Reader {
         origin, visit, stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
         access: None, revision: 0, actions:Actions::default(), intent:None,
-        resume, editor_scroll:None, scale:f.s,
+        resume, suspended:None, editor_scroll:None, scale:f.s,
     }))));
 }
 
@@ -360,12 +378,23 @@ impl Reader {
         self.actions.availability=(None,None);
         self.intent=None;
         self.resume=None;
+        self.suspended=None;
         self.editor_scroll=None;
         self.rows.clear();
         self.cursor = None;
         self.pending = None;
         self.access = None;
         self.stage = stage;
+    }
+
+    fn suspend_for_readback(&mut self, fallback_scroll: ThreadScroll) {
+        let suspended = may_suspend_draft(&self.actions).then(|| SuspendedReply {
+            text: std::mem::take(&mut self.actions.draft),
+            cursor: self.actions.cursor.take(),
+            scroll: self.editor_scroll.unwrap_or(fallback_scroll),
+        });
+        self.set_failed(Stage::Unknown);
+        self.suspended = suspended;
     }
 
     fn begin(&mut self, f: &Frame, ctx: &Context, older: bool) {
@@ -576,7 +605,14 @@ pub(super) fn page(
     if real_pass {
         origin.back_witness(ui.ctx(), true);
         if reader.access.as_ref().is_some_and(|access| !access.is_current()) {
-            reader.set_failed(Stage::Unknown);
+            let scroll = ThreadScroll::capture(bp.scroller("page"), reader.scale);
+            let was_editing = reader.actions.editor.is_some();
+            reader.suspend_for_readback(scroll);
+            if was_editing {
+                ui.ctx().input_mut(|i| i.events.retain(|e| !matches!(e,
+                    egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_)
+                    | egui::Event::Copy | egui::Event::Cut)));
+            }
             reader.revision = reader.revision.saturating_add(1);
             bp.focus.current=Some(screen.with("heading"));
             bp.focus.take_press(); bp.recording_fresh_a=false;
@@ -607,6 +643,24 @@ pub(super) fn page(
         }
     }
     let display = reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
+    if real_pass && display && let Some(suspended) = reader.suspended.take() {
+        // The exact Origin/visit/author/family is checked above. This is a
+        // new read that authorizes drafting, not permission to post.
+        if may_restore_suspended_reply(reader.actions.availability.0,
+            reader.stage.has_verified_content(), reader.pending.is_some())
+        {
+            reader.actions.draft = suspended.text;
+            reader.actions.cursor = suspended.cursor.filter(|c| c.current(&reader.actions.draft));
+            reader.actions.set_return(Choice::Edit);
+            reader.actions.advance();
+            reader.editor_scroll = Some(suspended.scroll);
+            bp.focus.current = Some(reader.actions.focus(screen));
+            bp.focus.by_pointer = false;
+            bp.focus.moved = true;
+            bp.focus.take_press();
+            bp.recording_fresh_a = false;
+        }
+    }
     if real_pass && display && let Some(parked)=reader.resume.take() {
         if reader.actions.availability.0==Some(true)
             && HomeFriendThreadVisit::verified_home_family(&f.app.state)==Some(parked.family) {
@@ -852,6 +906,27 @@ mod tests {
         assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingFirst,0,Stage::Empty,&[],true),Some(anchor));
         assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Ready,&rows,false),None);
         assert_eq!(status_thread::history_receipt_focus(scope,Stage::Ready,2,Stage::Ready,&rows,true),None);
+    }
+
+    #[test]
+    fn w52_m26c_same_visit_readback_restores_only_unsent_local_text() {
+        let mut actions = Actions::default();
+        assert!(!may_suspend_draft(&actions));
+        actions.draft = "local synthetic draft".into();
+        assert!(may_suspend_draft(&actions));
+        actions.sending = true;
+        assert!(!may_suspend_draft(&actions));
+        actions.cancel();
+        assert!(!may_suspend_draft(&actions));
+        assert_eq!(actions.feedback, Some("Action unconfirmed. Reload before trying again."));
+        for post in [None, Some(false), Some(true)] {
+            for verified in [false, true] {
+                for reading in [false, true] {
+                    assert_eq!(may_restore_suspended_reply(post, verified, reading),
+                        post == Some(true) && verified && !reading);
+                }
+            }
+        }
     }
 
     #[test]
