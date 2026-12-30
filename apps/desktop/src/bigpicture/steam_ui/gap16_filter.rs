@@ -492,7 +492,8 @@ fn ready_filter_label(lang: i18n::Lang) -> &'static str {
 fn effective_genre_choices<'a>(available: &'a [String], active: Option<&'a str>) -> Vec<(&'a str, bool)> {
     use crate::bigpicture::search_rank::cmp_normalized;
     let mut rows = Vec::<(&str, bool)>::with_capacity(MAX_VISIBLE_DRAWER_TAGS);
-    for label in available.iter().take(MAX_VISIBLE_DRAWER_TAGS).map(String::as_str) {
+    for label in available.iter().map(String::as_str) {
+        if rows.len() == MAX_VISIBLE_DRAWER_TAGS { break; }
         if label.trim().is_empty() || rows.iter().any(|(known, _)| cmp_normalized(known, label).is_eq()) {
             continue;
         }
@@ -4574,5 +4575,112 @@ mod w16_anchor_tests {
         assert_eq!(navigation.anchor_shift(Some((stable, 171.0))), 41.0);
         assert_eq!(navigation.anchor_shift(Some((first, 450.0))), 0.0);
         assert_eq!(navigation.anchor_shift(None), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod m29l_library_facets_tests {
+    use super::*;
+
+    fn empty_tab_model(tab: LibraryTab) -> LibraryModel {
+        LibraryModel {
+            filter_scope: Some(FilterScope { owner: 53, visit: 1, epoch: 1 }),
+            ready_only: false,
+            shortcut_view: ShortcutView::default(),
+            shortcut_revision: 0,
+            import_scope: None,
+            active_tab: tab,
+            counts: Default::default(),
+            sort_mode: LibrarySortMode::Title,
+            explicit_search_sort: None,
+            active_filter_count: 0,
+            search_open: false,
+            search_query: String::new(),
+            deck_filter: DeckFilter::Any,
+            steamos_filter: SteamOsFilter::All,
+            controller_full_only: false,
+            install_scope: InstallScope::All,
+            selected_tag: None,
+            gap16_facets: Default::default(),
+            gap16_languages: Vec::new(),
+            available_tags: Vec::new(),
+            drilled_collection: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            typed_members: Default::default(),
+            games: Vec::new(),
+            collections: Vec::new(),
+            shortcuts: Vec::new(),
+            can_manage_local_collections: false,
+            remote_play_notice: None,
+            loading_library: false,
+            offline_library_empty: false,
+        }
+    }
+
+    #[test]
+    fn m29l_installed_and_steamos_drawer_choices_preserve_and_clear_unavailable_facets() {
+        // Blank/duplicate entries before 16 valid genres must not starve the 16-tag cap.
+        let mut raw_tags = vec![String::new(), "   ".into(), "Action".into(), "action".into()];
+        for i in 1..16 {
+            raw_tags.push(format!("Genre-{i:02}"));
+        }
+        let chosen = effective_genre_choices(&raw_tags, None);
+        assert_eq!(chosen.len(), MAX_VISIBLE_DRAWER_TAGS);
+        assert_eq!(chosen[0], ("Action", false));
+        assert_eq!(chosen[15], ("Genre-15", false));
+
+        // Initial unknown / drive swap on Installed & SteamOS Compatible:
+        // active but currently unavailable genre & language stay checked and removable,
+        // and disappear once removed.
+        for tab in [LibraryTab::Installed, LibraryTab::GreatOnDeck] {
+            let mut m = empty_tab_model(tab);
+            m.available_tags = vec!["Sports".into()];
+            m.gap16_languages = vec!["thai".into()];
+            m.selected_tag = Some("Racing".into());
+            m.gap16_facets.language = Some("japanese".into());
+
+            let active = FilterValues::from_model(&m, None);
+            let genres = choices(Group::Genre, &m, &active);
+            assert_eq!(genres.len(), 3, "All + Sports + retained unavailable Racing");
+            assert!(genres.iter().any(|r| r.label == "Sports" && !r.checked));
+            assert!(genres.iter().any(|r| r.label == "Racing" && r.checked
+                && r.action == Some(LibraryAction::ToggleTag(None))));
+
+            let langs = choices(Group::Language, &m, &active);
+            assert_eq!(langs.len(), 3, "All languages + thai + retained unavailable japanese");
+            assert!(langs.iter().any(|r| r.checked
+                && r.action == Some(LibraryAction::SetFacetLanguage(None))));
+
+            // Initial unknown: empty available_tags / gap16_languages still retains active choices.
+            m.available_tags.clear();
+            m.gap16_languages.clear();
+            let unk_genres = choices(Group::Genre, &m, &active);
+            assert_eq!(unk_genres.len(), 2);
+            assert!(unk_genres[1].checked && unk_genres[1].action == Some(LibraryAction::ToggleTag(None)));
+            let unk_langs = choices(Group::Language, &m, &active);
+            assert_eq!(unk_langs.len(), 2);
+            assert!(unk_langs[1].checked && unk_langs[1].action == Some(LibraryAction::SetFacetLanguage(None)));
+
+            // Removing the active condition drops unavailable choices cleanly and leaves only All + current live options.
+            m.available_tags = vec!["Sports".into()];
+            m.gap16_languages = vec!["thai".into()];
+            m.selected_tag = None;
+            m.gap16_facets.language = None;
+            let cleared = FilterValues::from_model(&m, None);
+            let genres_after = choices(Group::Genre, &m, &cleared);
+            assert_eq!(genres_after.len(), 2);
+            assert!(genres_after[0].checked);
+            assert_eq!(genres_after[1].label, "Sports");
+            let langs_after = choices(Group::Language, &m, &cleared);
+            assert_eq!(langs_after.len(), 2);
+            assert!(langs_after[0].checked);
+
+            // Whitespace-only selections never inject blank facet rows.
+            let mut blank_sel = cleared;
+            blank_sel.tag = Some("   ".into());
+            blank_sel.language = Some("  ".into());
+            assert_eq!(choices(Group::Genre, &m, &blank_sel).len(), 2);
+            assert_eq!(choices(Group::Language, &m, &blank_sel).len(), 2);
+        }
     }
 }

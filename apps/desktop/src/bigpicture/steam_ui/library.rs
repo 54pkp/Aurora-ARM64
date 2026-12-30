@@ -1974,8 +1974,8 @@ fn drawer_tag_id(tag: &str) -> Id {
 /// An active facet must remain individually removable even when inventory
 /// refresh drops it from the bounded candidates.
 pub(crate) fn retain_selected_facet(available: &mut Vec<String>, selected: Option<&str>) {
-    if let Some(active) = selected.filter(|v| !v.is_empty())
-        && !available.iter().any(|known| known.eq_ignore_ascii_case(active))
+    if let Some(active) = selected.filter(|v| !v.trim().is_empty())
+        && !available.iter().any(|known| known.trim().eq_ignore_ascii_case(active.trim()))
     {
         available.push(active.to_owned());
     }
@@ -18270,5 +18270,301 @@ fn m27a_library_ultra_long_title_tiny_cells_and_every_scale_keep_valid_click() {
         ], 1.2);
         assert_eq!(act3, Some(LibraryAction::OpenGame(app_id)),
             "settled click must activate card at scale={scale} {w}x{h}");
+    }
+}
+
+#[cfg(test)]
+mod m29l_library_facets_tests {
+    use super::*;
+    use super::super::shortcuts::{discover_library_imports, ImportOrigin, LibraryImportScope, LibraryImportTicket};
+
+    #[test]
+    fn m29l_nonsteam_inline_query_live_cards_zero_hit_clear_reorder_and_fallback() {
+        let owner = 53_u64;
+        let filter_scope = FilterScope { owner, visit: 1, epoch: 1 };
+        let import_scope = LibraryImportScope {
+            parent: filter_scope,
+            login: 9,
+            viewport: egui::ViewportId::ROOT,
+        };
+        let hades_a = Id::unique(("m29l-ui-hades", 1_u32));
+        let hades_b = Id::unique(("m29l-ui-hades", 2_u32));
+        let celeste = Id::unique("m29l-ui-celeste");
+        let import_src = discover_library_imports(vec![(
+            local::shortcuts::Shortcut {
+                app_id: 0x8100_0053,
+                name: "Hades".into(),
+                exe: "/synthetic/vdf/hades".into(),
+                ..Default::default()
+            },
+            true,
+        )])
+        .remove(0)
+        .key;
+        let import_card_id = ImportOrigin::Card(import_src).opener(owner);
+
+        let make_added = |index, focus_id, name: &str, sort_name: &str| LibraryShortcutItem {
+            owner,
+            needs_import: false,
+            import_source: None,
+            index,
+            focus_id,
+            name: name.into(),
+            sort_name: sort_name.into(),
+            cover_path: None,
+            has_custom_cover: false,
+            stop: None,
+            history: None,
+        };
+        let make_import = |index| LibraryShortcutItem {
+            owner,
+            needs_import: true,
+            import_source: Some(import_src),
+            index,
+            focus_id: import_card_id,
+            name: "Hades".into(),
+            sort_name: "Hades".into(),
+            cover_path: None,
+            has_custom_cover: false,
+            stop: None,
+            history: None,
+        };
+
+        let make_model = |query: &str, view: ShortcutView, rev: u64, shortcuts: Vec<LibraryShortcutItem>| LibraryModel {
+            filter_scope: Some(filter_scope),
+            ready_only: false,
+            shortcut_view: view,
+            shortcut_revision: rev,
+            import_scope: Some(import_scope),
+            active_tab: LibraryTab::NonSteam,
+            counts: LibraryTabCounts { non_steam: 4, ..Default::default() },
+            sort_mode: LibrarySortMode::Title,
+            explicit_search_sort: None,
+            active_filter_count: view.active_count(),
+            search_open: !query.is_empty(),
+            search_query: query.into(),
+            deck_filter: DeckFilter::Any,
+            steamos_filter: SteamOsFilter::All,
+            controller_full_only: false,
+            install_scope: InstallScope::All,
+            selected_tag: None,
+            gap16_facets: Default::default(),
+            gap16_languages: Vec::new(),
+            available_tags: Vec::new(),
+            drilled_collection: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            typed_members: Default::default(),
+            games: Vec::new(),
+            collections: Vec::new(),
+            shortcuts,
+            can_manage_local_collections: false,
+            remote_play_notice: None,
+            loading_library: false,
+            offline_library_empty: false,
+        };
+
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        // Tall enough so both Added and Importable sections sit unclipped inside the viewport.
+        let view_rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1200.0));
+        let mut bp = BigPicture::default();
+
+        let step = |bp: &mut BigPicture, model: &LibraryModel, press: bool| -> Option<LibraryAction> {
+            let mut action = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(view_rect), focused: true, ..Default::default() },
+                |ui| {
+                    bp.focus.begin(ui, None, press);
+                    let metrics = shortcut_grid_metrics(view_rect, 1.0);
+                    let input = LibraryDrawInput {
+                        view: view_rect,
+                        top: 0.0,
+                        scale: 1.0,
+                        now: 1.0,
+                        wall_unix: None,
+                        model_source: None,
+                        root_collections: None,
+                        theme: &theme,
+                        create_program: None,
+                        hidden_root: None,
+                        shortcut_recent_options: false,
+                        x: false,
+                        y: false,
+                        lb: false,
+                        rb: false,
+                        lt: false,
+                        rt: false,
+                        stick_scroll: 0.0,
+                        glyph_family: GlyphFamily::SteamDeck,
+                        reduced_motion: true,
+                        gallery_contrast: Some(false),
+                        standard_auto_grid: None,
+                        strip_unit: None,
+                        shelf: None,
+                        game_art: None,
+                        family_state: None,
+                        remote_active_count: None,
+                        caret_scope: None,
+                        motion: None,
+                    };
+                    action = draw_non_steam_grid(
+                        bp,
+                        ui,
+                        metrics.gutter,
+                        0.0,
+                        view_rect.width() - 2.0 * metrics.gutter,
+                        view_rect,
+                        &input,
+                        &metrics,
+                        model,
+                        1.0,
+                    )
+                    .1;
+                },
+            );
+            out.textures_delta.clear();
+            action
+        };
+
+        // 1. Same-name cross-source match ("hades"): Added #1/#2 Hades + Importable Hades live;
+        //    non-matching Added Celeste is excluded and cannot be activated or targeted by Options.
+        let matched = make_model(
+            "hades",
+            ShortcutView { scope: ShortcutScope::All, sort: ShortcutSort::Library },
+            1,
+            vec![
+                make_added(0, hades_a, "#1 · Hades", "Hades"),
+                make_added(1, hades_b, "#2 · Hades", "Hades"),
+                make_import(0),
+            ],
+        );
+        bp.focus.current = Some(celeste);
+        assert_eq!(step(&mut bp, &matched, false), None);
+        assert_eq!(step(&mut bp, &matched, true), None, "excluded Added card cannot activate");
+        assert!(shortcut_options_target(
+            &matched.shortcuts,
+            W08View {
+                owner,
+                frame: 1,
+                tab: LibraryTab::NonSteam,
+                ready: true,
+                shortcut_scope: ShortcutScope::All,
+                shortcut_alphabetical: false,
+                shortcut_opener: Some(celeste),
+            }
+        )
+        .is_none());
+
+        // Settling on live Added #1 · Hades opens only that exact card; Options targets it too.
+        bp.focus.current = Some(hades_a);
+        assert_eq!(step(&mut bp, &matched, false), None);
+        assert_eq!(
+            step(&mut bp, &matched, true),
+            Some(LibraryAction::OpenShortcut { owner, key: hades_a })
+        );
+        assert_eq!(
+            shortcut_options_target(
+                &matched.shortcuts,
+                W08View {
+                    owner,
+                    frame: 1,
+                    tab: LibraryTab::NonSteam,
+                    ready: true,
+                    shortcut_scope: ShortcutScope::All,
+                    shortcut_alphabetical: false,
+                    shortcut_opener: Some(hades_a),
+                }
+            )
+            .map(|item| (item.owner, item.focus_id)),
+            Some((owner, hades_a))
+        );
+
+        // 2. Zero-hit query: prior focused Added card cannot activate or target Options.
+        let empty = make_model(
+            "zzz-zero",
+            ShortcutView { scope: ShortcutScope::Added, sort: ShortcutSort::Library },
+            2,
+            Vec::new(),
+        );
+        bp.focus.current = Some(hades_a);
+        assert_eq!(step(&mut bp, &empty, true), None);
+        assert!(shortcut_options_target(
+            &empty.shortcuts,
+            W08View {
+                owner,
+                frame: 2,
+                tab: LibraryTab::NonSteam,
+                ready: true,
+                shortcut_scope: ShortcutScope::Added,
+                shortcut_alphabetical: false,
+                shortcut_opener: Some(hades_a),
+            }
+        )
+        .is_none());
+
+        // 3. Clear query + Alphabetical reorder: Celeste leads ahead of Hades; first frame does not
+        //    spend stale input, settled frame activates exact Added Celeste and exact Importable Hades.
+        let reordered = make_model(
+            "",
+            ShortcutView { scope: ShortcutScope::All, sort: ShortcutSort::Alphabetical },
+            3,
+            vec![
+                make_added(2, celeste, "Celeste", "Celeste"),
+                make_added(0, hades_a, "#1 · Hades", "Hades"),
+                make_added(1, hades_b, "#2 · Hades", "Hades"),
+                make_import(0),
+            ],
+        );
+        bp.focus.current = Some(celeste);
+        assert_eq!(step(&mut bp, &reordered, true), None, "first paint after clear/reorder must not activate");
+        assert_eq!(
+            step(&mut bp, &reordered, true),
+            Some(LibraryAction::OpenShortcut { owner, key: celeste })
+        );
+
+        // Importable same-name Hades opens the exact ImportOrigin::Card ticket and is rejected by Options.
+        bp.focus.current = Some(import_card_id);
+        assert_eq!(step(&mut bp, &reordered, false), None);
+        assert_eq!(
+            step(&mut bp, &reordered, true),
+            Some(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
+                scope: import_scope,
+                revision: 3,
+                source: ImportOrigin::Card(import_src),
+            }))
+        );
+        assert!(shortcut_options_target(
+            &reordered.shortcuts,
+            W08View {
+                owner,
+                frame: 3,
+                tab: LibraryTab::NonSteam,
+                ready: true,
+                shortcut_scope: ShortcutScope::All,
+                shortcut_alphabetical: true,
+                shortcut_opener: Some(import_card_id),
+            }
+        )
+        .is_none());
+
+        // 4. Fallback to Importable-only scope retires stale Added card focus.
+        let importable_only = make_model(
+            "hades",
+            ShortcutView { scope: ShortcutScope::Importable, sort: ShortcutSort::Library },
+            4,
+            vec![make_import(0)],
+        );
+        bp.focus.current = Some(hades_a);
+        assert_eq!(step(&mut bp, &importable_only, true), None);
+        bp.focus.current = Some(import_card_id);
+        assert_eq!(step(&mut bp, &importable_only, false), None);
+        assert_eq!(
+            step(&mut bp, &importable_only, true),
+            Some(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
+                scope: import_scope,
+                revision: 4,
+                source: ImportOrigin::Card(import_src),
+            }))
+        );
     }
 }
