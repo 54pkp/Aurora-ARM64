@@ -690,6 +690,7 @@ mod tests {
 
     #[test]
     fn m29yd_owned_identity_is_independent_of_validated_media_and_conflicts_fail_closed() {
+        use super::{ProfileItem, startup_movie_inventory};
         let item = |id, app, mp4: &str, webm: &str| ProfileItem {
             communityitemid: Some(id), appid: Some(app), item_class: Some(17),
             movie_mp4: Some(mp4.into()), movie_webm: Some(webm.into()),
@@ -730,6 +731,7 @@ mod tests {
 
     #[tokio::test]
     async fn m29yd_cm_only_owned_worker_reports_empty_failure_timeout_and_transport_change() {
+        use super::{CPlayerGetProfileItemsOwnedResponse, ProfileItem, read_startup_movie_inventory};
         use model::StartupMovieFailure::*;
         let timeout = std::time::Duration::from_secs(1);
         let empty = read_startup_movie_inventory(|| true, timeout, std::future::ready(
