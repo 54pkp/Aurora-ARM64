@@ -1558,6 +1558,9 @@ struct ProgressOwner {
     abort: Option<SteamLaunchAbort>,
     cancel_available: bool,
     viewport: [u32; 5],
+    // View-scale reflow can move the painted hit targets without a window
+    // resize or DPR change. Do not carry a press into that new geometry.
+    layout_scale: u32,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1685,6 +1688,13 @@ fn native_progress_owner(app: &SteamApp, ctx: &egui::Context, pad_present: bool)
     let screen = ctx.content_rect();
     if !screen.is_finite() || !screen.is_positive() { return None; }
     let steam = crate::bigpicture::is_steam_skin_ctx(ctx);
+    let pixels_per_point = ctx.pixels_per_point();
+    let picture_scale = app.bigpicture.compute_scale(ctx, screen, app.prefs.bigpicture_scale);
+    let layout_scale = if steam {
+        chrome::steam_launcher_css_scale(screen, picture_scale, pixels_per_point)
+    } else {
+        picture_scale
+    };
     let preparation = if launch.is_some(){app.launch_progress.for_app(p.app_id)}else{Preparation::Pending};
     let preparation = if steam { steam_launch_preparation(preparation, p.app_id, app.state.playing) }
         else { preparation };
@@ -1700,7 +1710,8 @@ fn native_progress_owner(app: &SteamApp, ctx: &egui::Context, pad_present: bool)
         app: p.app_id, instance: p.instance, turn: launch.map(|s| s.turn),
         steam_phase, shader_kind, preparation, abort, cancel_available: cancel_scope.is_some(),
         viewport: [screen.min.x.to_bits(), screen.min.y.to_bits(), screen.max.x.to_bits(),
-            screen.max.y.to_bits(), ctx.pixels_per_point().to_bits()] })
+            screen.max.y.to_bits(), pixels_per_point.to_bits()],
+        layout_scale: layout_scale.to_bits() })
 }
 
 impl LaunchPopup {
@@ -5577,7 +5588,7 @@ mod tests {
         let owner = ProgressOwner { account: 7, login_epoch: 11, app: p.app_id,
             instance: p.instance, turn: Some(8), steam_phase: Some(client::LaunchPhase::Prepare),
             shader_kind: None, preparation: Preparation::Local,
-            abort: Some(SteamLaunchAbort::Enabled), cancel_available: true, viewport: [0; 5] };
+            abort: Some(SteamLaunchAbort::Enabled), cancel_available: true, viewport: [0; 5], layout_scale: 1.0_f32.to_bits() };
         assert_eq!(p.progress_input.sync(Some(owner), 10, false, false, false), ProgressEdges::default());
         assert!(p.progress_input.sync(Some(owner), 11, true, false, true).fresh);
         let generation = p.progress_input.generation;
@@ -5653,7 +5664,7 @@ mod tests {
             account: 7, login_epoch: 11, app: 42, instance: 17, turn: Some(8),
             steam_phase: Some(LaunchPhase::Prepare), shader_kind: compiling(1),
             preparation: Preparation::Local, abort: Some(SteamLaunchAbort::Enabled),
-            cancel_available: true, viewport: [0; 5],
+            cancel_available: true, viewport: [0; 5], layout_scale: 1.0_f32.to_bits(),
         };
         assert_eq!(input.sync(Some(old), 10, false, false, false), ProgressEdges::default());
         let ticked = ProgressOwner { shader_kind: compiling(2), ..old };
@@ -5715,7 +5726,7 @@ mod tests {
         let local = ProgressOwner { account: 7, login_epoch: 11, app: 42, instance: card.instance,
             turn: Some(8), steam_phase: Some(client::LaunchPhase::Prepare), shader_kind: None,
             preparation: Preparation::Local, abort: Some(SteamLaunchAbort::Enabled),
-            cancel_available: true, viewport: [0; 5] };
+            cancel_available: true, viewport: [0; 5], layout_scale: 1.0_f32.to_bits() };
         let steam = ProgressOwner { preparation: Preparation::Steam,
             abort: Some(SteamLaunchAbort::CloseOnly), cancel_available: false, ..local };
         assert_eq!(input.sync(Some(local), 10, false, false, false), ProgressEdges::default());
@@ -5738,6 +5749,51 @@ mod tests {
         assert!(input.sync(Some(reflow), 20, false, true, false).pointer_release);
         assert_eq!(steam_launch_abort_presented(&card, Preparation::Local, 6.0, false), SteamLaunchAbort::Unavailable);
         assert_eq!(steam_launch_abort_presented(&card, Preparation::Local, 6.0, true), SteamLaunchAbort::Enabled);
+    }
+
+    #[test]
+    fn w52_progress_scale_only_reflow_retires_release_and_recovers_fresh_input() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let dpr = 1.42_f32;
+        let viewport = [0, 0, 1920.0_f32.to_bits(), 1080.0_f32.to_bits(), dpr.to_bits()];
+        let owner = |scale, abort| ProgressOwner {
+            account: 7, login_epoch: 11, app: 42, instance: 17, turn: Some(8),
+            steam_phase: Some(client::LaunchPhase::Prepare), shader_kind: None,
+            preparation: Preparation::Local, abort: Some(abort),
+            cancel_available: abort.can_cancel(), viewport,
+            layout_scale: chrome::steam_launcher_css_scale(screen, scale, dpr).to_bits(),
+        };
+        for (abort, action) in [
+            (SteamLaunchAbort::Enabled, ProgressAction::Cancel),
+            (SteamLaunchAbort::CloseOnly, ProgressAction::Close),
+        ] {
+            for (before, after) in [(0.8, 1.0), (1.0, 1.2), (1.2, 0.8)] {
+                let original = owner(before, abort);
+                let reflowed = owner(after, abort);
+                assert_eq!(original.viewport, reflowed.viewport);
+                let heights = |o: ProgressOwner| chrome::standard_launcher_footer_height(
+                    screen, f32::from_bits(o.layout_scale));
+                assert_ne!(heights(original), heights(reflowed));
+                let mut input = ProgressInput::default();
+                input.sync(Some(original), 10, false, false, false);
+                input.sync(Some(original), 11, true, false, true);
+                let old_generation = input.generation;
+                let stale = input.sync(Some(reflowed), 12, false, true, false);
+                assert_ne!(input.generation, old_generation);
+                assert_eq!(owned_progress_action(stale, true, None, Some(action)), None);
+                let current = input.sync(Some(reflowed), 13, false, false, false);
+                assert_eq!(owned_progress_action(current, true, Some(action), None), Some(action));
+                input.sync(Some(reflowed), 14, true, false, true);
+                let release = input.sync(Some(reflowed), 15, false, true, false);
+                assert_eq!(owned_progress_action(release, true, None, Some(action)), Some(action));
+                // Failure or exit means no live progress owner. A late release
+                // after reacquisition cannot spend that earlier held press.
+                input.sync(Some(reflowed), 16, true, false, true);
+                input.sync(None, 17, false, false, true);
+                let late = input.sync(Some(reflowed), 18, false, true, false);
+                assert_eq!(owned_progress_action(late, true, None, Some(action)), None);
+            }
+        }
     }
 
     #[test]
