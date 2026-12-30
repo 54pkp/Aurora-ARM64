@@ -5647,10 +5647,12 @@ mod row_renderer {
                             let r = if local_disclosure {
                                 w201_security_summary(&q, pos2(x, y), width, style.unit, &value,
                                     security_more_open, bp.focus.current == Some(id))
+                            } else if section == FAMILY_READOUT {
+                                style.family_readout(&q, pos2(x, y), width, &label, &value,
+                                    family_readout::is_role_row(&label, &value), bp.focus.current == Some(id))
                             } else {
                                 style.readout(&q, pos2(x, y), width, &label, &value,
-                                    section == FAMILY_READOUT && family_readout::is_role_row(&label, &value),
-                                    section == GAME_RECORDING, bp.focus.current == Some(id))
+                                    false, section == GAME_RECORDING, bp.focus.current == Some(id))
                             };
                             let bounds = (id, r.top() - row_top, r.bottom() - row_top);
                             rendered_rows.push(bounds);
