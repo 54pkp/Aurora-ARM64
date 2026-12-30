@@ -307,7 +307,7 @@ pub(crate) struct EditState {
     pub active_field: Option<EditField>,
     pub filter: String,
     see_all: [bool; 2],
-    badges_asked: bool,
+    badges_asked: Option<(SteamId, u64)>,
     pub rail_scroll: Scroller,
     pub body_scroll: Scroller,
 }
@@ -315,6 +315,18 @@ pub(crate) struct EditState {
 impl EditState {
     fn saving(&self) -> bool {
         self.batch.active() || self.reloading || self.privacy_write.is_pending()
+    }
+
+    fn privacy_choices_enabled(&self, online: bool) -> bool {
+        online && self.privacy_write == ProfilePrivacyWrite::Ready && !self.saving()
+    }
+
+    fn request_badges(&mut self, state: &client::State, client: &client::Client, owner: SteamId) -> bool {
+        let Some(scope) = editor_badge_scope(state, owner) else { return false };
+        if self.badges_asked == Some(scope) { return false; }
+        self.badges_asked = Some(scope);
+        client.send(Command::LoadBadges { steam_id: owner });
+        true
     }
 
     fn bind_privacy(&mut self, scope: Option<(SteamId, u64)>) -> bool {
@@ -669,6 +681,9 @@ impl ProfileState {
                 if self.card_reads.owner_epoch.is_some_and(|binding| binding != (*owner, *epoch)) {
                     self.card_reads.bind(None);
                 }
+                if self.edit.badges_asked.is_some_and(|binding| binding != (*owner, *epoch)) {
+                    self.edit.badges_asked = None;
+                }
                 if self.edit.privacy_binding.is_some_and(|binding| binding != (*owner, *epoch))
                     && self.edit.bind_privacy(None) {
                     actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
@@ -698,9 +713,10 @@ impl ProfileState {
                 self.showcase_requested.clear();
                 self.social_requested.clear();
                 self.edit.asked_locations.clear();
-                self.edit.badges_asked = false;
+                self.edit.badges_asked = None;
             }
             Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => {
+                self.edit.badges_asked = None;
                 self.edit.asked = false;
                 self.edit.reloading = false;
                 let privacy_interrupted = self.edit.bind_privacy(None);
@@ -711,6 +727,10 @@ impl ProfileState {
                 if self.edit.batch.interrupt() || privacy_interrupted {
                     actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
                 }
+            }
+            Event::Badges { steam_id, .. }
+                if *steam_id == my_id && self.edit.badges_asked.is_some_and(|(owner, _)| owner == *steam_id) => {
+                self.edit.badges_asked = None;
             }
             Event::ProfileEdit(res) => {
                 if self.edit.asked {
@@ -802,6 +822,11 @@ impl ProfileState {
 
 fn can_fetch(state: &client::State) -> bool {
     state.online() && state.phase == client::state::Phase::LoggedIn && state.steam_id != 0
+}
+
+fn editor_badge_scope(state: &client::State, owner: SteamId) -> Option<(SteamId, u64)> {
+    if !can_fetch(state) || owner != state.steam_id { return None; }
+    privacy_scope(state)
 }
 
 fn offline_status_label(state: &client::State) -> &'static str {
@@ -3865,7 +3890,7 @@ fn edit_choice_row(
     sub: &str,
     value: &str,
 ) -> i32 {
-    paint_edit_choice_row(bp, ui, f, left, y, width, clip, id, label, sub, value, false)
+    paint_edit_choice_row(bp, ui, f, left, y, width, clip, id, label, sub, value, true, false)
 }
 
 fn paint_edit_choice_row(
@@ -3880,6 +3905,7 @@ fn paint_edit_choice_row(
     label: &str,
     sub: &str,
     value: &str,
+    enabled: bool,
     privacy: bool,
 ) -> i32 {
     let s = f.s;
@@ -3887,30 +3913,43 @@ fn paint_edit_choice_row(
     let row_r = if steam_skin { 2.0 * s } else { 10.0 * s };
     let h = if sub.is_empty() { 50.0 } else { 68.0 } * s;
     let r = Rect::from_min_size(pos2(left, *y), vec2(width, h));
-    let hit = bp.focus.item(ui, id, r, clip, Place::Page);
+    // An unavailable privacy choice retains its readback but is not registered
+    // for mouse, keyboard, or gamepad focus and cannot consume their gestures.
+    let hit = enabled.then(|| bp.focus.item(ui, id, r, clip, Place::Page));
+    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    let activated = hit.as_ref().is_some_and(|hit| hit.activated);
+    let glow = hit.as_ref().map_or(0.0, |hit| hit.glow);
     if r.intersects(clip) {
         let p = ui.painter();
-        let steam_foc = steam_skin && hit.focused;
+        let steam_foc = steam_skin && focused;
         let fill = if steam_foc {
             super::steam_skin::SpPalette::FOCUS_BG
         } else {
-            surface_row_fill(&f.t, steam_skin, 0.84, hit.glow)
+            surface_row_fill(&f.t, steam_skin, 0.84, glow)
         };
         p.rect_filled(r, paint::radius(row_r), fill);
         if steam_skin && !steam_foc {
             p.rect_stroke(r, paint::radius(row_r), surface_border(true, 0), egui::StrokeKind::Inside);
         }
-        let val = format!("{}  {value}  {}", icons::CARET_LEFT, icons::CARET_RIGHT);
+        let val = if enabled {
+            format!("{}  {value}  {}", icons::CARET_LEFT, icons::CARET_RIGHT)
+        } else {
+            value.to_owned()
+        };
         let vw = paint::text_width(p, &val, w::font_semibold(16.5 * s)).min(width * 0.44);
         let lw = (width - vw - 44.0 * s).max(120.0 * s);
-        let title_col = if steam_foc {
+        let title_col = if !enabled {
+            if steam_skin { SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim }
+        } else if steam_foc {
             super::steam_skin::SpPalette::FOCUS_INK
         } else if steam_skin {
             STEAM_TEXT_PRIMARY
         } else {
             f.t.text
         };
-        let val_col = if steam_foc {
+        let val_col = if !enabled {
+            if steam_skin { SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim }
+        } else if steam_foc {
             super::steam_skin::SpPalette::FOCUS_INK
         } else if steam_skin {
             STEAM_ACCENT_BLUE
@@ -3932,7 +3971,7 @@ fn paint_edit_choice_row(
         }
         paint::line(p, pos2(r.right() - 16.0 * s, r.center().y), Align2::RIGHT_CENTER, &val, w::font_semibold(16.5 * s), val_col, vw);
     }
-    if hit.focused {
+    if focused {
         if steam_skin {
             bp.focus.hide_ring();
         } else {
@@ -3940,17 +3979,22 @@ fn paint_edit_choice_row(
         }
     }
     *y += h + 8.0 * s;
-    if privacy && !r.intersect(clip).intersect(ui.clip_rect()).is_positive() {
+    let visible = !privacy || r.intersect(clip).intersect(ui.clip_rect()).is_positive();
+    if !visible {
         // Keep the logical row so focus can reveal it on a short screen,
         // but never commit a privacy gesture to a completely clipped row.
-        if hit.focused && (hit.activated || bp.focus.last_dir.is_some()) { bp.focus.moved = true; }
-        return 0;
+        if focused && (activated || bp.focus.last_dir.is_some()) { bp.focus.moved = true; }
     }
-    if hit.focused && bp.focus.last_dir == Some(Dir::Left) {
+    edit_choice_delta(enabled, visible, focused, activated, bp.focus.last_dir)
+}
+
+fn edit_choice_delta(enabled: bool, visible: bool, focused: bool, activated: bool, dir: Option<Dir>) -> i32 {
+    if !enabled || !visible { return 0; }
+    if focused && dir == Some(Dir::Left) {
         -1
-    } else if hit.focused && bp.focus.last_dir == Some(Dir::Right) {
+    } else if focused && dir == Some(Dir::Right) {
         1
-    } else if hit.activated {
+    } else if activated {
         2
     } else {
         0
@@ -4338,6 +4382,31 @@ fn edit_mini(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: 
     y
 }
 
+fn editor_theme_choices(offers: &[(String, String)]) -> Vec<(&str, &str)> {
+    let mut seen = HashSet::new();
+    let mut choices = vec![("", "")];
+    for (id, title) in offers {
+        let id = id.as_str();
+        if !id.is_empty() && !id.eq_ignore_ascii_case("Default") && seen.insert(id) {
+            choices.push((id, title.as_str()));
+        }
+    }
+    choices
+}
+
+fn paint_theme_preview(ui: &Ui, t: &Theme, r: Rect, state: &client::State, d: &ProfileEdit, s: f32, steam_skin: bool) {
+    if let Some(theme) = themes::get(&d.theme) {
+        let bg = d.backgrounds.iter().find(|i| i.id == d.equipped[0]);
+        paint_profile_preview(ui, t, r, bg, d.background_full, Some(theme), state, d, s, steam_skin);
+    } else {
+        let rad = paint::radius(surface_radius(12.0, steam_skin, s));
+        ui.painter().rect_filled(r, rad, surface_card_fill(t, steam_skin, 0.82));
+        ui.painter().rect_stroke(r, rad, surface_border(steam_skin, 28), egui::StrokeKind::Inside);
+        paint::line(ui.painter(), r.center(), Align2::CENTER_CENTER, t!("Preview unavailable"),
+            w::font_semibold(18.0 * s), t.text_dim, (r.width() - 24.0 * s).max(0.0));
+    }
+}
+
 fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, clip: Rect) -> f32 {
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
@@ -4351,23 +4420,16 @@ fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
 
     edit_section_header(ui, f, left, &mut y, width, t!("Theme"), t!("The colors of your profile page on Steam."));
 
-    let bg = d.backgrounds.iter().find(|i| i.id == d.equipped[0]);
+    // Reserve the preview above the tiles, but paint only after this frame's
+    // selection and Cancel have resolved the draft.
     let prev_r = Rect::from_min_size(pos2(left, y), vec2(width, (width * 0.30).clamp(160.0 * s, 250.0 * s)));
-    if prev_r.intersects(clip) {
-        paint_profile_preview(ui, pt, prev_r, bg, d.background_full, themes::get(&d.theme), &f.app.state, &d, s, steam_skin);
-    }
     y += prev_r.height() + 18.0 * s;
 
     if d.themes.is_empty() {
         paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("No themes available."), w::font(18.0 * s), pt.text_faint, width);
         y += 38.0 * s;
     } else {
-        let mut list: Vec<(String, String)> = vec![(String::new(), String::new())];
-        for (id, title) in &d.themes {
-            if !id.is_empty() && !id.eq_ignore_ascii_case("Default") {
-                list.push((id.clone(), title.clone()));
-            }
-        }
+        let list = editor_theme_choices(&d.themes);
         let tile_r = surface_radius(12.0, steam_skin, s);
         let accent = if steam_skin { STEAM_ACCENT_BLUE } else { f.t.accent };
         let cols = if width >= 720.0 * s { 4 } else { 3 };
@@ -4375,9 +4437,9 @@ fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
         let cell_w = (width - gap * (cols - 1) as f32) / cols as f32;
         let cell_h = 114.0 * s;
         for row in list.chunks(cols) {
-            for (c, (tid, title)) in row.iter().enumerate() {
+            for (c, &(tid, title)) in row.iter().enumerate() {
                 let r = Rect::from_min_size(pos2(left + c as f32 * (cell_w + gap), y), vec2(cell_w, cell_h));
-                let on = tid == &d.theme || (tid.is_empty() && d.theme.eq_ignore_ascii_case("Default"));
+                let on = tid == d.theme.as_str() || (tid.is_empty() && d.theme.eq_ignore_ascii_case("Default"));
                 let hit = bp.focus.item(ui, Id::unique(("bp-pedit-theme", tid)), r, clip, Place::Page);
                 if r.intersects(clip) {
                     let p = ui.painter();
@@ -4407,7 +4469,7 @@ fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
                     apply_profile_focus_ring(bp, ui, r, tile_r, Some(clip), steam_skin, s);
                 }
                 if hit.activated {
-                    d.theme = tid.clone();
+                    d.theme = tid.to_owned();
                 }
             }
             y += cell_h + gap;
@@ -4423,6 +4485,9 @@ fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
     if save {
         bp.profile.send_saves(f, vec![Command::SetProfileTheme(d.theme.clone())], vec![]);
     }
+    if prev_r.intersects(clip) {
+        paint_theme_preview(ui, pt, prev_r, &f.app.state, &d, s, steam_skin);
+    }
     bp.profile.edit.draft = Some(d);
     y
 }
@@ -4433,16 +4498,16 @@ fn edit_badge(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
     let skin_t = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
     let pt = skin_t.as_ref().unwrap_or(&f.t);
     let saving = bp.profile.edit.saving();
-    let online = can_fetch(&f.app.state);
-    let badges = f.app.state.badges.get(&me).cloned();
-    if online && badges.is_none() && !bp.profile.edit.badges_asked {
-        bp.profile.edit.badges_asked = true;
-        f.app.client.send(Command::LoadBadges { steam_id: me });
-    }
     let mut d = match bp.profile.edit.draft.clone() {
         Some(d) => d,
         None => return y,
     };
+    let scope = editor_badge_scope(&f.app.state, me);
+    let badges = f.app.state.badges.get(&me).cloned();
+    if badges.is_none() {
+        bp.profile.edit.request_badges(&f.app.state, &f.app.client, me);
+    }
+    let pending = scope.is_some() && bp.profile.edit.badges_asked == scope;
 
     edit_section_header(
         ui,
@@ -4455,8 +4520,9 @@ fn edit_badge(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
     );
 
     match &badges {
-        None if !online => {
-            paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, offline_status_label(&f.app.state), w::font(18.0 * s), pt.text_dim, width);
+        None if scope.is_none() => {
+            let status = if can_fetch(&f.app.state) { t!("Pending") } else { offline_status_label(&f.app.state) };
+            paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, status, w::font(18.0 * s), pt.text_dim, width);
             y += 38.0 * s;
         }
         None => {
@@ -4467,8 +4533,17 @@ fn edit_badge(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
             }
         }
         Some(Err(e)) => {
-            paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, &i18n::tr_dyn(e), w::font(18.0 * s), pt.text_dim, width);
+            let message = if pending { t!("Retry requested. Waiting for Steam.").to_owned() } else { i18n::tr_dyn(e) };
+            paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, &message, w::font(18.0 * s), pt.text_dim, width);
             y += 38.0 * s;
+            if scope.is_some() && !pending {
+                let (row, hit) = profile_button(bp, ui, f, Id::unique(("bp-pedit-badge-retry", scope)),
+                    pos2(left, y), 0.0, Some(icons::REFRESH), t!("Retry"), Kind::Secondary);
+                y = row.bottom() + 8.0 * s;
+                if hit.activated && row.intersect(clip).intersect(ui.clip_rect()).is_positive() {
+                    bp.profile.edit.request_badges(&f.app.state, &f.app.client, me);
+                }
+            }
         }
         Some(Ok(b)) => {
             let list: Vec<(u32, &model::Badge)> = b.items.iter().filter_map(|x| community_badge_id(&x.url).map(|id| (id, x))).collect();
@@ -4535,19 +4610,21 @@ fn edit_badge(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
     y
 }
 
-fn privacy_focus_return(current: Id, privacy: Option<ProfilePrivacy>, refresh: bool) -> Option<Id> {
+fn privacy_focus_return(current: Id, privacy: Option<ProfilePrivacy>, refresh: bool, enabled: bool) -> Option<Id> {
     let id = |key| Id::unique(key);
     let fields = ["bp-priv-profile", "bp-priv-games", "bp-priv-playtime", "bp-priv-friends",
         "bp-priv-inv", "bp-priv-gifts", "bp-priv-comments"];
     let rail = Id::unique(("bp-pedit-sec", EditSection::Privacy as usize));
     if current == id("bp-priv-refresh") && !refresh {
-        return Some(if privacy.is_some() { id("bp-priv-profile") } else { rail });
+        return Some(if enabled && privacy.is_some() { id("bp-priv-profile") } else { rail });
+    }
+    if !enabled || privacy.is_none() {
+        return fields.into_iter().any(|field| current == id(field))
+            .then_some(if refresh { id("bp-priv-refresh") } else { rail });
     }
     if let Some(p) = privacy {
         if current == id("bp-priv-playtime") && p.games <= 1 { return Some(id("bp-priv-games")); }
         if current == id("bp-priv-gifts") && p.inventory <= 1 { return Some(id("bp-priv-inv")); }
-    } else if fields.into_iter().any(|field| current == id(field)) {
-        return Some(if refresh { id("bp-priv-refresh") } else { rail });
     }
     None
 }
@@ -4562,7 +4639,8 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
     let observed = complete_privacy(d.privacy).then_some(d.privacy);
     let refresh = (write == ProfilePrivacyWrite::NeedsRead || observed.is_none())
         && online && !bp.profile.edit.saving();
-    let retarget = bp.focus.current.and_then(|current| privacy_focus_return(current, observed, refresh));
+    let enabled = bp.profile.edit.privacy_choices_enabled(online) && observed.is_some();
+    let retarget = bp.focus.current.and_then(|current| privacy_focus_return(current, observed, refresh, enabled));
     if let Some(target) = retarget {
         // Do not transfer the same input edge to the row exposed by a
         // refresh, or to the parent of a privacy child that just disappeared.
@@ -4573,8 +4651,8 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
         bp.preferred = Some(target);
     }
     let note = if !online { t!("Offline") }
-        else if write.is_pending() { t!("Pending") }
-        else if write == ProfilePrivacyWrite::Ready && observed.is_some() {
+        else if bp.profile.edit.saving() { t!("Pending") }
+        else if enabled {
             t!("Choose who can see your profile and its parts. Changes are saved right away.")
         } else { t!("Could not confirm the write. Check the saved value before trying again.") };
     edit_section_header(ui, f, left, &mut y, width, t!("Privacy settings"), note);
@@ -4607,37 +4685,37 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
         *val = opts[next];
     };
 
-    let d1 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-profile"), t!("My profile"), t!("Your level, badges, friends, groups and summary."), vis_label(p.profile), true);
+    let d1 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-profile"), t!("My profile"), t!("Your level, badges, friends, groups and summary."), vis_label(p.profile), enabled, true);
     if d1 != 0 {
         step_vis(&mut p.profile, 3, d1);
     }
     let top = p.profile;
 
-    let d2 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-games"), t!("Game details"), t!("The games you own, your playtime and achievements."), vis_label(p.games), true);
+    let d2 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-games"), t!("Game details"), t!("The games you own, your playtime and achievements."), vis_label(p.games), enabled, true);
     if d2 != 0 {
         step_vis(&mut p.games, top, d2);
     }
     let mut hide_time = p.playtime == 1;
     if p.games > 1 {
-        let dt = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-playtime"), t!("Always keep my total playtime private"), "", if hide_time { t!("On") } else { t!("Off") }, true);
+        let dt = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-playtime"), t!("Always keep my total playtime private"), "", if hide_time { t!("On") } else { t!("Off") }, enabled, true);
         if dt != 0 {
             hide_time = !hide_time;
             p.playtime = if hide_time { 1 } else { p.games };
         }
     }
 
-    let d3 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-friends"), t!("Friends list"), t!("Who can see your friends."), vis_label(p.friends), true);
+    let d3 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-friends"), t!("Friends list"), t!("Who can see your friends."), vis_label(p.friends), enabled, true);
     if d3 != 0 {
         step_vis(&mut p.friends, top, d3);
     }
 
-    let d4 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-inv"), t!("Inventory"), t!("Your items, trading cards and gifts."), vis_label(p.inventory), true);
+    let d4 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-inv"), t!("Inventory"), t!("Your items, trading cards and gifts."), vis_label(p.inventory), enabled, true);
     if d4 != 0 {
         step_vis(&mut p.inventory, top, d4);
     }
     let mut hide_gifts = p.gifts == 1;
     if p.inventory > 1 {
-        let dg = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-gifts"), t!("Always keep Steam Gifts private"), "", if hide_gifts { t!("On") } else { t!("Off") }, true);
+        let dg = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-gifts"), t!("Always keep Steam Gifts private"), "", if hide_gifts { t!("On") } else { t!("Off") }, enabled, true);
         if dg != 0 {
             hide_gifts = !hide_gifts;
             p.gifts = if hide_gifts { 1 } else { p.inventory };
@@ -4646,12 +4724,13 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
 
     let comment_opts = [(1u8, t!("Public")), (0u8, t!("Friends only")), (2u8, t!("Private"))];
     let c_idx = comment_opts.iter().position(|(v, _)| *v == p.comments).unwrap_or(0);
-    let dc = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-comments"), t!("Can post comments on my profile"), "", comment_opts[c_idx].1, true);
+    let dc = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-comments"), t!("Can post comments on my profile"), "", comment_opts[c_idx].1, enabled, true);
     if dc != 0 {
         let next = super::settings::step_index(comment_opts.len(), c_idx, dc, dc > 1);
         p.comments = comment_opts[next].0;
     }
 
+    if !enabled { return y; }
     restrict_children(before, &mut d.privacy);
     if retarget.is_none() && d.privacy != before && complete_privacy(d.privacy)
         && bp.profile.edit.privacy_write == ProfilePrivacyWrite::Ready && !bp.profile.edit.saving() {
@@ -4804,6 +4883,113 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m29c_theme_editor_deduplicates_ids_and_paints_unavailable_without_avatar() {
+        let offers = [
+            ("Summer".into(), "First label".into()),
+            ("".into(), "Default alias".into()),
+            ("DEFAULT".into(), "Default duplicate".into()),
+            ("Summer".into(), "Duplicate label".into()),
+            ("FutureFixture".into(), "Future theme".into()),
+        ];
+        let choices = editor_theme_choices(&offers);
+        assert_eq!(choices, vec![("", ""), ("Summer", "First label"), ("FutureFixture", "Future theme")]);
+        let focus_ids: HashSet<_> = choices.iter().map(|(id, _)| Id::unique(("bp-pedit-theme", id))).collect();
+        assert_eq!(focus_ids.len(), choices.len());
+
+        let ctx = egui::Context::default(); // No application image/network loaders.
+        let theme = Theme::default();
+        let state = client::State::default();
+        let avatar = "Synthetic preview owner";
+        let mut draft = ProfileEdit { persona_name: avatar.into(), ..Default::default() };
+        for (scale, steam_skin) in [(1.0, false), (1.42, true)] {
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0 * scale, 260.0 * scale));
+            for id in ["Summer", "FutureFixture", ""] {
+                draft.theme = id.into();
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    paint_theme_preview(ui, &theme, view.shrink(12.0 * scale), &state, &draft, scale, steam_skin);
+                });
+                let has = |label: &str| out.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == label)
+                });
+                assert_eq!(has(t!("Preview unavailable")), id == "FutureFixture");
+                assert_eq!(has(avatar), id != "FutureFixture");
+            }
+        }
+    }
+
+    #[test]
+    fn m29c_badge_editor_retry_is_own_scoped_read_and_rearms_after_failed_reply() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut state = client::State::default();
+        let mut profile = ProfileState::default();
+        let mut actions = Vec::new();
+        let me = 42;
+        let other = 43;
+        assert!(!profile.edit.request_badges(&state, &client, me));
+        state.apply(&Event::LoggedIn { steam_id: me, account: "fixture-one".into() });
+        state.apply(&Event::Link(client::Link::Online));
+        assert!(!profile.edit.request_badges(&state, &client, me), "no launch scope yet");
+        state.apply(&Event::LaunchEpoch { owner: me, epoch: 9 });
+        assert!(!profile.edit.request_badges(&state, &client, other));
+
+        assert!(profile.edit.request_badges(&state, &client, me));
+        assert!(matches!(rx.try_recv(), Ok(Command::LoadBadges { steam_id: 42 })));
+        let failed = |steam_id| Event::Badges { steam_id, result: Err("synthetic read failed".into()) };
+        profile.on_event(&failed(other), &client, me, &mut actions);
+        assert!(!profile.edit.request_badges(&state, &client, me));
+        let response = failed(me);
+        state.apply(&response);
+        profile.on_event(&response, &client, me, &mut actions);
+        assert!(rx.try_recv().is_err(), "error must not auto-retry");
+        assert!(profile.edit.request_badges(&state, &client, me));
+        assert!(matches!(rx.try_recv(), Ok(Command::LoadBadges { steam_id: 42 })));
+        assert!(!profile.edit.request_badges(&state, &client, me), "stale error cannot queue repeated reads");
+
+        let offline = Event::Link(client::Link::Offline);
+        state.apply(&offline);
+        profile.on_event(&offline, &client, me, &mut actions);
+        assert_eq!(profile.edit.badges_asked, None);
+        assert!(!profile.edit.request_badges(&state, &client, me));
+        assert!(rx.try_recv().is_err(), "no write and no read while offline");
+    }
+
+    #[test]
+    fn m29c_privacy_controls_reject_arrows_and_activation_until_ready() {
+        let mut edit = EditState::default();
+        let since = std::time::Instant::now();
+        let observed = ProfilePrivacy { profile: 3, games: 3, inventory: 3, ..Default::default() };
+        let locked = [
+            (false, ProfilePrivacyWrite::Ready, false),
+            (true, ProfilePrivacyWrite::NeedsRead, false),
+            (true, ProfilePrivacyWrite::AwaitingRead { desired: None, since }, false),
+            (true, ProfilePrivacyWrite::AwaitingSave { desired: observed, since }, false),
+            (true, ProfilePrivacyWrite::Ready, true),
+        ];
+        for (online, write, reloading) in locked {
+            edit.privacy_write = write;
+            edit.reloading = reloading;
+            let enabled = edit.privacy_choices_enabled(online);
+            assert!(!enabled);
+            assert_eq!(edit_choice_delta(enabled, true, true, true, None), 0);
+            for dir in [Dir::Left, Dir::Right] {
+                assert_eq!(edit_choice_delta(enabled, true, true, false, Some(dir)), 0);
+            }
+            let rail = Id::unique(("bp-pedit-sec", EditSection::Privacy as usize));
+            assert_eq!(privacy_focus_return(Id::unique("bp-priv-games"), Some(observed), false, enabled), Some(rail));
+            assert_eq!(privacy_focus_return(Id::unique("bp-priv-games"), Some(observed), true, enabled),
+                Some(Id::unique("bp-priv-refresh")));
+        }
+        edit.reloading = false;
+        let enabled = edit.privacy_choices_enabled(true);
+        assert!(enabled);
+        assert_eq!(edit_choice_delta(enabled, true, true, true, None), 2);
+        assert_eq!(edit_choice_delta(enabled, true, true, false, Some(Dir::Left)), -1);
+        assert_eq!(edit_choice_delta(enabled, true, true, false, Some(Dir::Right)), 1);
+        assert_eq!(edit_choice_delta(enabled, false, true, true, Some(Dir::Right)), 0);
+    }
+
+    #[test]
     fn w52_profile_visit_retires_identity_art_and_actions_across_account_switch() {
         let mut state = client::State::default();
         state.apply(&Event::LoggedIn { steam_id: 10, account: "fixture-one".into() });
@@ -4937,17 +5123,17 @@ mod tests {
     #[test]
     fn m26e_privacy_focus_returns_to_current_parent_or_refresh() {
         let p = ProfilePrivacy { games: 1, inventory: 1, ..Default::default() };
-        assert_eq!(privacy_focus_return(Id::unique("bp-priv-playtime"), Some(p), false),
+        assert_eq!(privacy_focus_return(Id::unique("bp-priv-playtime"), Some(p), false, true),
             Some(Id::unique("bp-priv-games")));
-        assert_eq!(privacy_focus_return(Id::unique("bp-priv-gifts"), Some(p), false),
+        assert_eq!(privacy_focus_return(Id::unique("bp-priv-gifts"), Some(p), false, true),
             Some(Id::unique("bp-priv-inv")));
-        assert_eq!(privacy_focus_return(Id::unique("bp-priv-refresh"), Some(p), false),
+        assert_eq!(privacy_focus_return(Id::unique("bp-priv-refresh"), Some(p), false, true),
             Some(Id::unique("bp-priv-profile")));
-        assert_eq!(privacy_focus_return(Id::unique("bp-priv-games"), None, true),
+        assert_eq!(privacy_focus_return(Id::unique("bp-priv-games"), None, true, false),
             Some(Id::unique("bp-priv-refresh")));
-        assert_eq!(privacy_focus_return(Id::unique("bp-priv-games"), None, false),
+        assert_eq!(privacy_focus_return(Id::unique("bp-priv-games"), None, false, false),
             Some(Id::unique(("bp-pedit-sec", EditSection::Privacy as usize))));
-        assert_eq!(privacy_focus_return(Id::unique("unrelated"), None, true), None);
+        assert_eq!(privacy_focus_return(Id::unique("unrelated"), None, true, false), None);
     }
 
     #[test]
@@ -5564,7 +5750,7 @@ mod tests {
         prof.lists_requested.insert((friend, 2, 1));
         prof.showcase_requested.insert(friend);
         prof.social_requested.insert(friend);
-        prof.edit.badges_asked = true;
+        prof.edit.badges_asked = Some((me, 1));
         prof.edit.asked_locations.insert((None, None));
         let mut actions = Vec::new();
         prof.on_event(&Event::Link(client::Link::Online), &client, me, &mut actions);
@@ -5573,7 +5759,7 @@ mod tests {
         assert!(prof.lists_requested.is_empty());
         assert!(prof.showcase_requested.is_empty());
         assert!(prof.social_requested.is_empty());
-        assert!(!prof.edit.badges_asked);
+        assert_eq!(prof.edit.badges_asked, None);
         assert!(prof.edit.asked_locations.is_empty());
     }
 
