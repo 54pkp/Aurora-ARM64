@@ -2446,7 +2446,7 @@ fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
         disabled_native_toggle(rows, icon, label, None, reason.label());
     }
     if native_system_power {
-        native_tdp_controls(rows, false);
+        native_tdp_controls(rows, None);
     }
     qa_disabled_perf_choice(rows, icons::MONITOR, t!("Refresh rate"), reason);
     let modes = QAM_SCALING_MODES.map(scaling_mode_label);
@@ -2578,11 +2578,17 @@ fn unavailable_half_rate_reason(native_build: bool, running: Option<AppId>,
 // An unverified System limit has no value
 // or set/release authority: paint the real switch outline and an empty rail,
 // not an Off toggle, invented watt range, or a thumb at the minimum.
-fn native_tdp_controls(rows: &mut DrawerRows<'_>, profile_available: bool) {
+fn native_tdp_controls(rows: &mut DrawerRows<'_>, observed_profile: Option<ArmadaPowerProfile>) {
     use super::super::steam_skin::{SpMetrics, SpPalette};
     use super::super::steam_ui::primitives::compute_sp_slider_geometry;
 
-    disabled_native_toggle(rows, TDP_ICON, "TDP", None, native_tdp_note(profile_available));
+    disabled_native_toggle(rows, TDP_ICON, "TDP", None, native_tdp_note());
+    if let Some(profile) = observed_profile {
+        // This is the actual fresh Power1.Profile readback, not the picked
+        // preset, a successful write acknowledgement, or an inferred wattage.
+        rows.note(&t!("Active power profile: {profile}", profile = profile.label(i18n::language())));
+        rows.note(t!("Use a performance profile for policy, not watts."));
+    }
 
     // Match a standard no-tick QAM slider's field and rail geometry. The
     // ordinary value painter always adds a thumb, even at fraction 0; here
@@ -2610,15 +2616,18 @@ fn native_tdp_controls(rows: &mut DrawerRows<'_>, profile_available: bool) {
     }
 }
 
-fn native_tdp_note(profile_available: bool) -> &'static str {
+fn native_tdp_note() -> &'static str {
     use armada_power::managed_limit::{power_limit_readout, PowerDomain, PowerLimitAvailability};
-    // An Odin system power limit is independent of GPU mode, battery draw,
-    // and the existing hardware presets. Never infer watts or an Off value.
-    match power_limit_readout(PowerDomain::System).availability {
-        PowerLimitAvailability::NoVerifiedProvider if profile_available =>
-            t!("Power limit unavailable. Try a performance profile instead."),
-        PowerLimitAvailability::NoVerifiedProvider =>
-            t!("No verified power-limit provider"),
+    // A setter name, GPU frequency, battery draw, or an observed profile
+    // supplies neither the legal mW range nor the current limit for any domain.
+    match (
+        power_limit_readout(PowerDomain::Cpu).availability,
+        power_limit_readout(PowerDomain::Gpu).availability,
+        power_limit_readout(PowerDomain::System).availability,
+    ) {
+        (PowerLimitAvailability::NoVerifiedProvider, PowerLimitAvailability::NoVerifiedProvider,
+         PowerLimitAvailability::NoVerifiedProvider) =>
+            t!("No verified CPU, GPU or system power-limit range or readback."),
     }
 }
 
@@ -3360,6 +3369,18 @@ impl ArmadaReadback {
 
     fn current_for(&self, owner: PresetOwner, now: Instant) -> Option<&ArmadaSample> {
         self.current(now).filter(|sample| sample.ticket.view.owner == owner)
+    }
+
+    // A passive policy readout beside the unavailable mW control must not
+    // reuse a stale selection while an apply is outstanding, even if a
+    // previous sample is still within the normal readback TTL.
+    fn observed_power_policy_at(&self, owner: PresetOwner, now: Instant, wake: u64)
+        -> Option<ArmadaPowerProfile> {
+        if self.apply.is_some() || self.apply_busy.load(Ordering::Acquire) {
+            return None;
+        }
+        self.current_in_wake(now, wake)
+            .filter(|sample| sample.ticket.view.owner == owner)?.preset()
     }
 
     #[cfg(any(test, target_os = "linux"))]
@@ -5330,10 +5351,6 @@ impl Panel {
                 let gpu_wake = super::current_wake_epoch();
                 let sample = self.armada.current_for(view_owner, Instant::now())
                     .filter(|sample| sample.ticket.view.in_wake(gpu_wake));
-                let profile_available = !isolated
-                    && self.armada.apply.is_none()
-                    && !self.armada.apply_busy.load(Ordering::Acquire)
-                    && sample.and_then(ArmadaSample::preset).is_some();
                 let observed_gpu = gpu_sample(sample.map(|sample| &sample.telemetry));
                 let capability = sample.and_then(|sample| sample.telemetry.gpu_capability.clone());
                 // A live read-only capability is still useful, but is not a
@@ -5563,7 +5580,13 @@ impl Panel {
                 if let Some(receipt) = half_rate_receipt {
                     compact_perf_note(rows, &format!("{}: {receipt}", t!("Half-rate shading")));
                 }
-                if native_system_power { native_tdp_controls(rows, profile_available); }
+                if native_system_power {
+                    // Recheck at this actual paint, independently of the
+                    // earlier GPU editing sample and without any extra I/O.
+                    let policy = (!isolated).then(|| self.armada.observed_power_policy_at(
+                        view_owner, Instant::now(), super::current_wake_epoch())).flatten();
+                    native_tdp_controls(rows, policy);
+                }
             }
 
             let refresh_delta = qa_choice(
@@ -6969,6 +6992,50 @@ mod w22_armada_freshness_tests {
         }), None, "a resume during either scan retires the observation");
         assert_eq!(charge_threshold_for_wake(8, || awake.get(), || None), None);
         assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn w52_qam_power_policy_fallback_requires_fresh_idle_same_view() {
+        let now = Instant::now();
+        let a = view(42);
+        let mut read = ArmadaReadback::default();
+        read.bind_view(Some(a), 1, false);
+        let ticket = read.ticket(now).unwrap();
+        assert_eq!(read.observed_power_policy_at(a.owner, now, a.wake), None);
+        let sample = armada_fixture_sample(ticket, now, now,
+            observed(ArmadaPowerProfile::Eco, 11));
+        assert!(read.accept(ticket, Some(sample), now));
+        assert_eq!(read.observed_power_policy_at(a.owner, now, a.wake), Some(ArmadaPowerProfile::Eco));
+        assert_eq!(read.observed_power_policy_at(view(99).owner, now, a.wake), None);
+        assert_eq!(read.observed_power_policy_at(a.owner, now, a.wake.wrapping_add(1)), None);
+        assert_eq!(read.observed_power_policy_at(a.owner, now + ARMADA_VALID, a.wake), None);
+        let busy = ArmadaWorkerGuard::acquire(&read.apply_busy).unwrap();
+        assert_eq!(read.observed_power_policy_at(a.owner, now, a.wake), None);
+        drop(busy);
+        assert_eq!(read.observed_power_policy_at(a.owner, now, a.wake), Some(ArmadaPowerProfile::Eco));
+
+        // A failed preset apply never reports the chosen target. The same
+        // existing bounded read path can later recover the actually observed
+        // profile without submitting another write.
+        let failed_at = now + Duration::from_millis(1);
+        let (_, tx) = read.begin_apply(ArmadaPowerProfile::Performance,
+            armada_fixture_provider(1), failed_at).unwrap();
+        assert_eq!(read.observed_power_policy_at(a.owner, failed_at, a.wake), None);
+        tx.send(ArmadaApplyReply { ack: false, sample: None }).unwrap();
+        assert_eq!(read.poll_with_wake(|| failed_at, || a.wake),
+            Some((ArmadaPowerProfile::Performance, false)));
+        assert_eq!(read.observed_power_policy_at(a.owner, failed_at, a.wake), None);
+        assert!(read.begin_probe(failed_at).is_none());
+        let retry_at = failed_at + ARMADA_RETRY;
+        let (ticket, tx) = read.begin_probe(retry_at).unwrap();
+        tx.send(Some(armada_fixture_sample(ticket, retry_at, retry_at,
+            observed(ArmadaPowerProfile::Balanced, 12)))).unwrap();
+        assert_eq!(read.poll_with_wake(|| retry_at, || a.wake), None);
+        assert_eq!(read.observed_power_policy_at(a.owner, retry_at, a.wake), Some(ArmadaPowerProfile::Balanced));
+        assert!(read.apply.is_none());
+        read.bind_view(Some(ArmadaView { visit: Some(2), ..a }), 2, false);
+        assert_eq!(read.observed_power_policy_at(a.owner, retry_at, a.wake), None);
+        assert!(read.apply.is_none());
     }
 
     #[test]
@@ -10918,12 +10985,12 @@ mod tests {
             }
             let mut controls = vec![t!("Disable Frame Limit"), t!("Allow tearing"),
                 t!("Half-rate shading"), t!("Manual GPU clock")];
-            if native_power { controls.extend(["TDP", native_tdp_note(false), t!("Power limit")]); }
+            if native_power { controls.extend(["TDP", native_tdp_note(), t!("Power limit")]); }
             controls.push(t!("Refresh rate"));
             for pair in controls.windows(2) {
                 assert!(y(pair[0]).expect(pair[0]) < y(pair[1]).expect(pair[1]), "reordered: {pair:?}");
             }
-            assert_eq!(y(native_tdp_note(false)).is_some(), native_power);
+            assert_eq!(y(native_tdp_note()).is_some(), native_power);
             assert_eq!(y("TDP").is_some(), native_power);
             assert_eq!(y(t!("Power limit")).is_some(), native_power);
             assert_eq!(y(TDP_ICON).is_some(), native_power);
@@ -10951,7 +11018,7 @@ mod tests {
         ui::install_fonts(&ctx);
         let theme = ui::Theme::daylight();
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(650.0, 420.0));
-        for (scale, profile_available) in [(1.0, false), (1.5, true)] {
+        for (scale, observed_profile) in [(1.0, None), (1.5, Some(ArmadaPowerProfile::Eco))] {
             let mut end = 0.0;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let mut focus = Focus::default();
@@ -10959,7 +11026,7 @@ mod tests {
                 let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
                     span: egui::Rangef::new(40.0, 540.0), y: 20.0, s: scale, active: true,
                     place: Place::Page, open_style: true };
-                native_tdp_controls(&mut rows, profile_available);
+                native_tdp_controls(&mut rows, observed_profile);
                 end = rows.y;
                 for item in ["perf-tdp-limit", "perf-tdp-watts"] {
                     assert!(!rows.focus.exists(qa_id(item)));
@@ -10978,7 +11045,11 @@ mod tests {
                 egui::Shape::Text(t) => Some(t.galley.text()), _ => None,
             }).collect();
             assert!(captions.contains(&"TDP") && captions.contains(&t!("Power limit")));
-            assert!(captions.contains(&native_tdp_note(profile_available)));
+            assert!(captions.contains(&native_tdp_note()));
+            assert_eq!(captions.contains(&t!("Use a performance profile for policy, not watts.")), observed_profile.is_some());
+            let actual_label = t!("Active power profile: {profile}",
+                profile = ArmadaPowerProfile::Eco.label(i18n::language()));
+            assert_eq!(captions.contains(&actual_label.as_str()), observed_profile.is_some());
             assert!(!captions.iter().any(|c| *c == t!("Off") || c.chars().any(|v| v.is_ascii_digit())),
                 "absent authority cannot paint an off, measured or permitted wattage");
         }
@@ -10995,8 +11066,7 @@ mod tests {
         let power = power_limit_readout(PowerDomain::System);
         assert_eq!(power.availability, PowerLimitAvailability::NoVerifiedProvider);
         assert_eq!((power.writable, power.readback_mw, power.legal_range_mw), (false, None, None));
-        assert_eq!(native_tdp_note(false), t!("No verified power-limit provider"));
-        assert_eq!(native_tdp_note(true), t!("Power limit unavailable. Try a performance profile instead."));
+        assert_eq!(native_tdp_note(), t!("No verified CPU, GPU or system power-limit range or readback."));
     }
 
     #[test]

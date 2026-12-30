@@ -31,9 +31,11 @@ pub(crate) struct PowerLimitReadout {
     pub(crate) readback_mw: Option<u32>,
 }
 
-/// W17 QA found no independent CPU/GPU/system mW limit provider. There is
-/// no setter or lease for this state. A future provider must attest its own
-/// domain, units and legal targets and provide a same-provider/ticket readback.
+/// W17 and the UIW81 public capability snapshot have no verified independent
+/// CPU/GPU/system mW limit provider. RootManager's SetTdpLimit method name
+/// alone establishes neither the board's legal range nor its current limit.
+/// Until a reviewed provider attests domain, unit, legal targets and a
+/// same-provider/ticket readback, there is no setter or lease for this state.
 /// Profiles, clocks, power draw and battery readings cannot populate this.
 pub(crate) const fn power_limit_readout(domain: PowerDomain) -> PowerLimitReadout {
     PowerLimitReadout {
