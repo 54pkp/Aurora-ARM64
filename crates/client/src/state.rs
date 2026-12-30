@@ -1168,6 +1168,16 @@ impl State {
         self.cloud_pending_paired.as_ref().unwrap_or(&crate::cloud::CloudPendingReadout::Unauthenticated)
     }
 
+    /// Exact failed queue-read identity, not access to an empty or stale queue.
+    pub fn failed_cloud_pending_key(&self) -> Option<crate::cloud::CloudPendingKey> {
+        let key = self.cloud_pending_key?;
+        (self.online() && self.phase == Phase::LoggedIn && self.account != "demo"
+            && key.owner != 0 && key.owner == self.steam_id && key.login_epoch != 0
+            && key.login_epoch == self.launch_epoch && key.login_epoch == self.cloud_pending_epoch
+            && key.connection != 0 && key.read != 0
+            && matches!(self.cloud_pending_readout(), crate::cloud::CloudPendingReadout::Failed)).then_some(key)
+    }
+
     /// Pure projection for the before-apply hook; the same reducer is used by apply.
     pub fn cloud_pending_readout_after(&self, event: &Event) -> crate::cloud::CloudPendingReadout {
         use crate::cloud::{CloudPendingPublicationState as P, CloudPendingReadout as R};
@@ -1876,6 +1886,7 @@ impl State {
                 _ => self.purchases = Some(result.clone()),
             },
             Event::LicenseList(r) => self.licenses = Some(r.clone()),
+            Event::SettingsFamilyReadback { .. } => {} // Settings receipt only; passive Family owns the shared roster.
             Event::Family { steam_id, result } => {
                 if self.phase == Phase::LoggedIn && self.online() && self.steam_id != 0 && self.steam_id == *steam_id {
                     let next_id = result
@@ -6793,6 +6804,38 @@ fn paired_pending_requires_current_begin_and_never_counts_unknown_as_empty() {
     s.apply(&event(current, P::Loading));
     s.apply(&event(current, empty()));
     assert!(matches!(s.cloud_pending_readout(), R::Ready { key, .. } if *key == current));
+}
+
+#[cfg(test)]
+#[test]
+fn m29i_cloud_queue_failed_retry_needs_exact_failed_read() {
+    use crate::cloud::{CloudPendingKey, CloudPendingPublication, CloudPendingPublicationState as P, CloudPendingReadout as R};
+    let mut state = State::default();
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&Event::Link(crate::Link::Online));
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+    let a = CloudPendingKey { owner: 7, login_epoch: 9, connection: 3, read: 1 };
+    let b = CloudPendingKey { read: 2, ..a };
+    let event = |key, state| Event::CloudPendingPaired(CloudPendingPublication { key, state });
+    state.apply(&event(a, P::Loading));
+    state.apply(&event(a, P::Failed));
+    assert_eq!(state.failed_cloud_pending_key(), Some(a));
+    state.apply(&event(b, P::Loading));
+    assert_eq!(state.failed_cloud_pending_key(), None);
+    state.apply(&event(a, P::Failed));
+    assert!(matches!(state.cloud_pending_readout(), R::Loading));
+    state.apply(&event(b, P::Ready { pending: [42].into_iter().collect(), owned: [42].into_iter().collect() }));
+    assert_eq!(state.failed_cloud_pending_key(), None);
+    assert!(matches!(state.cloud_pending_readout(), R::Ready { key, .. } if *key == b));
+    state.apply(&event(CloudPendingKey { read: 3, ..b }, P::Loading));
+    state.apply(&event(CloudPendingKey { read: 3, ..b }, P::Failed));
+    state.apply(&Event::Link(crate::Link::Offline));
+    assert!(state.failed_cloud_pending_key().is_none());
+    state.apply(&Event::LoggedIn { steam_id: 8, account: "fixture-b".into() });
+    state.apply(&Event::Link(crate::Link::Online));
+    state.apply(&Event::LaunchEpoch { owner: 8, epoch: 10 });
+    state.apply(&event(b, P::Failed));
+    assert!(state.failed_cloud_pending_key().is_none());
 }
 
 #[cfg(test)]

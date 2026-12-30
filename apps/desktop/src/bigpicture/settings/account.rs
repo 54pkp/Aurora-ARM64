@@ -701,6 +701,20 @@ pub(super) fn library_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
         if let Some(value) = crate::offline_ui::pending_save_summary(f.app.state.cloud_pending_readout()) {
             out.push(Row::Info { label: t!("Pending cloud saves").into(), value });
         }
+        if !bp.in_game() && !f.app.demo && !bp.is_surface_pin_restricted(super::family_pin::RestrictedSurface::Settings)
+            && let Some(key) = client::failed_cloud_pending_key(&f.app.state)
+        {
+            let visit = bp.page_focus_epoch;
+            out.push(action_row("library-cloud-pending-retry", icons::REFRESH, t!("Cloud"),
+                act(move |bp, f, ctx| {
+                    if !bp.in_game() && bp.page_focus_epoch == visit && !f.app.demo
+                        && !bp.is_surface_pin_restricted(super::family_pin::RestrictedSurface::Settings)
+                        && super::security::personal_settings_front(bp, f, ctx, super::LIBRARY)
+                        && client::failed_cloud_pending_key(&f.app.state) == Some(key) {
+                        bp.open_settings_at(super::CLOUD_READOUT, f.now);
+                    }
+                })));
+        }
     }
     for row in rows {
         let id = row.app;

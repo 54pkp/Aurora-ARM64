@@ -12,6 +12,12 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    /// Compare the already-issued read witness without consuming the inventory ticket.
+    pub(super) fn matches_read_key(&self, owner: SteamId, key: &Weak<()>) -> bool {
+        owner != 0 && self.owner == owner
+            && self.ticket.as_ref().is_some_and(|ticket| key.ptr_eq(&Arc::downgrade(ticket)))
+    }
+
     pub(super) fn ready(&mut self, owner: SteamId, sink: &Sink) {
         if self.owner != owner {
             // Retire the previous identity, even during the online -> signed-out gap.
@@ -81,6 +87,23 @@ impl Scope {
 mod tests {
     use super::*;
     use std::task::{Context, Waker};
+
+    #[test]
+    fn m29i_family_settings_read_compares_without_consuming_ticket() {
+        let mut scope = Scope::default();
+        let sink: Sink = Arc::new(|_| {});
+        scope.ready(7, &sink);
+        let old = Arc::downgrade(scope.ticket.as_ref().unwrap());
+        assert!(scope.matches_read_key(7, &old));
+        assert!(scope.matches_read_key(7, &old));
+        assert!(!scope.matches_read_key(8, &old));
+        scope.ready(7, &sink);
+        assert!(!scope.matches_read_key(7, &old));
+        let next = Arc::downgrade(scope.ticket.as_ref().unwrap());
+        assert!(scope.matches_read_key(7, &next));
+        scope.ready(0, &sink);
+        assert!(!scope.matches_read_key(7, &next));
+    }
 
     #[test]
     fn wave9b_noop_offers_and_signed_out_tickets_cannot_start_work() {

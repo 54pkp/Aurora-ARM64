@@ -1318,6 +1318,45 @@ fn w52_store_account_command_clone_has_one_read_claim() {
     assert!(matches!(rx.try_recv().unwrap(), Err(reason) if reason == "retired"));
 }
 
+/// Positive failed read witness; never derive a retry from missing/empty data.
+pub fn failed_cloud_pending_key(state: &State) -> Option<cloud::CloudPendingKey> {
+    state.failed_cloud_pending_key()
+}
+
+/// A read-only request identity bound to the current online connection.
+#[derive(Clone, Debug)]
+pub struct FamilySettingsRead {
+    pub(crate) owner: SteamId,
+    pub(crate) epoch: u64,
+    pub(crate) connection: std::sync::Weak<()>,
+    request: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FamilySettingsRead {
+    pub fn new(state: &State) -> Option<Self> {
+        let owner = family::viewer(state)?;
+        (state.online() && state.launch_epoch != 0).then_some(())?;
+        Some(Self { owner, epoch: state.launch_epoch,
+            connection: Arc::downgrade(state.inventory_access.as_ref()?),
+            request: Arc::new(std::sync::atomic::AtomicBool::new(false)) })
+    }
+
+    pub fn matches_state(&self, state: &State) -> bool {
+        state.online() && family::viewer(state) == Some(self.owner)
+            && state.launch_epoch == self.epoch
+            && state.inventory_access.as_ref().is_some_and(|key| self.connection.ptr_eq(&Arc::downgrade(key)))
+    }
+
+    pub fn same_request(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.epoch == other.epoch
+            && self.connection.ptr_eq(&other.connection) && Arc::ptr_eq(&self.request, &other.request)
+    }
+
+    pub(crate) fn take(&self) -> bool {
+        !self.request.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -1590,6 +1629,10 @@ pub enum Command {
     LoadLicenses { language: String },
     /// Your Steam Family and its shared library.
     LoadFamily { language: String },
+    /// Explicit read-only retry of the current failed owner queue read.
+    RetryCloudPending(cloud::CloudPendingKey),
+    /// A real Settings roster read, not an unsolicited roster observation.
+    LoadSettingsFamily { request: FamilySettingsRead, language: String },
     RecheckFamilyCopies(family::FamilyRecheckRequest),
     ReadInitialFamilyRunning(family::InitialFamilyRunningRead),
     /// Create a new Steam Family with you as its first adult member.
@@ -2123,6 +2166,8 @@ impl std::fmt::Debug for Command {
             Command::LoadPurchases { language, cursor } => f.debug_struct("LoadPurchases").field("language", language).field("cursor", cursor).finish(),
             Command::LoadLicenses { language } => f.debug_struct("LoadLicenses").field("language", language).finish(),
             Command::LoadFamily { language } => f.debug_struct("LoadFamily").field("language", language).finish(),
+            Command::RetryCloudPending(_) => f.debug_struct("RetryCloudPending").finish_non_exhaustive(),
+            Command::LoadSettingsFamily { .. } => f.debug_struct("LoadSettingsFamily").finish_non_exhaustive(),
             Command::RecheckFamilyCopies(_) => f.debug_struct("RecheckFamilyCopies").finish_non_exhaustive(),
             Command::ReadInitialFamilyRunning(_) => f.debug_struct("ReadInitialFamilyRunning").finish_non_exhaustive(),
             Command::CreateFamily { name, language } => f.debug_struct("CreateFamily").field("name", name).field("language", language).finish(),
@@ -3012,6 +3057,8 @@ pub enum Event {
     Purchases { more: bool, result: Result<model::PurchasePage, String> },
     LicenseList(Result<Vec<model::License>, String>),
     Family { steam_id: SteamId, result: Result<model::FamilyStatus, String> },
+    /// Completion of the exact Settings read. The ordinary Family event remains the shared roster input.
+    SettingsFamilyReadback { request: FamilySettingsRead, result: Result<model::FamilyStatus, String> },
     /// Live family copy occupancy from `FamilyGroupsClient.NotifyRunningApps`.
     FamilyRunningApps { steam_id: SteamId, family_id: u64, apps: Vec<model::FamilyRunningApp> },
     /// Steam's response to a preferred-copy change from the Library.
@@ -5089,7 +5136,21 @@ impl Client {
         tx.send(session::Queued::new(Command::SetNicknameScoped(request), inbox)).ok()?;
         Some(NicknameEditPending(receiver))
     }
+    /// Admission only; the actor independently rechecks all four read fields.
+    pub fn try_retry_cloud_pending(&self, state: &State, key: cloud::CloudPendingKey) -> bool {
+        failed_cloud_pending_key(state) == Some(key)
+            && matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::RetryCloudPending(key), None)
+    }
+
+    /// Queue delivery is not completion. Only the scoped readback settles the Settings wait.
+    pub fn try_load_settings_family(&self, state: &State, request: FamilySettingsRead, language: String) -> bool {
+        request.matches_state(state) && matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::LoadSettingsFamily { request, language }, None)
+    }
+
     pub fn send(&self, cmd: Command) {
+        if matches!(&cmd, Command::RetryCloudPending(_) | Command::LoadSettingsFamily { .. }) { return; }
         let cmd = match cmd {
             Command::LoadStoreRecommendations { ticket } => {
                 let _ = self.try_store_recs(ticket);

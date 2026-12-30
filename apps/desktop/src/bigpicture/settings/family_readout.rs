@@ -64,6 +64,11 @@ pub(super) struct FamilyReadout {
     // Reason only: never keep or expose the expired roster or copy data.
     expired_receipt: Option<(SteamId, u64)>,
     retry: Option<ManualRetry>,
+    // Once this Settings view issued a scoped read, passive roster pushes
+    // never attest to that request, including after its terminal result.
+    scoped_mode: bool,
+    scoped_read: Option<client::FamilySettingsRead>,
+    enqueue_rejected: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +178,9 @@ impl FamilyReadout {
         self.last_refresh = None;
         self.expired_receipt = None;
         self.retry = None;
+        self.scoped_mode = false;
+        self.scoped_read = None;
+        self.enqueue_rejected = false;
     }
 
     fn sync_scope(&mut self, state: &State) {
@@ -253,6 +261,28 @@ impl FamilyReadout {
         true
     }
 
+    /// Real Settings entry: the exact command identity owns the displayed wait.
+    /// Timeout and admission rejection require a new gesture; redraw cannot replay them.
+    pub(super) fn submit_refresh(&mut self, state: &State, now: FamilyReceiptStamp, manual: bool,
+        enqueue: impl FnOnce(client::FamilySettingsRead) -> bool) -> bool {
+        self.sync_scope(state);
+        self.update_retry(state, now);
+        if !manual && (self.enqueue_rejected || self.retry.is_some_and(|r| r.timed_out)) { return false; }
+        let Some(request) = client::FamilySettingsRead::new(state) else { return false; };
+        if !self.begin_refresh(state, now, manual) { return false; }
+        self.scoped_mode = true;
+        self.scoped_read = Some(request.clone());
+        self.enqueue_rejected = !enqueue(request);
+        if self.enqueue_rejected {
+            self.scoped_read = None;
+            self.retry = None;
+        } else {
+            self.retry = Some(ManualRetry { owner: state.steam_id, epoch: state.launch_epoch,
+                requested: now, timed_out: false });
+        }
+        true
+    }
+
     // Only called by the app's ordered queue, which accepts Family events
     // from the existing per-connection LoginEvents sink before the app stamps
     // their enqueue time. A raw State.family value alone cannot authorize UI.
@@ -294,9 +324,16 @@ impl FamilyReadout {
                 }
             }
         }
-        if let Event::Family { steam_id, result } = event
-            && Some(*steam_id) == me
-        {
+        let roster = match event {
+            Event::SettingsFamilyReadback { request, result } if self.scoped_mode
+                && request.matches_state(state)
+                && self.scoped_read.as_ref().is_some_and(|pending| pending.same_request(request)) =>
+                me.map(|owner| (owner, result, true)),
+            Event::Family { steam_id, result } if !self.scoped_mode => Some((*steam_id, result, false)),
+            _ => None,
+        };
+        if let Some((steam_id, result, scoped)) = roster && Some(steam_id) == me {
+            let steam_id = &steam_id;
             if let Some(retry) = self.retry {
                 // Only a fresh, ordered reply for the current account/session
                 // can finish the wait. Ignore earlier, unstamped and late
@@ -307,6 +344,7 @@ impl FamilyReadout {
                     return;
                 }
                 self.retry = None;
+                if scoped { self.scoped_read = None; }
                 self.expired_receipt = None;
             }
             // New failures, missing stamps and unverified content must not
@@ -364,6 +402,8 @@ impl FamilyReadout {
         }
         let status = if active_account(state).is_none() {
             family_unavailable_reason(state)
+        } else if self.enqueue_rejected {
+            t!("Could not verify your Steam Family.")
         } else if self.current_failure(state, now) {
             // In-game readers may not perform automatic refreshes, but still
             // retire even generic old failure status at its real deadline.
@@ -1527,6 +1567,53 @@ mod tests {
         apply(&mut page, &mut state, login(8), None, later);
         apply(&mut page, &mut state, Event::Link(Link::Online), None, later);
         assert_eq!(read(&mut page, &state, later), single("Not verified for this session"));
+    }
+
+    #[test]
+    fn m29i_family_scoped_retry_ignores_late_a_and_passive_roster_until_b() {
+        let at = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        apply(&mut page, &mut state, login(7), None, at);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, at);
+        apply(&mut page, &mut state, Event::LaunchEpoch { owner: 7, epoch: 9 }, None, at);
+        apply(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, None, at);
+        let mut a = None;
+        assert!(page.submit_refresh(&state, at, false, |r| { a = Some(r); true }));
+        let a = a.unwrap();
+        let expired = advance(at, MANUAL_RETRY_DEADLINE);
+        let later = advance(expired, MAX_AGE);
+        assert!(!page.submit_refresh(&state, later, false, |_| panic!("timeout cannot auto replay")));
+        let mut b = None;
+        assert!(page.submit_refresh(&state, later, true, |r| { b = Some(r); true }));
+        let b = b.unwrap();
+        assert!(!a.same_request(&b));
+        let after = advance(later, Duration::from_secs(1));
+        let old = Ok(fixture("Late A", 7));
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: old.clone() }, Some(after), after);
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback { request: a, result: old }, Some(after), after);
+        let passive = Ok(fixture("Unrelated", 7));
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: passive }, Some(after), after);
+        assert!(page.receipt.is_none() && page.retry.is_some());
+        let current = Ok(fixture("Current B", 7));
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: current.clone() }, Some(after), after);
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback { request: b.clone(), result: current }, Some(after), after);
+        assert!(page.current(&state, after).is_some() && page.retry.is_none());
+        let ctx = egui::Context::default();
+        assert!(english(|| page.rows(&ctx, &state, after)).iter().any(|(label, _)| label == "Current B"));
+        apply(&mut page, &mut state, Event::Link(Link::Offline), None, after);
+        assert!(!b.matches_state(&state));
+        assert!(page.receipt.is_none());
+        apply(&mut page, &mut state, login(7), None, after);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, after);
+        apply(&mut page, &mut state, Event::LaunchEpoch { owner: 7, epoch: 10 }, None, after);
+        apply(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, None, after);
+        assert!(!b.matches_state(&state));
+        assert!(page.submit_refresh(&state, after, false, |_| false));
+        assert!(page.enqueue_rejected);
+        let new_gesture = advance(after, MAX_AGE);
+        assert!(!page.submit_refresh(&state, new_gesture, false, |_| panic!("rejected enqueue cannot auto replay")));
+        assert!(page.submit_refresh(&state, new_gesture, true, |r| { assert!(!b.same_request(&r)); true }));
     }
 
     #[test]

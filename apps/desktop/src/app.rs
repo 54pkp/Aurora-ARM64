@@ -6828,7 +6828,7 @@ impl SteamApp {
             let friends_open = worker_wakes.friends_open.load(Acquire);
             // An open secondary chat viewport is interactive even when ROOT is on Home.
             let tier = client_wake_tier(&e, !friends_open && worker_wakes.passive_root.load(Acquire));
-            let family_received = matches!(&e, Event::Family { .. }).then(crate::bigpicture::FamilyReceiptStamp::now);
+            let family_received = matches!(&e, Event::Family { .. } | Event::SettingsFamilyReadback { .. }).then(crate::bigpicture::FamilyReceiptStamp::now);
             let library = matches!(&e, Event::LibraryFriendPresence { .. });
             let repeated = {
                 // Multiple producers may call the sink. Observe exactly enqueue

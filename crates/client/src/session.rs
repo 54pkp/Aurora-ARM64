@@ -1637,7 +1637,7 @@ fn w52_initial_family_running_retired_same_account_source_cannot_prove_idle() {
 }
 
 fn family_request(command: &Command) -> bool {
-    matches!(command, Command::LoadFamily { .. } | Command::RecheckFamilyCopies(_) | Command::ReadInitialFamilyRunning(_) | Command::CreateFamily { .. }
+    matches!(command, Command::LoadFamily { .. } | Command::LoadSettingsFamily { .. } | Command::RecheckFamilyCopies(_) | Command::ReadInitialFamilyRunning(_) | Command::CreateFamily { .. }
         | Command::RenameFamily { .. } | Command::InviteToFamily { .. }
         | Command::CancelFamilyInvite { .. } | Command::ResendFamilyInvite { .. }
         | Command::JoinFamily { .. } | Command::RemoveFromFamily { .. } | Command::DeleteFamily { .. }
@@ -13078,6 +13078,14 @@ async fn online(
                     let (conn, sink) = (st.conn.clone(), sink.clone());
                     tokio::spawn(async move { sink(Event::AccountSecurity(crate::account::security(&conn).await)) });
                 }
+                Some(Command::RetryCloudPending(key)) => {
+                    if st.live_social() && st.account != "demo"
+                        && key.owner == st.me && key.login_epoch == st.launch_epoch
+                        && st.generation.checked_add(1) == Some(key.connection)
+                        && key.read != 0 && st.cloud_pending_read.load(std::sync::atomic::Ordering::Relaxed) == key.read {
+                        st.send_pending_saves(sink);
+                    }
+                }
                 Some(ref cmd) if family_request(cmd) && st.link != Link::Online => continue,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if family_request(cmd) && issued <= st.family_since => continue,
@@ -13125,6 +13133,23 @@ async fn online(
                             let _ = reply.send(outcome);
                         });
                     }
+                }
+                Some(Command::LoadSettingsFamily { request, language }) => {
+                    if !st.live_social() || st.account == "demo"
+                        || st.me != request.owner || st.launch_epoch != request.epoch
+                        || !st.inventory_writes.matches_read_key(request.owner, &request.connection)
+                        || !request.take() { continue; }
+                    let (conn, me) = (st.conn.clone(), st.me);
+                    let sink = st.family_events.chat.clone();
+                    let turn = st.family_events.family_turn(family_gate.clone());
+                    tokio::spawn(async move {
+                        let Some(_guard) = turn.await else { return; };
+                        if !social_transport(Link::Online, me, conn.steam_id(), conn.is_logged_on() && !conn.is_closed()) { return; }
+                        let result = fetch_family(&conn, me, &language).await;
+                        // Keep established passive consumers and their authority unchanged.
+                        sink(Event::Family { steam_id: me, result: result.clone() });
+                        sink(Event::SettingsFamilyReadback { request, result });
+                    });
                 }
                 Some(Command::LoadFamily { language }) => {
                     let (conn, sink, me, family_gate) = (st.conn.clone(), st.family_events.events.clone(), st.me, family_gate.clone());
@@ -20835,6 +20860,11 @@ fn invite_link(app_id: AppId, connect: &str) -> String {
 /// members/inviters, and emit `Event::Family`.
 async fn reload_family(gate: &tokio::sync::Mutex<()>, conn: &Connection, sink: &Sink, me: SteamId, language: &str) {
     let _guard = gate.lock().await;
+    let result = fetch_family(conn, me, language).await;
+    sink(Event::Family { steam_id: me, result });
+}
+
+async fn fetch_family(conn: &Connection, me: SteamId, language: &str) -> Result<model::FamilyStatus,String> {
     let r = crate::account::family(conn, me, language).await;
     if let Ok(f) = &r {
         let mut ids: Vec<SteamId> = f.invites.iter().map(|i| i.inviter).collect();
@@ -20846,7 +20876,7 @@ async fn reload_family(gate: &tokio::sync::Mutex<()>, conn: &Connection, sink: &
             let _ = conn.send(emsg::CLIENT_REQUEST_FRIEND_DATA, &CMsgClientRequestFriendData { persona_state_requested: Some(PERSONA_FLAGS), friends: ids });
         }
     }
-    sink(Event::Family { steam_id: me, result: r });
+    r
 }
 
 #[cfg(test)]
