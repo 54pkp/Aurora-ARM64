@@ -1298,6 +1298,7 @@ mod discovery_preferences;
 mod store_preferences;
 mod chat_policy;
 pub mod group_read_scope;
+pub mod group_board;
 mod workshop_search;
 pub use store_preferences::compat_feedback as compatibility_feedback;
 mod cart_scope;
@@ -3192,6 +3193,7 @@ impl Cmds {
                         }
                         Command::PrivateApps(request) => { request.reject(); continue; }
                         Command::ReadChatPolicy(request) => { request.reject(crate::chat_policy::ChatPolicyStatus::SessionChanged); continue; }
+                        Command::ReadBigPictureGroup(request) => { request.reject(group_read_scope::GroupReadStatus::SessionChanged); continue; }
                         Command::NotificationPreferences(request) => {
                             request.reject();
                             continue;
@@ -4496,6 +4498,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) | Command::VoiceRoomJoinScoped(_) => continue,
             Command::PrivateApps(request) => { request.reject(); continue; }
             Command::ReadChatPolicy(request) => { request.reject(crate::chat_policy::ChatPolicyStatus::SessionChanged); continue; }
+            Command::ReadBigPictureGroup(request) => { request.reject(group_read_scope::GroupReadStatus::SessionChanged); continue; }
             Command::NotificationPreferences(request) => {
                 request.reject();
                 continue;
@@ -5696,6 +5699,7 @@ async fn guard_flow(
                     reply.reject(discovery_preferences::EXPIRED);
                 }
                 Some(Command::ReadChatPolicy(request)) => { request.reject(crate::chat_policy::ChatPolicyStatus::Offline); }
+                Some(Command::ReadBigPictureGroup(request)) => { request.reject(group_read_scope::GroupReadStatus::Offline); }
                 Some(_) => {}
             }
         }
@@ -12356,6 +12360,7 @@ async fn online(
                     chat_policy::submit(st.conn.clone(), &st.chat_policy_reads, request, st.me,
                         st.launch_epoch, st.link == Link::Online, st.account != "demo");
                 }
+                Some(Command::ReadBigPictureGroup(request)) => st.submit_group_board(request),
                 Some(Command::NotificationPreferences(request)) => {
                     let scope = st.notification_preferences_scope();
                     st.notification_preferences.submit(request, scope, &st.conn);
@@ -14818,6 +14823,15 @@ impl Online {
         group_read_scope::submit(self.conn.clone(), &self.group_read_scope, request,
             self.me, self.launch_epoch, self.live_social(),
             self.account != "demo" && !self.account.is_empty() && !offline::is_ephemeral(self.me));
+    }
+
+    fn submit_group_board(&self, request: group_board::Request) {
+        // Online only, exact original signed visit login epoch; reconnect
+        // publishes a fresh launch_epoch and retires both lane and Web cache.
+        group_read_scope::submit_board(self.conn.clone(),&self.group_read_scope,request,
+            self.me,self.launch_epoch,self.live_social(),
+            self.account!="demo" && !self.account.is_empty() && !offline::is_ephemeral(self.me),
+            self.web.clone(),self.refresh_token.clone());
     }
 
     fn live_social(&self) -> bool {

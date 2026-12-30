@@ -1488,6 +1488,8 @@ pub enum Command {
     PrivateApps(PrivateAppRequest),
     #[doc(hidden)]
     ReadChatPolicy(chat_policy::ChatPolicyRequest),
+    #[doc(hidden)]
+    ReadBigPictureGroup(session::group_board::Request),
     /// Mark only these explicitly observed notification IDs as read.
     MarkNotificationsRead { ticket: std::sync::Weak<()>, ids: Vec<u64>, read: NotificationReadRequest },
     /// Your Steam Support requests.
@@ -1981,6 +1983,7 @@ impl std::fmt::Debug for Command {
             Command::NotificationPreferences(_) => f.write_str("NotificationPreferences"),
             Command::PrivateApps(_) => f.write_str("PrivateApps(<redacted>)"),
             Command::ReadChatPolicy(_) => f.write_str("ReadChatPolicy(<scoped read>)"),
+            Command::ReadBigPictureGroup(_) => f.write_str("ReadBigPictureGroup(<scoped read>)"),
             Command::MarkNotificationsRead { ids, .. } => f.debug_struct("MarkNotificationsRead").field("count", &ids.len()).finish(),
             Command::LoadSupportTickets => f.write_str("LoadSupportTickets"),
             Command::LoadSupportTicket { id, url } => f.debug_struct("LoadSupportTicket").field("id", id).field("url", url).finish(),
@@ -4602,6 +4605,26 @@ impl Client {
         tx.send(session::Queued::new(Command::ReadChatPolicy(request), inbox)).is_ok()
     }
 
+    /// Every explicit root/page/thread/Retry gesture must freshly provide the
+    /// current native local gate and exact visit/target. Queue admission does
+    /// not authorize a GET or claim a result. Revoke on any access/view loss,
+    /// and poll the same visit only with current authority; never retain its Page.
+    pub fn try_read_big_picture_group(&self,state:&State,visit:&mut session::group_board::GroupBoardVisit,
+        visit_id:u64,read:hub::big_picture_topics::Read,access:session::group_board::LocalAccess,
+        wake:impl Fn()+Send+Sync+'static)->bool {
+        let Some(request)=visit.begin(state,visit_id,read,access,Arc::new(wake)) else{return false;};
+        let ClientTx::Engine(tx,inbox)=&self.tx else{
+            request.reject(session::group_read_scope::GroupReadStatus::Restricted);
+            return false;
+        };
+        // Keep a clone for exact enqueue failure; no fallback or defer.
+        if tx.send(session::Queued::new(Command::ReadBigPictureGroup(request.clone()),inbox)).is_err() {
+            request.reject(session::group_read_scope::GroupReadStatus::Failed);
+            return false;
+        }
+        true
+    }
+
     pub fn try_download_settings(&self, owner: SteamId, epoch: u64, request_id: u64, settings: DownloadSettings) -> bool {
         owner != 0 && epoch != 0 && request_id != 0 && matches!(&self.tx, ClientTx::Engine(..))
             && self.send_with_review(Command::ApplyDownloadSettings { owner, epoch, request_id, settings }, None)
@@ -4810,7 +4833,7 @@ impl Client {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&cmd, Command::ManualDownloadScoped(_)) { return; } // engine-owned manual API
         if matches!(&cmd, Command::DecideFriendRequest(_)) { return; }
-        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::PrivateApps(_) | Command::ReadChatPolicy(_)) { return; } // use deliberate scoped APIs above
+        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::PrivateApps(_) | Command::ReadChatPolicy(_) | Command::ReadBigPictureGroup(_)) { return; } // use deliberate scoped APIs above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
             | Command::LoginPassword { .. } | Command::StartOffline { .. })
             || !cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(&cmd, Command::GoOffline)
@@ -5001,6 +5024,47 @@ impl Client {
             ClientTx::Custom(tx) => tx.send(cmd).is_ok(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_group_board_explicit_client_engine_only_and_no_generic_send() {
+    use session::group_board::{GroupBoardVisit,LocalAccess,LocalGate,BoardStatus};
+    use hub::big_picture_topics::{Language,Read};
+    let owner=76_561_198_000_074_217;
+    let mut s=State::default();
+    s.apply(&Event::ConnectingScoped{attempt:8});
+    s.apply(&Event::LoggedIn{steam_id:owner,account:"synthetic".into()});
+    s.apply(&Event::LaunchEpoch{owner,epoch:3});
+    s.apply(&Event::Link(Link::Online));
+    let access=LocalAccess{normal_visible_entry:LocalGate::Clear,family:LocalGate::Clear,pin:LocalGate::Clear,
+        oobe:LocalGate::Clear,kiosk:LocalGate::Clear,remote_lock:LocalGate::Clear};
+    let read=Read::root(Language::from_steam("english").unwrap());
+    let (custom_tx,mut custom_rx)=mpsc::unbounded_channel();
+    let custom=Client::from_sender(custom_tx);
+    let mut custom_visit=GroupBoardVisit::new(&s,1,access).unwrap();
+    assert!(!custom.try_read_big_picture_group(&s,&mut custom_visit,1,read,access,||{}));
+    assert!(matches!(custom_visit.poll(&s,1,read,access),BoardStatus::Failed(_)));
+    assert!(matches!(custom_rx.try_recv(),Err(mpsc::error::TryRecvError::Empty)));
+    let (tx,mut rx)=mpsc::unbounded_channel();
+    let engine=Client{tx:ClientTx::Engine(tx,session::CloudInbox::default()),..custom};
+    let mut generic=GroupBoardVisit::new(&s,2,access).unwrap();
+    let req=generic.begin(&s,2,read,access,Arc::new(||{})).unwrap();
+    engine.send(Command::ReadBigPictureGroup(req));
+    assert!(matches!(rx.try_recv(),Err(mpsc::error::TryRecvError::Empty)));
+    generic.revoke();
+    let mut real=GroupBoardVisit::new(&s,3,access).unwrap();
+    assert!(engine.try_read_big_picture_group(&s,&mut real,3,read,access,||{}));
+    assert!(!engine.try_read_big_picture_group(&s,&mut real,3,read,access,||{}));
+    let item=rx.try_recv().unwrap();
+    assert!(matches!(item.transfer_parts().0,Command::ReadBigPictureGroup(_)));
+    assert!(matches!(rx.try_recv(),Err(mpsc::error::TryRecvError::Empty)));
+    assert!(matches!(real.poll(&s,3,read,access),BoardStatus::Pending));
+    real.revoke();
+    rx.close();
+    let mut failed=GroupBoardVisit::new(&s,4,access).unwrap();
+    assert!(!engine.try_read_big_picture_group(&s,&mut failed,4,read,access,||{}));
+    assert!(matches!(failed.poll(&s,4,read,access),BoardStatus::Failed(_)));
 }
 
 #[cfg(test)]
