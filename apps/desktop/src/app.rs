@@ -726,7 +726,8 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         Event::Wallet { .. } | Event::AccountInfo { .. } | Event::FeeRules(_) | Event::Regions(_)
         | Event::Email { .. } | Event::Level(_) | Event::Profile(_) | Event::OfflinePlaytime(_)
         | Event::InventoryAccess { .. } => C::Account,
-        Event::NotificationAccess { .. } | Event::Notifications(_) | Event::NotificationsArrived(_) => C::Notif,
+        Event::NotificationAccess { .. } | Event::Notifications(_) | Event::NotificationsArrived(_)
+        | Event::NotificationPopupOffer { .. } | Event::NotificationPopupRetired => C::Notif,
         Event::Download(_) | Event::DownloadQueue(_) | Event::DownloadFinished { .. }
         | Event::VerifyFinished { .. } | Event::MoveProgress { .. } | Event::MoveFinished { .. }
         | Event::BackupProgress { .. } | Event::BackupFinished { .. } | Event::RestoreProgress { .. }
@@ -822,6 +823,7 @@ mod w38a_client_wake_tests {
                 owner: 8, epoch: 2, app_id: 7, reason: client::NativeLauncherReason::Code(137),
             }, passive), Immediate(C::Game));
             assert_eq!(client_wake_tier(&Event::NotificationsArrived(vec![]), passive), Immediate(C::Notif));
+            assert_eq!(client_wake_tier(&Event::NotificationPopupRetired, passive), Immediate(C::Notif));
         }
         assert_eq!(client_wake_tier(&Event::ChatGroups(vec![]), true), Silent);
         assert_eq!(client_wake_tier(&Event::ChatGroups(vec![]), false), Immediate(C::Group));
@@ -2609,10 +2611,17 @@ enum ToastKind {
     Voice(crate::bigpicture::steam_ui::VoiceNoticeKey),
     DownloadComplete,
     Chat,
+    DirectChat(DirectNoticeScope),
     GroupChat(GroupNotice),
     FriendPresence(FriendPresenceNotice),
     Controller(ControllerNotice),
     Steam(i32, u64), // notification type and stable inbox ID, or zero
+}
+
+impl ToastKind {
+    fn is_chat_preview(self) -> bool {
+        matches!(self, Self::Chat | Self::DirectChat(_) | Self::GroupChat(_) | Self::Steam(13, _))
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2768,7 +2777,7 @@ impl PopupPolicy {
             ToastKind::Screenshot { saved: false } | ToastKind::Feedback => true,
             ToastKind::Voice(_)=>self.chat,
             ToastKind::DownloadComplete => self.download_complete,
-            ToastKind::Chat => self.chat,
+            ToastKind::Chat | ToastKind::DirectChat(_) => self.chat,
             ToastKind::GroupChat(_) => self.room.popup,
             ToastKind::FriendPresence(notice) => self.friend_presentation(notice.kind).popup,
             ToastKind::Controller(notice) => self.controller_presentation(notice.kind).popup,
@@ -2785,7 +2794,7 @@ impl PopupPolicy {
             ToastKind::ReplayFeedback(_) => self.replay.sound,
             ToastKind::Feedback | ToastKind::Voice(_) => false,
             ToastKind::DownloadComplete => self.download_sound,
-            ToastKind::Chat => self.chat_sound,
+            ToastKind::Chat | ToastKind::DirectChat(_) => self.chat_sound,
             ToastKind::GroupChat(_) => self.room.sound,
             ToastKind::FriendPresence(notice) => self.friend_presentation(notice.kind).sound,
             ToastKind::Controller(notice) => self.controller_presentation(notice.kind).sound,
@@ -2911,6 +2920,25 @@ fn new_direct_message(
     }
 }
 
+/// Retire both sound admission and previously queued DM visuals at the same
+/// account/transport and private-cover boundary as live room delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectNoticeScope {
+    owner: model::SteamId,
+    epoch: u64,
+    connection: Option<u64>,
+    connection_floor: u64,
+}
+
+impl DirectNoticeScope {
+    fn current(state: &client::State, covered: bool) -> Option<Self> {
+        let owner = crate::offline_ui::session_owner(state)?;
+        (state.online() && state.launch_epoch != 0 && state.connection_attempt != Some(0) && !covered)
+            .then_some(Self { owner, epoch: state.launch_epoch, connection: state.connection_attempt,
+                connection_floor: state.connection_attempt_floor })
+    }
+}
+
 // State.apply owns the only accepted insertion/deduplication. Do not treat
 // history, a replay or a raw event without a current room as a new arrival.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2918,6 +2946,7 @@ struct GroupRoomScope {
     owner: model::SteamId,
     epoch: u64,
     connection: Option<u64>,
+    connection_floor: u64,
     joined: u32,
     group: model::GroupChatId,
     room: model::ChatRoomId,
@@ -2940,7 +2969,7 @@ fn group_room_receipt(
     }
     Some((GroupRoomScope {
         owner, epoch: state.launch_epoch, connection: state.connection_attempt,
-        joined: current.time_joined, group, room,
+        connection_floor: state.connection_attempt_floor, joined: current.time_joined, group, room,
     }, current, channel))
 }
 
@@ -3116,6 +3145,7 @@ fn new_group_message(
 pub struct Toast {
     kind: ToastKind,
     replay_output: Option<String>,
+    account_popup: Option<client::NotificationPopupProof>,
     pub title: String,
     pub body: String,
     pub until: f64,
@@ -3133,16 +3163,16 @@ impl Toast {
     }
 
     fn preview(kind: ToastKind, now: f64, private: bool, details: impl FnOnce() -> (String, String)) -> Self {
-        let (title, body) = if private && matches!(kind, ToastKind::Chat | ToastKind::GroupChat(_) | ToastKind::Steam(13, _)) {
+        let (title, body) = if private && kind.is_chat_preview() {
             (i18n::tr_dyn("New chat messages"), String::new())
         } else {
             details()
         };
-        Self { replay_output: None, kind, title, body, until: Self::deadline(now) }
+        Self { replay_output: None, account_popup: None, kind, title, body, until: Self::deadline(now) }
     }
 
     pub(crate) fn display_parts(&self, hide_chat_previews: bool) -> (String, String) {
-        if hide_chat_previews && matches!(self.kind, ToastKind::Chat | ToastKind::GroupChat(_) | ToastKind::Steam(13, _)) {
+        if hide_chat_previews && self.kind.is_chat_preview() {
             (i18n::tr_dyn("New chat messages"), String::new())
         } else {
             (self.title.clone(), if hide_chat_previews && self.is_screenshot() { String::new() } else { self.body.clone() })
@@ -3212,41 +3242,41 @@ impl Toast {
 
     fn keep(&self, policy: PopupPolicy, privacy_enabled_now: bool) -> bool {
         policy.allows(self.kind)
-            && !(privacy_enabled_now && matches!(self.kind, ToastKind::Chat | ToastKind::GroupChat(_) | ToastKind::Steam(13, _)))
+            && !(privacy_enabled_now && self.kind.is_chat_preview())
     }
 
     #[cfg(test)]
     pub(crate) fn chat_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
-        Self { replay_output: None, kind: ToastKind::Chat, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, account_popup: None, kind: ToastKind::Chat, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn saved_screenshot_for_test(title: &str, body: &str, until: f64) -> Self {
-        Self { replay_output: None, kind: ToastKind::Screenshot { saved: true }, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, account_popup: None, kind: ToastKind::Screenshot { saved: true }, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn scoped_screenshot_for_test(owner: model::SteamId, epoch: u64,
         login_generation: u64, launch: std::time::Instant, receipt: ScreenshotNoticeReceipt,
         title: &str, body: &str, until: f64) -> Self {
-        Self { replay_output: None, kind: ToastKind::ScopedScreenshotSaved(ScreenshotNoticeScope {
+        Self { replay_output: None, account_popup: None, kind: ToastKind::ScopedScreenshotSaved(ScreenshotNoticeScope {
             owner, app: 12, epoch, login_generation, launch, receipt,
         }), title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn download_complete_for_test(title: &str, body: &str, until: f64) -> Self {
-        Self { replay_output: None, kind: ToastKind::DownloadComplete, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, account_popup: None, kind: ToastKind::DownloadComplete, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn feedback_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
-        Self { replay_output: None, kind: ToastKind::Feedback, title: title.into(), body: body.into(), until }
+        Self { replay_output: None, account_popup: None, kind: ToastKind::Feedback, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
     pub(crate) fn replay_feedback_for_test(key: ReplayFeedbackKey, title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
-        Self { replay_output: None, kind: ToastKind::ReplayFeedback(key), title: title.into(), body: body.into(), until }
+        Self { replay_output: None, account_popup: None, kind: ToastKind::ReplayFeedback(key), title: title.into(), body: body.into(), until }
     }
 }
 
@@ -3289,10 +3319,13 @@ fn retire_login_notices(toasts: &mut Vec<Toast>, actions: &mut Vec<Action>, even
     if matches!(event, Event::LoggedIn { .. } | Event::LoginCancelled) {
         toasts.clear();
         retire_account_actions(actions);
-    } else if matches!(event, Event::Link(link) if *link != client::Link::Online) {
+    } else if matches!(event, Event::Connecting)
+        || matches!(event, Event::Link(link) if *link != client::Link::Online)
+    {
         // Preserve local feedback (e.g. a recording save receipt) during
-        // transport loss. The next login/cancel still retires the old epoch.
-        toasts.retain(|toast| !matches!(toast.kind, ToastKind::Steam(..) | ToastKind::GroupChat(_)));
+        // transport loss. Never resume a live chat or account popup.
+        toasts.retain(|toast| !matches!(toast.kind,
+            ToastKind::Steam(..) | ToastKind::DirectChat(_) | ToastKind::GroupChat(_)));
     }
 }
 
@@ -4509,7 +4542,7 @@ mod popup_policy_tests {
         assert!(!make_policy(account(7)(capture)).allows_sound(capture));
         assert!(make_policy(account(8)(capture)).allows(capture));
 
-        let toast = |kind| Toast { replay_output: None, kind, title: String::new(), body: String::new(), until: 5.0 };
+        let toast = |kind| Toast { replay_output: None, account_popup: None, kind, title: String::new(), body: String::new(), until: 5.0 };
         let mut shown = vec![toast(replay), toast(capture), toast(ToastKind::Screenshot { saved: true })];
         Toast::refresh_visible_with(&mut shown, |kind| {
             account(7)(kind).map(|key| make_policy(Some(key))).unwrap_or(global)
@@ -4715,6 +4748,55 @@ mod popup_policy_tests {
         state.apply(&Event::LoggedIn { steam_id: 8, account: "second synthetic".into() });
         state.apply(&msg);
         assert!(!super::new_direct_message(&state, &msg, before, false));
+    }
+
+    #[test]
+    fn w52_live_chat_notice_stays_scoped_and_muted_arrivals_do_not_replay() {
+        use super::{DirectNoticeScope, NotificationEffect::{Popup, Sound}};
+        use crate::bigpicture::system::notif_rules::{
+            CategoryNotifRule, NotificationCategory::ChatMessage, NotificationPolicy,
+        };
+        let mut state = w32_group_fixture(7);
+        let initial = DirectNoticeScope::current(&state, false).unwrap();
+        assert!(DirectNoticeScope::current(&state, true).is_none(), "private cover denies both local channels");
+        let mut rules = NotificationPolicy::default();
+        rules.rules.insert(ChatMessage, CategoryNotifRule {
+            show_toast: false, play_sound: true, show_in_game: true,
+        });
+        let kind = ToastKind::DirectChat(initial);
+        let policy = |rules, quiet| PopupPolicy::from_flags_and_rules(quiet, true, true, false, false, rules);
+        assert_eq!(notification_effects(policy(&rules, false), kind, audible_notification()), [Sound]);
+        rules.rules.get_mut(&ChatMessage).unwrap().show_toast = true;
+        rules.rules.get_mut(&ChatMessage).unwrap().play_sound = false;
+        assert_eq!(notification_effects(policy(&rules, false), kind, audible_notification()), [Popup]);
+        let mut cards = vec![Toast::preview(kind, 0.0, false, || ("fixture".into(), String::new()))];
+        Toast::refresh_visible(&mut cards, policy(&rules, true), false, true);
+        assert!(cards.is_empty(), "a visible card is retired when muted, never re-queued");
+        let msg = Event::Message(model::ChatMessage {
+            friend: 8, from: 8, time: 10, text: "fixture".into(),
+            invite: None, group_invite: None, media: vec![],
+        });
+        let before = super::direct_message_count(&state, &msg);
+        state.apply(&msg);
+        assert!(super::new_direct_message(&state, &msg, before, false));
+        assert!(notification_effects(policy(&rules, true), kind, audible_notification()).is_empty());
+        assert_eq!(state.chats.get(&8).map(Vec::len), Some(1), "muting does not hide Feed data");
+        let repeat_before = super::direct_message_count(&state, &msg);
+        state.apply(&msg);
+        assert!(!super::new_direct_message(&state, &msg, repeat_before, false),
+            "unlocking cannot replay an already accepted arrival");
+
+        state.connection_attempt_floor += 1;
+        assert_ne!(DirectNoticeScope::current(&state, false), Some(initial));
+        state.apply(&Event::Link(client::Link::Offline));
+        assert!(DirectNoticeScope::current(&state, false).is_none());
+        let mut mixed = vec![
+            Toast::preview(kind, 0.0, false, || ("old DM".into(), String::new())),
+            Toast::preview(ToastKind::Feedback, 0.0, false, || ("local".into(), String::new())),
+        ];
+        retire_login_notices(&mut mixed, &mut Vec::new(), &Event::Link(client::Link::Offline));
+        assert_eq!(mixed.len(), 1);
+        assert!(matches!(mixed[0].kind, ToastKind::Feedback));
     }
 
     #[test]
@@ -7003,7 +7085,7 @@ impl SteamApp {
             }
             _ => None,
         };
-        self.toasts.push(Toast { kind, replay_output, title: title.into(), body: body.into(), until: Toast::deadline(now) });
+        self.toasts.push(Toast { kind, replay_output, account_popup: None, title: title.into(), body: body.into(), until: Toast::deadline(now) });
     }
 
     fn chat_notice_common_clear(&self) -> bool {
@@ -7184,9 +7266,14 @@ impl SteamApp {
         let controller = self.header_controller_observer.as_ref()
             .filter(|observer| !self.demo && !self.hidden && !self.exiting && observer.belongs_to(scope));
         let now = std::time::Instant::now();
+        let direct_scope = DirectNoticeScope::current(state, room_covered);
+        let account_popup_owner = notification_owner(state).filter(|_| state.online() && !room_covered);
         self.toasts.retain(|toast| match toast.kind {
             ToastKind::FriendPresence(notice) => presence.keeps_visible(state, notice),
+            ToastKind::DirectChat(scope) => direct_scope == Some(scope),
             ToastKind::GroupChat(notice) => !room_covered && notice.current(state),
+            ToastKind::Steam(..) => account_popup_owner.is_some_and(|owner|
+                toast.account_popup.as_ref().is_some_and(|proof| proof.is_current(owner, state.launch_epoch))),
             ToastKind::ScopedScreenshotSaved(proof) => proof.remains_current(state, game, login),
             ToastKind::Controller(notice) => controller.is_some_and(|observer| observer.keeps_notice(notice, now)),
             _ => true,
@@ -7530,14 +7617,18 @@ impl SteamApp {
             // Inbox's unseen check belongs to the pre-apply current
             // account. Recompute at this event, after earlier FIFO game/overlay
             // and account transitions, never against the pre-drain snapshot.
-            if let Event::NotificationsArrived(list) = &e {
+            if let Event::NotificationPopupOffer { proof, rows } = &e {
                 let policy = self.refresh_popups();
-                if notification_owner(&self.state).is_some() && policy.steam {
-                    for n in unseen_notification_previews(list, &self.state, policy, &self.toasts, now) {
-                        let toast = Toast::preview(ToastKind::Steam(n.kind, n.id), now, policy.hide_chat_previews, || {
+                if self.state.online() && !self.group_notification_covered() && policy.steam
+                    && notification_owner(&self.state).is_some_and(|owner|
+                        proof.is_current(owner, self.state.launch_epoch))
+                {
+                    for n in unseen_notification_previews(rows, &self.state, policy, &self.toasts, now) {
+                        let mut toast = Toast::preview(ToastKind::Steam(n.kind, n.id), now, policy.hide_chat_previews, || {
                             let (_, text) = crate::shell::notification_text(&self.state, n);
                             (i18n::tr_dyn("Notification"), text)
                         });
+                        toast.account_popup = Some(proof.clone());
                         self.toasts.push(toast);
                     }
                 }
@@ -7683,15 +7774,18 @@ impl SteamApp {
             if let Event::Message(m) = &e {
                 let (open_main, open_fw) = self.visible_chat_for_notice(ctx, VisibleChatTarget::Friend(m.friend));
                 let open = open_main || open_fw;
-                if new_direct_message(&self.state, &e, direct_before, open) {
+                if new_direct_message(&self.state, &e, direct_before, open)
+                    && let Some(scope) = DirectNoticeScope::current(&self.state, self.group_notification_covered())
+                {
+                    let kind = ToastKind::DirectChat(scope);
                     // One current snapshot for both decisions, including game
                     // transitions already applied in this event drain.
                     let policy = self.refresh_popups();
                     let playback = self.notification_playback_policy();
-                    policy.dispatch_notification(ToastKind::Chat, playback, |effect| {
+                    policy.dispatch_notification(kind, playback, |effect| {
                         match effect {
                             NotificationEffect::Popup => {
-                                let toast = Toast::preview(ToastKind::Chat, now, policy.hide_chat_previews, || {
+                                let toast = Toast::preview(kind, now, policy.hide_chat_previews, || {
                                     let name = self.state.persona(m.from).name;
                                     (name, crate::builtin::chat_render::toast_preview(&m.text, &m.media))
                                 });
