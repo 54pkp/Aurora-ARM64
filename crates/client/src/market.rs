@@ -13,16 +13,20 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(crate) mod big_picture_reader;
+
 pub struct Web {
     pub http: reqwest::Client,
     pub me: SteamId,
     pub session_id: String,
+    // Same existing authenticated Web session, dedicated zero-redirect GET only.
+    group_http: Option<reqwest::Client>,
 }
 
 impl Web {
     /// A signed-out session, for public pages.
     pub fn anonymous() -> Web {
-        Web { http: crate::http(), me: 0, session_id: String::new() }
+        Web { http: crate::http(), me: 0, session_id: String::new(), group_http: None }
     }
 }
 
@@ -163,8 +167,10 @@ pub async fn web(conn: &Connection, me: SteamId, refresh: &str, cache: &WebCache
         tracing::debug!(login_cookie_present = has_name("steamLoginSecure"),
             session_cookie_present = has_name("sessionid"), "market session cookie names");
     }
-    let http = build_web_http(jar)?;
-    let w = Arc::new(Web { http, me, session_id });
+    let proxy = net::connection::resolve_proxy_for_host("steamcommunity.com");
+    let http = build_web_http_with_proxy(jar.clone(), &proxy)?;
+    let group_http = big_picture_reader::client(jar, &proxy).ok();
+    let w = Arc::new(Web { http, me, session_id, group_http });
     let mut slot = cache.state.lock().unwrap_or_else(|e| e.into_inner());
     if slot.retired { return Err("Steam web session changed".into()); }
     slot.cached = Some((w.clone(), Instant::now()));
@@ -3735,7 +3741,7 @@ mod tests {
     fn n0708_fixture_web() -> std::sync::Arc<super::Web> {
         // No real credentials or requests: the client is never used to send.
         std::sync::Arc::new(super::Web {
-            http: crate::http(), me: 42, session_id: "synthetic-session".into(),
+            http: crate::http(), me: 42, session_id: "synthetic-session".into(), group_http: None,
         })
     }
 

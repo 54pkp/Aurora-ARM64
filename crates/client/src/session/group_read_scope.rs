@@ -37,7 +37,7 @@ impl GroupReadScope {
     pub fn login_epoch(self) -> u64 { self.login_epoch }
     pub fn visit(self) -> u64 { self.visit }
     fn valid(self) -> bool { self.owner != 0 && self.login_epoch != 0 && self.visit != 0 }
-    fn current(self, state: &State, visit: u64) -> bool {
+    pub(super) fn current(self, state: &State, visit: u64) -> bool {
         self.valid() && self.visit == visit && self.owner == state.steam_id
             && self.login_epoch == state.launch_epoch
             && self.connection_floor == state.connection_attempt_floor
@@ -352,6 +352,140 @@ pub(super) fn submit(conn: Connection, lane: &Lane, request: GroupReadRequest,
     });
 }
 
+// Strict normal/unrestricted path is distinct from the existing classified
+// feature consumer. CommunityReported is NOT enough and no feature number,
+// anonymous URL fallback, or temporary unlock is ever manufactured here.
+fn require_unrestricted(projection: Projection) -> Result<(),GroupReadStatus> {
+    match projection {
+        Projection::Unrestricted=>Ok(()),
+        Projection::Community{..}=>Err(GroupReadStatus::Restricted),
+    }
+}
+
+/// Independently confirmed fixed URL plus actual unrestricted/no-site-lock
+/// report for this owner. Fields are private to the signed policy module;
+/// transport cannot mint permission from a Read, another feature or a bool.
+pub(crate) struct UnrestrictedBoardPermission {
+    owner: SteamId,
+    endpoint: crate::market::big_picture_reader::FixedBoardUrl,
+}
+impl UnrestrictedBoardPermission {
+    pub(crate) fn into_endpoint(self,owner:SteamId)
+        ->Option<crate::market::big_picture_reader::FixedBoardUrl> {
+        (owner!=0 && self.owner==owner).then_some(self.endpoint)
+    }
+}
+
+/// Exact explicit current GroupReadVisit request, sharing its one-shot claim,
+/// signed wire policy and Online lane. Local admission is represented by the
+/// actual visit lifetime; native caller must revoke it immediately on loss.
+pub(super) fn submit_board(conn:Connection,lane:&Lane,request:super::group_board::Request,
+    owner:SteamId,epoch:u64,online:bool,allowed:bool,cache:crate::market::WebCache,
+    refresh:String) {
+    use super::group_board::{BoardFailure, Live, Ready};
+    use crate::market::big_picture_reader as reader;
+    let Some(tx)=request.claim() else{return;};
+    let policy=&request.policy;
+    let Some(policy_tx)=policy.claim() else {
+        request.finish(tx,Err(BoardFailure::Admission(GroupReadStatus::Expired)));return;
+    };
+    let scope=policy.ticket.scope;
+    let rejection=if !scope.valid() || scope.owner!=owner || scope.login_epoch!=epoch {
+        Some(GroupReadStatus::SessionChanged)
+    } else if !allowed || crate::offline::is_ephemeral(owner) {
+        Some(GroupReadStatus::Restricted)
+    } else if !online || !live(&conn,owner) {
+        Some(GroupReadStatus::Offline)
+    } else if !policy.current(Clock::now()) || tx.is_closed() || policy_tx.is_closed() {
+        Some(GroupReadStatus::Expired)
+    } else {None};
+    if let Some(reason)=rejection {
+        policy.finish(policy_tx,Err(reason),None);
+        request.finish(tx,Err(BoardFailure::Admission(reason)));return;
+    }
+    // Positive endpoint evidence is separately checked from the parent policy.
+    let Some(endpoint)=reader::FixedBoardUrl::new(request.read) else {
+        policy.finish(policy_tx,Err(GroupReadStatus::Restricted),None);
+        request.finish(tx,Err(BoardFailure::Admission(GroupReadStatus::Restricted)));return;
+    };
+    let bound_conn=conn.clone();
+    let transport:Arc<Transport>=Arc::new(move||live(&bound_conn,owner));
+    let Some(permit)=lane.admit(&policy.wake,transport) else {
+        policy.finish(policy_tx,Err(GroupReadStatus::Busy),None);
+        request.finish(tx,Err(BoardFailure::Admission(GroupReadStatus::Busy)));return;
+    };
+    tokio::spawn(async move {
+        let policy=&request.policy;
+        let admission=permit.admission.clone();
+        let valid=||current(policy,&admission,&conn) && !tx.is_closed() && !policy_tx.is_closed();
+        // A revocation drops the actual request future (including any awaited
+        // body) at the next short cancellation check, not merely its UI result.
+        // No timer initiates I/O, retry, or a new parental read.
+        let result={
+        let cancelled=async {
+            while valid() {tokio::time::sleep(Duration::from_millis(25)).await;}
+        };
+        let work=async {
+            if !valid(){return Err(BoardFailure::Unavailable);}
+            let header=proto::CMsgProtoBufHeader{target_job_name:Some(READ.into()),steamid:Some(owner),
+                ..Default::default()};
+            let packet=conn.request_with(emsg::SERVICE_METHOD_CALL_FROM_CLIENT,header,
+                &ReadOwnSettings{steamid:Some(owner)}).await.map_err(|e|BoardFailure::Admission(match e {
+                    net::Error::Disconnected=>GroupReadStatus::Offline,
+                    net::Error::Timeout=>GroupReadStatus::Expired,
+                    _=>GroupReadStatus::Failed,
+                }))?;
+            if !valid(){return Err(BoardFailure::Unavailable);}
+            let projection=reply_policy(&packet,owner).map_err(BoardFailure::Admission)?;
+            require_unrestricted(projection).map_err(BoardFailure::Admission)?;
+            let permission=UnrestrictedBoardPermission{owner,endpoint};
+            let observed=Clock::now();
+            let fresh=||valid() && Clock::now().fresh(observed,READBACK_TTL);
+            // Only this fresh explicit unrestricted route may acquire the
+            // existing managed authenticated Web; no credential parsing,
+            // new sign-in flow, anonymous fallback or retry is provided.
+            if !fresh(){return Err(BoardFailure::Unavailable);}
+            let web=crate::market::web(&conn,owner,&refresh,&cache).await
+                .map_err(|_|BoardFailure::Unavailable)?;
+            let request_live=||fresh() && reader::current(&cache,owner,&web);
+            if !request_live(){return Err(BoardFailure::Unavailable);}
+            let page=reader::fetch(&web,permission,&request_live).await.map_err(BoardFailure::Endpoint)?;
+            if !request_live(){return Err(BoardFailure::Unavailable);}
+            let used=Arc::downgrade(&web);
+            let cache=cache.clone();let admission=admission.clone();
+            let proof:Arc<Live>=Arc::new(move||admission.current()
+                && used.upgrade().is_some_and(|web|reader::current(&cache,owner,&web)));
+            let proof_for_first=proof.clone();
+            let fresh:Arc<Live>=Arc::new(move||proof_for_first() && Clock::now().fresh(observed,READBACK_TTL));
+            Ok(Ready{page,current:proof,fresh})
+        };
+        match Clock::now().remaining(policy.started,REQUEST_TTL) {
+            Some(left)=>tokio::select! {
+                biased;
+                _=cancelled=>Err(BoardFailure::Unavailable),
+                result=tokio::time::timeout(left,work)=>result.unwrap_or(Err(BoardFailure::Unavailable)),
+            },
+            None=>Err(BoardFailure::Unavailable),
+        }
+        };
+        let result=match result {
+            Ok(ready) if valid() && (ready.fresh)()=>Ok(ready),
+            Ok(_)=>Err(BoardFailure::Unavailable),
+            Err(reason)=>Err(reason),
+        };
+        let scope_result=match &result {
+            Ok(_)=>Ok(Projection::Unrestricted),
+            Err(BoardFailure::Admission(reason))=>Err(*reason),
+            _=>Err(GroupReadStatus::Failed),
+        };
+        drop(permit);
+        // No raw policy or body in either receipt; only inert typed Page.
+        // Send the original signed-scope receipt before the dependent board.
+        policy.finish(policy_tx,scope_result,Some(admission));
+        request.finish(tx,result);
+    });
+}
+
 struct Pending { ticket: Ticket, started: Clock, _lifetime: Arc<()>, rx: oneshot::Receiver<Reply> }
 
 /// The independent URL owner must produce an exact matching feature
@@ -531,6 +665,42 @@ mod tests {
         assert!(tx.send(Reply { ticket: req.ticket, started: now, observed: now,
             result: Ok(projection), admission: Some(admission) }).is_ok());
         visit
+    }
+
+    #[test]
+    fn w52_group_board_positive_reply_requires_exact_live_policy_and_web_witness() {
+        use crate::session::group_board::{GroupBoardVisit,LocalAccess,LocalGate,BoardStatus,Ready,Live};
+        use crate::hub::big_picture_topics::{Read,Language,Page,TopicPage};
+        let s=state();let now=Clock::now();let lane=Lane::default();
+        let a=LocalAccess{normal_visible_entry:LocalGate::Clear,family:LocalGate::Clear,pin:LocalGate::Clear,
+            oobe:LocalGate::Clear,kiosk:LocalGate::Clear,remote_lock:LocalGate::Clear};
+        let read=Read::root(Language::from_steam("english").unwrap());
+        let mut visit=GroupBoardVisit::new(&s,11,a).unwrap();
+        let req=visit.begin(&s,11,read,a,Arc::new(||{})).unwrap();
+        let permit=lane.admit(&req.policy.wake,Arc::new(||true)).unwrap();
+        let admission=permit.admission.clone();
+        let policy_tx=req.policy.claim().unwrap();
+        let board_tx=req.claim().unwrap();
+        let web_live=Arc::new(AtomicBool::new(true));let witness=web_live.clone();
+        let proof:Arc<Live>=Arc::new(move||admission.current() && witness.load(Ordering::Acquire));
+        let fresh=proof.clone();
+        let page=Page::Topics(TopicPage{read,total:0,rows:vec![],next:None,has_more:false});
+        assert!(policy_tx.send(Reply{ticket:req.policy.ticket,started:now,observed:now,
+            result:Ok(Projection::Unrestricted),admission:Some(permit.admission.clone())}).is_ok());
+        req.finish(board_tx,Ok(Ready{page,current:proof,fresh}));
+        drop(permit);
+        assert!(matches!(visit.poll(&s,11,read,a),BoardStatus::Ready(Page::Topics(p)) if p.total==0));
+        web_live.store(false,Ordering::Release);
+        assert!(matches!(visit.poll(&s,11,read,a),BoardStatus::Failed(_)));
+        assert!(visit.begin(&s,11,read,a,Arc::new(||{})).is_none());
+    }
+
+    #[test]
+    fn w52_group_board_only_unrestricted_is_permission_candidate() {
+        assert!(require_unrestricted(Projection::Unrestricted).is_ok());
+        assert_eq!(require_unrestricted(Projection::Community{features:u32::MAX}),
+            Err(GroupReadStatus::Restricted));
+        assert_eq!(decode_settings(&wrap(&fields(7,0,0,1)),7),Err(GroupReadStatus::Restricted));
     }
 
     #[test]
