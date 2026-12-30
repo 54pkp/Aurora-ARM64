@@ -1,7 +1,7 @@
 //! Native Properties artwork previews and source-scoped button gestures.
 use super::super::*;
-use super::binding;
-use crate::builtin::library::{choose_custom_art, clear_custom_art, custom_art};
+use super::{Binding, binding};
+use crate::builtin::library::{ArtworkPicker, clear_custom_art, custom_art};
 use crate::local_art::{
     ChangeError, ChangeFeedback, ChangeOperation, ChangeStatus, is_registered_uri,
 };
@@ -11,30 +11,25 @@ type PreviewImage = (egui::load::SizedTexture, Rect);
 
 #[derive(PartialEq, Eq)]
 struct PreviewVersion {
+    binding: Option<Binding>,
     app: AppId,
     kind: &'static str,
-    active: bool,
     custom: Option<String>,
     receipt: Receipt,
 }
 
 impl PreviewVersion {
-    fn read(
-        app: AppId,
-        kind: &'static str,
-        active: bool,
-        bound: bool,
-        feedback: Option<&ChangeFeedback>,
-    ) -> Self {
+    fn read(app: AppId, kind: &'static str, binding: Option<Binding>, feedback: Option<&ChangeFeedback>) -> Self {
         // Read status before the source, and only probe the bound app/type.
-        let receipt = feedback.and_then(|view| view.status(kind));
-        let custom = (active && bound).then(|| custom_art(app, kind)).flatten();
-        Self { app, kind, active, custom, receipt }
+        let binding = binding.filter(|scope| app != 0 && scope.2 == app);
+        let receipt = binding.and_then(|_| feedback.and_then(|view| view.status(kind)));
+        let custom = binding.and_then(|_| custom_art(app, kind));
+        Self { binding, app, kind, custom, receipt }
     }
 
     fn source(&self) -> Option<std::borrow::Cow<'_, str>> {
         use std::borrow::Cow;
-        if !self.active || self.app == 0 || is_pending(self.receipt) {
+        if !self.has_current_binding() || is_pending(self.receipt) {
             return None;
         }
         if let Some(custom) = self.custom.as_deref() {
@@ -49,10 +44,14 @@ impl PreviewVersion {
         }))
     }
 
+    fn has_current_binding(&self) -> bool {
+        self.app != 0 && self.binding.is_some_and(|scope| scope.2 == self.app)
+    }
+
     fn same_source_slot(&self, other: &Self) -> bool {
         self.app == other.app
             && self.kind == other.kind
-            && self.active == other.active
+            && self.binding == other.binding
             && self.custom == other.custom
     }
 
@@ -62,12 +61,55 @@ impl PreviewVersion {
         uri: &str,
         registered: impl FnOnce(&str) -> bool,
     ) -> bool {
-        self == latest
-            && latest.active
-            && latest.app != 0
-            && !is_pending(latest.receipt)
-            && registered(uri)
+        self == latest && latest.source().as_deref() == Some(uri) && registered(uri)
     }
+}
+
+/// Preview orientation is ephemeral presentation only. Never change the
+/// actual capsule/hero/logo backend kind or install a different asset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewLayout {
+    scope: Binding,
+    frame: u64,
+    portrait: bool,
+}
+
+impl PreviewLayout {
+    fn observe(previous: Option<Self>, scope: Binding, frame: u64) -> Self {
+        if let Some(mut old) = previous.filter(|p| p.scope == scope
+            && (p.frame == frame || p.frame.checked_add(1) == Some(frame))) {
+            old.frame = frame;
+            return old;
+        }
+        Self { scope, frame, portrait: false }
+    }
+
+    fn key(ctx: &egui::Context) -> Id {
+        Id::new(("m28z-properties-art-preview-layout", ctx.viewport_id()))
+    }
+
+    fn begin(ctx: &egui::Context, scope: Option<Binding>) -> Option<Self> {
+        let key=Self::key(ctx);
+        let frame=ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            if let Some(scope)=scope {
+                Some(Self::observe(d.get_temp::<Self>(key),scope,frame))
+            } else {
+                d.remove::<Self>(key);
+                None
+            }
+        })
+    }
+}
+
+fn orientation_bounds(envelope: Rect, portrait: bool) -> Option<Rect> {
+    // Both choices fit the same reserved rectangle: no focus/scroll drift.
+    let aspect=if portrait { vec2(2.0,3.0) } else { vec2(16.0,9.0) };
+    contain(envelope,aspect)
+}
+
+fn cancel_focus(scope: Option<Binding>, current: Option<Binding>, row: Id) -> Option<Id> {
+    (scope.is_some() && scope==current).then_some(row)
 }
 
 fn contain(bounds: Rect, size: Vec2) -> Option<Rect> {
@@ -256,7 +298,9 @@ pub(in crate::bigpicture) fn draw(
             && !f.app.demo
     });
     let mut feedback = ChangeFeedback::begin(ui.ctx(), binding);
-    let available = binding.is_some()
+    // A native picker can take OS focus without ending the Properties visit.
+    // Covers and route/identity changes *do* retire that visit's selection.
+    let route_open = binding.is_some()
         && !sort_blocks_art
         && !bp.pin_modal_open()
         && !bp.is_lock_screen_active()
@@ -268,30 +312,87 @@ pub(in crate::bigpicture) fn draw(
         && !bp.launch_modal_owns_input()
         && ui.is_visible()
         && ui.opacity() >= 0.99
-        && !ui.ctx().will_discard()
-        && property_view_clear(bp, ui, app, has_inline_confirm);
-    let page_active = app != 0 && bp.page() == Page::GameManage(app);
+        && ui.is_enabled()
+        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+        && !bp.launch_dialog && !bp.osk_open() && !has_inline_confirm && bp.manage.launch.is_none();
+    let available = route_open && !ui.ctx().will_discard() && property_view_clear(bp, ui, app, has_inline_confirm);
+    let admitted = binding.filter(|_| available);
+    let picker_key = Id::new(("m29g-properties-art-picker", ui.ctx().viewport_id()));
+    let picker_cell = ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<ArtworkPicker>>>(picker_key).clone()
+    });
+    let mut picker = picker_cell.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((kind, outcome)) = picker.poll(ui.ctx(), binding.filter(|_| route_open), available,
+        |kind| feedback.as_ref().is_some_and(|v| !is_pending(v.status(kind))))
+        && let Some(view) = feedback.as_mut()
+    {
+        match outcome {
+            Ok(Some(receipt)) => view.record(kind, ChangeOperation::Import, Ok(receipt)),
+            Err(error) => view.record(kind, ChangeOperation::Import, Err(error)),
+            Ok(None) => {
+                let id = Id::unique(("bp-game-change-art", app, kind));
+                if let Some(row) = cancel_focus(admitted, binding, id) {
+                    bp.focus.retire_drawer_pointer_for_repaint();
+                    bp.focus.take_press();
+                    bp.focus.current = Some(row);
+                    bp.preferred = Some(row);
+                }
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+    let mut layout = PreviewLayout::begin(ui.ctx(), admitted);
     let mut first = !sort_available && available;
     let row_height = if odin_body { card_detail_h } else { row_h };
     let row_step = row_height + if odin_body { card_gap } else { 0.0 };
+
+    // A real controller-tappable preview-only orientation row, scoped to
+    // the current visit, not a new artwork kind or persisted preference.
+    let orientation_row=Rect::from_min_size(pos2(left,y),vec2(width,row_height));
+    y += row_step;
+    let orientation_id=Id::unique(("m28z-art-preview-orientation",app));
+    let portrait=layout.is_some_and(|p|p.portrait);
+    let orientation_scope=admitted.map(|scope|Id::unique(("m28z-art-preview-orientation",scope,portrait)));
+    let current_ratio=if portrait {"2:3"} else {"16:9"};
+    let next_ratio=if portrait {"16:9"} else {"2:3"};
+    let orientation_changed=guarded_complete_property_row(ui,&mut bp.focus,orientation_id,
+        orientation_row,clip,orientation_scope,|ui,focus| {
+        if orientation_scope.is_none() {
+            paint_properties_action_face(ui,orientation_row,clip,t!("Preview"),Some(current_ratio),
+                next_ratio,false,false,false,odin_body,s);
+            false
+        } else if odin_body {
+            paint_properties_card_action(ui,focus,orientation_id,orientation_row,clip,t!("Preview"),
+                Some(current_ratio),Some(next_ratio),false,s)
+        } else {
+            primitives::sp_row_action(ui,focus,orientation_id,orientation_row,clip,t!("Preview"),
+                Some(current_ratio),Some(next_ratio),false,s).activated
+        }
+    });
+    if let Some(state)=layout.as_mut() {
+        if orientation_changed {
+            state.portrait=!state.portrait;
+            bp.focus.retire_drawer_pointer_for_repaint();
+            ui.ctx().request_repaint();
+        }
+        // The already painted ratio and images use this pass's old mode;
+        // the next paint uses the newly committed preview-only mode.
+        let key=PreviewLayout::key(ui.ctx());
+        ui.ctx().data_mut(|d|d.insert_temp(key,*state));
+    }
 
     for (kind, label) in [
         ("capsule", t!("Custom cover")),
         ("hero", t!("Custom background")),
         ("logo", t!("Custom logo")),
     ] {
-        let version = PreviewVersion::read(
-            app,
-            kind,
-            page_active,
-            binding.is_some(),
-            feedback.as_ref(),
-        );
+        let version = PreviewVersion::read(app, kind, admitted, feedback.as_ref());
         let receipt = version.receipt;
-        let pending = is_pending(receipt);
+        let pending = is_pending(receipt) || picker.kind() == Some(kind);
         let custom = &version.custom;
-        let preview =
-            Rect::from_min_size(pos2(left, y), vec2((width * 0.34).min(214.0 * s), 58.0 * s));
+        let envelope =
+            Rect::from_min_size(pos2(left, y), vec2((width * 0.34).min(214.0 * s), 90.0 * s));
+        let preview = orientation_bounds(envelope, portrait).unwrap_or(Rect::NOTHING);
         let visible = preview.intersect(clip).intersect(ui.clip_rect());
         let source = version.source();
         let resolved = resolve_preview(ui, preview, visible, source.as_deref());
@@ -302,14 +403,14 @@ pub(in crate::bigpicture) fn draw(
             && visible.contains(preview.max);
         let image = resolved.into_image();
         y += if odin_body {
-            58.0 * s + card_gap
+            90.0 * s + card_gap
         } else {
-            62.0 * s
+            94.0 * s
         };
 
         let change_id = Id::unique(("bp-game-change-art", app, kind));
         let reset_id = Id::unique(("bp-game-reset-art", app, kind));
-        let scope = binding.filter(|_| available && !pending).map(|binding| {
+        let scope = binding.filter(|_| available && !pending && picker.kind().is_none()).map(|binding| {
             Id::unique((
                 "w52-properties-art-activation",
                 binding,
@@ -324,6 +425,8 @@ pub(in crate::bigpicture) fn draw(
                 .is_some_and(|view| view.applied_matches_preview(kind, custom.as_deref()));
         let reason = if sort_blocks_art {
             None
+        } else if picker.kind() == Some(kind) {
+            Some(t!("Waiting for file selection"))
         } else {
             receipt_label(receipt, applied_to_current, preview_ready)
                 .or_else(|| (!available).then(|| t!("Unavailable")))
@@ -425,18 +528,11 @@ pub(in crate::bigpicture) fn draw(
         ) && custom_art(app, kind).as_deref() == custom.as_deref()
             && let Some(view) = feedback.as_mut()
         {
-            match choose_custom_art(ui.ctx(), app, kind) {
-                Ok(None) => {
-                    // Cancelled picker never queues a write or leaks a modal
-                    // release into another row.
-                    bp.focus.retire_drawer_pointer_for_repaint();
-                    bp.focus.take_press();
-                }
-                Ok(Some(receipt)) => view.record(kind, ChangeOperation::Import, Ok(receipt)),
-                Err(error) => {
-                    view.record(kind, ChangeOperation::Import, Err(error));
-                    ui.ctx().request_repaint();
-                }
+            if let Some(scope) = admitted
+                && let Err(error) = picker.start(ui.ctx(), f.app._rt.handle(), scope, kind, custom.clone())
+            {
+                view.record(kind, ChangeOperation::Import, Err(error));
+                ui.ctx().request_repaint();
             }
         }
 
@@ -444,7 +540,7 @@ pub(in crate::bigpicture) fn draw(
         // enable/disable Reset but must not move later art actions.
         let reset = Rect::from_min_size(pos2(left, y), vec2(width, row_height));
         y += row_step;
-        let reset_scope = scope.filter(|_| reset_enabled);
+        let reset_scope = scope.filter(|_| reset_enabled && picker.kind().is_none());
         if draw_row(
             ui,
             &mut bp.focus,
@@ -471,43 +567,25 @@ pub(in crate::bigpicture) fn draw(
         // can also publish a new custom source while the old/default texture
         // resolves. Only submit a texture once the same app/type still selects
         // it, even when the old URI remains registered or is a default URL.
-        let (image, paint_pending, loading) =
-            if let Some(uri) = source.as_deref().filter(|_| image.is_some()) {
-                let latest = PreviewVersion::read(
-                    app,
-                    kind,
-                    page_active,
-                    binding.is_some(),
-                    feedback.as_ref(),
-                );
-                let current = version.still_current(&latest, uri, is_registered_uri);
-                if !current {
-                    ui.ctx().request_repaint();
-                }
-                (
-                    image.filter(|_| current),
-                    is_pending(latest.receipt),
-                    !current && latest.active && latest.app != 0,
-                )
-            } else {
-                let latest = PreviewVersion::read(
-                    app,
-                    kind,
-                    page_active,
-                    binding.is_some(),
-                    feedback.as_ref(),
-                );
-                let source_changed = !version.same_source_slot(&latest);
-                if source_changed {
-                    ui.ctx().request_repaint();
-                }
-                (
-                    None,
-                    is_pending(latest.receipt),
-                    (source_changed || preview_loading) && latest.active && latest.app != 0,
-                )
-            };
-        let placeholder = preview_placeholder(paint_pending, loading);
+        let current_scope = super::binding(bp, owner, f.app.state.launch_epoch)
+            .filter(|scope| Some(*scope) == admitted && property_view_clear(bp, ui, app, has_inline_confirm)
+                && !bp.pin_modal_open() && !bp.is_lock_screen_active());
+        let latest = PreviewVersion::read(app, kind, current_scope, feedback.as_ref());
+        let bound = latest.has_current_binding();
+        let (image, loading) = if let Some(uri) = source.as_deref().filter(|_| image.is_some()) {
+            let current = version.still_current(&latest, uri, is_registered_uri);
+            if !current { ui.ctx().request_repaint(); }
+            (image.filter(|_| current), !current && bound)
+        } else {
+            let source_changed = !version.same_source_slot(&latest);
+            if source_changed { ui.ctx().request_repaint(); }
+            (None, (source_changed || preview_loading) && bound)
+        };
+        let placeholder = if !bound {
+            t!("Unavailable")
+        } else {
+            preview_placeholder(is_pending(latest.receipt), loading)
+        };
         draw_preview(ui, preview, visible, image, placeholder, odin_body, s);
     }
     if let Some(feedback) = feedback {
@@ -519,6 +597,59 @@ pub(in crate::bigpicture) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m28z_preview_orientation_is_visit_local_and_preserves_envelope_and_backend_kind() {
+        let scope=(11,2,410,4,5);
+        let mut first=PreviewLayout::observe(None,scope,10);
+        assert!(!first.portrait);
+        first.portrait=true;
+        assert!(PreviewLayout::observe(Some(first),scope,10).portrait);
+        assert!(PreviewLayout::observe(Some(first),scope,11).portrait);
+        assert!(!PreviewLayout::observe(Some(first),scope,12).portrait);
+        for different in [(12,2,410,4,5),(11,3,410,4,5),(11,2,411,4,5),
+            (11,2,410,6,5),(11,2,410,4,6)] {
+            assert!(!PreviewLayout::observe(Some(first),different,11).portrait);
+        }
+        for scale in [1.0,1.5] {
+            let envelope=Rect::from_min_size(pos2(7.0,30.0),vec2(214.0*scale,90.0*scale));
+            let wide=orientation_bounds(envelope,false).unwrap();
+            let tall=orientation_bounds(envelope,true).unwrap();
+            assert!((wide.width()/wide.height()-16.0/9.0).abs()<0.001);
+            assert!((tall.width()/tall.height()-2.0/3.0).abs()<0.001);
+            for frame in [wide,tall] {
+                assert!(envelope.expand(0.001).contains_rect(frame));
+                for metadata in [vec2(4096.0,1.0),vec2(1.0,4096.0),vec2(800.0,1200.0)] {
+                    let target=contain(frame,metadata).unwrap();
+                    assert!(frame.expand(0.001).contains_rect(target));
+                    assert!((target.center()-frame.center()).length()<0.001);
+                }
+            }
+        }
+        let row=Id::new("fixture/change/hero");
+        assert_eq!(cancel_focus(Some(scope),Some(scope),row),Some(row));
+        assert_eq!(cancel_focus(Some(scope),Some((11,2,411,4,5)),row),None);
+        assert_eq!(cancel_focus(Some(scope),Some((12,2,410,4,5)),row),None);
+        assert_eq!(cancel_focus(Some(scope),None,row),None);
+        assert_eq!(cancel_focus(None,None,row),None);
+    }
+
+    #[test]
+    fn m28z_preview_rejects_wrong_uri_and_old_owner_login_visit_even_if_registered() {
+        let scope=(11,2,410,4,5);
+        let selected=PreviewVersion{binding:Some(scope),app:410,kind:"capsule",
+            custom:Some("synthetic:portrait".into()),receipt:None};
+        assert!(selected.still_current(&selected,"synthetic:portrait",|_|true));
+        assert!(!selected.still_current(&selected,"synthetic:landscape",|_|true));
+        for binding in [None,Some((12,2,410,4,5)),Some((11,3,410,4,5)),Some((11,2,410,7,5)),
+            Some((11,2,410,4,6)),Some((11,2,411,4,5))] {
+            let latest=PreviewVersion{binding,app:410,kind:"capsule",
+                custom:Some("synthetic:portrait".into()),receipt:None};
+            assert!(!selected.still_current(&latest,"synthetic:portrait",|_|true));
+        }
+        let revoked=PreviewVersion{binding:None,app:410,kind:"capsule",custom:None,receipt:None};
+        assert!(revoked.source().is_none(), "covered/unknown owner cannot probe default or custom");
+    }
 
     #[test]
     fn extreme_artwork_keeps_the_entire_source_within_its_preview() {
@@ -568,11 +699,7 @@ mod tests {
         let app = 410;
         for kind in ["capsule", "hero", "logo"] {
             let version = |custom: Option<&str>, receipt| PreviewVersion {
-                app,
-                kind,
-                active: true,
-                custom: custom.map(str::to_owned),
-                receipt,
+                binding:Some((11,2,app,4,5)), app, kind, custom: custom.map(str::to_owned), receipt,
             };
             let default = version(None, None);
             let selected = version(Some("synthetic:first"), None);
@@ -754,33 +881,30 @@ mod tests {
     fn w52_m28g_game_switch_and_inactive_page_never_expose_stale_thumbnail() {
         for kind in ["capsule", "hero", "logo"] {
             let active_a = PreviewVersion {
+                binding: Some((11, 2, 510, 4, 5)),
                 app: 510,
                 kind,
-                active: true,
                 custom: Some("synthetic:a".into()),
                 receipt: None,
             };
             let inactive_a = PreviewVersion {
-                active: false,
-                ..PreviewVersion {
-                    app: 510,
-                    kind,
-                    active: true,
-                    custom: Some("synthetic:a".into()),
-                    receipt: None,
-                }
+                binding: None,
+                app: 510,
+                kind,
+                custom: Some("synthetic:a".into()),
+                receipt: None,
             };
             let zero_app = PreviewVersion {
+                binding: Some((11, 2, 0, 4, 5)),
                 app: 0,
                 kind,
-                active: true,
                 custom: None,
                 receipt: None,
             };
             let active_b = PreviewVersion {
+                binding: Some((11, 2, 511, 4, 5)),
                 app: 511,
                 kind,
-                active: true,
                 custom: None,
                 receipt: None,
             };

@@ -627,7 +627,7 @@ pub(crate) mod whats_new;
 mod cloud_browser;
 #[path = "library_props.rs"]
 mod props;
-pub(crate) use props::{capsule as game_art_capsule, choose_custom_art, clear_custom_art, custom_art, hero as game_art_hero, logo as game_art_logo};
+pub(crate) use props::{capsule as game_art_capsule, ArtworkPicker, clear_custom_art, custom_art, hero as game_art_hero, logo as game_art_logo};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[path = "library_archive.rs"]
 pub(crate) mod archive;
