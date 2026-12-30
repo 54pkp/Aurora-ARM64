@@ -980,6 +980,35 @@ impl StopReview {
         scope == Some(self.scope) && self.presented.is_some_and(|shown| frame > shown)
     }
 
+    // Scheduling is not admission. Park a clipped, stale, or held review
+    // until an actual paint/input event can make progress. A visible review
+    // needs its existing dwell deadline and at most one successor paint per
+    // real review/release edge. Keep the scope and neutral gates in observe.
+    #[allow(clippy::too_many_arguments)]
+    fn next_presentation_wake(
+        &self, scope: Option<StopScope>, frame: u64, now: f64,
+        painted: bool, ready: bool, neutral: bool, follow_up: bool,
+    ) -> Option<std::time::Duration> {
+        use std::time::Duration;
+        if !painted || scope != Some(self.scope) || self.fresh(scope, frame)
+            || !now.is_finite() || !self.opened.is_finite() || now < self.opened
+        {
+            return None;
+        }
+        if self.presented == Some(frame) || follow_up {
+            return Some(Duration::ZERO);
+        }
+        if !ready || !neutral { return None; }
+        let remaining = self.opened + 0.5 - now;
+        if remaining > 0.0 {
+            Some(Duration::from_secs_f64(remaining.min(0.5)))
+        } else if frame <= self.opened_frame {
+            Some(Duration::ZERO)
+        } else {
+            None // observe either just recorded this paint or there is no new evidence.
+        }
+    }
+
     fn observe(&mut self, scope: Option<StopScope>, frame: u64, now: f64, full: bool, neutral: bool) {
         if scope != Some(self.scope) || !full {
             self.presented = None;
@@ -4070,7 +4099,9 @@ pub(super) fn show_with_picture_scale(
         }
     }
     let was_power_review=matches!(menu.view,View::ConfirmSystem(_));
+    let had_review_snapshot = menu.reviewed.is_some();
     let mut ready=!retired&&menu.review(&review_state,bp.in_game());
+    let review_snapshot_started = !had_review_snapshot && menu.reviewed.is_some();
     if was_power_review && !matches!(menu.view,View::ConfirmSystem(_)){
         menu.retire_power_review();ready=false;
     }
@@ -4222,6 +4253,7 @@ pub(super) fn show_with_picture_scale(
                 active,
                 download,
                 ready,
+                review_snapshot_started,
                 &power,
                 desktop_target.is_some(),
             )
@@ -6148,6 +6180,7 @@ fn show_steam_modal(
     active: bool,
     download: Option<AppId>,
     ready: bool,
+    review_snapshot_started: bool,
     power: &PowerStatus,
     managed: bool,
 ) -> Option<MenuAction> {
@@ -6511,10 +6544,22 @@ fn show_steam_modal(
                     review.observe(live, frame, now, stop_presentation_complete && active && ready
                         && e >= 0.999 && now >= review.opened + 0.5, neutral);
                     reviewed_ready &= review.source_neutral(bp) && review.fresh(live, frame);
+                    if !reviewed_ready {
+                        let released = ui.input(|i| i.pointer.any_released()
+                            || i.key_released(egui::Key::Enter) || i.key_released(egui::Key::Space));
+                        let painted = stop_presentation_complete && active && e >= 0.999
+                            && ui.is_visible() && !ui.ctx().will_discard();
+                        if let Some(delay) = review.next_presentation_wake(
+                            live, frame, now, painted, ready, neutral,
+                            review_snapshot_started || (ready && (released || dir.is_some() || press)),
+                        ) {
+                            if delay.is_zero() { ui.ctx().request_repaint(); }
+                            else { ui.ctx().request_repaint_after(delay); }
+                        }
+                    }
                 } else {
                     reviewed_ready = false;
                 }
-                if !reviewed_ready { ui.ctx().request_repaint(); }
             }
             let action = if read_only_stop {
                 // This branch has no affirmative intent even if a stale
@@ -7578,6 +7623,63 @@ mod power_tests {
             route, from_detail: false, force_quit: None,
             opened: 0.0, opened_frame: 0, presented: Some(1),
         });
+    }
+
+    #[test]
+    fn m29d_stop_review_clock_parks_while_covered_or_held_then_paints_once() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "exit-fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.launch_epoch = 9;
+        state.playing = Some(42);
+        state.playing_revision = 1;
+        let mut menu = Menu::new(0.0);
+        menu.set_view(View::ConfirmStop(42));
+        seed_stop_route(&mut menu, &state);
+        let review = menu.stop_review.as_mut().unwrap();
+        review.presented = None;
+        let source = Some(review.scope);
+
+        // Two seconds of synthetic 120 Hz host wakes must not be turned
+        // into owner-scheduled repaint requests or a complete review.
+        for frame in 1..=240 {
+            let at = f64::from(frame as u32) / 120.0;
+            review.observe(source, frame, at, false, true);
+            assert_eq!(review.next_presentation_wake(source, frame, at,
+                false, true, true, false), None);
+            review.observe(source, frame, at, at >= 0.5, false);
+            assert_eq!(review.next_presentation_wake(source, frame, at,
+                true, true, false, false), None);
+        }
+        assert!(review.presented.is_none());
+        assert_eq!(review.next_presentation_wake(None, 241, 2.01,
+            true, true, true, true), None);
+        assert_eq!(review.next_presentation_wake(source, 241, 2.01,
+            true, true, false, true), Some(Duration::ZERO));
+        review.observe(source, 242, 2.02, true, true);
+        assert!(!review.fresh(source, 242));
+        assert_eq!(review.next_presentation_wake(source, 242, 2.02,
+            true, true, true, false), Some(Duration::ZERO));
+        assert!(review.fresh(source, 243));
+        assert_eq!(review.next_presentation_wake(source, 243, 2.03,
+            true, true, true, false), None);
+
+        // A visible unopened review can arm one exact dwell timer without
+        // granting a presentation until the deadline really passes.
+        review.presented = None;
+        review.opened = 4.0;
+        review.opened_frame = 300;
+        assert_eq!(review.next_presentation_wake(source, 300, 4.0,
+            true, false, true, true), Some(Duration::ZERO));
+        assert_eq!(review.next_presentation_wake(source, 301, 4.25,
+            true, true, true, false), Some(Duration::from_millis(250)));
+        review.observe(source, 302, 4.5, true, true);
+        assert!(!review.fresh(source, 302));
+        assert_eq!(review.next_presentation_wake(source, 302, 4.5,
+            true, true, true, false), Some(Duration::ZERO));
+        assert_eq!(review.next_presentation_wake(source, 303, 4.51,
+            true, true, true, false), None);
     }
 
     #[test]

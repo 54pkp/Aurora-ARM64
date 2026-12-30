@@ -250,6 +250,31 @@ fn rect_is_finite(rect: Rect) -> bool {
         && rect.max.y.is_finite()
 }
 
+/// A wake belongs to focus motion only if its remaining ink can reach the
+/// painter's actual clip. The bounded focus glide interpolates between the
+/// current rectangle and the current target without overshoot. Include both
+/// ends (not just this sample) so a glide entering the clip will still paint.
+/// The caller supplies the outer stroke/feather extent of its real painter.
+pub(super) fn focus_motion_may_reach_clip(
+    current: Rect, target: Option<Rect>, clip: Rect, outset: f32,
+) -> bool {
+    if [clip.min.x, clip.min.y, clip.max.x, clip.max.y].iter().any(|x| x.is_nan()) {
+        return true;
+    }
+    if !clip.is_positive() {
+        return false;
+    }
+    if !rect_is_finite(current)
+        || target.is_some_and(|r| !rect_is_finite(r))
+        || !outset.is_finite()
+        || outset < 0.0
+    {
+        return true;
+    }
+    let swept = target.map_or(current, |target| current.union(target)).expand(outset);
+    !rect_is_finite(swept) || swept.intersects(clip)
+}
+
 #[inline]
 fn rect_approx_eq(a: Rect, b: Rect, eps: f32) -> bool {
     (a.min.x - b.min.x).abs() <= eps
@@ -731,6 +756,18 @@ impl SteamFocusRingAnim {
 mod tests {
     use super::*;
     use egui::vec2;
+
+    #[test]
+    fn m29d_focus_motion_clip_keeps_crossing_and_outside_stroke() {
+        let box_at = |x: f32| Rect::from_min_size(pos2(x, 0.0), vec2(12.0, 12.0));
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(50.0, 50.0));
+        assert!(!focus_motion_may_reach_clip(box_at(95.0), Some(box_at(125.0)), clip, 8.0));
+        assert!(focus_motion_may_reach_clip(box_at(-50.0), Some(box_at(95.0)), clip, 8.0));
+        assert!(focus_motion_may_reach_clip(box_at(55.0), None, clip, 8.0));
+        assert!(!focus_motion_may_reach_clip(box_at(60.0), None, clip, 8.0));
+        assert!(!focus_motion_may_reach_clip(box_at(20.0), None, Rect::NOTHING, 8.0));
+        assert!(focus_motion_may_reach_clip(box_at(60.0), None, clip, f32::NAN));
+    }
 
     #[test]
     fn preset_durations_match_steamos_spec() {

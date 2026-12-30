@@ -968,9 +968,6 @@ impl Focus {
             }
             let (stable_dt, unstable_dt) = ui.input(|i| (i.stable_dt, i.unstable_dt));
             let advanced = self.ring_spring.advance_frame(stable_dt, unstable_dt, false).unwrap_or(target_rect);
-            if self.ring_spring.is_animating() {
-                ui.ctx().request_repaint();
-            }
             advanced
         };
         let radius = if r_override > 0.0 { r_override } else { radius };
@@ -979,7 +976,27 @@ impl Focus {
             (None, Place::Page) => ui.painter().with_clip_rect(page_clip),
             (None, Place::Bar) => ui.painter().clone(),
         };
-        if super::paint::is_steam_skin_ctx(ui.ctx()) {
+        let steam = super::paint::is_steam_skin_ctx(ui.ctx());
+        // Bound the outer stroke and the local tessellation fringe, not just
+        // the row bounds. Never infer cover from alpha, input focus, or
+        // another layer's presence: a translucent layer can leave ink visible.
+        let stroke_extent = if steam {
+            (24.0 + super::steam_skin::SpMetrics::FOCUS_RING_OFFSET)
+                * super::steam_ui::primitives::sanitize_scale(s)
+        } else {
+            20.0 * s.abs()
+        };
+        let ppp = ui.ctx().pixels_per_point();
+        let can_wake = ui.is_visible() && super::ui_motion::focus_motion_may_reach_clip(
+            rect,
+            self.ring_spring.target(),
+            p.clip_rect(),
+            stroke_extent + if ppp.is_finite() && ppp > 0.0 { 3.0 / ppp } else { f32::NAN },
+        );
+        if can_wake && self.ring_spring.is_animating() {
+            ui.ctx().request_repaint();
+        }
+        if steam {
             if reduced_motion {
                 self.bump = None;
             }
@@ -995,10 +1012,12 @@ impl Focus {
                 ui.input(|i| i.unstable_dt)
             };
             let sample = self.steam_ring_anim.advance(dt, reduced_motion);
-            match self.steam_ring_anim.next_repaint_delay() {
-                Some(delay) if delay.is_zero() => ui.ctx().request_repaint(),
-                Some(delay) => ui.ctx().request_repaint_after(delay),
-                None => {}
+            if can_wake {
+                match self.steam_ring_anim.next_repaint_delay() {
+                    Some(delay) if delay.is_zero() => ui.ctx().request_repaint(),
+                    Some(delay) => ui.ctx().request_repaint_after(delay),
+                    None => {}
+                }
             }
             super::paint::steam_focus_ring_animated(&p, rect, radius, s, sample);
             return;
@@ -1014,7 +1033,7 @@ impl Focus {
             if now - self.changed_at < 0.22 {
                 let e = ((now - self.changed_at) / 0.22) as f32;
                 pulse = pulse.max(0.25 + 0.55 * (e * std::f32::consts::PI).sin());
-                ui.ctx().request_repaint();
+                if can_wake { ui.ctx().request_repaint(); }
             }
             if let Some(at) = self.bump {
                 let elapsed = ((now - at) / 0.25) as f32;
@@ -1022,7 +1041,7 @@ impl Focus {
                     self.bump = None;
                 } else {
                     pulse = pulse.max((elapsed * std::f32::consts::PI).sin());
-                    ui.ctx().request_repaint();
+                    if can_wake { ui.ctx().request_repaint(); }
                 }
             }
         } else {
@@ -3495,6 +3514,44 @@ mod tests {
                 .all(|v| v.repaint_delay > std::time::Duration::ZERO),
             "reduced motion must not schedule immediate idle repaint tails"
         );
+    }
+
+    #[test]
+    fn m29d_focus_ring_actual_wakes_stop_when_entirely_clipped() {
+        use std::time::Duration;
+        let ctx = ring_fixture_context(Some(ActiveSkin::SteamGameMode));
+        super::super::paint::set_reduced_motion_ctx(&ctx, false);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 450.0));
+        let cover_clip = Rect::from_min_max(screen.min, egui::pos2(75.0, screen.max.y));
+        let a = Id::unique("m29d-focus-a");
+        let b = Id::unique("m29d-focus-b");
+        let ra = Rect::from_min_size(egui::pos2(300.0, 80.0), egui::vec2(130.0, 45.0));
+        let rb = ra.translate(egui::vec2(0.0, 100.0));
+        let mut focus = Focus { current: Some(a), ..Default::default() };
+        let mut frame = |tick: u64, clip, next| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(1.0 + tick as f64 / 120.0),
+                predicted_dt: 1.0 / 120.0, ..Default::default()
+            }, |ui| {
+                focus.begin(ui, next, false);
+                focus.item(ui, a, ra, screen, Place::Page);
+                focus.item(ui, b, rb, screen, Place::Page);
+                focus.paint_ring(ui, &Theme::default(), 1.42, 4.0, clip);
+            });
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        // Consume egui's independent startup repaint before counting the ring's.
+        for tick in 0..4 { frame(tick, cover_clip, None); }
+        for tick in 4..124 {
+            let next = (tick == 4).then_some(Dir::Down);
+            assert!(frame(tick, cover_clip, next) > Duration::from_millis(40),
+                "off-clip focus must not keep waking at tick {tick}");
+        }
+        assert_eq!(frame(124, screen, Some(Dir::Up)), Duration::ZERO,
+            "visible focus still requests an immediate animation sample");
+        for tick in 125..462 { frame(tick, screen, None); }
+        assert!(frame(462, screen, None) > Duration::from_millis(40));
     }
 
     #[test]
