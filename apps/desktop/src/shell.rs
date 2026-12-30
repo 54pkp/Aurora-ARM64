@@ -2604,6 +2604,23 @@ fn controller_view_tabs_notice_key(viewport:egui::ViewportId)->egui::Id {
     egui::Id::unique(("w52-protected-controller-view-tabs",viewport))
 }
 
+/// One desktop source label and its two independent hit targets. Keep the
+/// gaps free and do not infer a footprint from tab selection or focus.
+#[derive(Clone, Copy, Debug, Hash)]
+pub(crate) enum ControllerViewEmpty {
+    Status,
+    Back,
+    Browse,
+}
+
+impl ControllerViewEmpty {
+    const ALL: [Self; 3] = [Self::Status, Self::Back, Self::Browse];
+
+    fn key(self, viewport: egui::ViewportId) -> egui::Id {
+        egui::Id::unique(("w52-protected-controller-view-empty", viewport, self))
+    }
+}
+
 /// The actual help button, either painted shoulder hint, Browse arrow and
 /// overview device gear are independent. Their intervening gaps are free.
 #[derive(Clone, Copy, Debug, Hash)]
@@ -2638,6 +2655,7 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
         let qam = qam_panel_key(input.viewport_id);
         let controller = controller_notice_key(input.viewport_id);
         let controller_view_tabs=controller_view_tabs_notice_key(input.viewport_id);
+        let controller_view_empty = ControllerViewEmpty::ALL.map(|control| control.key(input.viewport_id));
         let controller_top = ControllerNoticeTop::ALL.map(|control| controller_top_notice_key(input.viewport_id, control));
         let storage = storage_capacity_key(input.viewport_id);
         let header = notice_header_key(input.viewport_id);
@@ -2646,6 +2664,7 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
             data.remove::<ToastPaintFootprint>(qam);
             data.remove::<ToastPaintFootprint>(controller);
             data.remove::<ToastPaintFootprint>(controller_view_tabs);
+            for key in controller_view_empty { data.remove::<ToastPaintFootprint>(key); }
             for key in controller_top { data.remove::<ToastPaintFootprint>(key); }
             data.remove::<ToastStorageCapacity>(storage);
             data.remove::<ToastPaintFootprint>(header);
@@ -2761,6 +2780,16 @@ pub(crate) fn protect_visible_controller_view_tabs(ctx:&egui::Context,clipped:Re
 
 pub(crate) fn painted_controller_view_tabs(ctx:&egui::Context)->Option<Rect> {
     current_toast_paint_rect(ctx,controller_view_tabs_notice_key(ctx.viewport_id()))
+}
+
+pub(crate) fn protect_visible_controller_view_empty(
+    ctx: &egui::Context, control: ControllerViewEmpty, clipped: Rect,
+) {
+    reserve_toast_paint_rect(ctx, control.key(ctx.viewport_id()), clipped);
+}
+
+pub(crate) fn painted_controller_view_empty(ctx: &egui::Context) -> [Option<Rect>; 3] {
+    ControllerViewEmpty::ALL.map(|control| current_toast_paint_rect(ctx, control.key(ctx.viewport_id())))
 }
 
 pub(crate) fn protect_visible_controller_top(ctx: &egui::Context, control: ControllerNoticeTop, clipped: Rect) {
@@ -3031,6 +3060,7 @@ fn render_toasts(
     let qam = steam_skin.then(|| painted_qam_panel_rect(ctx)).flatten();
     let controller = steam_skin.then(|| painted_controller_notice_row(ctx)).flatten();
     let controller_view_tabs=steam_skin.then(||painted_controller_view_tabs(ctx)).flatten();
+    let controller_view_empty = if steam_skin { painted_controller_view_empty(ctx) } else { [None; 3] };
     let controller_top = if steam_skin { painted_controller_notice_top(ctx) } else { [None; 5] };
     let clock = steam_skin.then(|| painted_clock_toggle(ctx)).flatten();
     let storage = if steam_skin { painted_storage_capacity_rects(ctx) } else { Vec::new() };
@@ -3042,7 +3072,8 @@ fn render_toasts(
         // Both actual tab hit slots already belong to the same union. A
         // redundant focused-tab edge would otherwise split the solver's
         // search widths differently when LB/RB changes selection.
-        .filter(|r| !controller_view_tabs.is_some_and(|tabs|tabs.contains_rect(*r)));
+        .filter(|r| !controller_view_tabs.is_some_and(|tabs|tabs.contains_rect(*r))
+            && !controller_view_empty.iter().flatten().any(|control| control.contains_rect(*r)));
     let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some();
     // egui Area first rounds its fixed origin to UI coordinates, then to
     // physical pixels and UI coordinates again. Reserve that displacement
@@ -3066,6 +3097,15 @@ fn render_toasts(
                 preferred_stack(&v, n), hud, v.card_gap, anchor.y()).map(|slot| (n, slot))
         }))
     } else { None };
+    // For the desktop empty state, decide from the full entry sweep,
+    // not this animation tick: an overlapping notice should not switch
+    // between left/right slots as it slides or as either action gains focus.
+    let desktop_collision = controller_view_empty.iter().any(Option::is_some) && {
+        let placed = hud_fit.map(|(_, slot)| slot).unwrap_or_else(|| preferred_stack(&v, 4));
+        let dx = crate::bigpicture::steam_skin_overlay::SteamToastPose::entry_dx(anchor,reduced);
+        let sweep = placed.union(placed.translate(vec2(dx, 0.0))).expand(v.card_gap);
+        controller_view_empty.iter().flatten().any(|rect| sweep.intersects(*rect))
+    };
     let motion = (!base_scoped && (controller.is_some() || controller_top.iter().any(Option::is_some)
         || controller_view_tabs.is_some() || clock.is_some() || !storage.is_empty()
         || form_first.is_some() || !switches.is_empty() || focused.is_some())).then(|| {
@@ -3078,18 +3118,20 @@ fn render_toasts(
         .chain(controller_top.iter().copied().flatten()).chain(controller_view_tabs).chain(clock)
         .chain(form_first).chain(focused).chain(switches.iter().copied()).any(|row| motion.intersects(row)));
     let storage_collision = motion.is_some_and(|motion| storage.iter().any(|rect| motion.intersects(*rect)));
-    let scoped_slot = base_scoped || row_collision || storage_collision;
+    let scoped_slot = base_scoped || row_collision || storage_collision || desktop_collision;
     let mut count = if scoped_slot { 1 } else { 4 };
     // Solve the animated position once for all visible paint constraints.
     let scoped_motion = scoped_slot && steam_skin;
     let scoped_pose = scoped_motion.then(|| toasts.last()).flatten().and_then(notice_pose);
-    let offset = vec2(scoped_pose.as_ref().map_or(0.0, |pose| pose.dx), 0.0);
+    let offset = vec2(if desktop_collision { 0.0 }
+        else { scoped_pose.as_ref().map_or(0.0, |pose| pose.dx) }, 0.0);
     let mut moved = None;
     if scoped_slot {
         let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
         let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(keyboard)
             .chain(qam).chain(controller).chain(controller_top.iter().copied().flatten())
-            .chain(controller_view_tabs).chain(clock).chain(form_first)
+            .chain(controller_view_tabs).chain(controller_view_empty.iter().copied().flatten())
+            .chain(clock).chain(form_first)
             .chain(switches.iter().copied()).chain(storage.iter().copied()).collect();
         let slot_viewport = match qam {
             Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap),
@@ -3107,7 +3149,8 @@ fn render_toasts(
             // card, including a genuinely remeasured narrower version.
             let mut fallback = moved.is_none().then(|| fit(&v, None).map(|slot| (v, slot))).flatten();
             if moved.is_none() && (!storage.is_empty() || protected
-                || controller_top.iter().any(Option::is_some)||controller_view_tabs.is_some()) {
+                || controller_top.iter().any(Option::is_some)||controller_view_tabs.is_some()
+                || controller_view_empty.iter().any(Option::is_some)) {
                 // Preserve the complete label/body and font sizes: try a
                 // bounded set of narrower cards, re-measuring at each width.
                 let padding = f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
