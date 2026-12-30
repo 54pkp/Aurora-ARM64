@@ -845,6 +845,8 @@ fn monitor(
             Ok(Some(ok)) => {
                 // try_wait reaps the leader. Check for a lingering helper too;
                 // never send a signal to a numeric PID after it was reaped.
+                // Retire the compiling/Skip UI while group exit is checked.
+                event(CompileEvent::Reaping);
                 if let Err(e) = w.reap() {
                     return Ok(Observed::Terminal(CompileEnd::ReapFailed(e.to_string())));
                 }
@@ -1201,7 +1203,23 @@ mod tests {
                 assert_eq!(events, [CompileEvent::SkipRequested, CompileEvent::Reaping]);
             } else {
                 assert!(matches!(result, Observed::Terminal(CompileEnd::Degraded)));
-                assert!(events.is_empty());
+                assert_eq!(events, [CompileEvent::Reaping]);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_m28o_shader_leader_exit_retires_compiling_before_group_receipt() {
+        for (ok_exit, fail_wait) in [(true, false), (false, false), (true, true)] {
+            let mut worker = MockWorker { ok_exit, fail_wait, ..Default::default() };
+            let mut events = Vec::new();
+            let observed = monitor(&mut worker, || false, &mut |e| events.push(e)).unwrap();
+            assert_eq!(events, [CompileEvent::Reaping]);
+            assert_eq!((worker.killed, worker.waits), (0, 1));
+            match (ok_exit, fail_wait) {
+                (_, true) => assert!(matches!(observed, Observed::Terminal(CompileEnd::ReapFailed(_)))),
+                (true, false) => assert!(matches!(observed, Observed::Success)),
+                (false, false) => assert!(matches!(observed, Observed::Terminal(CompileEnd::Degraded))),
             }
         }
     }

@@ -30,6 +30,10 @@ struct GroupSubscriptions {
     // Authenticated membership identity is distinct from a reused room ID.
     members: BTreeMap<GroupChatId, MemberEpoch>,
     revision: u64,
+    // Supersede invitation reads only for the affected group or a disconnect.
+    invite_generation: u64,
+    invite_barriers: BTreeMap<GroupChatId, u64>,
+    invite_disconnect: u64,
     retired: bool,
     group_friends: Option<BTreeSet<SteamId>>,
     // One active group call per authenticated actor. The callback may only
@@ -228,6 +232,30 @@ impl ActiveGroups {
     }
     fn group_live(&self) -> bool { !self.state.lock().unwrap().retired }
     fn current_generation(&self) -> u64 { self.state.lock().unwrap().revision }
+    fn invite_generation(&self) -> u64 { self.state.lock().unwrap().invite_generation }
+    fn invite_current(&self, group: GroupChatId, since: u64) -> bool {
+        self.state.lock().unwrap().invite_current(group, since)
+    }
+    fn mark_invite_write(&self, group: GroupChatId, since: u64, revision: u64, invitees: &[SteamId],
+        control: &crate::GroupControl) -> bool {
+        let s = self.state.lock().unwrap();
+        s.invite_current(group, since) && s.revision == revision
+            && (invitees.is_empty() || s.group_friends.as_ref().is_some_and(|f| invitees.iter().all(|id| f.contains(id))))
+            && control.mark_write()
+    }
+    fn invalidate_invites(&self, group: GroupChatId) {
+        let mut s = self.state.lock().unwrap();
+        s.revision += 1;
+        s.record_invite_change(group);
+    }
+    // Enqueue while holding the same lock that retires membership. Otherwise
+    // a check followed by a later sink call can resurrect a removed group.
+    fn publish_invite(&self, group: GroupChatId, since: u64, publish: impl FnOnce()) -> bool {
+        let s = self.state.lock().unwrap();
+        if !s.invite_current(group, since) { return false; }
+        publish();
+        true
+    }
     fn group_write_allowed(&self, revision: Option<u64>, invitees: &[SteamId], control: &crate::GroupControl) -> bool {
         let s = self.state.lock().unwrap();
         !s.retired && revision.is_none_or(|r| r == s.revision)
@@ -259,6 +287,7 @@ impl ActiveGroups {
     fn header_updated(&self, group: &ChatGroup) {
         let mut s = self.state.lock().unwrap();
         s.revision += 1;
+        s.record_invite_change(group.id);
         if let Some(h) = s.history.get_mut(&group.id) {
             let mut identity = h.member.clone();
             identity.header(group);
@@ -288,8 +317,11 @@ impl ActiveGroups {
                     identity.rank = mine.rank;
                     identity.roles = mine.role_ids.iter().copied().collect();
                 }
+                let changed = identity != h.member
+                    || h.rooms.keys().copied().collect::<BTreeSet<_>>() != unique_text_rooms(&group.rooms);
                 h.policy_changed(identity);
                 h.replace(&group.rooms);
+                if changed { s.record_invite_change(group.id); }
             }
             sink(Event::ChatGroupUpdated(group));
         }
@@ -350,6 +382,7 @@ impl ActiveGroups {
         state.history.clear();
         state.history_barrier.clear();
         state.members.clear();
+        state.invite_barriers.clear();
         state.voice_rooms.clear();
         state.group_friends = None;
         state.changed(&self.changed);
@@ -381,6 +414,7 @@ impl ActiveGroups {
         let mut state = self.state.lock().unwrap();
         // Invalidate in-flight membership reads even if the group is new.
         state.revision += 1;
+        state.record_invite_change(group);
         let revision = state.revision;
         if let Some(h) = state.history.get_mut(&group) { h.replace(rooms); }
         if let Some(existing) = state.voice_rooms.get_mut(&group) {
@@ -392,6 +426,7 @@ impl ActiveGroups {
     fn remove_voice_room(&self, group: GroupChatId, room: ChatRoomId) {
         let mut state = self.state.lock().unwrap();
         state.revision += 1;
+        state.record_invite_change(group);
         if let Some(h) = state.history.get_mut(&group) { h.rooms.remove(&room); }
         if let Some(existing) = state.voice_rooms.get_mut(&group)
             && existing.remove(&room).is_some()
@@ -403,10 +438,26 @@ impl ActiveGroups {
     fn clear_voice_rooms(&self) {
         let mut state = self.state.lock().unwrap();
         state.revision += 1;
+        state.invite_generation += 1;
+        state.invite_disconnect = state.invite_generation;
+        state.invite_barriers.clear();
         state.history.clear();
         state.voice_rooms.clear();
         state.members.clear();
         state.changed(&self.changed);
+    }
+}
+
+impl GroupSubscriptions {
+    fn record_invite_change(&mut self, group: GroupChatId) {
+        if group != 0 {
+            self.invite_generation += 1;
+            self.invite_barriers.insert(group, self.invite_generation);
+        }
+    }
+    fn invite_current(&self, group: GroupChatId, since: u64) -> bool {
+        !self.retired && group != 0 && since >= self.invite_disconnect
+            && self.invite_barriers.get(&group).is_none_or(|&changed| since >= changed)
     }
 }
 
@@ -461,7 +512,12 @@ fn install_roster(active: &ActiveGroups, revision: u64, groups: &[ChatGroup], hi
         }
         if history_ids.contains(&group.id) && !guard.history_barrier.contains_key(&group.id) && group.time_joined != 0 {
             let identity = HistoryIdentity::new(group);
-            let mut entry = histories.remove(&group.id).unwrap_or_else(|| TextHistoryRooms {
+            let previous = histories.remove(&group.id);
+            if previous.as_ref().is_some_and(|h| h.member != identity
+                || h.rooms.keys().copied().collect::<BTreeSet<_>>() != unique_text_rooms(&group.rooms)) {
+                guard.record_invite_change(group.id);
+            }
+            let mut entry = previous.unwrap_or_else(|| TextHistoryRooms {
                 member: identity.clone(), rooms: BTreeMap::new(), detail_order: 0 });
             entry.policy_changed(identity);
             entry.replace(&group.rooms);
@@ -472,13 +528,25 @@ fn install_roster(active: &ActiveGroups, revision: u64, groups: &[ChatGroup], hi
         guard.voice_rooms.insert(group.id, voice_room_leases(&group.rooms, previous, revision));
         guard.members.insert(group.id, key);
     }
+    for (&gid, old) in &members {
+        if old.joined != 0 && (guard.members.get(&gid) != Some(old) || histories.contains_key(&gid)) {
+            guard.record_invite_change(gid);
+        }
+    }
     guard.changed(&active.changed);
     true
 }
 
 fn remove_active(active: &ActiveGroups, id: GroupChatId) {
+    forget_active(active, id, true);
+}
+
+fn forget_active(active: &ActiveGroups, id: GroupChatId, invalidate_invites: bool) {
     let mut guard = active.state.lock().unwrap();
     guard.revision += 1;
+    if invalidate_invites || guard.members.get(&id).is_some_and(|member| member.joined != 0) {
+        guard.record_invite_change(id);
+    }
     guard.interested.remove(&id);
     guard.history.remove(&id);
     guard.voice_rooms.remove(&id);
@@ -1190,6 +1258,7 @@ pub fn join_group(conn: Connection, me: SteamId, active: ActiveGroups, group_id:
             },
             _ => { sink(Event::Error("Invalid group invitation".into())); return; }
         };
+        let since = active.invite_generation();
         let info = match read_invite(&conn, me, &invite).await {
             Ok(info) if invite_matches(&invite, &info, group_id, chat_id)
                 && !info.banned && invite_time_valid(info.expires, info.kick_expires, unix_now()) => info,
@@ -1201,7 +1270,7 @@ pub fn join_group(conn: Connection, me: SteamId, active: ActiveGroups, group_id:
         // queue a write for a retired one or join an already known member.
         let existing = {
             let guard = active.state.lock().unwrap();
-            if guard.retired { return; }
+            if !guard.invite_current(gid, since) || !group_transport_current(&conn, me) { return; }
             info.already_member || guard.members.contains_key(&gid)
         };
         if existing {
@@ -1218,13 +1287,14 @@ pub fn join_group(conn: Connection, me: SteamId, active: ActiveGroups, group_id:
         };
         // The invite's authoritative read may have taken long enough for an
         // expiry or session retirement. Check again at the write boundary.
-        if active.state.lock().unwrap().retired || !invite_time_valid(info.expires, info.kick_expires, unix_now()) {
+        if !active.invite_current(gid, since) || !group_transport_current(&conn, me)
+            || !invite_time_valid(info.expires, info.kick_expires, unix_now()) {
             sink(Event::Error("Group invitation expired or session changed".into()));
             return;
         }
         match conn.call::<_, CChatRoomJoinChatRoomGroupResponse>("ChatRoom.JoinChatRoomGroup#1", &req).await {
             Ok(r) => {
-                if active.state.lock().unwrap().retired { return; }
+                if !active.invite_current(gid, since) || !group_transport_current(&conn, me) { return; }
                 // RPC success without a matching membership receipt is not
                 // evidence of a joined group or a correct text channel.
                 let valid = r.state.as_ref().is_some_and(|s| s.header_state.as_ref().is_some_and(|h|
@@ -1241,8 +1311,10 @@ pub fn join_group(conn: Connection, me: SteamId, active: ActiveGroups, group_id:
                 let mut g = ChatGroup { id: gid, ..Default::default() };
                 if let Some(st) = &r.state { apply_group_state(&mut g, st, r.user_chat_state.as_ref(), me); }
                 let ids: Vec<SteamId> = g.members.iter().map(|m| m.steam_id).collect();
-                sink(Event::ChatGroupUpdated(g));
-                sink(Event::GroupJoined(gid));
+                if !active.publish_invite(gid, since, || {
+                    sink(Event::ChatGroupUpdated(g));
+                    sink(Event::GroupJoined(gid));
+                }) { return; }
                 request_personas(&conn, me, ids);
                 load_my_groups(conn, me, active, sink);
             }
@@ -1369,7 +1441,7 @@ impl MutationKey {
 }
 struct GroupPreview {
     ticket: crate::GroupRequestTicket, invite: GroupInviteRef, info: GroupInviteInfo,
-    control: crate::GroupControl, until: std::time::Instant,
+    control: crate::GroupControl, until: std::time::Instant, since: u64,
 }
 impl GroupPreview {
     fn matches(&self, ticket: crate::GroupRequestTicket, invite: &GroupInviteRef, gid: GroupChatId, cid: ChatRoomId) -> bool {
@@ -1417,7 +1489,9 @@ impl GroupWindow {
         }
         let preview = if let A::Join { resolve_nonce, invite, group_id, chat_id } = &request.action {
             let mut p = self.previews.lock().unwrap();
-            if !p.get(resolve_nonce).is_some_and(|old| old.matches(ticket, invite, *group_id, *chat_id)) {
+            if !p.get(resolve_nonce).is_some_and(|old|
+                old.matches(ticket, invite, *group_id, *chat_id)
+                    && active.invite_current(*group_id, old.since)) {
                 c.reject("Invitation review expired or changed."); return;
             }
             p.remove(resolve_nonce)
@@ -1434,14 +1508,17 @@ impl GroupWindow {
                 if !authority() { return R::Rejected("Group session changed."); }
                 match &request.action {
                     A::Resolve { invite } => {
+                        let since = active.invite_generation();
                         let Ok(info) = read_invite(&conn, me, invite).await else { return R::Rejected("Group invitation unavailable."); };
                         if !authority() { return R::Rejected("Group session changed."); }
                         let mut map = previews.lock().unwrap();
-                        if !authority() { return R::Rejected("Group session changed."); }
+                        if !authority() || !active.invite_current(info.group_id, since) {
+                            return R::Rejected("Group invitation unavailable.");
+                        }
                         map.retain(|_, p| std::time::Instant::now() < p.until && (p.control.running() || p.control.resolved()));
                         if map.len() >= 128 { return R::Rejected("Too many invitation previews; reopen the invitation."); }
                         map.insert(ticket.nonce, GroupPreview { ticket, invite: invite.clone(), info: info.clone(),
-                            control: control.clone(), until: std::time::Instant::now() + std::time::Duration::from_secs(120) });
+                            control: control.clone(), until: std::time::Instant::now() + std::time::Duration::from_secs(120), since });
                         R::Resolved(info)
                     }
                     A::Join { invite, group_id, chat_id, .. } => {
@@ -1511,7 +1588,8 @@ async fn scoped_join(conn: &Connection, me: SteamId, active: &ActiveGroups, cont
     use crate::GroupReceipt as R;
     let revision = active.current_generation();
     let Ok(info) = read_invite(conn, me, invite).await else { return R::Rejected("Invitation unavailable."); };
-    if !authority() || std::time::Instant::now() >= preview.until
+    if !authority() || !active.invite_current(gid, preview.since)
+        || std::time::Instant::now() >= preview.until
         || !invite_matches(invite, &info, Some(gid), Some(cid)) || info.banned
         || !invite_time_valid(info.expires, info.kick_expires, unix_now())
     { return R::Rejected("Invitation expired, denied or changed."); }
@@ -1520,8 +1598,8 @@ async fn scoped_join(conn: &Connection, me: SteamId, active: &ActiveGroups, cont
     if info.already_member || preview.info.already_member || unknown {
         if let Some(g) = read_member_group(conn, gid).await
             && authority() && exact_room(&g, cid, false)
+            && active.publish_invite(gid, preview.since, || sink(Event::ChatGroupUpdated(g)))
         {
-            sink(Event::ChatGroupUpdated(g));
             load_my_groups(conn.clone(), me, active.clone(), sink.clone());
             return R::Joined { group_id: gid, chat_id: cid, already_member: true };
         }
@@ -1531,20 +1609,22 @@ async fn scoped_join(conn: &Connection, me: SteamId, active: &ActiveGroups, cont
     if active.state.lock().unwrap().members.contains_key(&gid) {
         if let Some(g) = read_member_group(conn, gid).await
             && authority() && exact_room(&g, cid, false)
+            && active.publish_invite(gid, preview.since, || sink(Event::ChatGroupUpdated(g)))
         {
-            sink(Event::ChatGroupUpdated(g));
             return R::Joined { group_id: gid, chat_id: cid, already_member: true };
         }
         return R::Rejected("Membership changed; reopen the invitation.");
     }
-    if !invite_time_valid(info.expires, info.kick_expires, unix_now())
-        || !write_boundary(conn, me, active, control, authority, Some(revision), &[]) {
+    if !invite_time_valid(info.expires, info.kick_expires, unix_now()) || !authority()
+        || !active.mark_invite_write(gid, preview.since, revision, &[], control) {
         return R::Rejected("Invitation/session changed before joining.");
     }
     let req = CChatRoomJoinChatRoomGroupRequest { chat_group_id: Some(gid), chat_id: Some(cid),
         invite_code: match invite { GroupInviteRef::Link { code } => Some(code.clone()), _ => None } };
     let result: Result<CChatRoomJoinChatRoomGroupResponse, _> = conn.call("ChatRoom.JoinChatRoomGroup#1", &req).await;
-    if !authority() { return R::Unknown("Join result unconfirmed."); }
+    if !authority() || !active.invite_current(gid, preview.since) {
+        return R::Unknown("Join result unconfirmed.");
+    }
     if let Ok(r) = &result {
         let valid = r.state.as_ref().is_some_and(|s| s.header_state.as_ref().is_some_and(|h|
             h.chat_group_id() == gid && !h.disabled())
@@ -1555,7 +1635,9 @@ async fn scoped_join(conn: &Connection, me: SteamId, active: &ActiveGroups, cont
         if valid {
             let mut g = ChatGroup { id: gid, ..Default::default() };
             if let Some(st) = &r.state { apply_group_state(&mut g, st, r.user_chat_state.as_ref(), me); }
-            sink(Event::ChatGroupUpdated(g)); sink(Event::GroupJoined(gid));
+            if !active.publish_invite(gid, preview.since, || {
+                sink(Event::ChatGroupUpdated(g)); sink(Event::GroupJoined(gid));
+            }) { return R::Unknown("Join result unconfirmed."); }
             load_my_groups(conn.clone(), me, active.clone(), sink.clone());
             return R::Joined { group_id: gid, chat_id: cid, already_member: false };
         }
@@ -1563,9 +1645,14 @@ async fn scoped_join(conn: &Connection, me: SteamId, active: &ActiveGroups, cont
     if let Some(g) = read_member_group(conn, gid).await
         && authority() && exact_room(&g, cid, false)
     {
-        sink(Event::ChatGroupUpdated(g)); sink(Event::GroupJoined(gid));
+        if !active.publish_invite(gid, preview.since, || {
+            sink(Event::ChatGroupUpdated(g)); sink(Event::GroupJoined(gid));
+        }) { return R::Unknown("Join result unconfirmed."); }
         load_my_groups(conn.clone(), me, active.clone(), sink.clone());
         return R::Joined { group_id: gid, chat_id: cid, already_member: false };
+    }
+    if !authority() || !active.invite_current(gid, preview.since) {
+        return R::Unknown("Join result unconfirmed.");
     }
     match result {
         Err(e) => mutation_error(e),
@@ -1626,16 +1713,18 @@ async fn scoped_invite_friend(conn: &Connection, me: SteamId, active: &ActiveGro
     authority: &impl Fn() -> bool, gid: GroupChatId, cid: Option<ChatRoomId>, friend: SteamId) -> crate::GroupReceipt {
     use crate::GroupReceipt as R;
     let revision = active.current_generation();
+    let since = active.invite_generation();
     let Some(g) = read_member_group(conn, gid).await else { return R::Rejected("Current group membership unavailable."); };
     if !valid_invitees(me, &[friend]) || !g.effective_permissions(model::account_id(me)).can_invite
         || cid.is_some_and(|id| !exact_room(&g, id, false))
-        || !write_boundary(conn, me, active, control, authority, Some(revision), &[friend]) {
+        || !authority() || !active.mark_invite_write(gid, since, revision, &[friend], control) {
         return R::Rejected("Friend, group, room or invitation permission changed.");
     }
     let req = CChatRoomInviteFriendToChatRoomGroupRequest { chat_group_id: Some(gid), steamid: Some(friend),
         chat_id: cid, skip_friendsui_check: Some(false) };
     match conn.call::<_, CChatRoomInviteFriendToChatRoomGroupResponse>("ChatRoom.InviteFriendToChatRoomGroup#1", &req).await {
-        Ok(_) if authority() => R::InviteAccepted { group_id: gid, chat_id: cid, friend },
+        Ok(_) if authority() && active.invite_current(gid, since) =>
+            R::InviteAccepted { group_id: gid, chat_id: cid, friend },
         Ok(_) => R::Unknown("Invitation result unconfirmed."),
         Err(e) => mutation_error(e),
     }
@@ -1671,6 +1760,67 @@ async fn scoped_create_channel(conn: &Connection, me: SteamId, active: &ActiveGr
 #[cfg(test)]
 mod w32_group_scope_tests {
     use super::*;
+
+    #[test]
+    fn m28o_late_invite_reply_does_not_restore_removed_or_reused_group() {
+        let active = ActiveGroups::default();
+        let mut published = 0;
+        let group = ChatGroup { id: 12, time_joined: 10, ..Default::default() };
+        // The Join notification may precede the reply for a new member.
+        let first = active.invite_generation();
+        forget_active(&active, group.id, false);
+        assert!(active.publish_invite(group.id, first, || published += 1));
+        let rev = active.snapshot_revision();
+        assert!(replace_active(&active, rev, std::slice::from_ref(&group)));
+        remove_active(&active, group.id);
+        assert!(!active.publish_invite(group.id, first, || published += 1));
+        // A fresh read can be admitted; reinstating the same numeric IDs does
+        // not renew the preview or receipt that predated removal.
+        let fresh = active.invite_generation();
+        let rev = active.snapshot_revision();
+        assert!(replace_active(&active, rev, &[ChatGroup { time_joined: 11, ..group }]));
+        assert!(!active.publish_invite(12, first, || published += 1));
+        assert!(active.publish_invite(12, fresh, || published += 1));
+        assert_eq!(published, 2);
+    }
+
+    #[test]
+    fn m28o_invite_room_revision_is_targeted_and_invalidates_write_handoff() {
+        let active = ActiveGroups::default();
+        let group = ChatGroup { id: 12, time_joined: 10, rooms: vec![
+            ChatRoomChannel { id: 13, ..Default::default() },
+        ], ..Default::default() };
+        let revision = active.snapshot_revision();
+        assert!(replace_active(&active, revision, std::slice::from_ref(&group)));
+        let since = active.invite_generation();
+        remove_active(&active, 99);
+        assert!(active.invite_current(12, since));
+        // Start invite work after the roster request, but before its changed
+        // reply. A separate generation still distinguishes those observations.
+        let revision = active.snapshot_revision();
+        let since = active.invite_generation();
+        let room = ChatRoomChannel { id: 13, voice_allowed: true, ..Default::default() };
+        let (request, _pending) = crate::GroupRequest::new(4, 5, 6, crate::GroupAction::Join {
+            resolve_nonce: 1, group_id: 12, chat_id: 13,
+            invite: GroupInviteRef::Direct { group_id: 12, chat_id: 13 },
+        }, || {});
+        assert!(request.control.begin());
+        assert!(replace_active(&active, revision, &[ChatGroup { rooms: vec![room], ..group }]));
+        assert!(!active.mark_invite_write(12, since, revision, &[], &request.control));
+        assert!(!active.publish_invite(12, since, || panic!("superseded reply published")));
+        assert!(active.invite_current(99, since));
+
+        let since = active.invite_generation();
+        active.clear_voice_rooms();
+        assert!(!active.invite_current(12, since));
+        assert!(!active.invite_current(99, since));
+        let fresh = active.invite_generation();
+        assert!(active.invite_current(12, fresh));
+        active.retire();
+        assert!(!active.invite_current(12, fresh));
+        assert!(ActiveGroups::default().invite_current(12, 0));
+    }
+
     #[test]
     fn w32_exact_group_preview_and_membership_source() {
         let invite = GroupInviteRef::Direct { group_id: 12, chat_id: 0 };
@@ -1682,7 +1832,7 @@ mod w32_group_scope_tests {
         assert!(r.control.begin()); r.control.finish(crate::GroupReceipt::Resolved(info.clone()));
         assert!(pending.try_recv().is_some());
         let mut p = GroupPreview { ticket: r.ticket, invite: invite.clone(), info, control: r.control,
-            until: std::time::Instant::now() + std::time::Duration::from_secs(10) };
+            until: std::time::Instant::now() + std::time::Duration::from_secs(10), since: 0 };
         let mut join = crate::GroupRequestTicket { owner: 4, launch_epoch: 5, nonce: 7, op: crate::GroupOp::Join };
         assert!(p.matches(join, &invite, 12, 13)); assert!(!p.matches(join, &invite, 12, 14));
         assert!(!p.matches(join, &GroupInviteRef::Link { code: "fixture".into() }, 12, 13));
@@ -1722,6 +1872,7 @@ pub fn invite_friend(conn: Connection, group_id: GroupChatId, chat_id: Option<Ch
 pub fn leave_group(conn: Connection, active: ActiveGroups, group_id: GroupChatId, sink: Sink) {
     // A leave in progress is not an invitation to read more pages. A later
     // authoritative roster can regrant after a rejected leave, on a new floor.
+    active.invalidate_invites(group_id);
     active.retire_text_history(group_id);
     tokio::spawn(async move {
         let req = CChatRoomLeaveChatRoomGroupRequest { chat_group_id: Some(group_id) };
@@ -2050,7 +2201,9 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
                     // Joined, rank/role change, or mute. An old lease never
                     // crosses this membership transition even when IDs match.
                     1 | 7 | 9 | 12 => {
-                        remove_active(active, n.chat_group_id());
+                        // The first positive Join notification may precede its
+                        // own reply. It does not invalidate that pending Join.
+                        forget_active(active, n.chat_group_id(), n.change() as i32 != 1);
                         load_my_groups(conn.clone(), me, active.clone(), sink.clone());
                     }
                     _ => {}
@@ -2087,7 +2240,7 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
         let gid = n.chat_group_id();
         // EChatRoomMemberStateChange: 2 Parted, 3 Kicked, 10 Banned.
         if matches!(n.user_action() as i32, 1 | 7 | 9 | 12) {
-            remove_active(active, gid);
+            forget_active(active, gid, n.user_action() as i32 != 1);
         }
         if matches!(n.user_action() as i32, 2 | 3 | 10) || n.group_summary.as_ref().is_some_and(|g| g.disabled()) {
             remove_active(active, gid);

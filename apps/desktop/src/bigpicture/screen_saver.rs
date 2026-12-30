@@ -417,6 +417,24 @@ impl Saver {
         slideshow::paint_clip(rect,clip)==Some(rect)
     }
 
+    fn retain_draw(
+        &mut self,
+        frame: u64,
+        now: Instant,
+        kind: Kind,
+        full_cover: bool,
+        discarded: bool,
+    ) -> bool {
+        // A pass that will be discarded can draw without ever presenting
+        // a cover. Only a retained paint may acquire wake-input ownership.
+        if discarded {
+            return false;
+        }
+        self.started.get_or_insert(now);
+        self.settled_draw_frame = (kind == Kind::Automatic && full_cover).then_some(frame);
+        true
+    }
+
     fn can_sample_power_only(&self, frame:u64, now:Instant, idle:u64, kind:Kind, wake_epoch:u64,
         ordinary_clear:bool, live_root:bool) -> bool
     {
@@ -442,6 +460,14 @@ impl Saver {
         self.preview_armed = None;
         self.preview_ticket = None;
         self.wake = false;
+    }
+
+    fn retire_cover_for_pending_back(&mut self, frame: u64, now: Instant) {
+        self.retire_cover(now);
+        self.fence.begin();
+        // This admitted Back is busy even after the caller drains its raw
+        // and mapped edges. A later layout pass is not neutral evidence.
+        self.drain_wake(frame, now, true);
     }
 
     fn drain_wake(&mut self, frame: u64, now: Instant, busy: bool) -> bool {
@@ -1155,8 +1181,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
         } else { PreviewStatus::Revoked };
         if saver.preview_ticket.is_none() { saver.preview_ticket = preview; }
         finish_preview_return(&mut saver, status, app, &ctx, ui.is_enabled() && ui.is_visible());
-        saver.retire_cover(now);
-        saver.fence.begin();
+        saver.retire_cover_for_pending_back(frame, now);
         clear_wake_edges(&mut app.bigpicture, ui, true);
         ctx.request_repaint_after(Duration::from_millis(50));
         ctx.data_mut(|d| d.insert_temp(state_id(), saver));
@@ -1327,18 +1352,13 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
     }
     if let Some(at)=saver.source_switch_at{ctx.request_repaint_after(at.saturating_duration_since(now));}
     if drawn {
-        // An already-discarded preview pass cannot own a wake edge or
-        // its playback receipt. Preserve the automatic saver timing.
-        if (shot!=ShotPaint::Drawn&&current.kind!=Kind::Preview)||!ctx.will_discard() {
-            saver.started.get_or_insert(now);
-        }
-        if !ctx.will_discard() {
+        if saver.retain_draw(
+            frame, now, current.kind, Saver::full_cover(rect, ui.clip_rect()), ctx.will_discard(),
+        ) {
             if current.kind==Kind::Preview&&allow_shots{
                 saver.preview_first_draw.get_or_insert(now);
             }
             saver.shot_wait_since=None;
-            saver.settled_draw_frame = (current.kind==Kind::Automatic
-                && Saver::full_cover(rect,ui.clip_rect())).then_some(frame);
             if let Some(ticket) = saver.preview_ticket { report_preview(ticket, PreviewStatus::Started); }
         }
         // A caller skipping normal drawing must not postpone security/power
@@ -1862,6 +1882,37 @@ mod tests {
         // authority changes, without keeping the old preview/bookmark alive.
         saver.started = Some(now);
         assert_eq!(saver.retire_replaced_root(8, now, true), (true, true));
+    }
+
+    #[test]
+    fn w52_m28o_saver_discarded_draw_cannot_acquire_wake_input() {
+        let start = Instant::now();
+        let mut saver = Saver::default();
+        assert!(!saver.retain_draw(10, start, Kind::Automatic, true, true));
+        assert!(!saver.consume_confirm_edge(true), "no visible cover can eat the edge");
+        assert!(saver.settled_draw_frame.is_none());
+        assert_eq!(saver.retire_replaced_root(11, start, true), (false, false));
+
+        let visible = start + Duration::from_millis(50);
+        assert!(saver.retain_draw(12, visible, Kind::Automatic, true, false));
+        assert_eq!(saver.started, Some(visible));
+        assert_eq!(saver.settled_draw_frame, Some(12));
+        assert!(!saver.retain_draw(13, visible, Kind::Automatic, true, true));
+        assert_eq!(saver.settled_draw_frame, Some(12), "discard is not a new quiet-sample witness");
+        assert!(saver.consume_confirm_edge(true), "retain the previous visible cover's wake ownership");
+    }
+
+    #[test]
+    fn w52_m28o_saver_pending_back_consumes_no_same_frame_neutral() {
+        let now = Instant::now();
+        let mut saver = Saver::default();
+        saver.retire_cover_for_pending_back(20, now);
+        assert!(saver.drain_wake(20, now, false), "repeat paint after clearing the Back");
+        assert_eq!(saver.fence.neutral_frame, None);
+        assert!(saver.drain_wake(21, now, false), "first genuinely neutral frame");
+        assert!(saver.drain_wake(21, now, false), "another pass, not another frame");
+        assert!(!saver.drain_wake(22, now, false), "later clean frame returns to the opener");
+        assert!(!saver.fence.active);
     }
 
     #[test]

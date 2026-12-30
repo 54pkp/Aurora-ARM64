@@ -761,6 +761,8 @@ pub(crate) struct History {
     browse_items: Vec<WorkshopEntry>,
     browse_receipt: CatalogReceipt,
     sub_page: u32,
+    // Navigation intent only: no rows, focus proof or action authority survive reopening.
+    sub_resume_page: Option<u32>,
     sub_total: u64,
     sub_items: Vec<WorkshopEntry>,
     sub_receipt: CatalogReceipt,
@@ -1333,6 +1335,7 @@ impl History {
         self.browse_items.clear();
         self.browse_receipt = CatalogReceipt::default();
         self.sub_page = 1;
+        self.sub_resume_page = None;
         self.sub_total = 0;
         self.sub_items.clear();
         self.sub_receipt = CatalogReceipt::default();
@@ -2135,6 +2138,7 @@ impl History {
                     }
                 } else if self.sub_receipt.finish(*request_id, true) {
                     let pages = catalog_page_count(*total);
+                    self.sub_resume_page = self.sub_receipt.shown_page().map(|page| page.min(pages));
                     if self.sub_receipt.shown_page().is_some_and(|page| page > pages) {
                         self.defer_catalog_focus(WorkshopTab::Subscribed, pages);
                         self.sub_page = pages;
@@ -3116,20 +3120,25 @@ pub(in crate::bigpicture) fn management_row_id(owner: SteamId, app: AppId) -> Id
 fn prepare_subscribed_entry(history: &mut History, app: AppId) {
     history.reset_catalog_for_app(app);
     history.discard_search_osk();
-    if !history.submitted_search.is_empty() {
+    let resume_page = history.sub_resume_page;
+    if resume_page.is_none() && !history.submitted_search.is_empty() {
         history.search_text.clear();
         history.submitted_search.clear();
         history.clear_catalog_pages();
     } else {
+        // Requery the last accepted page (or its surviving page after shrink),
+        // not an unconfirmed page turn. A new visit never reuses old receipts.
         history.forget_list_restore();
-        history.sub_page = 1;
+        history.sub_page = resume_page.unwrap_or(1);
         history.sub_total = 0;
         history.sub_revision = 0;
         history.sub_items.clear();
         history.sub_receipt = CatalogReceipt::default();
     }
     history.active_tab = WorkshopTab::Subscribed;
-    history.dependency_filter = DependencyFilter::All;
+    if resume_page.is_none() {
+        history.dependency_filter = DependencyFilter::All;
+    }
 }
 
 pub(in crate::bigpicture) fn open_subscribed(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, source: Id) -> bool {
@@ -7329,6 +7338,64 @@ mod tests {
         assert_eq!(bp.page(), Page::GameManage(11));
         assert_eq!(bp.focus.current, Some(source));
         assert!(!bp.focus.by_pointer);
+    }
+
+    #[test]
+    fn w52_m28o_subscribed_management_reopen_keeps_only_confirmed_page_intent() {
+        let (owner, app, tab) = (41, 620, WorkshopTab::Subscribed);
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(owner);
+        bp.workshop.set_language("english");
+        bp.open(Page::GameManage(app), 1.0);
+        let source = management_row_id(owner, app);
+        assert!(navigate_subscribed(&mut bp, owner, app, source, 2.0));
+
+        bp.workshop.search_text = "portal".into();
+        bp.workshop.apply_catalog_search(CatalogSearchAction::Submit);
+        bp.workshop.dependency_filter = DependencyFilter::Missing;
+        bp.workshop.sub_page = 2;
+        let shown = search_test_request(&mut bp.workshop, tab, true, false, 2, "portal");
+        bp.workshop.event(&search_test_result(shown, 74));
+        assert_eq!(bp.workshop.sub_receipt.shown_page(), Some(2));
+
+        // The user starts a page turn and edits a private OSK draft, but leaves
+        // before either is witnessed. Reopening only reuses confirmed intent.
+        bp.workshop.sub_page = 3;
+        let old = search_test_request(&mut bp.workshop, tab, true, true, 3, "portal");
+        bp.workshop.search_text = "discarded draft".into();
+        bp.workshop.search_osk_open = true;
+        bp.back(3.0);
+        assert!(navigate_subscribed(&mut bp, owner, app, source, 4.0));
+        assert_eq!(bp.workshop.dependency_filter, DependencyFilter::Missing);
+        assert_eq!(bp.workshop.search_text, "portal");
+        assert!(!bp.workshop.search_osk_open);
+        assert_eq!(bp.workshop.sub_page, 2);
+        assert_eq!(bp.workshop.sub_revision, 0);
+        assert!(bp.workshop.sub_items.is_empty());
+        assert!(bp.workshop.list_query_command(app, tab, "english", false, false).is_none());
+        bp.workshop.event(&search_test_result(old, 999));
+        assert!(bp.workshop.sub_receipt.needs_initial_load());
+
+        let retired = search_test_request(&mut bp.workshop, tab, true, false, 2, "portal");
+        bp.back(5.0);
+        assert!(navigate_subscribed(&mut bp, owner, app, source, 6.0));
+        let fresh = search_test_request(&mut bp.workshop, tab, true, false, 2, "portal");
+        assert!(fresh > retired && retired > old);
+        bp.workshop.event(&search_test_result(retired, 998));
+        assert!(bp.workshop.sub_receipt.loading());
+        bp.workshop.event(&Event::WorkshopResults { request_id: fresh, total: 1, items: vec![] });
+        assert!(bp.workshop.sub_receipt.needs_initial_load());
+        let rebased = search_test_request(&mut bp.workshop, tab, true, false, 1, "portal");
+        bp.workshop.event(&search_test_result(rebased, 75));
+        assert_eq!(bp.workshop.sub_items[0].id, 75);
+
+        bp.back(7.0);
+        bp.open(Page::GameManage(app + 1), 8.0);
+        assert!(navigate_subscribed(&mut bp, owner, app + 1, management_row_id(owner, app + 1), 9.0));
+        assert_eq!(bp.workshop.sub_page, 1);
+        assert!(bp.workshop.sub_resume_page.is_none());
+        assert_eq!(bp.workshop.dependency_filter, DependencyFilter::All);
+        assert!(bp.workshop.sub_items.is_empty() && bp.workshop.submitted_search.is_empty());
     }
 
     #[test]
