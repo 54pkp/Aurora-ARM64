@@ -3,7 +3,7 @@
 //! Pure, serializable notification policy and per-category toast/sound rules
 //! persisted by `Settings -> Notifications`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -400,21 +400,37 @@ struct FriendPresenceSample {
     game_edge: Option<u64>,
 }
 
+const FRIEND_ONLINE_RECEIPT_LIMIT: usize = 4096;
+
 #[derive(Default)]
 pub(crate) struct FriendPresenceFeed {
     scope: Option<FriendPresenceScope>,
     roster_observed: bool,
     seen: BTreeMap<model::SteamId, FriendPresenceSample>,
-    // Keep only observed, emitted offline-to-online cycles. A reconnect
-    // clears transient presence, not evidence that this owner got the edge.
-    receipt_owner: Option<model::SteamId>,
-    online_receipts: BTreeMap<model::SteamId, u64>,
+    // Keep only the last accounted-for offline-to-online cycle per owner and
+    // friend. Switching accounts (or refreshing the roster) retires transient
+    // presentation state, not recent replay evidence. Never store personas here.
+    online_receipts: BTreeMap<(model::SteamId, model::SteamId), u64>,
+    receipt_order: VecDeque<(model::SteamId, model::SteamId)>,
     // Keep advancing across roster removals and same-login reconnects. A
     // later return to the same game must not reauthorize an earlier toast.
     last_edge: u64,
 }
 
 impl FriendPresenceFeed {
+    fn remember_online(&mut self, scope: FriendPresenceScope, friend: model::SteamId, logoff: u64) {
+        let key = (scope.owner, friend);
+        if self.online_receipts.insert(key, logoff).is_some() {
+            self.receipt_order.retain(|prior| *prior != key);
+        }
+        self.receipt_order.push_back(key);
+        if self.receipt_order.len() > FRIEND_ONLINE_RECEIPT_LIMIT
+            && let Some(oldest) = self.receipt_order.pop_front()
+        {
+            self.online_receipts.remove(&oldest);
+        }
+    }
+
     fn issue(&mut self, scope: FriendPresenceScope, friend: model::SteamId,
         kind: FriendPresenceKind, notices: &mut Vec<FriendPresenceNotice>) -> Option<u64>
     {
@@ -433,12 +449,6 @@ impl FriendPresenceFeed {
         use client::Event;
         use model::PersonaState::{Invisible, Offline};
 
-        let owner = (state.phase == client::state::Phase::LoggedIn
-            && state.steam_id != 0 && state.account != "demo").then_some(state.steam_id);
-        if self.receipt_owner != owner {
-            self.online_receipts.clear();
-            self.receipt_owner = owner;
-        }
         let scope = session_permits.then(|| FriendPresenceScope::current(state)).flatten();
         let boundary = matches!(event, Event::Connecting | Event::LoggedIn { .. }
             | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_)
@@ -455,7 +465,6 @@ impl FriendPresenceFeed {
             // the cache populated by an earlier login of the same account.
             self.roster_observed = true;
             self.seen.retain(|&friend, _| scope.accepts_friend(state, friend));
-            self.online_receipts.retain(|&friend, _| scope.accepts_friend(state, friend));
             return Vec::new();
         }
         let Event::Personas(batch) = event else { return Vec::new(); };
@@ -479,7 +488,7 @@ impl FriendPresenceFeed {
             if persona.state == Offline
                 && (last_logoff.is_none() || before.is_some_and(|sample|
                     sample.visible_online && last_logoff <= sample.last_logoff)
-                    || last_logoff.zip(self.online_receipts.get(&friend).copied())
+                    || last_logoff.zip(self.online_receipts.get(&(scope.owner, friend)).copied())
                         .is_some_and(|(reported, delivered)| reported <= delivered))
             { continue; }
             if let Some((next, old)) = last_logoff.zip(before.and_then(|sample| sample.last_logoff))
@@ -512,7 +521,7 @@ impl FriendPresenceFeed {
                 } else {
                     let edge = self.issue(scope, friend, FriendPresenceKind::Online, &mut notices);
                     if edge.is_some() && let Some(logoff) = before.confirmed_offline_since {
-                        self.online_receipts.insert(friend, logoff);
+                        self.remember_online(scope, friend, logoff);
                     }
                     edge
                 };
@@ -1823,6 +1832,40 @@ mod tests {
         w41_apply_presence(&mut feed, &mut state, roster());
         assert!(w41_apply_presence(&mut feed, &mut state, offline(50)).is_empty());
         assert_eq!(w41_apply_presence(&mut feed, &mut state, online()).len(), 1);
+    }
+
+    #[test]
+    fn w52_friend_online_hidden_in_game_cannot_replay_after_account_return() {
+        use client::Event;
+        use model::{PersonaState::{Offline, Online}, Relationship};
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        let mut policy = NotificationPolicy { auto_dnd_in_game: true, ..Default::default() };
+        assert!(policy.toggle_cell(NotificationCategory::FriendOnline, PresentationChannel::Sound));
+        let roster = || Event::Friends(vec![(9, Relationship::Friend)]);
+        let offline = |logoff| Event::Personas(vec![model::Persona {
+            last_logoff: Some(logoff), ..w41_persona(9, Offline, None)
+        }]);
+        let online = || Event::Personas(vec![w41_persona(9, Online, None)]);
+        for (owner, epoch) in [(7, 1), (8, 2)] {
+            w41_log_in(&mut feed, &mut state, owner, epoch);
+            w41_apply_presence(&mut feed, &mut state, roster());
+            assert!(w41_apply_presence(&mut feed, &mut state, offline(50)).is_empty());
+            let edge = w41_apply_presence(&mut feed, &mut state, online());
+            assert_eq!(edge.len(), 1, "other accounts do not share receipt identity");
+            assert!(!policy.allows_category(edge[0].kind.category(), true));
+            assert!(!policy.allows_sound(edge[0].kind.category(), true));
+        }
+        policy.set_popup_schedule(PopupSchedule::Always);
+        w41_log_in(&mut feed, &mut state, 7, 3);
+        w41_apply_presence(&mut feed, &mut state, roster());
+        assert!(w41_apply_presence(&mut feed, &mut state, offline(50)).is_empty());
+        assert!(w41_apply_presence(&mut feed, &mut state, online()).is_empty());
+        assert!(w41_apply_presence(&mut feed, &mut state, offline(51)).is_empty());
+        let next = w41_apply_presence(&mut feed, &mut state, online());
+        assert_eq!(next.len(), 1);
+        assert!(policy.allows_category(next[0].kind.category(), true));
+        assert!(policy.allows_sound(next[0].kind.category(), true));
     }
 
     #[test]
