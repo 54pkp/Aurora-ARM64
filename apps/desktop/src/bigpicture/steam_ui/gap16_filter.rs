@@ -4645,21 +4645,46 @@ mod m29l_library_facets_tests {
 
     #[test]
     fn m29l_installed_and_steamos_drawer_choices_preserve_and_clear_unavailable_facets() {
-        // Blank/duplicate entries before 16 valid genres must not starve the 16-tag cap.
+        // Invalid/duplicate source entries must not consume the real drawer
+        // budget. Supply one more distinct genre than the budget, and compare
+        // every displayed row to the exact valid prefix, not a fixed ordinal.
+        let mut valid_tags = vec!["Action".to_owned()];
+        valid_tags.extend((1..=MAX_VISIBLE_DRAWER_TAGS).map(|i| format!("Genre-{i:02}")));
         let mut raw_tags = vec![String::new(), "   ".into(), "Action".into(), "action".into()];
-        for i in 1..16 {
-            raw_tags.push(format!("Genre-{i:02}"));
-        }
+        raw_tags.extend(valid_tags.iter().skip(1).cloned());
+        let expected: Vec<_> = valid_tags.iter().take(MAX_VISIBLE_DRAWER_TAGS)
+            .map(|tag| (tag.as_str(), false)).collect();
         let chosen = effective_genre_choices(&raw_tags, None);
         assert_eq!(chosen.len(), MAX_VISIBLE_DRAWER_TAGS);
-        assert_eq!(chosen[0], ("Action", false));
-        assert_eq!(chosen[15], ("Genre-15", false));
+        assert_eq!(chosen, expected);
+        let overflow = valid_tags.last().expect("one valid genre beyond the cap");
+        assert!(!chosen.iter().any(|(tag, _)| *tag == overflow.as_str()));
 
         // Initial unknown / drive swap on Installed & SteamOS Compatible:
         // active but currently unavailable genre & language stay checked and removable,
         // and disappear once removed.
         for tab in [LibraryTab::Installed, LibraryTab::GreatOnDeck] {
             let mut m = empty_tab_model(tab);
+            if tab == LibraryTab::GreatOnDeck {
+                m.steamos_filter = SteamOsFilter::Compatible;
+            }
+            m.available_tags.clone_from(&raw_tags);
+            let capped = choices(Group::Genre, &m, &FilterValues::from_model(&m, None));
+            assert_eq!(capped.len(), MAX_VISIBLE_DRAWER_TAGS + 1, "All is not a catalog slot");
+            let tail = expected.last().expect("nonempty drawer budget").0;
+            let row = capped.last().expect("last visible genre");
+            assert_eq!((&*row.label, row.id, row.checked), (tail, drawer_tag_id(tail), false));
+            assert_eq!(row.action, Some(LibraryAction::ToggleTag(Some(tail.to_owned()))));
+
+            m.selected_tag = Some(overflow.clone());
+            let retained = choices(Group::Genre, &m, &FilterValues::from_model(&m, None));
+            assert_eq!(retained.len(), capped.len());
+            let row = retained.last().expect("retained genre outside the visible prefix");
+            assert_eq!((&*row.label, row.id, row.checked),
+                (overflow.as_str(), drawer_tag_id(overflow), true));
+            assert_eq!(row.action, Some(LibraryAction::ToggleTag(None)));
+            assert!(!retained.iter().any(|row| row.id == drawer_tag_id(tail)));
+
             m.available_tags = vec!["Sports".into()];
             m.gap16_languages = vec!["thai".into()];
             m.selected_tag = Some("Racing".into());
@@ -4687,11 +4712,30 @@ mod m29l_library_facets_tests {
             assert_eq!(unk_langs.len(), 2);
             assert!(unk_langs[1].checked && unk_langs[1].action == Some(LibraryAction::SetFacetLanguage(None)));
 
-            // Removing the active condition drops unavailable choices cleanly and leaves only All + current live options.
+            // Execute the real removable rows, keeping the other active facet
+            // and SteamOS mode intact until the one exact Apply transaction.
+            let mut drawer = LibraryFilterDrawerState::new(1.0);
+            drawer.bind_scope(m.filter_scope.expect("same live drawer scope"));
+            assert!(drawer.draft_for_live(&m, None).is_some());
+            drawer.stage_filter(unk_genres[1].action.clone().expect("clear unavailable genre"));
+            let genre_cleared = drawer.draft_for_live(&m, None).expect("live draft");
+            assert!(genre_cleared.selected_tag.is_none());
+            assert_eq!(genre_cleared.gap16_facets.language, m.gap16_facets.language);
+            drawer.stage_filter(unk_langs[1].action.clone().expect("clear unavailable language"));
+            let (Some(LibraryAction::ApplyFilters(applied)), true) = drawer.finish_filter(true)
+                else { panic!("expected one exact filter apply") };
+            assert_eq!(drawer.finish_filter(true), (None, true));
+            assert!(applied.selected_tag.is_none() && applied.gap16_facets.language.is_none());
+            assert_eq!(applied.steamos_filter, m.steamos_filter);
+            assert_eq!(applied.install_scope, m.install_scope);
+            assert_eq!(m.selected_tag.as_deref(), Some("Racing"), "draft did not mutate the model");
+            assert_eq!(m.gap16_facets.language.as_deref(), Some("japanese"));
+
+            // The accepted clear removes unavailable rows, leaving All plus the live choices.
             m.available_tags = vec!["Sports".into()];
             m.gap16_languages = vec!["thai".into()];
-            m.selected_tag = None;
-            m.gap16_facets.language = None;
+            m.selected_tag = applied.selected_tag;
+            m.gap16_facets.language = applied.gap16_facets.language;
             let cleared = FilterValues::from_model(&m, None);
             let genres_after = choices(Group::Genre, &m, &cleared);
             assert_eq!(genres_after.len(), 2);
