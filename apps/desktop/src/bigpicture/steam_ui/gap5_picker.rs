@@ -283,7 +283,18 @@ pub(crate) fn show_catalog(
     selected: Option<usize>, unit: f32, scale: f32, title: &str,
     submenu: Option<usize>, cancel: Option<usize>,
 ) -> SpDropdownOutcome {
-    show_catalog_impl(ui, focus, screen, id, menu, options, selected, unit, scale, title, submenu, cancel, false)
+    show_catalog_impl(ui, focus, screen, id, menu, options, selected, unit, scale, title, submenu, cancel, false, None)
+}
+
+/// A fenced Compatibility repaint may retain only a complete row at the
+/// exact last painted geometry. It never inherits scroll or touch activation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn show_compat_repaint(
+    ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, options: &[&str],
+    selected: Option<usize>, unit: f32, scale: f32, title: &str, retain: Option<usize>,
+) -> SpDropdownOutcome {
+    show_catalog_impl(ui, focus, screen, id, Menu::Proton, options, selected, unit, scale,
+        title, None, None, false, Some(retain))
 }
 
 /// Only the explicitly routed Settings family uses this appearance. All
@@ -305,7 +316,7 @@ pub(crate) fn show_settings_catalog(
     selected: Option<usize>, css: f32, scale: f32, submenu: Option<usize>, cancel: Option<usize>,
 ) -> SpDropdownOutcome {
     show_catalog_impl(ui, focus, screen, id, Menu::Proton, options, selected, css, scale, "",
-        submenu, cancel, true)
+        submenu, cancel, true, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,6 +324,7 @@ fn show_catalog_impl(
     ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, menu: Menu, options: &[&str],
     selected: Option<usize>, unit: f32, scale: f32, title: &str,
     submenu: Option<usize>, cancel: Option<usize>, settings: bool,
+    compat_repaint: Option<Option<usize>>,
 ) -> SpDropdownOutcome {
     let state_key = id.with("picker-state");
     let terminal_key = id.with("picker-terminal-frame");
@@ -437,14 +449,6 @@ fn show_catalog_impl(
         .unwrap_or_default();
     let option_snapshot = Id::new((options, selected, submenu, cancel));
     let replaced = state.options.is_some_and(|old| old != option_snapshot);
-    let active = existing.filter(|_| !replaced).or(selected.filter(|&i| i < n)).unwrap_or(0);
-    focus.current = Some(row_id(active));
-    if replaced {
-        state.active = None;
-        state.offset = 0.0;
-        focus.by_pointer = false;
-    }
-    focus.hide_ring();
     let (wheel, position, pressed, down, released, contact, escape) = ui.input(|i| {
         let wheel = if i.pointer.hover_pos().is_some_and(|pt| body.contains(pt)) {
             i.smooth_scroll_delta.y
@@ -465,6 +469,29 @@ fn show_catalog_impl(
         row_heights,
         pixels_per_point: ui.ctx().pixels_per_point(),
     };
+    let retain = compat_repaint.flatten().filter(|&i| {
+        Some(i) == existing && state.active == Some(i)
+            && state.frame.is_some_and(|last| last <= frame && frame - last <= 1)
+            && state.geometry.as_ref() == Some(&geometry)
+            && {
+                let start = rows[..i].iter().map(|row| row.height).sum::<f32>();
+                start + 0.01 >= state.offset
+                    && start + rows[i].height - 0.01 <= state.offset + body.height()
+            }
+    });
+    let reset = (replaced || compat_repaint.is_some()) && retain.is_none();
+    let active = existing.filter(|_| !reset).or(selected.filter(|&i| i < n)).unwrap_or(0);
+    focus.current = Some(row_id(active));
+    if reset {
+        state.active = None;
+        state.offset = 0.0;
+        focus.by_pointer = false;
+    }
+    focus.hide_ring();
+    if compat_repaint.is_some() {
+        state.reflow_frame = Some(frame);
+        state.drag = None;
+    }
     let (new_frame, reflow, retired) = state.observe(frame, geometry, option_snapshot, contact);
     let (drag, scrolling) = if new_frame && !retired {
         state.drag_delta(body, position, pressed, down, released)
@@ -485,8 +512,10 @@ fn show_catalog_impl(
     } else { usize::MAX }, state.offset));
     let above = rows[..active].iter().map(|row| row.height).sum::<f32>() + top_pad
         + if cancel.is_some_and(|i| active >= i) { cancel_gap } else { 0.0 };
-    let offset = gap5_geometry::scroll(previous, active, above, above + rows[active].height,
-        body.height(), total, if new_frame && !reflow && !retired { wheel + drag } else { 0.0 });
+    let offset = if retain.is_some() { state.offset } else {
+        gap5_geometry::scroll(previous, active, above, above + rows[active].height,
+            body.height(), total, if new_frame && !reflow && !retired { wheel + drag } else { 0.0 })
+    };
     state.reveal = false;
     let p = p.with_clip_rect(body);
     let mut y = body.top() - offset + top_pad;
