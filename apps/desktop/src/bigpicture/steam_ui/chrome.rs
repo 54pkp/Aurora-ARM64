@@ -521,14 +521,31 @@ fn with_connection_activity(
     }
 }
 
+/// The saved-login actor receipt can lag a frame behind an admitted user action.
+/// A queued cached start is not an attempt to reach Steam. Nothing here changes
+/// authentication, starts work, or consumes a receipt.
+fn current_login_status(state: &client::State, login: &crate::login::LoginForm) -> SteamConnectionStatus {
+    use client::state::Phase;
+    use SteamConnectionStatus as S;
+    if matches!(&state.phase, Phase::LoggedOut | Phase::Connecting) {
+        if login.cancelling {
+            return S::NotSignedIn;
+        }
+        if login.signing_in.is_some() {
+            return if login.loading_offline { S::Pending } else { S::Connecting };
+        }
+    }
+    let current_error = (!login.cancelling && login.signing_in.is_none())
+        .then(|| login.connection_error.as_ref().map(|card| card.message.as_str())).flatten();
+    steam_status_from_observations(state, current_error)
+}
+
 pub(crate) fn steam_connection_status(f:&Frame<'_>) -> SteamConnectionStatus {
     if f.app.demo || f.app.exiting { return SteamConnectionStatus::NotSignedIn; }
     let login = &f.app.login;
-    let error = (!login.cancelling && login.signing_in.is_none())
-        .then(|| login.connection_error.as_ref().map(|card|card.message.as_str())).flatten();
     with_connection_activity(
         with_offline_presentation(
-            steam_status_from_observations(&f.app.state, error),
+            current_login_status(&f.app.state, login),
             login.offline_once == crate::login::OfflineOnce::Active,
             f.app.prefs.wants_offline,
         ),
@@ -536,10 +553,20 @@ pub(crate) fn steam_connection_status(f:&Frame<'_>) -> SteamConnectionStatus {
     )
 }
 
-// Never paint a disconnected avatar as online just because a cached Persona
-// survived a transport loss. Steam link and presence are separate facts.
-fn connected_presence(link: client::Link, presence: UserPresence) -> UserPresence {
-    if link == client::Link::Online { presence } else { UserPresence::Offline }
+// The avatar's neutral strip is also the fallback for absent evidence. A
+// default Online link before login, Wi-Fi bars, a cached game, or a missing
+// self persona is not evidence of public online presence.
+fn header_presence(state: &client::State) -> UserPresence {
+    if crate::offline_ui::session_owner(state).is_none() || !state.online() {
+        return UserPresence::Offline;
+    }
+    let Some(me) = state.me() else { return UserPresence::Offline; };
+    match me.state {
+        model::PersonaState::Offline | model::PersonaState::Invisible => UserPresence::Offline,
+        _ if state.playing.is_some() || me.in_game() => UserPresence::InGame,
+        model::PersonaState::Away | model::PersonaState::Snooze => UserPresence::Away,
+        _ => UserPresence::Online,
+    }
 }
 
 // A transport failure outranks a radio notice; an online Steam client does
@@ -2197,8 +2224,9 @@ fn draw_home_status_links(
                 };
                 // Only a static, non-identifying radio state enters the
                 // tooltip/accessibility text. QA keeps the same navigation ID.
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} · {reason}")));
-                resp.clone().on_hover_text(format!("{} · {reason}", t!("Wi-Fi")));
+                let radio = format!("{} · {reason}", t!("Wi-Fi"));
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} · {radio}")));
+                resp.clone().on_hover_text(radio);
             } else if let Some(detail) = battery_reading {
                 let reading = format!("{label} · {}: {detail}", t!("Battery"));
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, reading.as_str()));
@@ -3008,21 +3036,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         .and_then(|m| m.name.chars().find(|c| !c.is_whitespace()))
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_default();
-    let presence = if f.app.state.playing.is_some() || me.is_some_and(|m| m.in_game()) {
-        UserPresence::InGame
-    } else if let Some(m) = me {
-        match m.state {
-            model::PersonaState::Offline | model::PersonaState::Invisible => UserPresence::Offline,
-            model::PersonaState::Away | model::PersonaState::Snooze => UserPresence::Away,
-            _ => UserPresence::Online,
-        }
-    } else if f.app.state.online() {
-        UserPresence::Online
-    } else {
-        UserPresence::Offline
-    };
-
-    let presence = connected_presence(f.app.state.link, presence);
+    let presence = header_presence(&f.app.state);
     let download_summary = dl_summary.map(|summary| HeaderDownload::Task {
         phase: summary.phase,
         progress: download_amount.as_ref().map(|(fraction, label)| (*fraction, label.as_str())),
@@ -7402,6 +7416,47 @@ mod tests {
     }
 
     #[test]
+    fn w52_offline_banner_tracks_saved_login_cache_and_recovery_without_radio_inference() {
+        use client::state::Phase;
+        use SteamConnectionStatus as S;
+        let mut state = client::State::default();
+        let mut login = crate::login::LoginForm::default();
+        let wifi = HeaderWifi::from_observation(Some(true), false, Some(4));
+        let status = |s: &client::State, l: &crate::login::LoginForm| {
+            with_offline_presentation(current_login_status(s, l), false, false)
+        };
+
+        assert_eq!(status(&state, &login), S::NotSignedIn); // actor defaults to Link::Online
+        login.connection_error = Some(crate::offline_ui::ConnectionError {
+            account: "fixture".into(), message: "connection refused".into(), offline_ready: true,
+        });
+        assert_eq!(status(&state, &login), S::ConnectionFailed);
+        login.signing_in = Some("fixture".into());
+        assert_eq!(status(&state, &login), S::Connecting); // queued retry supersedes old card
+        login.loading_offline = true;
+        state.phase = Phase::Connecting;
+        assert_eq!(status(&state, &login), S::Pending); // cache loading is not a Steam connection
+        login.cancelling = true;
+        assert_eq!(status(&state, &login), S::NotSignedIn);
+        login.cancelling = false;
+        state.phase = Phase::LoggedIn;
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.link = client::Link::Offline;
+        for _ in 0..2 { // UIW87: Home can be available across repeated online=false frames.
+            assert_eq!(status(&state, &login), S::CachedOffline);
+            assert_eq!(wifi, HeaderWifi::Connected(Some(4)));
+        }
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 2 };
+        assert_eq!(status(&state, &login), S::Reconnecting);
+        state.link = client::Link::Online;
+        assert_eq!(status(&state, &login), S::Online);
+        assert_eq!(status(&state, &login).notice(), None); // no stuck badge after page changes
+        assert_eq!(HeaderWifi::from_observation(Some(false), false, Some(4)), HeaderWifi::Disconnected);
+        assert_eq!(status(&state, &login), S::Online); // Ethernet, for example, needs no association
+    }
+
+    #[test]
     fn w50_header_cached_offline_is_not_a_persisted_mode_or_a_wireless_failure() {
         use SteamConnectionStatus as S;
         use quick_access::steam_offline_switch::ConnectionActivity as A;
@@ -8490,8 +8545,23 @@ mod w14_shell_footer_tests {
 
     #[test]
     fn w14_steam_link_does_not_inherit_cached_presence() {
-        assert_eq!(connected_presence(client::Link::Offline,UserPresence::InGame),UserPresence::Offline);
-        assert_eq!(connected_presence(client::Link::Reconnecting{attempt:1,retry_in:0},UserPresence::Online),UserPresence::Offline);
-        assert_eq!(connected_presence(client::Link::Online,UserPresence::Offline),UserPresence::Offline);
+        use client::state::Phase;
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.personas.insert(7, model::Persona { steam_id: 7, state: model::PersonaState::Online,
+            game_app_id: Some(42), ..Default::default() });
+        assert_eq!(header_presence(&state), UserPresence::Offline, "default Link::Online is not a login");
+        state.phase = Phase::LoggedIn;
+        assert_eq!(header_presence(&state), UserPresence::InGame);
+        for link in [client::Link::Offline, client::Link::Reconnecting { attempt: 1, retry_in: 0 }] {
+            state.link = link;
+            assert_eq!(header_presence(&state), UserPresence::Offline);
+        }
+        state.link = client::Link::Online;
+        state.personas.get_mut(&7).unwrap().state = model::PersonaState::Invisible;
+        assert_eq!(header_presence(&state), UserPresence::Offline, "recovery respects invisible presence");
+        state.personas.clear();
+        assert_eq!(header_presence(&state), UserPresence::Offline, "a live link without a persona is neutral");
     }
 }
