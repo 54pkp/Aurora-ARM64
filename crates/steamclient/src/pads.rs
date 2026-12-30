@@ -239,7 +239,41 @@ struct SavedRumble {
     generation: u32,
     motors: [u16; 2],
 }
-static LAST_RUMBLE: Mutex<[Option<SavedRumble>; 4]> = Mutex::new([None; 4]);
+impl SavedRumble {
+    // Even a zero is a motor command. Do not resolve a newer controller's
+    // generation on behalf of the old request when XInput loses focus.
+    fn apply(self, slot_index: usize, slot: &pads_shm::Slot, enabled: bool, allowed: bool) {
+        if self.slot != slot_index { return; }
+        let [low, high] = if enabled && allowed { self.motors } else { [0, 0] };
+        slot.set_rumble_for(self.generation, low, high);
+    }
+}
+struct RumbleRequests {
+    xinput: [Option<SavedRumble>; 4],
+    // Direct Steam Input commands must stop on explicit XInput disable, but
+    // never become a saved XInput command to replay at a later focus gain.
+    steam: [Option<SavedRumble>; pads_shm::SLOTS],
+}
+impl RumbleRequests {
+    fn record_xinput(&mut self, index: usize, command: SavedRumble) {
+        self.steam[command.slot] = None;
+        // The same SHM slot can move between free XInput indices.
+        for saved in &mut self.xinput {
+            if saved.is_some_and(|prior| prior.slot == command.slot) { *saved = None; }
+        }
+        self.xinput[index] = Some(command);
+    }
+
+    fn record_steam(&mut self, command: SavedRumble) {
+        self.steam[command.slot] = Some(command);
+        for saved in &mut self.xinput {
+            if saved.is_some_and(|prior| prior.slot == command.slot) { *saved = None; }
+        }
+    }
+}
+static LAST_RUMBLE: Mutex<RumbleRequests> = Mutex::new(RumbleRequests {
+    xinput: [None; 4], steam: [None; pads_shm::SLOTS],
+});
 
 fn open_shm(name: &str) -> Option<MappedShm> {
     match pads_shm::open_shm_with_error(name) {
@@ -389,6 +423,24 @@ fn shared_at(i: usize) -> Option<(&'static Shared, usize)> {
     Some((s, k))
 }
 
+/// Select the shared XInput seat and capture the generation from the same
+/// admitted read, before any later writer could reuse that SHM slot.
+fn shared_rumble_at(i: usize) -> Option<(&'static Shared, usize, u32)> {
+    let s = shared()?;
+    let real = refresh_real_snapshot(None);
+    let mask = family_mask();
+    let observed: Vec<_> = s.slots.iter().enumerate().filter_map(|(k, slot)| {
+        let generation = slot.rumble_generation();
+        let state = slot.read()?;
+        (generation != 0 && pads_shm::family_allowed(mask, state.family)
+            && slot.rumble_generation() == generation).then_some((k, generation))
+    }).collect();
+    let indices: Vec<_> = observed.iter().map(|&(k, _)| k).collect();
+    let k = (*pads_shm::seats(real, &indices).get(i)?)?;
+    let (_, generation) = observed.into_iter().find(|&(slot, _)| slot == k)?;
+    Some((s, k, generation))
+}
+
 fn shared_at_after_probe(i: usize) -> Option<(&'static Shared, usize)> {
     let s = shared()?;
     let real = refresh_real_snapshot(Some(i));
@@ -482,18 +534,44 @@ fn steam_input_pads_with(
     out
 }
 
-/// Rumble on XInput slot `i`.
-pub fn rumble(i: usize, low: u16, high: u16) {
-    if !steam_input_enabled() || !calibration().rumble_enabled {
+fn shared_rumble_command(slot_index: usize, slot: &pads_shm::Slot,
+    device_id: u32, connection: u32, mask: u32, motors: [u16; 2],
+) -> Option<SavedRumble> {
+    if device_id == 0 || connection == 0 || slot.rumble_generation() != connection { return None; }
+    let state = slot.read()?;
+    (state.device_id == device_id && pads_shm::family_allowed(mask, state.family)
+        && slot.rumble_generation() == connection).then_some(SavedRumble {
+        slot: slot_index, generation: connection, motors,
+    })
+}
+
+/// Rumble the exact connection observed by the Steam Input handle resolver.
+/// Never translate that handle back into an independently refreshed seat.
+pub(crate) fn rumble(seat: LegacySeat, low: u16, high: u16) {
+    let mut saved = LAST_RUMBLE.lock().unwrap_or_else(|e| e.into_inner());
+    if !steam_input_enabled() || !calibration().rumble_enabled || !XINPUT_ENABLED.load(Ordering::Acquire) {
         return;
     }
-    if let Some((s, k)) = shared_at(i) {
-        if mapped_writable() {
-            s.slots[k].set_rumble(low, high);
+    let mask = family_mask();
+    match seat {
+        LegacySeat::Shared { slot, device_id, connection } => {
+            if !mapped_writable() { return; }
+            let Some(native_slot) = shared().and_then(|s| s.slots.get(slot)) else { return; };
+            let Some(command) = shared_rumble_command(slot, native_slot, device_id, connection, mask, [low, high])
+                else { return; };
+            command.apply(slot, native_slot, true, true);
+            saved.record_steam(command);
         }
-    } else if let Some(x) = XINPUT.as_ref() {
-        let mut v = [low, high];
-        call_primary_set(x, i as u32, &mut v);
+        LegacySeat::NativeXInput { slot, connection } => {
+            if slot >= 4 || connection == 0 || mask & pads_shm::FAMILY_XBOX == 0 { return; }
+            let Some(x) = XINPUT.as_ref() else { return; };
+            if !real_sample(x, slot).is_some_and(|(_, observed)| observed == connection) { return; }
+            let real = REAL.lock().unwrap_or_else(|e| e.into_inner());
+            if real.connected[slot] && real.connections[slot] == connection {
+                let mut v = [low, high];
+                call_primary_set(x, slot as u32, &mut v);
+            }
+        }
     }
 }
 
@@ -1140,17 +1218,14 @@ fn serve_get_state_with_shared<'slot>(
 
 fn serve_set_state(i: u32, v: *mut [u16; 2], real_fn: Option<SetState>, bypass_shared: bool) -> u32 {
     if !bypass_shared && !v.is_null() && (i as usize) < 4 {
-        if let Some((s, k)) = shared_at(i as usize) {
+        if let Some((s, k, generation)) = shared_rumble_at(i as usize) {
             let req = unsafe { v.read_unaligned() };
-            let generation = s.slots[k].rumble_generation();
-            LAST_RUMBLE.lock().unwrap_or_else(|e| e.into_inner())[i as usize] = Some(SavedRumble { slot: k, generation, motors: req });
+            let mut saved = LAST_RUMBLE.lock().unwrap_or_else(|e| e.into_inner());
+            let command = SavedRumble { slot: k, generation, motors: req };
+            if s.slots[k].rumble_generation() != generation { return ERROR_SUCCESS; }
+            saved.record_xinput(i as usize, command);
             if mapped_writable() {
-                let [low, high] = if XINPUT_ENABLED.load(Ordering::Acquire) && calibration().rumble_enabled {
-                    req
-                } else {
-                    [0, 0]
-                };
-                s.slots[k].set_rumble_for(generation, low, high);
+                command.apply(k, &s.slots[k], XINPUT_ENABLED.load(Ordering::Acquire), calibration().rumble_enabled);
             }
             return ERROR_SUCCESS;
         }
@@ -1282,23 +1357,49 @@ fn serve_get_keystroke(user: u32, reserved: u32, out: *mut Keystroke, real_fn: O
 
 fn serve_enable(enable: i32, real_fn: Option<EnableFn>) {
     let on = enable != 0;
-    let prev = XINPUT_ENABLED.swap(on, Ordering::AcqRel);
-    if prev != on {
-        for slot in 0..4 {
-            PACKET_BUMP[slot].fetch_add(1, Ordering::Relaxed);
-        }
-        if !on {
-            KEYSTROKES.lock().unwrap_or_else(|e| e.into_inner()).clear_all();
-        }
-        if mapped_writable() {
-            let saved = *LAST_RUMBLE.lock().unwrap_or_else(|e| e.into_inner());
-            let cal_rumble = calibration().rumble_enabled;
-            for (slot, command) in saved.into_iter().enumerate() {
-                if let Some((s, k)) = shared_at(slot) {
+    {
+        // Serialize publication of the XInput enable flag and motor commands.
+        // A SetState that sampled "on" cannot write after the focus-off zero.
+        let mut saved = LAST_RUMBLE.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = XINPUT_ENABLED.swap(on, Ordering::AcqRel);
+        if prev != on {
+            for slot in 0..4 {
+                PACKET_BUMP[slot].fetch_add(1, Ordering::Relaxed);
+            }
+            if !on {
+                KEYSTROKES.lock().unwrap_or_else(|e| e.into_inner()).clear_all();
+            }
+            // Steam Input has no saved-focus-resume contract. Retire its
+            // direct commands on disable even when an exact stop is unavailable.
+            let steam = if !on { std::mem::replace(&mut saved.steam, [None; pads_shm::SLOTS]) }
+                else { [None; pads_shm::SLOTS] };
+            if mapped_writable() && let Some(s) = shared() {
+                for cmd in steam.into_iter().flatten() {
+                    if let Some(slot) = s.slots.get(cmd.slot) {
+                        cmd.apply(cmd.slot, slot, false, false);
+                    }
+                }
+                let cal_rumble = calibration().rumble_enabled;
+                for (index, entry) in saved.xinput.iter_mut().enumerate() {
+                    let Some(cmd) = *entry else { continue; };
+                    let Some(slot) = s.slots.get(cmd.slot) else { *entry = None; continue; };
+                    if slot.rumble_generation() != cmd.generation {
+                        *entry = None;
+                        continue;
+                    }
                     if !on || !cal_rumble {
-                        s.slots[k].set_rumble(0, 0);
-                    } else if let Some(cmd) = command.filter(|cmd| cmd.slot == k) {
-                        s.slots[k].set_rumble_for(cmd.generation, cmd.motors[0], cmd.motors[1]);
+                        // The old controller may have moved to another XInput
+                        // seat. Stop its original SHM generation, not the new
+                        // occupant of that index.
+                        cmd.apply(cmd.slot, slot, false, cal_rumble);
+                    } else if shared_rumble_at(index).is_some_and(|(current, k, generation)|
+                        std::ptr::eq(s, current) && k == cmd.slot && generation == cmd.generation)
+                    {
+                        cmd.apply(cmd.slot, slot, true, cal_rumble);
+                    } else {
+                        // No restore on a changed seat, even if a later poll
+                        // might put the same controller back at this index.
+                        *entry = None;
                     }
                 }
             }
@@ -1727,6 +1828,72 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     #[test]
+    fn w53_saved_rumble_focus_stop_and_restore_are_generation_bound() {
+        // Like pads_shm's own slot tests, these are inert atomics in process
+        // memory: no XInput DLL, driver, shared mapping or real controller.
+        let slots: [pads_shm::Slot; 2] =
+            std::array::from_fn(|_| unsafe { std::mem::zeroed() });
+        let state = pads_shm::State { device_id: 42, ..Default::default() };
+        for slot in &slots { slot.write(Some(state)); }
+        let command = SavedRumble { slot: 0, generation: slots[0].rumble_generation(), motors: [1, 164] };
+        command.apply(0, &slots[0], true, true);
+        assert_eq!(slots[0].rumble(), (1, 164));
+        command.apply(0, &slots[0], false, true);
+        assert_eq!(slots[0].rumble(), (0, 0));
+        command.apply(0, &slots[0], true, false);
+        assert_eq!(slots[0].rumble(), (0, 0));
+        command.apply(0, &slots[0], true, true);
+        assert_eq!(slots[0].rumble(), (1, 164));
+
+        slots[1].set_rumble(70, 90);
+        command.apply(1, &slots[1], false, true);
+        command.apply(1, &slots[1], true, true);
+        assert_eq!(slots[1].rumble(), (70, 90));
+
+        slots[0].write(None);
+        slots[0].write(Some(state)); // same device id, new connection
+        assert_ne!(slots[0].rumble_generation(), command.generation);
+        slots[0].set_rumble(200, 300);
+        command.apply(0, &slots[0], false, true);
+        command.apply(0, &slots[0], true, true);
+        command.apply(0, &slots[0], true, false);
+        assert_eq!(slots[0].rumble(), (200, 300));
+    }
+
+    #[test]
+    fn w53_steam_rumble_admission_and_focus_ledger_never_replay_a_newer_writer() {
+        let slots: [pads_shm::Slot; 2] =
+            std::array::from_fn(|_| unsafe { std::mem::zeroed() });
+        let state = pads_shm::State { device_id: 42, family: pads_shm::SLOT_FAMILY_XBOX,
+            ..Default::default() };
+        slots[0].write(Some(state));
+        let generation = slots[0].rumble_generation();
+        assert!(shared_rumble_command(0, &slots[0], 43, generation, pads_shm::FAMILY_ALL, [7, 8]).is_none());
+        assert!(shared_rumble_command(0, &slots[0], 42, generation, 0, [7, 8]).is_none());
+        let first = shared_rumble_command(0, &slots[0], 42, generation,
+            pads_shm::FAMILY_ALL, [7, 8]).unwrap();
+        let mut ledger = RumbleRequests { xinput: [None; 4], steam: [None; pads_shm::SLOTS] };
+        ledger.record_xinput(2, first);
+        ledger.record_xinput(0, first);
+        assert!(ledger.xinput[2].is_none());
+        let latest = SavedRumble { motors: [9, 10], ..first };
+        ledger.record_steam(latest);
+        assert!(ledger.xinput.iter().all(Option::is_none));
+        assert_eq!(ledger.steam[0].unwrap().motors, [9, 10]);
+        ledger.record_xinput(1, first);
+        assert!(ledger.steam[0].is_none());
+        assert_eq!(ledger.xinput[1].unwrap().motors, [7, 8]);
+
+        slots[0].write(None);
+        slots[0].write(Some(state));
+        assert!(shared_rumble_command(0, &slots[0], 42, generation,
+            pads_shm::FAMILY_ALL, [7, 8]).is_none());
+        slots[0].set_rumble(99, 100);
+        latest.apply(0, &slots[0], false, false);
+        assert_eq!(slots[0].rumble(), (99, 100));
+    }
+
+    #[test]
     fn hooks_dotnet_but_not_windows() {
         let win = "c:\\windows\\";
         // Windows' own modules and XInput itself stay real.
@@ -1762,7 +1929,8 @@ mod tests {
         assert!(shared().is_none(), "not live before the app writes");
         s.magic.store(pads_shm::MAGIC, Ordering::Release);
         s.heartbeat.store(pads_shm::now_ms(), Ordering::Relaxed);
-        s.slots[0].write(Some(State { packet: 3, buttons: 0x1000 | GUIDE, lt: 200, ly: 32767, ..Default::default() }));
+        s.slots[0].write(Some(State { device_id: 42, packet: 3, buttons: 0x1000 | GUIDE,
+            lt: 200, ly: 32767, ..Default::default() }));
 
         let pads = all();
         let i = pads_shm::seats(real_connected(), &[0]).iter().position(Option::is_some).expect("a free slot");
@@ -1776,7 +1944,8 @@ mod tests {
 
         assert_eq!(unsafe { hook_set_state(i as u32, &mut [100, 200]) }, 0);
         assert_eq!(s.slots[0].rumble(), (100, 200));
-        rumble(i, 7, 8);
+        let seat = steam_input_pads()[i].unwrap().legacy_seat.unwrap();
+        rumble(seat, 7, 8);
         assert_eq!(s.slots[0].rumble(), (7, 8));
 
         let mut caps = [0u8; 20];
@@ -1789,7 +1958,9 @@ mod tests {
         unsafe { hook_enable(0) };
         assert_eq!(unsafe { hook_get_state(i as u32, &mut p) }, 0);
         assert_eq!(p.buttons, 0);
+        assert_eq!(s.slots[0].rumble(), (0, 0));
         unsafe { hook_enable(1) };
+        assert_eq!(s.slots[0].rumble(), (0, 0), "direct Steam Input is not a saved XInput command");
 
         // GetProcAddress on XInput hands out ours (before inline hooking); other lookups are untouched.
         assert!(XINPUT.is_some());
