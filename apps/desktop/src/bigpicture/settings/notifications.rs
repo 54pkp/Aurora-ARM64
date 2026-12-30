@@ -1553,6 +1553,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
         observation.is_some(), download_playing_reason, launcher));
     if launcher {
         notification_provider::append(&mut rows, bp, f, ctx);
+        dropdowns::wishlist_category_picker::append(&mut rows, bp, f, ctx);
         rows.append(&mut supplemental);
     }
     let policy = &bp.settings.notif_policy;
