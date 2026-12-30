@@ -1255,6 +1255,7 @@ pub(super) fn validate_rollback_target(
 }
 
 impl Catalog {
+    #[cfg(test)]
     pub(super) fn visible_row_id(&self, id: Id, filter: &SearchTerms) -> Option<Id> {
         // A refresh may retain the manifest but replace author/filter fields.
         // Verify the actually visible current row, not yesterday's focus ID.
