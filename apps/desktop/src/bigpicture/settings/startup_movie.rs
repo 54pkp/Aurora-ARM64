@@ -60,6 +60,7 @@ impl Scope {
 struct LoadGate {
     login: Option<(u64, u64)>,
     requested_at: Option<f64>,
+    refreshing: Option<Id>,
 }
 
 impl LoadGate {
@@ -67,6 +68,13 @@ impl LoadGate {
         if self.login != login {
             self.login = login;
             self.requested_at = None;
+            self.refreshing = None;
+        }
+    }
+
+    fn observe_catalog(&mut self, available: bool, stamp: Id) {
+        if available && self.refreshing.is_some_and(|old| old != stamp) {
+            self.refreshing = None;
         }
     }
 
@@ -84,10 +92,11 @@ impl LoadGate {
             && self.requested_at.is_none_or(|at| now - at >= REQUEST_WAIT)
     }
 
-    fn refresh(&mut self, login: (u64, u64), now: f64) -> bool {
+    fn refresh(&mut self, login: (u64, u64), now: f64, stamp: Id) -> bool {
         // A stale action cannot re-arm the gate for another login.
         if self.login != Some(login) || !self.may_refresh(now) { return false; }
         self.requested_at = Some(now);
+        self.refreshing = Some(stamp);
         true
     }
 
@@ -100,12 +109,15 @@ impl LoadGate {
             return false;
         }
         self.requested_at = Some(now);
+        self.refreshing = None;
         true
     }
 }
 
 thread_local! {
-    static LOAD: Cell<LoadGate> = const { Cell::new(LoadGate { login: None, requested_at: None }) };
+    static LOAD: Cell<LoadGate> = const { Cell::new(LoadGate {
+        login: None, requested_at: None, refreshing: None,
+    }) };
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -405,7 +417,7 @@ fn loc(token: &str, fallback: &str) -> String {
     i18n::steam_loc_or(token, fallback)
 }
 
-fn request_catalog(scope: Scope, available: bool, f: &mut Frame<'_>, retry: bool) {
+fn request_catalog(scope: Scope, available: bool, f: &mut Frame<'_>, ctx: &egui::Context, retry: bool) {
     let send = LOAD.with(|slot| {
         let mut gate = slot.get();
         let send = gate.request(scope.login(), available, f.now, retry);
@@ -414,6 +426,8 @@ fn request_catalog(scope: Scope, available: bool, f: &mut Frame<'_>, retry: bool
     });
     if send {
         send_catalog_read(f);
+        // Without any worker result, wake once to expose Retry at its real deadline.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(REQUEST_WAIT));
     }
 }
 
@@ -435,7 +449,7 @@ fn refresh_available_act(scope: Scope, stamp: Id, observed: Selection) -> Act {
         }
         let send = LOAD.with(|slot| {
             let mut gate = slot.get();
-            let send = gate.refresh(scope.login(), f.now);
+            let send = gate.refresh(scope.login(), f.now, stamp);
             slot.set(gate);
             send
         });
@@ -683,16 +697,34 @@ fn append_saver_rows(out: &mut Vec<Row>, scope: Option<Scope>, native: bool,
     }
 }
 
+/// The section already owns a read-only info row. Reuse it for transient
+/// status so polling does not insert/remove a second full-height row under
+/// the Default card or move the following Points Shop/Decky controls.
+fn catalog_intro_value(available: bool, empty: bool, stamp: Id, gate: LoadGate, now: f64) -> &'static str {
+    if !available {
+        if gate.may_retry(now) { t!("Startup movie list is unavailable.") }
+        else { t!("Loading…") }
+    } else if gate.refreshing == Some(stamp)
+        && gate.requested_at.is_some_and(|at| (0.0..REQUEST_WAIT).contains(&(now - at)))
+    {
+        // A queued re-read is not a verified new receipt. Keep the existing
+        // cards unchanged and retire the indication on new evidence/timeout.
+        t!("Checking…")
+    } else if empty {
+        t!("You don't own any yet. They're in the Points Shop.")
+    } else {
+        t!("Choose an owned startup movie for this device.")
+    }
+}
+
 pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) -> Vec<Row> {
     if bp.settings.steam_theme_nav.is_open() {
         return Vec::new();
     }
-    let mut out = vec![info(
-        loc("#Settings_Customization_StartupVideo", "Startup Movie"),
-        t!("Choose an owned startup movie for this device."),
-    )];
+    let heading = loc("#Settings_Customization_StartupVideo", "Startup Movie");
     let Some(scope) = Scope::capture(bp, f) else {
         reset_load_if_logged_out(f);
+        let mut out = vec![info(heading, t!("Choose an owned startup movie for this device."))];
         out.push(info(
             t!("Default"),
             t!("This page needs a connection to Steam."),
@@ -706,8 +738,17 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
         return out;
     };
     let catalog = Catalog::current(&f.app.state);
-    request_catalog(scope, catalog.available, f, false);
+    request_catalog(scope, catalog.available, f, ctx, false);
     let stamp = catalog.stamp();
+    let gate = LOAD.with(|slot| {
+        let mut gate = slot.get();
+        gate.observe_catalog(catalog.available, stamp);
+        slot.set(gate);
+        gate
+    });
+    let mut out = vec![info(heading, catalog_intro_value(
+        catalog.available, catalog.rows.is_empty(), stamp, gate, f.now,
+    ))];
     let observed = Selection::read(f);
     let current = observed.effective(scope.owner, &catalog);
     let mode = observed.launch_mode(current, catalog.available);
@@ -769,33 +810,17 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
             t!("Your saved startup movie is unavailable. Using the default for now."),
         ));
     }
-    if !catalog.available {
-        let can_retry = LOAD.with(|slot| slot.get().may_retry(f.now));
-        out.push(info(
-            t!("Startup movie"),
-            if can_retry {
-                t!("Startup movie list is unavailable.")
-            } else {
-                t!("Loading…")
-            },
-        ));
-        if can_retry {
-            out.push(row_button(
-                scope.key(stamp, "retry"),
-                icons::REFRESH,
-                t!("Retry").into(),
-                false,
-                act(move |bp, f, ctx| {
-                    if let Some(current) = still_current(scope, stamp, bp, f, ctx) {
-                        request_catalog(scope, current.available, f, true);
-                    }
-                }),
-            ));
-        }
-    } else if catalog.rows.is_empty() {
-        out.push(info(
-            t!("Startup movie"),
-            t!("You don't own any yet. They're in the Points Shop."),
+    if !catalog.available && gate.may_retry(f.now) {
+        out.push(row_button(
+            scope.key(stamp, "retry"),
+            icons::REFRESH,
+            t!("Retry").into(),
+            false,
+            act(move |bp, f, ctx| {
+                if let Some(current) = still_current(scope, stamp, bp, f, ctx) {
+                    request_catalog(scope, current.available, f, ctx, true);
+                }
+            }),
         ));
     }
 
@@ -804,7 +829,6 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
         // A received inventory can still lack a currently verified resource.
         // Offer an actual bounded re-read, not a fake download or a passive
         // card that silently changes the saved preference.
-        let gate = LOAD.with(|slot| slot.get());
         if gate.may_refresh(f.now) {
             out.push(row_button(scope.key(stamp,"retry"),icons::REFRESH,t!("Retry").into(),false,
                 refresh_available_act(scope,stamp,observed)));
@@ -1236,6 +1260,31 @@ mod tests {
     }
 
     #[test]
+    fn w52_startup_catalog_intro_is_compact_and_never_treats_a_request_as_a_receipt() {
+        let mut gate = LoadGate::default();
+        let tag = Id::unique("old receipt");
+        let changed = Id::unique("new receipt");
+        assert!(gate.request((11, 1), false, 1.0, false));
+        assert_eq!(catalog_intro_value(false, true, tag, gate, 2.0), t!("Loading…"));
+        assert_eq!(catalog_intro_value(false, true, tag, gate, 16.0),
+            t!("Startup movie list is unavailable."));
+        assert_eq!(catalog_intro_value(true, true, tag, gate, 16.0),
+            t!("You don't own any yet. They're in the Points Shop."));
+        assert!(gate.refresh((11, 1), 16.0, tag));
+        assert_eq!(catalog_intro_value(true, true, tag, gate, 16.1), t!("Checking…"));
+        assert_eq!(catalog_intro_value(true, false, changed, gate, 16.2),
+            t!("Choose an owned startup movie for this device."));
+        assert_eq!(catalog_intro_value(true, true, tag, gate, 31.0),
+            t!("You don't own any yet. They're in the Points Shop."));
+        gate.observe_catalog(true, changed);
+        assert_eq!(catalog_intro_value(true, true, tag, gate, 16.2),
+            t!("You don't own any yet. They're in the Points Shop."));
+        gate.observe(Some((12, 2)));
+        assert_eq!(catalog_intro_value(true, true, tag, gate, 16.2),
+            t!("You don't own any yet. They're in the Points Shop."));
+    }
+
+    #[test]
     fn w52_startup_available_but_missing_media_can_recheck_only_current_catalog() {
         let mut catalog = synthetic_catalog();
         let saved = Selection { owner:11,id:9,resume:true,..Selection::default() };
@@ -1251,20 +1300,20 @@ mod tests {
         catalog.rows[0].playable=None;
         assert!(catalog.needs_available_refresh(saved,11));
         let mut gate=LoadGate::default();
-        assert!(!gate.refresh((11,1),0.0));
+        assert!(!gate.refresh((11,1),0.0,Id::NULL));
         assert!(!gate.request((11,1),true,1.0,false));
         assert!(gate.may_refresh(1.0));
-        assert!(gate.refresh((11,1),1.0));
-        assert!(!gate.refresh((11,1),1.0));
-        assert!(!gate.refresh((11,1),15.9));
-        assert!(!gate.refresh((12,2),16.0));
-        assert!(!gate.refresh((11,1),f64::NAN));
-        assert!(gate.refresh((11,1),16.0));
+        assert!(gate.refresh((11,1),1.0,Id::NULL));
+        assert!(!gate.refresh((11,1),1.0,Id::NULL));
+        assert!(!gate.refresh((11,1),15.9,Id::NULL));
+        assert!(!gate.refresh((12,2),16.0,Id::NULL));
+        assert!(!gate.refresh((11,1),f64::NAN,Id::NULL));
+        assert!(gate.refresh((11,1),16.0,Id::NULL));
         assert_eq!(saved.id,9);
         assert!(saved.resume);
         assert!(!gate.request((12,2),true,17.0,false));
-        assert!(!gate.refresh((11,1),40.0));
-        assert!(gate.refresh((12,2),17.0));
+        assert!(!gate.refresh((11,1),40.0,Id::NULL));
+        assert!(gate.refresh((12,2),17.0,Id::NULL));
     }
 
     #[test]
