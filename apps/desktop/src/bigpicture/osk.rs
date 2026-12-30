@@ -1908,6 +1908,10 @@ impl OskState {
             OskInputLanguage::DeDeQwertz => "DeDeQwertz",
             OskInputLanguage::FrFrAzerty => "FrFrAzerty",
             OskInputLanguage::EsEsQwerty => "EsEsQwerty",
+            OskInputLanguage::DaDkQwerty => "DaDkQwerty",
+            OskInputLanguage::NbNoQwerty => "NbNoQwerty",
+            OskInputLanguage::SvSeQwerty => "SvSeQwerty",
+            OskInputLanguage::FiFiQwerty => "FiFiQwerty",
         }
     }
 
@@ -1933,7 +1937,9 @@ impl OskState {
             }
             OskInputLanguage::EnUsQwerty | OskInputLanguage::ZhCnPinyin
             | OskInputLanguage::DeDeQwertz | OskInputLanguage::FrFrAzerty
-            | OskInputLanguage::EsEsQwerty => {
+            | OskInputLanguage::EsEsQwerty | OskInputLanguage::DaDkQwerty
+            | OskInputLanguage::NbNoQwerty | OskInputLanguage::SvSeQwerty
+            | OskInputLanguage::FiFiQwerty => {
                 // Sensitive fields (`chinese_layout == false`) strictly block Pinyin.
                 self.pinyin_enabled = false;
                 self.cyrillic = false;
@@ -2110,7 +2116,7 @@ impl OskState {
     pub fn rows(&self) -> [std::borrow::Cow<'static, str>; 4] {
         use std::borrow::Cow;
         if let Some(matrix) = direct_layouts::matrix(self.current_language()) {
-            return if self.symbols { direct_layouts::compact_symbols() }
+            return if self.symbols { direct_layouts::compact_symbols(self.current_language()) }
                 else { matrix.compact_rows(self.shift, self.caps) }.map(Cow::Owned);
         }
         let rows = if self.symbols {
@@ -5933,7 +5939,7 @@ fn draw_panel(
                             KeyOp::EmojiItem(item), tint, tint.map(|_| "Tone"));
                     }
                 } else {
-                    let ch = if native_matrix.is_some() { direct_layouts::SYMBOLS[ri][ci] }
+                    let ch = if native_matrix.is_some() { direct_layouts::symbols(language)[ri][ci] }
                         else { STEAM_SYMBOL_KEYS[ri][ci] };
                     let mut utf8 = [0; 4];
                     push_cap(extra_page.key_id(ri, ci), rect, ch.encode_utf8(&mut utf8), None, None,
@@ -15171,6 +15177,14 @@ mod tests {
             (FrFrAzerty, 1, 0, 1, 'a', 'A'),
             (EsEsQwerty, 2, 9, 10, 'ñ', 'Ñ'),
             (EsEsQwerty, 0, 12, 12, '¡', '¿'),
+            (DaDkQwerty, 2, 9, 10, 'æ', 'Æ'),
+            (DaDkQwerty, 2, 10, 11, 'ø', 'Ø'),
+            (NbNoQwerty, 2, 9, 10, 'ø', 'Ø'),
+            (NbNoQwerty, 2, 10, 11, 'æ', 'Æ'),
+            (SvSeQwerty, 2, 9, 10, 'ö', 'Ö'),
+            (FiFiQwerty, 2, 10, 11, 'ä', 'Ä'),
+            (DaDkQwerty, 1, 10, 11, 'å', 'Å'),
+            (FiFiQwerty, 0, 4, 4, '4', '¤'),
         ] {
             for scale in [1.0, 1.25, 1.42, 1.5] {
                 for (shift, expected) in [(false, plain), (true, shifted)] {
@@ -15236,7 +15250,7 @@ mod tests {
     #[test]
     fn w52_native_catalog_symbol_page_emits_shared_bracket_and_currency() {
         use OskInputLanguage::*;
-        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty] {
+        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty, DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty] {
             let ctx = m5_steam_context();
             let mut state = w41_steam_fixture();
             state.apply_preferences(OskPreferences {
@@ -15245,6 +15259,8 @@ mod tests {
             state.symbols = true;
             assert!(state.rows().iter().any(|row| row.contains('[')));
             assert!(state.rows().iter().any(|row| row.contains('€')));
+            let nordic = matches!(lang, DaDkQwerty | NbNoQwerty | SvSeQwerty | FiFiQwerty);
+            if nordic { assert!(state.rows().iter().any(|row| row.contains('$'))); }
             state.symbols = false;
             state.set_steam_extra_page(SteamExtraPage::Symbols);
             let frame = |state: &mut OskState, at, events| {
@@ -15252,7 +15268,9 @@ mod tests {
             };
             frame(&mut state, 1.0, vec![]);
             frame(&mut state, 1.1, vec![]);
-            for (i, (row, col, expected)) in [(0, 6, '['), (2, 6, '€')].into_iter().enumerate() {
+            let mut cases = vec![(0, 6, '['), (2, 6, '€')];
+            if nordic { cases.push((2, 3, '$')); }
+            for (i, (row, col, expected)) in cases.into_iter().enumerate() {
                 let at = 1.2 + i as f64 * 0.2;
                 let hit = w41_cap_rect(&state, SteamExtraPage::Symbols.key_id(row, col)).center();
                 assert!(frame(&mut state, at, w18_osk_pointer_edge(hit, true)).is_empty());
@@ -15295,6 +15313,44 @@ mod tests {
         state.sync_target(Id::unique("native-catalog-replacement-owner"), "");
         assert_eq!(state.current_language(), DeDeQwertz);
         assert_eq!(state.prefs.current_layout, Some(DeDeQwertz));
+    }
+
+    #[test]
+    fn w52_nordic_layout_retires_touch_across_different_and_shared_matrices() {
+        use OskInputLanguage::*;
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        let prefs = OskPreferences {
+            enabled_languages: vec![DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty],
+            current_layout: Some(DaDkQwerty), ..Default::default()
+        };
+        state.apply_preferences(prefs.clone());
+        state.sync_target(Id::unique("nordic-original-owner"), "");
+        let frame = |state: &mut OskState, time, events| {
+            w41_steam_synthetic_frame(&ctx, state, 1.5, time, events, OskInput::default()).0
+        };
+        frame(&mut state, 1.0, vec![]);
+        frame(&mut state, 1.1, vec![]);
+        let id = Id::unique(("bp-osk-k", 2usize, 10usize));
+        for (i, (to, expected)) in [(NbNoQwerty, 'ø'), (SvSeQwerty, 'ö'), (FiFiQwerty, 'ö'), (DaDkQwerty, 'æ')].into_iter().enumerate() {
+            let at = 2.0+i as f64;
+            let old = w41_cap_rect(&state, id);
+            assert!(frame(&mut state, at, w18_osk_pointer_edge(old.center(), true)).is_empty());
+            let revision = state.native_layout_revision;
+            state.switch_layout();
+            assert_eq!(state.current_language(), to);
+            assert_ne!(state.native_layout_revision, revision);
+            frame(&mut state, at+0.1, vec![]);
+            assert_eq!(old, w41_cap_rect(&state, id));
+            assert!(frame(&mut state, at+0.2, w18_osk_pointer_edge(old.center(), false)).is_empty());
+            assert!(frame(&mut state, at+0.3, w18_osk_pointer_edge(old.center(), true)).is_empty());
+            assert_eq!(frame(&mut state, at+0.4, w18_osk_pointer_edge(old.center(), false)), [OverlayAction::Char(expected)]);
+            assert!(!state.composing());
+        }
+        state.reset_focus();
+        state.sync_target(Id::unique("nordic-replacement-owner"), "");
+        assert_eq!(state.current_language(), DaDkQwerty);
+        assert_eq!(state.prefs,prefs);
     }
 
     #[test]
@@ -16679,6 +16735,43 @@ mod w52_osk_position_visit_tests {
         assert_eq!((receipt.from,receipt.to),(Ru,En));
         assert_eq!(state.prefs,saved);
         assert!(w52_globe_receipt_frame(&ctx,&mut state,1.3,OskInput::default(),vec![],false).1.is_none());
+    }
+
+    #[test]
+    fn w52_nordic_globe_touch_receipts_keep_four_independent_layout_identities() {
+        use OskInputLanguage::*;
+        let ctx = m5_steam_context();
+        let mut saved = OskPreferences {
+            enabled_languages: vec![DaDkQwerty, NbNoQwerty, SvSeQwerty, FiFiQwerty],
+            current_layout: Some(DaDkQwerty), ..Default::default()
+        };
+        let mut state = w41_steam_fixture();
+        state.apply_preferences(saved.clone());
+        state.sync_target(Id::unique("nordic-globe"), "");
+        let frame = |state: &mut OskState, now, events| {
+            w52_globe_receipt_frame(&ctx,state,now,OskInput::default(),events,false)
+        };
+        assert!(frame(&mut state,1.0,vec![]).1.is_none());
+        for (i,to) in [NbNoQwerty,SvSeQwerty,FiFiQwerty,DaDkQwerty].into_iter().enumerate() {
+            let at=2.0+i as f64;
+            assert!(frame(&mut state,at,vec![]).1.is_none());
+            let pos=w41_cap_rect(&state,Id::unique(("bp-osk-k",4usize,1usize))).center();
+            assert!(frame(&mut state,at+0.1,w18_osk_pointer_edge(pos,true)).1.is_none());
+            let (actions,receipt)=frame(&mut state,at+0.2,w18_osk_pointer_edge(pos,false));
+            assert!(actions.is_empty());
+            let receipt=receipt.expect("actual Nordic Globe touch");
+            assert_eq!((receipt.from,receipt.to),(saved.current_layout.unwrap(),to));
+            assert_eq!(receipt.before,saved);
+            assert_eq!(state.prefs,saved);
+            assert_eq!(state.current_language(),to);
+            assert!(saved.select_layout(to));
+            ctx.data_mut(|d|d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY),saved.clone()));
+            state.accept_globe_confirmation(saved.clone());
+            state.sync_target(Id::unique(("next-nordic-globe",i)),"");
+            assert_eq!(state.current_language(),to);
+            assert_eq!(state.prefs,saved);
+            assert!(frame(&mut state,at+0.3,vec![]).1.is_none());
+        }
     }
 
     #[test]
