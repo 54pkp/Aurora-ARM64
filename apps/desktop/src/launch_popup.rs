@@ -1626,11 +1626,22 @@ struct ProgressOwner {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-#[derive(Default)]
-struct ProgressInput {
+type ProgressInput = ProgressInputFor<client::ShaderPreparationTicket>;
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct ProgressInputFor<T> {
     last: Option<(ProgressOwner, u64)>,
     generation: u64,
     pointer_down: bool,
+    offered_skip: Option<T>,
+    submitted_skip: Option<T>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl<T> Default for ProgressInputFor<T> {
+    fn default() -> Self {
+        Self { last: None, generation: 0, pointer_down: false, offered_skip: None, submitted_skip: None }
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1641,7 +1652,29 @@ struct ProgressEdges {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-impl ProgressInput {
+impl<T: Eq> ProgressInputFor<T> {
+    fn observe_shader_skip(&mut self, ticket: Option<T>) -> bool {
+        let ticket = ticket.filter(|ticket| self.submitted_skip.as_ref() != Some(ticket));
+        if self.offered_skip != ticket {
+            // Counts can change in place; a different worker or withdrawn
+            // offer cannot inherit the old pointer press or confirm edge.
+            self.revoke();
+            self.offered_skip = ticket;
+        }
+        self.offered_skip.is_some()
+    }
+
+    fn submit_skip(&mut self, current: Option<T>) -> Option<T>
+    where T: Clone {
+        let ticket = current?;
+        if self.offered_skip.as_ref() != Some(&ticket)
+            || self.submitted_skip.as_ref() == Some(&ticket) {
+            return None;
+        }
+        self.submitted_skip = Some(ticket.clone());
+        Some(ticket)
+    }
+
     fn revoke(&mut self) {
         self.last = None;
         self.pointer_down = false;
@@ -1697,6 +1730,8 @@ fn owned_progress_action(edges: ProgressEdges, owner_still_current: bool,
 fn merge_progress_actions(keyed: Option<ProgressAction>, clicked: Option<ProgressAction>) -> Option<ProgressAction> {
     if keyed == Some(ProgressAction::Close) || clicked == Some(ProgressAction::Close) {
         Some(ProgressAction::Close)
+    } else if keyed == Some(ProgressAction::Cancel) || clicked == Some(ProgressAction::Cancel) {
+        Some(ProgressAction::Cancel)
     } else {
         keyed.or(clicked)
     }
@@ -2042,7 +2077,7 @@ impl PopupFocus {
         } else if tab && can_cancel {
             self.current = match self.current {
                 ProgressAction::Close => ProgressAction::Cancel,
-                ProgressAction::Cancel => ProgressAction::Close,
+                ProgressAction::Cancel | ProgressAction::SkipShaders => ProgressAction::Close,
             };
             moved = true;
         }
@@ -3865,6 +3900,25 @@ fn popup_shader_stage(
     copy.read_current(state, &scope, local)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn popup_shader_skip_ticket(
+    state: &client::State, progress: &LaunchProgress, popup: &LaunchPopup,
+) -> Option<client::ShaderPreparationTicket> {
+    if !matches!(popup.stage, Stage::Launching) || popup.copy_pending.is_some()
+        || !popup.cancel_request.can_request() {
+        return None;
+    }
+    let scope = state.pending_launch_cancel_scope(popup.app_id)?;
+    if progress_turn_for_popup(progress, state, popup).0 != Some(scope) {
+        return None;
+    }
+    let (copy, admitted) = popup.copy_origin.as_ref()?;
+    if !copy_owner_valid(state, copy) || !admitted.is_some_and(|s| s.same_turn(&scope)) {
+        return None;
+    }
+    copy.read_shader_skip_ticket(state, &scope)
+}
+
 fn popup_shader_detail(state: &client::State, progress: &LaunchProgress, popup: &LaunchPopup,
     local: &local::LocalState) -> Option<String> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4023,7 +4077,10 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let owner = native_progress_owner(app, ctx, pad.is_some());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let input_edges = {
+    let (input_edges, shader_skip_available) = {
+        let ticket = owner.and_then(|_| app.launch_popup.as_ref())
+            .filter(|_| crate::bigpicture::is_steam_skin_ctx(ctx))
+            .and_then(|p| popup_shader_skip_ticket(&app.state, &app.launch_progress, p));
         let p = app.launch_popup.as_mut().expect("progress checked");
         if owner.is_none() {
             p.revoke_progress_input();
@@ -4039,6 +4096,7 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         ));
         let frame = ctx.cumulative_frame_nr();
         let before = p.progress_input.generation;
+        let shader_skip_available = p.progress_input.observe_shader_skip(ticket);
         let edges = p.progress_input.sync(owner, frame, pressed, released, down);
         if p.progress_input.generation != before {
             p.cancel_arm = CancelArm::default();
@@ -4049,8 +4107,10 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         ctx.input_mut(|i| i.events.retain(|event| !matches!(event,
             egui::Event::Key { key: egui::Key::Escape | egui::Key::Enter | egui::Key::Space,
                 pressed: true, repeat: true, .. })));
-        edges
+        (edges, shader_skip_available)
     };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let shader_skip_available = false;
     // The exact owned, continuously visible preparation frame can hand off
     // one native menu opener. It never replays the old batch nor makes a
     // cancellation/terminal event. All deadlines above still run covered.
@@ -4126,7 +4186,7 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
             (false, None)
         } else if let Some(abort) = steam_abort {
             let _ = p.focus.sync(can_cancel, frame);
-            (false, handle_steam_launch_input(ctx, abort, focused, pad))
+            (false, handle_steam_launch_input_with_skip(ctx, abort, focused, pad, shader_skip_available))
         } else {
             let armed = p.focus.sync(can_cancel, frame);
             let (mut moved, mut key_action) = if focused && pad.is_some() {
@@ -4153,6 +4213,7 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
             preparation,
             steam_abort,
             (cancel_allowed, cancel_scope),
+            shader_skip_available,
             ProgressPresentation {
                 scale: s,
                 reduced_motion,
@@ -4176,7 +4237,7 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
                     app.launch_progress.progress_modal_owner = None;
                 }
             }
-            return; // final owner must still authorize either Close or Cancel
+            return; // final owner must still authorize Close, Cancel or Skip
         }
         owned_progress_action(input_edges, owner_still_current, key_action, click_action)
     };
@@ -4205,6 +4266,21 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         ctx.request_repaint();
     }
     match action {
+        Some(ProgressAction::SkipShaders) => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if steam_skin {
+                let current = app.launch_popup.as_ref().filter(|p| p.instance == instance)
+                    .and_then(|p| popup_shader_skip_ticket(&app.state, &app.launch_progress, p));
+                if let Some(ticket) = app.launch_popup.as_mut()
+                    .and_then(|p| p.progress_input.submit_skip(current))
+                {
+                    app.client.send(client::Command::SkipShaderCompileScoped { ticket });
+                    nav_sound::play_with_policy(Cue::Confirm, policy);
+                }
+            }
+            // Do not close or report success until the actor publishes its
+            // actual skip/reap receipt; this is only a submitted request.
+        }
         Some(ProgressAction::Cancel) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let Some(original) = _cancel_original
@@ -4329,6 +4405,7 @@ enum ProgressAction {
     #[default]
     Close,
     Cancel,
+    SkipShaders,
 }
 
 #[derive(Clone, Copy)]
@@ -4610,32 +4687,45 @@ fn steam_launch_abort_presented(popup: &LaunchPopup, preparation: Preparation, n
     } else { probe }
 }
 
-/// B/Escape is consumed in all three states; directional/confirm keys never
-/// mutate the underlying launcher while this stage owns its input.
+/// An unarmed frame still consumes the old batch, but offers no action.
 fn handle_steam_launch_input(
     ctx: &egui::Context,
     abort: SteamLaunchAbort,
     focused: bool,
     pad: Option<(i8, bool, bool)>,
 ) -> Option<ProgressAction> {
-    let escape = if focused && pad.is_some() {
+    handle_steam_launch_input_with_skip(ctx, abort, focused, pad, false)
+}
+
+fn handle_steam_launch_input_with_skip(
+    ctx: &egui::Context,
+    abort: SteamLaunchAbort,
+    focused: bool,
+    pad: Option<(i8, bool, bool)>,
+    skip_available: bool,
+) -> Option<ProgressAction> {
+    let (escape, confirm) = if focused && pad.is_some() {
         ctx.input_mut(|i| {
             let esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+            let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
             let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
             let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
             let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
             let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
             let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
-            esc
+            (esc, enter || space)
         })
     } else {
-        false
+        (false, false)
     };
     let pad_cancel = focused && pad.is_some_and(|(_, _, close)| close);
     if escape || pad_cancel {
         abort.back_action()
+    } else if focused && skip_available && pad.is_some_and(|(dir, accept, _)| {
+        dir == 0 && (accept || confirm)
+    }) {
+        Some(ProgressAction::SkipShaders)
     } else {
         None
     }
@@ -4759,6 +4849,7 @@ fn paint_steam_launch_stage(
     popup: &LaunchPopup,
     abort: SteamLaunchAbort,
     cancel_scope: Option<client::LaunchScope>,
+    shader_skip_available: bool,
     focused: bool,
     presentation: ProgressPresentation,
 ) -> Option<ProgressAction> {
@@ -4792,7 +4883,7 @@ fn paint_steam_launch_stage(
     let action_label = if footer_action==Some(ProgressAction::Close) { t!("Close") }
         else { abort_label.as_str() };
 
-    let mut prompts = Vec::with_capacity(2);
+    let mut prompts = Vec::with_capacity(3);
     prompts.push(FooterPrompt {
         glyph: guide_glyph,
         label: menu_label.as_str(),
@@ -4807,6 +4898,17 @@ fn paint_steam_launch_stage(
             align_left: false,
             flashed: false,
             hint_index: 1,
+        });
+    }
+
+    if shader_skip_available {
+        let skip_press = if presentation.swap_face_ink { Press::B } else { Press::A };
+        prompts.push(FooterPrompt {
+            glyph: SteamGlyph::from_press(skip_press, family),
+            label: t!("Skip"),
+            align_left: false,
+            flashed: false,
+            hint_index: 2,
         });
     }
 
@@ -4865,6 +4967,13 @@ fn paint_steam_launch_stage(
                             vec2(item_rect.width().max(min_target), item_rect.height().max(min_target)),
                         )
                         .intersect(footer_rect);
+                        // Grow vertically but never across the adjacent Skip prompt.
+                        let hit = if shader_skip_available {
+                            hit.intersect(egui::Rect::from_min_max(
+                                pos2(item_rect.left(), footer_rect.top()),
+                                pos2(item_rect.right(), footer_rect.bottom()),
+                            ))
+                        } else { hit };
                         if hit.is_positive()
                             && ui
                                 .interact(
@@ -4877,6 +4986,24 @@ fn paint_steam_launch_stage(
                         {
                             action = footer_action;
                         }
+                    }
+                }
+                if focused && shader_skip_available && action.is_none()
+                    && let Some((_, item_rect)) = hit_rects.iter().find(|(idx, _)| *idx == 2)
+                {
+                    let hit = egui::Rect::from_min_max(
+                        pos2(item_rect.left(), footer_rect.top()),
+                        pos2(item_rect.right(), footer_rect.bottom()),
+                    ).intersect(footer_rect);
+                    if hit.is_positive() && !hit_rects.iter().any(|(idx, other)| {
+                        *idx != 2 && hit.intersect(*other).is_positive()
+                    }) && ui.interact(
+                        hit,
+                        egui::Id::unique(("bp-launch-skip-footer", popup.app_id, popup.instance,
+                            popup.progress_widget_generation())),
+                        Sense::click(),
+                    ).clicked_by(Primary) {
+                        action = Some(ProgressAction::SkipShaders);
                     }
                 }
             });
@@ -4930,7 +5057,7 @@ fn progress_card_scaled(
 ) -> Option<ProgressAction> {
     let steam_abort = crate::bigpicture::is_steam_skin_ctx(ctx)
         .then(|| steam_launch_abort(popup, preparation, ctx.input(|i| i.time)));
-    progress_card_scaled_with_abort(ctx, t, popup, preparation, steam_abort, (true, None), presentation)
+    progress_card_scaled_with_abort(ctx, t, popup, preparation, steam_abort, (true, None), false, presentation)
 }
 
 fn progress_card_scaled_with_abort(
@@ -4940,6 +5067,7 @@ fn progress_card_scaled_with_abort(
     preparation: Preparation,
     steam_abort: Option<SteamLaunchAbort>,
     (cancel_allowed, cancel_scope): (bool, Option<client::LaunchScope>),
+    shader_skip_available: bool,
     presentation: ProgressPresentation,
 ) -> Option<ProgressAction> {
     use egui::PointerButton::Primary;
@@ -4949,7 +5077,7 @@ fn progress_card_scaled_with_abort(
 
     if let Some(abort) = steam_abort {
         let abort=if abort.can_cancel()&&!cancel_allowed{SteamLaunchAbort::Unavailable}else{abort};
-        return paint_steam_launch_stage(ctx, popup, abort, cancel_scope, focused, presentation);
+        return paint_steam_launch_stage(ctx, popup, abort, cancel_scope, shader_skip_available, focused, presentation);
     }
     let can_cancel = cancel_allowed && preparing && preparation == Preparation::Local;
 
@@ -5669,6 +5797,57 @@ mod tests {
             assert_eq!(progress_deadline(&p, None, None),
                 if request == CancelRequest::Idle { Some(47.0) } else { None });
         }
+    }
+
+    #[test]
+    fn m29h_bp_shader_skip_does_not_cancel_launch() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            let step = |abort, dir, accept, back, offer| handle_steam_launch_input_with_skip(
+                &ctx, abort, true, Some((dir, accept, back)), offer,
+            );
+            let abort = SteamLaunchAbort::Enabled;
+            let skip = step(abort, 0, true, false, true);
+            assert_eq!(skip, Some(ProgressAction::SkipShaders));
+            assert_eq!(step(abort, 0, true, false, false), None);
+            assert_eq!(step(abort, 1, true, false, true), None);
+            assert_eq!(step(SteamLaunchAbort::Delayed, 0, true, false, true), skip);
+            assert_eq!(step(SteamLaunchAbort::Delayed, 0, true, true, true), None);
+            let cancel = step(abort, 0, true, true, true);
+            assert_eq!(cancel, Some(ProgressAction::Cancel));
+            assert_eq!(merge_progress_actions(skip, cancel), cancel);
+            assert_eq!(merge_progress_actions(cancel, skip), cancel);
+            assert_eq!(merge_progress_actions(None, skip), skip);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn m29h_old_shader_skip_cannot_cross_worker() {
+        let popup = LaunchPopup::new(42, "Synthetic".into(), 0.0);
+        let owner = Some(ProgressOwner { account: 7, login_epoch: 11, app: popup.app_id,
+            instance: popup.instance, turn: Some(8), steam_phase: Some(client::LaunchPhase::Prepare),
+            shader_kind: None, preparation: Preparation::Local,
+            abort: Some(SteamLaunchAbort::Enabled), cancel_available: true, viewport: [0; 5],
+            layout_scale: 1.0_f32.to_bits() });
+        let mut input = ProgressInputFor::<u64>::default();
+        assert!(input.observe_shader_skip(Some(100)));
+        assert!(!input.sync(owner, 10, false, false, false).fresh);
+        assert!(input.sync(owner, 11, true, false, true).fresh);
+        // The stage, visible counts and popup are unchanged; only the exact
+        // worker capability has changed. Neither the press nor the old
+        // published ticket can spend the new worker's skip.
+        assert_eq!(input.submit_skip(Some(101)), None);
+        assert!(input.observe_shader_skip(Some(101)));
+        assert_eq!(input.sync(owner, 12, false, true, false), ProgressEdges::default());
+        assert_eq!(input.submit_skip(Some(100)), None);
+        assert!(input.sync(owner, 13, false, false, false).fresh);
+        assert_eq!(input.submit_skip(Some(101)), Some(101));
+        assert_eq!(input.submit_skip(Some(101)), None);
+        input.revoke();
+        assert!(!input.observe_shader_skip(Some(101)));
+        assert!(!input.observe_shader_skip(None));
+        assert_eq!(input.submit_skip(Some(101)), None);
     }
 
     #[test]
@@ -7458,7 +7637,7 @@ mod tests {
                     let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),..Default::default()},|_|{
                         assert_eq!(handle_steam_launch_input(&ctx,abort,true,Some((0,false,true))),action);
                         assert_eq!(progress_card_scaled_with_abort(&ctx,&theme,&popup,Preparation::Local,
-                            Some(abort),(true,None),ProgressPresentation{scale,reduced_motion:true,
+                            Some(abort),(true,None),false,ProgressPresentation{scale,reduced_motion:true,
                                 focused_action:Some(ProgressAction::Close),glyph_family:GlyphFamily::SteamDeck,
                                 swap_face_ink:false}),None);
                     });
