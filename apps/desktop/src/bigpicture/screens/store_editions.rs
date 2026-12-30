@@ -1,13 +1,15 @@
 //! Browse-only package comparison for the already authorized native StoreApp.
-//! No action, query, cache of quote data, or checkout authority originates here.
+//! Explicit visible edition inspection may ask the existing Store for anonymous
+//! comparison data. No checkout authority or UI-owned quote cache originates here.
 mod card;
 
-use super::{BigPicture, Frame, Place, heading};
+use super::{BigPicture, Frame, Place, heading, with_store};
 use crate::bigpicture::steam_skin_store_extra as skin;
 use egui::{Id, Rect, Ui, pos2};
 use i18n::t;
 use model::AppId;
-use store::{Details, edition_options::{EditionGroup, EditionPackage}};
+use store::{Details, edition_options::{EditionGroup, EditionPackage, PackagePrice}};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Scope {
@@ -65,6 +67,7 @@ impl Scope {
 struct Comparison<'a> {
     scope: Scope,
     groups: &'a [EditionGroup],
+    evidence: HashMap<u32, PackagePrice>,
 }
 
 impl<'a> Comparison<'a> {
@@ -80,7 +83,7 @@ impl<'a> Comparison<'a> {
         read: impl FnOnce(AppId, &str, &str) -> Option<&'a [EditionGroup]>) -> Option<Self>
     {
         let groups = read(scope.app, &scope.market, &scope.currency)?;
-        Some(Self { scope, groups })
+        Some(Self { scope, groups, evidence: HashMap::new() })
     }
 
     #[cfg(test)]
@@ -97,6 +100,36 @@ impl<'a> Comparison<'a> {
 fn row_price(package: &EditionPackage, currency: &str) -> Option<String> {
     let amount = package.price.as_ref()?.amount_for_currency(currency)?;
     Some(format!("{}.{:02} {}", amount / 100, amount % 100, currency.to_ascii_uppercase()))
+}
+
+fn comparison_amount(base: &str, currency: &str, initial: u64, discount: u8,
+    apps: &[(AppId, String)]) -> String {
+    // The existing card measures this entire amount galley, wraps it without
+    // elision, and fences any affected action-strip/contact geometry.
+    let (original, includes) = match i18n::language() {
+        i18n::Lang::English => ("Original price", "Included apps"),
+        i18n::Lang::SimplifiedChinese => ("\u{539f}\u{4ef7}", "\u{5305}\u{542b}\u{5185}\u{5bb9}"),
+        i18n::Lang::Russian => ("\u{0418}\u{0441}\u{0445}\u{043e}\u{0434}\u{043d}\u{0430}\u{044f} \u{0446}\u{0435}\u{043d}\u{0430}", "\u{0412} \u{043a}\u{043e}\u{043c}\u{043f}\u{043b}\u{0435}\u{043a}\u{0442}\u{0435}"),
+        i18n::Lang::French => ("Prix initial", "Contenu"),
+        i18n::Lang::Spanish => ("Precio original", "Contenido incluido"),
+    };
+    let mut value = format!("{base}\n{original}: {}.{:02} {}", initial/100, initial%100, currency);
+    if discount > 0 { value.push_str(&format!("  (-{discount}%)")); }
+    if apps.len() > 1 {
+        value.push_str(&format!("\n{includes}:"));
+        for (_, name) in apps { value.push('\n'); value.push_str(name); }
+    }
+    value
+}
+
+fn inspect_note() -> &'static str {
+    match i18n::language() {
+        i18n::Lang::English => "Select an edition to inspect its package price details.",
+        i18n::Lang::SimplifiedChinese => "\u{9009}\u{62e9}\u{7248}\u{672c}\u{67e5}\u{770b}\u{8f6f}\u{4ef6}\u{5305}\u{4ef7}\u{683c}\u{660e}\u{7ec6}\u{3002}",
+        i18n::Lang::Russian => "\u{0412}\u{044b}\u{0431}\u{0435}\u{0440}\u{0438}\u{0442}\u{0435} \u{0438}\u{0437}\u{0434}\u{0430}\u{043d}\u{0438}\u{0435}, \u{0447}\u{0442}\u{043e}\u{0431}\u{044b} \u{0443}\u{0432}\u{0438}\u{0434}\u{0435}\u{0442}\u{044c} \u{0446}\u{0435}\u{043d}\u{0443} \u{043f}\u{0430}\u{043a}\u{0435}\u{0442}\u{0430}.",
+        i18n::Lang::French => "S\u{00e9}lectionnez une \u{00e9}dition pour consulter le d\u{00e9}tail du prix.",
+        i18n::Lang::Spanish => "Selecciona una edici\u{00f3}n para consultar los detalles del precio.",
+    }
 }
 
 fn quote_note() -> &'static str {
@@ -274,7 +307,8 @@ fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Opt
     let text_scale = s * text_factor;
     let context = format!("{} · {}", comparison.scope.market, comparison.scope.currency);
     *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, &context, false) + 5.0 * s;
-    *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, quote_note(), false) + 10.0 * s;
+    *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, quote_note(), false) + 5.0 * s;
+    *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, inspect_note(), false) + 10.0 * s;
     for group in comparison.groups {
         // A missing group title is not an inferred default edition.
         if let Some(title) = group.title.as_deref().filter(|x| !x.trim().is_empty()) {
@@ -284,7 +318,10 @@ fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Opt
             let name = package.name.as_deref().filter(|x| !x.trim().is_empty())
                 .unwrap_or_else(|| t!("Unknown"));
             let quote = row_price(package, &comparison.scope.currency);
-            let amount = format!("{}: {}", t!("Price"), quote.as_deref().unwrap_or_else(|| t!("Unknown")));
+            let base = format!("{}: {}", t!("Price"), quote.as_deref().unwrap_or_else(|| t!("Unknown")));
+            let amount = comparison.evidence.get(&package.package_id).filter(|_| quote.is_some())
+                .map_or_else(|| base.clone(), |e| comparison_amount(&base, &comparison.scope.currency,
+                    e.initial(), e.discount_percent(), e.included_apps()));
             let id = comparison.scope.row_id(package.package_id);
             if let Some(row) = card::layout(p, pos2(left, *y), width, s, text_factor,
                 name, &amount, selected == Some(id)) {
@@ -309,13 +346,14 @@ fn owns_input(bp: &BigPicture, ui: &Ui, app: AppId) -> bool {
 
 /// Draw the comparison before the unchanged action strip. The caller has
 /// already admitted this exact product through Store::big_picture_access.
-/// Focus/touch rows are informational; activation may only disclose a name.
-pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
+/// Focus/touch rows are informational; activation discloses a name and may
+/// request independent anonymous package terms, never a commerce operation.
+pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
     app: AppId, details: Option<&Details>, fallback: Id)
 {
     let permitted = !f.app.exiting
         && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Store);
-    let comparison=permitted.then(||details.and_then(|details|Comparison::current(
+    let mut comparison=permitted.then(||details.and_then(|details|Comparison::current(
         &f.app.state,details,app,f.app.demo,f.app.qam_identity_epochs().0,
         bp.page_focus_epoch,i18n::language().steam_name()))).flatten();
     // The verified product scope can still exist while its edition menu
@@ -333,6 +371,12 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
     let clip = ui.clip_rect().intersect(f.view);
     let disclosure_key = focus_memo_key().with("disclosed-name");
     let input_owner = owns_input(bp, ui, app);
+    if let (Some(comparison), Some(details)) = (comparison.as_mut(), details) {
+        let scope = &comparison.scope;
+        comparison.evidence = with_store(f.app, f.actions, |store, cx|
+            store.package_price_observations(cx, details, scope.login, scope.visit, None))
+            .unwrap_or_default();
+    }
     let stored = ui.ctx().data(|d| d.get_temp::<Id>(disclosure_key));
     let selected = stored.filter(|id| Some(*id) == bp.focus.current);
     let mut shown = None;
@@ -369,10 +413,14 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
         remember_layout(bp, ui, previous.as_ref(), ids, rects, clip, app, *y - start, fallback);
     }
     let mut toggled = None;
-    for (id, _, row, name, known) in rows {
+    let mut inspect = None;
+    for (id, package, row, name, known) in rows {
         let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
         if hit.focused {
             bp.focus.hide_ring();
+        }
+        if input_owner && known && hit.activated && row.rect.intersect(clip).is_positive() {
+            inspect.get_or_insert(package);
         }
         if row.name_elided() {
             // Offscreen controller activation may reveal the row, but must
@@ -392,6 +440,11 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
         ui.ctx().data_mut(|d|d.insert_temp(edition_return_key(),EditionReturn{
             domain:scope.return_domain(),package:*package,row:*row,visit:bp.page_focus_epoch,waiting:false,
         }));
+    }
+    if let (Some(package), Some(comparison), Some(details)) = (inspect, comparison.as_ref(), details) {
+        let scope = &comparison.scope;
+        with_store(f.app, f.actions, |store, cx|
+            store.package_price_observations(cx, details, scope.login, scope.visit, Some(package)));
     }
     let next = name_disclosure(shown, bp.focus.current, toggled);
     if input_owner && next != stored {
@@ -427,6 +480,29 @@ mod tests {
         EditionPackage { package_id: id, name: name.map(str::to_owned),
             price: price.map(|(amount, currency)| EditionPrice { final_in_minor_units: amount,
                 currency: currency.into() }) }
+    }
+
+    #[test]
+    fn m25b_package_terms_paint_without_elision_at_150_percent() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_max(pos2(0.0,0.0),pos2(800.0,1400.0));
+        let amount = comparison_amount("Price: 10.00 USD", "USD", 2000, 50,
+            &[(42, "Synthetic game".into()), (43, "Very long localized expansion name with independent content membership".into())]);
+        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(screen);
+            let row = card::layout(&p,pos2(20.0,20.0),310.0,1.5,1.5,
+                "Very long edition title", &amount, false).unwrap();
+            assert!(screen.contains_rect(row.rect));
+            card::paint(&p,&row,false,true,1.5);
+        });
+        let quote = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.job.text == amount => Some((shape.clip_rect,t)),
+            _ => None,
+        }).unwrap();
+        assert!(!quote.1.galley.elided && screen.contains_rect(quote.0));
+        assert!(quote.1.galley.job.text.contains("20.00 USD") && quote.1.galley.job.text.contains("-50%"));
+        output.drop_without_applying_deltas();
     }
 
     #[test]

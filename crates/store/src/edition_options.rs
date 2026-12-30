@@ -2,6 +2,8 @@
 //! Nothing here selects a cart target or proves checkout eligibility.
 
 mod offer;
+mod package;
+pub use package::{PackagePrice, PackageQuery};
 
 use crate::{RawDetails, html};
 use model::AppId;
@@ -42,21 +44,25 @@ struct Scope {
     app_id: AppId,
     market: String,
     currency: String,
+    language: String,
 }
 
 impl Scope {
-    fn new(app_id: AppId, market: &str, currency: &str) -> Option<Self> {
+    fn new(app_id: AppId, market: &str, currency: &str, language: &str) -> Option<Self> {
         let market = market.trim();
         let currency = currency.trim();
         (app_id != 0
             && market.len() == 2
             && market.bytes().all(|c| c.is_ascii_alphabetic())
             && currency.len() == 3
-            && currency.bytes().all(|c| c.is_ascii_alphabetic()))
+            && currency.bytes().all(|c| c.is_ascii_alphabetic())
+            && !language.is_empty() && language.len() <= 32
+            && language.bytes().all(|c| c.is_ascii_alphabetic() || c == b'-'))
         .then(|| Self {
             app_id,
             market: market.to_ascii_uppercase(),
             currency: currency.to_ascii_uppercase(),
+            language: language.to_ascii_lowercase(),
         })
     }
 }
@@ -78,9 +84,22 @@ impl EditionOptions {
         .then_some(self.groups.as_slice())
     }
 
+    /// Only make a request from an independently quoted, unique package row
+    /// of the same app, country, language and denomination.
+    pub fn package_query(&self, app_id: AppId, market: &str, currency: &str,
+        language: &str, package_id: u32) -> Option<PackageQuery> {
+        let scope = self.scope.as_ref()?;
+        if !scope.language.eq_ignore_ascii_case(language) { return None; }
+        let row = self.for_current(app_id, market, currency)?.iter()
+            .flat_map(|g| &g.packages).find(|p| p.package_id == package_id)?;
+        let final_amount = row.price.as_ref()?.amount_for_currency(currency)?;
+        Some(PackageQuery::from_row(app_id, package_id, &scope.market, &scope.language,
+            &scope.currency, final_amount))
+    }
+
     // Only called after selecting the exact successful AppDetails envelope.
     // Its request/cache key already includes AppID, country and language.
-    pub(crate) fn from_app_details(app_id: AppId, market: &str, details: &RawDetails) -> Self {
+    pub(crate) fn from_app_details(app_id: AppId, market: &str, language: &str, details: &RawDetails) -> Self {
         // If the payload also declares an ID, it must agree with the envelope.
         if !details.steam_appid.is_null()
             && unsigned(&details.steam_appid) != Some(u64::from(app_id))
@@ -91,7 +110,7 @@ impl EditionOptions {
         else {
             return Self::default();
         };
-        let Some(scope) = Scope::new(app_id, market, currency) else {
+        let Some(scope) = Scope::new(app_id, market, currency, language) else {
             return Self::default();
         };
 
@@ -155,7 +174,27 @@ mod tests {
 
     fn project(data: Value, market: &str) -> EditionOptions {
         let raw: RawDetails = serde_json::from_value(data).unwrap();
-        EditionOptions::from_app_details(42, market, &raw)
+        EditionOptions::from_app_details(42, market, "english", &raw)
+    }
+
+    #[test]
+    fn m25b_only_confirmed_same_locale_package_can_request_independent_terms() {
+        let data = json!({"steam_appid":42,"price_overview":{"currency":"USD"},
+            "package_groups":[{"subs":[{"packageid":101,"price_in_cents_with_discount":1000},
+                {"packageid":102},{"packageid":103,"price_in_cents_with_discount":1000},
+                {"packageid":103,"price_in_cents_with_discount":1000}]}]});
+        let options = project(data.clone(),"US");
+        let get = |app,market,currency,language,pkg| options.package_query(app,market,currency,language,pkg);
+        let key = get(42,"us","USD","english",101).unwrap();
+        assert_eq!(key.package_id(),101);
+        for (app,market,currency,language,pkg) in [(43,"US","USD","english",101),
+            (42,"DE","USD","english",101),(42,"US","EUR","english",101),
+            (42,"US","USD","schinese",101),(42,"US","USD","english",102),
+            (42,"US","USD","english",103)] {
+            assert!(get(app,market,currency,language,pkg).is_none());
+        }
+        let mut changed=data; changed["package_groups"][0]["subs"][0]["price_in_cents_with_discount"]=json!(2000);
+        assert_ne!(project(changed,"US").package_query(42,"US","USD","english",101).unwrap(),key);
     }
 
     #[test]
