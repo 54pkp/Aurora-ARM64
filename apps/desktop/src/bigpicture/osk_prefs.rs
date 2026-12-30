@@ -385,6 +385,29 @@ impl OskPreferences {
         true
     }
 
+    /// Settings is not a text field. Prefer the explicit saved row, otherwise
+    /// use the last ordinary keyboard actually shown for this UI language.
+    /// With no observation, show only the public ordinary-launcher fallback;
+    /// never infer the current layout from the enabled-list ordering.
+    pub(super) fn settings_current_layout(
+        &self,
+        language: i18n::Lang,
+        recent: Option<OskInputLanguage>,
+    ) -> Option<OskInputLanguage> {
+        use OskInputLanguage::{EnUsQwerty, ZhCnPinyin};
+        let enabled = |layout: &OskInputLanguage| self.enabled_languages.contains(layout);
+        if let Some(selected) = self.current_layout {
+            return Some(selected).filter(enabled);
+        }
+        recent.filter(enabled).or_else(|| {
+            if language == i18n::Lang::SimplifiedChinese && enabled(&ZhCnPinyin) {
+                Some(ZhCnPinyin)
+            } else {
+                Some(EnUsQwerty).filter(enabled)
+            }
+        })
+    }
+
     /// Apply the field's admission rules before using any saved default.
     pub(super) fn selected_layout_for_field(&self, allow_pinyin: bool) -> Option<OskInputLanguage> {
         let selected = self.current_layout?;
@@ -914,6 +937,30 @@ mod tests {
         assert_eq!((overlay_first.position_for(Desktop), overlay_first.position_for(GameOverlay)), (DockTop, AutoAvoidFocus));
         assert_eq!(OskPreferences::try_from_json(&desktop_first.to_json().unwrap()).unwrap(), desktop_first);
         assert_eq!(OskPreferences::try_from_json(&overlay_first.to_json().unwrap()).unwrap(), overlay_first);
+    }
+
+    #[test]
+    fn m24z_settings_layout_only_marks_explicit_recent_or_enabled_public_fallback() {
+        use OskInputLanguage::{EnUsQwerty as En, RuRu as Ru, ZhCnPinyin as Zh};
+        use i18n::Lang::{English, SimplifiedChinese};
+        let mut prefs = OskPreferences {
+            enabled_languages: vec![Ru, En, Zh],
+            current_layout: None,
+            ..Default::default()
+        };
+        assert_eq!(prefs.settings_current_layout(English, None), Some(En));
+        assert_eq!(prefs.settings_current_layout(SimplifiedChinese, None), Some(Zh));
+        assert_eq!(prefs.settings_current_layout(English, Some(Ru)), Some(Ru));
+        assert!(prefs.select_layout(Zh));
+        assert_eq!(prefs.settings_current_layout(English, Some(Ru)), Some(Zh));
+        prefs.enabled_languages = vec![Ru, En];
+        assert_eq!(prefs.settings_current_layout(English, Some(Ru)), None);
+        prefs.current_layout = None;
+        assert_eq!(prefs.settings_current_layout(SimplifiedChinese, Some(Zh)), Some(En));
+        prefs.enabled_languages = vec![Ru];
+        assert_eq!(prefs.settings_current_layout(SimplifiedChinese, Some(Zh)), None);
+        assert_eq!(prefs.settings_current_layout(English, Some(Ru)), Some(Ru));
+        assert_eq!(prefs.current_layout, None, "marker observation never persists a choice");
     }
 
     #[test]

@@ -2038,6 +2038,12 @@ mod tests {
 
     #[test]
     fn w49_display_scale_follow_reveals_the_same_target_as_a() {
+        for section in [host::DISPLAY, host::ACCESSIBILITY] {
+            assert!(SettingsPageLayout::uses_scale_reveal(section, "disp-auto-ui-scale"));
+            assert!(SettingsPageLayout::uses_scale_reveal(section, "gen-scale"));
+            assert!(!SettingsPageLayout::uses_scale_reveal(section, "disp-acc-text-scale"));
+        }
+        assert!(!SettingsPageLayout::uses_scale_reveal(host::INTERFACE, "gen-scale"));
         use crate::bigpicture::focus::{Hit, Scroller};
         use host::dropdowns::{W21BodyActivation as A, W21BodyInput};
         let rect = |x, y, w, h| Rect::from_min_size(pos2(x, y), vec2(w, h));
@@ -2905,7 +2911,11 @@ impl SettingsPageLayout {
         paused.is_none().then_some((top, bottom))
     }
 
-    /// Use the displayed Auto toggle's actual W21 target. The scroll
+    fn uses_scale_reveal(section: usize, key: &str) -> bool {
+        matches!(section, host::DISPLAY | host::ACCESSIBILITY) && matches!(key, "disp-auto-ui-scale" | "gen-scale")
+    }
+
+    /// Use the displayed scale control's actual W21 target. The scroll
     /// coordinates are relative to the pane, but activation uses its clipped
     /// aperture; reserve the same clipped top and bottom in the reveal span.
     fn display_scale_reveal_span(target: Rect, area: Rect, clip: Rect, pos: f32) -> Option<(f32, f32)> {
@@ -3533,9 +3543,20 @@ mod row_renderer {
             let (mut band, title) = accessible_body_heading_layout(p, band, s, text, label);
             let at = pos2(band.left(), band.center().y - 0.5 * (title.size().y + s));
             let note = (!value.is_empty()).then(|| {
+                let font = settings_paint::with_text_scale(w::font(12.0 * s), text);
+                let ink = steam_skin_settings::COLOR_SETTING_SECONDARY;
+                let inline = p.layout_no_wrap(value.to_owned(), font.clone(), ink);
+                let inline_left = band.right() - inline.size().x;
+                if inline_left >= at.x + title.size().x + 12.0 * s
+                    && inline.size().y + 8.0 * s <= band.height()
+                {
+                    let top = band.center().y - 0.5 * (inline.size().y + s);
+                    return (pos2(inline_left, top), inline);
+                }
+                // Narrow / large-text fallback gets its own measure and
+                // never spends width from either the Edit control or a layout row.
                 let mut job = egui::text::LayoutJob::simple(value.to_owned(),
-                    settings_paint::with_text_scale(w::font(12.0 * s), text),
-                    steam_skin_settings::COLOR_SETTING_SECONDARY, band.width().max(1.0));
+                    font, ink, band.width().max(1.0));
                 job.wrap.max_rows = usize::MAX;
                 job.wrap.break_anywhere = true;
                 let galley = p.layout_job(job);
@@ -3576,7 +3597,15 @@ mod row_renderer {
                         let shown = KeyboardLayoutHeading::measure(ui.painter(),band,s,text,&title,automatic);
                         let (at,g) = shown.note.as_ref().unwrap();
                         assert!(!g.elided && !shown.title.1.elided);
-                        assert!(at.y >= shown.title.0.y + shown.title.1.size().y);
+                        if at.x > shown.title.0.x {
+                            assert!(at.x >= shown.title.0.x + shown.title.1.size().x + 12.0 * s);
+                            assert_eq!(shown.band, explicit.band);
+                        } else {
+                            assert!(at.y >= shown.title.0.y + shown.title.1.size().y);
+                        }
+                        if width == 720.0 {
+                            assert!(at.x > shown.title.0.x, "wide body keeps the stock one-line band");
+                        }
                         assert!(at.y + g.size().y <= shown.band.bottom());
                         assert!(g.size().x <= shown.band.width()+0.5);
                         assert!(shown.band.bottom() >= explicit.band.bottom());
@@ -6365,7 +6394,10 @@ mod row_renderer {
                         } else { settings_text_rows(steam_skin, 2) };
                         let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, label_rows);
                         let show_note = note_geometry && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
-                        let note_rows = if email_row || account_fallback {usize::MAX}else{settings_text_rows(steam_skin, 3)};
+                        let note_rows = if email_row || account_fallback || (steam_skin && steam_launcher
+                            && section == ACCESSIBILITY && key == "disp-auto-ui-scale") {
+                            usize::MAX
+                        } else { settings_text_rows(steam_skin, 3) };
                         let mut note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room,note_rows));
                         let base_h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                         let reader_hint=(steam_skin&&steam_launcher&&section==ACCESSIBILITY&&key=="disp-reader-enabled"
@@ -6515,7 +6547,8 @@ mod row_renderer {
                         }
                         let primary = steam_skin.then(|| steam_skin_settings::settings_toggle_geometry(
                             toggle_row, control_scale, note_geometry).track);
-                        if steam_skin && steam_launcher && section == DISPLAY && key == "disp-auto-ui-scale"
+                        if steam_skin && steam_launcher && key == "disp-auto-ui-scale"
+                            && SettingsPageLayout::uses_scale_reveal(section, &key)
                             && hit.focused && enabled
                             && let Some(target) = body_input.display_reveal_target(r, primary)
                             && let Some((a, b)) = SettingsPageLayout::display_scale_reveal_span(target, area, row_clip, pos)
@@ -6812,8 +6845,11 @@ mod row_renderer {
                                 } else { qa_title.unwrap_or("") };
                                 let row = register_row(bp, &child, &mut rendered_rows,
                                     &mut first_row, &mut reveal, key, rect, title);
-                                if steam_skin && steam_launcher && section == DISPLAY && key == "gen-scale" && row.1.focused {
-                                    let (track, _) = dropdowns::settings_wide_slider_track(rect, WideSliderKind::ViewScale, control_scale);
+                                if key == "gen-scale" && row.1.focused
+                                    && SettingsPageLayout::uses_scale_reveal(section, key)
+                                    && let Some(slider) = scale_slider
+                                {
+                                    let (track, _) = dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale);
                                     if let Some(target) = body_input.display_reveal_target(rect, Some(track))
                                         && let Some((a, b)) = SettingsPageLayout::display_scale_reveal_span(target, area, row_clip, pos)
                                     {
@@ -9806,8 +9842,9 @@ mod columns {
             if let Some((id, target)) = reveal_only {
                 let pos = bp.scroller("rows").pos;
                 let origin = if header_scrolls { area.top() } else { rows_top } - pos;
-                let (a, b) = if display_pane && ["disp-auto-ui-scale", "gen-scale"].into_iter()
-                    .any(|key| id == Id::unique(("bp-set-row", DISPLAY, key))) {
+                let native_scale = steam_skin && steam_launcher && ["disp-auto-ui-scale", "gen-scale"].into_iter()
+                    .any(|key| Self::uses_scale_reveal(section, key) && id == Id::unique(("bp-set-row", section, key)));
+                let (a, b) = if native_scale && (display_pane || section == ACCESSIBILITY) {
                     Self::display_scale_reveal_span(target, area, body_input.clip, pos)
                 } else {
                     None

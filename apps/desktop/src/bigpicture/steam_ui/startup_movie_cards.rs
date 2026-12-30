@@ -176,32 +176,128 @@ impl Layout {
         }
         let art_p = p.with_clip_rect(art.intersect(p.clip_rect()));
         if !art_p.clip_rect().is_positive() { return; }
-        art_p.rect_filled(art,0,Color32::from_rgb(16,18,22));
-        let ready = card.art(inventory).and_then(|uri| match child.ctx().try_load_texture(
-            &uri,egui::TextureOptions::LINEAR,Default::default()) {
-            Ok(egui::load::TexturePoll::Ready{texture}) => Some(texture),
-            _=>None
-        });
-        if let Some(tex) = ready.filter(|t| t.size.x.is_finite() && t.size.y.is_finite()
-            && t.size.x>0.0 && t.size.y>0.0) {
-            // Fit, not a fabricated crop or substitute artwork. No texture is
-            // retained by this row across an owner/catalog change.
-            let ratio = (art.width()/tex.size.x).min(art.height()/tex.size.y);
-            let dst = Rect::from_center_size(art.center(),tex.size*ratio);
-            art_p.image(tex.id,dst,Rect::from_min_max(Pos2::ZERO,pos2(1.0,1.0)),Color32::WHITE);
-        } else {
-            // Missing/unknown cached art is visibly neutral, not fake movie
-            // cover or a download/availability checkmark.
-            let glyph = if card == MovieCard::Default { icons::PLAY } else { icons::IMAGE };
-            art_p.text(art.center(),Align2::CENTER_CENTER,glyph,
-                ui::widgets::font(23.0*g.scale),Color32::from_rgb(139,146,154));
+        let ctx = child.ctx();
+        if card == MovieCard::Default {
+            ctx.include_bytes(ui::brand::LOGO_URI, ui::brand::LOGO_SVG);
         }
+        paint_thumbnail(&art_p, art, g.scale, card, inventory, |uri| {
+            match ctx.try_load_texture(uri, egui::TextureOptions::LINEAR, Default::default()) {
+                Ok(egui::load::TexturePoll::Ready { texture }) => Some(texture),
+                _ => None,
+            }
+        });
     }
+}
+
+/// A paint-only thumbnail. Fixed geometry and an honest fallback apply even
+/// if no loader is present, a loader is pending or its bytes fail to decode.
+fn paint_thumbnail(
+    p: &Painter,
+    art: Rect,
+    scale: f32,
+    card: MovieCard,
+    inventory: Option<&[model::ProfileItemChoice]>,
+    mut load: impl FnMut(&str) -> Option<egui::load::SizedTexture>,
+) {
+    if card == MovieCard::Default {
+        // A still of our own visual language: the same bundled mark and
+        // soft glow as Aurora's built-in intro. Never read or play a movie.
+        p.rect_filled(art, 0, Color32::from_rgb(19, 26, 37));
+        crate::bigpicture::paint::glow(
+            p, art.center(), art.width() * 0.61, Color32::from_rgb(43, 84, 116),
+        );
+        let mark = Rect::from_center_size(art.center(), Vec2::splat(art.height() * 0.62));
+        if !paint_fitted(p, mark, load(ui::brand::LOGO_URI)) {
+            // The bundled texture is optional on surfaces without a decoder.
+            p.text(art.center(), Align2::CENTER_CENTER, "Aurora",
+                ui::widgets::font((14.0 * scale).min(art.width() * 0.23)),
+                Color32::from_rgb(224, 231, 239));
+        }
+        return;
+    }
+
+    p.rect_filled(art, 0, Color32::from_rgb(16, 18, 22));
+    // Recheck the current owned inventory on every paint. Never fall back to
+    // another item's image, a movie URL, or the built-in Default thumbnail.
+    if !paint_fitted(p, art, card.art(inventory).and_then(|uri| load(&uri))) {
+        p.text(art.center(), Align2::CENTER_CENTER, icons::IMAGE,
+            ui::widgets::font(23.0 * scale), Color32::from_rgb(139, 146, 154));
+    }
+}
+
+fn paint_fitted(p: &Painter, bounds: Rect, tex: Option<egui::load::SizedTexture>) -> bool {
+    let Some(tex) = tex.filter(|t| t.size.x.is_finite() && t.size.y.is_finite()
+        && t.size.x > 0.0 && t.size.y > 0.0) else { return false; };
+    let ratio = (bounds.width() / tex.size.x).min(bounds.height() / tex.size.y);
+    let dst = Rect::from_center_size(bounds.center(), tex.size * ratio);
+    if !dst.is_positive() || !dst.is_finite() { return false; }
+    p.image(tex.id, dst, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_startup_thumbnail_tracks_exact_local_art_and_stays_fixed_after_failure() {
+        use egui::{RawInput, Shape, TextureId, load::SizedTexture};
+
+        let ctx = egui::Context::default();
+        let item = model::ProfileItemChoice { id: 7, app_id: 42,
+            image: "items/42/poster.png".into(), ..Default::default() };
+        let inventory = [item];
+        let cached = MovieCard::Owned(7).art(Some(&inventory)).unwrap();
+        let art = Geometry::new(280.0, 1.5).art(Rect::from_min_size(
+            Pos2::ZERO, vec2(280.0, 140.0)));
+        let logo = TextureId::User(11);
+        let poster = TextureId::User(12);
+        let ready = |id, size| Some(SizedTexture { id, size });
+        let frame = |card, inventory: Option<&[model::ProfileItemChoice]>,
+                     expected_uri: Option<&str>, response: Option<SizedTexture>,
+                     expected_texture: Option<TextureId>, has_brand: bool| {
+            let mut requested = false;
+            let mut out = ctx.run_ui(RawInput::default(), |screen| {
+                let p = screen.painter().with_clip_rect(art);
+                paint_thumbnail(&p, art, 1.5, card, inventory, |uri| {
+                    assert!(!requested);
+                    assert_eq!(Some(uri), expected_uri);
+                    requested = true;
+                    response
+                });
+            });
+            out.textures_delta.clear();
+            assert_eq!(requested, expected_uri.is_some());
+            let mut painted = Vec::new();
+            let mut bg = None;
+            for clipped in out.shapes {
+                match clipped.shape {
+                    Shape::Rect(r) if r.rect == art => bg = Some(r.fill),
+                    Shape::Mesh(m) if [logo, poster].contains(&m.texture_id) => {
+                        assert_eq!(clipped.clip_rect, art);
+                        assert!(m.vertices.iter().all(|v| art.expand(0.01).contains(v.pos)));
+                        painted.push(m.texture_id);
+                    }
+                    _ => (),
+                }
+            }
+            assert_eq!(painted, expected_texture.into_iter().collect::<Vec<_>>());
+            assert_eq!(bg, Some(if has_brand { Color32::from_rgb(19, 26, 37) }
+                else { Color32::from_rgb(16, 18, 22) }));
+        };
+
+        // Default artwork is wholly local with or without an SVG decoder.
+        frame(MovieCard::Default, Some(&inventory), Some(ui::brand::LOGO_URI), None, None, true);
+        frame(MovieCard::Default, None, Some(ui::brand::LOGO_URI),
+            ready(logo, vec2(64.0, 64.0)), Some(logo), true);
+        // A real current receipt may show only its own locally cached still.
+        frame(MovieCard::Owned(7), Some(&inventory), Some(&cached),
+            ready(poster, vec2(640.0, 360.0)), Some(poster), false);
+        frame(MovieCard::Owned(7), Some(&inventory), Some(&cached), None, None, false);
+        frame(MovieCard::Owned(7), Some(&inventory), Some(&cached),
+            ready(poster, vec2(f32::NAN, 360.0)), None, false);
+        frame(MovieCard::Owned(7), Some(&[]), None, None, None, false);
+    }
 
     #[test]
     fn w49_movie_cards_have_one_exact_semantic_row() {
