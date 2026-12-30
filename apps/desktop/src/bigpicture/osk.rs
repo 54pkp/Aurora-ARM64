@@ -947,7 +947,7 @@ mod w33_launcher_caret_tests {
                         "Done", OskInput::default()).is_empty());
                 },
             );
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         }
         assert!(!state.ignore_pointer_release, "neutral keyboard must retire the old-release fence");
         assert!(!state.last_caps.is_empty(), "keyboard must have reached its real live layout");
@@ -968,7 +968,7 @@ mod w33_launcher_caret_tests {
                     result = state.launcher_caret_release(ui, scope, "abc", field, 1.0, now);
                 },
             );
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             result
         };
         assert_eq!(tick(true, vec![]), None);
@@ -1001,6 +1001,7 @@ mod w33_launcher_caret_tests {
                 paint_single_line_selection(&p, inner, text, "", font, &theme,
                     0.0, true, text.chars().count(), None);
             });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let line = out.shapes.iter().find(|shape| matches!(&shape.shape,
                 egui::Shape::LineSegment { stroke, .. } if stroke.width == 2.5 && stroke.color == theme.accent))
                 .expect("real active caret line");
@@ -1008,7 +1009,6 @@ mod w33_launcher_caret_tests {
             if let egui::Shape::LineSegment { points, stroke } = &line.shape {
                 assert!(points.iter().all(|point| inner.shrink(stroke.width * 0.5).expand(0.001).contains(*point)));
             }
-            out.textures_delta.clear();
         }
     }
 
@@ -1091,7 +1091,7 @@ mod w33_launcher_caret_tests {
                         paint_single_line_selection(&p, inner, text, "", FontId::proportional(18.0 * scale),
                             &theme, now, active, text.chars().count(), Some(0..1));
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     let caret = out.shapes.iter().find_map(|shape| {
                         let egui::Shape::LineSegment { points, stroke } = &shape.shape else { return None };
                         (stroke.width == 2.5).then_some((*points, *stroke, shape.clip_rect))
@@ -1121,7 +1121,7 @@ mod w33_launcher_caret_tests {
             compose(&mut state, OverlayAction::Char(ch), &mut actions);
         }
         assert!(actions.is_empty());
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let text = "long synthetic launcher field repeated twice long synthetic launcher field e\u{301}XY";
             let end = text.chars().count();
             for scale in [1.0, 1.25, 1.42, 1.5] {
@@ -1148,7 +1148,8 @@ mod w33_launcher_caret_tests {
             assert!(!state.selected_all);
             assert_eq!(state.pinyin.preedit(), "ni");
             assert!(state.composing());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 }
 
@@ -2841,7 +2842,7 @@ mod w52_activity_edit_restore_tests {
         k.bind_activity_cursor(a,&text,None); k.caret=pos;
         assert!(k.chinese_layout, "visit policy must be installed before its first paint");
         let mut out=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,a));
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mut selections=Vec::new();
         let mut out=ctx.run_ui(input(vec![shift_right()]),|_| {
             k.route_activity_ime(&ctx,a);
@@ -2849,7 +2850,7 @@ mod w52_activity_edit_restore_tests {
             selections.push(k.chat_selection_range(&text));
             k.observe_activity_selection(&ctx,a);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(!selections.is_empty());
         for selection in selections { assert_eq!(selection,Some(pos..pos+3)); }
         let saved=k.activity_cursor(a,&text).unwrap();
@@ -2860,13 +2861,13 @@ mod w52_activity_edit_restore_tests {
             k.route_activity_ime(&ctx,b); edit_template_search_physical(&mut k,&mut other,&ctx,false);
             late_values.push(other.clone());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(!late_values.is_empty());
         for value in late_values { assert_eq!(value,"B"); }
         k.bind_activity_cursor(a,&text,Some(saved));
         assert_eq!(k.caret,pos+3);
         let mut out=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,a));
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mut committed=Vec::new();
         let mut out=ctx.run_ui(input(vec![
             egui::Event::Ime(egui::ImeEvent::Preedit{text:"han".into(),active_range_chars:None}),
@@ -2876,7 +2877,7 @@ mod w52_activity_edit_restore_tests {
             edit_template_search_physical(&mut k,&mut text,&ctx,false);
             committed.push((text.clone(),k.caret,k.chat_selection_range(&text),k.physical_draft_frame(&ctx)));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(!committed.is_empty());
         for (actual,caret,selection,physical) in committed {
             assert_eq!(actual,format!("{prefix}汉末")); assert_eq!(caret,pos+1);
@@ -2903,7 +2904,7 @@ mod w52_activity_edit_restore_tests {
         assert_eq!(k.caret,1);
         assert_eq!(k.chat_selection_range(&text),Some(1..2));
         let mut out=ctx.run_ui(input(vec![]),|_| k.observe_activity_selection(&ctx,target));
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let mut preedit=Vec::new();
         let mut out=ctx.run_ui(input(vec![
             egui::Event::Ime(egui::ImeEvent::Preedit{text:"fixture".into(),active_range_chars:None})
@@ -2913,7 +2914,7 @@ mod w52_activity_edit_restore_tests {
             preedit.push((k.activity_ime_armed,k.activity_ime_composing,text.clone(),k.chat_selection_range(&text)));
             k.observe_activity_selection(&ctx,target);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(!preedit.is_empty());
         for (armed,composing,value,selection) in preedit {
             assert!(armed && composing);
@@ -2929,7 +2930,7 @@ mod w52_activity_edit_restore_tests {
             committed.push((text.clone(),k.caret,k.chat_selection_range(&text),k.activity_ime_armed,k.activity_ime_composing));
             k.observe_activity_selection(&ctx,target);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(!committed.is_empty());
         for (value,caret,selection,armed,composing) in committed {
             assert_eq!(value,"aXc");
@@ -2945,7 +2946,7 @@ mod w52_activity_edit_restore_tests {
             edit_template_search_physical(&mut k,&mut text,&ctx,false);
             late_values.push(text.clone());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(!late_values.is_empty());
         for value in late_values { assert_eq!(value,"aXc"); }
     }
@@ -3056,7 +3057,7 @@ mod w35_owned_asset_tests {
                         picked = name.map(str::to_owned);
                     }
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 assert!(edits.expect("production frame rendered").is_empty());
                 picked
             };
@@ -6240,7 +6241,7 @@ fn w52_theme_preview_native_candidates_switch_and_clip_without_live_edit() {
         assert!(!local.activate(key('i')));
         assert!(local.sample().is_empty() && painted_keyboard_rect(ui.ctx()).is_none());
     });
-    frame.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut frame);
     let mut frame = ctx.run_ui(raw.clone(), |ui| {
         let caps = local.paint(ui, &theme, board, 1.5).unwrap();
         let words: Vec<_> = caps.hits.iter().filter(|h| matches!(h.op, ThemePreviewOp::Pick(_))).collect();
@@ -6254,7 +6255,7 @@ fn w52_theme_preview_native_candidates_switch_and_clip_without_live_edit() {
         assert!(local.state.pinyin.is_empty());
         assert_eq!(local.state.prefs.current_layout, before.current_layout);
     });
-    frame.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut frame);
     let mut frame = ctx.run_ui(raw, |ui| {
         let clip = Rect::from_min_max(board.min, pos2(board.center().x, board.bottom()));
         ui.set_clip_rect(clip);
@@ -6264,7 +6265,7 @@ fn w52_theme_preview_native_candidates_switch_and_clip_without_live_edit() {
         assert!(caps.hits.iter().all(|h| clip.contains_rect(h.rect) && !matches!(h.op, ThemePreviewOp::Pick(_))));
         assert!(painted_keyboard_rect(ui.ctx()).is_none());
     });
-    frame.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut frame);
     assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(underlying));
 }
 
@@ -9018,7 +9019,7 @@ fn w14_osk_scroll_and_clip_retire_real_pointer_capture() {
             let hit = scope.focus(&mut focus, ui, id, cap);
             gesture = scope.pointer_gesture(ui, id, cap, &hit, true);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         gesture
     };
     let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
@@ -9448,7 +9449,7 @@ mod tests {
                 }
             },
         );
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(ctx, &mut frame);
         outcome
     }
 
@@ -9483,7 +9484,7 @@ mod tests {
                 assert!(draw_overlay(state, ui, theme, scale, screen, now, go_label,
                     OskInput::default()).is_empty());
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(ctx, &mut output);
         }
         assert!(!state.last_caps.is_empty(), "settled keyboard must register real visible caps");
     }
@@ -9532,7 +9533,7 @@ mod tests {
                     OskInput { x: true, rt: true, ..Default::default() }).is_empty());
             },
         );
-        clipped.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut clipped);
 
         let key_a = Id::unique(("bp-osk-k", 2usize, 1usize));
         state.focus.current = Some(key_a);
@@ -9790,11 +9791,12 @@ mod tests {
         let draw = |state: &mut OskState, input, now| {
             let mut output = Vec::new();
             let mut pending = Some(input);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 if let Some(input) = pending.take() {
                     output = draw_overlay(state, ui, &Theme::default(), 0.72, screen, now, "Send", input);
                 }
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             output
         };
         assert!(draw(&mut state, OskInput::default(), 1.0).is_empty());
@@ -9963,11 +9965,12 @@ mod tests {
                 })
             });
             let mut output = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 output.get_or_insert_with(|| draw_overlay(
                     state, ui, &Theme::default(), 0.72, screen, now, "Send", OskInput::default(),
                 ));
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             output.unwrap()
         };
         let a = Id::unique(("bp-osk-k", 2usize, 1usize));
@@ -9991,11 +9994,12 @@ mod tests {
         let draw = |state: &mut OskState, input, now| {
             let mut output = Vec::new();
             let mut pending = Some(input);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 if let Some(input) = pending.take() {
                     output = draw_overlay(state, ui, &theme, 0.72, screen, now, "Search", input);
                 }
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             output
         };
         let back = OskInput { back: true, ..Default::default() };
@@ -10030,7 +10034,7 @@ mod tests {
         let draw = |state: &mut OskState, now, events, confirm| {
             let mut output = None;
             let raw = egui::RawInput { events, screen_rect: Some(screen), time: Some(now), ..Default::default() };
-            ctx.run_ui(raw, |ui| {
+            let mut rendered = ctx.run_ui(raw, |ui| {
                 output.get_or_insert_with(|| {
                     let actions = draw_overlay(
                         state, ui, &Theme::default(), 0.72, screen, now, "Send", OskInput { confirm, ..Default::default() },
@@ -10038,7 +10042,8 @@ mod tests {
                     let hit = ctx.read_response(submit_key_id()).map(|r| (r.is_pointer_button_down_on(), r.clicked()));
                     (actions, hit)
                 });
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             output.unwrap()
         };
         for at in [1.0, 1.3, 1.4] {
@@ -10185,7 +10190,7 @@ mod tests {
                 index ^= 1;
             }
         });
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
         assert!(fields[0] == "甲丙" && fields[1] == "乙");
         assert_eq!(index, 0);
         assert!(!frame.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
@@ -10204,7 +10209,7 @@ mod tests {
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             edit_physical_segment(&mut state, &mut text, ui.ctx(), false, false, false, false);
         });
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
         assert_eq!(text, "mask");
         assert!(!state.pinyin_enabled && !state.chinese_layout);
         assert_no_pending_input(&state);
@@ -10228,10 +10233,10 @@ mod tests {
                 edit_template_search_physical(state, text, ui.ctx(), true);
                 assert!(ui.ctx().input(|i| i.events.is_empty()));
             });
+            crate::test_textures::finish_frame(&ctx, &mut frame);
             assert!(!frame.platform_output.commands.iter().any(|c| {
                 matches!(c, egui::OutputCommand::CopyText(_))
             }));
-            frame.textures_delta.clear();
         };
 
         edit(&mut state, &mut text, vec![]);
@@ -10288,7 +10293,7 @@ mod tests {
         }, |ui| {
             edit_physical(&mut state, &mut text, ui.ctx(), true, false, false);
         });
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut frame);
         assert_eq!(text, "synthetic");
         assert!(!frame.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
         state.reset_focus();
@@ -10541,7 +10546,7 @@ mod tests {
                 remaining = Some(ui.input(|i| i.events.clone()));
             }
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         remaining.expect("alias physical pass ran")
     }
 
@@ -10786,7 +10791,7 @@ mod tests {
                 ..Default::default() }, |ui| {
                 if handled.is_none() { handled = Some(edit_physical(&mut state, &mut text, ui.ctx(), true, false, true)); }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (handled.unwrap(), text.clone(), state.composing(), state.preedit_edit_frame)
         };
         let first = run(vec![
@@ -10824,7 +10829,7 @@ mod tests {
                     result = Some(edit_physical(state, text, ui.ctx(), true, false, true));
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             result.unwrap()
         };
         // Same down: sh -> s -> empty. Extra repeats in this and later frames
@@ -10993,7 +10998,7 @@ mod tests {
             let mut out=ctx.run_ui(egui::RawInput {events,time:Some(now),screen_rect:Some(screen),..Default::default()},|ui| {
                 if handled.is_none(){handled=Some(edit_physical(&mut state,&mut text,ui.ctx(),true,false,true));}
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             (handled.unwrap(),text.clone(),state.pinyin.preedit().to_owned())
         };
         let initial=run(1.0,vec![key(true,false),Event::Text(" ".into()),key(true,true),Event::Text(" ".into()),
@@ -11076,12 +11081,13 @@ mod tests {
                 let raw = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
                 let mut pending = Some(input);
                 let mut actions = Vec::new();
-                ctx.run_ui(raw, |ui| {
+                let mut rendered = ctx.run_ui(raw, |ui| {
                     if let Some(input) = pending.take() {
                         edit_physical(state, text, ui.ctx(), true, false, true);
                         actions = draw_overlay(state, ui, &Theme::default(), 0.72, screen, now, "Done", input);
                     }
-                }).textures_delta.clear();
+                });
+                crate::test_textures::finish_frame(&ctx, &mut rendered);
                 actions
             };
             assert!(frame(&mut state, &mut text, vec![], OskInput::default(), 1.0).is_empty());
@@ -11297,7 +11303,7 @@ mod tests {
                     assert_eq!(rect(Id::unique(("desk-osk-special", 0usize))).left(), bounds.min);
                     assert_eq!(rect(Id::unique(("desk-osk-special", 6usize))).right(), bounds.max);
                 });
-                frame.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut frame);
             }
         }
     }
@@ -11468,11 +11474,12 @@ mod tests {
         let draw_back = |state: &mut OskState, now| {
             let mut actions = Vec::new();
             let mut pending = Some(OskInput { back: true, ..Default::default() });
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 if let Some(input) = pending.take() {
                     actions = draw_overlay(state, ui, &theme, 0.72, screen, now, "Search", input);
                 }
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             actions
         };
         assert!(draw_back(&mut state, 1.0).is_empty());
@@ -11885,13 +11892,14 @@ mod tests {
         let mut state = OskState::default();
         state.nav_sounds = false;
         w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 0.7, "Search");
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let actions = draw_overlay(
                 &mut state, ui, &theme, 0.72, screen, 1.0, "Search",
                 OskInput { x: true, ..Default::default() },
             );
             assert_eq!(actions, [OverlayAction::Backspace]);
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
 
         let contact = client::TouchpadFinger { down: true, x: 0.5, y: 0.5, click: false };
         let clicked = client::TouchpadFinger { click: true, ..contact };
@@ -11899,19 +11907,21 @@ mod tests {
         state.update_touchpads([clicked; 2], true);
         state.update_touchpads([clicked; 2], true);
         state.update_touchpads([contact; 2], true);
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let actions = draw_overlay(
                 &mut state, ui, &theme, 0.72, screen, 1.2, "Search", OskInput::default(),
             );
             assert_eq!(actions.len(), 2);
             assert!(actions.iter().all(|action| matches!(action, OverlayAction::Char(_))));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let actions = draw_overlay(
                 &mut state, ui, &theme, 0.72, screen, 1.3, "Search", OskInput::default(),
             );
             assert!(actions.is_empty());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
     }
 
     #[test]
@@ -11933,7 +11943,7 @@ mod tests {
                     draw_overlay(state, ui, &theme, 0.72, screen, now, "Search", OskInput::default())
                 });
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             actions.unwrap()
         };
         let idle = client::TouchpadFinger::default();
@@ -12041,9 +12051,10 @@ mod tests {
         let mut state = OskState::default();
 
         // Open the overlay first so the slide-in animation settles before pad clicks arrive.
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             assert!(draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.0, "Search", OskInput::default()).is_empty());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
 
         // Touch and hold left pad near top-left ('1' / '!' key in Row 0).
         let contact = client::TouchpadFinger { down: true, x: 0.16, y: 0.08, click: false };
@@ -12052,24 +12063,27 @@ mod tests {
         state.update_touchpads([clicked, Default::default()], true);
 
         // Initial press frame starts the hold without firing immediately.
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let actions = draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.2, "Search", OskInput::default());
             assert!(actions.is_empty());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
 
         // Holding past LONG_PRESS_SECS fires the secondary symbol ('!').
         let mut long_actions = Vec::new();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             long_actions = draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.2 + LONG_PRESS_SECS + 0.05, "Search", OskInput::default());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert_eq!(long_actions, [OverlayAction::Char('!')]);
 
         // Releasing after long press does NOT fire the primary character.
         state.update_touchpads([contact, Default::default()], true);
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let actions = draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.8, "Search", OskInput::default());
             assert!(actions.is_empty());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
     }
 
     #[test]
@@ -12117,7 +12131,7 @@ mod tests {
         let step = |state: &mut OskState, text: &mut String, events, input, now| {
             let mut actions = Vec::new();
             let mut pending = Some(input);
-            ctx.run_ui(
+            let mut rendered = ctx.run_ui(
                 egui::RawInput { events, screen_rect: Some(screen), ..Default::default() },
                 |ui| {
                     if let Some(input) = pending.take() {
@@ -12125,7 +12139,8 @@ mod tests {
                         actions = draw_overlay(state, ui, &theme, 0.72, screen, now, "Send", input);
                     }
                 },
-            ).textures_delta.clear();
+            );
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             for action in &actions {
                 apply_overlay_action(state, text, *action, None, false);
             }
@@ -12201,11 +12216,12 @@ mod tests {
         let draw = |state: &mut OskState, input, now| {
             let mut out = Vec::new();
             let mut pending = Some(input);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 if let Some(input) = pending.take() {
                     out = draw_overlay(state, ui, &theme, 0.72, screen, now, "Send", input);
                 }
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             out
         };
 
@@ -12278,11 +12294,12 @@ mod tests {
         let step = |state: &mut OskState, input, now| {
             let mut out = Vec::new();
             let mut pending = Some(input);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 if let Some(input) = pending.take() {
                     out = draw_overlay(state, ui, &theme, 0.72, screen, now, "Send", input);
                 }
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             out
         };
 
@@ -12334,11 +12351,12 @@ mod tests {
         let step = |state: &mut OskState, text: &mut String, input, now| {
             let mut out = Vec::new();
             let mut pending = Some(input);
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 if let Some(input) = pending.take() {
                     out = draw_overlay(state, ui, &theme, 0.72, screen, now, "Send", input);
                 }
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             for action in &out {
                 apply_overlay_action(state, text, *action, None, false);
             }
@@ -12557,16 +12575,15 @@ mod tests {
         let run = |state: &mut OskState, events: Vec<Event>, now: f64| {
             let mut out = Vec::new();
             let mut pending = Some(OskInput::default());
-            ctx.run_ui(
+            let mut rendered = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
                 |ui| {
                     if let Some(input) = pending.take() {
                         out = draw_overlay(state, ui, &Theme::default(), 0.72, screen, now, "Search", input);
                     }
                 },
-            )
-            .textures_delta
-            .clear();
+            );
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             out
         };
         w112_settle_overlay(&ctx, &mut state, &Theme::default(), screen, 0.72, 0.7, "Search");
@@ -12712,16 +12729,15 @@ mod tests {
         w112_settle_overlay(&ctx, &mut state, &Theme::default(), screen, 0.72, 0.7, "Search");
         let mut out = Vec::new();
         let mut pending = Some(OskInput { toggle: true, ..Default::default() });
-        ctx.run_ui(
+        let mut rendered = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
                 if let Some(input) = pending.take() {
                     out = draw_overlay(&mut state, ui, &Theme::default(), 0.72, screen, 1.0, "Search", input);
                 }
             },
-        )
-        .textures_delta
-        .clear();
+        );
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert_eq!(out, vec![OverlayAction::Hide]);
         assert_no_pending_input(&state);
 
@@ -12758,16 +12774,15 @@ mod tests {
 
         let step = |state: &mut OskState, dir: Option<Dir>, now: f64| {
             let mut pending = Some(OskInput { dir, ..Default::default() });
-            ctx.run_ui(
+            let mut rendered = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
                     if let Some(input) = pending.take() {
                         draw_overlay(state, ui, &theme, s, screen, now, "Search", input);
                     }
                 },
-            )
-            .textures_delta
-            .clear();
+            );
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
         };
 
         // Prime the explicit legacy-layout geometry after the real slide.
@@ -12818,20 +12833,22 @@ mod tests {
         w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 0.7, "Search");
         let mut actions = Vec::new();
         let mut pending = Some(OskInput { toggle: true, ..Default::default() });
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             if let Some(input) = pending.take() {
                 actions = draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.0, "Search", input);
             }
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert_eq!(actions, [OverlayAction::Hide]);
         assert_no_pending_input(&state);
         assert!(state.last_caps.is_empty());
 
         // Reopen frame must not resurrect any composition.
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let reopen_actions = draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.2, "Search", OskInput::default());
             assert!(reopen_actions.is_empty());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert_no_pending_input(&state);
         assert!(search.is_empty());
 
@@ -12905,21 +12922,23 @@ mod tests {
         // Prime the real opening, restored Focus registration, and a visible
         // settled 'a'. Keep the original press time and 420 ms threshold.
         for now in [0.80, 1.12] {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 assert!(draw_overlay(&mut state, ui, &theme, 0.85, screen, now, "Search", OskInput::default()).is_empty());
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
         }
         state.focus.current = Some(key_a);
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.17), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.17), ..Default::default() }, |ui| {
             assert!(draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.17, "Search", OskInput::default()).is_empty());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert_eq!(state.focus.current, Some(key_a));
         assert!(state.last_caps.iter().any(|&(id, rect)| id == key_a && screen.contains_rect(rect)));
 
         // Press and hold A on 'a' at t=1.2.
         state.set_confirm_down(true);
         let mut initial = Vec::new();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             initial = draw_overlay(
                 &mut state,
                 ui,
@@ -12930,12 +12949,13 @@ mod tests {
                 "Search",
                 OskInput { confirm: true, ..Default::default() },
             );
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert!(initial.is_empty());
         assert!(state.extended_popup().is_none());
 
         // Advance past 420ms while still holding A -> popup opens.
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let actions = draw_overlay(
                 &mut state,
                 ui,
@@ -12947,13 +12967,14 @@ mod tests {
                 OskInput::default(),
             );
             assert!(actions.is_empty());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert!(state.extended_popup().is_some());
         assert_eq!(state.extended_popup().unwrap().base_char, 'a');
 
         // Release A (long_fired was true, so base 'a' is not emitted) and step Right + confirm A -> 'á'.
         state.set_confirm_down(false);
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let actions = draw_overlay(
                 &mut state,
                 ui,
@@ -12965,11 +12986,12 @@ mod tests {
                 OskInput { dir: Some(Dir::Right), ..Default::default() },
             );
             assert!(actions.is_empty());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert_eq!(state.extended_popup().unwrap().selected, 1);
 
         let mut selected_actions = Vec::new();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             selected_actions = draw_overlay(
                 &mut state,
                 ui,
@@ -12980,14 +13002,15 @@ mod tests {
                 "Search",
                 OskInput { confirm: true, ..Default::default() },
             );
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert_eq!(selected_actions, [OverlayAction::Char('á')]);
         assert!(state.extended_popup().is_none());
 
         // Re-open popup and press B -> dismisses popup cleanly without emitting Hide.
         assert!(state.open_extended_popup(key_a, Rect::from_min_size(pos2(100.0, 560.0), vec2(50.0, 48.0)), 'e'));
         let mut cancel_actions = Vec::new();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             cancel_actions = draw_overlay(
                 &mut state,
                 ui,
@@ -12998,7 +13021,8 @@ mod tests {
                 "Search",
                 OskInput { back: true, ..Default::default() },
             );
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert!(cancel_actions.is_empty());
         assert!(state.extended_popup().is_none());
     }
@@ -13312,14 +13336,15 @@ mod tests {
             let mut frame = |at, events, input| {
                 let mut actions = Vec::new();
                 let mut pending = Some(input);
-                ctx.run_ui(
+                let mut rendered = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen), time: Some(at), events, ..Default::default() },
                     |ui| {
                         if let Some(input) = pending.take() {
                             actions = draw_overlay(&mut state, ui, &Theme::default(), 1.0, screen, at, "Done", input);
                         }
                     },
-                ).textures_delta.clear();
+                );
+                crate::test_textures::finish_frame(&ctx, &mut rendered);
                 actions
             };
             let rt = || OskInput { rt: true, ..Default::default() };
@@ -13398,7 +13423,7 @@ mod tests {
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(now), ..Default::default()
                 }, |ui| { assert!(draw_overlay(&mut state, ui, &Theme::default(), 1.42, screen, now, "Search", OskInput::default()).is_empty()); });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 out
             };
             frame(t);
@@ -13456,8 +13481,7 @@ mod tests {
                     assert!(draw_overlay(&mut state, ui, &Theme::default(), scale, screen, now,
                         "Done", OskInput::default()).is_empty());
                 });
-                // Headless layout test has no GPU renderer to apply texture uploads/frees.
-                frame.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut frame);
                 if now < 1.6 { continue; } // retained Area is live after a neutral frame
                 for (id, name) in keys {
                     let hit = w41_cap_rect(&state, id);
@@ -13505,7 +13529,7 @@ mod tests {
                 actions = draw_overlay(state, ui, &Theme::default(), 1.0, screen, now, "Search", input);
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(ctx, &mut out);
         actions
     }
 
@@ -13531,7 +13555,7 @@ mod tests {
                     actions = draw_overlay(state, ui, &Theme::default(), 1.0, screen, now, "Search", input);
                 }
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             (actions, output.shapes)
         };
         let _ = step(&mut state, 1.0, vec![]);
@@ -13726,7 +13750,7 @@ mod tests {
                     3.0, "Search", OskInput::default()).is_empty());
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(w112_tail_frame(&ctx, &mut state, 3.1, OskInput::default(), vec![], true).is_empty());
         assert!(state.pad_clicks.is_empty());
     }
@@ -14206,7 +14230,7 @@ mod tests {
                     actions = draw_overlay(state, ui, &theme, 0.72, screen, now, "Search", input);
                 }
             });
-            frame.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut frame);
             actions
         };
         // The first frame and in-flight frame must not accept navigation,
@@ -14481,14 +14505,15 @@ mod tests {
             let frame = |state: &mut OskState, now, clip: Rect, presses: &[Press]| {
                 let mut pending = Some(presses);
                 let mut result = Vec::new();
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                     ui.set_clip_rect(clip);
                     if let Some(presses) = pending.take() {
                         let mut input = OskInput::default();
                         for &press in presses { input.handle_press(press, false); }
                         result = draw_overlay(state, ui, &Theme::default(), scale, screen, now, "Done", input);
                     }
-                }).textures_delta.clear();
+                });
+                crate::test_textures::finish_frame(&ctx, &mut rendered);
                 result
             };
             assert!(frame(&mut state, 1.0, screen, &[]).is_empty());
@@ -14512,9 +14537,10 @@ mod tests {
         let mut run = |state: &mut OskState, time, events, input| {
             let mut events = Some(events);
             let mut actions = Vec::new();
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), events: events.take().unwrap(), ..Default::default() }, |ui| {
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), events: events.take().unwrap(), ..Default::default() }, |ui| {
                 actions = draw_overlay(state, ui, &Theme::default(), 1.0, screen, time, "Done", input);
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             actions
         };
         let idle = OskInput::default;
@@ -14557,7 +14583,7 @@ mod tests {
         }
         let mut pending = Some(input);
         let mut actions = Vec::new();
-        ctx.run_ui(egui::RawInput {
+        let mut rendered = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen),
             time: Some(now),
             events,
@@ -14566,7 +14592,8 @@ mod tests {
             if let Some(input) = pending.take() {
                 actions = draw_overlay(state, ui, &Theme::default(), scale, screen, now, "Done", input);
             }
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(ctx, &mut rendered);
         actions
     }
 
@@ -14911,11 +14938,12 @@ mod tests {
         let run = |state: &mut OskState, at, events, input| {
             let mut outer = Some(input);
             let mut result = Vec::new();
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(at), events, ..Default::default() }, |ui| {
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(at), events, ..Default::default() }, |ui| {
                 if let Some(input) = outer.take() {
                     result = draw_overlay(state, ui, &Theme::default(), 1.0, screen, at, "Done", input);
                 }
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             result
         };
         let edge = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
@@ -14964,11 +14992,12 @@ mod tests {
         let run=|state:&mut OskState, at:f64, view:Rect, scale:f32, events:Vec<egui::Event>, input:OskInput| {
             let mut outer=Some(input);
             let mut result=Vec::new();
-            ctx.run_ui(egui::RawInput{screen_rect:Some(view),time:Some(at),events,..Default::default()},|ui|{
+            let mut rendered=ctx.run_ui(egui::RawInput{screen_rect:Some(view),time:Some(at),events,..Default::default()},|ui|{
                 if let Some(input)=outer.take() {
                     result=draw_overlay(state,ui,&Theme::default(),scale,view,at,"Done",input);
                 }
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             result
         };
         let edge=|pos,pressed| vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
@@ -15041,11 +15070,12 @@ mod tests {
         let run=|state:&mut OskState, at:f64, events:Vec<egui::Event>, input:OskInput| {
             let mut outer=Some(input);
             let mut result=Vec::new();
-            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(at),events,..Default::default()},|ui|{
+            let mut rendered=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(at),events,..Default::default()},|ui|{
                 if let Some(input)=outer.take() {
                     result=draw_overlay(state,ui,&Theme::default(),1.0,screen,at,"Done",input);
                 }
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             result
         };
         let edge=|pos,pressed| vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
@@ -15275,11 +15305,12 @@ mod tests {
 
         // Prime the explicit legacy Emoji layout, then focus its text-label tab.
         w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.85, 0.7, "Search");
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.0, "Search", OskInput::default());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         state.focus.current = Some(Id::unique("bp-osk-emoji-tab"));
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let actions = draw_overlay(
                 &mut state,
                 ui,
@@ -15291,13 +15322,15 @@ mod tests {
                 OskInput { confirm: true, ..Default::default() },
             );
             assert!(actions.is_empty());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert!(state.emoji_mode);
 
         // Render Emoji grid frame and verify cell height >= 44px on 1280x800.
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.2, "Search", OskInput::default());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         let first_emoji_id = Id::unique(("bp-osk-emoji", 0usize, 0usize));
         let first_rect = state
             .last_caps
@@ -15310,7 +15343,7 @@ mod tests {
         // Confirm first emoji cell ":)" -> emits ':' and ')'.
         state.focus.current = Some(first_emoji_id);
         let mut emitted = Vec::new();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             emitted = draw_overlay(
                 &mut state,
                 ui,
@@ -15321,12 +15354,13 @@ mod tests {
                 "Search",
                 OskInput { confirm: true, ..Default::default() },
             );
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert_eq!(emitted, [OverlayAction::Char(':'), OverlayAction::Char(')')]);
 
         // Pressing B in emoji mode returns to alpha keyboard instead of hiding OSK.
         let mut back_actions = Vec::new();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             back_actions = draw_overlay(
                 &mut state,
                 ui,
@@ -15337,7 +15371,8 @@ mod tests {
                 "Search",
                 OskInput { back: true, ..Default::default() },
             );
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert!(back_actions.is_empty());
         assert!(!state.emoji_mode);
     }
@@ -15425,9 +15460,10 @@ mod tests {
         let ctx = m5_steam_context();
         let theme = Theme::default();
         w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.85, 0.7, "Search");
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.0, "Search", OskInput::default());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         let top_cap_y = state
             .last_caps
             .iter()
@@ -15476,9 +15512,10 @@ mod tests {
         live.enabled_languages = vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty];
         ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), live));
         state.field_rect = Some(Rect::from_min_size(pos2(100.0, 620.0), vec2(300.0, 40.0)));
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.2, "Search", OskInput::default());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut rendered);
         assert!(state.effective_hover_haptics());
         assert!(dock_at_top(&state, screen), "AutoAvoidFocus must dock top when field is in bottom half");
         state.field_rect = Some(Rect::from_min_size(pos2(100.0, 120.0), vec2(300.0, 40.0)));
@@ -15701,7 +15738,7 @@ mod tests {
                 },
                 |ui| assert!(draw_desktop(ui, state, &theme, ACTION).is_none()),
             );
-            frame.textures_delta.clear();
+            crate::test_textures::finish_frame(ctx, &mut frame);
             frame
         };
         let presets = [
@@ -15806,7 +15843,7 @@ mod tests {
                     ));
                 },
             );
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             assert_eq!(actions.as_slice(), expected);
             output
         };
@@ -15905,7 +15942,7 @@ mod tests {
                     let mut out = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), time: Some(now), ..Default::default()
                     }, |ui| { assert!(draw_overlay(&mut state, ui, &theme, 1.0, screen, now, owner, OskInput::default()).is_empty()); });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     out
                 };
                 let t = 2.0 + i as f64;
@@ -15975,7 +16012,7 @@ mod tests {
                 screen_rect: Some(screen), time: Some(at), events, ..Default::default()
             }, |ui| actions.extend(draw_overlay(state, ui, &Theme::default(), 1.0, screen, at,
                 "Search", std::mem::take(&mut input))));
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             for a in actions {
                 assert!(matches!(a, OverlayAction::Char('/' | '？')));
                 apply_overlay_action(state, &mut text, a, None, false);
@@ -16073,7 +16110,7 @@ mod tests {
                 // At a width with no exposed sides, there is nothing to tint.
                 paint_steam_launcher_osk_gutters(&p, screen, screen);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let gutters: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.fill == Color32::from_black_alpha(179) => {
                     Some((r.rect, s.clip_rect))
@@ -16117,7 +16154,7 @@ mod tests {
                 let actions = draw_overlay(state, ui, &Theme::default(), 1.0, screen, at, "Done", OskInput::default());
                 assert!(actions.is_empty());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let mut painted = Vec::new();
             for c in &out.shapes { labels(&c.shape, c.clip_rect, &mut painted); }
             painted
@@ -16205,7 +16242,7 @@ mod tests {
                         assert_eq!(state.take_current_search_dock(ui.ctx(), screen), Some(plan.top));
                         assert_eq!(state.take_current_search_dock(ui.ctx(), screen), None);
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                 }
             }
         }
@@ -16239,7 +16276,7 @@ mod tests {
                 assert!(draw_overlay(&mut state,ui,&Theme::default(),1.5,screen,now,"Done",OskInput::default()).is_empty());
                 fitted_panel=Some(panel);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
         let panel=fitted_panel.unwrap();
         let first=state.last_caps.iter().find(|(id,_)|*id==Id::unique(("bp-osk-pinyin",2usize))).expect("visible real candidate").1;
@@ -16263,11 +16300,11 @@ mod tests {
         let mut first = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             assert!(state.prepare_search_field(ui.ctx(), screen, 1.0, anchor).is_some());
         });
-        first.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut first);
         let mut next = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             assert_eq!(state.take_current_search_dock(ui.ctx(), screen), None);
         });
-        next.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut next);
         assert_eq!(search_field_outside_shell(screen, anchor, screen, true), None);
         let remainder = Rect::from_min_max(screen.min, pos2(screen.right(), screen.bottom()-10.0));
         let field = search_field_outside_shell(screen, anchor, remainder, true).unwrap();
@@ -16380,9 +16417,7 @@ mod tests {
                 }
             },
         );
-        // These windowless fixtures inspect the real painted shapes but own
-        // no renderer. Explicitly retire its texture uploads/frees.
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(ctx, &mut out);
         (actions, out.shapes)
     }
 
@@ -16507,7 +16542,7 @@ mod tests {
                         let mut output = compact_ctx.run_ui(egui::RawInput {
                             screen_rect: Some(compact_screen), time: Some(at), events, ..Default::default()
                         }, |ui| key = draw_desktop(ui, &mut compact, &Theme::default(), "Done"));
-                        output.textures_delta.clear();
+                        crate::test_textures::finish_frame(&compact_ctx, &mut output);
                         key
                     };
                     assert!(draw(2.0, vec![]).is_none());
@@ -16626,7 +16661,7 @@ mod tests {
                     let mut result=None;
                     let mut output=cctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(at),events,..Default::default()},
                         |ui|result=draw_desktop(ui,&mut compact,&Theme::default(),"Done"));
-                    output.textures_delta.clear();
+                    crate::test_textures::finish_frame(&cctx, &mut output);
                     result
                 };
                 assert!(draw(2.0,vec![]).is_none());
@@ -17230,7 +17265,7 @@ mod tests {
                         passes += 1;
                     },
                 );
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 assert!(passes >= 2, "the input was actually replayed");
                 assert!(!state.composing());
                 assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
@@ -17292,7 +17327,7 @@ mod tests {
                     assert!(actions.is_empty(), "Back is neither Send nor Hide: {actions:?}");
                 },
             );
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             assert_eq!(draft, "draft");
             assert!(!state.composing());
         }
@@ -17314,7 +17349,7 @@ mod tests {
             state.configure_launcher_pinyin(false, false, true);
             state.sync_target(Id::unique(("bp-osk-chat", target)), &draft);
             let mut selected = None;
-            ctx.run_ui(RawInput {
+            let mut rendered = ctx.run_ui(RawInput {
                 screen_rect: Some(screen), time: Some(0.8),
                 events: vec![Event::Key { key: Key::A, physical_key: None, pressed: true,
                     repeat: false, modifiers: Modifiers::COMMAND }],
@@ -17322,7 +17357,8 @@ mod tests {
             }, |ui| {
                 if selected.is_some() { return; }
                 selected = Some(edit_chat_physical(&mut state, &mut draft, ui.ctx(), true, target));
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             assert_eq!(selected, Some((true, 0)));
             assert!(state.selected_all && state.pinyin_enabled);
             assert_eq!(draft, old);
@@ -17333,7 +17369,7 @@ mod tests {
             assert!(state.selected_all, "selection survived the same-owner opening frame");
             let selected_caret = state.caret;
             let mut undo = None;
-            ctx.run_ui(RawInput {
+            let mut rendered = ctx.run_ui(RawInput {
                 screen_rect: Some(screen), time: Some(1.2),
                 events: vec![Event::Key { key: Key::Z, physical_key: None, pressed: true,
                     repeat: false, modifiers: Modifiers::COMMAND }],
@@ -17349,7 +17385,8 @@ mod tests {
                 assert!(ui.ctx().input(|i| i.events.is_empty()));
                 undo = Some(draw_overlay(&mut state, ui, &Theme::default(), 1.42, screen, 1.2, "Send",
                     OskInput { rt: true, ..Default::default() }));
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             assert_eq!(undo, Some(vec![]));
             assert_eq!(draft, old);
             assert!(!state.composing());
@@ -17357,7 +17394,7 @@ mod tests {
             assert_eq!(state.caret, selected_caret);
 
             let mut pasted = None;
-            ctx.run_ui(RawInput {
+            let mut rendered = ctx.run_ui(RawInput {
                 screen_rect: Some(screen), time: Some(1.4),
                 events: vec![
                     Event::Paste("👩‍💻\r\n2\nSend\t\u{1b}".into()),
@@ -17371,7 +17408,8 @@ mod tests {
                 let actions = draw_overlay(&mut state, ui, &Theme::default(), 1.42, screen, 1.4, "Send",
                     OskInput { confirm: true, rt: true, ..Default::default() });
                 pasted = Some((result, actions, ui.ctx().input(|i| i.events.is_empty())));
-            }).textures_delta.clear();
+            });
+            crate::test_textures::finish_frame(&ctx, &mut rendered);
             assert_eq!(pasted, Some(((true, 0), vec![], true)));
             assert_eq!(draft, "👩‍💻\n2\nSend");
             assert_eq!(state.caret, draft.chars().count());
@@ -17569,7 +17607,7 @@ mod tests {
                 ..Default::default() }, |ui| {
                 actions.extend(draw_overlay(&mut state, ui, &Theme::default(), 1.0, screen, at, "Done", OskInput::default()));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             for action in actions {
                 assert_ne!(action, OverlayAction::Submit);
                 let _ = apply_overlay_action(&mut state, &mut text, action, None, false);
@@ -17625,7 +17663,7 @@ mod tests {
                         assert!(draw_overlay(&mut state, ui, &Theme::default(), 0.72, screen,
                             now, "Done", OskInput::default()).is_empty());
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     out
                 };
                 let _ = draw(1.0);
@@ -17720,7 +17758,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.2), focused: true, ..Default::default() }, |ui| {
             actions = draw_overlay(&mut state, ui, &Theme::default(), 1.0, screen, 1.2, "Insert text", OskInput { back: true, ..Default::default() });
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert_eq!(actions, vec![OverlayAction::Hide]);
         assert!(state.extended_popup().is_none());
     }
@@ -17752,7 +17790,7 @@ mod tests {
                         actions = draw_overlay(state, ui, &theme, 1.0, screen, now, label, input);
                     }
                 });
-                frame.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut frame);
                 actions
             };
 
@@ -17834,7 +17872,7 @@ mod tests {
                     reported = overlay_height_for_ctx(ui.ctx(), screen, s, st);
                     let _ = draw_overlay(st, ui, &Theme::default(), s, screen, now, "Insert text", OskInput::default());
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 fn find_shell_h(shape: &egui::Shape, min_w: f32) -> Option<f32> {
                     match shape {
                         egui::Shape::Rect(r) if r.fill == SpOskPalette::SHELL && r.rect.width() > min_w => {
@@ -18070,7 +18108,7 @@ fn w19_nav_policy_osk_same_frame_and_local_silence() {
                         }
                     });
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 outcome.expect("real OSK frame must run")
             };
 
@@ -18119,7 +18157,7 @@ mod w52_osk_position_visit_tests {
                 second = state.take_globe_switch(ui.ctx()).is_some();
             }
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(ctx, &mut output);
         assert!(!second);
         (actions, receipt)
     }

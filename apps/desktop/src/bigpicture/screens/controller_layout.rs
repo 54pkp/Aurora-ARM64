@@ -6973,14 +6973,15 @@ fn w52_m23_selector_focus_and_fixed_key_capture_do_not_cross_owners() {
         key: Key::B, physical_key: None, pressed, repeat,
         modifiers: Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE },
     };
-    ctx.run_ui(RawInput::default(), |ui| {
+    let mut out = ctx.run_ui(RawInput::default(), |ui| {
         let ctx = ui.ctx();
         chords::store_draft(ctx, Some(Draft::new(scope, Which::Guide,
             MenuChords::default(), ctx.cumulative_frame_nr())));
-    }).textures_delta.clear();
+    });
+    crate::test_textures::finish_frame(&ctx, &mut out);
 
     let mut selection = Some(target);
-    ctx.run_ui(RawInput { events: vec![key(true, false)], ..Default::default() }, |ui| {
+    let mut out = ctx.run_ui(RawInput { events: vec![key(true, false)], ..Default::default() }, |ui| {
         let ctx = ui.ctx();
         assert!(!crate::bigpicture::exit_shortcut(ctx));
         let mut draft = chords::draft(ctx).unwrap();
@@ -6995,15 +6996,18 @@ fn w52_m23_selector_focus_and_fixed_key_capture_do_not_cross_owners() {
         chords::store_draft(ctx, None);
         ctx.input_mut(|i| i.events.push(key(true, false)));
         assert!(!crate::bigpicture::exit_shortcut(ctx));
-    }).textures_delta.clear();
+    });
+    crate::test_textures::finish_frame(&ctx, &mut out);
     for event in [key(true, true), key(false, false)] {
-        ctx.run_ui(RawInput { events: vec![event], ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(RawInput { events: vec![event], ..Default::default() }, |ui| {
             assert!(!crate::bigpicture::exit_shortcut(ui.ctx()));
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
-    ctx.run_ui(RawInput { events: vec![key(true, false)], ..Default::default() }, |ui| {
+    let mut out = ctx.run_ui(RawInput { events: vec![key(true, false)], ..Default::default() }, |ui| {
         assert!(crate::bigpicture::exit_shortcut(ui.ctx()));
-    }).textures_delta.clear();
+    });
+    crate::test_textures::finish_frame(&ctx, &mut out);
 }
 
 fn commit_device_row(picker: &mut Picker, endpoint: NativeEndpoint, gyro: bool) -> bool {
@@ -16529,7 +16533,7 @@ mod tests {
             assert!(bottom > column.top() && bottom < screen.bottom());
             assert!(focus.exists(key(2)));
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         let painted = |label: &str| output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text().contains(label)));
         assert!(painted(&format!("{} · {full_title}", t!("Community"))));
@@ -17338,7 +17342,7 @@ mod w25_native_card_tests {
                     dismissed |= draw_odin_motion(ui, &mut focus, view, s, close, frame != 0,
                         (frame < 2).then_some([40.0, -60.0, 20.0]), None) == MotionChoice::Close;
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(dismissed, frame == 1 || frame == 3);
                 let rect = ctx.read_response(close).unwrap().rect;
                 assert!(view.contains_rect(rect));
@@ -17383,7 +17387,7 @@ mod w25_native_card_tests {
                         motion.rates, Some(state));
                     if choice != MotionChoice::Stay { result = choice; }
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let primary = ctx.read_response(close.with(bias_control(state).1)).unwrap().rect;
                 let end = ctx.read_response(close).unwrap().rect;
                 assert!(view.contains_rect(primary) && view.contains_rect(end) && primary.right() < end.left());
@@ -17507,7 +17511,7 @@ mod w25_native_card_tests {
                     focus.begin(ui, None, true);
                     action = c::draw_controller_overview_mode(ui, &mut focus, view, 0.0, scale, &model, None).1;
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert!(action.is_none() && ctx.read_response(opener).is_none());
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                     if t.galley.text() == label && !t.galley.elided)), "{label} at {scale}");
@@ -17532,7 +17536,7 @@ mod w25_native_card_tests {
                     let intent = c::draw_controller_overview_mode(ui, &mut focus, view, 0.0, 1.0, &model, None).1;
                     if ui.ctx().current_pass_index() == 0 { action = intent; }
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(action, expected);
                 assert!(ctx.read_response(opener).is_none());
             }
@@ -17766,7 +17770,7 @@ fn w52_stick_ring_dual_card_focus_return_and_scaled_long_text(){
             assert!(!editor_control_fully_visible(actual.primary_btn,clip,actual.primary_btn.intersect(clip)));
             assert!(editor_control_fully_visible(actual.primary_btn,card,actual.primary_btn));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx,&mut out);
         let text_clip=|label:&str|out.shapes.iter().find_map(|shape|match &shape.shape{
             egui::Shape::Text(t) if t.galley.job.text==label=>Some(shape.clip_rect),
             _=>None,

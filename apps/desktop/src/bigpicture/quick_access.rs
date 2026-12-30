@@ -2800,7 +2800,7 @@ fn w52_native_qam_recall_places_only_live_registered_rows_at_100_to_150_percent(
                     assert_eq!(placement, NativeQamPlacement::Default);
                 }
             });
-            output.textures_delta.clear(); // Layout/input fixture has no texture renderer.
+            crate::test_textures::finish_frame(&ctx, &mut output);
         }
         let too_short = Rect::from_min_size(view.min, vec2(view.width(), 8.0));
         assert_eq!(recall.bookmark.target(&device, old, too_short, view, height, 0.0), None);
@@ -2845,7 +2845,7 @@ fn w52_native_qam_recall_toggle_reversal_retires_pending_confirm_and_old_release
                 let hit = focus.item(ui, qa_id("perf-profile-overlay"), rect, rect, Place::Page);
                 assert!(!hit.activated && hit.response.is_none());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
         assert!(drawer.reopening_input);
         assert!(!drawer.pending.press);
@@ -6295,14 +6295,14 @@ fn w50_qam_panel_toast_receipt_tracks_actual_moving_clip_and_retires_after_close
             draw_steam_qam_panel(ui, layout, &palette, s, extent, false);
             assert_eq!(crate::shell::painted_qam_panel_rect(ui.ctx()), Some(visible.intersect(ui.ctx().content_rect())));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
     // B finished retracting: no panel is drawn in this next pass, and no
     // previous open/reversing/closing stamp can keep displacing a notice.
     let mut out = ctx.run_ui(egui::RawInput {
         screen_rect: Some(screen), time: Some(6.0), ..Default::default()
     }, |ui| assert!(crate::shell::painted_qam_panel_rect(ui.ctx()).is_none()));
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
 }
 
 /// A closing in-game shell has no exterior paint. Retire the surface only
@@ -6377,7 +6377,7 @@ fn w52_qam_reversal_preserves_native_tab_and_fences_old_input() {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
             assert!(drawer.fence_reopen_paint(ui.ctx()), "held, released, and first neutral frames are fenced");
         });
-        out.textures_delta.clear(); // Input fixture only; no texture renderer.
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert_eq!(drawer.reopening_input, i < 2);
     }
     let again = now + f64::from(OPEN_SECS) * 0.2;
@@ -6538,6 +6538,7 @@ fn w18_qam_preset_frame_uses_modal_painter_preserves_parent_and_retires_click() 
                 assert!(!drawer.pending.press && drawer.section == Section::Performance);
             }
         });
+        crate::test_textures::finish_frame(&ctx, &mut output);
         if index < 2 {
             assert!(drawer.perf_profile.preset_preview.is_open());
             for label in labels {
@@ -6545,7 +6546,6 @@ fn w18_qam_preset_frame_uses_modal_painter_preserves_parent_and_retires_click() 
                     "actual dropdown painter must paint {label} while open");
             }
         }
-        output.textures_delta.clear();
     }
     assert_eq!(normal_frames, 0, "outside release is still modal-owned");
     assert!(!drawer.perf_profile.preset_preview.is_open());
@@ -6555,7 +6555,7 @@ fn w18_qam_preset_frame_uses_modal_painter_preserves_parent_and_retires_click() 
     let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.6), ..Default::default() }, |ui| {
         assert!(!drawer.paint_preset_frame(ui, screen, 1.0, labels), "fresh frame returns to the parent");
     });
-    output.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut output);
     assert!(!drawer.preset_owns_input());
     assert_eq!(drawer.active_focus().current, Some(row));
     assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos, 115.0);
@@ -6608,6 +6608,7 @@ fn w52_modal_dim_stack_preset_has_one_veil_from_entry_through_release() {
                     }
                     ui.painter().rect_filled(footer, 0.0, Color32::MAGENTA);
                 });
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let masks: Vec<_> = out.shapes.iter().enumerate().filter_map(|(i, shape)| match &shape.shape {
                     egui::Shape::Rect(r) if r.rect.contains(sample) && r.fill.r() == 0 && r.fill.g() == 0
                         && r.fill.b() == 0 && r.fill.a() > 0 => Some((i, r.rect, r.fill.a())),
@@ -6633,7 +6634,6 @@ fn w52_modal_dim_stack_preset_has_one_veil_from_entry_through_release() {
                 let ink = |fill| out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == fill)).unwrap();
                 assert!(ink(base) < mask && mask < ink(Color32::MAGENTA));
                 if child { assert!(mask < ink(Color32::WHITE), "do not dim or sample the root header glyphs"); }
-                out.textures_delta.clear();
             }
         }
     }
@@ -6694,7 +6694,7 @@ fn w52_preset_paint(
         effects.push(reader::select_public(ui.ctx(),allowed.then_some(scope),logical,visible));
         effects.push(reader::end(ui.ctx(),focused));
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(ctx, &mut out);
     (final_focus,effects)
 }
 
@@ -6807,7 +6807,7 @@ fn w52_preset_presented_rejects_wheel_and_partial_actual_hit_clip() {
         assert!(drawer.preset_presented().is_none());
         assert!(drawer.footer_scope(ui.ctx()).target_rect().is_none());
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     for i in 0..4 {
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(4.0+i as f64*0.25),
             ..Default::default()},|ui|{
@@ -6816,7 +6816,7 @@ fn w52_preset_presented_rejects_wheel_and_partial_actual_hit_clip() {
             assert!(drawer.preset_presented().is_none(),"partial option paint is not a full effective focus");
             assert!(drawer.qa_snapshot().1.is_none());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 }
 
@@ -7239,7 +7239,7 @@ fn w112_qam_body_pointer_press_during_slide_cannot_activate_on_release() {
             assert_eq!(hit.response.is_some(), !blocked, "frame {i}: body hitbox");
             busy = child.input(|input| input.pointer.any_down() || input.pointer.any_pressed() || input.pointer.any_released());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert_eq!(activated, expected_click, "frame {i}");
         gate.presented(SteamRailTab::Friends, aligned, true, busy);
         assert_eq!(gate.blocked(), i < 4, "frame {i}: no premature release");
@@ -7781,7 +7781,7 @@ fn w52_performance_view_reflows_after_manual_scroll_without_losing_the_button() 
                     assert!(face.bottom() <= view.bottom() - STEAM_QAM_FADE * s);
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 }
@@ -9907,7 +9907,7 @@ fn w34_qam_voice_cross_frame_press_only_navigates_the_fresh_presented_target() {
                 gesture.revoke();
             }
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         result
     };
 
@@ -9958,7 +9958,7 @@ fn w34_qam_voice_cross_frame_press_only_navigates_the_fresh_presented_target() {
         assert!(opened.is_some());
         assert_eq!(bp.page(), Page::Voice(new_room.voice_session_scope.unwrap(), VoiceRoute::Group(20)));
     });
-    output.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut output);
     assert_eq!(new_room.voice, before);
 }
 
@@ -11139,7 +11139,7 @@ fn w26_qam_perf_edit_waits_for_stability_and_tracks_pointer_ownership() {
             applied = qa_choice(&mut rows, Step { item: Some(id), delta }, id, icons::CHART_BAR, "Fixture", "1");
             assert!(end_qam_perf_edits(ui.ctx()).is_none(), "row is already fully on-screen");
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         assert!(focus.was_steppable(id));
         applied
     };
@@ -11220,7 +11220,7 @@ fn w52_half_rate_qam_edit_requires_current_proof_on_advanced_return_and_touch_re
             }
             if scoped { let _ = end_qam_perf_edits(ui.ctx()); }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         result
     };
     assert_eq!(frame(false, None, false, true, vec![]), None, "no generic edit fallback");
@@ -11335,7 +11335,7 @@ fn m4_safe_console_navigation_keeps_both_original_destinations_and_ids() {
                     let route = quick_settings_navigation(&mut rows, target);
                     assert_eq!(route, (active && confirm && selected).then_some(expected));
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(focus.exists(qa_id(key)), active || skin != ActiveSkin::SteamGameMode);
             }
         }
@@ -12120,7 +12120,7 @@ fn w40_qam_color_rail_requires_current_press_and_unchanged_readback_revision() {
                 true, revision, 5, 1);
             let _ = end_qam_perf_edits(ui.ctx());
         });
-        out.textures_delta.clear(); // No renderer consumes this input fixture.
+        crate::test_textures::finish_frame(&ctx, &mut out);
         result
     };
     let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
@@ -12170,7 +12170,7 @@ fn w52_qam_color_rail_retires_changed_geometry_even_if_clipped_grab_matches() {
                 second_visible, second_bar, false, 17, 5, 1), None);
             let _ = end_qam_perf_edits(ui.ctx());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         result
     };
     let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary,
@@ -12219,7 +12219,7 @@ fn w52_qam_color_preset_requires_current_readback_and_stable_focus() {
                 icons::PALETTE, "Profile", "Custom");
             if scoped { let _ = end_qam_perf_edits(ui.ctx()); }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         result
     };
     assert_eq!(run(false, Some(7), 1, 1), 0, "generic value-step cannot bypass a missing color gate");
@@ -12273,7 +12273,7 @@ fn w52_qam_color_unavailable_preserves_geometry_retires_focus_and_recovers() {
             result = (a, b, c, registered, rows.focus.current, bottom);
             let _ = end_qam_perf_edits(ui.ctx());
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         result
     };
     let shown = run(true, ids[0], 0);
@@ -12341,7 +12341,7 @@ fn w52_qam_color_return_retires_same_revision_late_pointer_and_back() {
             });
             let _ = end_qam_perf_edits(ui.ctx());
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         selected
     };
     let button = |pressed| Event::PointerButton {
@@ -12401,7 +12401,7 @@ fn w52_qam_color_same_revision_output_switch_retires_capture() {
             });
             let _ = end_qam_perf_edits(ui.ctx());
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         selected
     };
     let button = |pressed| Event::PointerButton {
@@ -12632,7 +12632,7 @@ fn w06_cap_unsupported_perf_widgets_are_painted_without_hover_or_focus_targets()
             assert!((rows.y - after_slider - 86.0).abs() < 0.01);
         },
     );
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     let captions: Vec<_> = out.shapes.iter().filter_map(|shape| {
         let egui::Shape::Text(text) = &shape.shape else { return None; };
         Some(text.galley.text())
@@ -12673,7 +12673,7 @@ fn w42_unread_performance_toggle_keeps_reason_with_title_and_no_selected_thumb()
                 assert!(rows.y >= top + 48.0 * s);
                 assert!(!rows.focus.exists(id));
             });
-            out.textures_delta.clear(); // Keep paint shapes; this fixture has no renderer.
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let find = |value| out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.text() == value => Some((t, shape.clip_rect)),
                 _ => None,
@@ -12708,7 +12708,7 @@ fn w42_pending_launcher_hud_reason_starts_in_the_title_column() {
                 true, true, s, &palette, Some("Enregistrement…"), 1.0,
             );
         });
-        out.textures_delta.clear(); // Keep paint shapes; this fixture has no renderer.
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let find = |value| out.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(t) if t.galley.text() == value => Some((t, shape.clip_rect)),
             _ => None,
@@ -12767,7 +12767,7 @@ fn w49_native_performance_switches_share_measured_row_pitch_and_real_hit_id() {
                 assert!((rows.y - y - 42.0 * s * (i + 1) as f32).abs() < 0.001);
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         for (i, (_, _, label)) in parts.into_iter().enumerate() {
             let (caption, clip) = out.shapes.iter().find_map(|draw| match &draw.shape {
                 egui::Shape::Text(t) if t.galley.text() == label => Some((t, draw.clip_rect)),
@@ -12793,7 +12793,7 @@ fn w13_qam_toggle_icons_reserve_space_without_pushing_text_into_the_switch() {
             let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_steam_sp_toggle_row(ui.painter(), rect, qa_id("system-airplane"), icons::GLOBE, "Airplane mode active", true, focused, scale, &palette);
             });
-            result.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut result);
             let shapes: Vec<_> = result.shapes.iter().filter_map(|sh| match &sh.shape {
                 egui::Shape::Text(text) => Some((text, sh.clip_rect)),
                 _ => None,
@@ -12835,7 +12835,7 @@ fn tb2_qam_stock_switch_caption_preserves_focus_and_high_contrast() {
                 ui.painter(), rect, qa_id(key), "", "Fixture", true, focused, s, &palette,
             ),
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let (label, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(t) if t.galley.text() == "Fixture" => Some((t, shape.clip_rect)),
             _ => None,
@@ -12877,7 +12877,7 @@ fn w26_qam_device_switches_match_wide_ink_but_keep_compact_and_nondevice_geometr
                         on, false, s, &palette,
                     ),
                 );
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let fill = if on { SpPalette::BLUE_8 } else { SpPalette::SURFACE_TRANSLUCENT_15 };
                 let track = out.shapes.iter().find_map(|d| match &d.shape {
                     egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
@@ -13111,7 +13111,7 @@ fn w14_qam_performance_labels_share_the_five_live_knob_positions() {
                     );
                 },
             );
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let texts: Vec<_> = out.shapes.iter().filter_map(|draw| match &draw.shape {
                 egui::Shape::Text(t) if names.contains(&t.galley.text()) => Some(t),
                 _ => None,
@@ -13163,7 +13163,7 @@ fn tb2_qam_overlay_matches_golden_hierarchy_with_unchanged_notch_centers() {
                 );
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let text = |label: &str| out.shapes.iter().find_map(|item| match &item.shape {
             egui::Shape::Text(t) if t.galley.text() == label => Some(t),
             _ => None,
@@ -13226,7 +13226,7 @@ fn w09_qam_live_levels_paint_the_meter_icon_and_hit_the_visible_track() {
                         QamLevelGlyph::for_host_level(key, icons::SPEAKER_X), None, key, &format!("{:.0}%", fraction * 100.0),
                         fraction, focused, s, &palette, QamSliderRail::Standard);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let track = out.shapes.iter().find_map(|s| match &s.shape {
                     egui::Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED => Some(r.rect),
                     _ => None,
@@ -13278,7 +13278,7 @@ fn w22_qam_native_slider_geometry_keeps_click_and_label_centers() {
                         QamSliderRail::Standard,
                     );
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let painted = out.shapes.iter().find_map(|draw| match &draw.shape {
                     egui::Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED => Some(r.rect),
                     _ => None,
@@ -13337,7 +13337,7 @@ fn w30_qam_slider_shapes(
             fraction, high_contrast, 1.495, &SteamSkinPalette::steam_deck_dark(), rail,
         );
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     (travel, out)
 }
 
@@ -13486,7 +13486,7 @@ fn w30_qam_slider_input_frame(
         };
         result = (change, rows.y);
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(ctx, &mut out);
     result
 }
 
@@ -13509,7 +13509,7 @@ fn w120_mt39_qam_host_levels_do_not_share_focus_when_reusing_the_same_row() {
             };
             change = level(&mut rows, step, key, icons::SPEAKER_X, "level", Some(50), 0, writable);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let thumb = out.shapes.iter().find_map(|s| match &s.shape {
             egui::Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG && c.center.x > 200.0 => Some((c.center, c.radius)),
             _ => None,
@@ -14374,7 +14374,7 @@ fn w49_output_card_requires_a_whole_row_but_refocuses_exactly() {
             assert_eq!(rows.focus.current, Some(item));
             assert_eq!(rows.focus.focused().map(|(r, _)| r), Some(rect));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let painted = out.shapes.iter().any(|s| {
             matches!(&s.shape, egui::Shape::Rect(r) if r.rect == row)
         });
@@ -17188,7 +17188,7 @@ fn w51_qam_recording_passive_reason_and_clipped_reveal_do_not_emit_action() {
                 scale,rows.place,key,icons::CHECK,"Confirm","",false));
             let _ = rows.focus.end(&[id],id);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 }
 
@@ -17254,7 +17254,7 @@ fn w50_qam_covered_replay_row_scroll_reveal_and_replaced_touch_are_not_save() {
             result = draw_qam_covered_replay_row(&mut rows, gesture, Some(key), ticket, 20_000, true);
             let _ = rows.focus.end(&[], qa_id("test-fallback"));
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         result
     };
     let clipped = Rect::from_min_max(pos2(0.0,0.0), pos2(800.0,53.0));
@@ -17404,7 +17404,7 @@ fn w31_qam_replay_help_wraps_native_en_zh_at_all_scales_and_never_takes_focus_or
                     let _ = rows.focus.end(&[other],other);
                     assert_eq!(rows.focus.current,Some(other));
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
             }
         });
     }
@@ -17475,7 +17475,7 @@ fn w52_replay_help_scales_keeps_complete_localized_status_and_passive_geometry()
                         assert_eq!(rows.focus.current, Some(back));
                         assert!(rows.y >= row.bottom());
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                 }
             }
         });
@@ -17558,12 +17558,12 @@ fn m9_qam_preset_retirement_precedes_recording_review_and_fresh_back_is_owned() 
         assert_eq!(qam.section, Section::System);
         assert!(qam.closing.is_none());
     });
-    output.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut output);
 
     let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.2), ..Default::default() }, |ui| {
         assert!(!qam.paint_preset_frame(ui, screen, 1.0, ["Eco", "Balanced", "Performance"]));
     });
-    output.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut output);
     assert!(!qam.preset_owns_input());
 
     // A new Back now legitimately cancels the recording review. Both its
@@ -17617,7 +17617,7 @@ fn w24_qam_manual_row_synthetic_pad_touch_and_long_caption() {
                 assert!(galley.size().y > 17.0, "long caption must wrap rather than clip");
             }
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         result
     };
     let clipped = Rect::from_min_max(pos2(0.0,0.0), pos2(800.0,53.0));
@@ -19709,7 +19709,7 @@ fn m28li_help_partial_back_retires_footer_select_before_reveal() {
             super::steam_ui::chrome::draw_footer_items(&mut bp, ui, 1.0, screen, true, 0.0,
                 &[(Press::A, t!("Select").into()), (Press::B, t!("Back").into())]);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let result = result.unwrap();
         let caption = t!("Select").to_uppercase();
         let select_ink = out.shapes.iter().any(|s|
@@ -19761,7 +19761,7 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
                 assert!(!rows.focus.exists(qa_id("help-chord-0")));
                 assert!((rows.y - y - row_step * HelpEntry::ALL.len() as f32).abs() < 0.01);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             nav
         };
         assert_eq!(paint_frame(None, false, true, vec![]), None);
@@ -19846,7 +19846,7 @@ fn w07_qam_help_report_is_editable_and_preview_cannot_change_draft() {
             let HelpVisit::Report { draft, preview } = visit else { panic!("missing report"); };
             help_draft_field(&mut rows, draft, *preview);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     };
     apply_help_nav(&mut visit, &mut state, HelpNav::Enter(HelpEntry::Report), close);
     frame(&mut state, &mut visit, false, vec![]);
@@ -20135,7 +20135,7 @@ fn w37_qam_feedback_back_restores_the_control_that_opened_each_stage() {
                 state.focus.end(&[id], id);
             },
         );
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         returned
     };
 
@@ -20225,8 +20225,8 @@ fn m26a_qam_open_discussions_paints_exact_credential_and_preserves_local_draft()
                 assert!(rows.focus.exists(local) && rows.focus.exists(copy));
                 rows.focus.end(&[id,copy,local],copy);
             });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(!out.platform_output.commands.iter().any(|c|matches!(c,egui::OutputCommand::CopyText(_))));
-            out.textures_delta.clear();
             assert_eq!(report.draft(),"synthetic local draft");
             nav
         };
@@ -20280,7 +20280,7 @@ fn w52_qam_report_public_link_actual_copy_command_and_cancel_scope() {
             }
             state.focus.end(&[id],id);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let commands=out.platform_output.commands.into_iter().filter_map(|cmd|match cmd {
             egui::OutputCommand::CopyText(text)=>Some(text),
             _=>None,
@@ -20777,14 +20777,14 @@ fn w20_qam_audio_dnd_update_can_only_deny_in_the_current_input() {
             assert!(!play_qam_input_cue(ctx, Cue::Confirm, dnd));
             assert!(!play_qam_input_cue(ctx, Cue::FocusMove, dnd));
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let _frame = nav_sound::input_frame(ctx);
             nav_sound::set_input_policy(ctx, dnd);
             assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let _frame = nav_sound::input_frame(ctx);
@@ -20792,7 +20792,7 @@ fn w20_qam_audio_dnd_update_can_only_deny_in_the_current_input() {
             assert!(play_qam_input_cue(ctx, Cue::Confirm, on));
             assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
     });
     assert_eq!(cues, vec![Cue::Confirm]);
 }
@@ -20813,7 +20813,7 @@ fn w20_qam_audio_rejects_unknown_old_private_muted_and_repeated_passes() {
                 nav_sound::set_input_policy(drawer_ctx, on);
                 assert!(!play_qam_input_cue(drawer_ctx, Cue::Back, on));
             });
-            drawer_output.textures_delta.clear();
+            crate::test_textures::finish_frame(&drawer, &mut drawer_output);
             for veto in [
                 nav_sound::PlaybackPolicy { ui_nav_sounds: false, ..on },
                 nav_sound::PlaybackPolicy { system_muted: true, ..on },
@@ -20825,12 +20825,12 @@ fn w20_qam_audio_rejects_unknown_old_private_muted_and_repeated_passes() {
                 nav_sound::set_input_policy(ctx, on);
             }
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&root, &mut output);
         let mut output = root.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&root, &mut output);
 
         root.options_mut(|options| options.max_passes = std::num::NonZeroUsize::new(2).unwrap());
         let mut passes = 0;
@@ -20843,7 +20843,7 @@ fn w20_qam_audio_rejects_unknown_old_private_muted_and_repeated_passes() {
             }
             assert!(!play_qam_input_cue(ctx, Cue::Confirm, on));
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&root, &mut output);
         assert_eq!(passes, 2);
     });
     assert!(cues.is_empty());
@@ -20885,7 +20885,7 @@ fn m4_qam_dnd_live_path_toggles_only_shared_flag_in_both_skins() {
             };
             changed = render_do_not_disturb(&mut rows, &palette, &shared);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let actual = shared.lock().unwrap();
         assert_eq!(changed, toggled);
         assert_eq!(actual.do_not_disturb, old ^ toggled);
@@ -21265,7 +21265,7 @@ fn w52_steam_performance_right_enters_at_battery_then_down_reaches_view_without_
                         focus.end(&[tab], tab);
                     }
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(focus.current, Some(if frame == 0 { tab } else { rows[frame - 1] }));
             }
         }
@@ -21303,7 +21303,7 @@ fn w41a_performance_right_on_empty_prior_frame_uses_new_page_registration() {
             assert_eq!(focus.current, Some(if got_rows { toggle } else { tab }));
             assert_eq!(focus.moved, got_rows);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 }
 
@@ -21350,6 +21350,7 @@ fn w06_qam_cold_open_keeps_top_row_visible_then_right_enters_without_activation(
             focus.end(&candidates, tab.tab_id());
             scroll_body(&body, &focus, &mut scroll, layout.viewport, height, 0.0, true);
         });
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert_eq!(focus.current, Some(if dir.is_some() { refresh } else { tab.tab_id() }));
         assert_eq!(scroll.target, 0.0);
         let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
@@ -21359,7 +21360,6 @@ fn w06_qam_cold_open_keeps_top_row_visible_then_right_enters_without_activation(
         let ink = Rect::from_min_size(text.pos, text.galley.size());
         assert!(clip.intersect(layout.viewport).expand(0.5).contains_rect(ink));
         assert!(ink.top() > layout.header_rect.bottom());
-        out.textures_delta.clear();
     }
     assert!(initial_host_focus_candidates(Section::System, false, None, None).contains(&qa_id("brightness")));
 }
@@ -21382,6 +21382,7 @@ fn w06_qam_draws_each_localized_title_once_without_close() {
                 1.0, layout.content_pane, layout.header_rect, layout.rail_rect,
                 true, &SteamSkinPalette::steam_deck_dark(), (0, 0)).is_none());
         });
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let title = tab.title().to_uppercase();
         let mut seen = 0;
         for shape in &out.shapes {
@@ -21399,7 +21400,6 @@ fn w06_qam_draws_each_localized_title_once_without_close() {
         }
         assert_eq!(seen, usize::from(tab.paints_outer_qam_header()), "outer heading only for non-Decky tabs");
         assert!(!focus.exists(qa_id("close")));
-        out.textures_delta.clear();
     }
 }
 
@@ -21458,7 +21458,7 @@ fn m4_second_slice_host_right_enters_first_real_row_and_scrolls_then_left_return
                 scroll_body(&clip, &section.focus, &mut section.scroll, viewport, 1200.0, pending.stick, true);
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(!unexpected, "a simultaneous A may not activate the new focus");
     };
     frame(&mut drawer, None, true);
@@ -21504,7 +21504,7 @@ fn m4_second_slice_real_rail_hover_does_not_switch_but_click_still_selects_frien
                 focus.end(&[current.tab_id()], current.tab_id());
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         (chosen, ctx.read_response(selection.tab_id()))
     };
     assert!(draw(drawer.active_focus_mut(), 1.0, vec![egui::Event::PointerMoved(pos2(100.0, 100.0))]).0.is_none());
@@ -21563,7 +21563,7 @@ fn decky_rail_picker_frame(
             }
         },
     );
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(ctx, &mut out);
     drawer.body_input_gate.presented(tab, true, active, false);
     if let Some(action) = action.filter(|a| a.tab != tab) {
         drawer.apply_steam_rail_selection(action);
@@ -21708,7 +21708,7 @@ fn steam_qam_old_close_area_is_inert_and_scrim_still_dismisses() {
                     assert!(!focus.exists(qa_id("close")));
                 },
             );
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let painted = |label: &str| out.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
             });
@@ -21774,7 +21774,7 @@ fn w15_qam_real_rail_click_uses_widened_panel_not_the_scrim() {
             focus.end(&[current.tab_id()], current.tab_id());
             result = (outside, clicked);
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         result
     };
     let button = |pos, pressed| egui::Event::PointerButton {
@@ -21815,7 +21815,7 @@ fn w16_qam_title_and_body_insets_follow_local_width_without_breaking_compact_cli
                 qam.header_rect, qam.rail_rect, true, &palette, (0, 0),
             );
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.text() == title_text => Some((text, shape.clip_rect)),
             _ => None,
@@ -21843,7 +21843,7 @@ fn w16_qam_outer_backdrop_is_unified_darkblur_in_launcher_and_transparent_in_gam
                 paint_steam_qam_outer_backdrop(ui.painter(), qam.bounds, qam.panel_rect.left(), s, extent, ingame, false);
                 assert!(!draw_steam_qam_panel(ui, qam, &palette, s, extent, ingame));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let rects: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect) => Some((rect.rect, rect.fill, shape.clip_rect)),
                 _ => None,
@@ -21857,7 +21857,7 @@ fn w16_qam_outer_backdrop_is_unified_darkblur_in_launcher_and_transparent_in_gam
             let mut legacy_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 primitives::paint_qam_veil(&ui.painter().with_clip_rect(qam.bounds), qam.bounds, extent, ingame);
             });
-            legacy_out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut legacy_out);
             let legacy_fill = legacy_out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect) if rect.rect == qam.bounds => Some(rect.fill),
                 _ => None,
@@ -21914,7 +21914,7 @@ fn w181_qam_media_fills_native_band_and_dpad_down_reaches_media() {
             );
             focus.end(&[active], active);
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         (clicked, focus.current)
     };
     let button = |pressed| egui::Event::PointerButton {
@@ -21966,7 +21966,7 @@ fn w18_qam_title_galley_scales_locally_and_right_reaches_the_visible_first_row()
             assert!(!focus.item(ui, readout, row, qam.viewport, Place::Page).activated);
             focus.end(&[gear.tab_id()], gear.tab_id());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let titles: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.text() == label => Some((text, shape.clip_rect)),
             _ => None,
@@ -22001,7 +22001,7 @@ fn w18_qam_default_heading_seam_is_quiet_and_high_contrast_keeps_visible_divider
                 qam.header_rect, qam.rail_rect, true, &palette, (0, 0),
             );
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let (points, stroke) = out.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke }
                 if (points[0].y - qam.header_rect.bottom()).abs() < 1.0
@@ -22072,7 +22072,7 @@ fn decky_review_and_eight_row_preview_show_trailing_notes_at_1080p_150_percent()
                     assert!(section.focus.focused().unwrap().0.top() >= view.top());
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 }
@@ -22124,7 +22124,7 @@ fn last_output_and_scheduler_controls_clear_the_steam_drawer_fade() {
                     section.reveal_steam_row(view, height, s, false, None);
                     scroll_body(&body, &section.focus, &mut section.scroll, view, height, 0.0, true);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
             }
             assert!((view.bottom() - (pane_bottom - 12.0 * s)).abs() < 0.001);
             assert_eq!(qam_viewport_bottom(false, pane_bottom, view.top(), view.top(), s),
@@ -22192,7 +22192,7 @@ fn w52_launcher_performance_previews_gpu_above_footer_and_reveals_whole_switch_o
                     assert!(row.bottom() <= view.bottom() - STEAM_QAM_FADE * s);
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             if frame == 2 || (frame == 0 && auto_view && pct == 100) {
                 let (ink, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.text() == "手动 GPU 频率" =>
@@ -22278,7 +22278,7 @@ fn plan_a_pinned_qam_fades_keep_focused_edge_rows_readable() {
                     scroll_body(&body, &state.focus, &mut state.scroll, view, height, 0.0, true);
                 },
             );
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let fades: Vec<_> = out.shapes.iter().filter_map(|shape| {
                 if !matches!(&shape.shape, egui::Shape::Mesh(_)) {
                     return None;
@@ -22374,11 +22374,11 @@ fn steam_performance_reset_at_scroll_bottom_is_visible_and_only_active_for_an_ov
                 scroll_body(&body, &section.focus, &mut section.scroll, view, height, 0.0, true);
             }
         });
+        crate::test_textures::finish_frame(&ctx, &mut out);
         if frame == 2 {
             assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(t)
                 if t.galley.text() == t!("Reset profile"))), "read-only footer remains visible");
         }
-        out.textures_delta.clear();
     }
 }
 
@@ -22421,7 +22421,7 @@ fn w05_steam_qam_ingame_edge_owns_input_and_leaves_the_exterior_clear() {
                 outside |= draw_steam_qam_panel(ui, layout, &palette, s, 1.0, true);
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(out.shapes.iter().any(|sh| matches!(sh.shape, egui::Shape::Rect(_))));
         assert!(out.shapes.iter().all(|sh| matches!(sh.shape, egui::Shape::Noop)
             || layout.visible_panel().contains_rect(sh.clip_rect)));
@@ -22507,7 +22507,7 @@ fn w05_steam_qam_live_host_selects_native_drawer_but_keeps_standard_launcher() {
                 )
                 .is_none());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let title = SteamRailTab::Settings.title();
             let title_shape = out
                 .shapes
@@ -22582,7 +22582,7 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
         assert_eq!(intent, None);
         end_y = y_after;
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
 
     assert!(end_y <= layout.viewport.bottom(), "end_y={end_y} exceeded viewport bottom {}", layout.viewport.bottom());
     assert!(layout.panel_rect.bottom() - end_y >= 80.0, "expected ample clearance above footer");
@@ -22694,7 +22694,7 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
             );
             got = intent;
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert_eq!(got, expected, "unexpected action for `{focused_key}`");
     }
 }
@@ -22732,7 +22732,7 @@ fn w52_decky_update_dot_reaches_both_calibrated_rail_painters_only_on_decky(){
                         &mut focus,&mut clip,s,layout,true,&SteamSkinPalette::steam_deck_dark(),(0,0),
                         marker,None,false,scaled.then_some(&mut paint));
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let dots:Vec<_>=out.shapes.iter().filter_map(|shape|match &shape.shape{
                     egui::Shape::Circle(c) if c.fill==qam::panel_paint::QamPalette::PLUGIN_DOT_ORANGE=>Some(c),
                     _=>None,
@@ -22797,7 +22797,7 @@ fn w92_steam_decky_tab_hides_duplicate_outer_header_and_reclaims_top_space() {
             )
             .is_none());
         });
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
         let has_outer_decky_title = out.shapes.iter().any(|sh| {
             matches!(&sh.shape, egui::Shape::Text(t) if t.galley.text().eq_ignore_ascii_case("decky"))
         });
@@ -22854,7 +22854,7 @@ fn w52_root_drawer_glass_direct_swap_keeps_real_paint_without_moving_panel_or_re
                 sigmas = super::steam_ui::modal_backdrop_gl::take_test_glass_sigmas(ui.ctx());
                 assert!(super::steam_ui::modal_backdrop_gl::take_test_glass_sigmas(ui.ctx()).is_empty());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let callbacks: Vec<Rect> = out.shapes.iter().filter_map(|sh| match &sh.shape {
                 egui::Shape::Callback(cb) => Some(cb.rect), _ => None,
             }).collect();
@@ -22997,7 +22997,7 @@ fn w52_idle_drawer_glass_uses_current_root_geometry_not_local_text_scale() {
                 }
                 receipts[i] = modal_backdrop_gl::take_test_glass_sigmas(ui.ctx());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let callbacks = out.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Callback(_))).count();
             assert_eq!(callbacks, 2, "one exposed body and disjoint footer callback");
             assert_eq!(receipts[i].len(), callbacks);
@@ -23005,7 +23005,7 @@ fn w52_idle_drawer_glass_uses_current_root_geometry_not_local_text_scale() {
             let mut next = ctx.run_ui(raw, |ui| {
                 assert!(chrome::root_launcher_glass_scale(ui.ctx()).is_none(), "no stale root geometry");
             });
-            next.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut next);
         }
         assert_eq!(receipts[0], receipts[1], "actual left and right callbacks have equal sigma");
     }
@@ -23065,7 +23065,7 @@ fn sh2_qam_outer_backdrop_is_identical_across_all_tabs_and_decoupled_from_decky_
                     None,
                 );
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let cb_rects: Vec<Rect> = out
                 .shapes
                 .iter()
@@ -23115,7 +23115,7 @@ fn sh2_qam_outer_backdrop_is_identical_across_all_tabs_and_decoupled_from_decky_
     let mut out_hc = ctx_hc.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
         paint_steam_qam_outer_backdrop(ui.painter(), layout.bounds, layout.panel_rect.left(), s, 1.0, false, true);
     });
-    out_hc.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx_hc, &mut out_hc);
     assert!(!out_hc.shapes.iter().any(|sh| matches!(sh.shape, egui::Shape::Callback(_))),
         "accessibility.high_contrast must suppress blur callback");
     assert_eq!(
@@ -23134,7 +23134,7 @@ fn sh2_qam_outer_backdrop_is_identical_across_all_tabs_and_decoupled_from_decky_
     let mut out_game = ctx_game.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
         paint_steam_qam_outer_backdrop(ui.painter(), layout.bounds, layout.panel_rect.left(), s, 1.0, true, false);
     });
-    out_game.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx_game, &mut out_game);
     assert!(out_game.shapes.is_empty(), "in-game QAM backdrop must be transparent");
 }
 
@@ -23185,7 +23185,7 @@ fn sh2_qam_has_zero_legacy_tab_split_stock_exclusion_or_redundant_decky_header()
                 None,
             );
         });
-        out_cal.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out_cal);
         let cal_has_title = out_cal.shapes.iter().any(|sh| matches!(&sh.shape,
             egui::Shape::Text(t) if t.galley.text().eq_ignore_ascii_case(tab.title())));
         assert_eq!(cal_has_title, expected_outer_header, "calibrated header mismatch for {tab:?}");
@@ -23211,7 +23211,7 @@ fn sh2_qam_has_zero_legacy_tab_split_stock_exclusion_or_redundant_decky_header()
                 None,
             );
         });
-        out_prof.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out_prof);
         let prof_has_title = out_prof.shapes.iter().any(|sh| matches!(&sh.shape,
             egui::Shape::Text(t) if t.galley.text().eq_ignore_ascii_case(tab.title())));
         assert_eq!(prof_has_title, expected_outer_header, "profile header mismatch for {tab:?}");
@@ -23292,7 +23292,7 @@ fn w105_decky_sticky_header_dpad_down_up_and_scroll_reveal() {
                 scroll_body_with_follow(ui, &state.focus, &mut state.scroll, viewport, height, 0.0, true, sticky.is_none());
             },
         );
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut out);
     };
 
     // Frame 0: seed focus item registration while focused on sticky header BACK.
@@ -23417,7 +23417,7 @@ fn w105_qam_mic_level_never_fabricates_77_and_tracks_live_provider_state() {
         assert_eq!(intent, None);
         end_y = y_after;
     });
-    out.textures_delta.clear();
+    crate::test_textures::finish_frame(&ctx, &mut out);
     assert!(end_y <= layout.viewport.bottom(), "end_y={end_y} must stay inside viewport");
     assert!(!focus.exists(qa_id("microphone")), "unavailable mic must not render fake slider");
     for key in ["brightness", "volume", "system-airplane", "system-wifi", "system-bluetooth", "night-mode", "auto-scale-ui"] {

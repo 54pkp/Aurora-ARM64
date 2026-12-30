@@ -288,7 +288,7 @@ pub(super) mod tests {
                 result = Some((text, blocked, ui.input(|i| i.events.clone())));
             }
         });
-        frame.textures_delta.clear();
+        crate::test_textures::finish_frame(ctx, &mut frame);
         result.unwrap()
     }
 
@@ -461,7 +461,8 @@ pub(super) mod tests {
         let _ = run(&mut state, &ctx, vec![up.clone()], true);
         assert_eq!(run(&mut state, &ctx, vec![down.clone()], true).2, vec![down.clone()]);
         assert_eq!(run(&mut state, &ctx, vec![repeat.clone()], true).2, vec![repeat.clone()]);
-        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
+        crate::test_textures::finish_frame(&ctx, &mut frame);
         assert!(run(&mut state, &ctx, vec![repeat.clone()], true).2.is_empty());
         let _ = run(&mut state, &ctx, vec![up.clone(), down.clone()], true);
         let _ = run(&mut state, &ctx, vec![], false);

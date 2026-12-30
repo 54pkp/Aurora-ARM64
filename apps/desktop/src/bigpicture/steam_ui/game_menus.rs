@@ -13699,8 +13699,46 @@ mod tests {
                 let (_, settled) = tick(&mut bp, false);
                 assert_eq!(bp.focus.current, Some(apply));
                 assert!(view.contains_rect(settled.expect("settled DLC Apply row")));
+                if steam {
+                    // This host fixture opens a page directly, without BigPicture::enter.
+                    // Steam's DLC projection requires an active surface even when the
+                    // complete Apply rectangle and its focus already look correct.
+                    assert!(!bp.active, "direct page fixture has not entered Big Picture");
+                    let gate_key = apply.with("complete-row-input");
+                    tick(&mut bp, true);
+                    assert!(bp.manage.dlc_plan.is_none(), "inactive surface cannot open the review");
+                    assert!(ctx.data(|d| d.get_temp::<CompleteRowInput>(gate_key))
+                        .is_some_and(|gate| gate.shown.is_none()),
+                        "inactive Apply must not acquire an activation witness");
+                    let (_, inactive) = tick(&mut bp, false); // Release the rejected press.
+                    assert_eq!(bp.focus.current, Some(apply));
+                    assert!(view.contains_rect(inactive.expect("inactive complete Apply row")));
+                    assert!(bp.manage.dlc_plan.is_none());
+
+                    // Model the active host precondition, not a change to permission,
+                    // catalog, plan, or the guarded production row. The first press
+                    // after reactivation is still too early for a fresh complete paint.
+                    bp.active = true;
+                    let (_, reactivated) = tick(&mut bp, true);
+                    assert!(bp.manage.dlc_plan.is_none(), "reactivation must not carry the prior press");
+                    assert_eq!(bp.focus.current, Some(apply));
+                    assert!(view.contains_rect(reactivated.expect("reactivated DLC Apply row")));
+                    assert!(ctx.data(|d| d.get_temp::<CompleteRowInput>(gate_key))
+                        .is_some_and(|gate| gate.shown.is_some_and(|shown| !shown.ready)),
+                        "first complete active paint must not arm an immediate Apply");
+                    for _ in 0..2 {
+                        let (_, active) = tick(&mut bp, false);
+                        assert_eq!(bp.focus.current, Some(apply));
+                        assert!(view.contains_rect(active.expect("settled active DLC Apply row")));
+                        assert!(bp.manage.dlc_plan.is_none(), "neutral re-arming must not apply DLC");
+                    }
+                    assert!(ctx.data(|d| d.get_temp::<CompleteRowInput>(gate_key))
+                        .is_some_and(|gate| gate.shown.is_some_and(|shown| shown.ready && !shown.wait_pointer_up)),
+                        "active complete Apply witness is established before one fresh confirm");
+                }
                 tick(&mut bp, true);
                 assert!(bp.manage.dlc_plan.is_some());
+                assert_eq!(bp.manage.dlc_plan.as_ref().unwrap().app_id, id);
                 tick(&mut bp, false);
                 assert_eq!(bp.focus.current, Some(Id::unique(("bp-manage-dlc-cancel", id))));
                 bp.scroller("page").pos = 0.0;

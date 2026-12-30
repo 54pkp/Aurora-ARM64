@@ -1847,6 +1847,7 @@ pub(super) fn draw_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::finish_frame;
     use client::{
         Control, Output, TemplateChoice, BuiltInTemplate,
         pads::templates::{ControllerTemplateId, InputBinding, InputSource},
@@ -1931,7 +1932,7 @@ mod tests {
                         assert_eq!(focus.exists(scope.browse_id()),state!=super::super::ReadState::Checking);
                         assert!(!focus.exists(scope.key(1)),"empty overview never fabricates an actionable binding");
                     });
-                    out.textures_delta.clear();
+                    finish_frame(&ctx, &mut out);
                     let has=|wanted:&str|out.shapes.iter().any(|shape|matches!(&shape.shape,
                         egui::Shape::Text(t) if t.galley.text().contains(wanted)));
                     assert!(has(t!("Controller")));
@@ -1986,7 +1987,7 @@ mod tests {
                 let bottom=paint_local_schematic(ui,12.0,16.0,width,s,&group);
                 assert!(bottom>16.0 && bottom<screen.bottom());
             });
-            out.textures_delta.clear();
+            finish_frame(&ctx, &mut out);
             for wanted in ["SDL b8","SDL b0","SDL h0.8",t!("Unknown")] {
                 let row=out.shapes.iter().find(|v|matches!(&v.shape,egui::Shape::Text(text)
                     if text.galley.text().contains(wanted))).unwrap_or_else(||panic!("missing {wanted} at {width}/{s}"));
@@ -2043,7 +2044,7 @@ mod tests {
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| { paint_document_diagram(ui, diagram, 1.0, SummaryDeviceKind::SteamDeck, &group); },
         );
-        output.textures_delta.clear();
+        finish_frame(&ctx, &mut output);
         // The production diagram must prefer the canonical name when known and
         // retain the document-owned input for the unmapped trackpad binding.
         for caption in ["LB · Fixture binding", "touch · Pad"] {
@@ -2081,13 +2082,14 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 520.0));
         let nominal = Rect::from_min_size(pos2(10.0, 10.0), vec2(833.0, 468.5));
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let bottom = paint_document_diagram(ui, nominal, 1.5, SummaryDeviceKind::Xbox, &group);
             assert!(bottom > nominal.bottom());
             let scroll_at_end = bottom - screen.bottom();
             assert!(scroll_at_end > 0.0);
             assert!((bottom - scroll_at_end - screen.bottom()).abs() < 0.01);
-        }).textures_delta.clear();
+        });
+        finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -2167,18 +2169,19 @@ mod tests {
                             }
                         }
                     });
-                    output.textures_delta.clear();
+                    finish_frame(&ctx, &mut output);
                     let has = |label: &str| output.shapes.iter().any(|shape| matches!(&shape.shape,
                         egui::Shape::Text(text) if !text.galley.elided && text.galley.text().contains(label)));
                     assert_eq!(has(caption.as_str()), !is_other);
                     assert_eq!(has("other_group"), is_other);
                     assert!(!has("#MISSING_TOKEN"));
                 }
-                ctx.run_ui(raw(), |ui| {
+                let mut out = ctx.run_ui(raw(), |ui| {
                     focus.begin(ui, None, false);
                     assert_eq!(draw_selected(ui, &mut focus, 30.0, 0.0, 990.0, scale, scope,
                         &snapshot, &choice, other, true, true).1, Some(ViewLayoutIntent::Back));
-                }).textures_delta.clear();
+                });
+                finish_frame(&ctx, &mut out);
             }
             assert_eq!(doc.write(), original);
         }
@@ -2279,7 +2282,7 @@ mod tests {
                 let (_,intent)=draw_selected(ui,&mut focus,16.0,0.0,960.0,1.25,visit(),&sheet,&choice,selection,false,true);
                 assert_eq!(intent,None);
             });
-            output.textures_delta.clear();
+            finish_frame(&ctx, &mut output);
             let painted=|label:&str|output.shapes.iter().any(|shape|matches!(&shape.shape,
                 egui::Shape::Text(text) if text.galley.text().contains(label)));
             assert!(painted(want));
@@ -2338,7 +2341,7 @@ mod tests {
                         &sheet, &choice, selection, false, true);
                     assert_eq!(intent, None);
                 });
-                output.textures_delta.clear();
+                finish_frame(&ctx, &mut output);
                 let painted = |label: &str| output.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if text.galley.text().contains(label)));
                 let gamepad = surface == ViewSurface::Gamepad;
@@ -2353,14 +2356,15 @@ mod tests {
 
             let retired = ReadOnlyVisit { visit: ViewVisit { game: scope.visit.game + 1, ..scope.visit }, ..scope };
             let newer = ReadOnlyVisit { generation: scope.generation + 1, ..scope };
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, true);
                 for (current, expected) in [(scope, Some(ViewLayoutIntent::Back)), (retired, None), (newer, None)] {
                     let (_, intent) = draw_selected(ui, &mut focus, 12.0, 0.0, 620.0, 1.5, current,
                         &sheet, &choice, ViewSelection::default(), true, true);
                     assert_eq!(intent, expected);
                 }
-            }).textures_delta.clear();
+            });
+            finish_frame(&ctx, &mut out);
         }
         assert_eq!(doc.write(), original);
     }
@@ -2408,7 +2412,7 @@ mod tests {
                 visit(), &sheet, &choice, layer, false, true);
             assert_eq!(intent, None);
         });
-        rendered.textures_delta.clear();
+        finish_frame(&ctx, &mut rendered);
         let title = rendered.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.text().contains(&layout_title) => Some(text),
             _ => None,
@@ -2428,7 +2432,7 @@ mod tests {
                 visit(),&sheet,&choice,ViewSelection{surface:ViewSurface::Desktop,group:0},false,true);
             assert_eq!(intent,None);
         });
-        unknown_view.textures_delta.clear();
+        finish_frame(&ctx, &mut unknown_view);
         assert!(!unknown_view.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
             if text.galley.text().contains(&layout_title) || text.galley.text().contains("different_action"))));
 
@@ -2447,7 +2451,7 @@ mod tests {
             assert!(focus.exists(gamepad_pill));
             assert!(focus.focused().is_some_and(|(r,_)|ui.clip_rect().contains_rect(r)));
         });
-        neutral.textures_delta.clear();
+        finish_frame(&ctx, &mut neutral);
         let mut picked=None;
         let mut selected=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
             focus.begin(ui,None,true);
@@ -2455,7 +2459,7 @@ mod tests {
                 visit(),&sheet,&choice,desktop,false,true);
             picked=picked.or(intent);
         });
-        selected.textures_delta.clear();
+        finish_frame(&ctx, &mut selected);
         assert_eq!(picked,Some(ViewLayoutIntent::SelectSurface(ViewSurface::Gamepad)));
         assert_eq!(doc.write(), before);
     }
@@ -2536,7 +2540,7 @@ mod tests {
                 &BindingChoice::Auto,ViewSelection::default(),false,true);
             assert_eq!(intent,None);
         });
-        out.textures_delta.clear();
+        finish_frame(&ctx, &mut out);
         let text_shapes=out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t)=>Some(t), _=>None
         }).collect::<Vec<_>>();
@@ -2550,7 +2554,7 @@ mod tests {
         let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
             paint_handheld_diagram(ui,Rect::from_min_size(pos2(66.0,90.0),vec2(1788.0,536.4)),1.42,None);
         });
-        out.textures_delta.clear();
+        finish_frame(&ctx, &mut out);
         let text_shapes=out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t)=>Some(t), _=>None
         }).collect::<Vec<_>>();
@@ -2573,7 +2577,7 @@ mod tests {
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(narrow),..Default::default()},|ui| {
                 end=paint_handheld_diagram(ui,Rect::from_min_size(pos2(10.0,0.0),vec2(340.0,200.0)),scale,Some(&group));
             });
-            out.textures_delta.clear();
+            finish_frame(&ctx, &mut out);
             assert!(end>600.0);
             assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.text().contains("END-OF-REAL-BINDING"))));
@@ -2622,7 +2626,7 @@ mod tests {
                     assert!(h>56.0*scale);
                     measured=focus.focused().map(|(r,_)|r);
                 });
-                out.textures_delta.clear();
+                finish_frame(&ctx, &mut out);
                 (measured.expect("actual retained focus slot"),out.shapes)
             };
             let (tab_short,short_shapes)=render(&short,tab);
@@ -2695,7 +2699,7 @@ mod tests {
                     assert!(result.replace(intent).is_none(),"one tab action per physical release");
                 }
             });
-            output.textures_delta.clear();
+            finish_frame(&ctx, &mut output);
             (result,output.shapes)
         };
         let (none,shapes)=render(&mut focus,vec![],true);
@@ -2729,7 +2733,7 @@ mod tests {
             assert!(galley.rows.len()>1&&galley.size().x<=90.5);
             assert!(galley.job.wrap.overflow_character.is_none());
         });
-        wrapped.textures_delta.clear();
+        finish_frame(&ctx, &mut wrapped);
     }
 
     // These headless browse tests inspect paint shapes, not GPU textures. Retire the
@@ -2742,7 +2746,7 @@ mod tests {
     ) -> (T, Vec<egui::epaint::ClippedShape>) {
         let mut observed = None;
         let mut output = ctx.run_ui(input, |ui| observed = Some(draw(ui)));
-        output.textures_delta.clear();
+        finish_frame(ctx, &mut output);
         (observed.expect("browse test painted a frame"), output.shapes)
     }
 
@@ -2964,7 +2968,7 @@ mod tests {
                             witness = crate::shell::painted_controller_notice_row(ui.ctx());
                         },
                     );
-                    output.textures_delta.clear();
+                    finish_frame(&ctx, &mut output);
                     (witness, std::mem::take(&mut output.shapes))
                 };
                 let (witness, shapes) = frame(screen, true, Some(&group));
@@ -3058,7 +3062,7 @@ mod tests {
                 let tabs=crate::shell::painted_controller_view_tabs(ui.ctx()).expect("both actually painted selector tabs");
                 assert!(tabs.is_positive()&&ui.clip_rect().contains_rect(tabs));
             });
-            output.textures_delta.clear();
+            finish_frame(&ctx, &mut output);
             let binding = output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text().contains("W52 measured long radial binding description") =>
                     Some(text.galley.rect.translate(text.pos.to_vec2()).intersect(shape.clip_rect)),
@@ -3081,7 +3085,7 @@ mod tests {
                 clipped_witness = crate::shell::painted_controller_notice_row(ui.ctx());
                 assert!(crate::shell::painted_controller_view_tabs(ui.ctx()).is_none(),"offscreen tabs do not reserve stale pixels");
             });
-            clipped.textures_delta.clear();
+            finish_frame(&ctx, &mut clipped);
             let footprint = clipped_witness.expect("the visible description fragment is protected");
             assert!(scroll_clip.contains_rect(footprint)
                 && footprint.expand(0.5).contains_rect(binding.intersect(scroll_clip)));
@@ -3094,7 +3098,7 @@ mod tests {
                 assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
                 assert!(crate::shell::painted_controller_view_tabs(ui.ctx()).is_none(),"B leaves the tab footprint too");
             });
-            leave.textures_delta.clear();
+            finish_frame(&ctx, &mut leave);
         }
     }
 
@@ -3201,7 +3205,7 @@ Details"}else{"Ready"};
                             assert_eq!(ui.ctx().memory(|m|m.focused()),before);
                             if paint_view{assert_eq!(focus.current,Some(focused));}
                         });
-                        out.textures_delta.clear();
+                        finish_frame(&ctx, &mut out);
                         if paint_view {
                             let painted_tab=|surface| {
                                 let label=match surface {
@@ -3344,7 +3348,7 @@ Details"}else{"Ready"};
                 selection,false,true).1,None);
             full=crate::shell::painted_controller_view_tabs(ui.ctx());
         });
-        measured.textures_delta.clear();
+        finish_frame(&ctx, &mut measured);
         let full=full.expect("actual taller adaptive tab pair");
         assert!(full.height()>=56.0*2.07-0.02&&full.width()>630.0);
         let band=Rect::from_min_max(pos2(0.0,full.top()),pos2(1920.0,full.bottom()));
@@ -3359,7 +3363,7 @@ Details"}else{"Ready"};
             assert_eq!(expected,Some(full),"clipping must not alter actual tab geometry");
             assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
         });
-        warm.textures_delta.clear();
+        finish_frame(&ctx, &mut warm);
         let mut early=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             ui.set_clip_rect(ui.clip_rect().intersect(band));
             focus.begin(ui,None,true);
@@ -3370,12 +3374,12 @@ Details"}else{"Ready"};
             assert_eq!(crate::shell::painted_controller_view_tabs(ui.ctx()),expected);
             assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
         });
-        early.textures_delta.clear();
+        finish_frame(&ctx, &mut early);
         let mut off=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             assert!(crate::shell::painted_controller_view_tabs(ui.ctx()).is_none());
             assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
         });
-        off.textures_delta.clear();
+        finish_frame(&ctx, &mut off);
     }
 
     #[test]
@@ -3423,15 +3427,15 @@ Details"}else{"Ready"};
                 // First paint registers the actual geometry. A D-pad move from
                 // the face heading selects the first real command in that lane.
                 let mut out = run(None, false, 6000.0, 0.0, vec![]);
-                out.textures_delta.clear();
+                finish_frame(&ctx, &mut out);
                 let mut out = run(Some(Dir::Down), true, 6000.0, 0.0, vec![]);
-                out.textures_delta.clear();
+                finish_frame(&ctx, &mut out);
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_8)));
                 // Geometry/IDs remain meaningful outside the viewport for the
                 // host's existing reveal-on-directional-move scroller.
                 let mut out = run(None, false, 120.0, 0.0, vec![]);
-                out.textures_delta.clear();
+                finish_frame(&ctx, &mut out);
                 drop(run);
                 assert_eq!(focus.current, Some(command));
                 let (rect, place) = focus.focused().expect("registered offscreen command");
@@ -3467,7 +3471,7 @@ Details"}else{"Ready"};
                     visit(), &snapshot, &BindingChoice::Auto, selection, back, true);
                 assert_eq!(intent, if back { Some(ViewLayoutIntent::Back) } else { None });
             });
-            out.textures_delta.clear();
+            finish_frame(&ctx, &mut out);
         };
         frame(&mut focus, vec![], false);
         let pos = focus.focused().unwrap().0.center();
@@ -3489,7 +3493,7 @@ Details"}else{"Ready"};
             assert!(!focus.exists(target));
             assert!(!focus.exists(DiagramFocus::id(visit(), selection, 4, 0, t!("Gyro"))));
         });
-        out.textures_delta.clear();
+        finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -3534,9 +3538,7 @@ Details"}else{"Ready"};
                     }
                     paint_handheld_diagram(ui, area, scale, Some(&group));
                 });
-                // The synthetic frame is inspected but never rendered. Discard
-                // its unconsumed texture uploads before any assertion/drop.
-                output.textures_delta.clear();
+                finish_frame(&ctx, &mut output);
                 assert!(area.right() <= screen.right(), "fixture must fit in its viewport");
                 assert_eq!(area.width() >= 760.0 * scale, wide, "fixture must hit the real layout branch");
                 if wide {
@@ -3589,7 +3591,7 @@ Details"}else{"Ready"};
                 let mut output=ctx.run_ui(egui::RawInput {
                     screen_rect:Some(screen), ..Default::default()
                 }, |ui| { paint_handheld_diagram(ui,area,scale,Some(&group)); });
-                output.textures_delta.clear();
+                finish_frame(&ctx, &mut output);
                 assert_eq!(area.width() >= 760.0*scale,wide);
                 let text_shape=|value:&str| output.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.text()==value => Some((text,shape.clip_rect)),
@@ -3632,12 +3634,13 @@ Details"}else{"Ready"};
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 850.0));
         let mut focus = Focus::default();
         focus.current = Some(visit().group_button(true));
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, true);
             let (_, intent) = draw_selected(ui, &mut focus, 10.0, 0.0, 880.0, 1.0, visit(), &snapshot,
                 &BindingChoice::Auto, ViewSelection::default(), false, true);
             assert_eq!(intent, Some(ViewLayoutIntent::SelectGroup(1, true)));
-        }).textures_delta.clear();
+        });
+        finish_frame(&ctx, &mut out);
         assert_eq!(snapshot, before);
     }
 
@@ -3656,7 +3659,7 @@ Details"}else{"Ready"};
                 &BindingChoice::Auto, ViewSelection { surface: ViewSurface::Desktop, group: 0 }, false, true);
             assert_eq!(intent, None);
         });
-        output.textures_delta.clear();
+        finish_frame(&ctx, &mut output);
         let painted = |term: &str| output.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Text(t) => t.galley.text().contains(term),
             _ => false,
@@ -3931,7 +3934,7 @@ Details"}else{"Ready"};
                 let (_, intent) = draw(ui, &mut focus, 10.0, 0.0, 340.0, 1.0, old, &sheet, &BindingChoice::Auto, explicit_back, armed);
                 result = result.or(intent);
             });
-            output.textures_delta.clear();
+            finish_frame(&ctx, &mut output);
             assert_eq!(result, expected);
         }
         assert_eq!(sheet, before);
@@ -3965,7 +3968,7 @@ Details"}else{"Ready"};
                 height = draw_selected(ui,&mut focus,10.0,0.0,340.0,1.0,old,&sheet,
                     &BindingChoice::Auto,selected,false,true).0;
             });
-            measure.textures_delta.clear();
+            finish_frame(&ctx, &mut measure);
             // Scroll the actual full list into view through the same host
             // offset. The removed diagnostic identity is never a target.
             focus.current = Some(old.key(2));
@@ -3977,7 +3980,7 @@ Details"}else{"Ready"};
                         old,&sheet,&BindingChoice::Auto,selected,false,true);
                 },
             );
-            output.textures_delta.clear();
+            finish_frame(&ctx, &mut output);
             let has_focus_fill = output.shapes.iter().any(|s| {
                 matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG && r.rect.width() >= 339.0)
             });

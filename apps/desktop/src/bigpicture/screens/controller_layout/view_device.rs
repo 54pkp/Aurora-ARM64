@@ -245,6 +245,7 @@ mod tests {
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(viewport),..Default::default()},|ui|{
                 paint_unmapped(ui.painter(),bounds,desktop);
             });
+            crate::test_textures::finish_frame(&ctx,&mut out);
             let marks:Vec<_>=out.shapes.iter().filter(|shape|shape.clip_rect==bounds).collect();
             assert_eq!(marks.len(),if desktop{3}else{1});
             for mark in marks {
@@ -256,7 +257,6 @@ mod tests {
                     _=>panic!("no fabricated key, action, label or image in unmapped overview"),
                 }
             }
-            out.textures_delta.clear();
         }
     }
 
@@ -276,6 +276,7 @@ mod tests {
             }, |ui| {
                 paint_handheld(&ui.painter().with_clip_rect(clip), bounds);
             });
+            crate::test_textures::finish_frame(&ctx, &mut output);
             let drawn: Vec<_> = output.shapes.iter().filter(|shape|
                 shape.clip_rect == clip && !matches!(shape.shape, Shape::Noop)).collect();
             assert!(drawn.len() > 30, "real detailed device ink at {size:?}");
@@ -296,7 +297,6 @@ mod tests {
                 }
             }
             assert!(has_screen, "device screen remains real transparent outline");
-            output.textures_delta.clear();
         }
     }
 
@@ -323,8 +323,8 @@ mod tests {
                 assert_eq!(count(), before, "invalid bounds may not register any device shapes");
             }
         });
+        crate::test_textures::finish_frame(&ctx, &mut output);
         assert!(!output.shapes.iter().any(|shape|
             shape.clip_rect == clip && !matches!(shape.shape, Shape::Noop)));
-        output.textures_delta.clear();
     }
 }

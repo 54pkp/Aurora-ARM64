@@ -661,7 +661,7 @@ mod tests {
         let next_id = template_id(panel_id(&current,0),ControllerTemplateId::OfficialGameDefault);
         let mut first=Rect::NOTHING;
         let mut second=Rect::NOTHING;
-        let shapes = frame(&ctx,|ui| {
+        let shapes = frame(&ctx, |ui| {
             bp.focus.begin(ui,None,false);
             let clip=Rect::from_min_size(pos2(24.0,0.0),vec2(320.0,720.0)).intersect(ui.clip_rect());
             let (r,activated)=template_option(&mut bp,ui,row_id,clip.left(),8.0,clip.width(),clip,&title,None,1.5);
@@ -740,7 +740,7 @@ mod tests {
 
     fn frame_input(ctx: &Context, events: Vec<egui::Event>, run: impl FnMut(&mut Ui)) -> Vec<egui::epaint::ClippedShape> {
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(view()), events, ..Default::default() }, run);
-        out.textures_delta.clear();
+        crate::test_textures::finish_frame(ctx, &mut out);
         out.shapes
     }
 
@@ -1023,7 +1023,7 @@ mod tests {
         let ctx=Context::default();
         let current=origin(54321);
         let mut bp=virtual_controller(&ctx,current.game);
-        frame(&ctx,|ui| {
+        frame(&ctx, |ui| {
             let clip=ui.clip_rect();
             let partial=Rect::from_min_size(pos2(clip.left()+20.0,clip.bottom()-12.0),vec2(300.0,54.0));
             assert!(partial.intersect(clip).is_positive());
@@ -1031,7 +1031,7 @@ mod tests {
             assert!(!open_from_hit(&mut bp,ui,current.clone(),partial,true));
             assert!(!is_open(&bp));
         });
-        frame(&ctx,|ui| {
+        frame(&ctx, |ui| {
             let clip=ui.clip_rect();
             let full=Rect::from_min_size(clip.min+vec2(20.0,20.0),vec2(300.0,54.0));
             assert!(clip.contains_rect(full));

@@ -42,7 +42,7 @@ fn frame(
             }
         },
     );
-    output.textures_delta.clear();
+    crate::test_textures::finish_frame(ctx, &mut output);
     receipt
 }
 

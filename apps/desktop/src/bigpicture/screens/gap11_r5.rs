@@ -832,12 +832,13 @@ mod tests {
             key: egui::Key::Escape, physical_key: Some(egui::Key::Escape),
             pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         }], ..Default::default() };
-        ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             focus.begin(ui, None, true);
             focus.current = Some(id.with(("start", 1usize)).with("plus"));
             assert!(matches!(timeline(ui, &mut focus, id, screen, 1., Demo::default(),
                 program, false, false).action, Some(Action::Back)));
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -856,12 +857,13 @@ mod tests {
             pressed, modifiers: Modifiers::NONE };
         let mut frame = |events: Vec<Event>, p, first| {
             let mut result = None;
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() },
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() },
                 |ui| {
                     focus.begin(ui, None, false);
                     result = slider(ui, &mut focus, id, row, "Delay", 0, 0, 2000, 1.,
                         p, 200, first);
-                }).textures_delta.clear();
+                });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             result
         };
         assert_eq!(frame(vec![], program, false), None);
@@ -886,7 +888,7 @@ mod tests {
         };
         let mut run = |target: Id| {
             let mut action = None;
-            ctx.run_ui(
+            let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
@@ -907,7 +909,8 @@ mod tests {
                     )
                     .action;
                 },
-            ).textures_delta.clear();
+            );
+            crate::test_textures::finish_frame(&ctx, &mut out);
             action
         };
         assert!(matches!(
@@ -933,7 +936,7 @@ mod tests {
         let id = Id::unique("gap11-fixture");
         let mut picked = None;
         for (first, go, key) in [(true, false, (0usize, 0usize)), (false, true, (5, 1))] {
-            ctx.run_ui(
+            let mut frame_out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
@@ -948,7 +951,8 @@ mod tests {
                         picked = Some((r, c));
                     }
                 },
-            ).textures_delta.clear();
+            );
+            crate::test_textures::finish_frame(&ctx, &mut frame_out);
             assert_eq!(focus.current, Some(id.with(key)));
         }
         assert_eq!(picked, Some((5, 1)));

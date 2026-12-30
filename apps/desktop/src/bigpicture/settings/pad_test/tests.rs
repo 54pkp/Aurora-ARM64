@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_textures::finish_frame;
 use client::{ConnectionKind, ControllerFamily};
 use egui::{FontDefinitions, FontFamily, Pos2, RawInput, Rect, vec2};
 
@@ -284,6 +285,7 @@ fn handheld_and_docked_layouts_keep_controls_on_screen() {
                 ).0);
             },
         );
+        finish_frame(&ctx, &mut output);
         assert!(output.shapes.len() > 40);
         for shape in &output.shapes {
             let bounds = shape.shape.visual_bounding_rect();
@@ -292,7 +294,6 @@ fn handheld_and_docked_layouts_keep_controls_on_screen() {
                 "{bounds:?} outside {screen:?}"
             );
         }
-        output.textures_delta.clear();
     }
 }
 
@@ -332,7 +333,7 @@ fn modal_consumes_menu_shortcuts_and_restores_refresh_focus_after_disconnect() {
                 assert!(input_test(bp, ui, &Theme::default(), 1., presses, false));
             },
         );
-        output.textures_delta.clear();
+        finish_frame(&ctx, &mut output);
     };
     render(
         &mut bp,
@@ -452,6 +453,7 @@ fn motion_reason_variants_render_within_bounds_at_handheld_and_docked_sizes() {
                     ).0);
                 },
             );
+            finish_frame(&ctx, &mut output);
             assert!(output.shapes.len() > 40);
             for shape in &output.shapes {
                 let bounds = shape.shape.visual_bounding_rect();
@@ -460,7 +462,6 @@ fn motion_reason_variants_render_within_bounds_at_handheld_and_docked_sizes() {
                     "{bounds:?} outside {screen:?}"
                 );
             }
-            output.textures_delta.clear();
         }
     }
 }
@@ -483,7 +484,7 @@ fn stale_or_interrupted_disconnect_exit_restores_refresh_focus() {
                 assert!(input_test(bp, ui, &Theme::default(), 1., presses, false));
             },
         );
-        output.textures_delta.clear();
+        finish_frame(&ctx, &mut output);
     };
 
     // Case 1: Controller vanished at enumeration boundary (stale, never live); exiting restores refresh focus.
@@ -580,7 +581,7 @@ fn activate_real_calibration_row(
                 bp.focus.end(&[id], id);
             },
         );
-        output.textures_delta.clear();
+        finish_frame(ctx, &mut output);
         assert!(visible_focus, "the actual Settings row must be fully visible and focused");
         assert_eq!(confirmations, usize::from(confirm), "only a fresh A may activate the row");
     }
@@ -711,7 +712,7 @@ fn calibration_modal(
     let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
         assert!(input_test_at(bp, ui, &Theme::default(), 1., presses, swap, now));
     });
-    out.textures_delta.clear();
+    finish_frame(ctx, &mut out);
 }
 
 fn feed_calibration(bp: &BigPicture, detected: impl IntoIterator<Item = DetectedController>, swap: bool, at: Instant) {
@@ -1040,7 +1041,7 @@ fn calibration_frame_reads_publication_time_after_snapshot_acquisition() {
         assert!(input_test_at_with_clock(&mut bp, ui, &Theme::default(), 1.0, &[],
             false, frame_started, || published));
     });
-    out.textures_delta.clear();
+    finish_frame(&ctx, &mut out);
     assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
         if text.galley.job.text.contains("X +0.37"))),
         "a valid publication after frame start must be shown, not mistaken for a future sample");

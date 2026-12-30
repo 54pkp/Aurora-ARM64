@@ -96,7 +96,7 @@ mod w194_gap12_tests {
                 assert_eq!(rows.y, 327.0);
                 assert!(rows.focus.exists(id));
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
         }
     }
 
@@ -127,7 +127,7 @@ mod w194_gap12_tests {
                 assert_eq!(rows.y, 327.0);
                 assert!(rows.focus.exists(id));
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             let (text, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.text() == "Browse" => Some((t, shape.clip_rect)),
                 _ => None,
@@ -182,7 +182,7 @@ mod w194_gap12_tests {
                         ),
                     ));
                 });
-                output.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 (result.unwrap(), output.shapes)
             };
             let ((idle, registered, _, row), shapes) = frame(screen, id, false, vec![]);
