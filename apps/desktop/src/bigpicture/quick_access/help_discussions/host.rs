@@ -1,6 +1,6 @@
 //! Native host of the fixed, explicit, read-only discussion visit.
 //! No page is copied out of GroupBoardVisit, no poll submits a board read.
-use super::{Visit, reader::{self, Access, FrameInput, Intent, Position, Problem}};
+use super::{EntryScope, Visit, reader::{self, Access, FrameInput, Intent, Position, Problem}};
 use super::super::{DrawerRows, Gap12};
 use crate::bigpicture::system::power::{self, DiscussionLocalSession};
 use client::{Client, State, hub::big_picture_topics::Language,
@@ -21,6 +21,17 @@ pub(in crate::bigpicture::quick_access) struct Identity {
     pub game_instance: u64,
     pub pin_revision: u64,
     pub language: Language,
+}
+impl Identity {
+    fn entry(self)->EntryScope {
+        EntryScope{visit:self.visit,connection:self.connection,wake:self.wake,game:self.game,
+            playing_revision:self.playing_revision,game_instance:self.game_instance,language:self.language}
+    }
+    fn same_origin(self, other:Self)->bool {
+        // Online/offline is a truthful state change of the same origin if all
+        // other generations match. A new game/connection/pin still exits.
+        Self{visit:Visit{online:other.visit.online,..self.visit},..self}==other
+    }
 }
 #[derive(Clone, Copy)]
 struct Clock { mono: Instant, wall: SystemTime }
@@ -137,6 +148,7 @@ struct Active {
 pub(in crate::bigpicture::quick_access) struct Host {
     view: reader::View,
     opener: Option<Position>,
+    entry: Option<EntryScope>,
     identity: Option<Identity>,
     access: Option<Access>,
     probe: Probe,
@@ -148,16 +160,22 @@ pub(in crate::bigpicture::quick_access) struct Host {
 pub(in crate::bigpicture::quick_access) enum Navigation { Position(Position), Exit(Position) }
 
 impl Host {
+    #[cfg(test)]
     pub fn open(&mut self, opener: Position) {
         self.retire();
         self.opener = Some(opener);
+    }
+    pub fn open_scoped(&mut self, opener:Position, entry:EntryScope) {
+        self.retire();
+        self.opener=Some(opener);
+        self.entry=Some(entry);
     }
     pub fn is_open(&self) -> bool { self.opener.is_some() }
     pub fn focus(&self) -> egui::Id { self.view.focus() }
     pub fn retire(&mut self) -> Option<Position> {
         let original = self.opener.take();
         self.view.close();
-        self.identity = None; self.access = None;
+        self.entry = None; self.identity = None; self.access = None;
         self.board = None; self.last_frame = None;
         self.probe.retire();
         original
@@ -186,12 +204,18 @@ impl Host {
         }
         self.last_frame = Some(frame);
         if self.identity != Some(identity) {
-            // Do not reuse a local session sample across account/page/wake.
-            if self.identity.is_some() {
-                let original = self.retire()?;
+            // Between the open gesture and first paint, the old entry never
+            // becomes a grant for a new game, user, connection or viewport.
+            let changed=self.identity.map_or_else(||self.entry.is_some_and(|entry|entry!=identity.entry()),
+                |previous|!previous.same_origin(identity));
+            if changed {
+                let original=self.retire()?;
                 return Some(Navigation::Exit(original));
             }
-            self.identity = Some(identity);
+            // Same origin losing online state displays the real offline
+            // reason, with no retained board, old page, or local proof.
+            self.board=None;
+            self.identity=Some(identity);
             self.probe.retire();
         }
         access.remote_lock = if five_clear(access) && identity.visit.online {
@@ -330,6 +354,31 @@ mod tests {
         assert!(access_status(&state,clear,Visit{online:false,..visit},false)==Access::Offline);
         assert!(access_status(&state,clear,Visit{owner:None,..visit},false)==Access::SignIn);
     }
+    #[test]
+    fn w52_qam_group_host_entry_stamp_rejects_game_transport_and_owner_changes() {
+        let visit=Visit{owner:Some((1,2)),transport:3,drawer:4,visit:5,page:6,
+            viewport:egui::ViewportId::ROOT,online:true};
+        let current=Identity{visit,connection:7,wake:8,game:Some(42),playing_revision:9,
+            game_instance:10,pin_revision:11,language:Language::from_steam("english").unwrap()};
+        let entry=current.entry();
+        let offline=Identity{visit:Visit{online:false,..visit},..current};
+        assert!(current.same_origin(offline));
+        assert!(entry!=offline.entry());
+        for changed in [Identity{game:Some(43),..current},Identity{game_instance:12,..current},
+            Identity{playing_revision:12,..current},Identity{connection:12,..current},
+            Identity{wake:12,..current},Identity{visit:Visit{owner:Some((1,9)),..visit},..current}]{
+            assert!(!current.same_origin(changed));
+            assert!(entry!=changed.entry());
+        }
+        assert!(!current.same_origin(Identity{pin_revision:12,..current}));
+        let mut host=Host::default();
+        let origin=Position{focus:egui::Id::new("synthetic-origin"),scroll:56.0,manual:true};
+        host.open_scoped(origin,entry);
+        assert!(host.entry==Some(entry)&&host.identity.is_none()&&host.board.is_none());
+        assert!(host.retire()==Some(origin));
+        assert!(host.entry.is_none()&&host.board.is_none());
+    }
+
     #[test]
     fn w52_qam_group_host_remote_observation_clock_rollback_expires() {
         let then=Clock::now();

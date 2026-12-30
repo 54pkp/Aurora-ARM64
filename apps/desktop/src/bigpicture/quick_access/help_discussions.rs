@@ -22,6 +22,62 @@ pub(super) struct Visit {
     pub(super) online: bool,
 }
 
+/// Exact original public discussion entry. This is a local navigation stamp,
+/// not a board read authorization. The Host separately checks every real gate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct EntryScope {
+    pub visit: Visit,
+    pub connection: u64,
+    pub wake: u64,
+    pub game: Option<u32>,
+    pub playing_revision: u64,
+    pub game_instance: u64,
+    pub language: client::hub::big_picture_topics::Language,
+}
+
+#[derive(Clone, Copy, Default)]
+struct EntryGate {
+    scope: Option<EntryScope>, frame: Option<u64>, rect: Option<egui::Rect>,
+    focused: bool, armed: bool,
+}
+
+impl EntryGate {
+    fn present(&mut self, scope: Option<EntryScope>, frame: u64,
+        rect: Option<egui::Rect>, focused: bool, pointer: bool, neutral: bool, hit: bool) -> bool
+    {
+        let rect=rect.filter(|r|r.is_finite()&&r.is_positive());
+        if scope.is_none()||rect.is_none() {
+            *self=Self{frame:Some(frame),..Self::default()};
+            return false;
+        }
+        if self.frame==Some(frame) {
+            if self.scope!=scope || self.rect!=rect {self.armed=false;}
+            return false;
+        }
+        let same=self.scope==scope && self.frame.and_then(|f|f.checked_add(1))==Some(frame)
+            && self.rect==rect;
+        let stable_focus=self.focused==focused;
+        let accepted=same&&self.armed&&hit&&!neutral&&(pointer||(stable_focus&&focused));
+        self.armed=!hit&&(neutral||(same&&self.armed&&(pointer||stable_focus)));
+        self.scope=scope;self.frame=Some(frame);self.rect=rect;self.focused=focused;
+        accepted
+    }
+}
+
+/// The renderer supplies the real fully visible button rect, alongside the
+/// existing native press-path-release witness. No read or clipboard action.
+pub(super) fn present_entry(ctx:&egui::Context,scope:Option<EntryScope>,rect:Option<egui::Rect>,
+    focused:bool,pointer:bool,neutral:bool,hit:bool)->bool
+{
+    if ctx.will_discard()||ctx.current_pass_index()!=0{return false;}
+    let key=egui::Id::unique(("qam-discussion-entry-proof",ctx.viewport_id()));
+    let frame=ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let gate=d.get_temp_mut_or_default::<EntryGate>(key);
+        gate.present(scope,frame,rect,focused,pointer,neutral,hit)
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Surface { Entry, DraftReview }
 
@@ -30,6 +86,7 @@ pub(super) struct LinkCopy {
     visit: Option<Visit>,
     surface: Option<Surface>,
     visible_frame: Option<u64>,
+    observed_frame: Option<u64>,
     neutral_frame: Option<u64>,
     issued_frame: Option<u64>,
     requested: bool,
@@ -61,13 +118,17 @@ impl LinkCopy {
             self.reset_action();
             self.surface = Some(surface);
         }
+        let duplicate=self.observed_frame==Some(frame);
+        self.observed_frame=Some(frame);
         if !visible || self.visible_frame.is_some_and(|last|
             last != frame && last.checked_add(1) != Some(frame))
         {
             self.visible_frame = None;
             self.neutral_frame = None;
         }
-        if !visible { return None; }
+        // A hidden/reflowed later pass cannot rearm an earlier same-frame
+        // release. Only the next actual neutral presentation can restore it.
+        if !visible || duplicate { return None; }
         self.visible_frame = Some(frame);
         if self.issued_frame == Some(frame) { return None; }
         if activated {
@@ -91,6 +152,30 @@ mod tests {
     pub(super) fn visit() -> Visit {
         Visit { owner: Some((1,2)), transport: 3, drawer: 4, visit: 5, page: 6,
             viewport: egui::ViewportId::ROOT, online: true }
+    }
+
+    #[test]
+    fn w52_qam_discussion_entry_same_room_and_focused_row_after_neutral() {
+        use egui::{pos2,vec2,Rect};
+        let original=EntryScope{visit:visit(),connection:2,wake:3,game:Some(42),
+            playing_revision:4,game_instance:5,
+            language:client::hub::big_picture_topics::Language::from_steam("english").unwrap()};
+        let rect=Rect::from_min_size(pos2(0.,0.),vec2(300.,60.));
+        let mut gate=EntryGate::default();
+        assert!(!gate.present(Some(original),1,Some(rect),true,false,true,false));
+        assert!(!gate.present(Some(original),2,Some(rect),false,false,false,true));
+        assert!(!gate.present(Some(original),3,Some(rect),true,false,false,true));
+        assert!(!gate.present(Some(original),4,Some(rect),true,false,true,false));
+        let new=EntryScope{game_instance:6,..original};
+        assert!(!gate.present(Some(new),5,Some(rect),true,false,false,true));
+        assert!(!gate.present(Some(new),6,Some(rect),true,false,true,false));
+        assert!(!gate.present(Some(new),7,None,true,false,false,true));
+        assert!(!gate.present(Some(new),7,Some(rect),true,false,true,false));
+        assert!(!gate.present(Some(new),8,Some(rect),true,false,false,true));
+        assert!(!gate.present(Some(new),9,Some(rect),true,false,true,false));
+        assert!(gate.present(Some(new),10,Some(rect),true,false,false,true));
+        assert!(!gate.present(Some(new),10,Some(rect),true,false,false,true));
+        assert!(!gate.present(Some(new),11,Some(rect),true,false,false,true));
     }
 
     #[test]
@@ -119,6 +204,11 @@ mod tests {
         assert_eq!(link.present(Surface::DraftReview,12,true,true,false), None);
         link.observe(None);
         assert!(!link.available() && !link.requested());
+        link.observe(Some(v));
+        assert_eq!(link.present(Surface::Entry,13,true,false,true),None);
+        assert_eq!(link.present(Surface::Entry,14,false,false,false),None);
+        assert_eq!(link.present(Surface::Entry,14,true,false,true),None);
+        assert_eq!(link.present(Surface::Entry,15,true,true,false),None);
     }
 
     #[test]

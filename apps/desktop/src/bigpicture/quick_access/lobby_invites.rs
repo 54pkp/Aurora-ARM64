@@ -12,13 +12,13 @@ pub(super) struct Visit {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Scope {
-    visit: Visit, owner: SteamId, epoch: u64, revision: u64,
+    visit: Visit, owner: SteamId, epoch: u64, connection: u64, revision: u64,
     app: AppId, lobby: u64, launch: client::StopReviewTicket,
 }
 impl Scope {
     pub(super) fn from_state(state: &State, app: AppId, visit: Visit) -> Option<Self> {
         let scope = Self { visit, owner: state.steam_id, epoch: state.launch_epoch,
-            revision: state.playing_revision, app, lobby: state.game_lobby.filter(|&id| id != 0)?,
+            connection: state.connection_attempt_floor, revision: state.playing_revision, app, lobby: state.game_lobby.filter(|&id| id != 0)?,
             launch: state.stop_review_ticket(app)? };
         scope.current(state).then_some(scope)
     }
@@ -28,9 +28,30 @@ impl Scope {
             && state.online() && state.phase == client::state::Phase::LoggedIn
             && state.account != "demo" && state.launching.is_none()
             && state.steam_id == self.owner && state.launch_epoch == self.epoch
+            && state.connection_attempt_floor == self.connection
             && state.playing_revision == self.revision && state.playing == Some(self.app)
             && state.game_lobby == Some(self.lobby)
             && state.stop_review_ticket(self.app) == Some(self.launch)
+    }
+
+    // A stale scope is never authority. Only a still-visible identical local
+    // visit may describe the loss of its previous confirmed room, without
+    // exposing any old friend, app title or lobby identifier.
+    fn room_lost(self, state: &State, visit: Visit) -> bool {
+        RoomReadback {visit:self.visit,owner:self.owner,epoch:self.epoch,connection:self.connection,
+            app:self.app,revision:self.revision,lobby:self.lobby}.lost(state,visit)
+    }
+}
+
+// Display-only projection with no actor ticket; cannot authorize an action.
+#[derive(Clone, Copy)]
+struct RoomReadback {visit:Visit,owner:SteamId,epoch:u64,connection:u64,app:AppId,revision:u64,lobby:u64}
+impl RoomReadback {
+    fn lost(self,state:&State,visit:Visit)->bool {
+        self.visit==visit && self.owner==state.steam_id && self.epoch==state.launch_epoch
+            && self.connection==state.connection_attempt_floor
+            && (!state.online() || (state.playing==Some(self.app)
+                && state.playing_revision==self.revision && state.game_lobby!=Some(self.lobby)))
     }
 }
 
@@ -52,21 +73,32 @@ impl Filter {
 }
 #[derive(Default)]
 struct Presented {
-    visible: Vec<(Action, Rect)>, frame: Option<u64>, ready: bool,
+    visible: Vec<(Action, Rect)>, frame: Option<u64>, focus: Option<Action>, ready: bool,
 }
 impl Presented {
     // Neutral, stable complete rows precede a new gesture. Contact can
     // remain down across frames, never across geometry/visit/target changes.
     fn observe(&mut self, frame: u64, visible: Vec<(Action, Rect)>,
-        hit: Option<Action>, neutral: bool, admit: bool) -> Option<Action> {
-        if self.frame == Some(frame) { return None; }
+        hit: Option<Action>, focus: Option<Action>, pointer: bool, neutral: bool, admit: bool) -> Option<Action> {
+        if self.frame == Some(frame) {
+            if !admit { self.ready = false; }
+            return None;
+        }
         let same = self.frame.and_then(|n| n.checked_add(1)) == Some(frame)
             && self.visible == visible;
-        let action = (same && self.ready && admit).then_some(hit).flatten()
-            .filter(|action| visible.iter().any(|(a, _)| a == action));
-        self.ready = action.is_none() && !visible.is_empty() && ((same && self.ready) || neutral);
+        // Pointer clicks already carry the painter's exact row/serial/rect
+        // contact. A controller hit must have the same actual focused row
+        // as the preceding frame. A rejected/nonadmitted hit consumes proof.
+        let stable_focus = focus == self.focus;
+        let action = (same && self.ready && admit && !neutral)
+            .then_some(hit).flatten().filter(|action|
+                visible.iter().any(|(a, _)| a == action)
+                && (pointer || (stable_focus && focus == Some(*action))));
+        self.ready = admit && hit.is_none() && !visible.is_empty()
+            && (neutral || (same && self.ready && (pointer || stable_focus)));
         self.visible = visible;
         self.frame = Some(frame);
+        self.focus = focus;
         action
     }
 }
@@ -91,6 +123,7 @@ pub(super) struct Picker {
     scope: Option<Scope>, stage: Stage, filter: Filter, presented: Presented,
     serial: u64, root_scroll: f32, list_scroll: f32,
     pending_nav: Option<Navigation>,
+    lost_room: Option<Scope>, // display-only, never a review or authority
 }
 impl Picker {
     pub(super) fn is_open(&self) -> bool { !matches!(self.stage, Stage::Closed) }
@@ -103,6 +136,7 @@ impl Picker {
         let was = self.is_open();
         self.stage = Stage::Closed; // drop the actual pending/offer
         self.scope = None;
+        self.lost_room = None;
         self.filter = Filter::Online;
         self.change();
         was
@@ -128,7 +162,8 @@ impl Picker {
         if matching.next().is_some(){return None;}
         // If two current recipients look identical in this picker, do not
         // guess which one a visible name referred to or expose backend IDs.
-        (rows.iter().filter(|r|self.filter.includes(r)&&r.name==first.name&&r.presence==first.presence)
+        (rows.iter().filter(|r|self.filter.includes(r)&&allowed_friend(state,r.id)
+            &&r.name==first.name&&r.presence==first.presence)
             .take(2).count()==1).then_some(first)
     }
     fn valid_offer(&self,state:&State,id:SteamId,offer:&LobbyInviteOffer)->bool {
@@ -136,8 +171,16 @@ impl Picker {
             && offer.app_id()==s.app && offer.lobby_id()==s.lobby && offer.is_live())
     }
     fn update(&mut self,state:&State,ctx:&egui::Context,rows:&[Candidate])->Option<Navigation> {
-        if let Some(id)=self.stage.recipient() && self.recipient(state,rows,id).is_none() {
-            self.stage=Stage::Choose;
+        if let Some(id)=self.stage.recipient() && self.recipient(state,rows,id).is_none()
+            && !matches!(self.stage, Stage::Result(..))
+        {
+            // Eligibility changed while a read, offer or submission was in
+            // flight. Discard the ticket and identity text, keep a truthful
+            // readable result rather than silently jumping to the list top.
+            // A submitted request may already have crossed the actor boundary.
+            let status=if matches!(self.stage,Stage::Submitting(..)){LobbyInviteStatus::Unknown}
+                else{LobbyInviteStatus::Expired};
+            self.stage=Stage::Result(id,status);
             self.change();
             return Some(Navigation{focus:activity::lobby_action_id(Action::Back),scroll:0.0});
         }
@@ -176,7 +219,7 @@ impl Picker {
         let back=activity::lobby_action_id(Action::Back);
         let nav=match action {
             Action::Open if matches!(self.stage,Stage::Closed)=>{
-                self.root_scroll=scroll;self.filter=Filter::Online;self.stage=Stage::Choose;
+                self.root_scroll=safe_scroll(scroll);self.filter=Filter::Online;self.stage=Stage::Choose;
                 Navigation{focus:activity::lobby_action_id(Action::Online),scroll:0.0}
             }
             Action::Online|Action::Favorites if matches!(self.stage,Stage::Choose)=>{
@@ -184,7 +227,7 @@ impl Picker {
                 Navigation{focus:activity::lobby_action_id(action),scroll:0.0}
             }
             Action::Choose(id) if matches!(self.stage,Stage::Choose) && self.recipient(state,candidates,id).is_some()=>{
-                self.list_scroll=scroll;
+                self.list_scroll=safe_scroll(scroll);
                 let wake=ctx.clone();
                 // Read-only actor proof, never send.
                 self.stage=match client.try_prepare_lobby_invite(state,id,move||wake.request_repaint()){
@@ -225,16 +268,26 @@ impl Picker {
                     rows.push(LobbyRow::action(action,text));
                 }
                 let mut names=std::collections::HashMap::new();
+                let mut ids=std::collections::HashMap::new();
                 for r in candidates.iter().filter(|r|self.filter.includes(r)&&allowed_friend(state,r.id)){
                     *names.entry((&r.name,&r.presence)).or_insert(0usize)+=1;
+                    *ids.entry(r.id).or_insert(0usize)+=1;
                 }
                 let mut count=0;let mut ambiguous=false;
                 for r in candidates.iter().filter(|r|self.filter.includes(r)&&allowed_friend(state,r.id)){
-                    if names.get(&(&r.name,&r.presence))!=Some(&1){ambiguous=true;continue;}
+                    if names.get(&(&r.name,&r.presence))!=Some(&1) || ids.get(&r.id)!=Some(&1){
+                        ambiguous=true;continue;
+                    }
                     count+=1;rows.push(LobbyRow::action(Action::Choose(r.id),format!("{}\n{}",r.name,r.presence)));
                 }
                 if ambiguous{rows.push(LobbyRow::note(t!("Identical friend names: use Friends to identify the recipient.")));}
                 if count==0&&!ambiguous{rows.push(LobbyRow::note(t!("No eligible friends")));}
+            }
+            Stage::Result(id,status)=>{
+                if let Some(r)=self.recipient(state,candidates,*id) {
+                    rows.push(LobbyRow::note(format!("{}: {}",t!("Friend"),r.name)));
+                }
+                rows.push(LobbyRow::note(status_label(*status)));
             }
             stage=>{
                 if let Some(r)=stage.recipient().and_then(|id|self.recipient(state,candidates,id)){
@@ -244,7 +297,6 @@ impl Picker {
                         Stage::Review(..)=>rows.push(LobbyRow::action(Action::Confirm(r.id),
                             format!("{}\n{} — {}",t!("Confirm invitation"),r.name,game))),
                         Stage::Submitting(..)=>rows.push(LobbyRow::note(t!("Submitting invitation"))),
-                        Stage::Result(_,status)=>rows.push(LobbyRow::note(status_label(*status))),
                         _=>{}
                     }
                 }
@@ -255,7 +307,7 @@ impl Picker {
     /// Draw the real child, or the entry before ordinary Friends. No actor
     /// call on discard/extra pass, stale scope, missing target, or unready hit.
     pub(super) fn show(&mut self,rows:&mut super::DrawerRows<'_>,state:&State,
-        client:&client::Client,scope:Option<Scope>,candidates:&[Candidate],game:&str,
+        client:&client::Client,visit:Visit,scope:Option<Scope>,candidates:&[Candidate],game:&str,
         scroll:f32,admit:bool,neutral:bool)->(bool,Option<Navigation>) {
         let ctx=rows.ui.ctx();
         let frame=ctx.cumulative_frame_nr();
@@ -263,11 +315,32 @@ impl Picker {
         let mut nav=if real{self.pending_nav.take()}else{None};
         let scope=scope.filter(|s|s.current(state));
         if real&&scope!=self.scope {
+            let prior=self.scope;
+            let pending_return=nav.is_some();
             let was=self.retire();self.scope=scope;nav=None;
             activity::retire_lobby_contact(rows.ui);
-            if was{nav=Some(Navigation{focus:super::qa_id("friends-page"),scroll:0.0});}
+            if was || pending_return {
+                // B may already have closed the stage before this paint sees
+                // a lost room. Its Open target no longer exists. Never keep
+                // or activate it on the new scope.
+                nav=Some(Navigation{focus:super::qa_id("friends-page"),scroll:0.0});
+                if scope.is_none() {
+                    self.lost_room=prior.filter(|old|old.room_lost(state,visit));
+                }
+            }
         }
-        if scope.is_none()||scope!=self.scope{return (self.is_open(),nav);}
+        if scope.is_none()||scope!=self.scope {
+            if real && self.lost_room.is_some_and(|old|!old.room_lost(state,visit)) {
+                self.lost_room=None;
+            }
+            if self.lost_room.is_some() && rows.active && real && rows.ui.is_visible() {
+                let notice=[LobbyRow::note(status_label(LobbyInviteStatus::Denied))];
+                let painted=activity::draw_lobby_rows(rows.ui,rows.focus,rows.clip,rows.span,rows.y,
+                    rows.s,false,rows.place,self.serial,&notice);
+                rows.y=painted.end;
+            }
+            return (self.is_open(),nav);
+        }
         if real&&let Some(changed)=self.update(state,ctx,candidates){
             activity::retire_lobby_contact(rows.ui);nav=Some(changed);
         }
@@ -280,12 +353,24 @@ impl Picker {
             // A selected friend may disappear while Back returns to the list.
             // The actual Back row is the safe fallback, not another friend.
             if self.is_open() && !rows.focus.exists(target.focus) {
-                target.focus=activity::lobby_action_id(Action::Back);target.scroll=0.0;
+                // Same exact recipient if it still exists; a vanished
+                // recipient falls back to its filter, not a different friend.
+                let fallback=if matches!(self.stage,Stage::Choose) {
+                    if self.filter==Filter::Online {Action::Online}else{Action::Favorites}
+                }else{Action::Back};
+                target.focus=activity::lobby_action_id(fallback);target.scroll=0.0;
             }
         }
         if real&&nav.is_none(){
-            let action=self.presented.observe(frame,painted.visible,painted.hit,
-                neutral&&rows.active&&admit,rows.active&&admit);
+            let focus=painted.visible.iter().find(|(action,_)|
+                rows.focus.current==Some(activity::lobby_action_id(*action))).map(|(action,_)|*action);
+            let (pointer,released)=rows.ui.input(|i| (
+                i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released(),
+                i.pointer.any_released(),
+            ));
+            let allowed=rows.active&&admit&&!(released&&painted.hit.is_none());
+            let action=self.presented.observe(frame,painted.visible,painted.hit,focus,pointer,
+                neutral&&allowed,allowed);
             if let Some(action)=action{
                 nav=self.apply(state,client,ctx,candidates,action,scroll);
                 if nav.is_some(){activity::retire_lobby_contact(rows.ui);}
@@ -295,6 +380,7 @@ impl Picker {
         (before||self.is_open(),nav)
     }
 }
+fn safe_scroll(value:f32)->f32{if value.is_finite(){value.max(0.0)}else{0.0}}
 fn prepare_failure(status:LobbyInviteStatus)->LobbyInviteStatus{
     if status==LobbyInviteStatus::TransportSubmitted {LobbyInviteStatus::Unknown}else{status}
 }
@@ -318,18 +404,66 @@ mod tests{
         let a=Action::Confirm(20);let b=Action::Confirm(21);
         let rect=Rect::from_min_size(pos2(0.0,0.0),vec2(320.0,80.0));
         let one=vec![(a,rect)];
-        assert_eq!(gate.observe(1,one.clone(),Some(a),false,true),None);
-        assert_eq!(gate.observe(1,one.clone(),Some(a),true,true),None);
-        assert_eq!(gate.observe(2,one.clone(),None,true,true),None);
-        assert_eq!(gate.observe(3,one.clone(),Some(b),false,true),None);
-        assert_eq!(gate.observe(4,vec![(a,rect.translate(vec2(0.0,1.0)))],Some(a),false,true),None);
-        assert_eq!(gate.observe(5,one.clone(),Some(a),false,true),None);
-        assert_eq!(gate.observe(6,one.clone(),None,true,true),None);
-        assert_eq!(gate.observe(7,one.clone(),None,false,true),None);
-        assert_eq!(gate.observe(8,one.clone(),Some(a),false,true),Some(a));
-        assert_eq!(gate.observe(8,one.clone(),Some(a),false,true),None);
-        assert_eq!(gate.observe(11,one,Some(a),false,true),None);
+        assert_eq!(gate.observe(1,one.clone(),Some(a),Some(a),false,false,true),None);
+        assert_eq!(gate.observe(1,one.clone(),Some(a),Some(a),false,true,true),None);
+        assert_eq!(gate.observe(2,one.clone(),None,Some(a),false,true,true),None);
+        assert_eq!(gate.observe(3,one.clone(),Some(b),Some(a),false,false,true),None);
+        assert_eq!(gate.observe(4,vec![(a,rect.translate(vec2(0.0,1.0)))],Some(a),Some(a),false,false,true),None);
+        assert_eq!(gate.observe(5,one.clone(),Some(a),Some(a),false,false,true),None);
+        assert_eq!(gate.observe(6,one.clone(),None,Some(a),false,true,true),None);
+        assert_eq!(gate.observe(7,one.clone(),None,Some(a),false,false,true),None);
+        assert_eq!(gate.observe(8,one.clone(),Some(a),Some(a),false,false,true),Some(a));
+        assert_eq!(gate.observe(8,one.clone(),Some(a),Some(a),false,false,true),None);
+        assert_eq!(gate.observe(11,one,Some(a),Some(a),false,false,true),None);
     }
+    #[test]
+    fn w52_native_lobby_nonadmitted_cross_focus_and_wrong_hit_require_new_neutral() {
+        let mut gate=Presented::default();
+        let a=Action::Choose(20);let b=Action::Choose(21);
+        let rect=Rect::from_min_size(pos2(0.0,0.0),vec2(320.0,80.0));
+        let both=vec![(a,rect),(b,rect.translate(vec2(0.,80.)))];
+        let mut frame=0;
+        let mut next=|hit,focus,pointer,neutral,admit| {
+            frame+=1;gate.observe(frame,both.clone(),hit,focus,pointer,neutral,admit)
+        };
+        assert_eq!(next(None,Some(a),false,true,true),None);
+        assert_eq!(next(None,Some(a),false,false,false),None);
+        assert_eq!(next(Some(a),Some(a),false,false,true),None);
+        assert_eq!(next(None,Some(a),false,true,true),None);
+        assert_eq!(next(Some(b),Some(b),false,false,true),None);
+        assert_eq!(next(Some(b),Some(b),false,false,true),None);
+        assert_eq!(next(None,Some(b),false,true,true),None);
+        assert_eq!(next(Some(b),Some(b),false,false,true),Some(b));
+        assert_eq!(next(Some(b),Some(b),false,false,true),None);
+        // Genuine pointer on a different fully present exact contact remains
+        // possible, but the painter is still the contact authority.
+        assert_eq!(next(None,Some(a),false,true,true),None);
+        assert_eq!(next(Some(b),Some(b),true,false,true),Some(b));
+        assert_eq!(next(Some(a),Some(a),true,false,true),None);
+    }
+    #[test]
+    fn w52_native_lobby_retired_room_reason_is_current_display_only() {
+        let visit=Visit{drawer:1,visit:2,page:3,login:4,game_instance:5,wake:6,viewport:ViewportId::ROOT};
+        let mut state=State::default();
+        state.steam_id=7;state.launch_epoch=9;state.connection_attempt_floor=11;
+        state.playing=Some(42);state.playing_revision=3;state.game_lobby=Some(55);
+        state.phase=client::state::Phase::LoggedIn;state.account="synthetic".into();
+        state.link=client::Link::Online;
+        let old=RoomReadback{visit,owner:7,epoch:9,connection:11,app:42,revision:3,lobby:55};
+        assert!(!old.lost(&state,visit));
+        assert!(Scope::from_state(&state,42,visit).is_none(),"display receipt is not a stop-review ticket");
+        state.game_lobby=None;
+        assert!(old.lost(&state,visit));
+        state.game_lobby=Some(55);
+        state.link=client::Link::Offline;state.playing=None;
+        assert!(old.lost(&state,visit),"known offline can explain lost room without retaining old title");
+        assert!(!old.lost(&state,Visit{game_instance:6,..visit}));
+        state.connection_attempt_floor=12;
+        assert!(!old.lost(&state,visit),"new transport must not inherit old room");
+        state.connection_attempt_floor=11;state.steam_id=8;
+        assert!(!old.lost(&state,visit),"different owner must not inherit old room");
+    }
+
     #[test]
     fn w52_native_lobby_candidates_and_statuses_are_current_conservative(){
         let mut state=State::default();state.steam_id=10;
@@ -350,5 +484,12 @@ mod tests{
         let ret=picker.back().unwrap();
         assert_eq!(ret.focus,activity::lobby_action_id(Action::Open));assert_eq!(ret.scroll,12.0);
         assert!(!picker.is_open());assert!(picker.back().is_none());
+        picker.stage=Stage::Result(20,LobbyInviteStatus::Expired);
+        picker.list_scroll=127.;
+        let ret=picker.back().unwrap();
+        assert_eq!(ret.focus,activity::lobby_action_id(Action::Choose(20)));
+        assert_eq!(ret.scroll,127.);
+        assert!(matches!(picker.stage,Stage::Choose));
+        assert_eq!(safe_scroll(f32::NAN),0.0);
     }
 }
