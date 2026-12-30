@@ -28,6 +28,14 @@ impl Selection {
         })
     }
 
+    fn restore(size: (u32, u32), rect: CropRect) -> Option<Self> {
+        Self::whole(size)?;
+        (rect.width > 0 && rect.height > 0
+            && rect.x.checked_add(rect.width).is_some_and(|right| right <= size.0)
+            && rect.y.checked_add(rect.height).is_some_and(|bottom| bottom <= size.1))
+            .then_some(Self { size, rect })
+    }
+
     fn axis_points(a: f32, b: f32, min: f32, extent: f32, count: u32) -> (u32, u32) {
         let to_pixel = |p: f32| {
             let p = ((f64::from(p) - f64::from(min)) / f64::from(extent)).clamp(0.0, 1.0)
@@ -287,6 +295,7 @@ pub(super) fn offer(g: &Gallery, app: &SteamApp, page: AppId, visit: u64) -> boo
 type Job<T> = oneshot::Receiver<Result<T, CropError>>;
 type Decoded = (GalleryCropDraft, image::RgbaImage);
 type Reviewed = (GalleryCropReview, image::RgbaImage);
+type Adjusted = (GalleryCropDraft, image::RgbaImage, CropRect);
 
 // At most one crop worker across cancelled/reopened galleries. The slot is
 // held until actual decoding/freezing/encoding exits, not until a UI is closed.
@@ -327,6 +336,58 @@ fn result<T>(job: &mut Job<T>) -> Option<Result<T, CropError>> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaveTerminal {
+    Saved,
+    Cancelled,
+    Failed(CropError),
+}
+
+// The sole worker receipt stays owned by this current visible modal even
+// after a cancel request. Revocation is not itself a worker outcome.
+struct SaveJob {
+    job: Job<CropCopy>,
+    expected: (u32, u32),
+    cancel_requested: bool,
+}
+
+impl SaveJob {
+    fn request_cancel(&mut self, permit: &GalleryCropPermit) -> bool {
+        if self.cancel_requested { return false; }
+        self.cancel_requested = true;
+        permit.revoke();
+        true
+    }
+
+    fn poll(&mut self, original: &Path) -> Option<SaveTerminal> {
+        let found = match self.job.try_recv() {
+            Ok(found) => found,
+            Err(oneshot::error::TryRecvError::Empty) => return None,
+            // The worker may already have linked a copy. A closed channel
+            // cannot prove cancellation, failure to read, or success.
+            Err(oneshot::error::TryRecvError::Closed) => Err(CropError::PublicationUnconfirmed),
+        };
+        Some(match found {
+            Ok(receipt) if receipt.dimensions == self.expected && receipt.bytes > 0
+                && receipt.path.parent() == original.parent()
+                && receipt.path.as_path() != original
+                && receipt.path.file_name().and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|name| name.starts_with("aurora-crop-") && name.ends_with(".png")) =>
+                    SaveTerminal::Saved,
+            Ok(_) => SaveTerminal::Failed(CropError::PublicationUnconfirmed),
+            Err(CropError::Cancelled) => SaveTerminal::Cancelled,
+            Err(error) => SaveTerminal::Failed(error),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Poll {
+    Changed,
+    Saved,
+    SavedAfterCancel,
+}
+
 enum Stage {
     Reading(Job<Decoded>),
     Edit {
@@ -336,8 +397,10 @@ enum Stage {
         pointer: EditPointer,
     },
     Previewing(Job<Reviewed>),
+    Adjusting(Job<Adjusted>),
     Review { review: GalleryCropReview, image: egui::TextureHandle },
-    Saving { job: Job<CropCopy>, expected: (u32, u32) },
+    Saving(SaveJob),
+    SaveResult(SaveTerminal),
     Error(CropError),
 }
 
@@ -348,8 +411,11 @@ impl Stage {
             Self::Edit { .. } => 2,
             Self::Previewing(_) => 3,
             Self::Review { .. } => 4,
-            Self::Saving { .. } => 5,
+            Self::Saving(save) if save.cancel_requested => 7,
+            Self::Saving(_) => 5,
             Self::Error(_) => 6,
+            Self::SaveResult(_) => 8,
+            Self::Adjusting(_) => 9,
         }
     }
 }
@@ -378,7 +444,7 @@ impl Modal {
         button_id(self.instance, self.stage.card_key(), name)
     }
 
-    fn poll(&mut self, ctx: &egui::Context) -> Option<bool> {
+    fn poll(&mut self, ctx: &egui::Context) -> Option<Poll> {
         let stage = match &mut self.stage {
             Stage::Reading(job) => result(job).map(|found| found.and_then(|(draft, image)| {
                 let selection = Selection::whole(draft.dimensions()).ok_or(CropError::InvalidSelection)?;
@@ -389,26 +455,29 @@ impl Modal {
                 let image = texture(ctx, self.instance, "preview", image);
                 Stage::Review { review, image }
             })),
-            Stage::Saving { job, expected } => {
-                let found = result(job)?;
-                match found {
-                    Ok(receipt) if receipt.dimensions == *expected && receipt.bytes > 0
-                        && receipt.path.parent() == self.key.path.parent()
-                        && receipt.path != self.key.path
-                        && receipt.path.file_name().and_then(std::ffi::OsStr::to_str)
-                            .is_some_and(|name| name.starts_with("aurora-crop-") && name.ends_with(".png")) => {
-                        return Some(true);
-                    }
-                    Ok(_) => Some(Err(CropError::PublicationUnconfirmed)),
-                    Err(error) => Some(Err(error)),
+            Stage::Adjusting(job) => result(job).map(|found| found.and_then(|(draft, image, rect)| {
+                let selection = Selection::restore(draft.dimensions(), rect).ok_or(CropError::InvalidSelection)?;
+                let image = texture(ctx, self.instance, "source", image);
+                Ok(Stage::Edit { draft, image, selection, pointer: EditPointer::default() })
+            })),
+            Stage::Saving(save) => {
+                let terminal = save.poll(&self.key.path)?;
+                if terminal == SaveTerminal::Saved && !save.cancel_requested {
+                    return Some(Poll::Saved);
                 }
+                // A late cancellation may lose to the original link claim.
+                // Keep the terminal card until acknowledged; never call it
+                // cancelled unless the original worker actually said so.
+                self.stage = Stage::SaveResult(terminal);
+                self.seen_review = None;
+                return Some(if terminal == SaveTerminal::Saved { Poll::SavedAfterCancel } else { Poll::Changed });
             }
             _ => None,
         };
         if let Some(stage) = stage {
             self.stage = stage.unwrap_or_else(Stage::Error);
             self.seen_review = None;
-            return Some(false);
+            return Some(Poll::Changed);
         }
         None
     }
@@ -499,6 +568,20 @@ fn geometry(card: Rect, clip: Rect, scale: f32, edit: bool) -> Geometry {
     Geometry { clip: clip.intersect(card), image, status_y, controls, cancel, yes }
 }
 
+impl Geometry {
+    // Only the actual confirmation card gains Adjust. Keep the separate
+    // Cancel and Save controls and the original two-button layout elsewhere.
+    fn review_adjust(&mut self, scale: f32) -> Rect {
+        let row = self.cancel.union(self.yes);
+        let gap = 8.0 * scale;
+        let width = (row.width() - 2.0 * gap) / 3.0;
+        self.cancel = Rect::from_min_size(row.min, vec2(width, row.height()));
+        let adjust = self.cancel.translate(vec2(width + gap, 0.0));
+        self.yes = Rect::from_min_max(pos2(adjust.right() + gap, row.top()), row.max);
+        adjust
+    }
+}
+
 fn visible_image(p: &egui::Painter, clip: Rect, texture: &egui::TextureHandle, canvas: Rect) -> bool {
     if !canvas.is_positive() || !clip.contains_rect(canvas) { return false; }
     p.with_clip_rect(clip).image(texture.id(), canvas,
@@ -549,6 +632,10 @@ fn fresh_preview(prior: Option<u64>, frame: u64, pass: usize, discard: bool, vis
     visible && pass == 0 && !discard && prior.is_some_and(|seen| seen < frame)
 }
 
+fn terminal_close_allowed(ready: bool, pass: usize, discard: bool, just_arrived: bool) -> bool {
+    ready && pass == 0 && !discard && !just_arrived
+}
+
 fn close(bp: &mut BigPicture, ui: &Ui, target: Id) {
     bp.media.trim_child_return_edge = true;
     bp.media.pending_focus = Some(target);
@@ -565,20 +652,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         close(bp, ui, shot_focus_id());
         return true;
     }
-    if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+    if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && !matches!(&modal.stage, Stage::Saving(save) if save.cancel_requested)
+        && !matches!(&modal.stage, Stage::SaveResult(_)) {
         modal.permit.pulse_current_owner();
     }
     bp.media.step = 0;
     bp.media.page_step = 0;
     bp.media.select_index = None;
+    let mut terminal_just_arrived = false;
     match modal.poll(ui.ctx()) {
-        Some(true) => {
+        Some(Poll::Saved) => {
             bp.media.refresh = true;
             f.app.toast(f.now, t!("Cropped copy saved"), "");
             close(bp, ui, modal.return_focus);
             return true;
         }
-        Some(false) => {
+        Some(Poll::Changed | Poll::SavedAfterCancel) => {
+            terminal_just_arrived = matches!(&modal.stage, Stage::SaveResult(_));
+            if matches!(&modal.stage, Stage::SaveResult(SaveTerminal::Saved |
+                SaveTerminal::Failed(CropError::PublicationUnconfirmed))) {
+                // An unconfirmed publication may exist; refresh the current
+                // gallery without inferring success or attempting another save.
+                bp.media.refresh = true;
+            }
             restore_focus(&mut bp.focus, modal.action("cancel"));
             bp.focus.take_press();
             ui.ctx().request_repaint();
@@ -606,7 +703,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
     let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
         ui, area, target, scale, ui.is_enabled(), shown_as, true, 1.0,
     );
-    let g = geometry(card, area.intersect(ui.clip_rect()), scale, edit);
+    let mut g = geometry(card, area.intersect(ui.clip_rect()), scale, edit);
+    let adjust_rect = matches!(&modal.stage, Stage::Review { .. }).then(|| g.review_adjust(scale));
     let ready = modal.fence.ready(ui, shown_as, entrance.confirmation_allowed());
     let p = ui.painter().with_clip_rect(g.clip);
     paint::line(&p, pos2(card.center().x, card.top() + 27.0 * scale), Align2::CENTER_CENTER,
@@ -614,20 +712,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
 
     let mut selected_dims = None;
     let mut more = None;
+    let mut save_note = None;
     let mut full_preview = false;
     let mut full_editor = false;
     let mut consumed_pointer = false;
     match &mut modal.stage {
-        Stage::Reading(_) | Stage::Previewing(_) => {
+        Stage::Reading(_) | Stage::Previewing(_) | Stage::Adjusting(_) => {
             more = Some(t!("Loading…"));
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
-        Stage::Saving { .. } => {
-            more = Some(t!("Saving"));
-            // Refresh the just-in-time owner witness only while this actual
-            // modal is current; cancellation/back revokes it synchronously.
+        Stage::Saving(save) => {
+            more = Some(if save.cancel_requested { t!("Waiting for cancellation confirmation…") } else { t!("Saving") });
+            save_note = Some(t!("Cancellation may be too late. A saved copy stays in the gallery; leaving this view hides the result."));
+            // A revoked permit is never pulsed into a new save. Keep polling
+            // the same receipt while this exact current modal is visible.
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
+        Stage::SaveResult(terminal) => more = Some(match terminal {
+            SaveTerminal::Saved => t!("Cropped copy saved"),
+            SaveTerminal::Cancelled => copy_error(CropError::Cancelled),
+            SaveTerminal::Failed(error) => copy_error(*error),
+        }),
         Stage::Error(error) => more = Some(copy_error(*error)),
         Stage::Edit { image, selection, pointer, .. } => {
             let canvas = fit_pixels(g.image, selection.size);
@@ -700,14 +805,35 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
     }
     if let Some(status) = more {
         if g.image.is_positive() {
-            paint::wrapped(&p, pos2(g.image.left(), g.image.center().y - 24.0 * scale), status,
-                w::font(18.0 * scale), steam_skin_views::STEAM_TEXT_SECONDARY, g.image.width(), 4);
+            if let Some(note) = save_note {
+                let text_p = p.with_clip_rect(g.image.intersect(p.clip_rect()));
+                let heading = paint::wrapped(&text_p, pos2(g.image.left(), g.image.top()+16.0*scale), status,
+                    w::font(18.0 * scale), steam_skin_views::STEAM_TEXT_SECONDARY,g.image.width(),4);
+                paint::wrapped(&text_p,pos2(g.image.left(),heading.bottom()+12.0*scale),note,
+                    w::font(16.0*scale),steam_skin_views::STEAM_TEXT_SECONDARY,g.image.width(),8);
+            } else {
+                paint::wrapped(&p, pos2(g.image.left(), g.image.center().y - 24.0 * scale), status,
+                    w::font(18.0 * scale), steam_skin_views::STEAM_TEXT_SECONDARY, g.image.width(), 4);
+            }
         }
     }
-    bp.preferred = Some(cancel_id);
-    let cancel_text = if matches!(&modal.stage, Stage::Saving { .. }) { t!("Close") } else { t!("Cancel") };
-    let c = sp_button(ui, &mut bp.focus, cancel_id, g.cancel, g.clip, None,
-        cancel_text, SpButtonKind::Neutral, None, scale);
+    let cancelling = matches!(&modal.stage, Stage::Saving(save) if save.cancel_requested);
+    bp.preferred = (!cancelling).then_some(cancel_id);
+    let cancel_text = match &modal.stage {
+        Stage::Saving(save) if save.cancel_requested => t!("Cancelling…"),
+        Stage::Saving(_) => t!("Cancel save"),
+        Stage::SaveResult(_) => t!("Close"),
+        _ => t!("Cancel"),
+    };
+    let cancelled_button = if cancelling {
+        let disabled = ui.new_child(egui::UiBuilder::new().max_rect(g.cancel).disabled());
+        let _ = sp_button(&disabled,&mut bp.focus,cancel_id,g.cancel,g.clip,None,
+            cancel_text,SpButtonKind::Neutral,None,scale);
+        false
+    } else {
+        sp_button(ui, &mut bp.focus, cancel_id, g.cancel, g.clip, None,
+            cancel_text, SpButtonKind::Neutral, None, scale).activated
+    };
     let pass = ui.ctx().current_pass_index() as usize;
     let frame = ui.ctx().cumulative_frame_nr();
     let discard = ui.ctx().will_discard();
@@ -723,6 +849,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         Stage::Review { .. } => Some(t!("Save cropped copy")),
         _ => None,
     };
+    let mut adjust = false;
+    if let Some(rect) = adjust_rect {
+        let hit = sp_button(ui,&mut bp.focus,modal.action("adjust"),rect,g.clip,None,
+            t!("Adjust"),SpButtonKind::Neutral,None,scale);
+        adjust = media_d01_affirmative(ui,can_save,rect,g.clip,hit.activated,bp.focus.moved);
+    }
     let mut positive = false;
     if let Some(label) = positive_label {
         let hit = sp_button(ui, &mut bp.focus, yes_id, g.yes, g.clip, None,
@@ -742,11 +874,36 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
         escape
     });
-    if back || chrome.dismissed_outside || (!consumed_pointer && c.activated && !bp.focus.moved) {
+    if back || chrome.dismissed_outside || (!consumed_pointer && cancelled_button && !bp.focus.moved) {
+        if let Stage::Saving(save) = &mut modal.stage {
+            // Local explicit cancel/back requests stop-before-publication
+            // rather than discarding the only receipt. The outer global Back,
+            // owner loss and privacy destruction still drop/revoke as before.
+            let accepted = pass == 0 && !discard && (back || (ready
+                && (chrome.dismissed_outside || media_d01_visible(ui,g.cancel,g.clip))));
+            if accepted && save.request_cancel(&modal.permit) {
+                modal.seen_review=None;
+                modal.shown_as=None;
+            }
+            bp.focus.take_press();
+            bp.media.crop = Some(modal);
+            ui.ctx().request_repaint();
+            return true;
+        }
+        if matches!(&modal.stage, Stage::SaveResult(_))
+            && !terminal_close_allowed(ready,pass,discard,terminal_just_arrived) {
+            // The release which belonged to Cancel save (or the old card)
+            // must not acknowledge a newly arriving outcome on the same
+            // frame. Outer global Back still drops the modal as before.
+            bp.focus.take_press();
+            bp.media.crop=Some(modal);
+            ui.ctx().request_repaint();
+            return true;
+        }
         close(bp, ui, modal.return_focus);
         return true;
     }
-    if positive {
+    if adjust || positive {
         bp.focus.take_press();
         if !modal.current(&bp.media, f.app, page, bp.page_focus_epoch) {
             close(bp, ui, shot_focus_id());
@@ -759,10 +916,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
                 work(f.app, ui.ctx(), move || draft.review(rect))
                     .map_or_else(Stage::Error, Stage::Previewing)
             }
-            Stage::Review { review, .. } if can_save && modal.permit.arm() => {
+            Stage::Review { review, .. } if adjust && can_save => {
+                work(f.app,ui.ctx(),move || review.adjust())
+                    .map_or_else(Stage::Error,Stage::Adjusting)
+            }
+            Stage::Review { review, .. } if positive && can_save && modal.permit.arm() => {
                 let expected = review.dimensions();
                 match work(f.app, ui.ctx(), move || review.publish()) {
-                    Ok(job) => Stage::Saving { job, expected },
+                    Ok(job) => Stage::Saving(SaveJob { job, expected, cancel_requested:false }),
                     Err(error) => { modal.permit.revoke(); Stage::Error(error) }
                 }
             }
@@ -781,6 +942,76 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
 #[cfg(test)]
 mod review_tests {
     use super::*;
+
+    fn fake_save() -> (oneshot::Sender<Result<CropCopy,CropError>>, SaveJob) {
+        let (tx, job)=oneshot::channel();
+        (tx,SaveJob{job,expected:(4,3),cancel_requested:false})
+    }
+
+    #[test]
+    fn w52_gallery_crop_explicit_cancel_waits_original_terminal_and_never_duplicates() {
+        let original=PathBuf::from("synthetic/fixture.png");
+        assert!(!terminal_close_allowed(true,0,false,true));
+        assert!(!terminal_close_allowed(false,0,false,false));
+        assert!(!terminal_close_allowed(true,1,false,false));
+        assert!(!terminal_close_allowed(true,0,true,false));
+        assert!(terminal_close_allowed(true,0,false,false));
+        for terminal in [SaveTerminal::Cancelled,SaveTerminal::Saved,SaveTerminal::Failed(CropError::StorageFull)] {
+            let (tx,mut save)=fake_save();
+            let permit=GalleryCropPermit::new();
+            permit.pulse_current_owner();
+            assert!(permit.arm());
+            assert!(save.request_cancel(&permit));
+            assert!(!save.request_cancel(&permit));
+            assert!(save.poll(&original).is_none()); // same receiver retained
+            assert!(!permit.arm());
+            let receipt=match terminal {
+                SaveTerminal::Cancelled=>Err(CropError::Cancelled),
+                SaveTerminal::Saved=>Ok(CropCopy{path:original.with_file_name("aurora-crop-synthetic.png"),dimensions:(4,3),bytes:12,sha256:[0;32]}),
+                SaveTerminal::Failed(error)=>Err(error),
+            };
+            tx.send(receipt).unwrap();
+            assert_eq!(save.poll(&original),Some(terminal));
+        }
+    }
+
+    #[test]
+    fn w52_gallery_crop_closed_receiver_and_wrong_receipt_are_not_cancelled_or_saved() {
+        let original=PathBuf::from("synthetic/fixture.png");
+        let (tx,mut save)=fake_save();
+        drop(tx);
+        assert_eq!(save.poll(&original),Some(SaveTerminal::Failed(CropError::PublicationUnconfirmed)));
+        for path in [original.clone(),PathBuf::from("other/aurora-crop-synthetic.png")] {
+            let (tx,mut save)=fake_save();
+            tx.send(Ok(CropCopy{path,dimensions:(4,3),bytes:12,sha256:[0;32]})).unwrap();
+            assert_eq!(save.poll(&original),Some(SaveTerminal::Failed(CropError::PublicationUnconfirmed)));
+        }
+    }
+
+    #[test]
+    fn w52_gallery_crop_adjust_preserves_rect_and_disjoint_review_buttons() {
+        let rect=CropRect{x:1,y:2,width:4,height:3};
+        assert_eq!(Selection::restore((8,6),rect).unwrap().rect,rect);
+        assert!(Selection::restore((4,6),rect).is_none());
+        assert!(Selection::restore((8,6),CropRect{width:0,..rect}).is_none());
+        assert_ne!(button_id(7,4,"adjust"),button_id(7,4,"cancel"));
+        assert_ne!(button_id(7,4,"adjust"),button_id(7,4,"positive"));
+        for scale in [1.0,1.25,1.42,1.5] {
+            let card=Rect::from_center_size(pos2(800.0,540.0),vec2(745.0,450.0)*scale);
+            let mut g=geometry(card,card,scale,false);
+            let adjust=g.review_adjust(scale);
+            assert!(g.clip.contains_rect(adjust)&&adjust.is_positive());
+            assert!(!g.cancel.intersects(adjust)&&!g.yes.intersects(adjust)&&!g.cancel.intersects(g.yes));
+            assert!(g.image.bottom()<adjust.top());
+        }
+        let shot=CurrentShot{owner:7,login:11,visit:3,page:42,app:42,
+            root:PathBuf::from("synthetic"),path:PathBuf::from("synthetic/fixture.png"),
+            stamp:FileStamp(1,2,12,3,4,(5,6)),tab:MediaTab::Screenshots};
+        for changed in [CurrentShot{owner:8,..shot.clone()},CurrentShot{login:12,..shot.clone()},
+            CurrentShot{visit:4,..shot.clone()},CurrentShot{stamp:FileStamp(1,3,12,3,4,(5,6)),..shot.clone()}] {
+            assert_ne!(shot,changed);
+        }
+    }
 
     #[test]
     fn w52_gallery_crop_save_requires_visible_prior_frame_and_accepted_first_pass() {
