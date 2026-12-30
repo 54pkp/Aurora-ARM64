@@ -270,8 +270,15 @@ pub(super) mod presentation {
         let sh = surface[1].max(1) as f32;
         let fit = (avail_w / sw).min(avail_h / sh).max(0.0);
         let fitted = vec2(sw * fit, sh * fit);
-        let left = clip.center().x - fitted.x * 0.5;
-        Rect::from_min_size(pos2(left, top), fitted)
+        let center_x = clip.center().x;
+        let left = center_x - fitted.x * 0.5;
+        // Reconstructing the fitted quad from a rounded size can put an edge
+        // one f32 step outside its bounds. Constrain the painted quad itself;
+        // the same quad is also inverted by touch, with a half-open clip.
+        Rect::from_min_size(pos2(left, top), fitted).intersect(Rect::from_min_max(
+            pos2((clip.left() + inset).min(center_x), top),
+            pos2((clip.right() - inset).max(center_x), floor),
+        ))
     }
 
     #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1768,6 +1775,31 @@ IFS= read -r line < "$dir/block"
             let old_top_tap = egui::pos2(before.center().x, before.top() + 4.0);
             assert!(before_hit.page_pixel(old_top_tap).is_some(), "scale={scale}");
             assert!(shifted_hit.page_pixel(old_top_tap).is_none(), "scale={scale}");
+        }
+    }
+
+    #[test]
+    fn w53_fitted_drawer_quad_stays_inside_fractional_drawer_edges() {
+        use presentation::{DrawerEdges, TextureHitMap, fit_in_drawer};
+
+        let scale = 1.42_f32;
+        let size = [400, 600];
+        // Width-limited and height-limited fits that previously overshot
+        // the represented clip edge by one float step at this UI scale.
+        for (width, height) in [(300.0, 634.5), (325.0, 212.5)] {
+            let clip = egui::Rect::from_min_size(
+                egui::pos2(48.0 * scale, 48.0 * scale),
+                egui::vec2(width * scale, height * scale),
+            );
+            let rect = fit_in_drawer(clip, clip.top(), [400, 600], scale, DrawerEdges::Flush);
+            assert!(clip.contains_rect(rect), "clip={clip:?}, quad={rect:?}");
+
+            let hit = TextureHitMap::new(rect, clip, size).expect("painted drawer viewport");
+            assert_eq!(hit.page_pixel(rect.min), Some([0, 0]));
+            let inside = egui::pos2(rect.right().next_down(), rect.bottom().next_down());
+            assert_eq!(hit.page_pixel(inside), Some([399, 599]));
+            assert_eq!(hit.page_pixel(egui::pos2(rect.right(), inside.y)), None);
+            assert_eq!(hit.page_pixel(egui::pos2(inside.x, rect.bottom())), None);
         }
     }
 
