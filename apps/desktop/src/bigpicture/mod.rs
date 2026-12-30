@@ -15565,15 +15565,14 @@ fn fit_tabs(available: egui::Rangef, center: f32, s: f32, text: [f32; TABS.len()
 }
 
 fn exit_shortcut(ctx: &egui::Context) -> bool {
+    // This ROOT action runs before the menu chord reducer. Let an already
+    // opened (or this-frame retired) capture own the attempted fixed key.
+    if input::menu_chords::modal_fenced(ctx) { return false; }
     let mut exit = false;
     ctx.input_mut(|i| i.events.retain(|event| {
         if let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event
-            && !modifiers.alt && !modifiers.mac_cmd && modifiers.shift
-            && match key {
-                egui::Key::Escape => !modifiers.ctrl,
-                egui::Key::B => modifiers.ctrl,
-                _ => false,
-            }
+            && input::menu_chords::fixed_action(*key,*modifiers)
+                == Some(input::menu_chords::FixedAction::ExitBigPicture)
         {
             exit |= *pressed && !*repeat;
             false
