@@ -4,7 +4,7 @@
 //! dimensions. This module does not acquire source or publication authority.
 use crate::builtin::screenshots::crop::CropRect;
 use egui::{Pos2, Rect, pos2, vec2};
-use crate::bigpicture::{focus::Dir, input::Press};
+use crate::bigpicture::{focus::Dir, input::Press, paint};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Edge {
@@ -173,16 +173,63 @@ impl Selection {
         (first, last.clamp(first + 1, count))
     }
 
-    fn from_drag(self, canvas: Rect, start: Pos2, end: Pos2) -> Option<CropRect> {
+    fn boundary_pixel(point: f32, min: f32, max: f32, count: u32) -> u32 {
+        let min64 = f64::from(min);
+        let p = ((f64::from(point) - min64) / (f64::from(max) - min64)).clamp(0.0, 1.0)
+            * f64::from(count);
+        (p.round() as u32).min(count)
+    }
+
+    fn from_drag_in(self, canvas: Rect, hit: Rect, start: Pos2, end: Pos2) -> Option<CropRect> {
         if !canvas.is_finite() || !canvas.is_positive()
+            || !hit.is_finite() || !hit.is_positive()
             || !start.x.is_finite() || !start.y.is_finite()
-            || !end.x.is_finite() || !end.y.is_finite() || !canvas.contains(start)
+            || !end.x.is_finite() || !end.y.is_finite() || !hit.contains(start)
         {
             return None;
         }
         let (x, right) = Self::axis_points(start.x, end.x, canvas.left(), canvas.right(), self.size.0);
         let (y, bottom) = Self::axis_points(start.y, end.y, canvas.top(), canvas.bottom(), self.size.1);
         Some(CropRect { x, y, width: right - x, height: bottom - y })
+    }
+
+    fn from_drag(self, canvas: Rect, start: Pos2, end: Pos2) -> Option<CropRect> {
+        self.from_drag_in(canvas, canvas, start, end)
+    }
+
+    fn from_handle_drag(self, canvas: Rect, before: CropRect, handle: Handle, to: Pos2) -> Option<CropRect> {
+        if !canvas.is_finite() || !canvas.is_positive() || !to.x.is_finite() || !to.y.is_finite() {
+            return None;
+        }
+        let CropRect { x, y, width, height } = before;
+        let (mut l, mut t, mut r, mut b) = (x, y, x + width, y + height);
+        match handle {
+            Handle::TopLeft | Handle::Left | Handle::BottomLeft => {
+                l = Self::boundary_pixel(to.x, canvas.left(), canvas.right(), self.size.0).min(r - 1);
+            }
+            Handle::TopRight | Handle::Right | Handle::BottomRight => {
+                r = Self::boundary_pixel(to.x, canvas.left(), canvas.right(), self.size.0).clamp(l + 1, self.size.0);
+            }
+            Handle::Top | Handle::Bottom => {}
+        }
+        match handle {
+            Handle::TopLeft | Handle::Top | Handle::TopRight => {
+                t = Self::boundary_pixel(to.y, canvas.top(), canvas.bottom(), self.size.1).min(b - 1);
+            }
+            Handle::BottomLeft | Handle::Bottom | Handle::BottomRight => {
+                b = Self::boundary_pixel(to.y, canvas.top(), canvas.bottom(), self.size.1).clamp(t + 1, self.size.1);
+            }
+            Handle::Left | Handle::Right => {}
+        }
+        Some(CropRect { x: l, y: t, width: r - l, height: b - t })
+    }
+
+    fn reset(&mut self) {
+        self.rect = CropRect { x: 0, y: 0, width: self.size.0, height: self.size.1 };
+    }
+
+    fn frame_rect(self, surface: EditSurface) -> Rect {
+        min_visible_rect(self.screen_rect(surface.canvas), surface.guide_rect(), MIN_SELECTION_FRAME_PX)
     }
 
     fn nudge(&mut self, edge: Edge, step: i32) {
@@ -215,17 +262,130 @@ fn fit_pixels(area: Rect, (w, h): (u32, u32)) -> Option<Rect> {
     (canvas.is_finite() && canvas.is_positive()).then_some(canvas)
 }
 
+const MIN_IMAGE_VISUAL_PX: f32 = 3.0;
+const MIN_GUIDE_PX: f32 = 8.0;
+const MIN_SELECTION_FRAME_PX: f32 = 6.0;
+const DRAG_THRESHOLD_PX: f32 = 4.0;
+
+fn expand_axis(min: f32, max: f32, bound_min: f32, bound_max: f32, min_extent: f32) -> (f32, f32) {
+    let span = max - min;
+    let avail = (bound_max - bound_min).max(0.0);
+    let target = span.max(min_extent.min(avail));
+    if target <= span {
+        return (min, max);
+    }
+    let center = (min + max) * 0.5;
+    let half = target * 0.5;
+    let mut lo = center - half;
+    let mut hi = center + half;
+    if lo < bound_min {
+        lo = bound_min;
+        hi = (lo + target).min(bound_max);
+    } else if hi > bound_max {
+        hi = bound_max;
+        lo = (hi - target).max(bound_min);
+    }
+    (lo, hi)
+}
+
+fn min_visible_rect(rect: Rect, bounds: Rect, min_extent: f32) -> Rect {
+    let (l, r) = expand_axis(rect.left(), rect.right(), bounds.left(), bounds.right(), min_extent);
+    let (t, b) = expand_axis(rect.top(), rect.bottom(), bounds.top(), bounds.bottom(), min_extent);
+    Rect::from_min_max(pos2(l, t), pos2(r, b))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Handle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+impl Handle {
+    const ALL: [Self; 8] = [
+        Self::TopLeft, Self::TopRight, Self::BottomLeft, Self::BottomRight,
+        Self::Top, Self::Bottom, Self::Left, Self::Right,
+    ];
+
+    fn anchor(self, rect: Rect) -> Pos2 {
+        match self {
+            Self::TopLeft => rect.left_top(),
+            Self::Top => pos2(rect.center().x, rect.top()),
+            Self::TopRight => rect.right_top(),
+            Self::Right => pos2(rect.right(), rect.center().y),
+            Self::BottomRight => rect.right_bottom(),
+            Self::Bottom => pos2(rect.center().x, rect.bottom()),
+            Self::BottomLeft => rect.left_bottom(),
+            Self::Left => pos2(rect.left(), rect.center().y),
+        }
+    }
+
+    fn hit_rect(self, frame: Rect, bounds: Rect) -> Rect {
+        let anchor = self.anchor(frame);
+        min_visible_rect(Rect::from_min_max(anchor, anchor), bounds, paint::MIN_HIT_TARGET_PX)
+    }
+
+    fn visual_rect(self, frame: Rect, scale: f32) -> Rect {
+        let corner = (8.0 * scale).max(6.0);
+        let long = (16.0 * scale).max(12.0);
+        let short = (5.0 * scale).max(4.0);
+        let size = match self {
+            Self::TopLeft | Self::TopRight | Self::BottomLeft | Self::BottomRight => vec2(corner, corner),
+            Self::Top | Self::Bottom => vec2(long, short),
+            Self::Left | Self::Right => vec2(short, long),
+        };
+        Rect::from_center_size(self.anchor(frame), size)
+    }
+
+    fn hit_test(frame: Rect, bounds: Rect, at: Pos2) -> Option<Self> {
+        if !at.x.is_finite() || !at.y.is_finite() || !bounds.contains(at) {
+            return None;
+        }
+        let mut best: Option<(Self, f32)> = None;
+        for handle in Self::ALL {
+            let rect = handle.hit_rect(frame, bounds);
+            if rect.contains(at) {
+                let dist = handle.anchor(frame).distance_sq(at);
+                if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                    best = Some((handle, dist));
+                }
+            }
+        }
+        best.map(|(handle, _)| handle)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct EditSurface {
     canvas: Rect,
+    hit_bounds: Rect,
     pixels_per_point: f32,
 }
 
 impl EditSurface {
     fn new(canvas: Rect, pixels_per_point: f32) -> Option<Self> {
+        Self::in_bounds(canvas, canvas, pixels_per_point)
+    }
+
+    fn in_bounds(canvas: Rect, bounds: Rect, pixels_per_point: f32) -> Option<Self> {
+        let bounds = bounds.union(canvas);
         (canvas.is_finite() && canvas.is_positive()
+            && bounds.is_finite() && bounds.is_positive()
             && pixels_per_point.is_finite() && pixels_per_point > 0.0)
-            .then_some(Self { canvas, pixels_per_point })
+            .then_some(Self { canvas, hit_bounds: bounds, pixels_per_point })
+    }
+
+    fn canvas_hit(self) -> Rect {
+        min_visible_rect(self.canvas, self.hit_bounds, paint::MIN_HIT_TARGET_PX)
+    }
+
+    fn guide_rect(self) -> Rect {
+        min_visible_rect(self.canvas, self.hit_bounds, MIN_GUIDE_PX)
     }
 }
 
@@ -234,6 +394,8 @@ struct Drag {
     surface: EditSurface,
     start: Pos2,
     before: CropRect,
+    handle: Option<Handle>,
+    activated: bool,
 }
 
 #[derive(Default)]
@@ -246,18 +408,37 @@ struct EditPointer {
 
 impl EditPointer {
     fn start(&mut self, selection: Selection, surface: EditSurface, at: Pos2) -> bool {
-        if self.drained || self.drag.is_some() || selection.from_drag(surface.canvas, at, at).is_none() {
+        if self.drained || self.drag.is_some() || !at.x.is_finite() || !at.y.is_finite() {
             return false;
         }
-        self.drag = Some(Drag { surface, start: at, before: selection.rect });
+        let frame = selection.frame_rect(surface);
+        let handle = Handle::hit_test(frame, surface.hit_bounds, at);
+        let hit = surface.canvas_hit();
+        if handle.is_none() && selection.from_drag_in(surface.canvas, hit, at, at).is_none() {
+            return false;
+        }
+        self.drag = Some(Drag { surface, start: at, before: selection.rect, handle, activated: false });
         true
     }
 
     fn update(&mut self, selection: &mut Selection, surface: EditSurface, at: Pos2) {
-        if let Some(drag) = self.drag {
-            if drag.surface != surface {
+        if let Some(mut drag) = self.drag {
+            if drag.surface != surface || !at.x.is_finite() || !at.y.is_finite() {
                 self.cancel(selection);
-            } else if let Some(rect) = selection.from_drag(surface.canvas, drag.start, at) {
+                return;
+            }
+            if !drag.activated {
+                if drag.start.distance(at) < DRAG_THRESHOLD_PX {
+                    return;
+                }
+                drag.activated = true;
+                self.drag = Some(drag);
+            }
+            let next = match drag.handle {
+                Some(handle) => selection.from_handle_drag(surface.canvas, drag.before, handle, at),
+                None => selection.from_drag_in(surface.canvas, surface.canvas_hit(), drag.start, at),
+            };
+            if let Some(rect) = next {
                 selection.rect = rect;
             } else {
                 self.cancel(selection);
@@ -477,20 +658,20 @@ mod geometry_tests {
         let mut s = Selection::whole((200, 100)).unwrap();
         let surface = EditSurface::new(canvas, 1.0).unwrap();
         let mut p = EditPointer::default();
-        assert!(p.start(s, surface, pos2(11.0, 12.0)));
-        p.update(&mut s, surface, pos2(50.0, 30.0));
+        assert!(p.start(s, surface, pos2(50.0, 48.0)));
+        p.update(&mut s, surface, pos2(70.0, 65.0));
         assert_ne!(s, Selection::whole((200, 100)).unwrap());
         p.update(&mut s, EditSurface::new(canvas.translate(vec2(1.0, 0.0)), 1.0).unwrap(),
             pos2(80.0, 70.0));
         assert_eq!(s, Selection::whole((200, 100)).unwrap());
         assert!(p.blocked());
-        assert!(!p.start(s, surface, pos2(11.0, 12.0)));
+        assert!(!p.start(s, surface, pos2(50.0, 48.0)));
         assert!(p.release());
         assert!(!p.blocked());
-        assert!(p.start(s, surface, pos2(11.0, 12.0)));
+        assert!(p.start(s, surface, pos2(50.0, 48.0)));
         p.update(&mut s, surface, pos2(90.0, 75.0));
         assert!(p.release());
-        assert_eq!(s.rect, CropRect { x: 11, y: 12, width: 79, height: 63 });
+        assert_eq!(s.rect, CropRect { x: 50, y: 48, width: 40, height: 27 });
     }
 
     fn pointer(pressed: bool, pos: Pos2) -> egui::Event {
@@ -562,6 +743,104 @@ mod geometry_tests {
         assert!(!next_input.frame(&mut next, surface, &[pointer(false, pos2(120.0, 90.0))], false));
         assert_ne!(next, previous);
         assert_eq!(next, Selection::whole((200, 100)).unwrap());
+    }
+
+    #[test]
+    fn w53_crop_narrow_hit_maps_exact_source_pixels_and_handles_at_all_scales() {
+        for scale in [1.0, 1.25, 1.42, 1.50] {
+            let stage = Rect::from_min_size(pos2(20.0, 40.0), vec2(701.0, 230.0) * scale);
+            for size in [(1, 8192), (8192, 1), (2, 4096), (3840, 2160)] {
+                let canvas = fit_pixels(stage, size).unwrap();
+                let surface = EditSurface::in_bounds(canvas, stage, scale).unwrap();
+                let hit = surface.canvas_hit();
+                assert!(stage.contains_rect(hit));
+                assert!(hit.width() >= paint::MIN_HIT_TARGET_PX && hit.height() >= paint::MIN_HIT_TARGET_PX);
+                let guide = surface.guide_rect();
+                assert!(stage.contains_rect(guide));
+                assert!(guide.width() >= MIN_GUIDE_PX && guide.height() >= MIN_GUIDE_PX);
+                let visual = image_visual_rect(canvas, stage);
+                assert!(stage.contains_rect(visual));
+                assert!(visual.width() >= MIN_IMAGE_VISUAL_PX && visual.height() >= MIN_IMAGE_VISUAL_PX);
+                assert_eq!(image_guide_rect(canvas, stage).is_some(), size != (3840, 2160));
+
+                let mut selection = Selection::whole(size).unwrap();
+                let frame = selection.frame_rect(surface);
+                for handle in Handle::ALL {
+                    let hrect = handle.hit_rect(frame, stage);
+                    assert!(stage.contains_rect(hrect));
+                    assert!(hrect.width() >= paint::MIN_HIT_TARGET_PX && hrect.height() >= paint::MIN_HIT_TARGET_PX);
+                    assert!(handle.visual_rect(frame, scale).is_positive());
+                }
+
+                // Expanded hit drag off the sub-pixel strip maps back to exact source pixels.
+                if size == (1, 8192) {
+                    let start = pos2(canvas.center().x - 16.0, canvas.top() + canvas.height() * 0.25);
+                    let end = pos2(canvas.center().x - 16.0, canvas.top() + canvas.height() * 0.75);
+                    assert!(!canvas.contains(start) && hit.contains(start));
+                    let mut p = EditPointer::default();
+                    assert!(p.frame(&mut selection, Some(surface), &[
+                        pointer(true, start), egui::Event::PointerMoved(end), pointer(false, end),
+                    ], false));
+                    assert_eq!((selection.rect.x, selection.rect.width), (0, 1));
+                    assert!(selection.rect.y.abs_diff(2048) <= 1);
+                    assert!(selection.rect.height.abs_diff(4096) <= 2);
+                } else if size == (8192, 1) {
+                    let start = pos2(canvas.left() + canvas.width() * 0.25, canvas.center().y - 16.0);
+                    let end = pos2(canvas.left() + canvas.width() * 0.75, canvas.center().y - 16.0);
+                    assert!(!canvas.contains(start) && hit.contains(start));
+                    let mut p = EditPointer::default();
+                    assert!(p.frame(&mut selection, Some(surface), &[
+                        pointer(true, start), egui::Event::PointerMoved(end), pointer(false, end),
+                    ], false));
+                    assert_eq!((selection.rect.y, selection.rect.height), (0, 1));
+                    assert!(selection.rect.x.abs_diff(2048) <= 1);
+                    assert!(selection.rect.width.abs_diff(4096) <= 2);
+                } else {
+                    // Handle drag on Top edge updates only the top boundary accurately.
+                    let top_anchor = Handle::Top.anchor(frame);
+                    let to = pos2(top_anchor.x, canvas.top() + canvas.height() * 0.25);
+                    let mut p = EditPointer::default();
+                    assert!(p.frame(&mut selection, Some(surface), &[
+                        pointer(true, top_anchor), egui::Event::PointerMoved(to), pointer(false, to),
+                    ], false));
+                    assert_eq!((selection.rect.x, selection.rect.width), (0, size.0));
+                    assert!(selection.rect.y.abs_diff(size.1 / 4) <= 1);
+                    assert_eq!(selection.rect.y + selection.rect.height, size.1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_crop_zero_displacement_click_preserves_selection_and_reset_restores_whole() {
+        let stage = Rect::from_min_size(pos2(20.0, 40.0), vec2(701.0, 230.0));
+        for (size, sub) in [
+            ((1, 8192), CropRect { x: 0, y: 1024, width: 1, height: 4096 }),
+            ((8192, 1), CropRect { x: 1024, y: 0, width: 4096, height: 1 }),
+            ((2, 4096), CropRect { x: 0, y: 512, width: 2, height: 2048 }),
+            ((3840, 2160), CropRect { x: 480, y: 270, width: 1920, height: 1080 }),
+        ] {
+            let canvas = fit_pixels(stage, size).unwrap();
+            let surface = EditSurface::in_bounds(canvas, stage, 1.0).unwrap();
+            let mut selection = Selection::restore(size, sub).unwrap();
+            let frame = selection.frame_rect(surface);
+            let mut p = EditPointer::default();
+            for click_at in [frame.center(), Handle::TopLeft.anchor(frame)] {
+                // Zero-displacement click preserves selection.
+                assert!(p.frame(&mut selection, Some(surface), &[
+                    pointer(true, click_at), pointer(false, click_at),
+                ], false));
+                assert_eq!(selection.rect, sub);
+                // Sub-threshold jitter click also preserves selection.
+                let jitter = click_at + vec2(1.5, 1.5);
+                assert!(p.frame(&mut selection, Some(surface), &[
+                    pointer(true, click_at), egui::Event::PointerMoved(jitter), pointer(false, jitter),
+                ], false));
+                assert_eq!(selection.rect, sub);
+            }
+            selection.reset();
+            assert_eq!(selection, Selection::whole(size).unwrap());
+        }
     }
 }
 
@@ -929,13 +1208,15 @@ struct Geometry {
 
 fn geometry(card: Rect, clip: Rect, scale: f32, edit: bool) -> Geometry {
     let inset = card.shrink2(vec2(22.0 * scale, 14.0 * scale));
-    let footer_h = 42.0 * scale;
-    let controls_h = if edit { 63.0 * scale } else { 0.0 };
+    let footer_h = paint::row_height(42.0, scale);
+    let label_h = 22.0 * scale;
+    let nudge_h = paint::row_height(41.0, scale);
+    let controls_h = if edit { label_h + nudge_h } else { 0.0 };
     let footer_top = inset.bottom() - footer_h;
     let mid = inset.center().x;
     let gap = 8.0 * scale;
-    let cancel = Rect::from_min_max(pos2(inset.left(), footer_top), pos2(mid-gap, inset.bottom()));
-    let yes = Rect::from_min_max(pos2(mid+gap, footer_top), inset.right_bottom());
+    let cancel = Rect::from_min_max(pos2(inset.left(), footer_top), pos2(mid - gap, inset.bottom()));
+    let yes = Rect::from_min_max(pos2(mid + gap, footer_top), inset.right_bottom());
     let controls = Rect::from_min_max(
         pos2(inset.left(), footer_top - controls_h - 9.0 * scale),
         pos2(inset.right(), footer_top - 9.0 * scale),
@@ -951,28 +1232,52 @@ impl Geometry {
         let gap = 7.0 * scale;
         let width = (self.controls.width() - gap * 3.0) / 4.0;
         let x = self.controls.left() + edge.index() as f32 * (width + gap);
-        let top = self.controls.top() + 22.0 * scale;
+        let height = paint::row_height(41.0, scale);
+        let top = self.controls.bottom() - height;
         let part = (width - gap) * 0.5;
-        Rect::from_min_size(pos2(x + button as f32 * (part + gap), top),
-            vec2(part, self.controls.bottom() - top))
+        Rect::from_min_size(pos2(x + button as f32 * (part + gap), top), vec2(part, height))
+    }
+
+    fn footer_three(&mut self, scale: f32) -> Rect {
+        let row = self.cancel.union(self.yes);
+        let gap = 8.0 * scale;
+        let width = (row.width() - 2.0 * gap) / 3.0;
+        self.cancel = Rect::from_min_size(row.min, vec2(width, row.height()));
+        let middle = self.cancel.translate(vec2(width + gap, 0.0));
+        self.yes = Rect::from_min_max(pos2(middle.right() + gap, row.top()), row.max);
+        middle
+    }
+
+    fn edit_reset(&mut self, scale: f32) -> Rect {
+        self.footer_three(scale)
     }
 
     // Only the actual confirmation card gains Adjust. Keep the separate
     // Cancel and Save controls and the original two-button layout elsewhere.
     fn review_adjust(&mut self, scale: f32) -> Rect {
-        let row = self.cancel.union(self.yes);
-        let gap = 8.0 * scale;
-        let width = (row.width() - 2.0 * gap) / 3.0;
-        self.cancel = Rect::from_min_size(row.min, vec2(width, row.height()));
-        let adjust = self.cancel.translate(vec2(width + gap, 0.0));
-        self.yes = Rect::from_min_max(pos2(adjust.right() + gap, row.top()), row.max);
-        adjust
+        self.footer_three(scale)
     }
+}
+
+fn image_visual_rect(canvas: Rect, clip: Rect) -> Rect {
+    min_visible_rect(canvas, clip, MIN_IMAGE_VISUAL_PX)
+}
+
+fn image_guide_rect(canvas: Rect, clip: Rect) -> Option<Rect> {
+    (canvas.width() < MIN_GUIDE_PX || canvas.height() < MIN_GUIDE_PX)
+        .then(|| min_visible_rect(canvas, clip, MIN_GUIDE_PX))
 }
 
 fn visible_image(p: &egui::Painter, clip: Rect, texture: &egui::TextureHandle, canvas: Rect) -> bool {
     if !canvas.is_positive() || !clip.contains_rect(canvas) { return false; }
-    p.with_clip_rect(clip).image(texture.id(), canvas,
+    let clipped = p.with_clip_rect(clip);
+    if let Some(guide) = image_guide_rect(canvas, clip) {
+        clipped.rect_filled(guide, egui::CornerRadius::ZERO, Color32::from_black_alpha(96));
+        clipped.rect_stroke(guide, egui::CornerRadius::ZERO,
+            egui::Stroke::new(1.5, Color32::from_white_alpha(128)), egui::StrokeKind::Middle);
+    }
+    let visual = image_visual_rect(canvas, clip);
+    clipped.image(texture.id(), visual,
         Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
     true
 }
@@ -1092,7 +1397,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         ui, area, target, scale, ui.is_enabled(), shown_as, true, 1.0,
     );
     let mut g = geometry(card, area.intersect(ui.clip_rect()), scale, edit);
+    let reset_rect = edit.then(|| g.edit_reset(scale));
     let adjust_rect = matches!(&modal.stage, Stage::Review { .. }).then(|| g.review_adjust(scale));
+    let editor_bounds = Rect::from_min_max(
+        pos2(g.clip.left(), g.clip.top()),
+        pos2(g.clip.right(), g.controls.top().min(g.cancel.top())),
+    ).intersect(g.clip);
     let ready = modal.fence.ready(ui, shown_as, entrance.confirmation_allowed());
     let pass = ui.ctx().current_pass_index() as usize;
     let discard = ui.ctx().will_discard();
@@ -1131,7 +1441,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
             full_editor = canvas.is_some();
             if input_pass {
                 let surface = canvas.filter(|_| ready)
-                    .and_then(|at| EditSurface::new(at, ui.ctx().pixels_per_point()));
+                    .and_then(|at| EditSurface::in_bounds(at, editor_bounds, ui.ctx().pixels_per_point()));
                 consumed_pointer = ui.input(|i| {
                     let zoomed = i.zoom_delta() != 1.0;
                     pointer.frame(selection, surface.filter(|_| !zoomed),
@@ -1224,8 +1534,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
                 ] {
                     if outside.is_positive() { p.rect_filled(outside, egui::CornerRadius::ZERO, shade); }
                 }
-                p.rect_stroke(inside, egui::CornerRadius::ZERO,
-                    egui::Stroke::new(2.0 * scale, SpPalette::HIGH_EMPHASIS), egui::StrokeKind::Inside);
+                let guide = min_visible_rect(canvas, editor_bounds, MIN_GUIDE_PX);
+                let frame = min_visible_rect(inside, guide, MIN_SELECTION_FRAME_PX);
+                let stroke_w = (2.0 * scale).min(frame.width().min(frame.height()) * 0.4).max(1.0);
+                p.rect_stroke(frame, egui::CornerRadius::ZERO,
+                    egui::Stroke::new(stroke_w, SpPalette::HIGH_EMPHASIS), egui::StrokeKind::Inside);
+                let handle_outline = egui::Stroke::new(1.0, Color32::from_black_alpha(200));
+                for handle in Handle::ALL {
+                    let rect = handle.visual_rect(frame, scale);
+                    p.rect_filled(rect, egui::CornerRadius::same(1), SpPalette::HIGH_EMPHASIS);
+                    p.rect_stroke(rect, egui::CornerRadius::same(1), handle_outline, egui::StrokeKind::Outside);
+                }
             }
         }
         Stage::Review { review, image } => {
@@ -1284,6 +1603,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         Stage::Review { .. } => Some(t!("Save cropped copy")),
         _ => None,
     };
+    if let Some(rect) = reset_rect {
+        let hit = sp_button(ui, &mut bp.focus, modal.action("reset"), rect, g.clip, None,
+            t!("Reset"), SpButtonKind::Neutral, None, scale);
+        if let Stage::Edit { selection, pointer, .. } = &mut modal.stage
+            && full_editor && !consumed_pointer && !pointer.blocked()
+            && media_d01_affirmative(ui, ready && input_pass, rect, g.clip, hit.activated, bp.focus.moved)
+        {
+            selection.reset();
+            modal.edge_keys.retire();
+            consumed_pointer = true;
+            ui.ctx().request_repaint();
+        }
+    }
     let mut adjust = false;
     if let Some(rect) = adjust_rect {
         let hit = sp_button(ui,&mut bp.focus,modal.action("adjust"),rect,g.clip,None,
@@ -1490,6 +1822,54 @@ mod review_tests {
                 assert!(!g.cancel.intersects(g.yes));
                 assert!(!img.intersects(g.cancel) && !img.intersects(g.yes));
                 if edit { assert!(g.controls.is_positive() && g.controls.bottom() < g.cancel.top()); }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_crop_hit_targets_meet_44pt_without_overlap_across_scales_and_small_viewports() {
+        assert_ne!(button_id(7, 2, "reset"), button_id(7, 2, "cancel"));
+        assert_ne!(button_id(7, 2, "reset"), button_id(7, 2, "positive"));
+        assert_ne!(button_id(7, 2, "reset"), button_id(7, 4, "adjust"));
+        let scales = [1.0_f32, 1.25, 1.42, 1.50, 450.0 / 470.0, (640.0_f32 / 765.0).min(400.0 / 470.0)];
+        for scale in scales {
+            let card = Rect::from_center_size(pos2(800.0, 540.0), vec2(745.0, 450.0) * scale);
+            let mut g_edit = geometry(card, card, scale, true);
+            let reset = g_edit.edit_reset(scale);
+            let footer_edit = [g_edit.cancel, reset, g_edit.yes];
+            for (idx, rect) in footer_edit.iter().enumerate() {
+                assert!(g_edit.clip.contains_rect(*rect));
+                assert!(rect.width() >= paint::MIN_HIT_TARGET_PX && rect.height() >= paint::MIN_HIT_TARGET_PX);
+                assert!(!rect.intersects(g_edit.image) && !rect.intersects(g_edit.controls));
+                assert!(!footer_edit[..idx].iter().any(|other| rect.intersects(*other)));
+            }
+            let nudges: Vec<_> = [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom]
+                .into_iter().flat_map(|edge| [g_edit.nudge_button(scale, edge, 0), g_edit.nudge_button(scale, edge, 1)])
+                .collect();
+            for (idx, rect) in nudges.iter().enumerate() {
+                assert!(g_edit.clip.contains_rect(*rect));
+                assert!(rect.width() >= paint::MIN_HIT_TARGET_PX && rect.height() >= paint::MIN_HIT_TARGET_PX);
+                assert!(!rect.intersects(g_edit.image));
+                assert!(!footer_edit.iter().any(|f| rect.intersects(*f)));
+                assert!(!nudges[..idx].iter().any(|other| rect.intersects(*other)));
+            }
+
+            let mut g_review = geometry(card, card, scale, false);
+            let adjust = g_review.review_adjust(scale);
+            let footer_review = [g_review.cancel, adjust, g_review.yes];
+            for (idx, rect) in footer_review.iter().enumerate() {
+                assert!(g_review.clip.contains_rect(*rect));
+                assert!(rect.width() >= paint::MIN_HIT_TARGET_PX && rect.height() >= paint::MIN_HIT_TARGET_PX);
+                assert!(!rect.intersects(g_review.image));
+                assert!(!footer_review[..idx].iter().any(|other| rect.intersects(*other)));
+            }
+
+            for size in [(1, 8192), (8192, 1), (2, 4096), (3840, 2160), (1, 1080)] {
+                let img = fit_pixels(g_edit.image, size).unwrap();
+                assert!(g_edit.clip.contains_rect(img));
+                let visual = image_visual_rect(img, g_edit.clip);
+                assert!(g_edit.clip.contains_rect(visual));
+                assert!(visual.width() >= MIN_IMAGE_VISUAL_PX && visual.height() >= MIN_IMAGE_VISUAL_PX);
             }
         }
     }
