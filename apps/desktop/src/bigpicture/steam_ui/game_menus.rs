@@ -18507,7 +18507,7 @@ mod tests {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let scale = 1.5;
             let form = general_fold::Fold { left: 38.0, top: 0.0, width: 138.0 * scale, s: scale };
             let base = form.rect(general_fold::Band::Quota);
@@ -18526,6 +18526,12 @@ mod tests {
             }
             assert!(hit.width() >= 44.0 && hit.height() >= 44.0);
         });
+        assert!(!out.textures_delta.set.is_empty(), "first headless pass owns the font atlas upload");
+        assert!(out.textures_delta.free.is_empty());
+        out.textures_delta.clear();
+        let mut next = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
+        assert!(next.textures_delta.is_empty(), "steady follow-up pass carries no leftover texture deltas");
+        next.textures_delta.clear();
     }
 
     #[test]
@@ -19015,6 +19021,7 @@ mod tests {
         assert!(!property_language_single_choice("legacy", Some(&one)), "an existing override can still clear");
         assert!(!property_language_single_choice("", Some(&two)));
         assert!(!property_language_single_choice("", None), "no current catalog is not a single language");
+        let mut first_frame = true;
         for size in [1.0_f32, 1.25, 1.5] {
             for width in [275.0_f32, 1000.0] {
                 let pad = (12.0 * size).min(width * 0.08_f32);
@@ -19024,7 +19031,7 @@ mod tests {
                     ("Simplified Chinese", Some("Only one supported language is available."), PropertyLanguageAccess::ReadOnly),
                 ] {
                     let mut focus = Focus::default();
-                    let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         focus.begin(ui, None, false);
                         let h = property_language_entry_height(ui.painter(), width, size, value, detail);
                         let row = Rect::from_min_size(pos2(20.0, 40.0), vec2(width, h));
@@ -19032,12 +19039,21 @@ mod tests {
                             ui, &mut focus, row_id, row, screen, value, detail, size, access, true));
                         assert_eq!(focus.exists(row_id), access == PropertyLanguageAccess::Select);
                     });
+                    if first_frame {
+                        assert!(!out.textures_delta.set.is_empty(), "first headless pass owns the font atlas upload");
+                        assert!(out.textures_delta.free.is_empty());
+                        first_frame = false;
+                    }
+                    out.textures_delta.clear();
                     assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(well)
                         if (well.fill == Color32::from_rgb(0x44, 0x46, 0x4d) || well.fill == SpPalette::FOCUS_BG)
                             && (well.rect.width() - expected).abs() < 0.01)));
                 }
             }
         }
+        let mut next = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
+        assert!(next.textures_delta.is_empty(), "steady follow-up pass carries no leftover texture deltas");
+        next.textures_delta.clear();
     }
 
     #[test]

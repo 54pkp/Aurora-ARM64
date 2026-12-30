@@ -517,7 +517,8 @@ mod tests {
             egui::ColorImage::filled([12, 18], Color32::from_rgb(80, 120, 160)),
             egui::TextureOptions::LINEAR,
         );
-        let stale = match live.id() {
+        let live_id = live.id();
+        let stale = match live_id {
             TextureId::Managed(id) => TextureId::Managed(id.wrapping_add(9999)),
             TextureId::User(id) => TextureId::Managed(id.wrapping_add(9999)),
         };
@@ -525,22 +526,30 @@ mod tests {
             let p = ui.painter();
             assert!(!paint_portrait(p, card, SizedTexture::new(stale, vec2(300.0, 450.0)), 1.42, false));
             assert!(!paint_portrait(p, card, SizedTexture::new(stale, vec2(300.0, 450.0)), 1.42, true));
-            assert!(!paint_portrait(p, card, SizedTexture::new(live.id(), vec2(300.0, 450.0)), 1.42, false));
+            assert!(!paint_portrait(p, card, SizedTexture::new(live_id, vec2(300.0, 450.0)), 1.42, false));
             assert!(!paint_portrait(p, card, SizedTexture::new(TextureId::User(99), vec2(0.0, 450.0)), 1.0, false));
             assert!(!paint_portrait(p, card, SizedTexture::new(TextureId::User(99), vec2(f32::NAN, 450.0)), 1.0, true));
-            assert!(paint_portrait(p, card, SizedTexture::new(live.id(), vec2(12.0, 18.0)), 1.42, true));
+            assert!(paint_portrait(p, card, SizedTexture::new(live_id, vec2(12.0, 18.0)), 1.42, true));
         });
+        assert!(out.textures_delta.set.contains_key(&live_id), "first frame uploads the managed portrait texture");
+        assert!(out.textures_delta.free.is_empty());
         out.textures_delta.clear();
         let meshes: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
             Shape::Mesh(m) => Some(m.texture_id),
             _ => None,
         }).collect();
-        assert_eq!(meshes, vec![live.id()]);
+        assert_eq!(meshes, vec![live_id]);
         drop(live);
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
+        let mut evict = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
+        assert!(evict.textures_delta.set.is_empty());
+        assert!(evict.textures_delta.free.contains(&live_id), "dropping the handle queues its free delta on the next frame");
+        evict.textures_delta.clear();
         let mut after_evict = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             assert!(!paint_portrait(ui.painter(), card, SizedTexture::new(stale, vec2(12.0, 18.0)), 1.0, false));
+            assert!(!paint_portrait(ui.painter(), card, SizedTexture::new(live_id, vec2(12.0, 18.0)), 1.0, false));
+            assert!(!paint_portrait(ui.painter(), card, SizedTexture::new(live_id, vec2(12.0, 18.0)), 1.42, true));
         });
+        assert!(after_evict.textures_delta.is_empty(), "post-eviction frame carries no leftover texture deltas");
         after_evict.textures_delta.clear();
         assert!(!after_evict.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(_))));
     }
