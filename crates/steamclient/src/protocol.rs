@@ -531,7 +531,15 @@ pub enum Reply {
     UgcUpdated { eresult: i32, id: u64, needs_agreement: bool },
     Inventory { eresult: i32, items: Vec<InvItem>, ticket: Vec<u8> },
     /// Item definitions: (id, properties).
-    ItemDefs { defs: Vec<(i32, Vec<(String, String)>)> },
+    ItemDefs {
+        defs: Vec<(i32, Vec<(String, String)>)>,
+        /// Absent on older peers, whose IPC request is already bound to the game.
+        #[serde(default)]
+        app_id: Option<u32>,
+        /// True when only the previous per-app archive was available. Still retryable.
+        #[serde(default)]
+        stale: bool,
+    },
     PromoItems { eresult: i32, defs: Vec<i32> },
     Servers { servers: Vec<GameServer> },
     FavoriteServers { servers: Vec<FavoriteServer> },

@@ -11,7 +11,7 @@
 
 use crate::ifaces::{This, put, text};
 use crate::protocol::{InvItem, InventoryOp, PropValue, Reply, Request};
-use crate::state::{Bytes, lock, now};
+use crate::state::{Bytes, Global, lock, now};
 use crate::vt::Fp;
 use std::collections::HashMap;
 use std::ffi::c_char;
@@ -84,8 +84,7 @@ struct Res {
 struct Inv {
     next: i32,
     results: HashMap<i32, Res>,
-    defs: Option<Vec<(i32, Vec<(String, String)>)>>,
-    loading_defs: bool,
+    definitions: HashMap<u32, DefinitionPreview>,
     promo: Vec<i32>,
     updates: HashMap<u64, ((u32, u64), Vec<(u64, String, Option<PropValue>)>)>,
 }
@@ -347,31 +346,67 @@ extern "C" fn drop(_t: This, out: *mut i32, def: i32) -> bool {
 
 // ------------------------------------------------------------ definitions
 
-fn load_defs_once(retry_if_empty: bool) {
-    {
-        let mut i = inv();
-        if i.loading_defs {
-            return;
-        }
-        if let Some(existing) = &i.defs
-            && (!retry_if_empty || !existing.is_empty())
-        {
-            return;
-        }
-        i.loading_defs = true;
+type DefinitionRows = Vec<(i32, Vec<(String, String)>)>;
+
+#[derive(Default)]
+struct DefinitionPreview {
+    rows: Option<DefinitionRows>,
+    attempted: bool,
+    loading: bool,
+    retry: bool,
+}
+
+impl DefinitionPreview {
+    fn begin(&mut self, explicit: bool) -> bool {
+        if self.loading || (self.attempted && !(explicit && self.retry)) { return false; }
+        self.attempted = true;
+        self.loading = true;
+        true
     }
-    std::thread::spawn(|| {
-        let defs = match crate::ipc::request(Request::ItemDefs) {
-            Some(Reply::ItemDefs { defs }) => defs,
-            _ => Vec::new(),
-        };
-        crate::log!("inventory: {} item definition(s)", defs.len());
-        {
-            let mut i = inv();
-            i.defs = Some(defs);
-            i.loading_defs = false;
+}
+
+impl Inv {
+    fn finish_definitions(&mut self, g: &mut Global, app: u32, reply: Option<Reply>) {
+        let Some(preview) = self.definitions.get_mut(&app) else { return };
+        if !preview.loading { return; }
+        preview.loading = false;
+        if g.app_id() != app {
+            // Do not announce a retired request in another game. A passive read
+            // when this app returns may load again, with the old rows still visible.
+            preview.attempted = false;
+            return;
         }
-        lock().post(DEFINITION_UPDATE, vec![0]);
+        match reply {
+            Some(Reply::ItemDefs { defs, app_id, stale }) if app_id.is_none_or(|id| id == app) => {
+                preview.retry = stale || defs.is_empty();
+                if !stale || preview.rows.is_none() {
+                    preview.rows = Some(defs);
+                }
+            }
+            _ => preview.retry = true,
+        }
+        // Exactly one completion notification for the active attempt, after
+        // publication. A transport failure is not a successful empty snapshot.
+        g.post(DEFINITION_UPDATE, vec![0]);
+    }
+
+    fn active_definitions(&self) -> Option<&DefinitionRows> {
+        self.definitions.get(&lock().app_id())?.rows.as_ref()
+    }
+}
+
+fn load_defs_once(explicit: bool) {
+    let app = {
+        let mut i = inv();
+        let app = lock().app_id();
+        if app == 0 || !i.definitions.entry(app).or_default().begin(explicit) { return; }
+        app
+    };
+    std::thread::spawn(move || {
+        let reply = if lock().app_id() == app { crate::ipc::request(Request::ItemDefs) } else { None };
+        let mut i = inv();
+        let mut g = lock();
+        i.finish_definitions(&mut g, app, reply);
     });
 }
 
@@ -383,7 +418,7 @@ extern "C" fn load_defs(_t: This) -> bool {
 extern "C" fn def_ids(_t: This, out: *mut i32, size: *mut u32) -> bool {
     load_defs_once(false);
     let i = inv();
-    let Some(defs) = i.defs.as_ref() else { return false };
+    let Some(defs) = i.active_definitions() else { return false };
     if size.is_null() {
         return false;
     }
@@ -403,8 +438,8 @@ extern "C" fn def_property(_t: This, def: i32, name: *const c_char, buf: *mut c_
     load_defs_once(false);
     let Some(value) = ({
         let i = inv();
-        let Some(props) = i.defs.as_ref().and_then(|d| d.iter().find(|(id, _)| *id == def)).map(|(_, p)| p.clone()) else { return false };
-        property(&props, name)
+        let Some(props) = i.active_definitions().and_then(|d| d.iter().find(|(id, _)| *id == def)).map(|(_, p)| p) else { return false };
+        property(props, name)
     }) else {
         return false;
     };
@@ -516,6 +551,103 @@ extern "C" fn submit_update(_t: This, h: u64, out: *mut i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn itemdef_archive_failures_keep_prior_known_properties() {
+        use std::ptr::{null_mut, null};
+        let _guard = crate::state::TEST_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (app, other) = (149_480, 149_481);
+        let session = |app_id| crate::protocol::Session { app_id, ..Default::default() };
+        let old_session = lock().session.replace(session(app));
+        let old_a = inv().definitions.remove(&app);
+        let old_b = inv().definitions.remove(&other);
+        // Keep test callbacks off the shared queue. Use the same publish method
+        // as the worker and the actual registered Steam API readers below.
+        let mut g = Global::default();
+        g.session = Some(session(app));
+        let begin = |app, explicit| inv().definitions.entry(app).or_default().begin(explicit);
+        let finish = |g: &mut Global, app, reply: Reply| {
+            let wire = serde_json::to_vec(&reply).unwrap();
+            inv().finish_definitions(g, app, Some(serde_json::from_slice(&wire).unwrap()));
+        };
+        let rows = || vec![(20, vec![("itemdefid".into(), "20".into()), ("name".into(), "披风".into()), ("tags".into(), "rare".into())])];
+        let good = |id, stale, defs| Reply::ItemDefs { app_id: Some(id), stale, defs };
+        let get_ids: extern "C" fn(This, *mut i32, *mut u32) -> bool =
+            unsafe { std::mem::transmute(imp("GetItemDefinitionIDs").unwrap()) };
+        let get_property: extern "C" fn(This, i32, *const c_char, *mut c_char, *mut u32) -> bool =
+            unsafe { std::mem::transmute(imp("GetItemDefinitionProperty").unwrap()) };
+        let assert_preview = || {
+            let mut n = 0;
+            assert!(get_ids(null_mut(), null_mut(), &mut n));
+            assert_eq!(n, 1);
+            let mut id = -1;
+            assert!(get_ids(null_mut(), &mut id, &mut n));
+            assert_eq!(id, 20);
+            let mut size = 0;
+            assert!(get_property(null_mut(), id, c"name".as_ptr(), null_mut(), &mut size));
+            assert_eq!(size as usize, "披风".len() + 1);
+            let mut buf = vec![0 as c_char; size as usize];
+            assert!(get_property(null_mut(), id, c"name".as_ptr(), buf.as_mut_ptr(), &mut size));
+            assert_eq!(unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap(), "披风");
+            let mut keys = [0 as c_char; 24];
+            let mut cap = keys.len() as u32;
+            assert!(get_property(null_mut(), id, null(), keys.as_mut_ptr(), &mut cap));
+            assert_eq!(unsafe { std::ffi::CStr::from_ptr(keys.as_ptr()) }.to_bytes(), b"itemdefid,name,tags");
+        };
+
+        // A changed digest with a corrupt 200 supplies the prior disk preview.
+        assert!(begin(app, false));
+        finish(&mut g, app, good(app, true, rows()));
+        assert_preview();
+        assert!(!begin(app, false));
+        for reply in [
+            Reply::Err { message: "bad archive".into() },
+            good(other, false, vec![]),
+            good(app, true, vec![]),
+        ] {
+            assert!(begin(app, true));
+            assert!(!begin(app, true));
+            finish(&mut g, app, reply);
+            assert_preview();
+        }
+        assert_eq!(g.queue.len(), 4);
+        assert!(g.queue.iter().all(|(id, payload)| *id == DEFINITION_UPDATE && payload == &[0]));
+        // A late A reply cannot be read or announced as B.
+        assert!(begin(app, true));
+        g.session = Some(session(other));
+        lock().session = Some(session(other));
+        finish(&mut g, app, good(app, false, vec![]));
+        assert_eq!(g.queue.len(), 4);
+        assert!(begin(other, false));
+        finish(&mut g, other, Reply::Err { message: "no definitions for B".into() });
+        let mut n = 99;
+        assert!(!get_ids(null_mut(), null_mut(), &mut n));
+        assert!(!get_property(null_mut(), 20, c"tags".as_ptr(), null_mut(), &mut n));
+        // A fresh, legitimate empty archive under the same new digest *does*
+        // clear A. Passive reads don't refetch; explicit empty retries still work.
+        g.session = Some(session(app));
+        lock().session = Some(session(app));
+        assert!(begin(app, true));
+        assert_preview();
+        finish(&mut g, app, good(app, false, vec![]));
+        assert!(get_ids(null_mut(), null_mut(), &mut n));
+        assert_eq!(n, 0);
+        assert!(!get_property(null_mut(), 20, c"name".as_ptr(), null_mut(), &mut n));
+        assert!(!begin(app, false));
+        assert!(begin(app, true));
+        // Legacy ItemDefs replies decode as fresh for the captured app.
+        let legacy: Reply = serde_json::from_str(r#"{"t":"ItemDefs","defs":[[20,[["itemdefid","20"],["name","披风"],["tags","rare"]]]]}"#).unwrap();
+        finish(&mut g, app, legacy);
+        assert!(!begin(app, true));
+        assert_preview();
+        let mut i = inv();
+        i.definitions.remove(&app);
+        i.definitions.remove(&other);
+        if let Some(old) = old_a { i.definitions.insert(app, old); }
+        if let Some(old) = old_b { i.definitions.insert(other, old); }
+        lock().session = old_session;
+    }
 
     #[test]
     fn pending_result_completes_once_within_its_original_scope() {
