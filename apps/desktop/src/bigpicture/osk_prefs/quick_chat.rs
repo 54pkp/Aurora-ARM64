@@ -289,6 +289,18 @@ pub(crate) fn refresh_parked_after_cover(owner:u64,before:&QuickSet)->bool {
     }
 }
 
+// Count only calls that reach the synthetic denied writer, not paint frames,
+// UI Save gestures, CAS rejections, or anything from another test thread.
+#[cfg(test)]
+std::thread_local! {
+    static DENIED_SAVE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::bigpicture) fn denied_save_attempts() -> usize {
+    DENIED_SAVE_ATTEMPTS.with(|attempts| attempts.get())
+}
+
 /// Explicit commit only. Compare both the active snapshot's private
 /// revision/owner/epoch and the independently locked on-disk record before
 /// replacement. Failure never populates a speculative new cache value.
@@ -296,6 +308,7 @@ pub(crate) fn save(owner: u64, before: &QuickSet, after: &QuickSet) -> io::Resul
     #[cfg(test)]
     {
         let _ = (owner, before, after);
+        DENIED_SAVE_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
         Err(denied(io::ErrorKind::PermissionDenied))
     }
     #[cfg(not(test))]

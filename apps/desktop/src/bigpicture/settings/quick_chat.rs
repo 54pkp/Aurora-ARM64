@@ -1167,7 +1167,26 @@ mod tests {
     use crate::test_textures::FrameTextures;
     use super::*;
 
-    fn w53_private_native_quick_chat(park_preview:bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuickChatCase { Native, Preview, HotSwitch, ScopeChange }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuickChatStep { Open, Paint, Back, ForceCancel, PreviewOpen, PreviewPaint, PreviewBack, Owner, Epoch, Visit }
+
+    fn quick_chat_login(owner: u64, epoch: u64) -> client::State {
+        let mut state = client::State::default();
+        for event in [
+            client::Event::ConnectingScoped { attempt: 9 },
+            client::Event::LoggedIn { steam_id: owner, account: "synthetic-quick-chat".into() },
+            client::Event::LaunchEpoch { owner, epoch },
+            client::Event::Link(client::Link::Online),
+        ] { state.apply(&event); }
+        state
+    }
+
+    fn w53_private_native_quick_chat(case: QuickChatCase) {
+        use QuickChatStep as Step;
+        use crate::bigpicture::osk_prefs::OskInputLanguage::{EnUsQwerty, ZhCnPinyin};
         use crate::bigpicture::steam_skin_switch;
         use egui::{Event,ImeEvent,Key,Modifiers};
         // Reuse the same isolated demo profile scheme as the original
@@ -1186,28 +1205,27 @@ mod tests {
         let _profile=client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("isolated profile");
         store::disable_for_preview().unwrap();
         let cc=eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app=crate::app::SteamApp::new(&cc,None);app.demo=false;app.state=client::State::default();
-        for event in [
-            client::Event::ConnectingScoped { attempt:9 },
-            client::Event::LoggedIn { steam_id:17, account:"synthetic-quick-chat".into() },
-            client::Event::LaunchEpoch {owner:17,epoch:3},
-            client::Event::Link(client::Link::Online),
-        ] {app.state.apply(&event);}
+        let mut app=crate::app::SteamApp::new(&cc,None);app.demo=false;
         let screen=Rect::from_min_size(pos2(0.,0.),vec2(1280.,720.));
         let enter=||Event::Key{key:Key::Enter,physical_key:Some(Key::Enter),pressed:true,repeat:false,modifiers:Modifiers::NONE};
         let preedit=|s:&str|Event::Ime(ImeEvent::Preedit{text:s.into(),active_range_chars:None});
         for scale in [1.0,1.5] {
+            app.state = quick_chat_login(17, 3);
             let ctx=egui::Context::default();
             let mut textures=FrameTextures::default();
             let mut bp=BigPicture::default();bp.active=true;
             steam_skin_switch::publish_active_skin(&ctx,steam_skin_switch::ActiveSkin::SteamGameMode);
             bp.sync_skin_with_ctx(&ctx);bp.open_settings_at(KEYBOARD,1.0);
             bp.settings.osk_prefs_loaded=true;
+            if case == QuickChatCase::HotSwitch {
+                bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, ZhCnPinyin];
+                bp.settings.osk_prefs.current_layout = Some(ZhCnPinyin);
+            }
             let scope=Scope{owner:17,epoch:3,visit:bp.page_focus_epoch,viewport:egui::ViewportId::ROOT};
             let before=prefs::synthetic_snapshot(scope.owner,41,"");
             let phrase="粵語e\u{301}👩‍💻".repeat(10);
             let mut now=1.0;
-            let mut render=|bp:&mut BigPicture,events:Vec<Event>,stage:u8,mut nav:osk::OskInput| {
+            let mut render=|bp:&mut BigPicture,events:Vec<Event>,step:Step,mut nav:osk::OskInput| {
                 now+=0.24;
                 let mut actions=Vec::new();
                 let mut raw=egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(now),events,..Default::default()};
@@ -1216,13 +1234,26 @@ mod tests {
                 let mut output=ctx.run_ui(raw,|ui|{
                     if !std::mem::take(&mut first){return;}
                     let ctx=ui.ctx();
+                    let prior = read(ctx).map(|view| view.scope);
+                    match step {
+                        Step::Owner => app.state = quick_chat_login(29, 3),
+                        Step::Epoch => {
+                            let owner = app.state.steam_id;
+                            app.state.apply(&client::Event::LaunchEpoch { owner, epoch: 4 });
+                        }
+                        Step::Visit => {
+                            bp.open(Page::Tab(Tab::Library), now);
+                            bp.open_settings_at(KEYBOARD, now);
+                        }
+                        _ => {}
+                    }
                     super::super::notifications::publish_osk_prefs(ctx,&bp.settings.osk_prefs);
                     prepare_state(bp,&app.state,app.demo,app.exiting,ctx);
                     let mut f=Frame{app:&mut app,actions:&mut actions,t: ::ui::Theme::default(),
                         s:scale,view:screen,pad:24.0,now,x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.0};
-                    if stage>=3 && stage<=5 {
-                        if stage==3 {assert!(super::super::keyboard_preview::open(bp,&f,ctx));}
-                        if stage==5 {assert!(super::super::keyboard_preview::reserve_back(bp));}
+                    if matches!(step, Step::PreviewOpen | Step::PreviewPaint | Step::PreviewBack) {
+                        if step==Step::PreviewOpen {assert!(super::super::keyboard_preview::open(bp,&f,ctx));}
+                        if step==Step::PreviewBack {assert!(super::super::keyboard_preview::reserve_back(bp));}
                         // Run actual root admission under the actual cover,
                         // followed by its real preview A/paint/B consumption.
                         prepare(bp,&f,ctx);
@@ -1233,46 +1264,138 @@ mod tests {
                     }
                     // Test writer intentionally denies all actual IO. Supply
                     // the fixture readback to the normal Visit projection.
-                    write(ctx,refresh_visit(scope,Pass::read(ctx),Some(before.clone()),read(ctx)));
-                    if stage==0 || stage==6 {
+                    let live = super::scope(bp, &f, ctx).expect("live synthetic Settings owner");
+                    if matches!(step, Step::Owner | Step::Epoch | Step::Visit) {
+                        assert!(prior.is_some_and(|old| old != live));
+                        let retired = read(ctx).expect("root admitted the new scope");
+                        assert!(retired.scope == live && retired.draft.is_none() && retired.parked.is_none(),
+                            "root must retire the old editor before any test readback");
+                    }
+                    let snapshot = if live.owner == scope.owner { before.clone() }
+                        else { prefs::synthetic_snapshot(live.owner, 41, "") };
+                    write(ctx,refresh_visit(live,Pass::read(ctx),Some(snapshot),read(ctx)));
+                    if step==Step::Open {
                         open(bp,&mut f,ctx,7,false);
                         let k=read(ctx).unwrap().draft.unwrap().keyboard;
                         k.lock().unwrap().nav_sounds=false;
                     }
-                    if stage==1 || stage==2 {assert!(consume_back(bp,ctx));return;}
+                    if step==Step::Back {assert!(consume_back(bp,ctx));return;}
+                    if step==Step::ForceCancel {assert!(cancel_editor(bp,ctx));return;}
                     for press in crate::bigpicture::input::keyboard(ctx,true){nav.handle_press(press,true);}
                     draw_editor(bp,ui,&mut f,nav,false,false);
+                    // Access the public field while its host pass is current.
+                    assert_eq!(field_value(bp,ctx,KEYS[7]).as_deref(),Some(""),
+                        "the field shows the supplied readback, never the unsaved draft");
                 });
                 let offered=output.platform_output.ime.is_some();
                 textures.finish(&mut output);
                 (offered,actions)
             };
             let idle=osk::OskInput::default();
-            render(&mut bp,vec![],0,idle);
+            render(&mut bp,vec![],Step::Open,idle);
             let mut offered=false;
-            for _ in 0..4 {offered|=render(&mut bp,vec![],7,idle).0;}
+            for _ in 0..4 {offered|=render(&mut bp,vec![],Step::Paint,idle).0;}
             assert!(offered,"real visible field must offer native caret geometry");
-            render(&mut bp,vec![preedit("ni")],7,idle);
+            let attempts = prefs::denied_save_attempts();
+            if case == QuickChatCase::HotSwitch {
+                // A real local Pinyin spelling must not be reinterpreted as literal text
+                // when the live Settings layout switches before the next physical edit.
+                // Ordinary platform Text is already literal. Compose with the real
+                // focused N / I keycaps and distinct controller A edges instead.
+                let keyboard = read(&ctx).unwrap().draft.unwrap().keyboard;
+                let press = osk::OskInput { confirm: true, ..Default::default() };
+                keyboard.lock().unwrap().focus.current = Some(Id::unique(("bp-osk-k", 3usize, 6usize)));
+                render(&mut bp, vec![], Step::Paint, press);
+                render(&mut bp, vec![], Step::Paint, idle);
+                keyboard.lock().unwrap().focus.current = Some(Id::unique(("bp-osk-k", 1usize, 8usize)));
+                render(&mut bp, vec![], Step::Paint, press);
+                let local = read(&ctx).unwrap().draft.unwrap();
+                assert_eq!(local.keyboard.lock().unwrap().demo_composition().map(|(text, _)| text), Some("ni"));
+                assert!(local.text.is_empty());
+                assert!(bp.settings.osk_prefs.select_layout(EnUsQwerty));
+                render(&mut bp, vec![], Step::Paint, idle);
+                assert!(!read(&ctx).unwrap().draft.unwrap().keyboard.lock().unwrap().composing());
+                render(&mut bp, vec![Event::Text("a".into())], Step::Paint, idle);
+                render(&mut bp, vec![preedit("discard")], Step::Paint, idle);
+                let old = read(&ctx).unwrap().draft.unwrap();
+                assert_eq!(old.text, "a");
+                assert!(old.native_ime.composing());
+                render(&mut bp, vec![], Step::ForceCancel, idle);
+                let closed = read(&ctx).unwrap();
+                assert!(closed.draft.is_none() && closed.parked.is_none());
+                assert_eq!(bp.focus.current, Some(field_id(7)));
+                render(&mut bp, vec![], Step::Open, idle);
+                assert!(render(&mut bp, vec![], Step::Paint, idle).0);
+                let (_, a) = render(&mut bp, vec![Event::Ime(ImeEvent::Commit("late".into())),
+                    Event::Text("late".into()), enter()], Step::Paint,
+                    osk::OskInput { rt: true, ..Default::default() });
+                assert!(a.is_empty() && read(&ctx).unwrap().draft.unwrap().text.is_empty());
+                let up = Event::Key { key: Key::Enter, physical_key: Some(Key::Enter),
+                    pressed: false, repeat: false, modifiers: Modifiers::NONE };
+                render(&mut bp, vec![up.clone(), preedit("nouveau")], Step::Paint, idle);
+                let value = "e\u{301}\u{65e5}\u{672c}\u{8a9e}";
+                let (_, a) = render(&mut bp, vec![Event::Text(value.into()),
+                    Event::Ime(ImeEvent::Commit(value.into())), enter()], Step::Paint, idle);
+                assert!(a.is_empty());
+                let kept = read(&ctx).unwrap().draft.unwrap();
+                assert_eq!(kept.text, value);
+                assert!(!kept.native_ime.composing());
+                assert_eq!(prefs::denied_save_attempts(), attempts, "no write on IME or stale terminal");
+                render(&mut bp, vec![up], Step::Paint, idle);
+                let (_, a) = render(&mut bp, vec![enter()], Step::Paint, idle);
+                assert!(a.iter().any(|act| matches!(act, Action::Toast(message)
+                    if message.as_str() == t!("Quick chat option was not saved. Try again."))));
+                assert_eq!(prefs::denied_save_attempts(), attempts + 1, "one explicit writer attempt");
+                let v = read(&ctx).unwrap();
+                assert_eq!(v.current.as_ref().unwrap().slots[7], "");
+                assert_eq!(v.draft.unwrap().text, value);
+                render(&mut bp, vec![], Step::Paint, idle);
+                assert_eq!(prefs::denied_save_attempts(), attempts + 1, "no retry on paint");
+                retire(&ctx);
+                continue;
+            }
+            if case == QuickChatCase::ScopeChange {
+                for transition in [Step::Owner, Step::Epoch, Step::Visit] {
+                    render(&mut bp, vec![preedit("first")], Step::Paint, idle);
+                    render(&mut bp, vec![Event::Ime(ImeEvent::Commit("private".into()))], Step::Paint, idle);
+                    render(&mut bp, vec![preedit("unfinished")], Step::Paint, idle);
+                    let old = read(&ctx).unwrap().draft.unwrap();
+                    assert_eq!(old.text, "private");
+                    assert!(old.native_ime.composing());
+                    render(&mut bp, vec![], transition, idle);
+                    render(&mut bp, vec![], Step::Open, idle);
+                    assert!(render(&mut bp, vec![], Step::Paint, idle).0);
+                    let (_, a) = render(&mut bp, vec![Event::Ime(ImeEvent::Commit("old".into())),
+                        Event::Text("old".into())], Step::Paint, osk::OskInput { rt: true, ..Default::default() });
+                    let new = read(&ctx).unwrap();
+                    let clean = new.draft.unwrap();
+                    assert!(a.is_empty() && clean.text.is_empty() && clean.pending_save.is_none());
+                    assert!(new.parked.is_none() && !clean.native_ime.composing());
+                    assert_eq!(prefs::denied_save_attempts(), attempts);
+                }
+                retire(&ctx);
+                continue;
+            }
+            render(&mut bp,vec![preedit("ni")],Step::Paint,idle);
             assert!(read(&ctx).unwrap().draft.unwrap().native_ime.composing());
-            let (_,actions)=render(&mut bp,vec![Event::Ime(ImeEvent::Commit(phrase.clone())),Event::Text(phrase.clone()),enter()],7,
+            let (_,actions)=render(&mut bp,vec![Event::Ime(ImeEvent::Commit(phrase.clone())),Event::Text(phrase.clone()),enter()],Step::Paint,
                 osk::OskInput{rt:true,..Default::default()});
             let draft=read(&ctx).unwrap().draft.unwrap();
             assert_eq!(draft.text,phrase,"commit without Text path and adjacent echo applied exactly once");
             assert!(draft.pending_save.is_none() && actions.is_empty(),"no implicit Save or feedback");
-            assert_eq!(field_value(&bp,&ctx,KEYS[7]).as_deref(),Some(""));
-            render(&mut bp,vec![preedit("old")],7,idle);
-            render(&mut bp,vec![],1,idle);
+            render(&mut bp,vec![preedit("old")],Step::Paint,idle);
+            render(&mut bp,vec![],Step::Back,idle);
             assert!(!read(&ctx).unwrap().draft.unwrap().native_ime.composing());
-            render(&mut bp,vec![Event::Ime(ImeEvent::Commit("retired".into())),Event::Text("retired".into())],7,idle);
+            render(&mut bp,vec![Event::Ime(ImeEvent::Commit("retired".into())),Event::Text("retired".into())],Step::Paint,idle);
             assert_eq!(read(&ctx).unwrap().draft.unwrap().text,phrase);
-            if park_preview {
-                render(&mut bp,vec![],2,idle);
+            if case == QuickChatCase::Preview {
+                render(&mut bp,vec![],Step::Back,idle);
                 assert!(read(&ctx).is_some_and(|v|v.draft.is_none()&&v.parked.is_some()));
-                render(&mut bp,vec![],3,idle);
-                render(&mut bp,vec![],4,idle);
-                render(&mut bp,vec![],5,idle);
+                render(&mut bp,vec![],Step::PreviewOpen,idle);
+                render(&mut bp,vec![],Step::PreviewPaint,idle);
+                render(&mut bp,vec![],Step::PreviewBack,idle);
                 assert!(!bp.settings.keyboard_preview.is_open());
-                render(&mut bp,vec![],6,idle);
+                render(&mut bp,vec![],Step::Open,idle);
                 let v=read(&ctx).unwrap();let d=v.draft.unwrap();
                 assert_eq!((d.slot,d.text.as_str()),(7,phrase.as_str()));
                 assert!(!d.native_ime.composing()&&d.pending_save.is_none());
@@ -1291,8 +1414,8 @@ mod tests {
                 assert!(refresh_visit(scope,pass,Some(next),Some(suspended)).parked.is_none());
             } else {
                 // Whole invalid native commit preserves the exact local draft.
-                render(&mut bp,vec![preedit("new")],7,idle);
-                render(&mut bp,vec![Event::Ime(ImeEvent::Commit("bad\nline".into())),enter()],7,
+                render(&mut bp,vec![preedit("new")],Step::Paint,idle);
+                render(&mut bp,vec![Event::Ime(ImeEvent::Commit("bad\nline".into())),enter()],Step::Paint,
                     osk::OskInput{rt:true,..Default::default()});
                 assert_eq!(read(&ctx).unwrap().draft.unwrap().text,phrase);
             }
@@ -1303,12 +1426,22 @@ mod tests {
 
     #[test]
     fn w53_quick_chat_parked_text_survives_only_same_theme_preview_visit() {
-        w53_private_native_quick_chat(true);
+        w53_private_native_quick_chat(QuickChatCase::Preview);
     }
 
     #[test]
     fn w53_quick_chat_accepts_current_native_ime_commit_without_save() {
-        w53_private_native_quick_chat(false);
+        w53_private_native_quick_chat(QuickChatCase::Native);
+    }
+
+    #[test]
+    fn m30f_quick_chat_hot_layout_forced_cancel_reopen_and_single_denied_save() {
+        w53_private_native_quick_chat(QuickChatCase::HotSwitch);
+    }
+
+    #[test]
+    fn m30f_quick_chat_owner_epoch_and_visit_drop_old_ime_before_reentry() {
+        w53_private_native_quick_chat(QuickChatCase::ScopeChange);
     }
 
     #[test]
