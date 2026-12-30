@@ -21,6 +21,7 @@ pub(crate) enum Transport {
     Next,
     Previous,
     Stop,
+    Seek(u64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,6 +45,72 @@ pub(crate) struct Snapshot {
     pub can_next: bool,
     pub can_previous: bool,
     pub generation: u64,
+}
+
+// The QAM Snapshot remains a stable transport/identity witness. Position
+// readback is a separate, short-lived observation; it cannot change QAM equality.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ClockStamp {mono:Instant,boot:Option<Duration>}
+impl From<Instant> for ClockStamp {
+    fn from(mono:Instant)->Self{Self{mono,boot:None}}
+}
+impl ClockStamp {
+    fn now()->Self{
+        #[cfg(target_os="linux")]
+        let boot={
+            let mut raw=libc::timespec{tv_sec:0,tv_nsec:0};
+            (unsafe{libc::clock_gettime(libc::CLOCK_BOOTTIME,&mut raw)}==0
+                && raw.tv_sec>=0 && (0..1_000_000_000).contains(&raw.tv_nsec))
+                .then(||Duration::new(raw.tv_sec as u64,raw.tv_nsec as u32))
+        };
+        #[cfg(not(target_os="linux"))]
+        let boot=None;
+        Self{mono:Instant::now(),boot}
+    }
+    fn fresh_since(self,old:Self)->bool{
+        self.mono.checked_duration_since(old.mono).is_some_and(|age|age<=FRESH)
+            && match (self.boot,old.boot){
+                (Some(now),Some(old))=>now.checked_sub(old).is_some_and(|age|age<=FRESH),
+                (None,None)=>true,_=>false,
+            }
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ClockValues {position_ms:Option<u64>,duration_ms:Option<u64>,seekable:bool}
+impl ClockValues {
+    fn new(position_ms:Option<u64>,duration_ms:Option<u64>,seekable:bool)->Self{
+        let duration_ms=duration_ms.filter(|&ms|ms>0);
+        let position_ms=position_ms.filter(|&ms|duration_ms.is_none_or(|duration|ms<=duration));
+        Self{position_ms,duration_ms,seekable:seekable&&position_ms.is_some()&&duration_ms.is_some()}
+    }
+    fn admits(self,target:u64)->bool{
+        self.seekable&&self.duration_ms.is_some_and(|duration|target<duration)
+    }
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct TrackClockView {
+    pub generation:u64,
+    pub position_ms:Option<u64>,
+    pub duration_ms:Option<u64>,
+    pub seekable:bool,
+    root:PathBuf,
+    relative:PathBuf,
+    seen:ClockStamp,
+}
+impl TrackClockView {
+    pub(crate) fn matches_track(&self,root:&Path,path:&Path)->bool{
+        self.root.as_path()==root&&path.strip_prefix(root).ok()==Some(self.relative.as_path())
+    }
+    fn values(&self)->ClockValues {
+        ClockValues::new(self.position_ms,self.duration_ms,self.seekable)
+    }
+    pub(crate) fn seek_target(&self,forward:bool)->Option<u64>{
+        let position=self.position_ms?;
+        let end=self.duration_ms?.checked_sub(1)?;
+        let target=if forward{position.saturating_add(10_000).min(end)}else{position.saturating_sub(10_000)};
+        ((if forward{target>position}else{target<position})&&self.values().admits(target)).then_some(target)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -110,6 +177,9 @@ struct Active {
     grant_seen_at: Instant,
     token: u64,
     view: Option<(Snapshot, Instant)>,
+    clock: Option<TrackClockView>,
+    latest_generation:Option<u64>,
+    latest_seen:Option<Instant>,
     pending: Option<PendingTransport>,
     // A manual skip rejected before any player replacement. Only a new
     // positive readback from that same generation can release its wait.
@@ -125,6 +195,7 @@ impl Active {
             grant_seen_at: Instant::now(),
             token,
             view: None,
+            clock:None,latest_generation:None,latest_seen:None,
             pending: None,
             #[cfg(any(target_os = "linux", test))]
             rejected_skip: None,
@@ -150,6 +221,7 @@ impl Active {
             return false;
         }
         self.view = None;
+        self.clock=None;
         true
     }
 
@@ -162,7 +234,7 @@ impl Active {
         now: Instant,
     ) -> bool {
         // A retiring player must never clear a replacement session.
-        if self.token != token {
+        if self.token != token || self.latest_generation.is_some_and(|g|g!=generation) {
             return false;
         }
         let fresh = |when| now.checked_duration_since(when).is_some_and(|age| age <= FRESH);
@@ -181,20 +253,29 @@ impl Active {
             // Close admission for the ended track under the same lock, before
             // advance rechecks the grant. No new command can enter the gap.
             self.view = None;
+            self.clock=None;
         }
         defer
     }
 
     // The internal view is the worker's admission proof. Do not publish it
     // while a different track/player or pause state is awaiting readback.
-    fn published_view(&mut self, now: Instant) -> Option<&Snapshot> {
+    fn published_view(&mut self,now:Instant)->Option<&Snapshot>{
+        self.published_view_at(ClockStamp::from(now))
+    }
+    fn published_view_at(&mut self, stamp:ClockStamp) -> Option<&Snapshot> {
+        let now=stamp.mono;
         let (view, seen) = self.view.as_ref()?;
-        if now.checked_duration_since(*seen)? > FRESH {
+        // The legacy monotonic Instant excludes suspend on Linux. Do not
+        // expose a pre-wake transport witness before the worker reads anew.
+        if self.clock.as_ref().is_some_and(|clock|!stamp.fresh_since(clock.seen))
+            || now.checked_duration_since(*seen)? > FRESH {
             return None;
         }
         if let Some(pending) = self.pending {
             if !pending.is_confirmed(view, *seen)
                 && !pending.has_post_deadline_toggle_readback(view, *seen)
+                && !self.clock.as_ref().is_some_and(|clock|pending.has_seek_readback(clock))
             {
                 return None;
             }
@@ -203,8 +284,27 @@ impl Active {
         Some(view)
     }
 
+    fn clock_view(&mut self,now:ClockStamp)->Option<&TrackClockView>{
+        let generation=self.published_view_at(now)?.generation;
+        self.clock.as_ref().filter(|clock|clock.generation==generation&&now.fresh_since(clock.seen))
+    }
+    fn admits_seek(&self,generation:u64,action:Transport,now:ClockStamp)->bool{
+        match action{
+            Transport::Seek(target)=>self.clock.as_ref().is_some_and(|clock|
+                clock.generation==generation&&now.fresh_since(clock.seen)&&clock.values().admits(target)),
+            _=>true,
+        }
+    }
+
     #[cfg(any(target_os = "linux", test))]
-    fn begin_pending(&mut self, generation: u64, action: Transport, now: Instant) -> bool {
+    fn begin_pending(&mut self,generation:u64,action:Transport,now:Instant)->bool{
+        self.begin_pending_at(generation,action,ClockStamp::from(now))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn begin_pending_at(&mut self, generation: u64, action: Transport, stamp:ClockStamp) -> bool {
+        let now=stamp.mono;
+        let seek_ok=self.admits_seek(generation,action,stamp);
         let Some(pending) = self.pending.as_mut().filter(|p| {
             p.generation == generation && p.action == action && p.started_at.is_none()
         }) else {
@@ -212,7 +312,7 @@ impl Active {
         };
         // A refreshed view does not renew the lifetime of a queued press.
         let fresh = |when| now.checked_duration_since(when).is_some_and(|age| age <= FRESH);
-        if !fresh(pending.queued_at)
+        if !seek_ok || !fresh(pending.queued_at)
             || !self.view.as_ref().is_some_and(|(v, seen)| {
                 fresh(*seen) && admitted(v, generation, action)
             })
@@ -247,13 +347,17 @@ impl Active {
             return false;
         }
         self.view = None;
+        self.clock=None;
         self.rejected_skip = Some((ticket, now));
         true
     }
 
     #[cfg(any(target_os = "linux", test))]
     fn worker_readback(&mut self, token: u64, grant: &Grant, view: Option<Snapshot>, seen: Instant) -> bool {
-        if self.token != token || &self.grant != grant {
+        if self.token != token || &self.grant != grant
+            || self.latest_seen.is_some_and(|old|seen<old)
+            || view.as_ref().is_some_and(|v|v.app_id!=grant.app_id||v.generation==0
+                ||self.latest_generation.is_some_and(|old|v.generation<old)) {
             return false;
         }
         if let Some((ticket, rejected_at)) = self.rejected_skip {
@@ -268,16 +372,34 @@ impl Active {
                 && v.generation == ticket.generation && seen > rejected_at)
             {
                 self.view = None;
+                self.clock=None;
                 return true;
             }
             self.rejected_skip = None;
             self.pending = None;
         }
+        if let Some(view)=view.as_ref(){self.latest_generation=Some(view.generation);}
+        self.latest_seen=Some(seen);
+        self.clock=None;
         self.view = view.map(|view| (view, seen));
         if self.pending.is_some_and(|pending| {
             self.view.as_ref().is_some_and(|(view, at)| pending.is_confirmed(view, *at))
         }) {
             self.pending = None;
+        }
+        true
+    }
+    #[cfg(any(target_os="linux",test))]
+    fn worker_clock_readback(&mut self,token:u64,grant:&Grant,generation:u64,view:Option<Snapshot>,
+        relative:&Path,values:Option<ClockValues>,seen:ClockStamp)->bool{
+        if self.latest_generation.is_some_and(|old|generation<old)
+            ||view.as_ref().is_some_and(|v|v.generation!=generation){return false;}
+        if !self.worker_readback(token,grant,view,seen.mono){return false;}
+        if self.rejected_skip.is_none(){self.latest_generation=Some(generation);}
+        if self.view.as_ref().is_some_and(|(v,at)|v.generation==generation&&*at==seen.mono)
+            && let Some(values)=values{
+            self.clock=Some(TrackClockView{generation,root:grant.root.clone(),relative:relative.into(),
+                position_ms:values.position_ms,duration_ms:values.duration_ms,seekable:values.seekable,seen});
         }
         true
     }
@@ -301,10 +423,16 @@ impl PendingTransport {
                 Transport::Pause => view.generation == self.generation && view.paused,
                 Transport::Resume => view.generation == self.generation && !view.paused,
                 Transport::Next | Transport::Previous => view.generation > self.generation,
-                Transport::Stop => false,
+                Transport::Stop|Transport::Seek(_) => false,
             }
     }
 
+    fn has_seek_readback(self,clock:&TrackClockView)->bool{
+        let Transport::Seek(target)=self.action else{return false;};
+        self.generation==clock.generation&&self.started_at.is_some_and(|started|
+            clock.seen.mono.checked_duration_since(started).is_some_and(|age|
+                !age.is_zero()&& (clock.position_ms.is_some_and(|position|position.abs_diff(target)<=1_000)||age>=FRESH)))
+    }
     fn has_post_deadline_toggle_readback(self, view: &Snapshot, seen: Instant) -> bool {
         // The serial worker has returned from Pause/Resume before polling this
         // same track. After the deadline, release the wait using its actual
@@ -401,7 +529,14 @@ pub(crate) fn snapshot(app: &SteamApp) -> Option<Snapshot> {
     let s = SERVICE.get()?.as_ref()?;
     let mut v = s.state.lock().ok()?;
     retain_grant(&mut v, |old| grant(app, old.app_id, &old.root));
-    v.as_mut()?.published_view(Instant::now()).cloned()
+    v.as_mut()?.published_view_at(ClockStamp::now()).cloned()
+}
+
+pub(crate) fn track_clock(app:&SteamApp)->Option<TrackClockView>{
+    let s=SERVICE.get()?.as_ref()?;
+    let mut active=s.state.lock().ok()?;
+    retain_grant(&mut active,|old|grant(app,old.app_id,&old.root));
+    active.as_mut()?.clock_view(ClockStamp::now()).cloned()
 }
 
 pub(crate) fn transport(app: &SteamApp, generation: u64, action: Transport) -> bool {
@@ -413,8 +548,10 @@ pub(crate) fn transport(app: &SteamApp, generation: u64, action: Transport) -> b
     };
     retain_grant(&mut v, |old| grant(app, old.app_id, &old.root));
     let Some(a) = v.as_mut() else { return false };
-    let now = Instant::now();
-    if !a.published_view(now).is_some_and(|read| admitted(read, generation, action)) {
+    let stamp=ClockStamp::now();
+    let now=stamp.mono;
+    if !a.published_view_at(stamp).is_some_and(|read| admitted(read, generation, action))
+        || !a.admits_seek(generation,action,stamp) {
         return false;
     }
     if action == Transport::Stop {
@@ -437,7 +574,7 @@ fn admitted(v: &Snapshot, g: u64, a: Transport) -> bool {
             Transport::Resume => v.paused,
             Transport::Previous => v.can_previous,
             Transport::Next => v.can_next,
-            Transport::Stop => true,
+            Transport::Stop|Transport::Seek(_) => true,
         }
 }
 pub(crate) fn play(
@@ -503,6 +640,63 @@ fn request_play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_soundtrack_clock_pause_sleep_seek_skip_and_duration_refresh_are_exact(){
+        let grant=Grant{owner:1,epoch:2,catalog_turn:3,app_id:4,root:"synthetic".into(),installed:(1,None,None)};
+        let mut active=Active::new(grant.clone(),5);
+        let start=active.grant_seen_at;
+        let clock=|ms,boot|ClockStamp{mono:start+Duration::from_millis(ms),boot:Some(Duration::from_millis(boot))};
+        let view=|generation,paused|Snapshot{app_id:4,title:"Same".into(),paused,can_next:true,can_previous:true,generation};
+        let path_a=Path::new("Disc1/Same.flac");
+        let path_b=Path::new("Disc2/Same.flac");
+        let observed=ClockValues::new(Some(20_000),Some(60_000),true);
+        assert!(active.worker_clock_readback(5,&grant,6,Some(view(6,false)),path_a,Some(observed),clock(0,1000)));
+        let playing=active.clock_view(clock(100,1100)).unwrap();
+        assert_eq!(playing.position_ms,Some(20_000),"no wall clock guesses");
+        assert!(playing.matches_track(&grant.root,&grant.root.join(path_a)));
+        assert!(!playing.matches_track(&grant.root,&grant.root.join(path_b)));
+        assert!(active.clock_view(clock(100,120_000)).is_none(),"sleep elapsed in boottime");
+        assert!(active.published_view_at(clock(100,120_000)).is_none(),"old QAM transport proof also stale");
+        assert!(active.worker_clock_readback(5,&grant,6,Some(view(6,true)),path_a,Some(observed),clock(110,120_010)));
+        let paused=active.clock_view(clock(200,120_100)).unwrap();
+        assert_eq!(paused.position_ms,Some(20_000));
+        assert_eq!(paused.seek_target(false),Some(10_000));
+        active.pending=Some(PendingTransport{generation:6,action:Transport::Resume,
+            queued_at:start+Duration::from_millis(200),started_at:None});
+        assert!(active.begin_pending_at(6,Transport::Resume,clock(200,120_100)));
+        assert!(active.clock_view(clock(201,120_101)).is_none());
+        assert!(active.worker_clock_readback(5,&grant,6,Some(view(6,false)),path_a,
+            Some(observed),clock(202,120_102)));
+        assert_eq!(active.clock_view(clock(202,120_102)).unwrap().position_ms,Some(20_000));
+        assert!(active.pending.is_none());
+        assert!(active.worker_clock_readback(5,&grant,6,Some(view(6,true)),path_a,
+            Some(observed),clock(203,120_103)));
+        assert!(active.admits_seek(6,Transport::Seek(10_000),clock(204,120_104)));
+        active.pending=Some(PendingTransport{generation:6,action:Transport::Seek(10_000),
+            queued_at:start+Duration::from_millis(204),started_at:None});
+        assert!(active.begin_pending_at(6,Transport::Seek(10_000),clock(204,120_104)));
+        assert!(active.clock_view(clock(205,120_105)).is_none());
+        assert!(active.worker_clock_readback(5,&grant,6,Some(view(6,true)),path_a,
+            Some(ClockValues::new(Some(10_000),Some(62_000),true)),clock(220,120_120)));
+        assert_eq!(active.clock_view(clock(220,120_120)).unwrap().duration_ms,Some(62_000));
+        assert!(active.pending.is_none());
+        assert!(active.worker_clock_readback(5,&grant,7,Some(view(7,false)),path_b,
+            Some(ClockValues::new(Some(0),None,false)),clock(230,120_130)));
+        assert!(!active.worker_clock_readback(5,&grant,6,Some(view(6,false)),path_a,Some(observed),clock(240,120_140)));
+        let next=active.clock_view(clock(240,120_140)).unwrap();
+        assert!(next.matches_track(&grant.root,&grant.root.join(path_b)));
+        assert_eq!(next.position_ms,Some(0));
+        assert!(next.seek_target(true).is_none());
+        assert!(!active.admits_seek(6,Transport::Seek(1000),clock(240,120_140)));
+        assert!(!active.defer_album_end_for_skip(5,&grant,6,clock(240,120_140).mono));
+        assert_eq!(active.clock_view(clock(240,120_140)).unwrap().generation,7);
+        assert!(active.worker_clock_readback(5,&grant,8,Some(view(8,false)),path_a,
+            Some(ClockValues::new(Some(4000),Some(3000),true)),clock(250,120_150)));
+        let invalid=active.clock_view(clock(250,120_150)).unwrap();
+        assert_eq!(invalid.position_ms,None);
+        assert!(!invalid.seekable);
+    }
 
     #[test]
     fn w52_eof_progresses_only_explicit_albums_without_wrap() {
