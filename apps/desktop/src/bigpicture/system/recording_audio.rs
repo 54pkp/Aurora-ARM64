@@ -8,6 +8,45 @@ use std::sync::{
 };
 use std::time::Instant;
 
+/// One original recording's raw read/explicit-stop fence. Tail state can
+/// never authorize a read or renew a lease. Only already buffered bytes
+/// may be drained, until the *original* deadline, with the existing route,
+/// owner, source and wake checks. Holding the lock spans one nonblocking
+/// read/write only, not a process probe or join.
+#[derive(Debug,Default)]
+pub(crate) struct ManualPcmFence {
+    phase: std::sync::atomic::AtomicU8, // 0 live, 1 bounded tail, 2 retired
+    deadline: Mutex<Option<Instant>>,
+}
+impl ManualPcmFence {
+    pub(crate) fn live(&self)->bool {self.phase.load(Ordering::Acquire)==0}
+    pub(crate) fn begin_tail(&self, now:Instant, deadline:Instant)->bool {
+        let Ok(mut slot)=self.deadline.lock()else{return false;};
+        if !self.live() || now>=deadline {return false;}
+        *slot=Some(deadline);self.phase.store(1,Ordering::Release);true
+    }
+    pub(crate) fn tail_current(&self)->bool {
+        self.phase.load(Ordering::Acquire)==1 && self.deadline.lock().is_ok_and(|slot|
+            slot.is_some_and(|until|Instant::now()<until)) && self.phase.load(Ordering::Acquire)==1
+    }
+    pub(crate) fn retire(&self) {
+        let _slot=self.deadline.lock().unwrap_or_else(|e|e.into_inner());
+        self.phase.store(2,Ordering::Release);
+    }
+    fn read_live<T>(&self, action:impl FnOnce()->io::Result<T>)->io::Result<T>{
+        let _slot=self.deadline.lock().map_err(|_|io::ErrorKind::Interrupted)?;
+        if !self.live(){return Err(io::ErrorKind::Interrupted.into());}
+        action()
+    }
+    pub(super) fn write_tail<T>(&self, action:impl FnOnce()->io::Result<T>)->io::Result<T>{
+        let slot=self.deadline.lock().map_err(|_|io::ErrorKind::Interrupted)?;
+        if self.phase.load(Ordering::Acquire)!=1 || !slot.is_some_and(|until|Instant::now()<until){
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        action()
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
 use std::sync::atomic::AtomicU64;
 
@@ -196,7 +235,14 @@ mod delivery {
         verify_owner: impl FnOnce() -> io::Result<()>,
         clock: impl FnOnce() -> io::Result<u64>,
     ) -> io::Result<u64> {
-        if !grant.current(grant.epoch) || grant.source_fence.observed_reason().is_some() {
+        verify_with(grant, || grant.current(grant.epoch), verify_owner, clock)
+    }
+
+    fn verify_with(
+        grant:&Admission, current:impl Fn()->bool,
+        verify_owner:impl FnOnce()->io::Result<()>, clock:impl FnOnce()->io::Result<u64>,
+    )->io::Result<u64>{
+        if !current() || grant.source_fence.observed_reason().is_some() {
             return Err(grant.error());
         }
         verify_owner()?;
@@ -219,7 +265,7 @@ mod delivery {
         }
         // Invalidation may race a read or the clock. Do not let that
         // packet out even if the preceding process/graph check succeeded.
-        if !grant.current(grant.epoch) || grant.route_evidence.is_retired() {
+        if !current() || grant.route_evidence.is_retired() {
             return Err(grant.error());
         }
         // A detected break can latch Lost before the monitor finishes
@@ -268,12 +314,13 @@ mod delivery {
         // An ordinary stop may commit only already-buffered complete frames
         // from an unbroken, unrevoked, freshly evidenced active generation.
         // Route loss, mute, pause, or revocation scrubs buffered bytes instead.
-        let now = match verify(grant, verify_owner, clock) {
+        let current=||grant.current(grant.epoch)||grant.stop_tail_current();
+        let now = match verify_with(grant, current, verify_owner, clock) {
             Ok(now) => now,
             Err(error) => {
                 sample_clock.retire();
                 let _ = take_or_clear(false);
-                if grant.current(grant.epoch) {
+                if current() {
                     grant.source_fence.retire(true);
                 } else {
                     grant.source_fence.retire(false);
@@ -283,7 +330,7 @@ mod delivery {
             }
         };
         let result = grant.source_fence.finish_ordinary_stop(clock_generation, || {
-            if !grant.current(grant.epoch) || grant.route_evidence.is_retired() {
+            if !current() || grant.route_evidence.is_retired() {
                 sample_clock.retire();
                 let _ = take_or_clear(false);
                 grant.route_evidence.retire();
@@ -873,6 +920,7 @@ struct Admission {
     epoch: u64,
     owner: GamePlaybackOwner,
     still_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    manual_pcm:Option<Arc<ManualPcmFence>>,
     used: AtomicBool,
     stopped: AtomicBool,
     source_fence: PcmSourceFence,
@@ -889,6 +937,13 @@ struct Admission {
 
 impl Admission {
     fn current(&self, epoch: u64) -> bool {
+        self.manual_pcm.as_ref().is_none_or(|gate|gate.live()) && self.authority_current(epoch)
+    }
+    fn stop_tail_current(&self)->bool{
+        self.manual_pcm.as_ref().is_some_and(|gate|gate.tail_current())
+            && self.authority_current(self.epoch)
+    }
+    fn authority_current(&self, epoch: u64)->bool{
         #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
         if self.wake_fence.epoch != crate::odin_resume::recovery::global_wake_epoch() {
             return false;
@@ -903,6 +958,7 @@ impl Admission {
         // Retire before closing the private receiver. Its expected shutdown
         // must not be confused with a previously observed generation loss.
         self.source_fence.retire(false);
+        if let Some(gate)=&self.manual_pcm{gate.retire();}
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
         self.route_evidence.retire();
         self.stopped.store(true, Ordering::Release);
@@ -944,7 +1000,15 @@ impl RecordingAudioReceipt {
         explicitly_allowed: bool,
         still_current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> io::Result<Self> {
-        if !explicitly_allowed || epoch == 0 || !still_current() {
+        Self::confirm_with_manual_fence(scope,epoch,owner,explicitly_allowed,still_current,None)
+    }
+
+    pub(crate) fn confirm_with_manual_fence<S:RecordingAudioScope+?Sized>(
+        scope:&S,epoch:u64,owner:GamePlaybackOwner,explicitly_allowed:bool,
+        still_current:Arc<dyn Fn()->bool+Send+Sync>,manual_pcm:Option<Arc<ManualPcmFence>>,
+    )->io::Result<Self>{
+        if !explicitly_allowed || epoch==0 || !still_current()
+            || manual_pcm.as_ref().is_some_and(|gate|!gate.live()) {
             return Err(denied("game audio needs a current, explicit confirmation"));
         }
         Ok(Self(Arc::new(Admission {
@@ -952,6 +1016,7 @@ impl RecordingAudioReceipt {
             epoch,
             owner,
             still_current,
+            manual_pcm,
             used: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             source_fence: PcmSourceFence::default(),
@@ -1334,6 +1399,7 @@ impl GameAudio {
 
     pub(crate) fn is_current(&self, epoch: u64) -> bool {
         if !self.grant.current(epoch) {
+            if epoch==self.grant.epoch && self.grant.stop_tail_current(){return false;}
             self.grant.stop("game audio scope, capture epoch or wake generation changed");
             return false;
         }
@@ -1354,6 +1420,9 @@ impl GameAudio {
         {
             match self.backend.next(&self.grant, deadline) {
                 Ok(packet) => Ok(packet),
+                Err(error) if matches!(error.kind(),io::ErrorKind::PermissionDenied|io::ErrorKind::Interrupted)
+                    && self.grant.stop_tail_current()
+                    && self.grant.source_fence.active_stamp().is_ok_and(|stamp|stamp.is_some())=>Ok(None),
                 Err(error) if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)
                     && linux::pause_current(&self.grant).is_ok()=>Ok(None),
                 Err(error) => {
@@ -1376,9 +1445,16 @@ impl GameAudio {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn stop_tail_current(&self)->bool {self.grant.stop_tail_current()}
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn finish_stop_tail(&mut self) -> io::Result<Option<TimestampedPcm>> {
         #[cfg(target_endian = "little")]
         {
+            if !self.grant.stop_tail_current(){return Err(self.grant.error());}
+            // The monitor may still be unwinding a pre-fence probe. Do not
+            // let it refresh proof or race a completed buffered-tail claim.
+            self.backend.join_monitor();
             match self.backend.finish_stop_tail(&self.grant) {
                 Ok(packet) => Ok(packet),
                 Err(error) => {
@@ -1985,7 +2061,7 @@ mod linux {
         // Drain the original private pipe to empty only after all the same
         // identities are freshly re-proved active. Count already buffered
         // partial bytes in the alignment witness; never re-label those bytes.
-        fn drain_setup(&mut self,until:Instant)->io::Result<()> {
+        fn drain_setup(&mut self,until:Instant,gate:Option<&ManualPcmFence>)->io::Result<()> {
             let mut discarded=self.paused_partial+self.chunks.0.len();
             self.paused_partial=0;
             let frame_bytes=self.chunks.1.frame_bytes();
@@ -1994,7 +2070,10 @@ mod linux {
             let mut discard=[0u8;CHUNK_BYTES];
             loop {
                 if Instant::now()>=until{return Err(io::ErrorKind::TimedOut.into());}
-                match pipe.read(&mut discard) {
+                if gate.is_some_and(|gate|!gate.live()){return Err(io::ErrorKind::Interrupted.into());}
+                let mut read=||pipe.read(&mut discard);
+                let result=if let Some(gate)=gate{gate.read_live(read)}else{read()};
+                match result {
                     Ok(0)=>return Err(denied("receiver exited during setup")),
                     Ok(n)=>{
                         discard[..n].fill(0);
@@ -2067,11 +2146,14 @@ mod linux {
     }
 
     fn verify_owner(grant: &Admission) -> io::Result<()> {
-        if !grant.current(grant.epoch) {
+        verify_owner_if(grant,||grant.current(grant.epoch))
+    }
+    fn verify_owner_if(grant:&Admission,current:impl Fn()->bool)->io::Result<()>{
+        if !current() {
             return Err(grant.error());
         }
         grant.owner.verify_live().inspect_err(|_| grant.source_fence.retire(true))?;
-        if !grant.current(grant.epoch) {
+        if !current() {
             return Err(grant.error());
         }
         Ok(())
@@ -2342,7 +2424,7 @@ mod linux {
         // both required, without recreating the stream or accepting a sink.
         if !grant.source_fence.can_resume(now){return Err(invalid("game audio pause could not be verified"));}
         grant.pcm.lock().map_err(|_|denied("receiver buffer unavailable"))?
-            .drain_setup(Instant::now()+Duration::from_millis(100))?;
+            .drain_setup(Instant::now()+Duration::from_millis(100),grant.manual_pcm.as_deref())?;
         let anchor=current_mono_ns(grant)?;
         authorized(grant)?;
         evidence::publish(grant,observed.proof,||current_mono_ns(grant))?;
@@ -2350,7 +2432,10 @@ mod linux {
     }
 
     fn verify_receiver_owner(grant: &Admission) -> io::Result<()> {
-        verify_owner(grant)?;
+        verify_receiver_owner_if(grant,||grant.current(grant.epoch))
+    }
+    fn verify_receiver_owner_if(grant:&Admission,current:impl Fn()->bool)->io::Result<()>{
+        verify_owner_if(grant,current)?;
         let mut slot = grant
             .child
             .lock()
@@ -2465,7 +2550,7 @@ mod linux {
                     .pcm
                     .lock()
                     .map_err(|_| denied("receiver buffer unavailable"))?;
-                pcm.drain_setup(Instant::now()+Duration::from_millis(100))?;
+                pcm.drain_setup(Instant::now()+Duration::from_millis(100),grant.manual_pcm.as_deref())?;
             }
             // Anchor immediately after the verified setup drain. A delayed
             // first read must not re-label pre-encoder buffered bytes as live.
@@ -2490,7 +2575,12 @@ mod linux {
                             return;
                         }
                     }
-                    monitor_grant.stop("game audio no longer authorized");
+                    // An explicit stop owns only pre-fence buffered bytes and
+                    // old route evidence. Do not probe/publish new proof, and
+                    // do not purge them merely because live reads were fenced.
+                    if !monitor_grant.stop_tail_current() {
+                        monitor_grant.stop("game audio no longer authorized");
+                    }
                 })?;
             Ok(Self { clock, clock_generation:0, monitor: Some(monitor) })
         }
@@ -2526,7 +2616,8 @@ mod linux {
                 let step=grant.source_fence.observe_generation(Some(generation),||{
                     if grant.stopped.load(Ordering::Acquire)||grant.route_evidence.is_retired(){return Err(io::ErrorKind::Interrupted.into());}
                     match self.clock.observe_read(grant.epoch,before_read,||{
-                        grant.pcm.lock().map_err(|_|denied("receiver buffer unavailable"))?.read_step()
+                        let read=||grant.pcm.lock().map_err(|_|denied("receiver buffer unavailable"))?.read_step();
+                        if let Some(gate)=&grant.manual_pcm{gate.read_live(read)}else{read()}
                     }){
                         Err(error) if error.kind()==io::ErrorKind::TimedOut&&self.clock.retired=>Ok(PcmRead::Stalled),
                         result=>result,
@@ -2567,7 +2658,7 @@ mod linux {
                 grant,
                 self.clock_generation,
                 &mut self.clock,
-                || verify_receiver_owner(grant),
+                || verify_receiver_owner_if(grant,||grant.current(grant.epoch)||grant.stop_tail_current()),
                 || current_mono_ns(grant),
                 |admit| {
                     let mut pcm = grant
@@ -3925,6 +4016,38 @@ mod tests {
         assert!(unique_game_playback_hint(&[stream.clone(), contender], 7).is_none());
         stream.pulse_receipt.as_mut().unwrap().game = None;
         assert!(unique_game_playback_hint(&[stream], 7).is_none());
+    }
+
+    #[test]
+    fn m27u_explicit_tail_gate_preserves_only_pre_fence_buffer_and_current_route(){
+        let gate=Arc::new(ManualPcmFence::default());
+        let start=Instant::now();
+        let owner=GamePlaybackOwner::new(42,678,"/synthetic/game".to_owned()).unwrap();
+        let receipt=RecordingAudioReceipt::confirm_with_manual_fence(&Scope(1,7,8,"synthetic-output"),
+            2,owner,true,Arc::new(||true),Some(gate.clone())).unwrap();
+        let grant=&receipt.0;
+        let origin=5_000_000_000;
+        let evidence=evidence::sample_route(||Ok(origin),||Ok(()),||Ok(())).unwrap();
+        evidence::publish(grant,evidence,||Ok(origin)).unwrap();
+        let mut clock=SampleClock::after_drain(2,origin).unwrap();
+        let raw=vec![7u8;FRAME_BYTES*24];
+        let mut chunks=PcmChunks::for_layout(InputLayout::Stereo);
+        let mut input=raw.as_slice();
+        assert!(matches!(gate.read_live(||delivery::read_if_admitted(grant,||
+            clock.observe_read(2,origin+1_000_000,||chunks.read_from(&mut input)))).unwrap(),PcmRead::Partial));
+        assert!(gate.begin_tail(start,start+std::time::Duration::from_millis(500)));
+        assert!(!grant.current(2)&&grant.stop_tail_current());
+        assert!(gate.read_live::<()>(||panic!("post-fence read")).is_err());
+        assert!(!gate.begin_tail(start,start+std::time::Duration::from_secs(10)));
+        let tail=delivery::finish_stop_tail(grant,0,&mut clock,||Ok(()),||Ok(origin+2_000_000),
+            |admit|if admit{Ok(chunks.take_stop_tail())}else{chunks.clear();Ok(None)}).unwrap().unwrap();
+        assert_eq!(tail.pcm,raw);
+        assert!(chunks.0.is_empty());
+        assert!(grant.source_fence.submit_generation(0,true,||gate.write_tail(||Ok(()))).is_ok());
+        assert!(grant.source_fence.submit_generation(0,false,||Ok(())).is_err());
+        gate.retire();
+        assert!(!grant.stop_tail_current());
+        assert!(gate.write_tail::<()>(||panic!("retired tail cannot write")).is_err());
     }
 
     #[test]

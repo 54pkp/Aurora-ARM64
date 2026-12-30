@@ -1449,14 +1449,79 @@ impl ReplayAudioReadback {
     }
 }
 
+// An explicitly fenced tail can only contain complete stereo sample frames
+// already buffered by the original receiver. Clip to the final *completed*
+// video watermark, never prime, wait for further video, or move timestamps.
+fn plan_manual_pcm_tail(packet:&mut recording_audio::TimestampedPcm,epoch:u64,
+    previous:u64,previous_ms:Option<u64>,clock:&PcmVideoClock)->Result<Option<(u64,u64)>>{
+    check_pcm_packet(packet,epoch,previous)?;
+    let video=clock.completed();
+    let Some(available)=video.checked_sub(packet.pts_ns)else{packet.pcm.fill(0);return Ok(None);};
+    let frames=(u128::from(available)*48_000/1_000_000_000)
+        .min((packet.pcm.len()/4) as u128) as usize;
+    let bytes=frames*4;
+    packet.pcm[bytes..].fill(0);
+    packet.pcm.truncate(bytes);
+    if bytes==0{return Ok(None);}
+    let end=packet.end_ns().ok_or_else(||io::Error::other("invalid PCM end timestamp"))?;
+    if end>video{return Err(io::Error::other("game audio/video phase diverged"));}
+    clock.validate_pcm_episode(packet.pts_ns,end,packet.source_generation)?;
+    let PcmPlacement::Packet(ms)=clock.pcm_placement(packet.pts_ns,end,previous_ms,false)?
+        else{return Err(io::Error::other("unproven game PCM coverage"));};
+    Ok(Some((ms,end)))
+}
+
+fn flush_manual_pcm_tail(source:&mut GameAudio,pipe:&mut File,grant:&CaptureGrant,game:&GameStream,
+    epoch:u64,clock:&PcmVideoClock,wake:WakeFence,previous:u64,previous_ms:Option<u64>,
+    sent_header:bool,partial:&mut bool,proof_fault:&mut bool)->Result<()> {
+    if !grant.explicit_pcm_tail_current() || !source.stop_tail_current()
+        || game.status()!=StreamStatus::Live{return Err(cancelled());}
+    wake.ensure_current()?;
+    let Some(mut packet)=source.finish_stop_tail()?else{return Ok(());};
+    let result=(||{
+        let Some((ms,end))=plan_manual_pcm_tail(&mut packet,epoch,previous,previous_ms,clock)?
+            else{return Ok(());};
+        let prefix=packet_prefix(ms,packet.pcm.len());
+        let header=if sent_header{Vec::new()}else{packet_header(None)?};
+        let until=Instant::now()+Duration::from_nanos(FRESH_NS);
+        write_packet_chunks([header.as_slice(),prefix.as_slice(),packet.pcm.as_slice()],partial,|bytes,_|{
+            if Instant::now()>=until || !source.stop_tail_current() || game.status()!=StreamStatus::Live {
+                return Err(cancelled());
+            }
+            wake.ensure_current()?;
+            // Source fence first, then the same bounded raw-read/stop gate.
+            // Neither callback reopens a receiver or extends its deadline.
+            let attempt=source.submit_if_source_unbroken(packet.source_generation,true,||
+                grant.manual_pcm.write_tail(||write_live_pcm(packet.pts_ns,now_monotonic_ns,proof_fault,
+                    ||pipe_write_once(||pipe.write(bytes)))));
+            match attempt{
+                Ok(PipeWriteAttempt::Written(0))=>Err(io::ErrorKind::WriteZero.into()),
+                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+                    poll(pipe.as_raw_fd(),libc::POLLOUT)?;Ok(PipeWriteAttempt::Retry)
+                },
+                other=>other,
+            }
+        })?;
+        wake.ensure_current()?;
+        if game.status()!=StreamStatus::Live || !source.stop_tail_current(){return Err(cancelled());}
+        source.submit_if_source_unbroken(packet.source_generation,true,||
+            grant.manual_pcm.write_tail(||clock.note_pcm_episode(packet.pts_ns,end,packet.source_generation)))?;
+        *partial=false;
+        Ok(())
+    })();
+    packet.pcm.fill(0);
+    result
+}
+
 struct PcmFeed {
-    stop:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>>,
+    stop:Arc<AtomicBool>,tail_requested:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>>,
     playback_loss: recording_audio::PlaybackLossReadback,
 }
 impl PcmFeed {
     fn start(mut source:GameAudio,mut pipe:File,grant:CaptureGrant,game:GameStream,epoch:u64,
         clock:Arc<PcmVideoClock>,wake:WakeFence)->Result<Self>{
         let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
+        let tail_requested=Arc::new(AtomicBool::new(false));let tail=tail_requested.clone();
         let state=Arc::new(AtomicU8::new(0));let status=state.clone();
         let playback_loss=source.playback_loss_readback();
         let worker=thread::Builder::new().name("aurora-rec-game-pcm".into()).spawn(move||{
@@ -1477,7 +1542,7 @@ impl PcmFeed {
                     let Some(mut packet)=source.next_pcm(Instant::now()+TICK).inspect_err(|_| {
                         proof_fault |= expected();
                     })? else {continue;};
-                    if !current(&source){return Err(cancelled());}
+                    if !current(&source){packet.pcm.fill(0);return Err(cancelled());}
                     if source.superseded_packet(packet.source_generation){packet.pcm.fill(0);continue;}
                     pcm_proof(wake.ensure_current(),&mut proof_fault)?;
                     pcm_proof(check_pcm_packet(&packet,epoch,previous),&mut proof_fault)?;
@@ -1560,6 +1625,28 @@ impl PcmFeed {
                 }
                 Ok(())
             })();
+            // Stop the read loop immediately at the fence, then await only
+            // the owner's final completed-video signal under the original
+            // deadline. A source failure never receives this permission.
+            if !partial && !proof_fault && !source.source_lost()
+                && grant.explicit_pcm_tail_current() && source.stop_tail_current() {
+                while !flag.load(Ordering::Acquire) && grant.explicit_pcm_tail_current()
+                    && source.stop_tail_current() && game.status()==StreamStatus::Live
+                    && wake.ensure_current().is_ok(){
+                    thread::sleep(Duration::from_millis(2));
+                }
+                if flag.load(Ordering::Acquire) && tail.load(Ordering::Acquire)
+                    && grant.explicit_pcm_tail_current() && source.stop_tail_current()
+                    && game.status()==StreamStatus::Live {
+                    if flush_manual_pcm_tail(&mut source,&mut pipe,&grant,&game,epoch,&clock,wake,
+                        previous,previous_ms,sent_header,&mut partial,&mut proof_fault).is_err(){
+                        // Never turn a failed or partial tail write into a
+                        // certified close. The previously valid packet count
+                        // is retained only as private evidence.
+                        proof_fault=true;
+                    }
+                }
+            }
             if pcm_feed_failed(partial,proof_fault || source.source_lost()
                 || pcm_video_source_unbroken(game.status()).is_err(),expected()) {
                 status.store(2,Ordering::Release);
@@ -1578,12 +1665,16 @@ impl PcmFeed {
                 tracing::warn!(kind=?e.kind(),"scoped game PCM stopped");
             }
         })?;
-        Ok(Self{stop,state,worker:Some(worker),playback_loss})
+        Ok(Self{stop,tail_requested,state,worker:Some(worker),playback_loss})
     }
     fn ready(&self)->bool{self.state.load(Ordering::Acquire)==1}
     fn failed(&self)->bool{self.state.load(Ordering::Acquire)==2}
     fn failure_reason(&self)->Option<&'static str>{
         pcm_feed_failure(self.failed(), || self.playback_loss.reason())
+    }
+    fn finish_for_manual_tail(&mut self)->bool{
+        self.tail_requested.store(true,Ordering::Release);
+        self.finish()
     }
     fn finish(&mut self)->bool{
         self.stop.store(true,Ordering::Release);
@@ -1901,6 +1992,10 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             if let Some(ledger)=target.replay(){ledger.note_source_frame(captured_at,frame.pts_ns).map_err(io::Error::other)?;}
             clock.complete(frame.pts_ns);
             prior_ms=Some(ms);
+            if manual_tail && grant.explicit_pcm_tail_current() && game.status()==StreamStatus::Live
+                && ready.load(Ordering::Acquire) && wake.ensure_current().is_ok(){
+                if let Some(feed)=audio.as_mut(){let _=feed.finish_for_manual_tail();}
+            }
             frame.recycle(grant, || game.can_recycle(&stop, wake));
             last_frame=Instant::now();
             if manual_tail {break;}
@@ -1920,9 +2015,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     // Unexpected transport death while authorization is still live is not
     // ordinary Stop. Do not publish a purported successful final replay.
     // Previously authorized ordinary fence/user stop remains separate.
-    let status = game.close();
+    let observed = game.status();
     let (expected, allow_occluded_end) = close_intent();
-    let result = capture_stream_result(result, expected, allow_occluded_end, status);
+    let result = capture_stream_result(result, expected, allow_occluded_end, observed);
     let initial_wake = wake.ensure_current();
     let initial_wake_failed = initial_wake.is_err();
     let result = initial_wake.and(result);
@@ -1933,13 +2028,28 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     } else if !first_frame && !partial {
         "No first approved recording frame"
     } else { "Replay capture ended unsuccessfully" });
-    let audio_ok=audio.as_mut().is_none_or(|feed|feed.finish()&&clock.audio_tail_proven());
+    // Only a clean, explicit current manual stop can drain the donor's
+    // already buffered partial PCM before closing its real game identity.
+    // Every other exit closes first and hard-retires the tail gate.
+    let tail_allowed=!initial_fault && target.replay().is_none()
+        && grant.explicit_pcm_tail_current() && observed==StreamStatus::Live;
+    let (status,audio_ok)=if tail_allowed{
+        let audio_ok=audio.as_mut().is_none_or(|feed|feed.finish_for_manual_tail()&&clock.audio_tail_proven());
+        grant.manual_pcm.retire();
+        (game.close(),audio_ok)
+    }else{
+        grant.manual_pcm.retire();
+        let status=game.close();
+        let audio_ok=audio.as_mut().is_none_or(|feed|feed.finish()&&clock.audio_tail_proven());
+        (status,audio_ok)
+    };
+    let result=capture_stream_result(result,expected,allow_occluded_end,status);
     // A complete ordinary stop may flush its admitted packets, but no failed
     // software or Iris pipeline can certify additional closes after a fault.
     let before_flush = wake.ensure_current();
     let wake_failed = initial_wake_failed || before_flush.is_err();
     let result = before_flush.and(result);
-    let fault = initial_fault || wake_failed || !audio_ok;
+    let fault = initial_fault || wake_failed || !audio_ok || !clean_capture_stop(&result,expected);
     latch_capture_fault(ledger, ready, fault, if wake_failed {
         "Replay source crossed suspend or wake generation"
     } else if !audio_ok {
@@ -2375,6 +2485,31 @@ mod tests{
         // Future compositor PTS must also fail without touching the writer.
         assert!(with_fresh_video(pts,||Ok(pts-1),||->Result<()> {panic!("future frame")}).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn m27u_pcm_tail_keeps_only_complete_frames_at_frozen_video_watermark(){
+        let c=PcmVideoClock::default();
+        let start=5_000_000_000;
+        c.publish(start,start,||{});
+        c.complete(start+35_000_000);
+        c.note_pcm(start,start+20_000_000).unwrap();
+        let mut tail=recording_audio::TimestampedPcm{epoch:7,source_generation:0,pts_ns:start+20_000_000,
+            pcm:vec![9;960*4]};
+        let Some((ms,end))=plan_manual_pcm_tail(&mut tail,7,start,Some(0),&c).unwrap()else{panic!("complete partial tail")};
+        assert_eq!(ms,20);
+        assert_eq!(end,start+35_000_000);
+        assert_eq!(tail.pcm.len(),720*4);
+        assert_eq!(c.pcm_end.load(Ordering::Acquire),start+20_000_000); // plan alone no credit
+        c.note_pcm_episode(tail.pts_ns,end,tail.source_generation).unwrap();
+        assert!(c.audio_tail_proven());
+        let mut future=recording_audio::TimestampedPcm{epoch:7,source_generation:0,pts_ns:end+1,
+            pcm:vec![8;16]};
+        assert!(plan_manual_pcm_tail(&mut future,7,tail.pts_ns,Some(ms),&c).unwrap().is_none());
+        assert!(future.pcm.iter().all(|&sample|sample==0));
+        let mut foreign=recording_audio::TimestampedPcm{epoch:8,source_generation:0,pts_ns:end+1,
+            pcm:vec![1;16]};
+        assert!(plan_manual_pcm_tail(&mut foreign,7,tail.pts_ns,Some(ms),&c).is_err());
     }
 
     #[test]

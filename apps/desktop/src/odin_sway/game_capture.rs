@@ -265,6 +265,7 @@ pub(crate) struct RecordingAudioIntent {
     binding: CaptureBinding,
     expires: Instant,
     still_allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+    manual_pcm: Option<Arc<crate::bigpicture::system::recording_audio::ManualPcmFence>>,
 }
 
 // Shared ownership of the existing one-slot receiver lets the observer
@@ -377,11 +378,17 @@ impl Worker {
 
     pub(super) fn begin_audio_intent(&self, scope: &RecordingScope,
         still_allowed: Arc<dyn Fn() -> bool + Send + Sync>) -> io::Result<RecordingAudioIntent> {
+        self.begin_audio_intent_with_fence(scope,still_allowed,None)
+    }
+    pub(super) fn begin_audio_intent_with_fence(&self,scope:&RecordingScope,
+        still_allowed:Arc<dyn Fn()->bool+Send+Sync>,
+        manual_pcm:Option<Arc<crate::bigpicture::system::recording_audio::ManualPcmFence>>,
+    )->io::Result<RecordingAudioIntent>{
         let binding = self.binding(scope)?;
         if self.claimed.load(Ordering::Acquire) || self.audio_intended.swap(true, Ordering::AcqRel) {
             return Err(invalid());
         }
-        Ok(RecordingAudioIntent { binding, expires: Instant::now() + AUDIO_INTENT_TTL, still_allowed })
+        Ok(RecordingAudioIntent { binding, expires: Instant::now() + AUDIO_INTENT_TTL, still_allowed, manual_pcm })
     }
 
     /// Only called with the observer mutex held, shared with open and
@@ -467,7 +474,7 @@ impl GameFrames {
     /// for an offline codec probe. It grants no audio and is never reopened.
     pub(crate) fn confirm_game_audio(&mut self, intent: RecordingAudioIntent,
         first_encoded_frame: &GameFrame) -> io::Result<RecordingAudioReceipt> {
-        let RecordingAudioIntent { binding, expires, still_allowed } = intent;
+        let RecordingAudioIntent { binding, expires, still_allowed, manual_pcm } = intent;
         let epoch = self.binding.eligible.epoch;
         if std::mem::replace(&mut self.audio_consumed, true) { return Err(invalid()); }
         if Instant::now() >= expires || !self.binding.same_stream(&binding)
@@ -485,7 +492,7 @@ impl GameFrames {
             }
             latched.load(Ordering::Acquire)
         });
-        RecordingAudioReceipt::confirm(&self.binding.scope, epoch, owner, true, still_current)
+        RecordingAudioReceipt::confirm_with_manual_fence(&self.binding.scope,epoch,owner,true,still_current,manual_pcm)
     }
     pub(crate) fn next_frame(&mut self, timeout: Duration) -> io::Result<Option<GameFrame>> {
         let end = Instant::now().checked_add(timeout).ok_or_else(invalid)?;

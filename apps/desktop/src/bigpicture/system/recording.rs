@@ -338,6 +338,7 @@ struct CaptureGrant {
     // Stop may finish an already admitted private in-memory packet.
     // This never permits acquisition of another packet.
     ordinary_cover:Arc<std::sync::atomic::AtomicBool>,
+    manual_pcm:Arc<super::recording_audio::ManualPcmFence>,
     max_bytes:Arc<AtomicU64>,
     storage_ceiling:Arc<AtomicU64>,
     ring_limits:Arc<Mutex<(usize,u64)>>,
@@ -350,7 +351,7 @@ struct CaptureGrant {
     audio_intent:Option<Arc<Mutex<Option<crate::odin_sway::game_capture::RecordingAudioIntent>>>>,
 }
 impl CaptureGrant {
-    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),clock:Arc::new((seen,AtomicU64::new(CAPTURE_LEASE_MS))),ordinary_cover:Arc::new(std::sync::atomic::AtomicBool::new(false)),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),storage_ceiling:Arc::new(AtomicU64::new(u64::MAX)),ring_limits:Arc::new(Mutex::new((usize::MAX,u64::MAX))),mode:None,
+    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),clock:Arc::new((seen,AtomicU64::new(CAPTURE_LEASE_MS))),ordinary_cover:Arc::new(std::sync::atomic::AtomicBool::new(false)),manual_pcm:Arc::new(super::recording_audio::ManualPcmFence::default()),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),storage_ceiling:Arc::new(AtomicU64::new(u64::MAX)),ring_limits:Arc::new(Mutex::new((usize::MAX,u64::MAX))),mode:None,
         #[cfg(target_os = "linux")]
         replay_source: Arc::new(Mutex::new(None)),
         #[cfg(target_os = "linux")]
@@ -402,6 +403,7 @@ impl CaptureGrant {
             self.clock.1.store(expires,Ordering::Release);true
         } else {
             *last = None;
+            self.manual_pcm.retire();
             self.clock.1.store(0, Ordering::Release);
             drop(last);
             #[cfg(target_os = "linux")]
@@ -431,7 +433,8 @@ impl CaptureGrant {
         }
     }
     fn revoke(&self) {
-        if let Ok(mut s)=self.seen.lock(){*s=None;}
+        if let Ok(mut s)=self.seen.lock(){*s=None;self.manual_pcm.retire();}
+        else{self.manual_pcm.retire();}
         self.clock.1.store(0,Ordering::Release);
         #[cfg(target_os = "linux")]
         self.stop_replay_source();
@@ -445,16 +448,29 @@ impl CaptureGrant {
         // Synchronized with submit_if_current: no packet can gain admission
         // after this point. A writer with an accepted prefix owns private bytes.
         self.ordinary_cover.store(true,Ordering::Release);
+        self.manual_pcm.retire(); // ordinary cover never grants a new PCM tail
         *seen=None;self.clock.1.store(0,Ordering::Release);true
     }
     #[cfg(target_os="linux")]
     fn fence_manual_stop(&self, scope: &RecordingScope) -> bool {
-        // Only the live manual source can use the bounded private drain.
-        // Never turn a hard replay/source revocation into an ordinary drain.
-        &self.scope == scope && self.budget() > 0
-            && self.replay_source.lock().is_ok_and(|slot|slot.is_none())
-            && self.fence_ordinary_cover()
+        if &self.scope!=scope || self.budget()==0
+            || !self.replay_source.lock().is_ok_and(|slot|slot.is_none()){return false;}
+        let Ok(mut seen)=self.seen.lock()else{return false;};
+        let now=Instant::now();
+        let Some(deadline)=seen.and_then(|at|at.checked_add(Duration::from_millis(CAPTURE_LEASE_MS)))
+            .filter(|&until|now<until) else{return false;};
+        // Freeze the raw reader before revoking the live clock. A separate
+        // one-shot tail-only state never renews the original grant.
+        if !self.manual_pcm.begin_tail(now,deadline){return false;}
+        self.ordinary_cover.store(true,Ordering::Release);
+        *seen=None;self.clock.1.store(0,Ordering::Release);true
     }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    fn explicit_pcm_tail_current(&self)->bool{
+        self.audio_intent.is_some() && self.manual_pcm.tail_current()
+    }
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    fn explicit_pcm_tail_current(&self)->bool{false}
     /// Freeze the live source and its verified closes in the same critical
     /// section. Unlike manual cover, even a partially submitted frame gets no
     /// ordinary-cover exception. The retained bytes are only closed fragments.
@@ -477,6 +493,7 @@ impl CaptureGrant {
             return None;
         }
         *seen = None;
+        self.manual_pcm.retire();
         self.clock.1.store(0, Ordering::Release);
         ledger.commit_source_stop(&mut state);
         Some((now, state))
@@ -496,11 +513,13 @@ impl CaptureGrant {
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     fn with_audio_intent(&mut self)->Result<(),&'static str>{
         let clock=self.clock.clone();
+        let gate=self.manual_pcm.clone();
         let still_allowed=Arc::new(move||{
             let deadline=clock.1.load(Ordering::Acquire);
-            deadline!=0&&clock.0.elapsed().as_millis()<=u128::from(deadline)
+            (deadline!=0&&clock.0.elapsed().as_millis()<=u128::from(deadline))
+                || gate.tail_current()
         });
-        let intent=crate::odin_sway::recording_scope::begin_game_audio_intent(&self.scope,true,still_allowed)
+        let intent=crate::odin_sway::recording_scope::begin_game_audio_intent(&self.scope,true,still_allowed,self.manual_pcm.clone())
             .map_err(|_|"Game audio confirmation unavailable")?;
         self.audio_intent=Some(Arc::new(Mutex::new(Some(intent))));Ok(())
     }
@@ -1232,11 +1251,14 @@ pub(crate) struct RecordingSaveReceipt {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PublicationPermit(Arc<Mutex<bool>>,Option<Instant>,Arc<OnceLock<Instant>>,Arc<std::sync::atomic::AtomicBool>,Option<Arc<SaveJobControl>>);
+pub(crate) struct PublicationPermit(Arc<Mutex<bool>>,Option<Instant>,Arc<OnceLock<Instant>>,Arc<std::sync::atomic::AtomicBool>,Option<Arc<SaveJobControl>>,Option<Arc<super::recording_audio::ManualPcmFence>>);
 impl PublicationPermit {
     pub(crate) fn new()->Self{Self::through(None)}
     fn through(until:Option<Instant>)->Self{
-        Self(Arc::new(Mutex::new(true)),until,Arc::new(OnceLock::new()),Arc::new(std::sync::atomic::AtomicBool::new(false)),None)
+        Self(Arc::new(Mutex::new(true)),until,Arc::new(OnceLock::new()),Arc::new(std::sync::atomic::AtomicBool::new(false)),None,None)
+    }
+    fn for_manual_pcm_tail(mut self,gate:Option<Arc<super::recording_audio::ManualPcmFence>>)->Self{
+        self.5=gate;self
     }
     fn for_managed_save(mut self) -> Self {
         debug_assert!(self.4.is_none());
@@ -1262,11 +1284,14 @@ impl PublicationPermit {
     fn try_cancel_save_job(&self) -> bool {
         // This is the existing short one-shot permit mutex, never a worker I/O lock.
         let Ok(open) = self.0.try_lock() else { return false; };
-        *open && self.not_expired()
-            && self.4.as_ref().is_some_and(|job| job.has_worker() && job.request_cancel())
+        let accepted=*open && self.not_expired()
+            && self.4.as_ref().is_some_and(|job| job.has_worker() && job.request_cancel());
+        if accepted && let Some(gate)=&self.5{gate.retire();}
+        accepted
     }
     pub(crate) fn revoke(&self){
         self.3.store(true,Ordering::Release);
+        if let Some(gate)=&self.5{gate.retire();}
         if let Ok(mut valid)=self.0.lock(){*valid=false;}
     }
     pub(crate) fn valid(&self)->bool{
@@ -5502,7 +5527,10 @@ impl RecordingManager {
         let admitted_budget=self.consent.as_ref().map_or(0,CaptureGrant::budget);
         #[cfg(target_os="linux")]
         let admitted_total=self.consent.as_ref().map_or(0,CaptureGrant::storage_ceiling);
-        if let Some(g)=self.consent.take(){g.revoke();}
+        let manual_tail=if let Some(g)=self.consent.take(){
+            if allow_publish && g.explicit_pcm_tail_current(){Some(g.manual_pcm.clone())}
+            else{g.revoke();None}
+        }else{None};
         self.state = RecordingState::Saving;
 
         let output = self.active_output.take();
@@ -5528,7 +5556,7 @@ impl RecordingManager {
         let expected = output.clone();
         let receipt_path = expected.clone();
         let job_id = next_recording_save_job();
-        let permit=PublicationPermit::new();
+        let permit=PublicationPermit::new().for_manual_pcm_tail(manual_tail);
         let permit = if allow_publish && receipt_scope.is_some() { permit.for_managed_save() } else { permit };
         if !allow_publish{permit.revoke();}
         let job_control = permit.4.clone();
@@ -12212,6 +12240,30 @@ mod ui_w10_rolling_replay_tests{
             assert_eq!(load_config_from(&path), *wanted);
             assert!(!mgr.background_capture_requested() && mgr.capture_scope.is_none());
         }
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn m27u_manual_tail_fence_never_keeps_live_admission_or_survives_revocation(){
+        let scope=RecordingScope{account:1,app_id:2,session:3,output:"synthetic".into()};
+        let grant=CaptureGrant::new(scope.clone(),Instant::now());
+        let wrong=RecordingScope{session:4,..scope.clone()};
+        assert!(!grant.fence_manual_stop(&wrong));
+        assert!(grant.valid()&&grant.manual_pcm.live());
+        assert!(grant.fence_manual_stop(&scope));
+        assert!(!grant.valid()&&!grant.manual_pcm.live());
+        assert_eq!(grant.clock.1.load(Ordering::Acquire),0);
+        assert!(grant.manual_pcm.tail_current());
+        assert!(grant.submit_if_current::<()>(||panic!("new capture after fence")).is_err());
+        assert!(!grant.fence_manual_stop(&scope)); // no deadline refresh
+        let permit=PublicationPermit::new().for_manual_pcm_tail(Some(grant.manual_pcm.clone()));
+        permit.revoke();
+        assert!(!grant.manual_pcm.tail_current());
+        let cover=CaptureGrant::new(scope.clone(),Instant::now());
+        assert!(cover.fence_ordinary_cover());
+        assert!(!cover.manual_pcm.tail_current()&&!cover.manual_pcm.live());
+        let expired=CaptureGrant::new(scope.clone(),Instant::now()-Duration::from_millis(CAPTURE_LEASE_MS+1));
+        assert!(!expired.fence_manual_stop(&scope)&&!expired.manual_pcm.tail_current());
     }
 
     #[cfg(target_os="linux")]

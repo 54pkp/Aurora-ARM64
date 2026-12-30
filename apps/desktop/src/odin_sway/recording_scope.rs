@@ -339,13 +339,14 @@ pub(crate) fn begin_game_audio_intent(
     scope: &RecordingScope,
     explicitly_allowed: bool,
     still_allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+    manual_pcm:Arc<crate::bigpicture::system::recording_audio::ManualPcmFence>,
 ) -> io::Result<RecordingAudioIntent> {
     if !explicitly_allowed || !still_allowed() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "game audio requires current confirmation"));
     }
     let state = observer().lock().map_err(|_| io::Error::other("recording unavailable"))?;
     state.worker.as_ref().ok_or_else(|| io::Error::other("recording unavailable"))?
-        .begin_audio_intent(scope, still_allowed)
+        .begin_audio_intent_with_fence(scope,still_allowed,Some(manual_pcm))
 }
 
 pub(crate) fn unavailable_reason() -> &'static str {
