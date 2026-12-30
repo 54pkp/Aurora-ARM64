@@ -8,7 +8,7 @@ use crate::builtin::settings::{UpdateDefaultReview, automatic_gate_detail, autom
 
 #[path = "../download_rate.rs"]
 mod download_rate;
-use download_rate::{CAP_INPUT_MAX_BYTES, MAX_CAP_KIB, MIN_CAP_KIB, cap_input_is_bounded, cap_milli_per_kib};
+use download_rate::{CAP_INPUT_MAX_BYTES, MAX_CAP_KIB, MIN_CAP_KIB, cap_input_is_bounded, cap_milli_per_kib, rate_decimal_separator};
 pub(super) mod queue_readout;
 
 pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
@@ -451,7 +451,7 @@ fn append_missing_download_rows(out: &mut Vec<Row>, known: Option<&DownloadSetti
     out.push(toggle_enabled("dl-limit-bw", t!("Limit bandwidth"), why,
         known.is_some_and(|s| s.limit_bandwidth), false, ignored()));
     if let Some(s) = known.filter(|s| s.limit_bandwidth) {
-        out.push(unavailable_download_choice("dl-speed", t!("Speed limit"), why, shown_download_cap(s.limit_kbps, s.show_bits, scope.is_some(), i18n::language())));
+        out.push(unavailable_download_choice("dl-speed", t!("Speed limit"), why, DownloadRateUnit::for_bits(s.show_bits).display(s.limit_kbps, i18n::language())));
     }
     let schedule = if client::STANDALONE_ARM { t!("Queue automatic updates only between") }
         else { t!("Only auto-update games between") };
@@ -470,17 +470,6 @@ fn append_missing_download_rows(out: &mut Vec<Row>, known: Option<&DownloadSetti
         known.is_some_and(|s| s.show_bits), false, ignored()));
 }
 
-// The engine's historical limit_kbps field is KiB/s, not decimal KB/s
-// or kilobits/s. The bits toggle formats transfer rates, not the stored cap.
-fn download_limit_text(kib: u32, native: bool) -> String {
-    if native { format!("{kib} KiB/s") }
-    else { format!("{:.3} MB/s", (u64::from(kib) * client::download::BYTES_PER_KIB) as f64 / 1_000_000.0) }
-}
-
-fn shown_download_speed(kib: u32) -> String {
-    download_limit_text(kib, client::STANDALONE_ARM)
-}
-
 // The official settings input uses kilo units, not the queue's rounded
 // Mbps/MB/s labels. Every stored KiB/s has an exact value at three decimals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -496,16 +485,13 @@ impl DownloadRateUnit {
     fn label(self) -> &'static str {
         match self { Self::Kilobits => "Kbps", Self::Kilobytes => "KB/s" }
     }
-    fn uses_decimal_comma(lang: i18n::Lang) -> bool {
-        matches!(lang, i18n::Lang::French | i18n::Lang::Spanish | i18n::Lang::Russian)
-    }
     fn decimal(self, kib: u32, lang: i18n::Lang) -> String {
         let milli = u64::from(kib) * self.milli_per_kib();
         let whole = milli / 1_000;
         let fraction = milli % 1_000;
         if fraction == 0 { return whole.to_string(); }
         let fraction = format!("{fraction:03}");
-        let radix = if Self::uses_decimal_comma(lang) { ',' } else { '.' };
+        let radix = rate_decimal_separator(lang);
         format!("{whole}{radix}{}", fraction.trim_end_matches('0'))
     }
     fn display(self, kib: u32, lang: i18n::Lang) -> String {
@@ -515,7 +501,7 @@ impl DownloadRateUnit {
     // real bounds, round down exactly once into whole KiB/s, never above it.
     fn parse(self, text: &str, lang: i18n::Lang) -> Option<u32> {
         if !cap_input_is_bounded(text) { return None; }
-        let comma = Self::uses_decimal_comma(lang);
+        let comma = rate_decimal_separator(lang) == ',';
         let fullwidth = lang == i18n::Lang::SimplifiedChinese;
         let mut whole = 0_u64;
         let mut fraction = 0_u64;
@@ -891,11 +877,6 @@ fn paint_cap_draft(editor: &mut DownloadCapEditor, ui: &Ui, f: &Frame, screen: R
         });
 }
 
-fn shown_download_cap(kib: u32, bits: bool, steam_launcher: bool, lang: i18n::Lang) -> String {
-    if steam_launcher { DownloadRateUnit::for_bits(bits).display(kib, lang) }
-    else { shown_download_speed(kib) }
-}
-
 // The listed native picker refreshes its origin each frame, but its callback
 // must still authorize the reviewed value at the actual extension write. Keep
 // each edit narrow: a simultaneous region/queue/other preference is not lost.
@@ -1005,15 +986,18 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             &[256, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000]
         } else { &SPEEDS_KBPS };
         let before = s.limit_kbps;
+        let unit = DownloadRateUnit::for_bits(s.show_bits);
+        let lang = i18n::language();
+        let radix = rate_decimal_separator(lang);
         out.push(choice(
             "dl-speed",
             t!("Speed limit"),
             "",
-            shown_download_cap(before, s.show_bits, scope.is_some(), i18n::language()),
+            unit.display(before, lang),
             before <= speeds[0],
             before >= speeds[speeds.len() - 1],
             keyed_menu_step(speeds.iter().map(|&speed| (
-                view.policy_key(&format!("limit:{before}:{speed}")), shown_download_speed(speed))),
+                view.policy_key(&format!("limit:{before}:{speed}:{}:{radix}", unit.label())), unit.display(speed, lang))),
             speeds.iter().position(|speed| *speed == before), move |bp, f, ctx, change| {
                 if let Some(after) = bounded_download_pick(speeds, before, change) {
                     commit_download_edit(scope, bp, f, ctx, DownloadEdit::Limit { before, after, show_bits: s.show_bits });
@@ -1201,10 +1185,9 @@ mod extension_availability_tests {
             assert_eq!(download_hour_pick(0, bad), None);
         }
         assert_eq!(download_hour_pick(24, Pick(0)), None);
-        assert_eq!(download_limit_text(256, true), "256 KiB/s");
-        assert_eq!(download_limit_text(100_000, true), "100000 KiB/s");
-        assert_eq!(download_limit_text(256, false), "0.262 MB/s");
-        assert_eq!(download_limit_text(100_000, false), "102.400 MB/s");
+        let en = i18n::Lang::English;
+        assert_eq!(DownloadRateUnit::Kilobytes.display(256, en), "262.144 KB/s");
+        assert_eq!(DownloadRateUnit::Kilobits.display(100_000, en), "819200 Kbps");
     }
 
     #[test]
@@ -1215,8 +1198,8 @@ mod extension_availability_tests {
                 assert_eq!(unit.parse(&unit.decimal(kib, en), en), Some(kib));
             }
         }
-        assert_eq!(shown_download_cap(712, true, true, en), "5832.704 Kbps");
-        assert_eq!(shown_download_cap(712, false, true, en), "729.088 KB/s");
+        assert_eq!(DownloadRateUnit::Kilobits.display(712, en), "5832.704 Kbps");
+        assert_eq!(DownloadRateUnit::Kilobytes.display(712, en), "729.088 KB/s");
         assert_eq!(DownloadRateUnit::Kilobytes.parse("1001", en), Some(977));
         for invalid in ["", " ", ".5", "1.", "-1", "+1", "NaN", "1e3", "1,2", "1000.0001",
             "262.143", "102400.001"] {
@@ -1242,7 +1225,7 @@ mod extension_availability_tests {
                 let Row::Choice { value, at_start, at_end, step, .. } = speed.next().expect("last-known cap row") else {
                     unreachable!()
                 };
-                assert_eq!(value, &shown_download_cap(712, bits, scope.is_some(), lang));
+                assert_eq!(value, &DownloadRateUnit::for_bits(bits).display(712, lang));
                 let menu = step.menu.as_ref().expect("retained selector shape");
                 assert!(*at_start && *at_end && menu.entries.is_empty() && menu.selected.is_none());
                 assert!(speed.next().is_none());
@@ -1569,8 +1552,23 @@ mod extension_availability_tests {
         assert_ne!(menu(&a, "dl-speed"), menu(&rows(original.clone(), relogin), "dl-speed"));
         let mut changed_rate = original.clone(); changed_rate.limit_kbps = 713;
         assert_ne!(menu(&a, "dl-speed"), menu(&rows(changed_rate, first), "dl-speed"));
-        let mut bits = original; bits.show_bits = !bits.show_bits;
-        assert_eq!(menu(&a, "dl-speed"), menu(&rows(bits, first), "dl-speed"));
+        let mut bits = original.clone(); bits.show_bits = !bits.show_bits;
+        let original_menu = menu(&a, "dl-speed");
+        let switched = rows(bits.clone(), first);
+        let switched_menu = menu(&switched, "dl-speed");
+        assert_eq!(bits.limit_kbps, original.limit_kbps);
+        assert_eq!(switched_menu.selected, original_menu.selected);
+        assert_eq!(switched_menu.entries.len(), original_menu.entries.len());
+        for ((before_key, before_label), (after_key, after_label)) in
+            original_menu.entries.iter().zip(&switched_menu.entries)
+        {
+            assert_ne!(before_key, after_key, "an old unit cannot pick a preset");
+            assert!(before_label.ends_with(DownloadRateUnit::for_bits(original.show_bits).label()));
+            assert!(after_label.ends_with(DownloadRateUnit::for_bits(bits.show_bits).label()));
+        }
+        assert!(switched.iter().any(|row| matches!(row, Row::Choice { key, value, .. }
+            if key == "dl-speed" && value ==
+                &DownloadRateUnit::for_bits(bits.show_bits).display(712, i18n::language()))));
     }
 
     #[test]
@@ -3000,8 +2998,8 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
     publish_storage_first_cards(bp, f, ctx, cards, &played);
 }
 
-fn accounted_volume_title(label: &str, row: Option<&AccountedVolume>) -> String {
-    let capacity = row.and_then(|row| storage_details::accounted_capacity_caption(row.usage))
+fn accounted_volume_title(label: &str, usage: Option<VolumeStorageUsage>) -> String {
+    let capacity = usage.and_then(storage_details::accounted_capacity_caption)
         .unwrap_or_else(|| t!("Unknown").to_owned());
     format!("{label} · {capacity}")
 }
@@ -3022,9 +3020,12 @@ fn append_storage_volume(
     let view_key = Id::unique(STORAGE_VIEW);
     let def = bp.settings.storage_prefs.default_library_path.as_deref();
     let default = exact_storage_preference(entries, def);
+    let indexed = retained.map_or_else(|| volume_keys(ctx, receipt, entries),
+        |retained| paint_volume_keys(receipt, entries, &retained.identities, Some(&readouts)));
+    // The non-tab presentation uses the same receipt and exact mount binding
+    // for every caption and the selected breakdown, not a path lookup.
+    let legacy_usage = |index| indexed_usage(&indexed, &readouts, receipt, index);
     let (index, key) = if bp.is_steam_skin() {
-        let indexed = retained.map_or_else(|| volume_keys(ctx, receipt, entries),
-            |retained| paint_volume_keys(receipt, entries, &retained.identities, Some(&readouts)));
         let Some(chosen) = presented_storage_volume(bp, f, ctx, &indexed, default) else {
             out.push(Row::Info { label: t!("Storage volume").into(), value:
                 if retained.is_some() { t!("Scanning…").into() } else { t!("Drive unavailable").into() } });
@@ -3055,12 +3056,12 @@ fn append_storage_volume(
     let title = options[index].1.clone();
     if !bp.is_steam_skin() && entries.len() > 1 && retained.is_none() {
         let ids = paths.clone();
-        let previews = options.iter().zip(entries).map(|((_, label), volume)| (
+        let previews = options.iter().zip(entries).enumerate().map(|(i, ((_, label), volume))| (
             storage_details::entry_key(&volume.path),
-            accounted_volume_title(label, readouts.get(&volume.path)),
+            accounted_volume_title(label, legacy_usage(i)),
         )).collect::<Vec<_>>();
         out.push(choice("storage-volume", t!("Storage volume"), "",
-            accounted_volume_title(&title, readouts.get(&entry.path)), index == 0, index + 1 == paths.len(),
+            accounted_volume_title(&title, legacy_usage(index)), index == 0, index + 1 == paths.len(),
             keyed_menu_step(previews, Some(index), move |bp, f, ctx, change| {
                 let next = change.index(ids.len(), index);
                 // Selection is presentation only. Revalidate the actual publish
@@ -3074,7 +3075,7 @@ fn append_storage_volume(
             })));
     } else if !bp.is_steam_skin() {
         out.push(Row::Info { label: t!("Storage volume").into(),
-            value: accounted_volume_title(&title, readouts.get(&entry.path)) });
+            value: accounted_volume_title(&title, legacy_usage(index)) });
     }
     let selected = key.as_ref().map_or_else(
         || storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path),
@@ -3082,7 +3083,7 @@ fn append_storage_volume(
     );
     let usage = if let Some(key) = key.as_ref() {
         sampled_volume(&readouts, receipt, key)
-    } else { readouts.get(&entry.path).map(|row| row.usage) };
+    } else { legacy_usage(index) };
     let snapshot = usage.map_or(storage_details::VolumeSnapshot::Unavailable, |usage|
         storage_details::VolumeSnapshot::Accounted { receipt, entries, usage });
     // Media navigation keeps its independent owner and legacy action proof.
@@ -3491,15 +3492,28 @@ fn volume_keys_from_identities(receipt: Instant, entries: &[StorageEntry], ident
     paint_volume_keys(receipt, entries, identities, None)
 }
 
+fn indexed_usage(
+    keys: &[(usize, storage_details::VolumeKey)], readouts: &VolumeReadouts, receipt: Instant, index: usize,
+) -> Option<VolumeStorageUsage> {
+    let (_, key) = keys.iter().find(|(candidate, _)| *candidate == index)?;
+    sampled_volume(readouts, receipt, key)
+}
+
 // This includes paint-only roots. Action handlers must still require the
 // legacy per-root proof and must never use membership in this list alone.
 fn paint_volume_keys(
     receipt: Instant, entries: &[StorageEntry], identities: &VolumeIdentities,
     readouts: Option<&VolumeReadouts>,
 ) -> Vec<(usize, storage_details::VolumeKey)> {
+    let mut counts = std::collections::BTreeMap::new();
+    for entry in entries {
+        *counts.entry(entry.path.as_path()).or_insert(0usize) += 1;
+    }
     let mut keys: Vec<_> = entries.iter().enumerate().filter_map(|(index, entry)| {
+        let root = entry.path.as_path();
+        if counts.get(root) != Some(&1) { return None; }
         let key = storage_details::VolumeKey {
-            root: entry.path.clone(), mount: identities.get(&entry.path)?.clone(), receipt,
+            root: entry.path.clone(), mount: identities.get(root)?.clone(), receipt,
         };
         let visible = match readouts {
             Some(readouts) => sampled_volume(readouts, receipt, &key).is_some(),
@@ -6592,6 +6606,48 @@ mod volume_snapshot_tests {
         assert_eq!(sampled_volume(&old, receipt + Duration::from_nanos(1), &old_b), None);
         let remounted = storage_details::VolumeKey { mount: after[&b].clone(), ..old_b };
         assert_eq!(sampled_volume(&old, receipt, &remounted), None);
+    }
+
+    #[test]
+    fn m24s_storage_summary_tracks_current_receipt_mount_and_library_once() {
+        let a = PathBuf::from("/fixture/drive/shared-1");
+        let b = PathBuf::from("/fixture/drive/shared-2");
+        let other = PathBuf::from("/fixture/another-drive");
+        let mut identities = VolumeIdentities::from([
+            (a.clone(), sample_mount_fixture(&a, 1, "shared-mount")),
+            (b.clone(), sample_mount_fixture(&b, 2, "shared-mount")),
+            (other.clone(), sample_mount_fixture(&other, 1, "other-mount")),
+        ]);
+        let at = Instant::now();
+        let initial = bind_volume_readouts(vec![
+            VolumeAccountSnapshot { roots: vec![a.clone(), b.clone()],
+                usage: sample_volume_fixture(200, 80), app_usage_complete: false },
+            VolumeAccountSnapshot { roots: vec![other.clone()],
+                usage: VolumeStorageUsage::default(), app_usage_complete: false },
+        ], &identities, &identities);
+        let entries = [entry(&b), entry(&other), entry(&a)];
+        let first = paint_volume_keys(at, &entries, &identities, Some(&initial));
+        for index in [0, 2] {
+            assert_eq!(indexed_usage(&first, &initial, at, index), Some(sample_volume_fixture(200, 80)));
+        }
+        assert_eq!(indexed_usage(&first, &initial, at, 1), Some(VolumeStorageUsage::default()));
+        let next = at + Duration::from_nanos(1);
+        assert!(indexed_usage(&first, &initial, next, 0).is_none());
+
+        // Same spelling, new mount, an old response and a duplicate row
+        // cannot combine with the fresh selected-volume model.
+        identities.get_mut(&b).unwrap().inode += 1;
+        let replaced = paint_volume_keys(next, &entries, &identities, Some(&initial));
+        assert!(indexed_usage(&replaced, &initial, next, 0).is_none());
+        let latest = bind_volume_readouts(vec![
+            VolumeAccountSnapshot { roots: vec![b.clone()], usage: sample_volume_fixture(64, 9),
+                app_usage_complete: false },
+        ], &identities, &identities);
+        let updated = paint_volume_keys(next, &entries, &identities, Some(&latest));
+        assert_eq!(indexed_usage(&updated, &latest, next, 0), Some(sample_volume_fixture(64, 9)));
+        assert!(indexed_usage(&updated, &latest, next, 2).is_none());
+        let duplicate = [entry(&b), entry(&b)];
+        assert!(paint_volume_keys(next, &duplicate, &identities, Some(&latest)).is_empty());
     }
 
     #[test]

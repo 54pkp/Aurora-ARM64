@@ -391,8 +391,14 @@ fn project_readback<'a>(
     let dns = details.into_iter().flat_map(|data| &data.dns)
         .filter_map(|value| {
             let text = known(value)?;
-            let ip = text.parse::<IpAddr>().ok()?;
-            (!ip.is_unspecified()).then_some(text)
+            // Admit only DNS literals the actual scoped Details painter
+            // can display before applying the bounded list. In particular
+            // a prefix of rejected IPv6 entries must not starve the tail.
+            match text.parse::<IpAddr>().ok()? {
+                IpAddr::V4(ip) if !ip.is_unspecified() => Some(text),
+                IpAddr::V6(ip) if super::ipv6_scope_rank(ip).is_some() => Some(text),
+                _ => None,
+            }
         }).take(8).collect();
     RootWifiReadout {
         link,
@@ -634,6 +640,27 @@ mod tests {
             let text = readout.detail_value();
             assert!(text.contains("2001:db8::53"));
             assert!(!text.contains(label) && !text.contains("Profile alias"));
+        }
+    }
+
+    #[test]
+    fn w52_m24r_scoped_dns_valid_tail_survives_rejected_prefix_without_cross_link() {
+        let mut group=ScopedWifiReadback {
+            network:WifiNetworkDetails {detail:worker(),proxy:HttpProxyState::Unknown},
+            ap:None,ipv6:super::super::WifiIpv6Readback::default(),
+            link_rate_kbps:None,reachability:WifiReachability::Unknown,
+        };
+        let invalid=["::1","ff02::1","::ffff:192.0.2.99","::","::1","ff05::53","invalid","fe80::53%foreign"];
+        group.network.detail.dns=invalid.into_iter().map(str::to_owned)
+            .chain(["2001:db8::53".into(),"fe80::53".into(),"127.0.0.53".into()]).collect();
+        let (shown,admitted)=project_bound(Wifi::Connected,false,Some(&group));
+        assert!(admitted.is_some());
+        assert_eq!(shown.dns,vec!["2001:db8::53","fe80::53","127.0.0.53"]);
+        assert!(shown.detail_value().contains("2001:db8::53, fe80::53%wlan-test, 127.0.0.53"));
+        for (link,blocked) in [(Wifi::Connected,true),(Wifi::Disconnected,false)] {
+            let (shown,admitted)=project_bound(link,blocked,Some(&group));
+            assert!(admitted.is_none() && shown.dns.is_empty());
+            assert!(!shown.detail_value().contains("2001:db8::53"));
         }
     }
 

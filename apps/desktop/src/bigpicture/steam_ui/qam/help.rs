@@ -193,6 +193,70 @@ fn help_label(p: &egui::Painter, label: &str, width: f32, scale: f32) -> std::sy
     p.layout_job(job)
 }
 
+// A long read-only report is part of the scroll content, not an activation
+// target. Give each bounded group of measured lines its own D-pad reveal
+// anchor. The actual action remains a separate, fully visible button.
+fn report_reveal_pages(galley: &egui::Galley, viewport_h: f32) -> Vec<(usize, f32, f32)> {
+    if !viewport_h.is_finite() || viewport_h <= 0.0 {
+        return Vec::new();
+    }
+    let mut pages = Vec::new();
+    let mut page: Option<(usize, f32, f32)> = None;
+    for (index, row) in galley.rows.iter().enumerate() {
+        let rect = row.rect();
+        if !rect.is_finite() || rect.height() <= 0.0 {
+            continue;
+        }
+        match page {
+            Some((start, top, bottom)) if rect.bottom() - top > viewport_h => {
+                pages.push((start, top, bottom));
+                page = Some((index, rect.top(), rect.bottom()));
+            }
+            Some((start, top, _)) => page = Some((start, top, rect.bottom())),
+            None => page = Some((index, rect.top(), rect.bottom())),
+        }
+    }
+    if let Some(page) = page {
+        pages.push(page);
+    }
+    pages
+}
+
+pub(crate) fn draw_report_body(rows: &mut super::DrawerRows<'_>, text: &str) {
+    let width = rows.span.span();
+    if !width.is_finite() || width <= 0.0 {
+        return;
+    }
+    let clip = rows.clip.intersect(rows.ui.clip_rect());
+    let ink = rows.theme.text;
+    let painter = rows.ui.painter().with_clip_rect(clip);
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(), w::font(17.5 * rows.s), ink, width,
+    );
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.overflow_character = None;
+    let galley = painter.layout_job(job);
+    let origin = pos2(rows.span.min, rows.y) - galley.rect.min.to_vec2();
+    // Keep the reveal anchor shorter than the viewport so an adjacent
+    // direction or manual scroll can always expose the next group.
+    for (start, top, bottom) in report_reveal_pages(&galley, (clip.height() * 0.7).max(1.0)) {
+        let rect = Rect::from_min_max(
+            pos2(rows.span.min, origin.y + top),
+            pos2(rows.span.max, origin.y + bottom),
+        );
+        let hit = rows.focus.item(
+            rows.ui, guide_row_id("help-report-body").with(start), rect, Rect::NOTHING, rows.place,
+        );
+        if hit.focused && clip.intersects(rect) {
+            rows.focus.hide_ring();
+            painter.rect_filled(rect.intersect(clip), CornerRadius::same(2), SpPalette::GREYNEUTRAL_8);
+        }
+    }
+    rows.y += galley.size().y + 20.0 * rows.s;
+    painter.galley(origin, galley, ink);
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ActionStyle {
     pub min_height: f32,
@@ -546,6 +610,54 @@ mod tests {
             Shape::Text(g) => g.galley.job.text == text,
             Shape::Vec(children) => children.iter().any(|child| has_text(child, text)),
             _ => false,
+        }
+    }
+
+    #[test]
+    fn w52_report_body_reveal_pages_cover_long_fixture_at_normal_and_large_scale() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let fixture = format!("{}\n{}", "synthetic/fixture/".repeat(48), "\u{4e2d}\u{6587}\u{6545}\u{969c}".repeat(60));
+        for (width, height, scale) in [(300.0, 240.0, 1.0), (240.0, 170.0, 1.5), (185.0, 170.0, 2.25)] {
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            // Even an accidental A on a read-only anchor cannot activate
+            // the next action. The production body registers no click rect.
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                let mut job = egui::text::LayoutJob::simple(fixture.clone(), w::font(17.5*scale),
+                    theme.text, width);
+                job.wrap.break_anywhere = true;
+                job.wrap.max_rows = usize::MAX;
+                job.wrap.overflow_character = None;
+                let galley = ui.painter().layout_job(job);
+                let pages = report_reveal_pages(&galley, height * 0.7);
+                assert!(pages.len() > 1 && !galley.elided);
+                assert_eq!(pages.first().unwrap().1, galley.rows.first().unwrap().rect().top());
+                assert_eq!(pages.last().unwrap().2, galley.rows.last().unwrap().rect().bottom());
+                for row in &galley.rows {
+                    let rect = row.rect();
+                    assert!(pages.iter().any(|(_, top, bottom)| rect.top() >= *top && rect.bottom() <= *bottom));
+                }
+                let body = guide_row_id("help-report-body").with(pages[0].0);
+                focus.current = Some(body);
+                focus.begin(ui, None, true);
+                let mut rows = super::super::DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: bounds, span: bounds.x_range(),
+                    y: 0.0, s: scale, active: true, place: Place::Page, open_style: true,
+                };
+                draw_report_body(&mut rows, &fixture);
+                assert!(rows.y > height);
+                let next = guide_row_id("help-detail-back");
+                let (accepted, full) = draw_action(&mut rows, next, t!("Back"), true, ActionStyle {
+                    min_height: 44.0, gap: 12.0, font: 16.0*scale,
+                    pad_x: 6.0, pad_y: 6.0, radius: 2.0, emphasize_focus: false,
+                });
+                assert!(!accepted && !full);
+                assert_eq!(rows.focus.current, Some(body));
+            });
+            assert!(!out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
+            out.textures_delta.clear();
         }
     }
 

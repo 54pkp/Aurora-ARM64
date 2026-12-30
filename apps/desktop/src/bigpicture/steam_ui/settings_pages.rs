@@ -6253,72 +6253,38 @@ mod row_renderer {
                                 }
                             }
                             y += row_gap;
-                        } else if steam_skin && calibrated {
-                            let h = (82.0 * row_scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                            y += h + row_gap;
-                            steam_skin_settings::paint_settings_field_card(&q, r, false, row_scale);
-                            let pad_x = steam_skin_settings::settings_field_inset(r.width(), row_scale);
-                            let inner_w = (r.width() - 2.0 * pad_x).max(40.0);
-                            paint::line(
-                                &q,
-                                pos2(r.left() + pad_x, r.top() + 18.0 * row_scale),
-                                Align2::LEFT_CENTER,
-                                &label,
-                                w::font_medium(13.5 * row_scale),
-                                steam_skin_settings::COLOR_SETTING_LABEL,
-                                inner_w,
-                            );
-                            let bar_rect = Rect::from_min_size(
-                                pos2(r.left() + pad_x, r.top() + 34.0 * row_scale),
-                                vec2(inner_w, (8.0 * row_scale).max(6.0)),
-                            );
-                            settings_paint::paint_storage_bar(&q, bar_rect, &segments, row_scale);
-                            paint::line(
-                                &q,
-                                pos2(r.left() + pad_x, r.bottom() - 18.0 * row_scale),
-                                Align2::LEFT_CENTER,
-                                &detail,
-                                w::font(12.5 * row_scale),
-                                steam_skin_settings::COLOR_SETTING_SECONDARY,
-                                inner_w,
-                            );
                         } else {
-                            let h = (110.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                            y += h + row_gap;
-                            let (lbl_col, dim_col) = if steam_skin {
-                                steam_skin_settings::paint_settings_field_card(&q, r, false, s);
+                            let styled = steam_skin && calibrated;
+                            let card_scale = if styled { row_scale } else { s };
+                            let floor = ((if styled { 82.0 } else { 110.0 }) * card_scale)
+                                .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                            let inset = if styled {
+                                steam_skin_settings::settings_field_inset(width, card_scale)
+                            } else { 18.0 * card_scale };
+                            let bar_height = if styled {
+                                (8.0 * card_scale).max(6.0)
+                            } else { (16.0 * card_scale).max(10.0) };
+                            let label_font = if styled { w::font_medium(13.5 * card_scale) }
+                                else { w::font_semibold(18.0 * card_scale) };
+                            let detail_font = w::font((if styled { 12.5 } else { 14.5 }) * card_scale);
+                            let layout = storage_details::StorageFallbackLayout::new(
+                                &q, width, floor, inset, 5.0 * card_scale, bar_height,
+                                &label, &detail, settings_paint::with_text_scale(label_font, text),
+                                settings_paint::with_text_scale(detail_font, text),
+                            );
+                            let r = Rect::from_min_size(pos2(x, y), vec2(width, layout.height));
+                            y += layout.height + row_gap;
+                            let (label_ink, detail_ink) = if steam_skin {
+                                steam_skin_settings::paint_settings_field_card(&q, r, false, card_scale);
                                 (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
                             } else {
-                                q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.65));
+                                q.rect_filled(r, paint::radius(14.0 * card_scale), f.t.surface.gamma_multiply(0.65));
                                 (f.t.text, f.t.text_dim)
                             };
-                            let pad_x = 18.0 * s;
-                            let inner_w = (r.width() - 2.0 * pad_x).max(40.0);
-                            paint::line(
-                                &q,
-                                pos2(r.left() + pad_x, r.top() + 22.0 * s),
-                                Align2::LEFT_CENTER,
-                                &label,
-                                w::font_semibold(18.0 * s),
-                                lbl_col,
-                                inner_w,
-                            );
-                            let bar_rect = Rect::from_min_size(
-                                pos2(r.left() + pad_x, r.top() + 44.0 * s),
-                                vec2(inner_w, (16.0 * s).max(10.0)),
-                            );
-                            steam_skin_settings::paint_storage_breakdown_bar(&q, bar_rect, &segments);
-                            paint::line(
-                                &q,
-                                pos2(r.left() + pad_x, r.bottom() - 20.0 * s),
-                                Align2::LEFT_CENTER,
-                                &detail,
-                                w::font(14.5 * s),
-                                dim_col,
-                                inner_w,
-                            );
+                            let bar = layout.bar_rect(r);
+                            if styled { settings_paint::paint_storage_bar(&q, bar, &segments, card_scale); }
+                            else { steam_skin_settings::paint_storage_breakdown_bar(&q, bar, &segments); }
+                            layout.paint_text(&q, r, label_ink, detail_ink);
                         }
                     }
                     Row::ColorPreview { params, hdr_bypass } => {

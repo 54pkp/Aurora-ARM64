@@ -19,23 +19,56 @@ pub(crate) fn cap_input_is_bounded(text: &str) -> bool {
     text.len() <= CAP_INPUT_MAX_BYTES && !text.chars().any(char::is_control)
 }
 
+// The numeric cap and live labels agree on the locale's decimal separator.
+pub(crate) fn rate_decimal_separator(lang: i18n::Lang) -> char {
+    match lang {
+        i18n::Lang::French | i18n::Lang::Spanish | i18n::Lang::Russian => ',',
+        _ => '.',
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn rate_one_decimal(value: u128, scale: u128, unit: &str, lang: i18n::Lang) -> String {
+    let tenths = (value * 10 + scale / 2) / scale;
+    let radix = rate_decimal_separator(lang);
+    format!("{}{radix}{} {unit}", tenths / 10, tenths % 10)
+}
+
 // Native queue/readout use decimal units, with a smaller bit prefix for
 // positive values that would round to 0 Mbps.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn observed_rate_label(bytes_per_sec: u64, show_bits: bool) -> String {
-    observed_wire_rate(bytes_per_sec, show_bits, |bytes| {
-        if show_bits {
-            format!("{:.1} Mbps", bytes as f64 * 8.0 / 1_000_000.0)
-        } else {
-            for (scale, unit) in [(1_000_000_000_000_u128, "TB/s"), (1_000_000_000, "GB/s"),
-                                  (1_000_000, "MB/s"), (1_000, "KB/s")] {
-                if u128::from(bytes) >= scale {
-                    let tenths = (u128::from(bytes) * 10 + scale / 2) / scale;
-                    return format!("{}.{:01} {unit}", tenths / 10, tenths % 10);
-                }
-            }
-            format!("{bytes} B/s")
+    observed_rate_label_in(bytes_per_sec, show_bits, i18n::language())
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn observed_rate_label_in(bytes_per_sec: u64, show_bits: bool, lang: i18n::Lang) -> String {
+    if let Some(label) = slow_wire_rate(bytes_per_sec, show_bits, lang) {
+        return label;
+    }
+    let bytes = u128::from(bytes_per_sec);
+    if show_bits {
+        return rate_one_decimal(bytes * 8, 1_000_000, "Mbps", lang);
+    }
+    for (scale, unit) in [(1_000_000_000_000, "TB/s"), (1_000_000_000, "GB/s"),
+                          (1_000_000, "MB/s"), (1_000, "KB/s")] {
+        if bytes >= scale {
+            return rate_one_decimal(bytes, scale, unit, lang);
         }
+    }
+    format!("{bytes} B/s")
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn slow_wire_rate(bytes_per_sec: u64, show_bits: bool, lang: i18n::Lang) -> Option<String> {
+    if !show_bits || !(1..=6_250).contains(&bytes_per_sec) {
+        return None;
+    }
+    let bits = u128::from(bytes_per_sec) * 8;
+    Some(if bits >= 1_000 {
+        rate_one_decimal(bits, 1_000, "Kbps", lang)
+    } else {
+        format!("{bits} bps")
     })
 }
 
@@ -46,16 +79,7 @@ pub(crate) fn observed_wire_rate(
     show_bits: bool,
     regular: impl FnOnce(u64) -> String,
 ) -> String {
-    if show_bits && (1..=6_250).contains(&bytes_per_sec) {
-        let bits = bytes_per_sec * 8;
-        if bits >= 1000 {
-            format!("{:.1} Kbps", bits as f64 / 1000.0)
-        } else {
-            format!("{bits} bps")
-        }
-    } else {
-        regular(bytes_per_sec)
-    }
+    slow_wire_rate(bytes_per_sec, show_bits, i18n::language()).unwrap_or_else(|| regular(bytes_per_sec))
 }
 
 /// Retain admitted counters and the worker phase independently of the live

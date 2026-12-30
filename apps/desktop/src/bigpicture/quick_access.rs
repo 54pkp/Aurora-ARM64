@@ -18637,12 +18637,9 @@ fn help_action(rows: &mut DrawerRows<'_>, id: Id, label: &str, enabled: bool, ga
 
 fn report_text(rows: &mut DrawerRows<'_>, text: &str) {
     let text = if text.is_empty() { t!("No report text yet") } else { text };
-    // The review contains the entire bounded draft, not an ellipsized preview.
-    let painter = rows.ui.painter().with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()));
-    let galley = qam_full_text_layout(&painter, text, w::font(17.5*rows.s), rows.theme.text, rows.span.span());
-    let rect = paint::line_galley(&painter, pos2(rows.span.min, rows.y), Align2::LEFT_TOP,
-        text, galley, rows.theme.text);
-    rows.y = rect.bottom() + 20.0*rows.s;
+    // The same bounded read-only body is scrollable by measured line
+    // groups; neither its focus nor a repeated A can edit or publish it.
+    qam::help::draw_report_body(rows, text);
 }
 
 fn scoped_help_report_focus(report: &help_report::Flow) -> Id {

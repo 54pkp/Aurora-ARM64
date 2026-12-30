@@ -3067,7 +3067,15 @@ impl super::ambient_light::Iio for NativeIio {
 
 impl<E: Executor> Backend for Host<E> {
     fn ambient_lux(&mut self, valid: &dyn Fn() -> bool) -> Result<super::ambient_light::Sample, super::AmbientIssue> {
-        super::ambient_light::observe(&mut NativeIio, valid)
+        let observation = super::ambient_light::observe(&mut NativeIio, valid);
+        super::ambient_light::with_missing_input_context(observation, valid, || {
+            // Only query systemd's unit metadata. Never contact or activate the
+            // sensor service itself, claim a sensor, or treat a unit as lux.
+            self.exec.command("/usr/bin/systemctl", &[
+                "--system", "--no-pager", "show", "--property=LoadState",
+                "--property=ActiveState", "--", "iio-sensor-proxy.service",
+            ])
+        })
     }
 
     fn begin(&mut self, deadline: std::time::Instant) {

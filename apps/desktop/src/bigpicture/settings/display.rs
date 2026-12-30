@@ -834,6 +834,8 @@ fn ambient_brightness_note(sample:display_ergonomics::AmbientLightView,
     let sensor=match sample{
         AmbientLightView::Pending=>t!("Checking ambient light…").to_owned(),
         AmbientLightView::Unavailable(AmbientIssue::NoSensor)=>return t!("Ambient light sensor not found").to_owned(),
+        AmbientLightView::Unavailable(AmbientIssue::ServiceNotReady)=>
+            return t!("Unavailable: {reason}", reason = "iio-sensor-proxy"),
         AmbientLightView::Unavailable(AmbientIssue::Ambiguous)=>return t!("Multiple ambient light sensors").to_owned(),
         AmbientLightView::Unavailable(AmbientIssue::PermissionDenied)=>return t!("Ambient light sensor access denied").to_owned(),
         AmbientLightView::Unavailable(AmbientIssue::ReadFailed)=>return t!("Ambient light reading failed").to_owned(),
@@ -920,6 +922,7 @@ fn w52_ambient_native_row_uses_real_lux_pending_and_disabled_cause() {
     for (sample,output,pending,failed,panel,observed,on,enabled,expected) in [
         (AmbientLightView::Pending,Ready(1),false,false,false,false,false,false,t!("Checking ambient light…")),
         (AmbientLightView::Unavailable(AmbientIssue::NoSensor),Ready(1),false,false,false,false,false,false,t!("Ambient light sensor not found")),
+        (AmbientLightView::Unavailable(AmbientIssue::ServiceNotReady),Ready(1),false,false,false,false,false,false,"iio-sensor-proxy"),
         (AmbientLightView::Unavailable(AmbientIssue::Ambiguous),Ready(1),false,false,false,false,false,false,t!("Multiple ambient light sensors")),
         (AmbientLightView::Unavailable(AmbientIssue::ReadFailed),Ready(1),false,false,false,false,false,false,t!("Ambient light reading failed")),
         (AmbientLightView::Unavailable(AmbientIssue::Stale),Incompatible,false,false,false,false,false,false,t!("Verified internal SDR display required")),
