@@ -3535,6 +3535,8 @@ struct PropertiesDropdownSession {
     preference_key: Option<Id>,
     back: Option<PropertiesPickerReturn>,
     steam_input_review: Option<SteamInputReview>,
+    // The passive parent image must not outlive the controller topology it displayed.
+    steam_input_devices: Option<Id>,
     auto_update_expected: Option<u8>,
     // Resolution's real extra supported modes share the same owner/visit
     // ticket. Entering/leaving the sub-list never performs a save.
@@ -3556,13 +3558,18 @@ impl PropertiesDropdownSession {
             .then_some(Self {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key: None, back: None,
-                steam_input_review: None, auto_update_expected: None, resolution_more: false,
+                steam_input_review: None, steam_input_devices: None, auto_update_expected: None, resolution_more: false,
             })
     }
 
     fn preference_current(&self, live_key: Option<Id>) -> bool {
         !self.kind.requires_preference_key()
             || self.preference_key.is_some() && self.preference_key == live_key
+    }
+
+    fn controller_review_current(&self, live: Option<SteamInputReview>, devices: Id) -> bool {
+        self.steam_input_devices == Some(devices)
+            && self.steam_input_review.is_some_and(|review| review.current(live))
     }
 
     fn auto_review_current(&self, live: Option<u8>) -> bool {
@@ -5037,6 +5044,26 @@ impl SteamInputReview {
     fn current(self, observed: Option<Self>) -> bool {
         observed == Some(self)
     }
+}
+
+// Keep identity and the capabilities used to describe the device; an axis change or
+// battery update must not invalidate a selection. Never retain or display raw IDs.
+fn property_controller_devices(pads: usize, observed: &client::DetectionSnapshot, settled: bool) -> Id {
+    let counts = super::controller::property_readback::property_connection_status(Some((observed, settled)));
+    observed.controllers.iter().fold(
+        Id::new((pads, settled, observed.backend, observed.note.is_none(), counts)),
+        |key, pad| key.with((pad.backend, &pad.id, pad.family.bit(), pad.vendor_id, pad.product_id,
+            pad.slot, pad.connection as u8, pad.has_rumble, pad.has_gyro)),
+    )
+}
+
+fn observe_property_controller_devices(bp: &mut BigPicture, ctx: &egui::Context) -> (Id, bool) {
+    let pads = bp.pads;
+    let (observed, settled) = bp.settings.observe_controllers(pads, ctx);
+    // The sampler schedules reconnect followups. Also recheck same-count replacements
+    // on an idle open picker, which otherwise replays only the passive parent image.
+    if settled { ctx.request_repaint_after(std::time::Duration::from_millis(3_100)); }
+    (property_controller_devices(pads, observed, settled), settled)
 }
 
 fn verified_steam_input_review(
@@ -8842,7 +8869,8 @@ fn draw_properties_inner(
     // The same eligible parent can restore its real selector on this paint.
     if let Some(sheet) = dropdown_session.filter(|sheet| sheet.kind == PropertiesDropdownKind::SteamInput) {
         let live = current_steam_input_review(id);
-        if !sheet.steam_input_review.is_some_and(|review| review.current(live)) {
+        let devices = observe_property_controller_devices(bp, ui.ctx()).0;
+        if !sheet.controller_review_current(live, devices) {
             reflow_opener = live.is_some().then_some(sheet.kind.origin(id));
             retire_properties_dropdown(ui.ctx());
             dropdown_session = None;
@@ -8967,6 +8995,21 @@ fn draw_properties_inner(
             match dd_kind {
                 PropertiesDropdownKind::Language => Some(super::gap5_geometry::Menu::Language),
                 PropertiesDropdownKind::Resolution => Some(super::gap5_geometry::Menu::Resolution),
+                PropertiesDropdownKind::SteamInput => {
+                    // Only the compact/accessible case shares this sheet's dimensions.
+                    // Labels, checked value, Cancel, return ticket and save target stay Steam Input's.
+                    let font = w::font(SpTypography::FIELD_LABEL * s);
+                    let longest = options.iter().copied().chain(std::iter::once(t!("Cancel")))
+                        .map(|label| paint::text_width(ui.painter(), label, font.clone())).fold(0.0_f32, f32::max);
+                    let ppp = ui.ctx().pixels_per_point();
+                    let min_hit = if ppp.is_finite() && ppp > 0.0 { paint::MIN_HIT_TARGET_PX / ppp }
+                        else { paint::MIN_HIT_TARGET_PX };
+                    let bounds = orig_view.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+                    properties_rail_profile::controller_picker_reflow([bounds.width(), bounds.height()], s,
+                        (SpMetrics::FIELD_ROW_HEIGHT * s).max(min_hit), longest, options.len() + 1,
+                        super::settings_paint::native_text_scale_pct(ui.ctx()))
+                        .then_some(super::gap5_geometry::Menu::Resolution)
+                }
                 _ => None,
             }
         } else { None };
@@ -9032,7 +9075,8 @@ fn draw_properties_inner(
                 && sheet.preference_current(property_preference_key(
                     bp, ui, id, identity::viewer(&f.app.state).filter(|owner| Some(*owner) == dropdown_owner),
                     &f.app.state, has_inline_confirm))
-                && (!dd_kind.requires_preference_key() || language_write_ready) =>
+                && (!dd_kind.requires_preference_key() || language_write_ready)
+                && (dd_kind != PropertiesDropdownKind::SteamInput || !ui.ctx().will_discard()) =>
             {
                 let mode = idx as u8;
                 let mut keep_open = false;
@@ -11591,12 +11635,13 @@ fn draw_properties_inner(
             sheet.auto_update_expected=Some(auto_update_review?);
         }
         if kind == PropertiesDropdownKind::SteamInput {
-            let review = opening_steam_input?;
+            let (review, devices) = opening_steam_input?;
             if !review.current(current_steam_input_review(id)) {
                 ui.ctx().request_repaint();
                 return None;
             }
             sheet.steam_input_review = Some(review);
+            sheet.steam_input_devices = Some(devices);
         }
         sheet.back = Some(PropertiesPickerReturn::capture(
             bp, ui.ctx(), scope, f.app.state.launch_epoch, kind.origin(id),
@@ -15798,6 +15843,7 @@ mod tests {
         for (menu, tab, opener) in [
             (Menu::Language, GamePropertiesTab::General, PropertiesDropdownKind::Language.origin(42)),
             (Menu::Resolution, GamePropertiesTab::General, PropertiesDropdownKind::Resolution.origin(42)),
+            (Menu::Resolution, GamePropertiesTab::Controller, PropertiesDropdownKind::SteamInput.origin(42)),
             (Menu::Proton, GamePropertiesTab::Compatibility, Id::unique(("bp-manage-compat-tool", 42_u32))),
         ] {
             for (scale, text_pct) in [(1.0, 100), (1.25, 125), (1.5, 150)] {
@@ -17651,6 +17697,52 @@ mod tests {
                 assert_eq!(cfg.resolution_override, resolution);
             }
         }
+    }
+
+    #[test]
+    fn w52_controller_picker_retires_on_disconnect_replacement_and_capability_change() {
+        let pad = client::DetectedController {
+            id: "fixture-alpha".into(), name: "Fixture".into(),
+            family: client::ControllerFamily::Generic, vendor_id: 1, product_id: 2,
+            connection: client::ConnectionKind::Wired, slot: Some(0), battery_percent: None,
+            backend: "fixture", has_rumble: false, has_gyro: false, live: Default::default(),
+        };
+        let mut seen = client::DetectionSnapshot {
+            backend: "fixture", controllers: vec![pad], note: None,
+        };
+        let pristine = property_controller_devices(1, &seen, true);
+        let mut sheet = PropertiesDropdownSession::new(PropertiesDropdownScope {
+            owner: 1, app: 2, visit: 3, tab: GamePropertiesTab::Controller,
+        }, PropertiesDropdownKind::SteamInput, 1).unwrap();
+        let review = SteamInputReview { mode: 0, family_mask: 15, revision: 1 };
+        assert!(!sheet.controller_review_current(Some(review), pristine));
+        sheet.steam_input_review = Some(review);
+        assert!(!sheet.controller_review_current(Some(review), pristine));
+        sheet.steam_input_devices = Some(pristine);
+        assert!(!sheet.controller_review_current(None, pristine));
+        assert!(!sheet.controller_review_current(Some(SteamInputReview { mode: 1, ..review }), pristine));
+        let current = |s: &client::DetectionSnapshot| sheet.controller_review_current(
+            Some(review), property_controller_devices(1, s, true));
+        seen.controllers[0].battery_percent = Some(70);
+        seen.controllers[0].name = "Translated display name".into();
+        assert!(current(&seen));
+        seen.controllers[0].has_gyro = true;
+        assert!(!current(&seen));
+        seen.controllers[0].has_gyro = false;
+        seen.controllers[0].id = "fixture-beta".into();
+        assert!(!current(&seen));
+        seen.controllers[0].id = "fixture-alpha".into();
+        seen.controllers[0].family = client::ControllerFamily::Xbox;
+        assert!(!current(&seen));
+        seen.controllers[0].family = client::ControllerFamily::Generic;
+        assert!(current(&seen));
+        assert_ne!(pristine, property_controller_devices(1, &seen, false));
+        assert_ne!(pristine, property_controller_devices(0, &seen, true));
+        seen.note = Some("incomplete observation".into());
+        assert!(!current(&seen));
+        seen.controllers.clear();
+        seen.note = None;
+        assert!(!current(&seen));
     }
 
     #[test]
