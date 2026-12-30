@@ -55,6 +55,21 @@ pub struct NewsItem {
 }
 
 impl StoreClient {
+    /// One anonymous, explicitly requested edition. No session/account
+    /// identity, bulk queries, persistent response cache or stale fallback.
+    pub async fn package_price(&self, query: &crate::edition_options::PackageQuery)
+        -> Result<Option<crate::edition_options::PackagePrice>> {
+        if !query.matches_locale(&self.country, &self.language) {
+            return Ok(None);
+        }
+        let value: serde_json::Value = self.http()?.get(format!("{}/packagedetails", crate::BASE))
+            .query(&[("packageids", query.package_id().to_string()),
+                ("cc", self.country.clone()), ("l", self.language.clone())])
+            .timeout(std::time::Duration::from_secs(3))
+            .send().await?.error_for_status()?.json().await?;
+        Ok(crate::edition_options::PackagePrice::decode(query, &value))
+    }
+
     /// Review summary, tags and trailers for a batch of apps.
     pub async fn browse(&self, ids: &[AppId]) -> Result<Vec<BrowseInfo>> {
         let mut unique = Vec::with_capacity(ids.len());
