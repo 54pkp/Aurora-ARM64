@@ -65,6 +65,16 @@ impl Inbox {
         Policy { inbox: self.clone(), _runtime: runtime, ..Default::default() }
     }
 
+    pub(super) fn login_for_link(&self, account: model::SteamId, initially_offline: bool) -> Policy {
+        let mut policy = self.login(account);
+        if initially_offline {
+            // A cold offline login never receives a disconnect event. Give it the
+            // same local-only observation rights as a session that lost its link.
+            policy.disconnect();
+        }
+        policy
+    }
+
     pub(super) fn revision(&self) -> u64 {
         self.lock().revision
     }
@@ -467,6 +477,37 @@ mod queued_regressions {
             assert!(!policy.admit_failed_launch(&ticket, rev));
             if edge != 0 { assert!(!ticket.admitted_for(&next)); }
         }
+    }
+
+    #[test]
+    fn w52_m28o_cold_offline_login_can_stage_but_cannot_authorize_cloud_transfer() {
+        let inbox = Inbox::default();
+        let mut policy = inbox.login_for_link(17, true);
+        assert!(accept(&mut policy, prefs(&inbox, 17, true, vec![])));
+        assert!(policy.enabled(7), "keep the accepted per-game preference");
+
+        let review = Queued::new(Command::CloudSync {
+            app_id: 7, install_dir: "synthetic".into(), mode: Mode::Sync,
+            keep_local: vec![], keep_cloud: vec![], then_launch: Some(LaunchArgs::default()),
+        }, &inbox);
+        assert!(policy.manual_at(review.cloud_revision).is_none());
+        assert!(policy.permit(7).is_none());
+        let local = policy.preflight(7).unwrap();
+        assert!(!local.valid(), "offline preflight is for local observation only");
+        policy.started_with(7, Some(local));
+        assert!(policy.finished(7), "preserve locally observed changes for review");
+        assert!(!policy.can_retry(7) && policy.permit(7).is_none());
+
+        policy.reconnect();
+        assert!(accept(&mut policy, prefs(&inbox, 17, true, vec![])));
+        assert!(!policy.belongs(review.cloud_revision) && !policy.current(review.cloud_revision, 7));
+        assert!(policy.manual_at(review.cloud_revision).is_none());
+        assert!(!policy.can_retry(7) && policy.permit(7).is_none());
+        assert!(policy.preflight(7).unwrap().valid(), "a fresh online preflight can proceed");
+
+        let mut online = inbox.login_for_link(17, false);
+        assert!(accept(&mut online, prefs(&inbox, 17, true, vec![])));
+        assert!(online.manual_at(inbox.revision()).unwrap().valid());
     }
 
     #[test]
