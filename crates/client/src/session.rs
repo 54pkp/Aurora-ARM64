@@ -8117,6 +8117,7 @@ struct Online {
     collection_epoch: Option<(u64, login_events::LoginEvents)>,
     // A reconnect can retain the login and app while replacing the connection.
     workshop_events: std::sync::Arc<login_events::LoginEvents>,
+    workshop_subscribed_reads: workshop_search::SubscribedReads,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     workshop_since: u64,
     // Revoke writes on disconnect and older reads when a fresher snapshot is requested.
@@ -10830,6 +10831,7 @@ async fn online(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         collection_epoch: (!offline_start).then(|| (crate::download::held::ticket(), login_events::LoginEvents::new(sink))),
         workshop_events: std::sync::Arc::new(login_events::LoginEvents::new(sink)),
+        workshop_subscribed_reads: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         workshop_since: download_login,
         profile_events: login_events::LoginEvents::new(sink),
@@ -17610,6 +17612,10 @@ impl Online {
 
     #[allow(clippy::too_many_arguments)]
     fn workshop_query(&self, caller: WorkshopQueryCaller, request_id: u64, language: String, app_id: AppId, query_type: u32, page: u32, search: String, days: u32, tags: Vec<String>, sink: &Sink) {
+        let native_subscribed = workshop_search::subscribed(caller, query_type);
+        if native_subscribed && self.workshop_subscribed_reads.superseded_or_duplicate(request_id) {
+            return;
+        }
         // Only native subscribed nonblank search needs the complete raw scan.
         // Do not change legacy search, normal Browse or blank server paging.
         if workshop_search::selected(caller, query_type, &search) {
@@ -17629,12 +17635,13 @@ impl Online {
                 output(caller.failure(request_id, error.to_string()));
                 return;
             }
+            let Some(turn) = self.workshop_subscribed_reads.begin(request_id) else { return };
             let conn = self.conn.clone();
             tokio::spawn(async move {
                 let request = SubscribedSearchRequest {
                     owner, launch_epoch, request_id, app_id, language: &language, page, search: &search,
                 };
-                workshop_search::read(&conn, request, source, output).await;
+                workshop_search::read(&conn, request, source, output, turn).await;
             });
             return;
         }
@@ -17648,6 +17655,12 @@ impl Online {
                 &self.conn, &self.workshop_events,
             ) else { return };
             Some(read)
+        } else {
+            None
+        };
+        let subscribed_turn = if native_subscribed {
+            let Some(turn) = self.workshop_subscribed_reads.begin(request_id) else { return };
+            Some(turn)
         } else {
             None
         };
@@ -17670,11 +17683,13 @@ impl Online {
                     ..Default::default()
                 };
                 if native.is_some() { workshop_page::scope_subscribed(&mut req); }
-                let response = conn.call::<_, CPublishedFileGetUserFilesResponse>("PublishedFile.GetUserFiles#1", &req).await;
-                if let Some(read) = &native {
-                    read.finish_subscribed(&conn, response);
+                let request = conn.call::<_, CPublishedFileGetUserFilesResponse>("PublishedFile.GetUserFiles#1", &req);
+                if let (Some(read), Some(turn)) = (&native, &subscribed_turn) {
+                    let Some(response) = turn.run(request).await else { return };
+                    turn.finish(|| read.finish_subscribed(&conn, response));
                     return;
                 }
+                let response = request.await;
                 match response {
                     Ok(r) => {
                         let raw_items: Vec<model::WorkshopEntry> = r
@@ -20208,6 +20223,7 @@ impl Online {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.workshop_subscribed_reads.retire();
                 self.friend_groups.retire();
                 self.home_thread_family.retire();
                 self.friend_requests.retire();
@@ -20271,6 +20287,7 @@ impl Online {
         self.osk_read = OskListRead::default();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = None; }
+        self.workshop_subscribed_reads.retire();
         self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
         self.profile_read = None;
         self.startup_movie_read = None;

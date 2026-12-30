@@ -779,6 +779,9 @@ pub(crate) struct History {
     sub_page: u32,
     // Navigation intent only: no rows, focus proof or action authority survive reopening.
     sub_resume_page: Option<u32>,
+    // The actor sends Online, then echoes LoggedIn for the same transport
+    // recovery. A plain LoggedIn without this transition is a new login.
+    reconnect_login_echo: bool,
     sub_total: u64,
     sub_items: Vec<WorkshopEntry>,
     sub_receipt: CatalogReceipt,
@@ -1912,6 +1915,7 @@ impl History {
         if owner == 0 || owner != self.owner || launch_epoch == 0 || launch_epoch <= self.detail_launch_epoch {
             return;
         }
+        self.reconnect_login_echo = false;
         if self.detail_launch_epoch != 0 {
             // Same-account replacement also retires previous cached subscription
             // evidence. Preserve filter intent and the monotonically rising attempts.
@@ -2184,9 +2188,16 @@ impl History {
                 return;
             }
             Event::LoggedIn { steam_id, account } => {
-                // Both account switches and same-account reconnects start a fresh
-                // session; prior Workshop records or errors may be stale.
+                // A new login clears catalog proof even for the same account.
+                // The connected actor's ordered Online/LoggedIn recovery
+                // pair is not an independent login.
                 let next = if account == "demo" { 0 } else { *steam_id };
+                if std::mem::take(&mut self.reconnect_login_echo) && next != 0 && next == self.owner {
+                    // Online already retired every old transport proof. In
+                    // particular do not replace the accepted-page intent
+                    // with the old pending page or erase it on this echo.
+                    return;
+                }
                 self.reset_session(next, self.disconnected);
                 return;
             }
@@ -2197,9 +2208,17 @@ impl History {
             Event::Link(link) => {
                 if matches!(link, client::Link::Online) {
                     if self.disconnected {
+                        let resume = self.sub_resume_page;
                         self.reset_session(self.owner, true);
+                        self.discard_search_osk();
+                        if self.owner != 0 && self.catalog_app != 0 {
+                            self.sub_resume_page = resume;
+                            self.sub_page = resume.unwrap_or(1);
+                            self.reconnect_login_echo = true;
+                        }
                     }
                 } else {
+                    self.reconnect_login_echo = false;
                     self.disconnected = true;
                     self.mark_pending_unconfirmed();
                     self.membership_check = None;
@@ -4614,6 +4633,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     let next = DependencyFilter::ALL[index];
                     if bp.workshop.dependency_filter != next {
                         bp.workshop.dependency_filter = next;
+                        // The filter is local to the displayed raw page.
+                        // Only re-anchor to an actual current page, not a
+                        // pending turn or a disconnected transport's rows.
+                        bp.workshop.sub_resume_page = if !bp.workshop.disconnected
+                            && bp.workshop.sub_revision != 0
+                        {
+                            bp.workshop.sub_receipt.shown_page()
+                                .map(|page| page.min(catalog_page_count(bp.workshop.sub_total)))
+                        } else { None };
                         bp.workshop.forget_list_restore();
                         bp.focus.take_press();
                         bp.focus.redirect_direction(filters[index].0);
@@ -8150,6 +8178,96 @@ mod tests {
             id, title: "Test listing".into(), preview: None, description: String::new(),
             size: 0, subscriptions: 0, favorited: 0, updated: 0, votes_up: 0, votes_down: 0, tags: vec![],
         }] }
+    }
+
+    #[test]
+    fn w53_subscribed_reconnect_restores_only_the_accepted_page() {
+        let (owner, app, tab) = (41, 620, WorkshopTab::Subscribed);
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(owner);
+        bp.workshop.set_language("english");
+        bp.workshop.observe_detail_epoch(owner, 12);
+        bp.open(Page::GameManage(app), 1.0);
+        let opener = management_row_id(owner, app);
+        assert!(navigate_subscribed(&mut bp, owner, app, opener, 2.0));
+
+        bp.workshop.search_text = "portal".into();
+        bp.workshop.apply_catalog_search(CatalogSearchAction::Submit);
+        bp.workshop.dependency_filter = DependencyFilter::Missing;
+        bp.workshop.sub_page = 4;
+        let accepted = search_test_request(&mut bp.workshop, tab, true, false, 4, "portal");
+        bp.workshop.event(&search_test_result(accepted, 404));
+        assert_eq!(bp.workshop.sub_resume_page, Some(4));
+        bp.workshop.sub_page = 5;
+        let pending_page = search_test_request(&mut bp.workshop, tab, true, true, 5, "portal");
+
+        bp.workshop.event(&Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        bp.workshop.event(&search_test_result(pending_page, 505));
+        assert!(bp.workshop.list_query_command(app, tab, "english", false, true).is_none());
+        // Actor reconnect order: Online, same-owner LoggedIn echo, new
+        // transport launch epoch. This is not a standalone fresh login.
+        bp.workshop.event(&Event::Link(client::Link::Online));
+        // Even a frame between these ordered actor events must issue only
+        // page 4 and keep its new ticket when LoggedIn is echoed.
+        let recovered = search_test_request(&mut bp.workshop, tab, true, false, 4, "portal");
+        bp.workshop.event(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        bp.workshop.event(&Event::LaunchEpoch { owner, epoch: 13 });
+        bp.workshop.event(&search_test_result(pending_page, 506));
+        assert!(bp.workshop.sub_items.is_empty());
+        assert_eq!(bp.workshop.sub_total, 0);
+        assert_eq!(bp.workshop.sub_revision, 0);
+        assert_eq!(bp.workshop.active_tab, tab);
+        assert_eq!(bp.workshop.dependency_filter, DependencyFilter::Missing);
+        assert_eq!(bp.workshop.sub_receipt.shown_page(), None);
+        assert_eq!(shown_catalog_pager(bp.workshop.sub_receipt.shown_page(), bp.workshop.sub_total), None);
+        assert!(recovered > pending_page);
+        bp.workshop.event(&Event::WorkshopQueryFailed { request_id: pending_page, error: "late".into() });
+        assert!(bp.workshop.sub_receipt.loading() && !bp.workshop.sub_receipt.failed());
+        bp.workshop.event(&Event::WorkshopResults { request_id: recovered, total: 76, items: vec![] });
+        assert!(bp.workshop.sub_receipt.needs_initial_load(), "shrink requires proof of the surviving page");
+        let surviving = search_test_request(&mut bp.workshop, tab, true, false, 3, "portal");
+        bp.workshop.event(&Event::WorkshopResults { request_id: surviving, total: 76, items: vec![] });
+        assert_eq!(bp.workshop.sub_receipt.shown_page(), Some(3));
+        assert_eq!(shown_catalog_pager(bp.workshop.sub_receipt.shown_page(), bp.workshop.sub_total), Some(3));
+
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::GameManage(app));
+        assert_eq!(bp.focus.current, Some(opener));
+        assert!(navigate_subscribed(&mut bp, owner, app, opener, 4.0));
+        let revisit = search_test_request(&mut bp.workshop, tab, true, false, 3, "portal");
+        assert!(revisit > surviving);
+        bp.workshop.event(&search_test_result(revisit, 303));
+
+        bp.workshop.event(&Event::Link(client::Link::Offline));
+        bp.workshop.search_text = "different".into();
+        bp.workshop.apply_catalog_search(CatalogSearchAction::Submit);
+        bp.workshop.event(&Event::Link(client::Link::Online));
+        bp.workshop.event(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        bp.workshop.event(&Event::LaunchEpoch { owner, epoch: 14 });
+        let changed = search_test_request(&mut bp.workshop, tab, true, false, 1, "different");
+        assert!(changed > revisit);
+
+        // A standalone epoch or login is not the actor's reconnect echo.
+        bp.workshop.sub_page = 4;
+        let before_epoch = search_test_request(&mut bp.workshop, tab, true, true, 4, "different");
+        bp.workshop.event(&search_test_result(before_epoch, 408));
+        assert_eq!(bp.workshop.sub_resume_page, Some(4));
+        bp.workshop.event(&Event::LaunchEpoch { owner, epoch: 15 });
+        assert!(bp.workshop.sub_resume_page.is_none());
+        assert_eq!(bp.workshop.sub_page, 1);
+        bp.workshop.sub_page = 4;
+        let before_login = search_test_request(&mut bp.workshop, tab, true, false, 4, "different");
+        bp.workshop.event(&search_test_result(before_login, 409));
+        assert_eq!(bp.workshop.sub_resume_page, Some(4));
+        bp.workshop.event(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        bp.workshop.reset_catalog_for_app(app);
+        assert!(bp.workshop.sub_resume_page.is_none());
+        assert_eq!(bp.workshop.sub_page, 1);
+        bp.workshop.reset_catalog_for_app(app + 1);
+        bp.workshop.set_language("schinese");
+        assert!(matches!(bp.workshop.list_query_command(app + 1, tab, "schinese", true, false),
+            Some(Command::QueryNativeWorkshop { app_id, page: 1, ref search, .. })
+                if app_id == app + 1 && search.is_empty()));
     }
 
     #[test]

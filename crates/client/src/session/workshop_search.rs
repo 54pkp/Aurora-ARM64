@@ -9,16 +9,90 @@ use crate::workshop::subscribed_search::{
 };
 use model::SteamId;
 use net::Connection;
-use std::sync::Weak;
+use std::{future::Future, sync::Weak};
+use tokio::sync::watch;
+
+// One current native Subscribed read per transport. A bounded watch slot
+// retires stale workers even while they await their current raw page, and
+// does not couple this lane to Browse or the legacy catalog.
+pub(super) struct SubscribedReads(watch::Sender<Option<u64>>);
+
+impl Default for SubscribedReads {
+    fn default() -> Self {
+        Self(watch::channel(None).0)
+    }
+}
+
+impl SubscribedReads {
+    pub(super) fn superseded_or_duplicate(&self, request_id: u64) -> bool {
+        self.0.borrow().is_some_and(|latest| latest >= request_id)
+    }
+
+    pub(super) fn begin(&self, request_id: u64) -> Option<SubscribedRead> {
+        if request_id & NATIVE_REQUEST_BIT == 0
+            || !self.0.send_if_modified(|current| {
+                if current.is_some_and(|old| old >= request_id) { return false; }
+                *current = Some(request_id);
+                true
+            })
+        {
+            return None;
+        }
+        Some(SubscribedRead { request_id, current: self.0.subscribe() })
+    }
+
+    pub(super) fn retire(&mut self) {
+        let _ = self.0.send_replace(None);
+        // A new transport can start afresh, but an old receiver cannot
+        // become current again even if it saw the same request number.
+        *self = Self::default();
+    }
+}
+
+pub(super) struct SubscribedRead {
+    request_id: u64,
+    current: watch::Receiver<Option<u64>>,
+}
+
+impl SubscribedRead {
+    fn is_current(&self) -> bool {
+        *self.current.borrow() == Some(self.request_id)
+    }
+
+    async fn retired(&self) {
+        let mut current = self.current.clone();
+        let _ = current.wait_for(|current| *current != Some(self.request_id)).await;
+    }
+
+    pub(super) async fn run<F: Future>(&self, read: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            _ = self.retired() => None,
+            result = read => Some(result),
+        }
+    }
+
+    pub(super) fn finish(&self, output: impl FnOnce()) {
+        let current = self.current.borrow();
+        if *current == Some(self.request_id) {
+            // Linearize the synchronous enqueue with replacement. Never
+            // hold the watch borrow across fetch or another await.
+            output();
+        }
+    }
+}
+
+pub(super) fn subscribed(caller: WorkshopQueryCaller, query_type: u32) -> bool {
+    matches!(caller, WorkshopQueryCaller::Native)
+        && crate::workshop::is_subscribed_query(query_type)
+}
 
 // The existing desktop native catalog uses the high-bit namespace for
 // WorkshopResults. Origin is the caller enum, not inferred from this number.
 pub(super) const NATIVE_REQUEST_BIT: u64 = 1 << 63;
 
 pub(super) fn selected(caller: WorkshopQueryCaller, query_type: u32, search: &str) -> bool {
-    matches!(caller, WorkshopQueryCaller::Native)
-        && crate::workshop::is_subscribed_query(query_type)
-        && !search.trim().is_empty()
+    subscribed(caller, query_type) && !search.trim().is_empty()
 }
 
 pub(super) fn admit(
@@ -39,15 +113,15 @@ pub(super) fn admit(
 
 pub(super) async fn read(
     conn: &Connection, request: SubscribedSearchRequest<'_>,
-    source: Weak<LoginEvents>, output: Sink,
+    source: Weak<LoginEvents>, output: Sink, turn: SubscribedRead,
 ) {
-    let current = || source.strong_count() != 0 && !conn.is_closed()
+    let connection_current = || source.strong_count() != 0 && !conn.is_closed()
         && conn.is_logged_on() && conn.steam_id() == request.owner;
-    let result = search_subscribed(conn, request, &current).await;
-    // The UI retains the original request ID with owner, app, language,
-    // search and requested page. Never re-key or recompute the scanner's
-    // completed global count; the UI can reject an old reload independently.
-    publish(request.request_id, result, current, &output);
+    let current = || turn.is_current() && connection_current();
+    let Some(result) = turn.run(search_subscribed(conn, request, current)).await else { return };
+    // The UI retains its own original request scope. Publish only while
+    // this turn and its transport still own the result.
+    turn.finish(|| publish(request.request_id, result, connection_current, &output));
 }
 
 fn valid_subscribed_page(request_id: u64, page: &SubscribedSearchPage) -> bool {
@@ -184,6 +258,21 @@ mod tests {
         publish(r.request_id, Err(SubscribedSearchError::Retired), || true, &gated);
         publish(r.request_id, Err(SubscribedSearchError::Timeout), || false, &gated);
         assert!(rx.try_recv().is_err());
+
+        let turns = SubscribedReads::default();
+        let old = turns.begin(r.request_id).unwrap();
+        let blank = turns.begin(r.request_id + 1).unwrap();
+        assert!(turns.begin(r.request_id + 1).is_none(), "same request is not a new read");
+        old.finish(|| publish(r.request_id, Err(SubscribedSearchError::ReadFailed), || true, &gated));
+        assert!(rx.try_recv().is_err(), "superseded failure must not enqueue");
+        let clear_id = r.request_id + 1;
+        blank.finish(|| publish(clear_id, Ok(SubscribedSearchPage {
+            request_id: clear_id, total: 0, items: vec![],
+        }), || true, &gated));
+        assert!(matches!(rx.try_recv().unwrap(), Event::WorkshopResults {
+            request_id, total: 0, ..
+        } if request_id == clear_id));
+
         // Simulate revocation in the check-to-enqueue gap. The original
         // actual scoped sink, even cloned, drops this stale response.
         publish(r.request_id, Ok(SubscribedSearchPage { request_id: r.request_id, total: 1, items: vec![] }),
@@ -196,6 +285,98 @@ mod tests {
         // A late failure carrying the old source cannot overwrite the fresh visit.
         publish(r.request_id, Err(SubscribedSearchError::ReadFailed), || true, &gated);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn w53_native_workshop_replacement_retires_obsolete_subscribed_scan() {
+        use crate::workshop::subscribed_search::search_with;
+        use proto::{CPublishedFileGetUserFilesResponse, PublishedFileDetails};
+        use std::{future::ready, time::Duration};
+        use tokio::sync::oneshot;
+
+        fn raw(id: u64, title: &str) -> PublishedFileDetails {
+            PublishedFileDetails {
+                result: Some(1), publishedfileid: Some(id), consumer_appid: Some(42),
+                file_type: Some(0), visibility: Some(0), title: Some(title.into()),
+                ..Default::default()
+            }
+        }
+
+        for clear in [false, true] {
+            let mut turns = SubscribedReads::default();
+            let (out, rx) = sink();
+            let r = SubscribedSearchRequest { page: 1, search: "alpha", ..request() };
+            let old = turns.begin(r.request_id).unwrap();
+            let (dispatched, first_started) = oneshot::channel();
+            let (release, first_reply) = oneshot::channel::<()>();
+            let out_old = out.clone();
+            let scan_old = tokio::spawn(async move {
+                let mut sent = Vec::new();
+                let mut gate = Some((dispatched, first_reply));
+                // Intentionally let the stale response reach the scanner:
+                // its original before/after-fetch checks must suffice even
+                // if the outer task cancellation loses a race.
+                let result = search_with(r, || old.is_current(), |wire| {
+                    sent.push(wire.page());
+                    let (dispatched, wait) = gate.take().expect("old scan must not send page 2");
+                    dispatched.send(()).unwrap();
+                    async move {
+                        wait.await.unwrap();
+                        Ok(CPublishedFileGetUserFilesResponse {
+                            total: Some(31), startindex: Some(0),
+                            publishedfiledetails: (1..=30).map(|id| raw(id, "alpha")).collect(),
+                            ..Default::default()
+                        })
+                    }
+                }, Duration::from_secs(2)).await;
+                assert_eq!(result.as_ref().unwrap_err(), &SubscribedSearchError::Retired);
+                old.finish(|| publish(r.request_id, result, || true, &out_old));
+                sent
+            });
+            first_started.await.unwrap();
+            assert!(!subscribed(WorkshopQueryCaller::Native, 12), "Browse has its own lane");
+            assert!(!subscribed(WorkshopQueryCaller::Legacy, WORKSHOP_QUERY_SUBSCRIBED));
+            assert!(turns.superseded_or_duplicate(r.request_id));
+            assert!(!turns.superseded_or_duplicate(r.request_id + 1));
+            let queued_b = turns.begin(r.request_id + 1).unwrap();
+            let current = turns.begin(r.request_id + 2).unwrap();
+            assert!(turns.begin(r.request_id + 1).is_none());
+            assert!(queued_b.run(async { panic!("superseded B must not start its wire read") }).await.is_none());
+            release.send(()).unwrap();
+            assert_eq!(scan_old.await.unwrap(), [1]);
+            assert!(rx.try_recv().is_err(), "obsolete success and failure are not terminal receipts");
+
+            let newest_id = r.request_id + 2;
+            let mut sent_current = Vec::new();
+            if clear {
+                // The actor uses this same turn for the native blank server
+                // page. Never invoke the nonblank search adapter for Clear.
+                assert!(!selected(WorkshopQueryCaller::Native, WORKSHOP_QUERY_SUBSCRIBED, ""));
+                current.finish(|| out(Event::WorkshopResults { request_id: newest_id, total: 1,
+                    items: vec![WorkshopEntry { id: 71, ..Default::default() }],
+                }));
+            } else {
+                let rc = SubscribedSearchRequest { request_id: newest_id, search: "gamma", ..r };
+                let result = current.run(search_with(rc, || current.is_current(), |wire| {
+                    sent_current.push(wire.page());
+                    ready(Ok(CPublishedFileGetUserFilesResponse {
+                        total: Some(1), startindex: Some(0),
+                        publishedfiledetails: vec![raw(71, "gamma")], ..Default::default()
+                    }))
+                }, Duration::from_secs(2))).await.expect("current scan must remain live");
+                current.finish(|| publish(newest_id, result, || true, &out));
+            }
+            assert_eq!(sent_current, if clear { vec![] } else { vec![1] });
+            assert!(matches!(rx.try_recv().unwrap(), Event::WorkshopResults {
+                request_id, total: 1, ref items,
+            } if request_id == newest_id && items.len() == 1 && items[0].id == 71));
+            assert!(rx.try_recv().is_err(), "only the current read may publish once");
+
+            turns.retire();
+            let next_login = turns.begin(newest_id).unwrap();
+            assert!(!current.is_current(), "old transport cannot revive across a same-ID login");
+            assert!(next_login.is_current());
+        }
     }
 
     #[test]
