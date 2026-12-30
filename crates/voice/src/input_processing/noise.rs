@@ -49,6 +49,13 @@ impl Noise {
             *self = Self::default();
             return false;
         }
+        // A full digital dropout is not a new noise measurement. Do not
+        // attenuate the next source with the previous source's learned floor;
+        // ordinary quiet, nonzero frames still use the existing thresholds.
+        if mic.iter().all(|&x| x == 0.0) {
+            *self = Self::default();
+            return false;
+        }
         const _: () = assert!(FRAME % N == 0);
         let table = basis();
         let mut bands = [0.0; FRAME];
@@ -123,7 +130,10 @@ impl Noise {
             // can't add a jump, without carrying PCM into the next hop/frame.
             for (i, (x, filtered)) in out.iter_mut().zip(reconstruction).enumerate() {
                 let edge = i.min(N - 1 - i);
-                if edge != 0 {
+                // Subband gains can spread neighboring energy into an exact
+                // zero inside a partially silent hop. Retain the input zero,
+                // including its sign, rather than inventing a mic sample.
+                if edge != 0 && *x != 0.0 {
                     let wet = edge.min(EDGE_RAMP) as f32 / EDGE_RAMP as f32;
                     let corrected = (*x + wet * (filtered - *x)).clamp(-1.0, 1.0);
                     change += (*x - corrected) * (*x - corrected);
