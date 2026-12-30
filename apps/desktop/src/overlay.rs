@@ -5985,7 +5985,7 @@ fn take_confirm_stop_key(events: &mut Vec<egui::Event>) -> Option<ConfirmStopInp
 /// Only native ordinary Exit uses this complete, visible disclosure.
 /// The other platform's original confirm component remains unchanged.
 fn draw_native_exit_confirmation(ctx: &egui::Context, theme: &Theme,
-    focus: ConfirmStopChoice, move_focus: bool, force: bool) -> (Option<ConfirmStopChoice>, bool) {
+    focus: ConfirmStopChoice, move_focus: bool, force: bool, status: &'static str) -> (Option<ConfirmStopChoice>, bool) {
     let viewport = ctx.content_rect();
     let outer = (viewport.width() * 0.90).clamp(1.0, 480.0);
     let pad = (outer * 0.055).min(20.0).round() as i8;
@@ -6002,6 +6002,8 @@ fn draw_native_exit_confirmation(ctx: &egui::Context, theme: &Theme,
                 if force { t!("Force quit current game") } else { t!("Stop this game?") }, 21.0, theme.text)).wrap());
             ui.add_space(6.0);
             let body = ui.add(egui::Label::new(w::text(t!("Unsaved game progress may be lost."), 15.0, theme.text_dim)).wrap());
+            // Current actor observation, not a guessed save/child-process phase.
+            let progress = ui.add(egui::Label::new(w::text(status, 15.0, theme.text_dim)).wrap());
             ui.add_space(12.0);
             let gap = width.min(64.0) * 0.125;
             let (cancel, stop) = ui.horizontal(|ui| {
@@ -6018,13 +6020,28 @@ fn draw_native_exit_confirmation(ctx: &egui::Context, theme: &Theme,
                 (button(ConfirmStopChoice::Cancel, t!("Cancel"), theme.text),
                  button(ConfirmStopChoice::Stop, if force { t!("Force quit current game") } else { t!("Stop game") }, theme.danger))
             }).inner;
-            let shown = [title.rect, body.rect, cancel.rect, stop.rect].into_iter().all(|rect|
+            let shown = [title.rect, body.rect, progress.rect, cancel.rect, stop.rect].into_iter().all(|rect|
                 rect.is_positive() && viewport.contains_rect(rect) && ui.clip_rect().contains_rect(rect));
             let choice = if cancel.clicked_by(egui::PointerButton::Primary) { Some(ConfirmStopChoice::Cancel) }
                 else if stop.clicked_by(egui::PointerButton::Primary) { Some(ConfirmStopChoice::Stop) }
                 else { None };
             (choice, shown && ui.is_visible() && ui.is_enabled())
         }).inner
+}
+
+// The informational Back route never carries exit authority. A real B
+// may always leave it; A/click first needs one neutral, completely visible
+// primary frame. Losing presentation revokes only this input observation.
+fn exit_readback_back_ready(
+    presented: &mut Option<u64>, frame: u64, opened: u64,
+    primary: bool, settled: bool, shown: bool, neutral: bool,
+) -> bool {
+    let ready = primary && settled && shown && presented.is_some_and(|prior| frame > prior);
+    if !shown || !settled { *presented = None; }
+    else if primary && frame > opened && neutral && presented.is_none() {
+        *presented = Some(frame);
+    }
+    ready
 }
 
 fn confirm_stop_frame(
@@ -6056,20 +6073,25 @@ fn confirm_stop_frame(
         let primary = ctx.current_pass_index() == 0 && !ctx.will_discard();
         let first = prompt.first_frame.is_none();
         let opened = *prompt.first_frame.get_or_insert(frame);
-        let ready = primary && frame > opened;
-        let clicked = egui::Modal::new(egui::Id::unique("ingame-exit-status"))
+        // The A/pointer release that opened or confirmed the old review
+        // must not immediately dismiss the now-authority-free readback.
+        let (clicked, shown) = egui::Modal::new(egui::Id::unique("ingame-exit-status"))
             .backdrop_color(Color32::from_black_alpha(155))
             .frame(egui::Frame::new().fill(theme.surface).stroke(Stroke::new(1.0, theme.border))
                 .corner_radius(theme.corner_small()).inner_margin(egui::Margin::same(20)))
             .show(ctx, |ui| {
                 ui.set_max_width((ctx.content_rect().width() * 0.8).min(440.0));
-                ui.label(w::text_bold(t!("Exit game"), 21.0, theme.text));
-                ui.label(egui::RichText::new(explanation).color(theme.text_dim));
+                let title = ui.label(w::text_bold(t!("Exit game"), 21.0, theme.text));
+                let detail = ui.add(egui::Label::new(egui::RichText::new(explanation).color(theme.text_dim)).wrap());
                 ui.add_space(8.0);
                 let response = ui.button(t!("Back"));
                 if first { response.request_focus(); }
-                response.clicked_by(egui::PointerButton::Primary)
+                let shown = [title.rect, detail.rect, response.rect].into_iter().all(|rect|
+                    rect.is_positive() && ctx.content_rect().contains_rect(rect) && ui.clip_rect().contains_rect(rect));
+                (response.clicked_by(egui::PointerButton::Primary), shown && ui.is_visible() && ui.is_enabled())
             }).inner;
+        let ready = exit_readback_back_ready(&mut prompt.presented, frame, opened, primary,
+            !ctx.will_discard(), shown, neutral && key.is_none() && !clicked);
         if exit || matches!(key, Some(ConfirmStopInput::Back))
             || (ready && (clicked || matches!(key, Some(ConfirmStopInput::Accept)))) {
             // The same original Exit row owns the return focus; this is
@@ -6094,7 +6116,9 @@ fn confirm_stop_frame(
     let move_focus = first || matches!(key, Some(ConfirmStopInput::Select(_)));
     let native = GameStopReview::native_ticket_required(&app.state, prompt.game.0);
     let (click, complete) = if native {
-        draw_native_exit_confirmation(ctx, theme, focus, move_focus, prompt.route.force_review())
+        let status = GameStopReview::status_text_in(ctx, &app.state, prompt.game.0,
+            Some(prompt.route), (stamp.login, stamp.instance), false);
+        draw_native_exit_confirmation(ctx, theme, focus, move_focus, prompt.route.force_review(), status)
     } else {
         (crate::bigpicture::steam_skin_overlay::draw_confirm_stop(ctx, theme, focus, move_focus), true)
     };
@@ -8968,6 +8992,27 @@ mod overlay_return_tests {
         for live in [Some(48), Some(49), None] {
             assert_eq!(route.take_dispatch(true, live), None, "no elapsed time reopens authority");
         }
+    }
+
+    #[test]
+    fn w52_exit_readback_waits_for_fresh_visible_neutral_frame() {
+        let mut presented = None;
+        assert!(!exit_readback_back_ready(&mut presented, 10, 10, true, true, true, true));
+        // A release/repeat carried across the review transition is not neutral.
+        assert!(!exit_readback_back_ready(&mut presented, 11, 10, true, true, true, false));
+        assert_eq!(presented, None);
+        assert!(!exit_readback_back_ready(&mut presented, 12, 10, true, true, true, true));
+        assert_eq!(presented, Some(12));
+        // A second paint pass cannot spend the same input edge.
+        assert!(!exit_readback_back_ready(&mut presented, 12, 10, false, true, true, true));
+        assert_eq!(presented, Some(12));
+        assert!(exit_readback_back_ready(&mut presented, 13, 10, true, true, true, false));
+        assert!(!exit_readback_back_ready(&mut presented, 14, 10, true, true, false, false));
+        assert_eq!(presented, None);
+        assert!(!exit_readback_back_ready(&mut presented, 15, 10, true, false, true, true));
+        assert!(!exit_readback_back_ready(&mut presented, 16, 10, true, true, true, false));
+        assert!(!exit_readback_back_ready(&mut presented, 17, 10, true, true, true, true));
+        assert!(exit_readback_back_ready(&mut presented, 18, 10, true, true, true, false));
     }
 
     #[test]

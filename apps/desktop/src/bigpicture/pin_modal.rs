@@ -2032,28 +2032,17 @@ impl PinLockModal {
         // Feedback line (wrong attempts remaining / cooldown countdown / confirm mismatch / saved notice).
         let feedback_text = if entry_ready { self.display_feedback(danger, accent, body_fg) }
             else { Some((t!("Release controls to continue.").to_owned(), body_fg)) };
-        if compact.is_some() {
-            PinFeedbackPresentation::new(entry_ready, self.feedback, self.error_started_at)
-                .reset_if_replaced(&mut self.feedback_presentation, &ctx, ui.layer_id());
-        }
-        if let Some((msg, col)) = feedback_text.as_ref() && let Some(l) = compact {
-            let id = footer_id.with(("compact-feedback", screen.min.x.to_bits(), screen.min.y.to_bits(),
-                screen.max.x.to_bits(), screen.max.y.to_bits(), s.to_bits()));
-            super::steam_ui::modals::paint_pin_feedback(ui, &p,
-                Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), l.feedback_h)),
-                id, msg, *col, s, armed, feedback_scroll);
-        } else if let Some((msg, col)) = feedback_text.as_ref() {
-            paint::line(
-                &p,
-                pos2(inner.center().x, y + 10.0 * s),
-                Align2::CENTER_CENTER,
-                msg,
-                w::font_semibold(14.0 * s),
-                *col,
-                inner.width(),
+        PinFeedbackPresentation::new(entry_ready, self.feedback, self.error_started_at)
+            .reset_if_replaced(&mut self.feedback_presentation, &ctx, ui.layer_id());
+        let feedback_h = compact.map_or(28.0 * s, |layout| layout.feedback_h);
+        if let Some((msg, col)) = feedback_text.as_ref() {
+            let feedback_rect =
+                Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), feedback_h));
+            paint_native_pin_feedback(
+                ui, &p, feedback_rect, footer_id, msg, *col, s, armed, feedback_scroll,
             );
         }
-        y += compact.map_or(28.0 * s, |l| l.feedback_h);
+        y += feedback_h;
 
         let cell_radius = CornerRadius::same(if steam { 6 } else { 10 });
         let locked_out = input_locked;
@@ -2634,6 +2623,26 @@ impl PinPointerAim {
 
 fn pin_rect_key(rect: Rect) -> [u32; 4] {
     [rect.left().to_bits(), rect.top().to_bits(), rect.right().to_bits(), rect.bottom().to_bits()]
+}
+
+// Use the wrapped/scrollable feedback region on both native card sizes.
+// Long translations can overflow even when all keypad rows fit without reflow.
+#[allow(clippy::too_many_arguments)]
+fn paint_native_pin_feedback(
+    ui: &Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    modal_id: Id,
+    text: &str,
+    color: Color32,
+    scale: f32,
+    armed: bool,
+    scroll: f32,
+) {
+    let id = modal_id.with(("native-feedback", pin_rect_key(rect), scale.to_bits()));
+    super::steam_ui::modals::paint_pin_feedback(
+        ui, painter, rect, id, text, color, scale, armed, scroll,
+    );
 }
 
 fn pin_footer_clicked(ui: &Ui, rect: Rect, id: Id, aim: PinPointerAim) -> bool {
@@ -4780,6 +4789,76 @@ mod tests {
         assert_eq!(pin_host_layout(half, 1.5, Some(lower)), pin_host_layout(half, 1.5, None));
         let (body, footer) = pin_host_layout(full, 1.5, Some(full));
         assert!(!body.is_positive() && pin_footer_targets(footer, 1.5).is_none());
+    }
+
+    #[test]
+    fn m24r_native_feedback_wraps_in_both_card_sizes_without_moving_keys() {
+        let long_wrong = "Falsche PIN. Die verbleibenden Eingabeversuche werden nach dem nächsten Versuch aktualisiert. ".repeat(12);
+        let long_cooldown = "Zu viele falsche Eingabeversuche; erneut versuchen nach Ablauf der Wartezeit. ".repeat(12);
+        for (size, requested, compact) in [(vec2(640.0, 760.0), 1.0, false), (vec2(310.0, 390.0), 1.5, true)] {
+            let ctx = egui::Context::default();
+            let viewport = Rect::from_min_size(pos2(0.0, 0.0), size);
+            let mut prior = None;
+            let attempt = std::time::Instant::now();
+            let mut first_text_y = None;
+            let mut cooldown_text_y = None;
+            let mut stable_keys = None;
+            for frame in 0..5 {
+                let text = if frame < 2 { &long_wrong } else { &long_cooldown };
+                let feedback = if frame < 2 {
+                    PinFeedback::WrongAttempts { remaining: 2 }
+                } else {
+                    PinFeedback::Cooldown { remaining_secs: 11 - frame as u64 }
+                };
+                let mut area = Rect::NOTHING;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(viewport), focused: true, ..Default::default()
+                }, |ui| {
+                    let (screen, footer) = pin_host_layout(ui.max_rect().intersect(ui.clip_rect()).intersect(viewport), requested, None);
+                    let layout = native_pin_layout(screen, requested, PinInputMode::Numeric).unwrap();
+                    assert_eq!(layout.compact.is_some(), compact);
+                    let NativePinLayout { inner, compact, scale, mode_h, gap, cell_h, confirm_h, minimum, .. } = layout;
+                    let dot_r = (8.0 * scale).clamp(5.0, 14.0);
+                    let y = inner.top() + compact.map_or(62.0 * scale + 2.0 * dot_r + 18.0 * scale,
+                        |l| l.title_h + l.prompt_h + l.dots_h);
+                    let h = compact.map_or(28.0 * scale, |l| l.feedback_h);
+                    area = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), h));
+                    let grid_y = area.bottom() + compact.map_or(mode_h + gap, |l| l.mode_h);
+                    let available_h = (inner.bottom() - grid_y - confirm_h - gap * 1.5).max(cell_h * 2.0);
+                    let key_h = compact.map_or(((available_h - gap * 3.0) / 4.0).min(cell_h).max(MIN_KEYPAD_CELL_PX), |l| l.cell_h);
+                    let key_w = ((inner.width() - 2.0 * gap) / 3.0).max(minimum);
+                    let keys = std::array::from_fn::<_, 12, _>(|i| Rect::from_min_size(
+                        pos2(inner.left() + (i % 3) as f32 * (key_w + gap), grid_y + (i / 3) as f32 * (key_h + gap)),
+                        vec2(key_w, key_h),
+                    ));
+                    assert!(keys.iter().all(|r| r.is_positive() && screen.contains_rect(*r)
+                        && !area.intersect(*r).is_positive() && !footer.intersect(*r).is_positive()));
+                    assert_eq!(*stable_keys.get_or_insert(keys), keys);
+                    // A new request can occupy exactly the old card geometry.
+                    if frame == 4 { prior = None; }
+                    PinFeedbackPresentation::new(true, Some(feedback), Some(attempt))
+                        .reset_if_replaced(&mut prior, &ctx, ui.layer_id());
+                    paint_native_pin_feedback(
+                        ui, ui.painter(), area, Id::unique("same-native-card"), text, Color32::RED,
+                        scale, true, if matches!(frame, 1 | 3) { 24.0 } else { 0.0 },
+                    );
+                });
+                output.textures_delta.clear(); // No GPU texture upload in this offline fixture.
+                let (shape, clip) = output.shapes.iter().find_map(|clipped| {
+                    let egui::Shape::Text(shape) = &clipped.shape else { return None };
+                    (shape.galley.job.text == *text).then_some((shape, clipped.clip_rect))
+                }).expect("unelided status must be available within the scroll region");
+                assert_eq!(clip, area);
+                assert!(!shape.galley.elided && shape.galley.rows.len() > 1);
+                match frame {
+                    0 => first_text_y = Some(shape.pos.y),
+                    1 => assert!(shape.pos.y < first_text_y.unwrap()),
+                    2 => { assert_eq!(shape.pos.y, area.top()); cooldown_text_y = Some(shape.pos.y); }
+                    3 => assert!(shape.pos.y < cooldown_text_y.unwrap()),
+                    _ => assert_eq!(shape.pos.y, cooldown_text_y.unwrap()),
+                }
+            }
+        }
     }
 
     #[test]
