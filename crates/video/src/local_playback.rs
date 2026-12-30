@@ -27,7 +27,7 @@ fn complete_nals(sample: &[u8], len: usize) -> bool {
 
 /// Validate actual in-memory data, not merely the container's declared size.
 /// The caller retains responsibility for verifying the publication digest.
-pub(crate) fn validate_access_units(track: &Track, bytes: &[u8], live: impl Fn() -> bool) -> bool {
+pub(crate) fn valid_video_index(track: &Track, len: usize, live: impl Fn() -> bool) -> bool {
     let Codec::H264 { nal_len, sps, pps } = &track.codec else { return false; };
     if !(1..=4).contains(nal_len) || sps.is_empty() || pps.is_empty()
         || sps.len() > 32 || pps.len() > 256
@@ -46,12 +46,17 @@ pub(crate) fn validate_access_units(track: &Track, bytes: &[u8], live: impl Fn()
             return false;
         }
         let Some(end) = sample.offset.checked_add(sample.size) else { return false; };
-        let Some(data) = bytes.get(sample.offset..end) else { return false; };
-        if !complete_nals(data, *nal_len) { return false; }
+        if sample.size == 0 || sample.size > MAX_ACCESS_UNIT || end > len { return false; }
         previous_dts = Some(sample.dts);
         previous_end = end;
     }
     live()
+}
+
+pub(crate) fn validate_access_units(track: &Track, bytes: &[u8], live: impl Fn() -> bool) -> bool {
+    let Codec::H264 { nal_len, .. } = &track.codec else { return false; };
+    valid_video_index(track, bytes.len(), &live) && track.samples.iter().all(|s|
+        live() && sample_bytes(s, bytes).is_some_and(|data| complete_nals(data, *nal_len))) && live()
 }
 
 #[cfg(test)]
@@ -849,6 +854,20 @@ fn codec_epoch_call<T>(sh: &Shared, epoch: u64, call: impl FnOnce() -> Result<T,
     result.map(Some)
 }
 
+/// A decoder can ask only for the current indexed sample. The descriptor
+/// reader fills one reusable, bounded AU per worker; memory-backed playback
+/// continues to borrow from the original verified image without copying.
+pub(crate) trait PacketRead: Sync {
+    fn packet<'a>(&'a self, sample: &mp4::Sample, scratch: &'a mut Vec<u8>,
+        live: &dyn Fn() -> bool) -> Result<&'a [u8], String>;
+}
+impl PacketRead for Vec<u8> {
+    fn packet<'a>(&'a self, sample: &mp4::Sample, _: &'a mut Vec<u8>,
+        _: &dyn Fn() -> bool) -> Result<&'a [u8], String> {
+        sample_bytes(sample, self).ok_or_else(|| "Invalid local packet range".into())
+    }
+}
+
 fn sample_bytes<'a>(sample: &mp4::Sample, bytes: &'a [u8]) -> Option<&'a [u8]> {
     (sample.size != 0 && sample.size <= MAX_ACCESS_UNIT)
         .then(|| bytes.get(sample.offset..sample.offset.checked_add(sample.size)?))?
@@ -940,7 +959,7 @@ fn selection_seek_start(
 }
 
 fn run_epoch(
-    sh: &Shared, epoch: u64, track: &Track, bytes: &[u8], target: i64,
+    sh: &Shared, epoch: u64, track: &Track, bytes: &dyn PacketRead, target: i64,
     dec: &mut codec::Decoder, output: impl FnMut(codec::Frame) -> Result<bool, String>,
 ) -> Result<(), String> {
     let Some(start) = seek_start(track, target, || current(sh, epoch)) else { return Ok(()); };
@@ -950,17 +969,18 @@ fn run_epoch(
 // True means the decoder acknowledged EOF after the last AU and all delayed
 // pictures. Cancellation or an authorized early stop is not an EOF receipt.
 fn run_epoch_from(
-    sh: &Shared, epoch: u64, track: &Track, bytes: &[u8], start: usize,
+    sh: &Shared, epoch: u64, track: &Track, bytes: &dyn PacketRead, start: usize,
     dec: &mut codec::Decoder, mut output: impl FnMut(codec::Frame) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let mut packet = Vec::new();
+    let mut raw_scratch = Vec::new();
     for index in start..=track.samples.len() {
         if !current(sh,epoch) {return Ok(false);}
         let item = match track.samples.get(index) {
             None => None,
             Some(sample) => {
                 let (pts,dts)=times(sample,track.delay,track.timescale).ok_or("Invalid local packet timestamp")?;
-                let raw = sample_bytes(sample,bytes).ok_or("Invalid local packet range")?;
+                let raw = bytes.packet(sample, &mut raw_scratch, &|| current(sh,epoch))?;
                 let au = match &track.codec {
                     Codec::H264{nal_len,sps,pps} => {
                         if !avc_packet(raw,*nal_len,(index==start || sample.key).then_some((sps,pps)),&mut packet) {
@@ -1145,7 +1165,7 @@ impl PictureReadback {
 }
 
 fn decode_video_epoch(
-    sh: &Shared, epoch: u64, t: &Track, b: &[u8], spans: &[(i64,i64)],
+    sh: &Shared, epoch: u64, t: &Track, b: &dyn PacketRead, spans: &[(i64,i64)],
     target: i64, start: usize, selection: Option<crate::native_file::SelectionBounds>,
     dec: &mut codec::Decoder,
 ) -> Result<PictureReadback,String> {
@@ -1252,7 +1272,7 @@ fn decode_epoch_result<T>(sh: &Shared, epoch: u64, result: Result<T, String>) ->
     Err(error)
 }
 
-fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)],
+fn video(sh:&Shared,t:&Track,b:&dyn PacketRead,spans:&[(i64,i64)],
     indexed_tail: Option<IndexedTail>)->Result<(),String>{
     let mut dec=codec::Decoder::h264().map_err(|e|e.to_string())?;
     let selection = sh.local.as_ref().and_then(|c| c.selection_bounds());
@@ -1331,7 +1351,7 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)],
 
 /// Each decoder lives wholly on its own worker. Scope joins all PCM work
 /// before the reader's terminal receipt can become available.
-pub(crate) fn play_verified(sh:&Arc<Shared>,movie:&mp4::Movie,bytes:&[u8],
+pub(crate) fn play_verified(sh:&Arc<Shared>,movie:&mp4::Movie,bytes:&dyn PacketRead,
     spans: &[(i64,i64)], indexed_tail: Option<IndexedTail>)->Result<(),String>{
     let t=movie.video().ok_or("Missing local video")?;
     let selection = sh.local.as_ref().ok_or("Missing local playback authorization")?.selection_bounds();
@@ -1371,7 +1391,7 @@ pub(crate) fn play_verified(sh:&Arc<Shared>,movie:&mp4::Movie,bytes:&[u8],
 }
 
 #[cfg(target_os="linux")]
-fn audio(sh:&Shared,t:&Track,b:&[u8])->Result<(),String>{
+fn audio(sh:&Shared,t:&Track,b:&dyn PacketRead)->Result<(),String>{
     let Codec::Aac{config,..}=&t.codec else{return Err("Unsupported local audio".into());};
     let mut dec=codec::Decoder::aac(config).map_err(|e|e.to_string())?;
     // A failed stop/reset of a retired PCM sink is a device-path failure,
@@ -1443,7 +1463,7 @@ fn audio(sh:&Shared,t:&Track,b:&[u8])->Result<(),String>{
 }
 
 #[cfg(not(target_os="linux"))]
-fn audio(_: &Shared,_: &Track,_: &[u8])->Result<(),String>{
+fn audio(_: &Shared,_: &Track,_: &dyn PacketRead)->Result<(),String>{
     Err("Verified local codec is unavailable on this platform".into())
 }
 
