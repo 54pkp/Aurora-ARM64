@@ -4524,13 +4524,22 @@ pub(crate) mod zoo {
 
     #[test]
     fn w52_scale_exit_d01_fades_outgoing_card_without_fading_next_layer() {
-        for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
+        // A sibling aperture needs its own veil; a nested one shares the
+        // already-painted root veil. Both foreground ranges remain independent.
+        for (scale, nested) in [1.0, 1.15, 1.25, 1.42, 1.5]
+            .into_iter().flat_map(|s| [(s, false), (s, true)])
+        {
             let ctx = egui::Context::default();
             let mut textures = crate::test_textures::FrameTextures::default();
             let animated = !motion_low_power();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 390.0));
             let card = Rect::from_center_size(screen.center(), vec2(310.0, 144.0));
-            let next_screen = screen.shrink(8.0);
+            let next_screen = if nested {
+                screen.shrink(8.0)
+            } else {
+                screen.translate(vec2(screen.width(), 0.0)).shrink(8.0)
+            };
+            let viewport = screen.union(next_screen);
             let next_card = Rect::from_center_size(next_screen.center(), vec2(220.0, 110.0));
             let next_mark = Rect::from_min_size(next_card.min + vec2(20.0, 27.0), vec2(15.0, 15.0));
             let ink = Color32::from_rgb(90, 160, 220);
@@ -4539,7 +4548,7 @@ pub(crate) mod zoo {
                 let mut foreground = Rect::NOTHING;
                 let mut marker = Rect::NOTHING;
                 let mut output = ctx.run_ui(egui::RawInput {
-                    screen_rect: Some(screen), time: Some(time), focused: true,
+                    screen_rect: Some(viewport), time: Some(time), focused: true,
                     ..Default::default()
                 }, |ui| {
                     let (shown, chrome, guard) = paint_d01_entrance_gated(
@@ -4568,14 +4577,21 @@ pub(crate) mod zoo {
                     _ => None,
                 }).collect::<Vec<_>>();
                 let expected_dim = (255.0 * super::super::modal_backdrop_paint::D01_DIM * extent).round() as u8;
-                if extent > 0.0 {
+                if cover && nested {
+                    // Once the settled child is painted, the shared veil is
+                    // raised in place, not painted twice or faded by the old guard.
+                    assert_eq!(fills(screen), vec![Color32::from_black_alpha(217)]);
+                    assert!(fills(next_screen).is_empty(), "nested child must not double-dim");
+                } else if extent > 0.0 {
                     assert_eq!(fills(screen), vec![Color32::from_black_alpha(expected_dim)]);
                 } else {
                     assert!(fills(screen).is_empty(), "zero extent leaves no veil");
                 }
                 if cover {
                     assert_eq!(fills(next_mark), vec![next_ink]);
-                    assert_eq!(fills(next_screen), vec![Color32::from_black_alpha(217)]);
+                    if !nested {
+                        assert_eq!(fills(next_screen), vec![Color32::from_black_alpha(217)]);
+                    }
                 }
                 (foreground, fills(marker))
             };
@@ -4583,6 +4599,9 @@ pub(crate) mod zoo {
             let entered = sample(2.125, 0.8, false);
             let alpha = if animated { css_motion_progress(0.25, 0.16, 0.86, 0.43, 0.99) } else { 1.0 };
             assert_eq!(entered.1, vec![ink.gamma_multiply(alpha)]);
+            let alone = sample(2.14, 0.4, false);
+            assert_eq!(alone.0, entered.0);
+            assert_eq!(alone.1, vec![ink.gamma_multiply(alpha * 0.5)]);
             let half = sample(2.15, 0.4, true);
             assert_eq!(half.0, entered.0, "an early exit keeps the last entry pose");
             assert_eq!(half.1, vec![ink.gamma_multiply(alpha * 0.5)]);
@@ -10372,16 +10391,29 @@ mod tests {
                     "PageDown reading must block Confirm ({tag})"
                 );
 
-                // Stick scroll blocks simultaneous Confirm press.
+                // PageDown may already reach the last line (e.g. zh at 720p).
+                // Move away from that edge before proving forward stick motion.
+                let stick_up = run_frame(vec![], 0.0, -40.0, true, true, None);
+                assert!(stick_up.scroll_pos >= 0.0 && stick_up.scroll_pos < page_read.scroll_pos);
+                assert!(!stick_up.outcome.confirm_activated && !stick_up.press_leftover);
                 let stick_read = run_frame(vec![], 0.0, 40.0, true, true, None);
                 assert!(
-                    stick_read.scroll_pos > page_read.scroll_pos,
+                    stick_read.scroll_pos > stick_up.scroll_pos,
                     "stick must scroll uninstall disclosure ({tag} @{size:?})"
                 );
                 assert!(
                     !stick_read.outcome.confirm_activated && !stick_read.press_leftover,
                     "stick reading must block Confirm ({tag})"
                 );
+
+                // At the real layout limit, another reading edge must neither
+                // overscroll nor leak the simultaneous affirmative press.
+                let end = run_frame(vec![], 0.0, f32::MAX, true, true, None);
+                let held = run_frame(vec![], 0.0, 40.0, true, true, None);
+                assert!(end.scroll_pos.is_finite() && end.scroll_pos >= stick_read.scroll_pos);
+                assert_eq!(held.scroll_pos, end.scroll_pos);
+                assert!(!end.outcome.confirm_activated && !end.press_leftover);
+                assert!(!held.outcome.confirm_activated && !held.press_leftover);
 
                 // Fresh non-scrolling frame still allows explicit Confirm.
                 let clean = run_frame(vec![], 0.0, 0.0, true, true, None);
