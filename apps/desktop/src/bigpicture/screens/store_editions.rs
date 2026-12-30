@@ -8,7 +8,10 @@ use crate::bigpicture::steam_skin_store_extra as skin;
 use egui::{Id, Rect, Ui, pos2};
 use i18n::t;
 use model::AppId;
-use store::{Details, edition_options::{EditionGroup, EditionPackage, PackagePrice}};
+use store::{
+    Details,
+    edition_options::{EditionGroup, EditionOptions, EditionPackage, EditionPriceAbsence, PackagePrice},
+};
 use crate::builtin::store::PackageObservation;
 use super::library_search_entry::{StoreLibraryProvenance, store_library_provenance};
 use std::collections::HashMap;
@@ -85,6 +88,8 @@ impl Scope {
 struct Comparison<'a> {
     scope: Scope,
     groups: &'a [EditionGroup],
+    options: Option<&'a EditionOptions>,
+    is_free: bool,
     evidence: HashMap<u32, PackageObservation>,
 }
 
@@ -93,8 +98,11 @@ impl<'a> Comparison<'a> {
         login: u64, visit: u64, language: &'static str) -> Option<Self>
     {
         let scope = Scope::current(state, details, app, demo, login, visit, language)?;
-        Self::from_scoped_reader(scope, |app, market, currency|
-            details.edition_options.for_current(app, market, currency))
+        let mut comparison = Self::from_scoped_reader(scope, |app, market, currency|
+            details.edition_options.for_current(app, market, currency))?;
+        comparison.options = Some(&details.edition_options);
+        comparison.is_free = details.is_free;
+        Some(comparison)
     }
 
     // Preserve the unavailable/empty state for a non-payable App unless
@@ -106,11 +114,32 @@ impl<'a> Comparison<'a> {
                     price.amount_for_currency(&self.scope.currency)).is_some_and(|amount| amount > 0))
     }
 
+    fn has_inspectable_row(&self) -> bool {
+        self.groups.iter().flat_map(|group| &group.packages).any(|row|
+            row.price.as_ref().and_then(|price|
+                price.amount_for_currency(&self.scope.currency)).is_some())
+    }
+
+    fn price_absence(&self, package_id: u32) -> Option<EditionPriceAbsence> {
+        self.options?.price_absence(
+            self.scope.app,
+            &self.scope.market,
+            &self.scope.currency,
+            package_id,
+        )
+    }
+
     fn from_scoped_reader(scope: Scope,
         read: impl FnOnce(AppId, &str, &str) -> Option<&'a [EditionGroup]>) -> Option<Self>
     {
         let groups = read(scope.app, &scope.market, &scope.currency)?;
-        Some(Self { scope, groups, evidence: HashMap::new() })
+        Some(Self {
+            scope,
+            groups,
+            options: None,
+            is_free: false,
+            evidence: HashMap::new(),
+        })
     }
 
     #[cfg(test)]
@@ -120,13 +149,46 @@ impl<'a> Comparison<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowPriceState {
+    Quoted(u64),
+    Missing,
+    CurrencyMismatch,
+}
+
+fn row_price_state(
+    package: &EditionPackage,
+    currency: &str,
+    absence: Option<EditionPriceAbsence>,
+) -> RowPriceState {
+    if let Some(amount) = package.price.as_ref().and_then(|price| price.amount_for_currency(currency)) {
+        return RowPriceState::Quoted(amount);
+    }
+    if let Some(price) = package.price.as_ref() {
+        let code = price.currency.trim();
+        if !code.is_empty() && !code.eq_ignore_ascii_case(currency) {
+            return RowPriceState::CurrencyMismatch;
+        }
+        return RowPriceState::Missing;
+    }
+    match absence {
+        Some(EditionPriceAbsence::CurrencyMismatch) => RowPriceState::CurrencyMismatch,
+        _ => RowPriceState::Missing,
+    }
+}
+
+fn format_minor_units(amount: u64, currency: &str) -> String {
+    format!("{}.{:02} {}", amount / 100, amount % 100, currency.to_ascii_uppercase())
+}
+
 // Show only the explicit amount on that package row. Store amounts are
 // price_in_cents_with_discount; integer formatting retains each minor unit,
 // including currencies whose general UI formatting rounds to whole numbers.
 // Include the denomination, not an ambiguous dollar/yen symbol.
+#[cfg(test)]
 fn row_price(package: &EditionPackage, currency: &str) -> Option<String> {
     let amount = package.price.as_ref()?.amount_for_currency(currency)?;
-    Some(format!("{}.{:02} {}", amount / 100, amount % 100, currency.to_ascii_uppercase()))
+    Some(format_minor_units(amount, currency))
 }
 
 fn comparison_amount(base: &str, currency: &str, initial: u64, discount: u8) -> String {
@@ -142,9 +204,24 @@ fn comparison_amount(base: &str, currency: &str, initial: u64, discount: u8) -> 
     value
 }
 
-#[derive(Clone, Copy)]
-enum EditionCopy { Loading, Busy, Retry, TermsUnknown, Members, Partial, MembersUnknown,
-    Next, Owned, NotInCatalog, LicenseUnknown }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditionCopy {
+    Loading,
+    Busy,
+    Retry,
+    TermsUnknown,
+    Members,
+    Partial,
+    MembersUnknown,
+    Next,
+    Owned,
+    NotInCatalog,
+    LicenseUnknown,
+    PriceMissing,
+    CurrencyUnavailable,
+    FreeReadOnly,
+    InspectUnavailable,
+}
 
 impl EditionCopy {
     fn text(self, lang: i18n::Lang) -> &'static str {
@@ -161,6 +238,10 @@ impl EditionCopy {
             Owned => ["In current library", "在当前库中", "В текущей библиотеке", "Dans la bibliothèque actuelle", "En la biblioteca actual"],
             NotInCatalog => ["Not in current library", "不在当前库中", "Нет в текущей библиотеке", "Absent de la bibliothèque actuelle", "No está en la biblioteca actual"],
             LicenseUnknown => ["Library status unknown", "库状态未知", "Статус библиотеки неизвестен", "État de la bibliothèque inconnu", "Estado de biblioteca desconocido"],
+            PriceMissing => ["Price not provided", "未提供价格", "Цена не указана", "Prix non renseigné", "Precio no indicado"],
+            CurrencyUnavailable => ["Not available in current region or currency", "当前地区或币种不可查", "Недоступно для текущего региона или валюты", "Indisponible dans la région ou la devise actuelle", "No disponible en la región o moneda actual"],
+            FreeReadOnly => ["Free (read-only)", "免费（只读）", "Бесплатно (только чтение)", "Gratuit (lecture seule)", "Gratis (solo lectura)"],
+            InspectUnavailable => ["Package details unavailable without a regional price", "无当前地区报价，无法查看软件包明细", "Сведения о комплекте недоступны без региональной цены", "Détail du lot indisponible sans prix régional", "Detalles del paquete no disponibles sin precio regional"],
         };
         values[match lang {
             i18n::Lang::English => 0,
@@ -209,6 +290,47 @@ fn advance_members(previous: Option<MemberCursor>, row: Id, offer: Id, len: usiz
     let count = len.div_ceil(MEMBERS_PER_PAGE);
     let page = previous.filter(|x| x.row == row && x.offer == offer).map_or(0, |x| x.page + 1);
     (page < count).then_some(MemberCursor { row, offer, page })
+}
+
+fn build_membership(
+    cursor: MemberCursor,
+    row_id: Id,
+    apps: &[(AppId, String)],
+    complete: bool,
+    state: &client::State,
+    lang: i18n::Lang,
+) -> Option<card::MembershipContent> {
+    if cursor.row != row_id || apps.is_empty() {
+        return None;
+    }
+    let pages = apps.len().div_ceil(MEMBERS_PER_PAGE);
+    if cursor.page >= pages {
+        return None;
+    }
+    let header = if complete { EditionCopy::Members } else { EditionCopy::Partial };
+    let title = format!("{} · {}/{}", header.text(lang), cursor.page + 1, pages);
+    let lines = member_page(apps, cursor.page)
+        .iter()
+        .map(|(app, name)| member_line(name, store_library_provenance(state, *app, false), lang))
+        .collect();
+    Some(card::MembershipContent { title, lines })
+}
+
+// While flipping pages of an active Ready member list on a long-titled row,
+// keep the full name steadily expanded across all pages instead of toggling
+// it off and on with every A press.
+fn disclosure_toggle_for_activation(
+    id: Id,
+    shown: Option<Id>,
+    member_choice: Option<MemberCursor>,
+    has_member_pages: bool,
+) -> Option<Id> {
+    let wants_disclosure = if has_member_pages {
+        member_choice.is_some_and(|cursor| cursor.row == id)
+    } else {
+        shown != Some(id)
+    };
+    (wants_disclosure != (shown == Some(id))).then_some(id)
 }
 
 fn inspect_note() -> &'static str {
@@ -446,7 +568,7 @@ fn recover_edition(bp:&mut BigPicture,ui:&Ui,scope:Option<&Scope>,choices:&[(u32
 type EditionRow<'a> = (Id, u32, card::Layout, &'a str, bool);
 
 fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Option<Id>,
-    left: f32, width: f32, s: f32, text_factor: f32, y: &mut f32,
+    unavailable_notice: Option<Id>, left: f32, width: f32, s: f32, text_factor: f32, y: &mut f32,
     members: Option<(MemberCursor, &client::State)>) -> (Vec<EditionRow<'a>>, Option<Id>)
 {
     let mut rows = Vec::new();
@@ -455,7 +577,11 @@ fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Opt
     let context = format!("{} · {}", comparison.scope.market, comparison.scope.currency);
     *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, &context, false) + 5.0 * s;
     *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, quote_note(), false) + 5.0 * s;
-    *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, inspect_note(), false) + 10.0 * s;
+    if comparison.has_inspectable_row() {
+        *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, inspect_note(), false) + 10.0 * s;
+    } else {
+        *y += 5.0 * s;
+    }
     for group in comparison.groups {
         // A missing group title is not an inferred default edition.
         if let Some(title) = group.title.as_deref().filter(|x| !x.trim().is_empty()) {
@@ -464,39 +590,166 @@ fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Opt
         for package in &group.packages {
             let name = package.name.as_deref().filter(|x| !x.trim().is_empty())
                 .unwrap_or_else(|| t!("Unknown"));
-            let quote = row_price(package, &comparison.scope.currency);
-            let base = format!("{}: {}", t!("Price"), quote.as_deref().unwrap_or_else(|| t!("Unknown")));
+            let state_kind = row_price_state(
+                package,
+                &comparison.scope.currency,
+                comparison.price_absence(package.package_id),
+            );
+            let quote = match state_kind {
+                RowPriceState::Quoted(value) => {
+                    Some((value, format_minor_units(value, &comparison.scope.currency)))
+                }
+                RowPriceState::Missing | RowPriceState::CurrencyMismatch => None,
+            };
+            let known = quote.is_some();
+            let base = format!(
+                "{}: {}",
+                t!("Price"),
+                quote.as_ref().map_or_else(|| t!("Unknown"), |(_, formatted)| formatted.as_str())
+            );
             let lang = i18n::language();
             let id = comparison.scope.row_id(package.package_id);
-            let observation = comparison.evidence.get(&package.package_id).filter(|_| quote.is_some());
+            let observation = comparison.evidence.get(&package.package_id).filter(|_| known);
             let mut amount = base.clone();
-            if let Some(PackageObservation::Ready(terms)) = observation {
-                amount = comparison_amount(&base, &comparison.scope.currency, terms.initial(), terms.discount_percent());
-                let copy = if terms.included_apps().is_empty() { EditionCopy::MembersUnknown } else { EditionCopy::Next };
-                amount.push_str(&format!("\n{}", copy.text(lang)));
-            } else if let Some(copy) = observation.and_then(observation_copy) {
-                amount.push_str(&format!("\n{}", copy.text(lang)));
+            if let Some((minor_units, _)) = quote {
+                if let Some(PackageObservation::Ready(terms)) = observation {
+                    amount = comparison_amount(&base, &comparison.scope.currency, terms.initial(), terms.discount_percent());
+                    if comparison.is_free && minor_units == 0 {
+                        amount.push_str(&format!("\n{}", EditionCopy::FreeReadOnly.text(lang)));
+                    }
+                    let copy = if terms.included_apps().is_empty() {
+                        EditionCopy::MembersUnknown
+                    } else {
+                        EditionCopy::Next
+                    };
+                    amount.push_str(&format!("\n{}", copy.text(lang)));
+                } else {
+                    if comparison.is_free && minor_units == 0 {
+                        amount.push_str(&format!("\n{}", EditionCopy::FreeReadOnly.text(lang)));
+                    }
+                    if let Some(copy) = observation.and_then(observation_copy) {
+                        amount.push_str(&format!("\n{}", copy.text(lang)));
+                    }
+                }
+            } else {
+                let hint = match state_kind {
+                    RowPriceState::CurrencyMismatch => EditionCopy::CurrencyUnavailable,
+                    RowPriceState::Missing | RowPriceState::Quoted(_) => EditionCopy::PriceMissing,
+                };
+                amount.push_str(&format!("\n{}", hint.text(lang)));
+                if unavailable_notice == Some(id) {
+                    amount.push_str(&format!("\n{}", EditionCopy::InspectUnavailable.text(lang)));
+                }
             }
+            let membership = match (members, observation) {
+                (Some((cursor, state)), Some(PackageObservation::Ready(terms)))
+                    if cursor.row == id && cursor.offer == member_offer(id, terms) =>
+                {
+                    build_membership(cursor, id, terms.included_apps(), terms.membership_complete(), state, lang)
+                }
+                _ => None,
+            };
             if let Some(row) = card::layout(p, pos2(left, *y), width, s, text_factor,
-                name, &amount, selected == Some(id)) {
+                name, &amount, selected == Some(id), membership.as_ref()) {
                 *y = row.rect.bottom() + 5.0 * s;
                 if row.is_disclosed() { shown = Some(id); }
-                rows.push((id, package.package_id, row, name, quote.is_some()));
-                if let (Some((cursor, state)), Some(PackageObservation::Ready(terms))) = (members, observation)
-                    && cursor.row == id && cursor.offer == member_offer(id, terms)
-                {
-                    let apps = terms.included_apps();
-                    let header = if terms.membership_complete() { EditionCopy::Members } else { EditionCopy::Partial };
-                    let title = format!("{} · {}/{}", header.text(lang), cursor.page + 1, apps.len().div_ceil(MEMBERS_PER_PAGE));
-                    let lines = member_page(apps, cursor.page).iter().map(|(app, name)|
-                        member_line(name, store_library_provenance(state, *app, false), lang));
-                    *y += card::paint_membership(p, pos2(left, *y), width, s, text_factor, title, lines) + 5.0 * s;
-                }
+                rows.push((id, package.package_id, row, name, known));
             }
         }
         *y += 10.0 * s;
     }
     (rows, shown)
+}
+
+fn unavailable_reason(
+    state: &client::State,
+    details: &Details,
+    comparison: Option<&Comparison<'_>>,
+) -> EditionCopy {
+    let wallet = state.wallet.map(|w| w.1);
+    if let (Some(code), Some(price)) = (wallet, details.price.as_ref()) {
+        let currency = price.currency.trim();
+        if !currency.is_empty() && !model::currency(code).0.eq_ignore_ascii_case(currency) {
+            return EditionCopy::CurrencyUnavailable;
+        }
+    }
+    if let Some(comparison) = comparison {
+        let mut saw_row = false;
+        let mut all_mismatch = true;
+        for pkg in comparison.groups.iter().flat_map(|g| &g.packages) {
+            saw_row = true;
+            if row_price_state(pkg, &comparison.scope.currency, comparison.price_absence(pkg.package_id))
+                != RowPriceState::CurrencyMismatch
+            {
+                all_mismatch = false;
+                break;
+            }
+        }
+        if saw_row && all_mismatch {
+            return EditionCopy::CurrencyUnavailable;
+        }
+    }
+    EditionCopy::PriceMissing
+}
+
+enum SectionPlan<'a> {
+    Hidden,
+    Suspend { can_resume: bool },
+    FreeWithoutComparison { scope: Option<Scope> },
+    Rows { comparison: Comparison<'a>, scope: Scope },
+    Fallback { scope: Option<Scope>, reason: EditionCopy },
+}
+
+fn plan_section<'a>(
+    permitted: bool,
+    state: &client::State,
+    details: &'a Details,
+    app: AppId,
+    demo: bool,
+    login: u64,
+    visit: u64,
+    language: &'static str,
+    app_payable: bool,
+) -> SectionPlan<'a> {
+    if !permitted {
+        return SectionPlan::Hidden;
+    }
+    if details.app_id != app || !state.online() || browse_market(state, app, demo, login).is_none() {
+        return SectionPlan::Suspend {
+            can_resume: details.app_id == app && !demo,
+        };
+    }
+    let scope = Scope::current(state, details, app, demo, login, visit, language);
+    let comparison = Comparison::current(state, details, app, demo, login, visit, language);
+    let reason = unavailable_reason(state, details, comparison.as_ref());
+    let comparison = match comparison {
+        Some(c) if app_payable || c.has_independent_offer() => Some(c),
+        _ => None,
+    };
+    if let Some(comparison) = comparison {
+        let scope = comparison.scope.clone();
+        SectionPlan::Rows { comparison, scope }
+    } else if details.is_free {
+        SectionPlan::FreeWithoutComparison { scope }
+    } else {
+        SectionPlan::Fallback { scope, reason }
+    }
+}
+
+fn paint_fallback(
+    p: &egui::Painter,
+    left: f32,
+    width: f32,
+    s: f32,
+    text_scale: f32,
+    reason: EditionCopy,
+    lang: i18n::Lang,
+    y: &mut f32,
+) {
+    let unavailable = format!("{}: {}", t!("Price"), t!("Unknown"));
+    *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, &unavailable, false) + 5.0 * s;
+    *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, reason.text(lang), false) + 8.0 * s;
+    *y += skin::paint_edition_caption(p, pos2(left, *y), width, text_scale, quote_note(), false) + 12.0 * s;
 }
 
 fn owns_input(bp: &BigPicture, ui: &Ui, app: AppId) -> bool {
@@ -534,6 +787,8 @@ fn interrupt_layout(bp: &mut BigPicture, ui: &Ui, app: AppId) {
     ui.ctx().data_mut(|d| {
         d.remove::<Id>(key.with("disclosed-name"));
         d.remove::<MemberCursor>(key.with("included-members"));
+        d.remove::<Id>(key.with("unavailable-notice"));
+        d.remove::<Id>(key.with("reveal-expanded"));
     });
 }
 
@@ -567,18 +822,21 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
     app: AppId, details: &Details, app_payable: bool, fallback: Id)
 {
     let permitted = edition_permitted(bp, f);
-    let mut comparison = permitted.then(|| Comparison::current(
-        &f.app.state, details, app, f.app.demo, f.app.qam_identity_epochs().0,
-        bp.page_focus_epoch, i18n::language().steam_name())).flatten();
-    if permitted && !app_payable && !comparison.as_ref().is_some_and(Comparison::has_independent_offer) {
-        suspend(bp, ui, f, app, true);
+    let plan = plan_section(
+        permitted,
+        &f.app.state,
+        details,
+        app,
+        f.app.demo,
+        f.app.qam_identity_epochs().0,
+        bp.page_focus_epoch,
+        i18n::language().steam_name(),
+        app_payable,
+    );
+    if let SectionPlan::Suspend { can_resume } = plan {
+        suspend(bp, ui, f, app, can_resume);
         return;
     }
-    // The verified product scope can still exist while its edition menu
-    // is absent. This carries only stable focus identity, never a quote.
-    let scope=comparison.as_ref().map(|c|c.scope.clone()).or_else(||permitted.then(||
-        Scope::current(&f.app.state,details,app,f.app.demo,
-            f.app.qam_identity_epochs().0,bp.page_focus_epoch,i18n::language().steam_name())).flatten());
 
     let s = card::view_scale(f.s);
     let text_factor = bp.settings.ensure_accessibility_loaded().ui_text_scale_factor();
@@ -588,54 +846,77 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
     let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
     let clip = ui.clip_rect().intersect(f.view);
     let disclosure_key = focus_memo_key().with("disclosed-name");
+    let member_key = focus_memo_key().with("included-members");
+    let unavailable_key = focus_memo_key().with("unavailable-notice");
+    let reveal_key = focus_memo_key().with("reveal-expanded");
     let input_owner = owns_input(bp, ui, app);
+    let stored = ui.ctx().data(|d| d.get_temp::<Id>(disclosure_key));
+    let previous_members = ui.ctx().data(|d| d.get_temp::<MemberCursor>(member_key));
+    let previous_unavailable = ui.ctx().data(|d| d.get_temp::<Id>(unavailable_key));
+    let previous_reveal = ui.ctx().data(|d| d.get_temp::<Id>(reveal_key));
+
+    let (mut comparison, scope, fallback_reason) = match plan {
+        SectionPlan::Hidden => {
+            if input_owner {
+                recover_edition(bp, ui, None, &[]);
+                remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
+                ui.ctx().data_mut(|d| {
+                    if stored.is_some() { d.remove::<Id>(disclosure_key); }
+                    d.remove::<MemberCursor>(member_key);
+                    d.remove::<Id>(unavailable_key);
+                    d.remove::<Id>(reveal_key);
+                });
+            }
+            return;
+        }
+        SectionPlan::FreeWithoutComparison { scope } => {
+            if input_owner {
+                recover_edition(bp, ui, scope.as_ref(), &[]);
+                remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
+                ui.ctx().data_mut(|d| {
+                    if stored.is_some() { d.remove::<Id>(disclosure_key); }
+                    d.remove::<MemberCursor>(member_key);
+                    d.remove::<Id>(unavailable_key);
+                    d.remove::<Id>(reveal_key);
+                });
+            }
+            return;
+        }
+        SectionPlan::Rows { comparison, scope } => (Some(comparison), Some(scope), EditionCopy::PriceMissing),
+        SectionPlan::Fallback { scope, reason } => (None, scope, reason),
+        SectionPlan::Suspend { .. } => return,
+    };
+
     if let Some(comparison) = comparison.as_mut() {
         let scope = &comparison.scope;
         comparison.evidence = with_store(f.app, f.actions, |store, cx|
             store.package_price_observations(cx, details, scope.login, scope.visit, None))
             .unwrap_or_default();
     }
-    let member_key = focus_memo_key().with("included-members");
-    let previous_members = ui.ctx().data(|d| d.get_temp::<MemberCursor>(member_key));
     let mut member_choice = previous_members.filter(|x| Some(x.row) == bp.focus.current)
         .filter(|x| comparison.as_ref().is_some_and(|c| c.evidence.iter().any(|(package, result)|
             c.scope.row_id(*package) == x.row && matches!(result, PackageObservation::Ready(price)
                 if member_offer(x.row, price) == x.offer))));
-    let stored = ui.ctx().data(|d| d.get_temp::<Id>(disclosure_key));
     let selected = stored.filter(|id| Some(*id) == bp.focus.current);
+    let mut unavailable_notice = previous_unavailable.filter(|id| Some(*id) == bp.focus.current);
     let mut shown = None;
     let mut rows = Vec::new();
     let start = *y;
-    // An unavailable AppDetails is still handled by the existing page. An
-    // explicitly free app without options has no comparison to advertise.
-    if !permitted || (comparison.is_none() && details.is_free) {
-        if input_owner {
-            recover_edition(bp,ui,scope.as_ref(),&[]);
-            remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
-            ui.ctx().data_mut(|d| {
-                if stored.is_some() { d.remove::<Id>(disclosure_key); }
-                d.remove::<MemberCursor>(member_key);
-            });
-        }
-        return;
-    }
     heading(ui, f, y, &format!("{} · {}", t!("VERSIONS"), t!("Read-only")));
     let p = ui.painter().with_clip_rect(clip);
     if let Some(comparison) = comparison.as_ref() {
-        (rows, shown) = layout_rows(&p, comparison, selected, left, width, s, text_factor, y,
+        (rows, shown) = layout_rows(&p, comparison, selected, unavailable_notice, left, width, s, text_factor, y,
             member_choice.map(|cursor| (cursor, &f.app.state)));
     } else {
-        let unavailable = format!("{}: {}", t!("Price"), t!("Unknown"));
-        *y += skin::paint_edition_caption(&p, pos2(left, *y), width, text_scale, &unavailable, false) + 8.0 * s;
-        *y += skin::paint_edition_caption(&p, pos2(left, *y), width, text_scale, quote_note(), false) + 12.0 * s;
+        paint_fallback(&p, left, width, s, text_scale, fallback_reason, i18n::language(), y);
     }
     *y += 12.0 * s;
     // Use the identity of the measured rows, not their index or a second
     // catalogue traversal. Focus, return and the painted projection agree.
     let choices: Vec<_> = rows.iter().map(|(id, package, _, _, _)| (*package, *id)).collect();
-    let mut anchor=None;
+    let mut anchor = None;
     if input_owner {
-        anchor=recover_edition(bp,ui,scope.as_ref(),&choices);
+        anchor = recover_edition(bp, ui, scope.as_ref(), &choices);
         let ids = rows.iter().map(|(id, _, _, _, _)| *id).collect();
         let rects = rows.iter().map(|(_, _, row, _, _)| row.rect).collect();
         let known = rows.iter().map(|(_, _, _, _, known)| *known).collect();
@@ -643,35 +924,49 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
     }
     let mut toggled = None;
     let mut inspect = None;
+    let mut keep_unavailable = false;
     for (id, package, row, name, known) in rows {
         let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
         if hit.focused {
             bp.focus.hide_ring();
         }
-        if input_owner && known && hit.activated && row.rect.intersect(clip).is_positive() {
-            match comparison.as_ref().and_then(|c| c.evidence.get(&package)) {
-                Some(PackageObservation::Ready(price)) => {
-                    member_choice = advance_members(member_choice, id, member_offer(id, price),
-                        price.included_apps().len());
+        if input_owner && previous_reveal == Some(id) && hit.focused && !clip.contains_rect(row.rect) {
+            bp.focus.moved = true;
+            ui.ctx().request_repaint();
+        }
+        let has_member_pages = known && matches!(
+            comparison.as_ref().and_then(|c| c.evidence.get(&package)),
+            Some(PackageObservation::Ready(price)) if !price.included_apps().is_empty()
+        );
+        if input_owner && hit.activated && row.rect.intersect(clip).is_positive() {
+            if known {
+                match comparison.as_ref().and_then(|c| c.evidence.get(&package)) {
+                    Some(PackageObservation::Ready(price)) => {
+                        member_choice = advance_members(member_choice, id, member_offer(id, price),
+                            price.included_apps().len());
+                    }
+                    _ => { inspect.get_or_insert(package); }
                 }
-                _ => { inspect.get_or_insert(package); }
+            } else {
+                unavailable_notice = Some(id);
+            }
+            if row.name_elided() {
+                toggled = disclosure_toggle_for_activation(id, shown, member_choice, has_member_pages);
             }
         }
-        if row.name_elided() {
-            // Offscreen controller activation may reveal the row, but must
-            // not expand a card that was not actually visible on this pass.
-            if input_owner && hit.activated && row.rect.intersect(clip).is_positive() {
-                toggled = Some(id);
-            }
-            if let Some(response) = hit.response { response.on_hover_text(name); }
+        if unavailable_notice == Some(id) && !known && hit.focused {
+            keep_unavailable = true;
+        }
+        if row.name_elided() && let Some(response) = hit.response {
+            response.on_hover_text(name);
         }
         // No package selection or checkout. The same measured rectangle
         // supplies the sole focus target and the painted comparison.
         card::paint(&p, &row, hit.focused, known, s);
     }
-    if input_owner&&!anchor.is_some_and(|a|a.waiting)
-        && let Some(scope)=scope.as_ref()
-        && let Some((package,row))=choices.iter().find(|(_,row)|Some(*row)==bp.focus.current) {
+    if input_owner && !anchor.is_some_and(|a| a.waiting)
+        && let Some(scope) = scope.as_ref()
+        && let Some((package, row)) = choices.iter().find(|(_, row)| Some(*row) == bp.focus.current) {
         save_edition_return(ui, Some(EditionReturn::focused(scope, *package, *row)));
     }
     if let (Some(package), Some(comparison)) = (inspect, comparison.as_ref()) {
@@ -687,6 +982,16 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
         });
         ui.ctx().request_repaint();
     }
+    if !keep_unavailable {
+        unavailable_notice = None;
+    }
+    if input_owner && unavailable_notice != previous_unavailable {
+        ui.ctx().data_mut(|d| match unavailable_notice {
+            Some(id) => { d.insert_temp(unavailable_key, id); }
+            None => d.remove::<Id>(unavailable_key),
+        });
+        ui.ctx().request_repaint();
+    }
     let next = name_disclosure(shown, bp.focus.current, toggled);
     if input_owner && next != stored {
         ui.ctx().data_mut(|d| {
@@ -694,6 +999,17 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
             else { d.remove::<Id>(disclosure_key); }
         });
         ui.ctx().request_repaint();
+    }
+    let reveal_target = member_choice
+        .filter(|_| member_choice != previous_members)
+        .map(|cursor| cursor.row)
+        .or_else(|| next.filter(|_| next != stored))
+        .or_else(|| unavailable_notice.filter(|_| unavailable_notice != previous_unavailable));
+    if input_owner && (reveal_target.is_some() || previous_reveal.is_some()) {
+        ui.ctx().data_mut(|d| match reveal_target {
+            Some(id) => { d.insert_temp(reveal_key, id); }
+            None => d.remove::<Id>(reveal_key),
+        });
     }
 }
 
@@ -733,7 +1049,7 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter().with_clip_rect(screen);
             let row = card::layout(&p,pos2(20.0,20.0),310.0,1.5,1.5,
-                "Very long edition title", &amount, false).unwrap();
+                "Very long edition title", &amount, false, None).unwrap();
             assert!(screen.contains_rect(row.rect));
             card::paint(&p,&row,false,true,1.5);
         });
@@ -767,7 +1083,7 @@ mod tests {
             comparison.evidence = evidence;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let mut y=12.0;
-                let (rows, _) = layout_rows(ui.painter(), &comparison, None, 0.0, 480.0, 1.0, 1.5, &mut y, None);
+                let (rows, _) = layout_rows(ui.painter(), &comparison, None, None, 0.0, 480.0, 1.0, 1.5, &mut y, None);
                 assert_eq!(rows.len(),4);
                 for (_,_,row,_,known) in rows { card::paint(ui.painter(), &row, false, known, 1.0); }
             });
@@ -797,7 +1113,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
-        let screen = Rect::from_min_size(pos2(0.0,0.0), egui::vec2(700.0, 1000.0));
+        let screen = Rect::from_min_size(pos2(0.0,0.0), egui::vec2(700.0, 1500.0));
         let mut state = state();
         state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 8 });
         let receipt = |apps| client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
@@ -805,26 +1121,37 @@ mod tests {
         });
         state.apply(&receipt(Some(std::sync::Arc::new(std::collections::BTreeSet::from([440])))));
         let rows: Vec<_> = (440..453).map(|id| (id, format!("Synthetic expansion {id}"))).collect();
-        let row = Id::new("package");
+        let row_id = Id::new("package");
         let offer = Id::new("evidence");
         for lang in [i18n::Lang::French, i18n::Lang::SimplifiedChinese] {
             let mut cursor = None;
             let mut painted = Vec::new();
             for i in 0..5 {
-                cursor = advance_members(cursor, row, offer, rows.len());
-                let page = cursor.unwrap().page;
-                assert_eq!(page, i);
-                let members = member_page(&rows,page);
-                let lines: Vec<_> = members.iter().map(|(id,name)|
-                    member_line(name, store_library_provenance(&state,*id,false),lang)).collect();
+                cursor = advance_members(cursor, row_id, offer, rows.len());
+                let current = cursor.unwrap();
+                assert_eq!(current.page, i);
+                let members = member_page(&rows, current.page);
+                let membership = build_membership(current, row_id, &rows, true, &state, lang).unwrap();
+                let expected_lines = membership.lines.clone();
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let p = ui.painter().with_clip_rect(screen);
-                    let h = card::paint_membership(&p, pos2(12.0,16.0),310.0,1.5,1.5,
-                        EditionCopy::Members.text(lang).into(),lines.iter().cloned());
-                    assert!(h > 0.0 && h < screen.height());
+                    let card = card::layout(
+                        &p,
+                        pos2(12.0, 16.0),
+                        310.0,
+                        1.5,
+                        1.5,
+                        "Synthetic edition",
+                        "Price: 10.00 USD",
+                        false,
+                        Some(&membership),
+                    ).unwrap();
+                    assert!(card.has_membership());
+                    assert!(card.rect.height() > 0.0 && card.rect.height() < screen.height());
+                    card::paint(&p, &card, true, true, 1.5);
                 });
                 textures.with_frame(&mut out, |_, output| {
-                    for line in &lines {
+                    for line in &expected_lines {
                         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                             if !t.galley.elided && t.galley.job.text == *line && shape.clip_rect.width() <= 310.0)));
                     }
@@ -832,8 +1159,8 @@ mod tests {
                 painted.extend(members.iter().map(|(id,_)| *id));
             }
             assert_eq!(painted,(440..453).collect::<Vec<_>>());
-            assert!(advance_members(cursor,row,offer,rows.len()).is_none());
-            assert_eq!(advance_members(cursor,row,Id::new("changed offer"),rows.len()).unwrap().page,0);
+            assert!(advance_members(cursor,row_id,offer,rows.len()).is_none());
+            assert_eq!(advance_members(cursor,row_id,Id::new("changed offer"),rows.len()).unwrap().page,0);
         }
         assert_eq!(store_library_provenance(&state,440,false), StoreLibraryProvenance::CurrentLicense);
         assert_eq!(store_library_provenance(&state,441,false), StoreLibraryProvenance::NotInCurrentCatalog);
@@ -865,7 +1192,7 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(clip);
                 let mut y = 24.0;
-                let (rows,shown) = layout_rows(&p,&comparison,selected,24.0,300.0,1.0,1.0,&mut y,None);
+                let (rows,shown) = layout_rows(&p,&comparison,selected,None,24.0,300.0,1.0,1.0,&mut y,None);
                 assert_eq!(rows.len(),3);
                 assert_eq!(rows[0].0,id);
                 assert!(rows[0].2.name_elided());
@@ -919,7 +1246,7 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(clip);
                 let mut y = 35.0;
-                let (rows, shown) = layout_rows(&p, &comparison, Some(wanted), 24.0, 310.0, view, text_factor, &mut y,None);
+                let (rows, shown) = layout_rows(&p, &comparison, Some(wanted), None, 24.0, 310.0, view, text_factor, &mut y,None);
                 let choices: Vec<_> = rows.iter().map(|r| (r.1, r.0)).collect();
                 let (next, moved) = resolve_edition_return(anchor, scope.return_domain(), scope.visit,
                     Some(wanted), false, &choices);
@@ -1265,7 +1592,7 @@ mod tests {
             bp.focus.begin(ui, None, false);
             let p = ui.painter().with_clip_rect(clip);
             let mut y = 22.0;
-            let (rows, _) = layout_rows(&p, &comparison, None, 20.0, 440.0, 1.0, 1.5, &mut y,None);
+            let (rows, _) = layout_rows(&p, &comparison, None, None, 20.0, 440.0, 1.0, 1.5, &mut y,None);
             let choices: Vec<_> = rows.iter().map(|(id, package, _, _, _)| (*package, *id)).collect();
             assert_eq!(choices, [(1, scope.row_id(1)), (2, sku), (3, scope.row_id(3))]);
             assert_eq!(recover_edition(&mut bp, ui, Some(&scope), &choices), Some(anchor));
@@ -1393,7 +1720,7 @@ mod tests {
             assert!(Scope::current(&state, &d, 43, false, 9, 1, language).is_none());
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let mut y = 22.0;
-                let (rows, _) = layout_rows(ui.painter(), &comparison, None, 20.0, 540.0, 1.0, 1.5, &mut y, None);
+                let (rows, _) = layout_rows(ui.painter(), &comparison, None, None, 20.0, 540.0, 1.0, 1.5, &mut y, None);
                 assert_eq!(rows.iter().map(|row| row.4).collect::<Vec<_>>(), [true, false, false]);
                 for (_, _, row, _, known) in rows { card::paint(ui.painter(), &row, false, known, 1.0); }
             });
@@ -1449,5 +1776,381 @@ mod tests {
         state.country = "US".into();
         state.apply(&client::Event::Link(client::Link::Offline));
         assert!(Scope::current(&state, &d, 42, false, 9, 1, "english").is_none());
+    }
+
+    #[test]
+    fn w53_edition_membership_bottom_clip_scrolls_into_view_and_keeps_full_name_stable() {
+        use crate::bigpicture::focus::Scroller;
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1280.0, 1080.0));
+        let clip = Rect::from_min_size(pos2(0.0, 60.0), egui::vec2(1280.0, 960.0));
+        let mut state = state();
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 8 });
+        state.apply(&client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+            owner: 7,
+            epoch: 8,
+            turn: 2,
+            apps: Some(std::sync::Arc::new(std::collections::BTreeSet::from([440]))),
+        }));
+        let members: Vec<_> = (440..453).map(|id| (id, format!("DLC {id}"))).collect();
+        let cases = [
+            (
+                i18n::Lang::SimplifiedChinese,
+                "豪华终极典藏合集版本含全部剧情扩展包原声音乐数字设定集季票外观礼包与多年更新内容超长发行商版本标题用于测试省略展开与滚入稳定性验证",
+            ),
+            (
+                i18n::Lang::French,
+                "Édition Deluxe Ultime Complète avec toutes les extensions narratives, la bande originale, les packs cosmétiques et les chapitres bonus supplémentaires",
+            ),
+            (
+                i18n::Lang::Russian,
+                "Максимальное расширенное коллекционное издание со всеми сюжетными дополнениями, официальным саундтреком, сезонным пропуском и бонусными главами",
+            ),
+        ];
+        for (lang, caption) in cases {
+            crate::builtin::with_language(lang, || {
+                let d = details(42, "USD");
+                let scope = Scope::current(&state, &d, 42, false, 9, 1, lang.steam_name()).unwrap();
+                let id = scope.row_id(7);
+                let offer = id.with("synthetic-13-members");
+                let amount = format!(
+                    "{}\n{}",
+                    comparison_amount(&format!("{}: 24.99 USD", t!("Price")), "USD", 4999, 50),
+                    EditionCopy::Next.text(lang),
+                );
+                for initial_disclosed in [false, true] {
+                    let mut bp = BigPicture { active: true, ..Default::default() };
+                    bp.focus.current = Some(id);
+                    let mut scroller = Scroller::default();
+                    let content_top = 1200.0;
+                    scroller.pos = 580.0;
+                    scroller.target = 580.0;
+                    let mut cursor: Option<MemberCursor> = None;
+                    let mut disclosed = initial_disclosed.then_some(id);
+                    let mut visited = Vec::new();
+                    for page_idx in 0..5 {
+                        // Frame 1: A press while card sits near clip.bottom().
+                        let mut toggled = None;
+                        let mut shown = None;
+                        let mut press_out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                bp.focus.begin(ui, None, true);
+                                let p = ui.painter().with_clip_rect(clip);
+                                let y = clip.top() + content_top - scroller.pos;
+                                let membership = cursor.and_then(|c| build_membership(c, id, &members, true, &state, lang));
+                                let row = card::layout(
+                                    &p, pos2(80.0, y), 1120.0, 1.5, 1.5,
+                                    caption, &amount, disclosed == Some(id), membership.as_ref(),
+                                ).unwrap();
+                                assert!(row.name_elided());
+                                if row.is_disclosed() { shown = Some(id); }
+                                let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
+                                assert!(hit.focused && hit.activated && row.rect.intersect(clip).is_positive());
+                                cursor = advance_members(cursor, id, offer, members.len());
+                                toggled = disclosure_toggle_for_activation(id, shown, cursor, true);
+                                card::paint(&p, &row, hit.focused, true, 1.5);
+                            },
+                        );
+                        textures.with_frame(&mut press_out, |_, _| {});
+                        disclosed = name_disclosure(shown, bp.focus.current, toggled);
+                        assert_eq!(cursor.map(|c| c.page), Some(page_idx));
+                        assert_eq!(disclosed, Some(id), "full name must remain stably open across page {page_idx}");
+
+                        // Frame 2: Expanded card lays out inside unified row.rect and requests reveal if clipped.
+                        let active_membership = build_membership(cursor.unwrap(), id, &members, true, &state, lang).unwrap();
+                        let expected_lines = active_membership.lines.clone();
+                        let mut expand_out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                bp.focus.begin(ui, None, false);
+                                let p = ui.painter().with_clip_rect(clip);
+                                let y = clip.top() + content_top - scroller.pos;
+                                let row = card::layout(
+                                    &p, pos2(80.0, y), 1120.0, 1.5, 1.5,
+                                    caption, &amount, disclosed == Some(id), Some(&active_membership),
+                                ).unwrap();
+                                assert!(row.has_membership() && row.is_disclosed());
+                                if page_idx == 0 {
+                                    assert!(row.rect.bottom() > clip.bottom(), "expanded card starts clipped past clip.bottom()");
+                                }
+                                let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
+                                assert!(hit.focused);
+                                assert_eq!(bp.focus.focused(), Some((row.rect, Place::Page)));
+                                if !clip.contains_rect(row.rect) {
+                                    bp.focus.moved = true;
+                                }
+                                card::paint(&p, &row, hit.focused, true, 1.5);
+                            },
+                        );
+                        textures.with_frame(&mut expand_out, |_, _| {});
+                        if bp.focus.moved {
+                            let (r, place) = bp.focus.focused().unwrap();
+                            assert_eq!(place, Place::Page);
+                            let top = r.top() - (clip.top() - scroller.pos);
+                            scroller.reveal(top, top + r.height(), clip.height(), clip.height() * 0.2);
+                            scroller.clamp(content_top + r.height() + 400.0, clip.height());
+                            scroller.pos = scroller.target;
+                        }
+
+                        // Frame 3: After scroll reveal, entire card (full name + membership page) fits in clip.
+                        let mut revealed_rect = Rect::NOTHING;
+                        let mut settled_out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                bp.focus.begin(ui, None, false);
+                                let p = ui.painter().with_clip_rect(clip);
+                                let y = clip.top() + content_top - scroller.pos;
+                                let row = card::layout(
+                                    &p, pos2(80.0, y), 1120.0, 1.5, 1.5,
+                                    caption, &amount, disclosed == Some(id), Some(&active_membership),
+                                ).unwrap();
+                                revealed_rect = row.rect;
+                                let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
+                                assert!(hit.focused && !hit.activated);
+                                card::paint(&p, &row, hit.focused, true, 1.5);
+                            },
+                        );
+                        textures.with_frame(&mut settled_out, |_, output| {
+                            assert!(clip.contains_rect(revealed_rect), "expanded card must scroll completely into clip");
+                            let full_shape = output.shapes.iter().find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(t) if t.galley.job.text == caption && !t.galley.elided => Some(shape.clip_rect),
+                                _ => None,
+                            }).expect("disclosed full name must be painted");
+                            assert!(clip.contains_rect(full_shape));
+                            for line in &expected_lines {
+                                let member_shape = output.shapes.iter().find_map(|shape| match &shape.shape {
+                                    egui::Shape::Text(t) if t.galley.job.text == *line && !t.galley.elided => Some(shape.clip_rect),
+                                    _ => None,
+                                }).expect("membership line must be painted without elision");
+                                assert_eq!(member_shape, full_shape, "membership shares the unified card clip");
+                            }
+                        });
+                        assert_eq!(bp.focus.current, Some(id));
+                        assert!(bp.store_handoff.is_none());
+                        visited.extend(member_page(&members, page_idx).iter().map(|(app, _)| *app));
+                    }
+                    assert_eq!(visited, (440..453).collect::<Vec<_>>());
+
+                    // 6th A press after page 5/5 cleanly closes both membership and full name.
+                    let closed = advance_members(cursor, id, offer, members.len());
+                    assert!(closed.is_none());
+                    let toggle = disclosure_toggle_for_activation(id, disclosed, closed, true);
+                    assert_eq!(name_disclosure(disclosed, bp.focus.current, toggle), None);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_editions_identity_hints_distinguish_eur_missing_free_zero_and_non_free_zero() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(720.0, 1400.0));
+        let state = state();
+        let d = details(42, "USD");
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                let copies = [
+                    EditionCopy::PriceMissing.text(lang),
+                    EditionCopy::CurrencyUnavailable.text(lang),
+                    EditionCopy::FreeReadOnly.text(lang),
+                    EditionCopy::InspectUnavailable.text(lang),
+                ];
+                for (i, a) in copies.iter().enumerate() {
+                    assert!(!a.trim().is_empty());
+                    for b in &copies[i + 1..] {
+                        assert_ne!(a, b);
+                    }
+                }
+                assert_eq!(
+                    row_price_state(&package(1, Some("EU"), None), "USD", Some(EditionPriceAbsence::CurrencyMismatch)),
+                    RowPriceState::CurrencyMismatch
+                );
+                assert_eq!(
+                    row_price_state(&package(2, Some("Missing"), None), "USD", Some(EditionPriceAbsence::Missing)),
+                    RowPriceState::Missing
+                );
+                assert_eq!(
+                    row_price_state(&package(3, Some("EU direct"), Some((1999, "EUR"))), "USD", None),
+                    RowPriceState::CurrencyMismatch
+                );
+
+                let scope = Scope::current(&state, &d, 42, false, 9, 1, lang.steam_name()).unwrap();
+                let unavailable_groups = [EditionGroup {
+                    key: None,
+                    title: None,
+                    packages: vec![
+                        package(10, Some("EU Offer"), Some((1999, "EUR"))),
+                        package(11, Some("Missing Offer"), None),
+                    ],
+                }];
+                let uninspectable = Comparison::from_scoped_reader(scope.clone(), |_, _, _| {
+                    Some(unavailable_groups.as_slice())
+                }).unwrap();
+                assert!(!uninspectable.has_inspectable_row());
+                let eur_row_id = scope.row_id(10);
+                for notice in [None, Some(eur_row_id)] {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| {
+                            let mut y = 16.0;
+                            let (rows, _) = layout_rows(
+                                ui.painter(), &uninspectable, None, notice,
+                                20.0, 620.0, 1.0, 1.5, &mut y, None,
+                            );
+                            assert_eq!(rows.iter().map(|r| r.4).collect::<Vec<_>>(), [false, false]);
+                            for (_, _, row, _, known) in rows {
+                                card::paint(ui.painter(), &row, false, known, 1.0);
+                            }
+                        },
+                    );
+                    textures.with_frame(&mut out, |_, output| {
+                        let texts: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if !t.galley.elided => Some(t.galley.job.text.as_str()),
+                            _ => None,
+                        }).collect();
+                        assert!(!texts.iter().any(|txt| txt.contains(inspect_note())), "inspect_note must hide when no rows are inspectable");
+                        assert!(texts.iter().any(|txt| txt.contains(EditionCopy::CurrencyUnavailable.text(lang))));
+                        assert!(texts.iter().any(|txt| txt.contains(EditionCopy::PriceMissing.text(lang))));
+                        assert_eq!(
+                            texts.iter().any(|txt| txt.contains(EditionCopy::InspectUnavailable.text(lang))),
+                            notice.is_some()
+                        );
+                        assert!(!texts.iter().any(|txt| txt.contains("EUR") || txt.contains("19.99")));
+                    });
+                }
+
+                let zero_groups = [EditionGroup {
+                    key: None,
+                    title: None,
+                    packages: vec![
+                        package(20, Some("Base Edition"), Some((0, "USD"))),
+                        package(21, Some("Paid Expansion"), Some((2499, "USD"))),
+                    ],
+                }];
+                for is_free in [true, false] {
+                    let mut cmp = Comparison::from_scoped_reader(scope.clone(), |_, _, _| {
+                        Some(zero_groups.as_slice())
+                    }).unwrap();
+                    cmp.is_free = is_free;
+                    assert!(cmp.has_inspectable_row());
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| {
+                            let mut y = 16.0;
+                            let (rows, _) = layout_rows(
+                                ui.painter(), &cmp, None, None,
+                                20.0, 620.0, 1.0, 1.5, &mut y, None,
+                            );
+                            assert_eq!(rows.iter().map(|r| r.4).collect::<Vec<_>>(), [true, true]);
+                            for (_, _, row, _, known) in rows {
+                                card::paint(ui.painter(), &row, false, known, 1.0);
+                            }
+                        },
+                    );
+                    textures.with_frame(&mut out, |_, output| {
+                        let texts: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if !t.galley.elided => Some(t.galley.job.text.as_str()),
+                            _ => None,
+                        }).collect();
+                        assert!(texts.iter().any(|txt| txt.contains(inspect_note())));
+                        let zero_text = texts.iter().find(|txt| txt.contains("0.00 USD")).expect("0.00 USD format must remain");
+                        let paid_text = texts.iter().find(|txt| txt.contains("24.99 USD")).expect("paid quote must render");
+                        assert_eq!(zero_text.contains(EditionCopy::FreeReadOnly.text(lang)), is_free);
+                        assert!(!paid_text.contains(EditionCopy::FreeReadOnly.text(lang)));
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_editions_non_free_non_payable_retains_readonly_fallback_without_suspend() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(720.0, 900.0));
+        let online = state();
+
+        let mut missing_price = details(42, "USD");
+        missing_price.price = None;
+        missing_price.price_text = None;
+        assert!(matches!(
+            plan_section(true, &online, &missing_price, 42, false, 9, 1, "english", false),
+            SectionPlan::Fallback { reason: EditionCopy::PriceMissing, .. }
+        ));
+
+        let mut eur_on_usd_wallet = details(42, "EUR");
+        eur_on_usd_wallet.price.as_mut().unwrap().final_ = Some(1999);
+        assert!(matches!(
+            plan_section(true, &online, &eur_on_usd_wallet, 42, false, 9, 1, "english", false),
+            SectionPlan::Fallback { reason: EditionCopy::CurrencyUnavailable, .. }
+        ));
+
+        let mut missing_final = details(42, "USD");
+        missing_final.price.as_mut().unwrap().final_ = None;
+        assert!(matches!(
+            plan_section(true, &online, &missing_final, 42, false, 9, 1, "english", false),
+            SectionPlan::Fallback { reason: EditionCopy::PriceMissing, .. }
+        ));
+
+        let mut free_app = details(42, "USD");
+        free_app.is_free = true;
+        free_app.price.as_mut().unwrap().final_ = Some(0);
+        assert!(matches!(
+            plan_section(true, &online, &free_app, 42, false, 9, 1, "english", false),
+            SectionPlan::FreeWithoutComparison { .. }
+        ));
+
+        assert!(matches!(
+            plan_section(true, &online, &missing_price, 43, false, 9, 1, "english", false),
+            SectionPlan::Suspend { can_resume: false }
+        ));
+        assert!(matches!(
+            plan_section(true, &online, &missing_price, 42, true, 9, 1, "english", false),
+            SectionPlan::Suspend { can_resume: false }
+        ));
+        assert!(matches!(
+            plan_section(false, &online, &missing_price, 42, false, 9, 1, "english", false),
+            SectionPlan::Hidden
+        ));
+        let mut offline = online.clone();
+        offline.apply(&client::Event::Link(client::Link::Offline));
+        assert!(matches!(
+            plan_section(true, &offline, &missing_price, 42, false, 9, 1, "english", false),
+            SectionPlan::Suspend { can_resume: true }
+        ));
+
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                for reason in [EditionCopy::PriceMissing, EditionCopy::CurrencyUnavailable] {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| {
+                            let p = ui.painter().with_clip_rect(screen);
+                            let mut y = 24.0;
+                            paint_fallback(&p, 24.0, 640.0, 1.5, 1.5 * 1.5, reason, lang, &mut y);
+                            assert!(y > 24.0 && y < screen.height());
+                        },
+                    );
+                    textures.with_frame(&mut out, |_, output| {
+                        let texts: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if !t.galley.elided => Some(t.galley.job.text.as_str()),
+                            _ => None,
+                        }).collect();
+                        let unknown = format!("{}: {}", t!("Price"), t!("Unknown"));
+                        assert!(texts.iter().any(|txt| *txt == unknown.as_str()));
+                        assert!(texts.iter().any(|txt| *txt == reason.text(lang)));
+                        assert!(texts.iter().any(|txt| *txt == quote_note()));
+                        assert!(!texts.iter().any(|txt| txt.contains(inspect_note())));
+                        assert!(!texts.iter().any(|txt| txt.contains("EUR") || txt.contains("19.99")));
+                    });
+                }
+            });
+        }
     }
 }

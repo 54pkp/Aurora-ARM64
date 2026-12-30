@@ -8,7 +8,17 @@ pub use package::{PackagePrice, PackageQuery};
 use crate::{RawDetails, html};
 use model::AppId;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+
+/// Non-monetary reason an edition row has `price: None` in the current scope.
+/// Never exposes a foreign currency code or foreign amount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditionPriceAbsence {
+    /// The provider row omitted or failed to parse an integer minor-unit amount.
+    Missing,
+    /// The provider row declared a currency different from the active regional denomination.
+    CurrencyMismatch,
+}
 
 /// Regional terms shown for comparison only; not a checkout quote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +47,7 @@ pub struct EditionGroup {
 pub struct EditionOptions {
     scope: Option<Scope>,
     groups: Vec<EditionGroup>,
+    currency_mismatches: BTreeSet<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +95,36 @@ impl EditionOptions {
         .then_some(self.groups.as_slice())
     }
 
+    /// Non-monetary reason why a package row in the current `(app_id, market, currency)`
+    /// scope has no regional quote (`price: None`). Returns `None` when the scope does
+    /// not match, the package is absent, or the row has a valid regional price.
+    pub fn price_absence(
+        &self,
+        app_id: AppId,
+        market: &str,
+        currency: &str,
+        package_id: u32,
+    ) -> Option<EditionPriceAbsence> {
+        let row = self
+            .for_current(app_id, market, currency)?
+            .iter()
+            .flat_map(|g| &g.packages)
+            .find(|p| p.package_id == package_id)?;
+        if row
+            .price
+            .as_ref()
+            .and_then(|p| p.amount_for_currency(currency))
+            .is_some()
+        {
+            return None;
+        }
+        Some(if self.currency_mismatches.contains(&package_id) {
+            EditionPriceAbsence::CurrencyMismatch
+        } else {
+            EditionPriceAbsence::Missing
+        })
+    }
+
     /// Only make a request from an independently quoted, unique package row
     /// of the same app, country, language and denomination.
     pub fn package_query(&self, app_id: AppId, market: &str, currency: &str,
@@ -122,30 +163,40 @@ impl EditionOptions {
                 *occurrences.entry(sub.packageid).or_default() += 1;
             }
         }
-        let groups = details
-            .package_groups
-            .iter()
-            .filter_map(|group| {
-                let packages = group
-                    .subs
-                    .iter()
-                    .filter(|sub| occurrences.get(&sub.packageid) == Some(&1))
-                    .map(|sub| EditionPackage {
-                        package_id: sub.packageid,
-                        name: provider_text(&sub.option_text),
-                        price: offer::from_app_details_row(sub, &scope.currency),
-                    })
-                    .collect::<Vec<_>>();
-                (!packages.is_empty()).then(|| EditionGroup {
+        let mut currency_mismatches = BTreeSet::new();
+        let mut groups = Vec::new();
+        for group in &details.package_groups {
+            let mut packages = Vec::new();
+            for sub in &group.subs {
+                if occurrences.get(&sub.packageid) != Some(&1) {
+                    continue;
+                }
+                let price = match offer::classify_app_details_row(sub, &scope.currency) {
+                    offer::RowOffer::Quoted(price) => Some(price),
+                    offer::RowOffer::MissingPrice => None,
+                    offer::RowOffer::CurrencyMismatch => {
+                        currency_mismatches.insert(sub.packageid);
+                        None
+                    }
+                };
+                packages.push(EditionPackage {
+                    package_id: sub.packageid,
+                    name: provider_text(&sub.option_text),
+                    price,
+                });
+            }
+            if !packages.is_empty() {
+                groups.push(EditionGroup {
                     key: nonempty(group.name.trim()),
                     title: provider_text(&group.title),
                     packages,
-                })
-            })
-            .collect();
+                });
+            }
+        }
         Self {
             scope: Some(scope),
             groups,
+            currency_mismatches,
         }
     }
 }
@@ -325,5 +376,45 @@ mod tests {
 
         let bare_ids = project(json!({"packages":[901],"price_overview":{"currency":"EUR","final":0}}), "DE");
         assert!(bare_ids.for_current(42,"DE","EUR").is_none());
+    }
+
+    #[test]
+    fn w53_editions_distinguish_missing_price_from_currency_mismatch_without_leaking_foreign_amount() {
+        let options = project(json!({
+            "steam_appid": 42,
+            "price_overview": {"currency": "USD"},
+            "package_groups": [{"subs": [
+                {"packageid": 101, "option_text": "Standard", "price_in_cents_with_discount": 1200},
+                {"packageid": 102, "option_text": "Zero", "price_in_cents_with_discount": 0},
+                {"packageid": 103, "option_text": "EU Paid", "price_in_cents_with_discount": 2099, "currency": "EUR"},
+                {"packageid": 104, "option_text": "EU Unpriced", "currency": "EUR"},
+                {"packageid": 105, "option_text": "Missing"},
+                {"packageid": 106, "option_text": "Negative", "price_in_cents_with_discount": -5},
+                {"packageid": 107, "option_text": "Empty Currency", "price_in_cents_with_discount": 900, "currency": ""},
+                {"packageid": 108, "option_text": "Dup A", "price_in_cents_with_discount": 2099, "currency": "EUR"},
+                {"packageid": 108, "option_text": "Dup B", "price_in_cents_with_discount": 2099, "currency": "EUR"}
+            ]}]
+        }), "US");
+        let packages = &options.for_current(42, "US", "USD").unwrap()[0].packages;
+        assert_eq!(
+            packages.iter().map(|p| (p.package_id, p.price.is_some())).collect::<Vec<_>>(),
+            [(101, true), (102, true), (103, false), (104, false), (105, false), (106, false), (107, false)]
+        );
+        for id in [103, 104, 105, 106, 107, 108] {
+            assert!(options.package_query(42, "US", "USD", "english", id).is_none());
+        }
+        assert_eq!(options.price_absence(42, "US", "USD", 101), None);
+        assert_eq!(options.price_absence(42, "US", "USD", 102), None);
+        assert_eq!(options.price_absence(42, "US", "USD", 103), Some(EditionPriceAbsence::CurrencyMismatch));
+        assert_eq!(options.price_absence(42, "US", "USD", 104), Some(EditionPriceAbsence::CurrencyMismatch));
+        assert_eq!(options.price_absence(42, "US", "USD", 105), Some(EditionPriceAbsence::Missing));
+        assert_eq!(options.price_absence(42, "US", "USD", 106), Some(EditionPriceAbsence::Missing));
+        assert_eq!(options.price_absence(42, "US", "USD", 107), Some(EditionPriceAbsence::Missing));
+        assert_eq!(options.price_absence(42, "US", "USD", 108), None);
+        assert_eq!(options.price_absence(43, "US", "USD", 103), None);
+        assert_eq!(options.price_absence(42, "DE", "USD", 103), None);
+        assert_eq!(options.price_absence(42, "US", "EUR", 103), None);
+        let debug = format!("{options:?}");
+        assert!(!debug.contains("EUR") && !debug.contains("2099"), "foreign terms must not be retained: {debug}");
     }
 }
