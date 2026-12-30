@@ -19,6 +19,20 @@ pub(crate) enum SyncFreshness {
 }
 
 impl SyncFreshness {
+    pub(crate) fn from_read_state(online: bool, refresh_failed: bool) -> Self {
+        if online && !refresh_failed {
+            Self::LiveSynced
+        } else {
+            Self::CachedOffline
+        }
+    }
+
+    /// A cached list still proves its own row counts, but must not supply a
+    /// current global rarity claim or drive a ranking by that stale number.
+    pub(crate) fn allows_rarity(self) -> bool {
+        matches!(self, Self::LiveSynced)
+    }
+
     /// Localized Game Mode status badge for the specified language.
     pub(crate) fn badge_for(self, lang: i18n::Lang) -> &'static str {
         // An Online flag plus a cache hit cannot attest current-generation
@@ -158,15 +172,25 @@ pub(crate) fn achievement_unlock_date(row: &model::Achievement) -> Option<u64> {
 pub(crate) fn ordered_disclosed_achievements(
     rows: &[model::Achievement],
 ) -> Vec<&model::Achievement> {
+    ordered_disclosed_with_rarity(rows, true)
+}
+
+fn ordered_disclosed_with_rarity(
+    rows: &[model::Achievement],
+    show_rarity: bool,
+) -> Vec<&model::Achievement> {
     let mut rows: Vec<_> = rows.iter().filter(|row| achievement_is_disclosed(row)).collect();
     rows.sort_by(|a, b| {
         b.unlocked.cmp(&a.unlocked)
             .then_with(|| achievement_unlock_date(b).cmp(&achievement_unlock_date(a)))
-            .then_with(|| match (model_global_percent(a.global_percent), model_global_percent(b.global_percent)) {
-                (Some(a), Some(b)) => b.total_cmp(&a),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
+            .then_with(|| {
+                if !show_rarity { return Ordering::Equal; }
+                match (model_global_percent(a.global_percent), model_global_percent(b.global_percent)) {
+                    (Some(a), Some(b)) => b.total_cmp(&a),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                }
             })
     });
     rows
@@ -175,8 +199,27 @@ pub(crate) fn ordered_disclosed_achievements(
 /// A locked secret cannot displace a public row at the preview limit.
 pub(crate) fn achievement_teaser(
     rows: &[model::Achievement],
+    freshness: SyncFreshness,
 ) -> impl Iterator<Item = &model::Achievement> {
-    ordered_disclosed_achievements(rows).into_iter().take(12)
+    let ordered = if freshness.allows_rarity() {
+        ordered_disclosed_achievements(rows)
+    } else {
+        ordered_disclosed_with_rarity(rows, false)
+    };
+    ordered.into_iter().take(12)
+}
+
+/// A successful full list (even empty) takes precedence over the coarse
+/// summary, whose zero/unknown denominator or invalid counts prove nothing.
+pub(crate) fn resolved_achievement_progress(
+    full_list_counts: Option<(usize, usize)>,
+    coarse_counts: Option<(u32, u32)>,
+) -> Option<(usize, usize)> {
+    full_list_counts.or_else(|| {
+        coarse_counts
+            .filter(|&(done, total)| total != 0 && done <= total)
+            .map(|(done, total)| (done as usize, total as usize))
+    })
 }
 
 /// Keep a real tiny positive percentage distinct from the model's unknown zero,
@@ -230,7 +273,7 @@ pub(crate) fn summarize_achievements(
     };
 
     let mut rarest: Option<(&AchievementEntry, f32)> = None;
-    for entry in entries.iter().filter(|e| e.unlocked) {
+    for entry in entries.iter().filter(|e| e.unlocked && sync_freshness.allows_rarity()) {
         let Some(pct) = entry.sanitized_global_percent() else {
             continue;
         };
@@ -423,7 +466,7 @@ mod tests {
     }
 
     fn teaser_names(rows: &[model::Achievement]) -> Vec<&str> {
-        achievement_teaser(rows).map(|row| row.name.as_str()).collect()
+        achievement_teaser(rows, SyncFreshness::LiveSynced).map(|row| row.name.as_str()).collect()
     }
 
     #[test]
@@ -501,7 +544,62 @@ mod tests {
         let unlocked = AchievementEntry::from_model("b", &rows[1]);
         let cached = summarize_achievements(&[entries[0].clone(), unlocked], SyncFreshness::CachedOffline);
         assert_eq!((cached.unlocked_count, cached.total_count), (1, 2));
-        assert_eq!(cached.rarest_unlocked.unwrap().name, "secret-b");
+        assert!(cached.rarest_unlocked.is_none());
+        let live = summarize_achievements(
+            &[entries[0].clone(), AchievementEntry::from_model("b", &rows[1])],
+            SyncFreshness::LiveSynced,
+        );
+        assert_eq!(live.rarest_unlocked.unwrap().name, "secret-b");
+    }
+
+    #[test]
+    fn w52_achievement_empty_full_list_is_authoritative_and_coarse_unknown_is_not_progress() {
+        for total in 0..=32 {
+            for done in 0..=33 {
+                let coarse = Some((done, total));
+                assert_eq!(resolved_achievement_progress(Some((0, 0)), coarse), Some((0, 0)));
+                assert_eq!(resolved_achievement_progress(Some((3, 7)), coarse), Some((3, 7)));
+                assert_eq!(resolved_achievement_progress(None, coarse),
+                    (total != 0 && done <= total).then_some((done as usize, total as usize)));
+            }
+        }
+        assert_eq!(resolved_achievement_progress(None, None), None);
+    }
+
+    #[test]
+    fn w52_cached_achievement_rarity_neither_highlights_nor_reorders_the_visible_rows() {
+        let mut rows = [
+            detail_fixture("first", false, false, 0, 1.0),
+            detail_fixture("second", false, false, 0, 99.0),
+            detail_fixture("unlocked", false, true, 2, 5.0),
+            detail_fixture("hidden", true, false, 900, 0.01),
+        ];
+        for online in [false, true] {
+            for refresh_failed in [false, true] {
+                let freshness = SyncFreshness::from_read_state(online, refresh_failed);
+                let live = online && !refresh_failed;
+                let entries: Vec<_> = rows.iter().enumerate()
+                    .map(|(i, row)| AchievementEntry::from_model(i.to_string(), row))
+                    .collect();
+                let summary = summarize_achievements(&entries, freshness);
+                assert_eq!((summary.unlocked_count, summary.total_count), (1, 4));
+                assert_eq!(summary.rarest_unlocked.is_some(), live);
+                assert!(!summary.is_perfect_game);
+                let ordered: Vec<_> = achievement_teaser(&rows, freshness)
+                    .map(|row| row.name.as_str()).collect();
+                assert_eq!(ordered, if live { ["unlocked", "second", "first"] }
+                    else { ["unlocked", "first", "second"] });
+            }
+        }
+        // A readback unlock, not a display hint, now makes the secret eligible.
+        rows[3].unlocked = true;
+        rows[3].name = "Déverrouillé".into();
+        let entries: Vec<_> = rows.iter().enumerate()
+            .map(|(i, row)| AchievementEntry::from_model(i.to_string(), row))
+            .collect();
+        let live = summarize_achievements(&entries, SyncFreshness::LiveSynced);
+        assert_eq!((live.unlocked_count, live.total_count), (2, 4));
+        assert_eq!(live.rarest_unlocked.unwrap().name, "Déverrouillé");
     }
 
     #[test]

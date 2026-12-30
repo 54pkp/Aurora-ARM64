@@ -149,6 +149,7 @@ pub(in crate::bigpicture) struct Panel {
     review: Option<Review>,
     pending: Option<PendingChange>,
     fault: Option<Status>,
+    review_return: Option<Scope>,
 }
 
 impl Panel {
@@ -159,6 +160,7 @@ impl Panel {
         self.review = None;
         self.pending = None;
         self.fault = None;
+        self.review_return = None;
         self.scope = None;
         self.frame = None;
         self.bump();
@@ -181,16 +183,26 @@ impl Panel {
 
     fn fail(&mut self, reason: Status) {
         self.watch = None;
-        self.review = None;
+        if let Some(review) = self.review.take() {
+            self.review_return = Some(review.gate.scope);
+        }
         self.pending = None;
         self.fault = Some(reason);
         self.bump();
+    }
+
+    /// A vanished review must not strand focus on its retired Confirm/Cancel
+    /// controls. Consuming a UI-only return never carries a privacy readback.
+    pub(in crate::bigpicture) fn take_review_return(&mut self, scope: Option<Scope>) -> bool {
+        let prior = self.review_return.take();
+        prior.is_some() && prior == scope && self.scope == scope
     }
 
     pub(in crate::bigpicture) fn read(&mut self, scope: Scope, client: &Client, state: &State) {
         if self.scope != Some(scope) || !scope.current(state) || self.pending.is_some()
             || self.review.is_some() || self.waiting() { return; }
         // This method is reached only from a real explicit Read/Refresh gesture.
+        self.review_return = None;
         self.watch = None;
         self.fault = None;
         self.bump();
@@ -396,6 +408,25 @@ mod tests {
         state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
         assert!(!current.current(&state));
+    }
+
+    #[test]
+    fn m25n_failed_review_focus_return_is_one_shot_for_the_original_visit() {
+        let live = scope(7, 9, 42, 1);
+        let mut panel = Panel::default();
+        panel.enter(Some(live), 1);
+        panel.review_return = Some(live);
+        assert!(panel.take_review_return(Some(live)));
+        assert!(!panel.take_review_return(Some(live)));
+        for changed in [None, Some(scope(8, 9, 42, 1)), Some(scope(7, 10, 42, 1)),
+            Some(scope(7, 9, 43, 1)), Some(scope(7, 9, 42, 2))] {
+            panel.review_return = Some(live);
+            assert!(!panel.take_review_return(changed));
+            assert!(!panel.take_review_return(Some(live)));
+        }
+        panel.review_return = Some(live);
+        panel.enter(Some(live), 3); // missed paint retires old review/focus
+        assert!(!panel.take_review_return(Some(live)));
     }
 
     #[test]

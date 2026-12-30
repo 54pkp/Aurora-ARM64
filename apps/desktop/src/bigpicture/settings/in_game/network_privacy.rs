@@ -215,7 +215,31 @@ fn observed_mode(view: NetworkShareView) -> &'static str {
     // The proposed option is never used as the current value. When a safe
     // narrowing is applied by the backend immediately, keep its actual value
     // and the separate Failed/Pending status rather than undoing protection.
-    if view.published { mode_label(view.mode) } else { t!("Unavailable") }
+    selected_mode(view).map_or_else(|| t!("Unavailable"), |index| mode_label(MODES[index]))
+}
+
+fn selected_mode(view: NetworkShareView) -> Option<usize> {
+    view.published.then(|| MODES.iter().position(|mode| *mode == view.mode)).flatten()
+}
+
+/// Only management rows which really existed on this presentation may return
+/// focus to the owning choice when an asynchronous readback removes them.
+fn pending_action(view: NetworkShareView) -> Option<&'static str> {
+    if view.pending.is_some_and(|desired| desired != view.mode) {
+        Some(CANCEL)
+    } else if view.pending.is_none() && (view.failed.is_some() || selected_mode(view).is_none()) {
+        Some(RETRY)
+    } else {
+        None
+    }
+}
+
+fn retired_pending_action(previous: Option<Shown>, current: Option<Shown>) -> Option<&'static str> {
+    let (old, new) = (previous?, current?);
+    if old.visit != new.visit || new.frame.checked_sub(old.frame)? != 1 {
+        return None;
+    }
+    pending_action(old.view).filter(|&key| pending_action(new.view) != Some(key))
 }
 
 fn unavailable_row() -> Row {
@@ -235,13 +259,19 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         i.pointer.primary_pressed() || i.pointer.primary_released(), i.key_pressed(egui::Key::Escape)));
     let mut gate = ctx.data(|d| d.get_temp::<Gate>(id)).unwrap_or_default();
     let previous = gate.confirmation;
+    let previous_shown = gate.shown;
     let back = gate.accepts_back(visit, bp.settings.network_privacy_back.take());
     let shown = gate.present(visit, frame, view, down, edge, body, escape || back);
     let confirmation = gate.confirmation;
     bp.settings.network_privacy_back = confirmation.map(|c| (c.visit.visit, c.visit.opened, false));
     ctx.data_mut(|d| d.insert_temp(id, gate));
-    if previous.is_some_and(|old| Some(old.visit) == visit) && confirmation.is_none()
-        && body && (back || bp.focus.current.is_some_and(|id| id == row_id(CONFIRM) || id == row_id(CANCEL))) {
+    let review_closed = previous.is_some_and(|old| Some(old.visit) == visit)
+        && confirmation.is_none()
+        && (back || bp.focus.current.is_some_and(|id| id == row_id(CONFIRM) || id == row_id(CANCEL)));
+    let pending_action_retired = previous.is_none() && confirmation.is_none()
+        && retired_pending_action(previous_shown, shown)
+            .is_some_and(|key| bp.focus.current == Some(row_id(key)));
+    if body && (review_closed || pending_action_retired) {
         // A refreshed readback or Escape removed the review. Do not strand
         // focus on a missing action, or restore it into another session.
         focus_row(bp, KEY);
@@ -252,11 +282,11 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         rows.push(unavailable_row());
         return;
     };
-    let selected = MODES.iter().position(|mode| *mode == view.mode).unwrap_or(0);
+    let selected = selected_mode(view);
     let options = MODES.into_iter().map(|mode| (mode.to_string(), mode_label(mode).to_owned()));
     rows.push(choice(KEY, t!("Steam Networking"), &note(Some(view)), observed_mode(view).into(),
-        selected == 0, selected + 1 == MODES.len(),
-        keyed_menu_step(options, Some(selected), move |bp, f, ctx, change| {
+        selected == Some(0), selected == Some(MODES.len() - 1),
+        keyed_menu_step(options, selected, move |bp, f, ctx, change| {
             if let Some(desired) = mode_pick(change) {
                 accept_choice(bp, f, ctx, shown, KEY, desired);
             }
@@ -272,7 +302,7 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         // first dropdown selection cannot publish a broader policy.
         rows.push(Row::Info {
             label: t!("Confirm broader network address sharing").into(),
-            value: format!("{} → {}", mode_label(expected.before.mode), mode_label(expected.desired)),
+            value: format!("{} → {}", observed_mode(expected.before), mode_label(expected.desired)),
         });
         rows.push(action_row(CANCEL, "", t!("Cancel"), act(move |bp, f, ctx| {
             let allowed = admitted(bp, f, ctx, shown, CANCEL);
@@ -309,12 +339,12 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
             }
             ctx.request_repaint();
         })));
-    } else if view.pending.is_some_and(|desired| desired != view.mode) {
+    } else if pending_action(view) == Some(CANCEL) {
         // A pending relaxation can be cancelled before storage confirms it.
         rows.push(action_row(CANCEL, "", t!("Cancel"), act(move |bp, f, ctx| {
             accept_choice(bp, f, ctx, shown, CANCEL, shown.view.mode);
         })));
-    } else if view.pending.is_none() && (view.failed.is_some() || !view.published) {
+    } else if pending_action(view) == Some(RETRY) {
         rows.push(action_row(RETRY, "", t!("Try again"), act(move |bp, f, ctx| {
             accept_choice(bp, f, ctx, shown, RETRY, shown.view.failed.unwrap_or(shown.view.mode));
         })));
@@ -353,6 +383,35 @@ mod tests {
         assert!(note(Some(rejected)).ends_with(t!("Failed")));
         assert_eq!(observed_mode(observed), t!("Always"));
         assert_eq!(observed_mode(NetworkShareView::default()), t!("Unavailable"));
+    }
+
+    #[test]
+    fn m25n_network_privacy_never_selects_an_unpublished_readback() {
+        for mode in 0..=4 {
+            let view = NetworkShareView { mode, ..Default::default() };
+            assert_eq!(selected_mode(view), None);
+            assert_eq!(observed_mode(view), t!("Unavailable"));
+            let live = NetworkShareView { published: true, ..view };
+            assert_eq!(selected_mode(live), (mode < 4).then_some(mode as usize));
+        }
+    }
+
+    #[test]
+    fn m25n_network_privacy_return_is_only_for_the_same_painted_visit() {
+        let live = NetworkShareView { mode: 1, published: true, ..Default::default() };
+        let old = Shown { visit: visit(7, 8), frame: 10, view: NetworkShareView {
+            pending: Some(3), ..live
+        }, blocked: false };
+        let fail = Shown { frame: 11, view: NetworkShareView { failed: Some(3), ..live }, ..old };
+        let ready = Shown { frame: 12, view: live, ..old };
+        assert_eq!(retired_pending_action(Some(old), Some(fail)), Some(CANCEL));
+        assert_eq!(retired_pending_action(Some(fail), Some(ready)), Some(RETRY));
+        assert_eq!(retired_pending_action(Some(old), Some(ready)), None);
+        for wrong in [visit(6, 8), visit(7, 9), Visit { visit: 99, ..old.visit }] {
+            assert_eq!(retired_pending_action(Some(fail), Some(Shown { visit: wrong, ..ready })), None);
+        }
+        assert_eq!(retired_pending_action(Some(old), Some(Shown { frame: 11, ..old })), None);
+        assert_eq!(retired_pending_action(Some(old), None), None);
     }
 
     #[test]

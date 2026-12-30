@@ -1386,6 +1386,16 @@ pub(crate) fn personal_games<'a>(state: &client::State, local: &'a local::LocalS
     if owns_local_history(state, &local.accounts) { &local.games } else { &[] }
 }
 
+/// Reject duplicate rows instead of attaching an arbitrary value to this AppID.
+pub(crate) fn unique_player_game(rows: &[model::PlayerGame], id: model::AppId) -> Option<&model::PlayerGame> {
+    if id == 0 {
+        return None;
+    }
+    let mut matches = rows.iter().filter(|row| row.app_id == id);
+    let row = matches.next()?;
+    matches.next().is_none().then_some(row)
+}
+
 /// Personal details only. LocalState::load reads one localconfig for the entire machine.
 pub(crate) fn play_history(
     state: &client::State,
@@ -1398,7 +1408,7 @@ pub(crate) fn play_history(
     }
     let local = installed.filter(|g| g.app_id == id && owns_local_history(state, accounts));
     let remote = state.player_games.get(&state.steam_id).and_then(|r| r.as_ref().ok())
-        .and_then(|games| games.iter().find(|g| g.app_id == id));
+        .and_then(|games| unique_player_game(games, id));
     let history = indexed_play_history(state, id, local, remote);
     // Opt in to one app only. Keep account IDs, paths and library contents out
     // of the log. This is a diagnostic, not another source of playtime.
@@ -1441,7 +1451,11 @@ fn indexed_play_history_at(
     }
     let remote = remote.filter(|g| g.app_id == id);
     let local = local.filter(|g| g.app_id == id);
-    let base = remote.map(|g| g.playtime_minutes).or_else(|| local.and_then(|g| g.playtime_minutes));
+    // The remote decoder collapses an omitted or invalid lifetime total to zero.
+    // A positive same-account total is evidence; an ambiguous zero may not
+    // replace a known local total or prove that this title was never played.
+    let base = remote.map(|g| g.playtime_minutes).filter(|&n| n > 0)
+        .or_else(|| local.and_then(|g| g.playtime_minutes));
     let remote_last = remote.and_then(|g| g.last_played);
     let local_last = local.and_then(|g| g.last_played);
     let last = client::offline::latest_personal_last_played(remote_last, local_last, now);
@@ -1553,12 +1567,35 @@ mod play_history_tests {
         s.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
         let zero = model::PlayerGame { app_id: 7, playtime_minutes: 0, last_played: Some(0), ..Default::default() };
         assert_eq!(super::indexed_play_history_at(&s, 7, None, None, Some(400)), Default::default());
-        assert_eq!(super::indexed_play_history_at(&s, 7, None, Some(&zero), Some(400)), super::PlayHistory { minutes: Some(0), last: None, never: true });
+        assert_eq!(super::indexed_play_history_at(&s, 7, None, Some(&zero), Some(400)), Default::default());
+        let mut local = model::InstalledGame {
+            app_id: 7, name: String::new(), install_dir: Default::default(), library: Default::default(),
+            size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: Some(35), state: model::InstallState::Installed,
+        };
+        assert_eq!(super::indexed_play_history_at(&s, 7, Some(&local), Some(&zero), Some(400)).minutes, Some(35));
+        local.playtime_minutes = Some(0);
+        assert!(super::indexed_play_history_at(&s, 7, Some(&local), Some(&zero), Some(400)).never);
         let future = model::PlayerGame { last_played: Some(401), ..zero };
-        assert_eq!(super::indexed_play_history_at(&s, 7, None, Some(&future), Some(400)), super::PlayHistory { minutes: Some(0), last: None, never: false });
+        assert_eq!(super::indexed_play_history_at(&s, 7, Some(&local), Some(&future), Some(400)), super::PlayHistory { minutes: Some(0), last: None, never: false });
         // A missing wall clock cannot turn a known positive raw date into Never.
-        let h = super::indexed_play_history_at(&s, 7, None, Some(&future), None);
+        let h = super::indexed_play_history_at(&s, 7, Some(&local), Some(&future), None);
         assert_eq!((h.minutes, h.last, h.never), (Some(0), None, false));
+    }
+
+    #[test]
+    fn play_history_rejects_duplicate_or_wrong_remote_app_rows() {
+        let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+        let row = |app_id, playtime_minutes| model::PlayerGame {
+            app_id, playtime_minutes, last_played: Some(123), ..Default::default()
+        };
+        s.apply(&Event::PlayerGames {
+            steam_id: 1, result: Ok(vec![row(7, 21), row(8, 99), row(7, 55)]),
+        });
+        assert_eq!(play_history(&s, &[], 7, None), Default::default());
+        assert_eq!(play_history(&s, &[], 8, None).minutes, Some(99));
+        assert_eq!(play_history(&s, &[], 9, None), Default::default());
     }
 
     #[test]
