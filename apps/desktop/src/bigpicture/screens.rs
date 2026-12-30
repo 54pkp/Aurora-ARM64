@@ -18005,7 +18005,385 @@ fn store_link_notice(ui: &Ui, f: &Frame, y: f32) {
     store_status_readout(ui, f, y, icons::STORE, title, t!("Connect to Steam to view this page."));
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BpCuratorsRoute {
+    Directory,
+    Curator { clan_id: u64, name: String, tagline: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BpCuratorsAppReturn {
+    clan_id: u64,
+    app_id: AppId,
+    card_id: Id,
+    expected_epoch: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BpCuratorsState {
+    session: (SteamId, u64),
+    route: BpCuratorsRoute,
+    entry_id: Id,
+    return_curator_id: Option<Id>,
+    pending_focus: Option<Id>,
+    app_return: Option<BpCuratorsAppReturn>,
+}
+
+fn bp_curators_state_key() -> Id {
+    Id::unique("bp-store-curators-state")
+}
+
+fn bp_curators_entry_id() -> Id {
+    Id::unique("bp-store-curators")
+}
+
+fn bp_curator_card_id(clan_id: u64) -> Id {
+    Id::unique(("bp-curator-card", clan_id))
+}
+
+fn bp_curator_rec_id(clan_id: u64, app_id: AppId) -> Id {
+    Id::unique(("bp-curator-rec", clan_id, app_id))
+}
+
+fn bp_curators_back_store_id() -> Id {
+    Id::unique("bp-curators-back-store")
+}
+
+fn bp_curators_back_dir_id(clan_id: u64) -> Id {
+    Id::unique(("bp-curators-back-dir", clan_id))
+}
+
+fn bp_curators_sync_session(state: &mut Option<BpCuratorsState>, owner: SteamId, launch_epoch: u64) {
+    if state.as_ref().is_some_and(|s| s.session != (owner, launch_epoch)) {
+        *state = None;
+    }
+}
+
+fn bp_curators_open_directory(bp: &mut BigPicture, ctx: &egui::Context, owner: SteamId, launch_epoch: u64) {
+    let state = BpCuratorsState {
+        session: (owner, launch_epoch),
+        route: BpCuratorsRoute::Directory,
+        entry_id: bp_curators_entry_id(),
+        return_curator_id: None,
+        pending_focus: Some(bp_curators_back_store_id()),
+        app_return: None,
+    };
+    ctx.data_mut(|d| d.insert_temp(bp_curators_state_key(), state));
+    bp.scroller("page").pos = 0.0;
+    bp.scroller("page").target = 0.0;
+}
+
+fn bp_curators_open_curator(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    clan_id: u64,
+    name: String,
+    tagline: String,
+) {
+    ctx.data_mut(|d| {
+        if let Some(mut state) = d.get_temp::<BpCuratorsState>(bp_curators_state_key()) {
+            state.route = BpCuratorsRoute::Curator { clan_id, name, tagline };
+            state.return_curator_id = Some(bp_curator_card_id(clan_id));
+            state.pending_focus = Some(bp_curators_back_dir_id(clan_id));
+            state.app_return = None;
+            d.insert_temp(bp_curators_state_key(), state);
+        }
+    });
+    bp.scroller("page").pos = 0.0;
+    bp.scroller("page").target = 0.0;
+}
+
+fn bp_curators_open_app(bp: &mut BigPicture, ctx: &egui::Context, clan_id: u64, app_id: AppId, now: f64) {
+    bp.open(Page::StoreApp(app_id), now);
+    if bp.page() == Page::StoreApp(app_id) {
+        let expected_epoch = bp.page_focus_epoch.wrapping_add(1);
+        ctx.data_mut(|d| {
+            if let Some(mut state) = d.get_temp::<BpCuratorsState>(bp_curators_state_key()) {
+                state.app_return = Some(BpCuratorsAppReturn {
+                    clan_id,
+                    app_id,
+                    card_id: bp_curator_rec_id(clan_id, app_id),
+                    expected_epoch,
+                });
+                state.pending_focus = None;
+                d.insert_temp(bp_curators_state_key(), state);
+            }
+        });
+    }
+}
+
+fn bp_curators_back(bp: &mut BigPicture, ctx: &egui::Context) -> bool {
+    let Some(mut state) = ctx.data(|d| d.get_temp::<BpCuratorsState>(bp_curators_state_key())) else {
+        return false;
+    };
+    match state.route {
+        BpCuratorsRoute::Curator { clan_id, .. } => {
+            state.route = BpCuratorsRoute::Directory;
+            state.pending_focus = Some(state.return_curator_id.unwrap_or_else(|| bp_curator_card_id(clan_id)));
+            state.app_return = None;
+            ctx.data_mut(|d| d.insert_temp(bp_curators_state_key(), state));
+            bp.scroller("page").pos = 0.0;
+            bp.scroller("page").target = 0.0;
+        }
+        BpCuratorsRoute::Directory => {
+            let entry = state.entry_id;
+            ctx.data_mut(|d| d.remove::<BpCuratorsState>(bp_curators_state_key()));
+            bp.focus.current = Some(entry);
+            bp.preferred = Some(entry);
+        }
+    }
+    true
+}
+
+fn bp_curators_resolve_return_focus(
+    state: &mut BpCuratorsState,
+    current_epoch: u64,
+    visible_ids: &[Id],
+    fallback: Id,
+) -> Option<Id> {
+    if let Some(ret) = state.app_return.take() {
+        if ret.expected_epoch == current_epoch {
+            if visible_ids.contains(&ret.card_id) {
+                return Some(ret.card_id);
+            }
+            return Some(visible_ids.first().copied().unwrap_or(fallback));
+        }
+    }
+    if let Some(target) = state.pending_focus.take() {
+        return Some(if visible_ids.contains(&target) { target } else { fallback });
+    }
+    None
+}
+
+fn curator_recommendation_kind_label(kind: store::CuratorRecommendationKind) -> &'static str {
+    match kind {
+        store::CuratorRecommendationKind::Recommended => t!("Recommended"),
+        store::CuratorRecommendationKind::NotRecommended => t!("Not Recommended"),
+        store::CuratorRecommendationKind::Informational => t!("Informational"),
+    }
+}
+
+fn store_curators_view(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    top: f32,
+    mut state: BpCuratorsState,
+) -> f32 {
+    let s = f.s;
+    let mut y = top + 16.0 * s;
+    let _steam_skin = paint_steam_viewport_bg(ui, f, top);
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let online = f.app.state.online();
+
+    if bp.menu.is_none()
+        && bp.quick_access.is_none()
+        && !bp.pin_modal_open()
+        && !bp.is_lock_screen_active()
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        && bp_curators_back(bp, ui.ctx())
+    {
+        return y - top + 120.0 * s;
+    }
+
+    match state.route.clone() {
+        BpCuratorsRoute::Directory => {
+            let back_id = bp_curators_back_store_id();
+            let (_, back_hit) = button(
+                bp, ui, f, back_id, pos2(left, y), 0.0,
+                Some(icons::BACK), t!("Back"), Kind::Secondary, None,
+            );
+            if back_hit.activated {
+                bp_curators_back(bp, ui.ctx());
+                return y - top + 120.0 * s;
+            }
+            y += 72.0 * s + 24.0 * s;
+            heading(ui, f, &mut y, t!("Curators"));
+
+            let dir = with_store(f.app, f.actions, |st, cx| st.curators_for(cx)).flatten();
+            let mut visible_ids = Vec::new();
+            match dir {
+                None if !online => {
+                    store_link_notice(ui, f, y);
+                    y += 320.0 * s;
+                }
+                None => {
+                    for i in 0..4 {
+                        let r = Rect::from_min_size(pos2(left, y + i as f32 * 84.0 * s), vec2(width, 68.0 * s));
+                        paint::skeleton(ui, &f.t, r, paint::radius(10.0 * s));
+                    }
+                    y += 4.0 * 84.0 * s;
+                }
+                Some(Err(e)) => {
+                    if empty(
+                        bp, ui, f, y, icons::WARNING,
+                        t!("The store couldn't load"), &i18n::tr_dyn(&e),
+                        Some((icons::REFRESH, t!("Try again"))),
+                    ) == Some(true)
+                    {
+                        with_store(f.app, f.actions, |st, cx| st.retry_curators(cx));
+                    }
+                    y += 360.0 * s;
+                }
+                Some(Ok(page)) if page.curators.is_empty() => {
+                    if empty(
+                        bp, ui, f, y, icons::STORE,
+                        t!("No curators available"), t!("Try again later."),
+                        Some((icons::REFRESH, t!("Try again"))),
+                    ) == Some(true)
+                    {
+                        with_store(f.app, f.actions, |st, cx| st.retry_curators(cx));
+                    }
+                    y += 360.0 * s;
+                }
+                Some(Ok(page)) => {
+                    let row_h = (72.0 * s).max(paint::MIN_HIT_TARGET_PX);
+                    let gap = 12.0 * s;
+                    for curator in &page.curators {
+                        let card_id = bp_curator_card_id(curator.clan_id);
+                        visible_ids.push(card_id);
+                        let sub = if !curator.tagline.is_empty() {
+                            curator.tagline.clone()
+                        } else if curator.followers > 0 {
+                            format!("{}", curator.followers)
+                        } else {
+                            String::new()
+                        };
+                        let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                        let hit = compact_row(bp, ui, f, card_id, r, icons::STAR, &curator.name, &sub);
+                        if hit.activated {
+                            bp_curators_open_curator(
+                                bp, ui.ctx(), curator.clan_id, curator.name.clone(), curator.tagline.clone(),
+                            );
+                            return y - top + row_h + 24.0 * s;
+                        }
+                        y += row_h + gap;
+                    }
+                }
+            }
+            if let Some(target) = bp_curators_resolve_return_focus(&mut state, bp.page_focus_epoch, &visible_ids, back_id) {
+                bp.focus.current = Some(target);
+                bp.preferred = Some(target);
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(bp_curators_state_key(), state));
+        }
+        BpCuratorsRoute::Curator { clan_id, name, tagline } => {
+            let back_id = bp_curators_back_dir_id(clan_id);
+            let (_, back_hit) = button(
+                bp, ui, f, back_id, pos2(left, y), 0.0,
+                Some(icons::BACK), t!("Curators"), Kind::Secondary, None,
+            );
+            if back_hit.activated {
+                bp_curators_back(bp, ui.ctx());
+                return y - top + 120.0 * s;
+            }
+            y += 72.0 * s + 24.0 * s;
+            heading(ui, f, &mut y, &name);
+            if !tagline.is_empty() {
+                ui.painter().text(
+                    pos2(left, y),
+                    Align2::LEFT_TOP,
+                    &tagline,
+                    w::font_reg(20.0 * s),
+                    f.t.text_dim,
+                );
+                y += 36.0 * s;
+            }
+
+            let recs = with_store(f.app, f.actions, |st, cx| st.curator_recommendations_for(cx, clan_id)).flatten();
+            let mut visible_ids = Vec::new();
+            match recs {
+                None if !online => {
+                    store_link_notice(ui, f, y);
+                    y += 320.0 * s;
+                }
+                None => {
+                    for i in 0..3 {
+                        let r = Rect::from_min_size(pos2(left + i as f32 * 444.0 * s, y), vec2(420.0 * s, 196.0 * s));
+                        paint::skeleton(ui, &f.t, r, paint::radius(10.0 * s));
+                    }
+                    y += 240.0 * s;
+                }
+                Some(Err(e)) => {
+                    if empty(
+                        bp, ui, f, y, icons::WARNING,
+                        t!("The store couldn't load"), &i18n::tr_dyn(&e),
+                        Some((icons::REFRESH, t!("Try again"))),
+                    ) == Some(true)
+                    {
+                        with_store(f.app, f.actions, |st, cx| st.retry_curator_recommendations(cx, clan_id));
+                    }
+                    y += 360.0 * s;
+                }
+                Some(Ok(page)) if page.recommendations.is_empty() => {
+                    if empty(
+                        bp, ui, f, y, icons::STORE,
+                        t!("No curator recommendations"), t!("Try again later."),
+                        Some((icons::REFRESH, t!("Try again"))),
+                    ) == Some(true)
+                    {
+                        with_store(f.app, f.actions, |st, cx| st.retry_curator_recommendations(cx, clan_id));
+                    }
+                    y += 360.0 * s;
+                }
+                Some(Ok(page)) => {
+                    let cols = if width >= 920.0 * s { 2 } else { 1 };
+                    let gap = 24.0 * s;
+                    let card_w = ((width - gap * (cols as f32 - 1.0)) / cols as f32).max(260.0 * s);
+                    let card_h = 200.0 * s;
+                    let row_stride = card_h + 72.0 * s;
+                    for (idx, rec) in page.recommendations.iter().enumerate() {
+                        let col = idx % cols;
+                        let row = idx / cols;
+                        let r = Rect::from_min_size(
+                            pos2(left + col as f32 * (card_w + gap), y + row as f32 * row_stride),
+                            vec2(card_w, card_h),
+                        );
+                        let card_id = bp_curator_rec_id(clan_id, rec.app_id);
+                        visible_ids.push(card_id);
+                        let hit = bp.focus.item(ui, card_id, r, f.view, Place::Page);
+                        let kind_label = curator_recommendation_kind_label(rec.kind);
+                        let price_label = store_tile_price(false, &rec.item.price);
+                        let sub = if !price_label.is_empty() {
+                            format!("{kind_label} · {price_label}")
+                        } else if !rec.blurb.is_empty() {
+                            format!("{kind_label} · {}", rec.blurb)
+                        } else {
+                            kind_label.to_string()
+                        };
+                        let urls: Vec<&str> = if online { vec![rec.item.header.as_str()] } else { vec![] };
+                        let _ = wide(bp, ui, f, r, &hit, idx, &urls, &rec.item.name, &sub, f.t.text_dim);
+                        if hit.activated {
+                            bp_curators_open_app(bp, ui.ctx(), clan_id, rec.app_id, f.now);
+                            return y - top + (row as f32 + 1.0) * row_stride + 24.0 * s;
+                        }
+                    }
+                    let total_rows = page.recommendations.len().div_ceil(cols);
+                    y += total_rows as f32 * row_stride;
+                }
+            }
+            if let Some(target) = bp_curators_resolve_return_focus(&mut state, bp.page_focus_epoch, &visible_ids, back_id) {
+                bp.focus.current = Some(target);
+                bp.preferred = Some(target);
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(bp_curators_state_key(), state));
+        }
+    }
+
+    y - top + 24.0 * s
+}
+
 fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
+    let mut curators_state = ui.ctx().data(|d| d.get_temp::<BpCuratorsState>(bp_curators_state_key()));
+    let had_curators = curators_state.is_some();
+    bp_curators_sync_session(&mut curators_state, f.app.state.steam_id, f.app.state.launch_epoch);
+    if had_curators && curators_state.is_none() {
+        ui.ctx().data_mut(|d| d.remove::<BpCuratorsState>(bp_curators_state_key()));
+    }
+    if let Some(state) = curators_state {
+        return store_curators_view(bp, ui, f, top, state);
+    }
     let s = f.s;
     let mut y = top + 16.0 * s;
     let _steam_skin = paint_steam_viewport_bg(ui, f, top);
@@ -18060,11 +18438,23 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         if hit.activated {
             bp.open(Page::Wishlist, f.now);
         }
+        let curators_label = t!("Curators");
+        let mut x = wishlist.right() + 20.0 * s;
+        if x + paint::pill_width(ui, true, curators_label, s) > f.view.right() - f.pad {
+            x = f.view.left() + f.pad;
+            y += 88.0 * s;
+        }
+        let (curators_btn, hit) = button(bp, ui, f, bp_curators_entry_id(), pos2(x, y), 0.0,
+            Some(icons::STAR), curators_label, Kind::Secondary, None);
+        if hit.activated {
+            bp_curators_open_directory(bp, ui.ctx(), f.app.state.steam_id, f.app.state.launch_epoch);
+            return y - top + 120.0 * s;
+        }
         if !f.app.demo {
             if let Some(load) = f.app.state.wishlist_load(false) {
                 f.app.client.send(load);
             } else if let Some(retry) = f.app.state.wishlist_load(true) {
-                let mut x = wishlist.right() + 20.0 * s;
+                let mut x = curators_btn.right() + 20.0 * s;
                 if x + paint::pill_width(ui, true, t!("Reload wishlist"), s) > f.view.right() - f.pad {
                     x = f.view.left() + f.pad;
                     y += 88.0 * s;
@@ -33926,4 +34316,91 @@ fn unknown_denominator_native_transfer_never_borrows_app_history() {
     let (network,disk,_) = re5_download_active_bars(&d);
     assert!(network.is_none());
     assert!(disk.is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn m29u_curators_route_and_focus_return_flow() {
+    let mut bp = BigPicture::default();
+    let ctx = egui::Context::default();
+    bp.active = true;
+    bp.switch_tab(Tab::Store, 1.0, true);
+    let owner = 76561198000000101u64;
+    let epoch = 7u64;
+
+    // 1. Open Curators directory from Store tab.
+    bp_curators_open_directory(&mut bp, &ctx, owner, epoch);
+    let mut state = ctx.data(|d| d.get_temp::<BpCuratorsState>(bp_curators_state_key())).unwrap();
+    assert_eq!(state.route, BpCuratorsRoute::Directory);
+    assert_eq!(state.entry_id, bp_curators_entry_id());
+
+    // 2. Open a specific curator's recommendations list.
+    bp_curators_open_curator(&mut bp, &ctx, 5001, "Indie Picks".into(), "Best indies".into());
+    state = ctx.data(|d| d.get_temp::<BpCuratorsState>(bp_curators_state_key())).unwrap();
+    assert_eq!(
+        state.route,
+        BpCuratorsRoute::Curator {
+            clan_id: 5001,
+            name: "Indie Picks".into(),
+            tagline: "Best indies".into(),
+        }
+    );
+    assert_eq!(state.return_curator_id, Some(bp_curator_card_id(5001)));
+
+    // 3. Click a recommendation card -> routes to Page::StoreApp(620) and arms focus return.
+    bp_curators_open_app(&mut bp, &ctx, 5001, 620, 2.0);
+    assert_eq!(bp.page(), Page::StoreApp(620));
+
+    // 4. Back from StoreApp returns to Tab::Store with Curators still open and restores exact card focus.
+    bp.back(3.0);
+    assert_eq!(bp.page(), Page::Tab(Tab::Store));
+    state = ctx.data(|d| d.get_temp::<BpCuratorsState>(bp_curators_state_key())).unwrap();
+    let rec_620 = bp_curator_rec_id(5001, 620);
+    let rec_440 = bp_curator_rec_id(5001, 440);
+    let back_dir = bp_curators_back_dir_id(5001);
+    assert_eq!(
+        bp_curators_resolve_return_focus(&mut state, bp.page_focus_epoch, &[rec_440, rec_620], back_dir),
+        Some(rec_620)
+    );
+
+    // 5. If the returning card disappeared (e.g. content filter changed), fall back to first visible or Back.
+    bp_curators_open_app(&mut bp, &ctx, 5001, 620, 4.0);
+    bp.back(5.0);
+    state = ctx.data(|d| d.get_temp::<BpCuratorsState>(bp_curators_state_key())).unwrap();
+    assert_eq!(
+        bp_curators_resolve_return_focus(&mut state, bp.page_focus_epoch, &[rec_440], back_dir),
+        Some(rec_440)
+    );
+    bp_curators_open_app(&mut bp, &ctx, 5001, 620, 6.0);
+    bp.back(7.0);
+    state = ctx.data(|d| d.get_temp::<BpCuratorsState>(bp_curators_state_key())).unwrap();
+    assert_eq!(
+        bp_curators_resolve_return_focus(&mut state, bp.page_focus_epoch, &[], back_dir),
+        Some(back_dir)
+    );
+
+    // 6. Back from Curator returns to Directory and restores focus to that curator card.
+    assert!(bp_curators_back(&mut bp, &ctx));
+    state = ctx.data(|d| d.get_temp::<BpCuratorsState>(bp_curators_state_key())).unwrap();
+    assert_eq!(state.route, BpCuratorsRoute::Directory);
+    assert_eq!(
+        bp_curators_resolve_return_focus(
+            &mut state,
+            bp.page_focus_epoch,
+            &[bp_curator_card_id(5001)],
+            bp_curators_back_store_id(),
+        ),
+        Some(bp_curator_card_id(5001))
+    );
+
+    // 7. Back from Directory closes Curators and restores focus to Store tab's Curators entry button.
+    assert!(bp_curators_back(&mut bp, &ctx));
+    assert!(ctx.data(|d| d.get_temp::<BpCuratorsState>(bp_curators_state_key())).is_none());
+    assert_eq!(bp.focus.current, Some(bp_curators_entry_id()));
+
+    // 8. Account / launch_epoch change clears Curators state cleanly.
+    bp_curators_open_directory(&mut bp, &ctx, owner, epoch);
+    let mut active = ctx.data(|d| d.get_temp::<BpCuratorsState>(bp_curators_state_key()));
+    bp_curators_sync_session(&mut active, owner, epoch + 1);
+    assert!(active.is_none());
 }

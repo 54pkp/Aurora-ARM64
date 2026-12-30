@@ -374,6 +374,45 @@ fn scope_store_shots(
 
 type StoreFront = (Vec<Item>, Vec<Section>);
 
+const MAX_CURATOR_RECS_CACHE: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CuratorsScope {
+    owner: model::SteamId,
+    launch_epoch: u64,
+    country: String,
+    language: String,
+    excluded_descriptors: Vec<u32>,
+}
+
+struct CuratorsDirectoryRead {
+    scope: CuratorsScope,
+    slot: Shared<Arc<store::CuratorsPage>>,
+    worker: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for CuratorsDirectoryRead {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
+}
+
+struct CuratorRecsRead {
+    scope: CuratorsScope,
+    slot: Shared<Arc<store::CuratorRecommendationsPage>>,
+    worker: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for CuratorRecsRead {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
+}
+
 struct HomeHeroProjection<'a> {
     items: Vec<&'a Item>,
     pending: bool,
@@ -636,6 +675,9 @@ pub struct Store {
     api: PlatformCatalog,
     home_platforms: HomePlatformCache,
     front: Option<Shared<Arc<StoreFront>>>,
+    curators_directory: Option<CuratorsDirectoryRead>,
+    curator_recs: HashMap<u64, CuratorRecsRead>,
+    curator_recs_order: Vec<u64>,
     details: HashMap<AppId, Shared<Arc<Details>>>,
     details_generations: HashMap<AppId, u64>,
     details_sequence: u64,
@@ -785,6 +827,9 @@ impl Store {
             api: PlatformCatalog::default(),
             home_platforms: HomePlatformCache::default(),
             front: None,
+            curators_directory: None,
+            curator_recs: HashMap::new(),
+            curator_recs_order: Vec::new(),
             details: HashMap::new(),
             details_generations: HashMap::new(),
             details_sequence: 0,
@@ -1253,6 +1298,9 @@ impl Store {
         self.retire_points_context(false);
         self.bump_fetch_epoch();
         self.front = None;
+        self.curators_directory = None;
+        self.curator_recs.clear();
+        self.curator_recs_order.clear();
         self.details.clear();
         self.details_generations.clear();
         self.browse.clear();
@@ -1336,6 +1384,23 @@ impl Store {
         {
             self.front = None;
         }
+        if self.curators_directory.as_ref().is_some_and(|read|
+            !matches!(&*read.slot.lock().unwrap(), Load::Ready(_)))
+        {
+            self.curators_directory = None;
+        } else if let Some(read) = self.curators_directory.as_mut()
+            && let Some(worker) = read.worker.take()
+        {
+            worker.abort();
+        }
+        self.curator_recs.retain(|_, read| {
+            let ready = matches!(&*read.slot.lock().unwrap(), Load::Ready(_));
+            if ready && let Some(worker) = read.worker.take() {
+                worker.abort();
+            }
+            ready
+        });
+        self.curator_recs_order.retain(|id| self.curator_recs.contains_key(id));
         self.full_search = None;
         if self.search.as_ref().is_some_and(|(_, s)| is_loading(s)) {
             self.search = None;
@@ -1719,6 +1784,124 @@ impl Store {
         }
         self.flush_ratings();
         self.front_data()
+    }
+
+    fn curators_scope(&self, ctx: &Ctx) -> CuratorsScope {
+        CuratorsScope {
+            owner: ctx.state.steam_id,
+            launch_epoch: ctx.state.launch_epoch,
+            country: self.locale.0.clone(),
+            language: self.locale.1.clone(),
+            excluded_descriptors: self.hidden.iter().copied().collect(),
+        }
+    }
+
+    /// Scoped read-only public Steam Curators directory with offline guardrails.
+    pub(crate) fn curators_for(&mut self, ctx: &Ctx) -> Option<Result<Arc<store::CuratorsPage>, String>> {
+        if !self.sync_locale(ctx) {
+            return None;
+        }
+        let scope = self.curators_scope(ctx);
+        if !ctx.state.online() {
+            if Self::big_picture_known_offline_market(ctx.state)
+                && let Some(read) = &self.curators_directory
+                && read.scope == scope
+                && let Load::Ready(page) = &*read.slot.lock().unwrap()
+            {
+                return Some(Ok(page.clone()));
+            }
+            return None;
+        }
+        if self.curators_directory.as_ref().is_none_or(|read| read.scope != scope) {
+            let api = self.api.clone();
+            let (slot, worker) = self.fetch_abortable(async move {
+                api.curators(0, store::MAX_CURATORS_COUNT).await.map(Arc::new)
+            });
+            self.curators_directory = Some(CuratorsDirectoryRead {
+                scope,
+                slot,
+                worker: Some(worker),
+            });
+        }
+        let read = self.curators_directory.as_ref()?;
+        match &*read.slot.lock().unwrap() {
+            Load::Loading => None,
+            Load::Ready(page) => Some(Ok(page.clone())),
+            Load::Failed(err) => Some(Err(err.clone())),
+        }
+    }
+
+    /// Explicitly retry loading the public Steam Curators directory.
+    pub(crate) fn retry_curators(&mut self, ctx: &Ctx) {
+        self.curators_directory = None;
+        if ctx.state.online() {
+            let _ = self.curators_for(ctx);
+        }
+    }
+
+    /// Scoped read-only recommendations for one Steam Curator with offline and
+    /// content-descriptor guardrails.
+    pub(crate) fn curator_recommendations_for(
+        &mut self,
+        ctx: &Ctx,
+        clan_id: u64,
+    ) -> Option<Result<Arc<store::CuratorRecommendationsPage>, String>> {
+        if clan_id == 0 {
+            return Some(Ok(Arc::new(store::CuratorRecommendationsPage::default())));
+        }
+        if !self.sync_locale(ctx) {
+            return None;
+        }
+        let scope = self.curators_scope(ctx);
+        if !ctx.state.online() {
+            if Self::big_picture_known_offline_market(ctx.state)
+                && let Some(read) = self.curator_recs.get(&clan_id)
+                && read.scope == scope
+                && let Load::Ready(page) = &*read.slot.lock().unwrap()
+            {
+                return Some(Ok(page.clone()));
+            }
+            return None;
+        }
+        if self.curator_recs.get(&clan_id).is_none_or(|read| read.scope != scope) {
+            self.curator_recs.remove(&clan_id);
+            self.curator_recs_order.retain(|&id| id != clan_id);
+            while self.curator_recs_order.len() >= MAX_CURATOR_RECS_CACHE {
+                let oldest = self.curator_recs_order.remove(0);
+                self.curator_recs.remove(&oldest);
+            }
+            let api = self.api.clone();
+            let excluded = scope.excluded_descriptors.clone();
+            let (slot, worker) = self.fetch_abortable(async move {
+                api.curator_recommendations(clan_id, 0, store::MAX_CURATORS_COUNT, &excluded)
+                    .await
+                    .map(Arc::new)
+            });
+            self.curator_recs_order.push(clan_id);
+            self.curator_recs.insert(
+                clan_id,
+                CuratorRecsRead {
+                    scope,
+                    slot,
+                    worker: Some(worker),
+                },
+            );
+        }
+        let read = self.curator_recs.get(&clan_id)?;
+        match &*read.slot.lock().unwrap() {
+            Load::Loading => None,
+            Load::Ready(page) => Some(Ok(page.clone())),
+            Load::Failed(err) => Some(Err(err.clone())),
+        }
+    }
+
+    /// Explicitly retry loading one curator's recommendations.
+    pub(crate) fn retry_curator_recommendations(&mut self, ctx: &Ctx, clan_id: u64) {
+        self.curator_recs.remove(&clan_id);
+        self.curator_recs_order.retain(|&id| id != clan_id);
+        if ctx.state.online() && clan_id != 0 {
+            let _ = self.curator_recommendations_for(ctx, clan_id);
+        }
     }
 
     /// A fresh visit replaces any earlier native generation, even for the
@@ -7035,6 +7218,157 @@ mod tests {
         assert!(run_event(&mut online_store, &online_state, &late).is_empty());
         assert!(!online_store.bp_discovery_advancing());
         assert_eq!(with_ctx(&online_state, &tx, |ctx| online_store.bp_discovery_poll_advance(ctx, online_card)), None);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn m29u_curators_loader_enforces_offline_guardrails_and_cross_session_isolation() {
+        use std::sync::{Arc, Mutex};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_rt, mut store) = offline_store();
+
+        let owner_a = 76561198000000101u64;
+        let owner_b = 76561198000000202u64;
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: owner_a, account: "alice".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: owner_a, epoch: 10 });
+        state.country = "US".into();
+        state.apply(&client::Event::Link(client::Link::Offline));
+
+        // Offline with no cache: returns None and never dispatches commands or spawns workers.
+        assert!(with_ctx(&state, &tx, |ctx| store.curators_for(ctx)).is_none());
+        assert!(with_ctx(&state, &tx, |ctx| store.curator_recommendations_for(ctx, 5001)).is_none());
+        assert!(store.curators_directory.is_none());
+        assert!(store.curator_recs.is_empty());
+        assert!(rx.try_recv().is_err());
+
+        // Seed ready caches for owner_a / epoch 10 / US / current hidden descriptors.
+        let scope_a = with_ctx(&state, &tx, |ctx| {
+            assert!(store.sync_locale(ctx));
+            store.curators_scope(ctx)
+        });
+        let dir_page = Arc::new(store::CuratorsPage {
+            curators: vec![store::CuratorSummary {
+                clan_id: 5001,
+                name: "Indie Picks".into(),
+                tagline: "Great indies".into(),
+                avatar: None,
+                followers: 1200,
+            }],
+            total_count: Some(1),
+        });
+        let rec_page = Arc::new(store::CuratorRecommendationsPage {
+            clan_id: 5001,
+            recommendations: vec![store::CuratorRecommendation {
+                app_id: 620,
+                item: store::Item {
+                    app_id: 620,
+                    name: "Portal 2".into(),
+                    header: model::art::header(620),
+                    large: None,
+                    price: store::Price::default(),
+                    windows: true,
+                },
+                blurb: "Must play".into(),
+                kind: store::CuratorRecommendationKind::Recommended,
+                content_descriptors: vec![],
+            }],
+            total_count: Some(1),
+        });
+        store.curators_directory = Some(super::CuratorsDirectoryRead {
+            scope: scope_a.clone(),
+            slot: Arc::new(Mutex::new(super::Load::Ready(dir_page.clone()))),
+            worker: None,
+        });
+        store.curator_recs.insert(
+            5001,
+            super::CuratorRecsRead {
+                scope: scope_a.clone(),
+                slot: Arc::new(Mutex::new(super::Load::Ready(rec_page.clone()))),
+                worker: None,
+            },
+        );
+        store.curator_recs_order.push(5001);
+
+        // Same offline session with known market can read the ready cache safely.
+        let got_dir = with_ctx(&state, &tx, |ctx| store.curators_for(ctx)).unwrap().unwrap();
+        assert_eq!(got_dir.curators.len(), 1);
+        assert_eq!(got_dir.curators[0].clan_id, 5001);
+        let got_recs = with_ctx(&state, &tx, |ctx| store.curator_recommendations_for(ctx, 5001)).unwrap().unwrap();
+        assert_eq!(got_recs.recommendations.len(), 1);
+        assert_eq!(got_recs.recommendations[0].app_id, 620);
+
+        // In-flight loading slots are dropped on offline transition while ready slots survive.
+        store.curator_recs.insert(
+            5002,
+            super::CuratorRecsRead {
+                scope: scope_a.clone(),
+                slot: Arc::new(Mutex::new(super::Load::Loading)),
+                worker: None,
+            },
+        );
+        store.curator_recs_order.push(5002);
+        store.cancel_transient_on_offline();
+        assert!(store.curators_directory.is_some());
+        assert!(store.curator_recs.contains_key(&5001));
+        assert!(!store.curator_recs.contains_key(&5002));
+
+        // Changing hidden content descriptors invalidates offline read of old descriptor scope.
+        store.hidden.insert(2);
+        assert!(with_ctx(&state, &tx, |ctx| store.curators_for(ctx)).is_none());
+        assert!(with_ctx(&state, &tx, |ctx| store.curator_recommendations_for(ctx, 5001)).is_none());
+        store.hidden.remove(&2);
+        assert!(with_ctx(&state, &tx, |ctx| store.curators_for(ctx)).is_some());
+
+        // Switching launch_epoch retires cached curator data immediately.
+        state.apply(&client::Event::LaunchEpoch { owner: owner_a, epoch: 11 });
+        assert!(with_ctx(&state, &tx, |ctx| store.curators_for(ctx)).is_none());
+        assert!(store.curators_directory.is_none());
+        assert!(store.curator_recs.is_empty());
+
+        // Re-seed for owner_a / epoch 11, then switch to owner_b: zero cross-account leakage.
+        let scope_a11 = with_ctx(&state, &tx, |ctx| store.curators_scope(ctx));
+        store.curators_directory = Some(super::CuratorsDirectoryRead {
+            scope: scope_a11.clone(),
+            slot: Arc::new(Mutex::new(super::Load::Ready(dir_page))),
+            worker: None,
+        });
+        store.curator_recs.insert(
+            5001,
+            super::CuratorRecsRead {
+                scope: scope_a11,
+                slot: Arc::new(Mutex::new(super::Load::Ready(rec_page))),
+                worker: None,
+            },
+        );
+        state.apply(&client::Event::LoggedIn { steam_id: owner_b, account: "bob".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: owner_b, epoch: 1 });
+        assert!(with_ctx(&state, &tx, |ctx| store.curators_for(ctx)).is_none());
+        assert!(with_ctx(&state, &tx, |ctx| store.curator_recommendations_for(ctx, 5001)).is_none());
+        assert!(store.curators_directory.is_none());
+        assert!(store.curator_recs.is_empty());
+
+        // Retry offline clears failed slots without spawning any network request.
+        let scope_b = with_ctx(&state, &tx, |ctx| store.curators_scope(ctx));
+        store.curators_directory = Some(super::CuratorsDirectoryRead {
+            scope: scope_b.clone(),
+            slot: Arc::new(Mutex::new(super::Load::Failed("net err".into()))),
+            worker: None,
+        });
+        store.curator_recs.insert(
+            5001,
+            super::CuratorRecsRead {
+                scope: scope_b,
+                slot: Arc::new(Mutex::new(super::Load::Failed("net err".into()))),
+                worker: None,
+            },
+        );
+        with_ctx(&state, &tx, |ctx| {
+            store.retry_curators(ctx);
+            store.retry_curator_recommendations(ctx, 5001);
+        });
+        assert!(store.curators_directory.is_none());
+        assert!(store.curator_recs.is_empty());
         assert!(rx.try_recv().is_err());
     }
 }
