@@ -1471,7 +1471,8 @@ pub fn build_runtime_env(
     existing_env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     build_runtime_env_with_framegen(profile, existing_env, has_active_framegen(existing_env),
-        WINE_SCALING_KEYS.iter().any(|key| existing_env.contains_key(*key)))
+        WINE_SCALING_KEYS.iter().any(|key| existing_env.contains_key(*key)),
+        existing_env.contains_key("DXVK_FRAME_RATE"))
 }
 
 fn build_runtime_env_with_framegen(
@@ -1479,6 +1480,7 @@ fn build_runtime_env_with_framegen(
     existing_env: &BTreeMap<String, String>,
     framegen_active: bool,
     explicit_scaler: bool,
+    explicit_dxvk_cap: bool,
 ) -> BTreeMap<String, String> {
     let mut overrides = BTreeMap::new();
 
@@ -1487,7 +1489,10 @@ fn build_runtime_env_with_framegen(
     let needs_mangohud = profile.fps_limit.as_u32().is_some() || profile.overlay_level != OverlayLevel::Off;
     let mangohud_disabled = mangohud_explicitly_disabled(existing_env);
     let mangohud_config = existing_env.get("MANGOHUD_CONFIG").map(String::as_str);
-    let dxvk_reserved = existing_env.contains_key("DXVK_FRAME_RATE");
+    // A recorded removal or known wrapper operand owns this route even
+    // when the effective environment map has no resulting value. Do not
+    // silently replace that choice with a second MangoHud cap either.
+    let dxvk_reserved = explicit_dxvk_cap || existing_env.contains_key("DXVK_FRAME_RATE");
     let mangohud_cap_reserved = !mangohud_disabled && mangohud_config.is_some_and(mangohud_has_external_cap);
     if let Some(fps) = profile.fps_limit.as_u32() {
         let fps_str = fps.to_string();
@@ -1778,10 +1783,19 @@ fn user_reserves_display_hint(
     while let Some(arg) = args.next().and_then(OsStr::to_str) {
         if matches!(arg, "-u" | "--unset") {
             if args.next().and_then(OsStr::to_str) == Some(key) { return true; }
-        } else if arg.strip_prefix("--unset=") == Some(key) {
+        } else if let Some(name) = arg.strip_prefix("--unset=").or_else(|| arg.strip_prefix("-u")) {
+            if name == key { return true; }
+        } else if matches!(arg, "-" | "-i" | "--ignore-environment") {
+            // An explicit clean environment also reserves a missing key.
             return true;
-        } else if arg.starts_with("--unset=") || matches!(arg, "--" | "-i" | "--ignore-environment") {
-            continue;
+        } else if arg == "--" {
+            // Remaining assignments may still precede the executable, but
+            // options after -- are not env operations.
+            for assignment in args.by_ref().map_while(OsStr::to_str) {
+                let Some((name, _)) = assignment.split_once('=') else { break };
+                if name == key { return true; }
+            }
+            return false;
         } else if let Some((name, _)) = arg.split_once('=') {
             if name == key { return true; }
         } else {
@@ -1860,13 +1874,16 @@ pub(crate) fn apply_profile_to_command_recording_limit(
     let framegen_active = has_active_framegen(existing) || command_has_framegen_wrapper(cmd);
     // Explicit removals, inherited/command values and real env-wrapper
     // operands reserve the family. An unset is not permission to reinsert.
-    let explicit_scaler = WINE_SCALING_KEYS.iter().any(|key|
-        user_reserves_display_hint(cmd, base_env, key));
-    let mut overrides = build_runtime_env_with_framegen(profile, existing, framegen_active, explicit_scaler);
+    let reserves = |key| wrapper_reserves(key) || user_reserves_display_hint(cmd, base_env, key);
+    let explicit_scaler = WINE_SCALING_KEYS.iter().any(|key| reserves(key));
+    let explicit_dxvk_cap = reserves("DXVK_FRAME_RATE");
+    let owner_scaling_mode = reserves(SCALING_MODE_HINT);
+    let owner_half_rate = reserves(HALF_RATE_HINT);
+    let mut overrides = build_runtime_env_with_framegen(profile, existing, framegen_active,
+        explicit_scaler, explicit_dxvk_cap);
     let fps = profile.fps_limit.as_u32();
     let mut wire_mangohud = overrides.get("MANGOHUD").map(String::as_str) == Some("1");
     if fps.is_none() && profile.overlay_level != OverlayLevel::Off {
-        let reserves = |key| wrapper_reserves(key) || user_reserves_display_hint(cmd, base_env, key);
         let explicit_hud_layer = ["LD_PRELOAD", "VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE"]
             .iter()
             .filter_map(|key| existing.get(*key))
@@ -1906,8 +1923,8 @@ pub(crate) fn apply_profile_to_command_recording_limit(
         // user-inherited values win for these two advisory display settings.
         // Inspect before injecting; the generic baseline scrubs stale Aurora
         // markers, and the command is fresh for each launch.
-        if matches!(key, SCALING_MODE_HINT | HALF_RATE_HINT)
-            && user_reserves_display_hint(cmd, base_env, key)
+        if (key == SCALING_MODE_HINT && owner_scaling_mode)
+            || (key == HALF_RATE_HINT && owner_half_rate)
         {
             continue;
         }
@@ -2245,6 +2262,133 @@ mod tests {
         assert_eq!(env.get("AURORA_PERF_FPS_LIMIT"), Some(&None));
         assert!(!env.contains_key("DXVK_FRAME_RATE"));
         assert!(!env.contains_key("MANGOHUD_CONFIG"));
+    }
+
+    #[test]
+    fn w52_m27a_dormant_profile_save_restore_reprojects_each_fresh_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROFILES_FILENAME);
+        let app = 71;
+        let mut store = ProfileStore::default();
+        store.global.fps_limit = FpsLimit::Fps60;
+        store.global.refresh_target = RefreshTarget::Auto; // no known output rate
+        store.global.scaling_filter = ScalingFilter::Linear;
+        store.global.scaling_mode = ScalingMode::Fit;
+        assert!(store.set_per_game_enabled(app, true));
+        assert!(store.update_active(Some(app), |p| {
+            p.fps_limit = FpsLimit::Fps40;
+            p.refresh_target = RefreshTarget::Hz120;
+            p.scaling_filter = ScalingFilter::Fsr;
+            p.scaling_mode = ScalingMode::Auto;
+            p.sharpness = 3;
+        }));
+        let base = BTreeMap::from([("DXVK_HDR".to_owned(), "1".to_owned()),
+            ("ODIN_NPU_POWER_MODE".to_owned(), "original".to_owned()),
+            // A stale launcher hint cannot supply the unknown current rate.
+            ("AURORA_PERF_REFRESH_HZ".to_owned(), "120".to_owned())]);
+        let launch = |store: &ProfileStore, app, legacy| {
+            let profile = store.launch_profile(Some(app), legacy);
+            let mut cmd = Command::new("synthetic-never-spawned");
+            let injected = apply_profile_to_command_recording_limit(&mut cmd, &profile,
+                &base, &[], None, |_| false);
+            (profile, cmd_env_map(&cmd), injected)
+        };
+        save_to_path_verified(&path, &store).unwrap();
+        let (loaded, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        let (per_game, child, request) = launch(&loaded, app, Some(ScalingMode::Stretch));
+        assert_eq!(per_game.scaling_mode, ScalingMode::Auto);
+        assert_eq!(child[SCALING_MODE_HINT], None);
+        assert_eq!(child["DXVK_FRAME_RATE"].as_deref(), Some("40"));
+        assert_eq!(child["AURORA_PERF_REFRESH_HZ"].as_deref(), Some("120"));
+        assert_eq!(child["WINE_FULLSCREEN_FSR"].as_deref(), Some("1"));
+        assert_eq!(request.dxvk, Some(40));
+        assert!(!child.contains_key("DXVK_HDR") && !child.contains_key("ODIN_NPU_POWER_MODE"));
+
+        store = loaded;
+        assert!(store.set_per_game_enabled(app, false));
+        save_to_path_verified(&path, &store).unwrap();
+        let (mut loaded, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        let (global, child, request) = launch(&loaded, app, Some(ScalingMode::Stretch));
+        assert_eq!(global.scaling_mode, ScalingMode::Stretch);
+        assert_eq!(child[SCALING_MODE_HINT].as_deref(), Some("stretch"));
+        assert_eq!(child["DXVK_FRAME_RATE"].as_deref(), Some("60"));
+        assert_eq!(request.dxvk, Some(60));
+        assert_eq!(child["AURORA_PERF_REFRESH_HZ"], None);
+        assert_eq!(child["AURORA_PERF_SCALING_FILTER"], None);
+        assert!(!child.contains_key("WINE_FULLSCREEN_FSR"));
+        let (unrelated, _, _) = launch(&loaded, 72, None);
+        assert_eq!(unrelated, loaded.global);
+        assert!(loaded.set_per_game_enabled(app, true));
+        save_to_path_verified(&path, &loaded).unwrap();
+        let (reopened, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        let (again, child, request) = launch(&reopened, app, Some(ScalingMode::Stretch));
+        assert_eq!(again, per_game);
+        assert_eq!(child["DXVK_FRAME_RATE"].as_deref(), Some("40"));
+        assert_eq!(request.dxvk, Some(40));
+        assert_eq!(child["AURORA_PERF_REFRESH_HZ"].as_deref(), Some("120"));
+    }
+
+    #[test]
+    fn w52_m27a_explicit_cap_removal_and_known_wrapper_scaler_are_not_reinjected() {
+        let profile = PerformanceProfile { fps_limit: FpsLimit::Fps40,
+            scaling_filter: ScalingFilter::Fsr, sharpness: 3,
+            scaling_mode: ScalingMode::Fill, half_rate_shading: true,
+            ..Default::default() };
+        let base = BTreeMap::new();
+        for inherited in [BTreeMap::new(), BTreeMap::from([("DXVK_FRAME_RATE".into(), "57".into())])] {
+            let mut cmd = Command::new("synthetic-never-spawned");
+            cmd.env_remove("DXVK_FRAME_RATE");
+            let receipt = apply_profile_to_command_recording_limit(&mut cmd, &profile,
+                &inherited, &[], None, |_| false);
+            let child = cmd_env_map(&cmd);
+            assert_eq!(child["DXVK_FRAME_RATE"], None);
+            assert_eq!((receipt.dxvk, receipt.mangohud), (None, None));
+            assert!(!child["MANGOHUD_CONFIG"].as_deref().unwrap().contains("fps_limit="));
+            assert_eq!(child["AURORA_PERF_FPS_LIMIT"].as_deref(), Some("40"));
+        }
+        for operands in [
+            vec!["-u", "DXVK_FRAME_RATE", "synthetic-never-spawned"],
+            vec!["--unset=DXVK_FRAME_RATE", "synthetic-never-spawned"],
+            vec!["-uDXVK_FRAME_RATE", "synthetic-never-spawned"],
+            vec!["DXVK_FRAME_RATE=57", "synthetic-never-spawned"],
+            vec!["-i", "synthetic-never-spawned"],
+        ] {
+            let mut cmd = Command::new("env");
+            cmd.args(operands);
+            let receipt = apply_profile_to_command_recording_limit(&mut cmd, &profile,
+                &base, &[], None, |_| false);
+            assert!(!cmd_env_map(&cmd).contains_key("DXVK_FRAME_RATE"));
+            assert_eq!((receipt.dxvk, receipt.mangohud), (None, None));
+        }
+        for filter in [ScalingFilter::Integer, ScalingFilter::Fsr] {
+            for key in WINE_SCALING_KEYS {
+                let profile = PerformanceProfile { scaling_filter: filter, ..profile };
+                let mut cmd = Command::new("fixture-known-outer");
+                cmd.args(["fixture-inner", "synthetic-never-spawned"]);
+                let receipt = apply_profile_to_command_recording_limit(&mut cmd, &profile,
+                    &base, &[], None, |k| k == key || k == "DXVK_FRAME_RATE"
+                        || k == SCALING_MODE_HINT || k == HALF_RATE_HINT);
+                let child = cmd_env_map(&cmd);
+                assert!(WINE_SCALING_KEYS.iter().all(|k| !child.contains_key(*k)));
+                assert!(!child.contains_key(SCALING_MODE_HINT) && !child.contains_key(HALF_RATE_HINT));
+                assert!(!child.contains_key("DXVK_FRAME_RATE"));
+                assert_eq!((receipt.dxvk, receipt.mangohud), (None, None));
+                assert_eq!(cmd.get_args().count(), 2);
+            }
+        }
+        let mut plain = Command::new("synthetic-never-spawned");
+        // Game arguments with assignment-like spelling are not wrappers.
+        plain.arg("DXVK_FRAME_RATE=57");
+        let receipt = apply_profile_to_command_recording_limit(&mut plain, &profile,
+            &base, &[], None, |_| false);
+        let child = cmd_env_map(&plain);
+        assert_eq!(receipt.dxvk, Some(40));
+        assert_eq!(child["DXVK_FRAME_RATE"].as_deref(), Some("40"));
+        assert_eq!(child["WINE_FULLSCREEN_FSR"].as_deref(), Some("1"));
+        assert_eq!(child[SCALING_MODE_HINT].as_deref(), Some("fill"));
     }
 
     #[test]

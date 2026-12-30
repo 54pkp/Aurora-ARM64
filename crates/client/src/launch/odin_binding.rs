@@ -373,6 +373,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn w52_m27a_actual_wrapper_reservations_reach_final_profile_exporter() {
+        use crate::perf_profile::{apply_profile_to_command_recording_limit, FpsLimit,
+            PerformanceProfile, ScalingFilter, ScalingMode, SCALING_MODE_HINT, HALF_RATE_HINT};
+        let profile = PerformanceProfile { fps_limit: FpsLimit::Fps60,
+            scaling_filter: ScalingFilter::Fsr, sharpness: 4,
+            scaling_mode: ScalingMode::Fill, half_rate_shading: true,
+            ..Default::default() };
+        // Same real predicate as launch.rs after opts.wrap_for_game and
+        // odin_scope; the final Command snapshot need not expose nested env
+        // operands. No process or actual hardware is started here.
+        let wrapper = ["mangohud", "env", "-u", "DXVK_FRAME_RATE",
+            "--unset=WINE_FULLSCREEN_FSR", "AURORA_PERF_SCALING_MODE=fit",
+            "AURORA_PERF_HALF_RATE_SHADING=0"].map(String::from);
+        for key in ["DXVK_FRAME_RATE", "WINE_FULLSCREEN_FSR", SCALING_MODE_HINT, HALF_RATE_HINT] {
+            assert!(super::super::wrapper_touches_env_key(&wrapper, key), "{key}");
+        }
+        let mut cmd = std::process::Command::new("synthetic-outer");
+        cmd.arg("synthetic-never-spawned");
+        let receipt = apply_profile_to_command_recording_limit(&mut cmd, &profile,
+            &Default::default(), &[], None, |key| super::super::wrapper_touches_env_key(&wrapper, key));
+        assert_eq!((receipt.dxvk, receipt.mangohud), (None, None));
+        for key in ["DXVK_FRAME_RATE", "WINE_FULLSCREEN_FSR", "WINE_FULLSCREEN_FSR_STRENGTH",
+            "WINE_FULLSCREEN_INTEGER_SCALING", SCALING_MODE_HINT, HALF_RATE_HINT] {
+            assert_eq!(command_value(&cmd, key), None, "{key}");
+        }
+        assert_eq!(command_value(&cmd, "AURORA_PERF_FPS_LIMIT").flatten().and_then(std::ffi::OsStr::to_str),
+            Some("60")); // selected intent, not applied cap
+    }
+
+    #[test]
     fn explicit_wrapper_file_prevents_a_second_layout() {
         let key = "SDL_GAMECONTROLLERCONFIG_FILE";
         let wrapper = ["/usr/bin/env".into(), "--".into(), format!("{key}=a=b")];
