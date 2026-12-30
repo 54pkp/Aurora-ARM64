@@ -339,8 +339,17 @@ pub(super) mod evidence {
         }
 
         pub(super) fn quiet(&mut self, wait_started: Instant) {
+            self.single = false;
+            self.event = None;
+            self.gravity = None;
+            self.game_trigger = None;
             self.same_report = None;
-            self.drained = Some(wait_started);
+            self.window_start = None;
+            match self.drained {
+                Some(last) if wait_started >= last => self.drained = Some(wait_started),
+                Some(_) => *self = Self::default(),
+                None => {}
+            }
         }
 
         pub(super) fn accept(&mut self, bytes: &[u8], since: Instant) -> bool {
@@ -447,7 +456,10 @@ pub(super) mod evidence {
             if self
                 .window
                 .as_ref()
-                .is_some_and(|w| now.saturating_duration_since(w.last_at) >= GYRO_REPORT_MAX_AGE)
+                .is_some_and(|w| {
+                    now.checked_duration_since(w.last_at)
+                        .is_none_or(|age| age >= GYRO_REPORT_MAX_AGE)
+                })
             {
                 self.interrupt(State::Waiting);
             }
@@ -503,7 +515,9 @@ pub(super) mod evidence {
             // 120 distinct observations spaced >= 16 ms (~2s minimum).
             // A changing gyro alone cannot prove an active gravity channel.
             if window.last_g == g
-                || ready.saturating_duration_since(window.last_at) < Duration::from_millis(16)
+                || ready
+                    .checked_duration_since(window.last_at)
+                    .is_none_or(|age| age < Duration::from_millis(16))
             {
                 return;
             }
@@ -527,6 +541,7 @@ pub(super) mod evidence {
 
     #[derive(Default)]
     pub(super) struct HostEvents {
+        retired: bool,
         estimate: Estimate,
         // Reader wakeups, empty polls and neutral placeholders cannot keep an
         // activity-test calibration alive across a break in sensor reports.
@@ -540,7 +555,21 @@ pub(super) mod evidence {
 
     impl HostEvents {
         pub(super) fn calibrating(&self) -> bool {
-            self.estimate.started.is_some()
+            !self.retired && self.estimate.started.is_some()
+        }
+
+        fn fail_closed(&mut self, reports: &mut Reports, estimate: Option<&mut Estimate>) {
+            self.retired = true;
+            self.estimate = Estimate::default();
+            self.test_last_source = None;
+            self.sample = None;
+            self.same_report = None;
+            reports.single = false;
+            reports.gravity = None;
+            reports.discard_game_motion();
+            if let Some(estimate) = estimate {
+                *estimate = Estimate::default();
+            }
         }
 
         fn expire_test_source(&mut self, now: Instant) {
@@ -559,6 +588,9 @@ pub(super) mod evidence {
         }
 
         pub(super) fn control(&mut self, action: Action, now: Instant) -> State {
+            if self.retired {
+                return State::Idle;
+            }
             self.expire_test_source(now);
             let e = &mut self.estimate;
             e.expire(now);
@@ -629,7 +661,8 @@ pub(super) mod evidence {
             self.same_report = None;
             let read_window = reports.window_start;
             let drain_age = drained_at.checked_duration_since(ready);
-            if generation == 0
+            if self.retired
+                || generation == 0
                 || self.generation.is_some_and(|old| old != generation)
                 || ns == 0
                 || self.last.is_some_and(|(at, stamp)| ready <= at || ns <= stamp)
@@ -637,11 +670,9 @@ pub(super) mod evidence {
                 || drain_age.is_none_or(|age| age > HOST_REPORT_WINDOW)
             {
                 // A bad clock/generation or slow/inverted drain is not a
-                // recoverable pause. Never hand its trigger to the game.
-                if game {
-                    reports.discard_game_motion();
-                }
-                *self = Self::default();
+                // recoverable pause. Permanently retire this event stream and
+                // never hand its trigger, calibration or sequence back.
+                self.fail_closed(reports, estimate);
                 return false;
             }
             let gap = self.last.map(|(at, _)| ready - at);
@@ -651,7 +682,7 @@ pub(super) mod evidence {
                     && (!game || drain_age.is_some_and(|age| age < HOST_REPORT_WINDOW))
             });
             if !game && since.is_none() {
-                *self = Self::default();
+                self.fail_closed(reports, estimate);
                 return false;
             }
 
@@ -734,7 +765,7 @@ pub(super) mod evidence {
         }
 
         pub(super) fn take_same_report(&mut self, generation: u64, now: Instant) -> Option<StampedSameReport> {
-            self.same_report.take().filter(|report| report.current(generation, now))
+            (!self.retired).then(|| self.same_report.take().filter(|report| report.current(generation, now))).flatten()
         }
 
         pub(super) fn discard_same_report(&mut self) { self.same_report = None; }
@@ -742,6 +773,9 @@ pub(super) mod evidence {
         // Inspect exactly the same, still-live IMU observation as take(),
         // without consuming a game sample or granting an output capability.
         pub(super) fn current_sample(&self, generation: u64, now: Instant) -> Option<OdinGyroSample> {
+            if self.retired {
+                return None;
+            }
             let (event, expires) = self.sample?;
             (event.generation == generation && event.received_at <= now && now < expires)
                 .then_some(event)
@@ -1036,7 +1070,10 @@ pub(super) mod managed {
         let expected = generation()?;
         let prior = TEST_REQUEST.try_lock().ok()?.replace((expected, now));
         if !prior.is_some_and(|(g, last)| {
-            g == expected && now.saturating_duration_since(last) < GYRO_REPORT_MAX_AGE
+            g == expected
+                && now
+                    .checked_duration_since(last)
+                    .is_some_and(|age| age < GYRO_REPORT_MAX_AGE)
         }) {
             return None;
         }
@@ -1311,6 +1348,7 @@ pub(super) mod managed {
                 if armed {
                     super::game::pause();
                 }
+                self.lane = Default::default();
                 return self.activity_test(at + GYRO_REPORT_MAX_AGE);
             }
             self.stop_test();
@@ -1412,15 +1450,18 @@ pub(super) mod managed {
                                     reader.proven = at;
                                     Some(reader)
                                 } else {
+                                    self.armed = false;
                                     Reader::open(raw, target, at, has_gravity,identity)
                                 }
                             }
                             (Ok(Proof::Absent), _) => {
                                 self.identified = false;
+                                self.armed = false;
                                 None
                             }
                             _ => {
                                 self.identified = true;
+                                self.armed = false;
                                 None
                             }
                         };
@@ -1449,6 +1490,7 @@ pub(super) mod managed {
                     self.pending = Some(rx);
                 } else {
                     self.reader = None;
+                    self.armed = false;
                 }
             }
             let observation = self
@@ -1457,6 +1499,7 @@ pub(super) mod managed {
                 .and_then(|reader| reader.sample(self.armed, ui));
             if observation.is_none() {
                 self.reader = None;
+                self.armed = false;
             }
             publish(
                 observation
@@ -2497,5 +2540,241 @@ mod tests {
         assert!(!matches(&ok.replace("adsp", "cdsp")));
         assert!(!matches(&ok.replace("as 3", "as 4")));
         assert!(!matches(&format!("{ok} unquoted")));
+    }
+
+    #[test]
+    fn m29d_imu_timestamp_regression_retires_host_events_and_quiet_rejects_backdated_poll() {
+        use super::{
+            OdinGyroCalibration::*, OdinGyroCalibrationAction::*,
+            evidence::{Estimate, HostEvents},
+        };
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        // An un-drained Reports must never fabricate an initial drain on quiet().
+        let mut fresh = Reports::default();
+        fresh.quiet(at(1));
+        fresh
+            .drain_game(&mut Feed::one(same_report_packet(1, [5; 3], [0, 0], true)), at(2), held_mouse())
+            .unwrap();
+        assert!(fresh.game_trigger.is_none());
+        assert!(!fresh.single_source());
+
+        // Normal quiet clears per-packet flags, and backdated quiet resets the baseline.
+        let mut reports = Reports::default();
+        reports.drain(&mut Feed::one(frame(10, [1; 3])), at(1)).unwrap();
+        reports
+            .drain_game(&mut Feed::one(same_report_packet(11, [5; 3], [0, 0], true)), at(2), held_mouse())
+            .unwrap();
+        assert!(reports.single_source() && reports.game_trigger.is_some());
+        reports.quiet(at(3));
+        assert!(!reports.single_source() && reports.game_trigger.is_none());
+        reports.quiet(at(2)); // regressed wait_started resets baseline
+        reports
+            .drain_game(&mut Feed::one(same_report_packet(12, [6; 3], [0, 0], true)), at(4), held_mouse())
+            .unwrap();
+        assert!(reports.game_trigger.is_none() && !reports.single_source());
+
+        // Game timestamp regression permanently retires HostEvents, clears external
+        // calibration state and per-packet reports, and refuses later recovery/replay.
+        let mut reports = Reports::default();
+        let mut events = HostEvents::default();
+        let mut est = Estimate::default();
+        est.begin_game(at(1));
+        reports.drain(&mut Feed::one(frame(19, [1; 3])), at(1)).unwrap();
+        reports.drain(&mut Feed::one(frame(20, [1; 3])), at(1)).unwrap();
+        reports
+            .drain_game(&mut Feed::one(same_report_packet(21, [5; 3], [0, 0], true)), at(2), held_mouse())
+            .unwrap();
+        assert!(events.observe_game(&mut reports, 7, at(2), 2_000_000, at(2), Some(&mut est)));
+        assert_eq!(events.take_same_report(7, at(2)).unwrap().delivery_sequence, 1);
+
+        reports
+            .drain_game(&mut Feed::one(same_report_packet(22, [6; 3], [0, 0], true)), at(3), held_mouse())
+            .unwrap();
+        assert!(!events.observe_game(&mut reports, 7, at(3), 1_500_000, at(3), Some(&mut est)));
+        assert!(!reports.single_source() && reports.game_trigger.is_none());
+        assert_eq!(est.game_state(), Idle);
+        assert!(events.take(7, at(3)).is_none());
+        assert!(events.take_same_report(7, at(3)).is_none());
+
+        // Subsequent calls on the same retired HostEvents cannot rebase on a
+        // regressed or advancing timestamp or recycle delivery_sequence.
+        for (seq, ms, ns) in [(23u32, 4u64, 1_800_000u64), (24, 5, 5_000_000)] {
+            reports
+                .drain_game(&mut Feed::one(same_report_packet(seq, [7 + seq as i16; 3], [0, 0], true)), at(ms), held_mouse())
+                .unwrap();
+            assert!(!events.observe_game(&mut reports, 7, at(ms), ns, at(ms), Some(&mut est)));
+            assert!(reports.game_trigger.is_none());
+            assert!(events.take(7, at(ms)).is_none());
+            assert!(events.take_same_report(7, at(ms)).is_none());
+        }
+
+        // Activity-test timestamp regression clears Applied bias and prevents re-arming.
+        let mut trial = Trial::new();
+        assert_eq!(trial.action(Start), Waiting);
+        trial.rest(121, 16);
+        assert!(matches!(trial.action(Inspect), Applied { .. }));
+        trial.now += Duration::from_millis(1);
+        trial.seq += 1;
+        trial
+            .reports
+            .drain_for_test(&mut Feed::one(frame(trial.seq, [9, 4, 5])), trial.now, false)
+            .unwrap();
+        assert!(!trial.events.observe(&mut trial.reports, 7, trial.now, 1, trial.now));
+        assert_eq!(trial.action(Inspect), Idle);
+        assert_eq!(trial.action(Start), Idle, "retired HostEvents cannot restart calibration");
+        assert!(trial.events.take(7, trial.now).is_none());
+    }
+
+    #[test]
+    fn m29d_imu_stream_resume_game_switch_neutral_reactivation_and_recenter() {
+        use super::{
+            OdinGyroCalibration::*, OdinGyroCalibrationAction::*,
+            evidence::HostEvents, game::GameBias,
+        };
+        use crate::pads::gyro::{AimStream, GyroActivation, GyroBehavior, GyroConfig, MotionClock, TimedRate};
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let cfg_a = GyroConfig {
+            behavior: GyroBehavior::AsMouse,
+            activation: GyroActivation::ButtonHold,
+            activation_button_mask: 0x1000,
+            deadzone_deg_s: 0.0,
+            sensitivity: 1.0,
+            mouse_counts_per_deg: 1.0,
+            ..Default::default()
+        };
+        let cfg_b = GyroConfig { sensitivity: 2.0, ..cfg_a };
+
+        let mut reports = Reports::default();
+        let mut events = HostEvents::default();
+        let mut bias = GameBias::default();
+        let mut aim = AimStream::default();
+        aim.configure(42, Some(cfg_a), Default::default());
+        assert_eq!(bias.control(Start, Some(10), at(0)), Waiting);
+        bias.reconcile(Some(10), at(0), true);
+        reports.drain(&mut Feed::one(frame(0, [1; 3])), at(0)).unwrap();
+        reports.drain(&mut Feed::one(frame(1, [1; 3])), at(0)).unwrap();
+
+        let mut seq = 1u32;
+        let mut had_scope = false;
+        let step = |reports: &mut Reports,
+                    events: &mut HostEvents,
+                    aim: &mut AimStream,
+                    seq: &mut u32,
+                    had_scope: &mut bool,
+                    ms: u64,
+                    roll: i16,
+                    held: bool,
+                    cfg: GyroConfig,
+                    quiet_before: bool|
+         -> (i32, i32) {
+            if quiet_before {
+                reports.quiet(at(ms - 1));
+            }
+            *seq += 1;
+            let packet = same_report_packet(*seq, [0, 0, -roll], [0, 0], held);
+            reports.drain_game(&mut Feed::one(packet), at(ms), cfg).unwrap();
+            assert!(events.observe_game(reports, 7, at(ms), ms * 1_000_000, at(ms), None));
+            let trigger = reports.game_trigger.take();
+            let sample = events.take(7, at(ms));
+            let Some(trigger) = trigger else {
+                aim.retire_live();
+                *had_scope = false;
+                return (0, 0);
+            };
+            let admitted = aim.admit_scoped_live(true, *had_scope, sample.is_some(), trigger);
+            *had_scope = admitted || (trigger.button_hold && sample.is_some());
+            if !admitted {
+                return (0, 0);
+            }
+            let delta = aim.relative_batch(
+                sample.into_iter().map(|s| TimedRate {
+                    clock: MotionClock::OdinHost(s.generation),
+                    ns: s.host_event_ns,
+                    degrees_per_second: s.degrees_per_second,
+                }),
+                trigger,
+            );
+            (delta.dx, delta.dy)
+        };
+
+        // Cold start stays neutral through scope + timestamp anchors, then emits 10 counts / 10ms.
+        assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, 1, 16384, true, cfg_a, false), (0, 0));
+        assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, 2, 16385, true, cfg_a, false), (0, 0));
+        assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, 12, 16384, true, cfg_a, false), (10, 0));
+
+        // Short pause (25ms >= HOST_REPORT_WINDOW) and long drop (200ms >= GYRO_REPORT_MAX_AGE)
+        // must re-anchor neutrally without any first-frame jump on resume.
+        for pause in [25u64, 200] {
+            let base = if pause == 25 { 37 } else { 260 };
+            assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, base, 16385, true, cfg_a, true), (0, 0), "pause {pause}ms resume packet");
+            assert!(events.take_same_report(7, at(base)).is_none());
+            assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, base + 1, 16384, true, cfg_a, false), (0, 0), "pause {pause}ms scope anchor");
+            assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, base + 2, 16385, true, cfg_a, false), (0, 0), "pause {pause}ms time anchor");
+            assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, base + 12, 16384, true, cfg_a, false), (10, 0), "pause {pause}ms steady resume");
+        }
+
+        // Deactivate and reactivate: mouse remains strictly neutral across release and re-press edge.
+        assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, 275, 16385, false, cfg_a, false), (0, 0));
+        assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, 276, 16384, true, cfg_a, false), (0, 0));
+        assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, 277, 16385, true, cfg_a, false), (0, 0));
+        assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, 287, 16384, true, cfg_a, false), (10, 0));
+
+        // Game switch (app 42 -> app 99): retires prior game bias and re-anchors neutrally with Game B sensitivity.
+        bias.reconcile(Some(11), at(290), false);
+        assert_eq!(bias.state(), Idle);
+        assert!(aim.configure(99, Some(cfg_b), bias.bias()));
+        had_scope = false;
+        assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, 290, 16385, true, cfg_b, false), (0, 0));
+        assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, 291, 16384, true, cfg_b, false), (0, 0));
+        assert_eq!(step(&mut reports, &mut events, &mut aim, &mut seq, &mut had_scope, 301, 16385, true, cfg_b, false), (20, 0));
+
+        // Activity-test calibration & recenter: cancel preserves prior offset, new calibration
+        // recenters to 0, backdated Inspect fails closed, and Clear restores raw rates.
+        let mut trial = Trial::new();
+        assert_eq!(trial.action(Start), Waiting);
+        trial.rest(121, 16);
+        let scale = 2000.0 / 32768.0;
+        let offset_a = [3.0 * scale, 5.0 * scale, -4.0 * scale];
+        assert_eq!(trial.action(Inspect), Applied { offset_deg_s: offset_a });
+        trial.next([3, 4, 5], [0; 3], 16);
+        assert_eq!(trial.events.take(7, trial.now).unwrap().degrees_per_second, [0.0; 3]);
+
+        // Interrupted recalibration cancelled by user preserves offset_a.
+        assert_eq!(trial.action(Start), Waiting);
+        trial.rest(5, 16);
+        assert!(matches!(trial.action(Inspect), Sampling { collected: 4, target: 120 }));
+        trial.next([90, 4, 5], [0, 0, 16384], 16);
+        assert_eq!(trial.action(Inspect), Moving);
+        assert_eq!(trial.action(Cancel), Applied { offset_deg_s: offset_a });
+
+        // Recenter onto a new resting offset B ([6, -2, 8]).
+        assert_eq!(trial.action(Start), Waiting);
+        for _ in 0..121 {
+            let d = if trial.seq % 2 == 0 { 1 } else { -1 };
+            trial.next([6 + d, -2, 8], [d, 0, 16384], 16);
+        }
+        let offset_b = [6.0 * scale, 8.0 * scale, 2.0 * scale];
+        assert_eq!(trial.action(Inspect), Applied { offset_deg_s: offset_b });
+        trial.next([6, -2, 8], [0; 3], 16);
+        assert_eq!(trial.events.take(7, trial.now).unwrap().degrees_per_second, [0.0; 3]);
+
+        // Backdated control timestamp fails closed on both in-progress sampling and prior bias.
+        assert_eq!(trial.action(Start), Waiting);
+        trial.rest(5, 16);
+        assert!(matches!(trial.action(Inspect), Sampling { collected: 4, target: 120 }));
+        let backdated = trial.now - Duration::from_millis(1);
+        assert_eq!(trial.events.control(Inspect, backdated), Waiting);
+        assert_eq!(trial.action(Cancel), Idle);
+        assert_eq!(trial.action(Clear), Idle);
+        trial.next([7, -2, 8], [0; 3], 16);
+        assert_eq!(
+            trial.events.take(7, trial.now).unwrap().degrees_per_second,
+            [7.0 * scale, 8.0 * scale, 2.0 * scale]
+        );
     }
 }
