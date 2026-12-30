@@ -1,7 +1,7 @@
 //! Read-only Odin telemetry. No service, account or wireless profile identifiers.
 use super::SystemStatus;
 use super::super::perf_hud_layout::{
-    ExternalInput, HudSensorReadout, ODIN_HOST_TEMP_MAX_C, ODIN_HOST_TEMP_MIN_C, PackReadout,
+    ExternalInput, HudBatteryValues, HudSensorReadout, ODIN_HOST_TEMP_MAX_C, ODIN_HOST_TEMP_MIN_C, PackReadout,
     instant_supply_mw,
 };
 use i18n::t;
@@ -1620,15 +1620,6 @@ fn update_host_load() {
 // battery-ticket lifetime (15s, strict expiry), not the legacy 30s cache
 // consumer. A read never restamps or extends the original observation.
 const HUD_PACK_TICKET_AGE: Duration = Duration::from_secs(15);
-fn hud_pack_at(sample: Option<(Instant, PackReadout)>, now: Instant)
-    -> Option<(PackReadout, Duration)>
-{
-    let (started, pack) = sample?;
-    let age = now.checked_duration_since(started)?;
-    let remaining = HUD_PACK_TICKET_AGE.checked_sub(age).filter(|d| !d.is_zero())?;
-    Some((pack, remaining))
-}
-
 /// Keep the accepted observation whole: the QAM must not combine an ETA
 /// with direction or power from a different sampling ticket.
 #[derive(Clone, Copy)]
@@ -1659,6 +1650,23 @@ impl BatteryReadback {
         if self.stamp.wake_epoch != wake_epoch { return None; }
         let age = now.checked_duration_since(self.stamp.started)?;
         HUD_PACK_TICKET_AGE.checked_sub(age).filter(|d| !d.is_zero())
+    }
+
+    /// Pin every live HUD field to one immutable worker ticket and wake.
+    /// The power projection does not require a percentage or a valid ETA.
+    fn hud_at(self, now: Instant, wake_epoch: u64) -> Option<(HudBatteryValues, Duration)> {
+        let (_, view, remaining) = self.ui_at(now, wake_epoch)?;
+        let view = view?;
+        let pack = PackReadout::new(view.power_mw, view.temp_tenths_c, view.direction, view.ac)
+            .with_ac_input(view.ac_input_mw, view.full || view.stopped);
+        // QAM and HUD share the explicit charging/discharging witness. Reject
+        // sentinels before rounding; retain a nonzero sub-minute estimate.
+        let eta_mins = view.seconds.and_then(|s| validate_eta_secs(u64::from(s)))
+            .map(|s| ((s + 30) / 60).max(1));
+        Some((HudBatteryValues {
+            percent: view.percent.map(f32::from), pack, eta_mins,
+            eta_charging: eta_mins.and(view.direction),
+        }, remaining))
     }
 
     /// One accepted sample, including explicit absence or unknown. Keep the
@@ -1749,11 +1757,9 @@ impl SystemStatus {
     /// Passive HUD value and remaining original battery-ticket lifetime.
     /// The pack is independent of percentage; no worker, filesystem,
     /// device query, or cache mutation is performed here.
-    pub(crate) fn latest_hud_pack_readout() -> Option<(PackReadout, Duration)> {
-        let now = Instant::now();
-        let original = (*PACK_CACHE.try_lock().ok()?)
-            .map(|sample| (sample.stamp.started, sample.battery.pack_readout()));
-        hud_pack_at(original, now)
+    pub(crate) fn latest_hud_pack_readout() -> Option<(HudBatteryValues, Duration)> {
+        let sample = (*PACK_CACHE.try_lock().ok()?)?;
+        sample.hud_at(Instant::now(), crate::odin_resume::recovery::global_wake_epoch())
     }
 }
 
@@ -2669,20 +2675,70 @@ mod pack_power_tests {
         let pack = battery.pack_readout();
         assert_eq!(pack.system_power_watts, Some(12.0));
         assert_eq!(pack.temp_tenths_c, Some(315));
-        let original = Some((start, pack));
-        assert_eq!(super::hud_pack_at(original, start), Some((pack, Duration::from_secs(15))));
-        assert_eq!(super::hud_pack_at(original, start + Duration::from_secs(14)),
-            Some((pack, Duration::from_secs(1))));
+        let original = super::BatteryReadback {
+            stamp: super::HostReadStamp { started: start, wake_epoch: 7 }, battery,
+        };
+        let projected = |ticket: super::BatteryReadback, now| {
+            ticket.hud_at(now, 7).map(|(view, remaining)| (view.pack, remaining))
+        };
+        assert_eq!(projected(original, start), Some((pack, Duration::from_secs(15))));
+        assert_eq!(projected(original, start + Duration::from_secs(14)), Some((pack, Duration::from_secs(1))));
         let before = start + Duration::from_secs(15) - Duration::from_nanos(1);
-        assert_eq!(super::hud_pack_at(original, before), Some((pack, Duration::from_nanos(1))));
+        assert_eq!(projected(original, before), Some((pack, Duration::from_nanos(1))));
         for age in [15, 16, 30, 31] {
-            assert_eq!(super::hud_pack_at(original, start + Duration::from_secs(age)), None);
+            assert_eq!(projected(original, start + Duration::from_secs(age)), None);
         }
-        assert_eq!(super::hud_pack_at(Some((start + Duration::from_secs(1), pack)), start), None);
-        assert_eq!(super::hud_pack_at(None, before), None);
+        assert_eq!(projected(original, start - Duration::from_secs(1)), None);
+        assert!(super::BatteryReadback { battery: super::Battery::Unknown, ..original }.hud_at(before, 7).is_none());
         // Only a genuinely newer observation can re-arm this lifetime.
         let next = start + Duration::from_secs(16);
-        assert_eq!(super::hud_pack_at(Some((next, pack)), next), Some((pack, Duration::from_secs(15))));
+        let renewed = super::BatteryReadback { stamp: super::HostReadStamp { started: next, wake_epoch: 7 }, ..original };
+        assert_eq!(projected(renewed, next), Some((pack, Duration::from_secs(15))));
+    }
+
+    #[test]
+    fn hud_pack_old_wake_and_directional_eta_share_ticket() {
+        use super::{Battery, BatteryReadback, Charge, Details, HostReadStamp};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let make = |charge, ac, seconds, fault| BatteryReadback {
+            stamp: HostReadStamp { started: now, wake_epoch: 4 },
+            battery: Battery::Present { percent: None, charge, details: Details {
+                vpower_ac: ac, seconds, fault, power_mw: Some(12_000),
+                tenths: Some(315), ..Default::default()
+            } },
+        };
+        for (state, ac, secs, direction, minutes) in [
+            (Charge::Discharging, false, 2280, false, 38),
+            (Charge::Charging, true, 1140, true, 19),
+        ] {
+            let ticket = make(state, Some(ac), Some(secs), false);
+            let (view, remaining) = ticket.hud_at(now, 4).unwrap();
+            assert_eq!((view.eta_charging, view.eta_mins), (Some(direction), Some(minutes)));
+            assert_eq!(view.pack.charging, Some(direction));
+            assert_eq!(view.pack.system_power_watts, (!direction).then_some(12.0));
+            assert_eq!(view.pack.temp_tenths_c, Some(315));
+            assert_eq!(remaining, Duration::from_secs(15));
+            assert!(ticket.hud_at(now, 5).is_none());
+            assert!(ticket.hud_at(now + remaining, 4).is_none());
+        }
+        for ticket in [
+            make(Charge::Full, Some(true), Some(2280), false),
+            make(Charge::Stopped, Some(true), Some(2280), false),
+            make(Charge::Unknown, None, Some(2280), false),
+            make(Charge::Charging, Some(false), Some(1140), false),
+            make(Charge::Discharging, Some(false), Some(2280), true),
+            make(Charge::Discharging, Some(false), None, false),
+            make(Charge::Discharging, Some(false), Some(u32::MAX), false),
+        ] {
+            let (view, _) = ticket.hud_at(now, 4).unwrap();
+            assert_eq!((view.eta_mins, view.eta_charging), (None, None));
+            assert_eq!(view.pack.temp_tenths_c, Some(315));
+        }
+        for battery in [Battery::Absent, Battery::Unknown] {
+            assert!(BatteryReadback { stamp: HostReadStamp { started: now, wake_epoch: 4 }, battery }
+                .hud_at(now, 4).is_none());
+        }
     }
 
     #[test]
