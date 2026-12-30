@@ -392,9 +392,27 @@ fn assemble_download_rows(
 fn native_region_catalog(regions: Vec<(String, String)>) -> Vec<(String, String)> {
     let mut seen = std::collections::BTreeSet::new();
     seen.insert("auto".to_string());
-    let catalog = regions.into_iter().filter(|(id, _)| !id.is_empty() && seen.insert(id.clone()));
-    std::iter::once(("auto".to_string(), t!("Automatic (recommended)").to_string()))
-        .chain(catalog).collect()
+    let catalog: Vec<_> = std::iter::once(("auto".to_string(), t!("Automatic (recommended)").to_string()))
+        .chain(regions.into_iter().filter(|(id, _)| !id.is_empty() && seen.insert(id.clone()))
+            .map(|(id, name)| {
+                let name = name.trim();
+                let caption = if name.is_empty() { id.clone() } else { name.to_owned() };
+                (id, caption)
+            })).collect();
+    let mut counts = std::collections::BTreeMap::new();
+    for (_, caption) in &catalog {
+        *counts.entry(caption.clone()).or_insert(0usize) += 1;
+    }
+    catalog.into_iter().map(|(id, mut caption)| {
+        if id != "auto" && counts.get(&caption).copied().unwrap_or(0) > 1 {
+            // Same-name entries must remain distinguishable even if their
+            // titles are clipped. Use the actual stable identity, not the
+            // transient measurement rank; keep the command key unchanged.
+            let discriminator = id.strip_prefix("host:").unwrap_or(&id);
+            caption = format!("[{discriminator}] {caption}");
+        }
+        (id, caption)
+    }).collect()
 }
 
 // The shared choice renderer needs a listed model to keep the selector
@@ -1648,6 +1666,91 @@ mod extension_availability_tests {
         let empty = native_region_row("auto".into(), vec![("auto".into(), "Automatic".into())],
             scope, RegionProbeStatus::CatalogChecking, Some(91));
         assert!(matches!(empty, Row::Choice { step, .. } if step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
+    }
+
+    #[test]
+    fn m27y_region_same_caption_stays_distinguishable_through_reload_and_last_pick() {
+        use crate::bigpicture::Press;
+
+        let make_rows = |order: &[&str]| {
+            let caption = "Synthetic long same-name download region";
+            order.iter().map(|id| (id.to_string(), caption.to_owned())).collect()
+        };
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(720.0, 480.0));
+        let source = Id::unique(("bp-set-row", DOWNLOADS, "dl-region"));
+        let scope = DownloadScope::next(Some(DownloadScope::next(None, 8, true, 1)), 17, true, 1);
+        let final_id = "42";
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(DOWNLOADS, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        let mut time = 1.0;
+        let mut drive = |bp: &mut BigPicture, open: bool, order: &[&str], request: u64,
+            scale: f32, mut presses: Vec<(Press, bool)>| {
+            time += 0.2;
+            let mut picked = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), time: Some(time), ..Default::default()
+            }, |ui| {
+                let frame = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                let Row::Choice { label, value, step, .. } = native_region_row(
+                    "41".into(), make_rows(order), scope, RegionProbeStatus::CatalogAvailable, Some(request)
+                ) else { panic!("expected the real native download region choice"); };
+                route_listed_setting_row(bp, &ctx, source, &label, &value, true, open, step);
+                if let Some((section, row, result)) =
+                    bp.settings.listed_dropdown.draw(ui, screen, scale, &frame, None)
+                {
+                    assert_eq!((section, row), (DOWNLOADS, source));
+                    restore_listed_choice(bp, section, row);
+                    picked = result.map(|(step, index)| {
+                        // Observe the presented ID; do not call a backend writer.
+                        let menu = step.menu.expect("reviewed region menu");
+                        let (id, caption) = &menu.entries[index];
+                        (id.clone(), caption.clone())
+                    });
+                }
+            });
+            output.textures_delta.clear();
+            picked
+        };
+        let rows = ["41", final_id];
+        assert_eq!(drive(&mut bp, true, &rows, 91, 1.0, vec![]), None);
+        assert_eq!(drive(&mut bp, false, &rows, 91, 1.5, vec![]), None);
+        assert!(bp.settings.listed_dropdown.is_open());
+        assert_eq!(drive(&mut bp, false, &rows, 91, 1.5, vec![(Press::Move(Dir::Down), false)]), None);
+        let sorted = [final_id, "41"];
+        let picked = drive(&mut bp, false, &sorted, 91, 1.5, vec![(Press::A, false)])
+            .expect("last presented entry remains selectable after same-request reorder");
+        assert_eq!(picked.0, scope.key("region-request:91:42"));
+        assert!(picked.1.starts_with("[42] "), "the leading ID survives a clipped long caption");
+        assert_eq!(bp.focus.current, Some(source));
+
+        assert_eq!(drive(&mut bp, true, &rows, 91, 1.5, vec![]), None);
+        assert_eq!(drive(&mut bp, false, &rows, 91, 1.5, vec![]), None);
+        assert_eq!(drive(&mut bp, false, &rows, 91, 1.5, vec![(Press::B, false), (Press::A, false)]), None);
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.focus.current, Some(source));
+
+        assert_eq!(drive(&mut bp, true, &rows, 91, 1.0, vec![]), None);
+        assert_eq!(drive(&mut bp, false, &rows, 91, 1.0, vec![]), None);
+        assert_eq!(drive(&mut bp, false, &rows, 92, 1.0, vec![(Press::A, false)]), None);
+        assert!(!bp.settings.listed_dropdown.is_open(), "a fresh request retires the earlier choice");
+
+        // A catalog that makes a previously unique caption ambiguous must
+        // not convert a confirm reviewed before that late update.
+        let early = ["41"];
+        assert_eq!(drive(&mut bp, true, &early, 93, 1.0, vec![]), None);
+        assert_eq!(drive(&mut bp, false, &early, 93, 1.0, vec![]), None);
+        assert_eq!(drive(&mut bp, false, &rows, 93, 1.0, vec![(Press::A, false)]), None);
+        assert!(!bp.settings.listed_dropdown.is_open());
+        let final_catalog = native_region_catalog(make_rows(&sorted));
+        assert_eq!(final_catalog[1].0, "42");
+        assert!(final_catalog[1].1.starts_with("[42] "));
+        assert_eq!(final_catalog[2].0, "41");
+        assert!(final_catalog[2].1.starts_with("[41] "));
     }
 
     #[test]
