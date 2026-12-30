@@ -3,6 +3,9 @@
 //! in-tree tests compile without starting the renderer or Loader.
 #![cfg(test)]
 
+#[path = "../../../apps/desktop/src/test_textures.rs"]
+mod test_textures;
+
 mod decky {
     mod renderer {
         pub(super) mod presentation {
@@ -13,6 +16,7 @@ mod decky {
     mod host {
         include!(concat!(env!("OUT_DIR"), "/touch_module.rs"));
 
+        use crate::test_textures::FrameTextures;
         use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
         fn scaled_tap(ui_rect: Rect, pos: Pos2) -> (touch::Batch, bool) {
@@ -23,6 +27,7 @@ mod decky {
                 modifiers: Default::default(),
             };
             let ctx = Context::default();
+            let mut textures = FrameTextures::default();
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
                 events: vec![button(true), button(false), Event::PointerGone],
@@ -38,11 +43,10 @@ mod decky {
             let mut contact = None;
             let mut wheel = None;
             let mut batch = touch::Batch::default();
-            ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 batch = ui.input(|input| touch::collect(&mut contact, &mut wheel, 1, input, surface));
-            })
-            .textures_delta
-            .clear();
+            });
+            textures.finish(&mut out);
             (batch, contact.is_none())
         }
 
