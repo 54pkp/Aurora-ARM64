@@ -32,6 +32,10 @@ impl Target {
         (self.library.canonical_root(), self.library.mount_point())
     }
 
+    pub(super) fn matches_update_volume(&self, volume: &LibraryId) -> bool {
+        self.update && self.library == *volume
+    }
+
     pub fn library_root(&self) -> &Path {
         self.library.root()
     }

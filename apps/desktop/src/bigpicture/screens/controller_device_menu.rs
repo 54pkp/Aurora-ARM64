@@ -9,7 +9,7 @@ use ui::widgets as w;
 use super::{controller_view,ControllerCalibrationVisit};
 use crate::bigpicture::steam_ui::controller::OverviewDeviceGear;
 
-#[derive(Clone,PartialEq,Eq)]
+#[derive(Clone)]
 pub(super) struct Origin {
     view:controller_view::ViewOrigin,
     visit:ControllerCalibrationVisit,
@@ -19,6 +19,17 @@ pub(super) struct Origin {
     device_name:String,
     mutable:bool,
 }
+// Label/slot changes cannot transfer or retire an otherwise identical live
+// connection. The current roster paints the label, never the captured ticket.
+impl PartialEq for Origin {
+    fn eq(&self, other: &Self) -> bool {
+        self.view == other.view && self.visit == other.visit && self.page_epoch == other.page_epoch
+            && self.viewport == other.viewport && self.endpoint == other.endpoint
+            && self.mutable == other.mutable
+    }
+}
+impl Eq for Origin {}
+
 impl Origin {
     fn app(&self)->AppId {self.visit.app}
     fn same_page(&self,bp:&BigPicture)->bool {
@@ -52,16 +63,18 @@ pub(super) fn origin(bp:&BigPicture,ui:&Ui,f:&Frame,app:AppId,
     {
         let observed=observed?;
         let endpoint=super::controller_layout::overview_selected_endpoint(bp,observed)?;
-        let mut rows=observed.controllers.iter().filter(|p|
+        let mut rows=observed.controllers.iter().enumerate().filter(|(_,p)|
             client::pads::native_edit_endpoint(p).as_ref()==Some(&endpoint));
-        let device=rows.next()?;
-        if rows.next().is_some(){return None;}
+        let (index,device)=rows.next()?;
+        if rows.next().is_some() || !device.name.chars().any(|c| !c.is_control() && !c.is_whitespace()){
+            return None;
+        }
         let visit=super::controller_calibration_context(bp,ui,f.app,app)?;
         let view=controller_view::live_origin(bp,ui,f,app)?;
         let mutable=visit.playing_revision.is_none() && !bp.in_game() && bp.playback==Playback::Idle
             && !f.app.state.download_held(app);
-        let device_name:String=device.name.chars().filter(|c|!c.is_control()).collect();
-        if device_name.trim().is_empty(){return None;}
+        let device_name=crate::bigpicture::steam_ui::controller::roster_device_labels(observed)
+            .into_iter().nth(index)?;
         Some(Origin{view,visit,page_epoch:bp.page_focus_epoch,viewport:ui.ctx().viewport_id(),
             endpoint,device_name,mutable})
     }
@@ -123,19 +136,35 @@ fn fenced(bp:&BigPicture,ctx:&Context)->bool{
         viewport.viewport_id()==ctx.viewport_id() && *frame==ctx.cumulative_frame_nr()
         && bp.page()==Page::Controller(*app) && bp.page_focus_epoch==*epoch)
 }
-fn restore_gear(bp:&mut BigPicture,app:AppId,scroll:Scroller){
+fn restore_focus(bp:&mut BigPicture,target:Id,scroll:Scroller){
     *bp.scroller("page")=scroll;
-    let gear=crate::bigpicture::steam_ui::controller::settings_id(app);
-    bp.focus.current=Some(gear);
+    bp.focus.current=Some(target);
     bp.focus.by_pointer=false;
     bp.focus.moved=true;
     bp.focus.take_press();
-    bp.preferred=Some(gear);
+    bp.preferred=Some(target);
+}
+#[cfg(test)]
+fn restore_gear(bp:&mut BigPicture,app:AppId,scroll:Scroller){
+    restore_focus(bp,crate::bigpicture::steam_ui::controller::settings_id(app),scroll);
 }
 fn close(bp:&mut BigPicture,restore:bool)->bool{
     let Some(active)=bp.settings.controller_device_menu.active.take() else{return false;};
     let same=active.origin.same_page(bp);
-    if same && restore{restore_gear(bp,active.origin.app(),active.scroll);}
+    if same && restore {
+        let app = active.origin.app();
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let eligible = super::controller_layout::overview_selected_endpoint(bp,&client::poll_controllers())
+            .as_ref() == Some(&active.origin.endpoint);
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        let eligible = false;
+        let target = if eligible {
+            crate::bigpicture::steam_ui::controller::settings_id(app)
+        } else {
+            crate::bigpicture::steam_ui::controller::choose_layout_id(app)
+        };
+        restore_focus(bp,target,active.scroll);
+    }
     let ctx=active.context;
     let frame=ctx.cumulative_frame_nr();
     bp.settings.controller_device_menu.closed=Some((ctx.clone(),frame,active.origin.app(),active.origin.page_epoch));
@@ -260,7 +289,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId
         }
         return Some(f.view.height());
     }
-    let origin=active.origin.clone();
+    let origin=current?.clone();
     let proof=active.proof;
     let opened=active.opened_frame;
     let clip=f.view.intersect(ui.clip_rect());
@@ -274,9 +303,13 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId
     let mut y=paint::wrapped(&p,pos2(left,top+12.0*s),t!("Controller settings"),w::font_bold(26.0*s),
         Color32::WHITE,width,usize::MAX).bottom()+12.0*s;
     let game_title=f.app.state.app_name(game).unwrap_or(t!("Controller"));
-    for text in [game_title,origin.device_name.as_str()]{
-        y=paint::wrapped(&p,pos2(left,y),text,w::font(18.0*s),f.t.text_dim,width,usize::MAX).bottom()+8.0*s;
-    }
+    y=paint::wrapped(&p,pos2(left,y),game_title,w::font(18.0*s),f.t.text_dim,width,usize::MAX)
+        .bottom()+8.0*s;
+    let device=crate::bigpicture::steam_ui::controller::device_title_galley(
+        &p,&origin.device_name,w::font(18.0*s),f.t.text_dim,width);
+    let device_height=device.size().y;
+    p.galley(pos2(left,y),device,f.t.text_dim);
+    y+=device_height+8.0*s;
     y=paint::wrapped(&p,pos2(left,y),&i18n::tr_dyn("Current game and selected controller"),
         w::font(16.0*s),f.t.text_dim,width,usize::MAX).bottom()+10.0*s;
     if !origin.mutable{

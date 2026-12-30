@@ -17,7 +17,19 @@ const PERIOD: f64 = 25.0;
 // The BigArt keyframes last 300ms. The separate 500ms CSS transition
 // isn't an additional phase of a carousel switch.
 const FADE: f64 = 0.300;
-const FRAME: Duration = Duration::from_millis(33);
+// Only a short, visible two-layer switch needs display-rate sampling. Keep
+// the existing low cadence for the much longer CSS-style slow push.
+const SWITCH_FRAME: Duration = Duration::from_nanos(8_333_333);
+const PAN_FRAME: Duration = Duration::from_millis(33);
+
+fn repaint_delay(fade: bool, pan_elapsed: Option<f64>, clip_due: Option<Duration>) -> Option<Duration> {
+    let pan = pan_elapsed.filter(|&elapsed| elapsed < 2.0 * PERIOD)
+        .map(|elapsed| PAN_FRAME.min(Duration::from_secs_f64(2.0 * PERIOD - elapsed)));
+    // A clip can provide shorter frame delays than the display can present.
+    // Sample the current PTS each draw; don't spin through unseen samples.
+    let clip = clip_due.map(|delay| delay.max(SWITCH_FRAME));
+    [fade.then_some(SWITCH_FRAME), pan, clip].into_iter().flatten().min()
+}
 // Speculative neighbors are not presentation work. Revisit a stable demand
 // periodically (including a saturated decoder), not on every 120Hz UI pass.
 const WARM_INTERVAL: f64 = 0.125;
@@ -482,10 +494,10 @@ impl Scene {
         if !same_layer
             && let Some(old) = self.failed_retarget.as_ref().filter(|old| old.app == app && old.custom)
         {
-            return custom::Paint::ResumeAfterMiss { elapsed: old.elapsed.min(2.0 * PERIOD), texture: old.texture.id };
+            return custom::Paint::ResumeAfterMiss { elapsed: old.elapsed, texture: old.texture.id };
         }
         let elapsed = if same_layer {
-            self.active_elapsed(now).min(2.0 * PERIOD)
+            self.active_elapsed(now)
         } else {
             0.0
         };
@@ -675,9 +687,9 @@ fn poll(
     paint: custom::Paint,
     keep: [Option<AppId>; 2],
     resident: Option<&Art>,
-) -> (Option<Art>, Option<String>, bool) {
+) -> (Option<Art>, Option<String>, bool, Option<Duration>) {
     match custom::frame(ui.ctx(), art, app, paint, keep) {
-        Ok(Some((uri, handle))) => {
+        Ok(Some(custom::Frame { uri, handle, next_frame })) => {
             let tex = SizedTexture::from_handle(&handle);
             return (
                 Some(Art {
@@ -688,9 +700,10 @@ fn poll(
                 }),
                 Some(uri),
                 false,
+                next_frame,
             );
         }
-        Err(()) => return (None, None, true),
+        Err(()) => return (None, None, true, None),
         Ok(None) => {}
     }
     let urls = gap15::hero_urls(ui, art.map(|(root, rt, _)| (root, rt)), app);
@@ -700,18 +713,18 @@ fn poll(
         // The image loader's LRU owns these canonical keys, which can be
         // shared with other views; do not forget them on a Home boundary.
         if !primitives::rect_is_finite(rect.intersect(ui.clip_rect())) {
-            return (None, None, false);
+            return (None, None, false, None);
         }
         for url in &urls {
             let uri = home_hero_uri(url, rect.size(), ui.ctx().pixels_per_point());
             match ui.ctx().try_load_image(&uri, Default::default()) {
                 Ok(ImagePoll::Ready { image }) if image.size[0] > image.size[1] && image.size[1] > 0 =>
-                    return (None, Some(uri), false),
-                Ok(ImagePoll::Pending { .. }) => return (None, Some(uri), true),
+                    return (None, Some(uri), false, None),
+                Ok(ImagePoll::Pending { .. }) => return (None, Some(uri), true, None),
                 _ => {}
             }
         }
-        return (None, None, urls.is_empty());
+        return (None, None, urls.is_empty(), None);
     }
 
     // A resident is admitted only for this exact AppID, after the per-pass
@@ -724,7 +737,7 @@ fn poll(
         texture,
         _owner: None,
     });
-    (ready, uri, pending)
+    (ready, uri, pending, None)
 }
 
 // Both the live motion renderer and the static mask test harness use the
@@ -938,6 +951,7 @@ pub(super) fn paint(
     // last selected app is still pending behind a resident Hero.
     let selected_resident = scene.active.as_ref().is_some_and(|a| a.app == app);
     let deferred = moving && scene.defers_retarget(now);
+    let mut clip_due = None;
     let picked = if boundary_blocked || !foreground {
         // A covered Home can initially have no active layer, or be resized
         // behind a drawer. Neither case starts selected/held/neighbor loads.
@@ -980,7 +994,7 @@ pub(super) fn paint(
                 .as_ref()
                 .filter(|art| art.retain_for_pass(ctx))
         }).or(return_still.as_ref());
-        let (current, picked, pending) = poll(
+        let (current, picked, pending, next_frame) = poll(
             ui,
             rect,
             sources,
@@ -990,6 +1004,7 @@ pub(super) fn paint(
             resident,
         );
         if !(hold && pending && current.is_none()) {
+            clip_due = next_frame;
             scene.present(current, pending, now, moving);
             if hold {
                 scene.sampled_motion = false;
@@ -1006,6 +1021,7 @@ pub(super) fn paint(
     let mut incoming = SwitchLayer::SETTLED;
     let mut painted_direction = scene.direction;
     let outgoing = scene.inactive.as_ref();
+    let mut painted_outgoing = false;
     if let Some(old) = outgoing {
         painted_direction = scene.transition_direction;
         let (enter, exit) = if active.is_some() {
@@ -1017,6 +1033,7 @@ pub(super) fn paint(
         };
         incoming = enter;
         if let Some(mesh) = art_mesh(old, rect, clip, scene.outgoing_zoom(), css, exit) {
+            painted_outgoing = true;
             shapes.push(egui::Shape::mesh(mesh));
             // At the first switch sample only the outgoing mesh may exist.
             if crate::bigpicture::paint::qa_paint_enabled() && css.is_finite() && css > 0.0 {
@@ -1037,9 +1054,11 @@ pub(super) fn paint(
         }
     }
     let show_active = active.is_some();
+    let mut painted_active = false;
     if let Some(active) = active {
         let z = scene.active_zoom(now);
         if let Some(mesh) = art_mesh(active, rect, clip, z, css, incoming) {
+            painted_active = true;
             shapes.push(egui::Shape::mesh(mesh));
             if crate::bigpicture::paint::qa_paint_enabled() && css.is_finite() && css > 0.0 {
                 crate::bigpicture::qa_cover::hero(
@@ -1053,11 +1072,17 @@ pub(super) fn paint(
                 );
             }
         }
-        if moving
-            && ((active.app == app && scene.active_elapsed(now) < 2.0 * PERIOD)
-                || scene.inactive.is_some())
-        {
-            ui.ctx().request_repaint_after(FRAME);
+    }
+    if moving {
+        // Only the admitted, actually painted foreground composition supplies
+        // a deadline. A pending/warm neighbor, occluded surface or neutral
+        // focus cannot keep the Hero's rendering loop alive.
+        let fade = outgoing.is_some() && show_active && (painted_active || painted_outgoing);
+        let selected = painted_active && active.is_some_and(|art| art.app == app);
+        let pan = selected.then(|| scene.active_elapsed(now));
+        let clip = selected.then_some(clip_due).flatten();
+        if let Some(delay) = repaint_delay(fade, pan, clip) {
+            ctx.request_repaint_after(delay);
         }
     }
     if resume_motion_after_snap && !hold {
@@ -1429,6 +1454,81 @@ mod tests {
         fn forget(&self, uri: &str) { self.forgotten.lock().unwrap().push(uri.to_owned()); }
         fn forget_all(&self) {}
         fn byte_size(&self) -> usize { 0 }
+    }
+
+
+    fn m23_cadence_still_frame(
+        ctx: &Context, cards: &[HomeCarouselCard], focus: usize, time: f64,
+        visible: bool, foreground: bool, animate: bool,
+    ) -> (Vec<(egui::TextureId, u8)>, Duration) {
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 600.0));
+        let mut meshes = vec![];
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(rect), time: Some(time), ..Default::default()
+        }, |ui| {
+            ui.set_clip_rect(rect);
+            let mut shapes = vec![];
+            paint(ui, rect, cards, Some(focus), None, time, 1.0, visible, foreground, animate, 1, &mut shapes);
+            meshes = shapes.into_iter().filter_map(|shape| match shape {
+                egui::Shape::Mesh(mesh) => Some((mesh.texture_id,
+                    mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0))),
+                _ => None,
+            }).collect();
+        });
+        output.textures_delta.clear();
+        (meshes, output.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+    }
+
+    #[test]
+    fn m23_hero_real_paint_fade_at_60_120_and_jitter_keeps_held_pose() {
+        for (hz, steps) in [(60., &[1][..]), (120., &[1][..]), (120., &[1, 2, 1, 3][..])] {
+            let (ctx, stills, cards, urls) = w28_still_fixture();
+            stills.set(&urls[0], true);
+            stills.set(&urls[1], true);
+            let sample = |focus, time| m23_cadence_still_frame(&ctx, &cards, focus, time, true, true, true);
+            let a = sample(0, 8.0).0[0].0;
+            sample(0, 8.25);
+            sample(0, 8.5);
+            let (start, delay) = sample(1, 9.0);
+            assert_eq!(start, vec![(a, 255)]);
+            assert!(!delay.is_zero() && delay <= Duration::from_millis(9));
+            let mut step = 0;
+            let mut frame = 0;
+            let mut last = 0;
+            while frame < (0.2 * hz) as usize {
+                frame += steps[step % steps.len()];
+                step += 1;
+                let at = frame as f64 / hz;
+                let (drawn, delay) = sample(1, 9.0 + at);
+                assert_eq!(drawn.len(), 2);
+                assert_eq!(drawn[0].0, a);
+                let expected = (255. * switch_layers(at, 1).0.alpha).round() as u8;
+                assert!(drawn[1].1.abs_diff(expected) <= 1);
+                assert!(drawn[1].1 >= last);
+                assert!(!delay.is_zero() && delay <= Duration::from_millis(9));
+                last = drawn[1].1;
+            }
+            let held = sample(1, 9.22).0;
+            let (hidden, delay) = m23_cadence_still_frame(&ctx, &cards, 1, 30., false, false, true);
+            assert!(hidden.is_empty());
+            assert_eq!(delay, Duration::MAX);
+            assert_eq!(sample(1, 90.).0, held);
+            let (settled, delay) = sample(1, 90.10);
+            assert_eq!(settled.len(), 1);
+            assert_eq!(settled[0].1, 255);
+            assert_eq!(delay, Duration::from_millis(33));
+            let (_, delay) = m23_cadence_still_frame(&ctx, &cards, 1, 91., true, true, false);
+            assert_eq!(delay, Duration::MAX);
+        }
+    }
+
+    #[test]
+    fn m23_hero_repaint_deadlines_arbitrate_without_linking_clip_to_pan() {
+        assert_eq!(repaint_delay(true, Some(0.), None), Some(SWITCH_FRAME));
+        assert_eq!(repaint_delay(false, Some(1.), Some(Duration::from_millis(93))), Some(PAN_FRAME));
+        assert_eq!(repaint_delay(false, Some(50.), Some(Duration::from_millis(93))), Some(Duration::from_millis(93)));
+        assert_eq!(repaint_delay(false, Some(51.), Some(Duration::from_millis(1))), Some(SWITCH_FRAME));
+        assert_eq!(repaint_delay(false, Some(50.), None), None);
     }
 
     fn fixture_held_scene() -> Scene {

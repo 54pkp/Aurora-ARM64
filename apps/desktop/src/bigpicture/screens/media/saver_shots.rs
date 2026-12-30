@@ -421,7 +421,7 @@ enum ReplyKind {Ready(Arc<[SaverShot]>),Pending,Empty,Unavailable}
 struct Reply {kind:ReplyKind,checked:Instant}
 fn can_show(current:&ShotAuthorization,observed:&ShotAuthorization,active:bool,
     checked:Instant,now:Instant)->bool{
-    current==observed && active && now.saturating_duration_since(checked)<DISPLAY_AGE
+    current==observed && active && now.checked_duration_since(checked).is_some_and(|age|age<DISPLAY_AGE)
 }
 struct Worker {
     scope:ShotAuthorization, lease:Arc<Lease>, send:mpsc::SyncSender<()>,
@@ -540,11 +540,14 @@ impl SaverShotSource{
             }
         }
         ctx.request_repaint_after(Duration::from_millis(100));
+        // Sample after draining the worker mailbox. A future check witness
+        // must not be admitted by saturating subtraction.
+        let paint_at=Instant::now();
         match self.cached.as_ref(){
             Some(reply) if self.worker.as_ref().is_some_and(|w|w.scope==*scope&&w.lease.current())=>{
                 match &reply.kind{
                     ReplyKind::Ready(images) if self.worker.as_ref().is_some_and(|w|
-                        can_show(scope,&w.scope,w.lease.current(),reply.checked,now))=>ShotReadout::Ready(images),
+                        can_show(scope,&w.scope,w.lease.current(),reply.checked,paint_at))=>ShotReadout::Ready(images),
                     ReplyKind::Empty=>ShotReadout::Empty,
                     ReplyKind::Unavailable=>ShotReadout::Unavailable,
                     _=>ShotReadout::Pending,
@@ -614,6 +617,8 @@ mod tests{
         ]{assert!(!can_show(&changed,&allowed,true,now,now));}
         assert!(!can_show(&allowed,&allowed,false,now,now));
         assert!(!can_show(&allowed,&allowed,true,now,now+DISPLAY_AGE));
+        assert!(!can_show(&allowed,&allowed,true,now+Duration::from_millis(1),now));
+        assert!(can_show(&allowed,&allowed,true,now,now+DISPLAY_AGE-Duration::from_millis(1)));
         let lease=Lease::new(now);
         assert!(lease.current_at(now));
         assert!(!lease.current_at(now+LEASE_LIMIT));

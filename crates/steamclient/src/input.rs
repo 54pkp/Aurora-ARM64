@@ -375,8 +375,23 @@ enum LoadState {
     TransientError,
 }
 
+#[cfg(target_os="linux")]
+#[path="input_native_right.rs"]
+mod native_right;
+// Make the platform-neutral mailbox/codec checks directly runnable by Windows
+// CI without enabling Linux sockets or linking a production reader on Windows.
+#[cfg(all(test, windows))]
+#[path = "native_right_wire.rs"]
+mod wire;
+#[cfg(all(test, windows))]
+#[path = "native_right_mailbox.rs"]
+mod native_right_mailbox;
 #[derive(Default)]
 struct Input {
+    #[cfg(target_os="linux")]
+    native_seat:Option<(u64,u32)>,
+    #[cfg(target_os="linux")]
+    native_probe:Option<Instant>,
     bindings: Option<Bindings>,
     manifest_bindings: Option<Bindings>,
     manifest_path: Option<String>,
@@ -941,6 +956,13 @@ pub(crate) fn load() {
                         }
                     }
                 }
+                #[cfg(target_os="linux")]
+                {
+                    let doc={let s=st();s.action_document.as_ref().filter(|d|
+                        !s.stopped && crate::pads::steam_input_enabled() && s.analog_document_digest.as_deref()==Some(d.sha256.as_str()))
+                        .cloned()};
+                    if let Some(doc)=doc{native_right::prepare(&doc);}
+                }
                 std::thread::sleep(Duration::from_millis(500));
             }
         });
@@ -974,6 +996,11 @@ fn replace(text: &str, source: &str) -> bool {
     state.legacy_document = doc;
     state.polled = None;
     state.action_document = None;
+    #[cfg(target_os="linux")]
+    {
+        if let Some((e,_))=state.native_seat.take(){state.active.remove(&native_right::handle(e));}
+        state.native_probe=None; native_right::retire();
+    }
     state.analog_reader.retire();
     state.analog_document_digest = analog_digest;
     state.action_outbox.clear();
@@ -1003,6 +1030,22 @@ fn poll(s: &mut Input) -> bool {
     if s.polled.is_none_or(|t| t.elapsed() >= Duration::from_millis(2)) {
         s.polled = Some(Instant::now());
         s.replace_pads(crate::pads::steam_input_pads());
+        #[cfg(target_os="linux")]
+        {
+            // A real, uniquely scoped supplemental reader only when there is
+            // no independent ordinary pad to duplicate or guess an identity for.
+            let now=Instant::now();
+            if !s.pads.iter().all(Option::is_none) || s.native_probe.is_none_or(|at|now.duration_since(at)>=Duration::from_millis(8)) {
+            s.native_probe=Some(now);
+            let next=s.pads.iter().all(Option::is_none).then(||s.action_document.as_ref())
+                .flatten().filter(|d|s.analog_document_digest.as_deref()==Some(d.sha256.as_str()))
+                .and_then(native_right::seat);
+            if next!=s.native_seat {
+                if let Some((epoch,_))=s.native_seat {s.active.remove(&native_right::handle(epoch));}
+                s.native_seat=next;
+            }
+            }
+        }
     }
     true
 }
@@ -1072,7 +1115,10 @@ pub(crate) fn cursor_poll_stop() { st().cursor_revoke(); }
 // Do not recreate an override for a disconnected controller.
 fn action_input(handle: u64) -> Option<MutexGuard<'static, Input>> {
     let mut s = st();
-    if !poll(&mut s) || (handle != ALL && slot_for(&s.pads, handle).is_none()) {
+    if !poll(&mut s) {return None;}
+    #[cfg(target_os="linux")]
+    if handle!=ALL && s.native_seat.is_some_and(|(e,_)|native_right::handle(e)==handle){return Some(s);}
+    if handle != ALL && slot_for(&s.pads, handle).is_none() {
         return None;
     }
     Some(s)
@@ -1216,6 +1262,8 @@ impl Input {
         self.cursor.manual.clear();
         self.active.clear();
         self.action_document = None;
+        #[cfg(target_os="linux")]
+        {self.native_seat=None;self.native_probe=None;native_right::retire();}
         self.analog_reader.retire();
         self.action_outbox.clear();
         self.early_action_observations.clear();
@@ -1549,6 +1597,11 @@ extern "C" fn connected(_t: This, out: *mut u64) -> i32 {
             n += 1;
         }
     }
+    #[cfg(target_os="linux")]
+    if n==0 && let Some((e,_))=s.native_seat {
+        if !out.is_null(){unsafe {out.write_unaligned(native_right::handle(e));}}
+        return 1;
+    }
     n as i32
 }
 
@@ -1700,6 +1753,26 @@ impl Input {
 
     fn read_analog_current(&mut self, handle: u64, action: u64, now: Instant) -> Option<(i32, f32, f32)> {
         let name = named(&self.actions, action)?.clone();
+        #[cfg(target_os="linux")]
+        if let Some((epoch,dev))=self.native_seat.filter(|(e,_)|native_right::handle(*e)==handle) {
+            let doc=self.action_document.as_ref()?;
+            if self.stopped || !self.pads.iter().all(Option::is_none)
+                || self.analog_document_digest.as_deref()!=Some(doc.sha256.as_str()){return None;}
+            let b=self.bindings.as_ref()?;
+            let (set,layers)=match self.action_state(handle){
+                Some((v,ls))=>{
+                    let base=if *v==IMPLICIT_SET{b.first.as_deref()?}else{named(&self.sets,*v)?.as_str()};
+                    (base,ls.iter().map(|v|named(&self.sets,*v).cloned()).collect::<Option<Vec<_>>>()?)
+                }
+                None=>(b.first.as_deref()?,Vec::new())
+            };
+            if !b.presets.contains_key(set) || b.layers.iter().any(|l|l==set)
+                || layers.iter().any(|l|!b.layers.contains(l) || !b.presets.contains_key(l)){return None;}
+            let active=b.active(set,&layers);
+            let matches=active.iter().filter(|(_,g)|g.analog.contains(&name))
+                .map(|(src,g)|(*src,g.mode.as_str(),g.analog.iter().filter(|n|*n==&name).count()));
+            return native_right::read_action(matches,||native_right::query(doc,(epoch,dev)));
+        }
         let current = context_current(self, handle).and_then(|(pad, calibrated, cal, set, layers)| {
             // Resolve the effective user-selected groups only once for both
             // the returned axes and their optional reader witness.
@@ -1922,17 +1995,28 @@ extern "C" fn input_type(_t: This, handle: u64) -> i32 {
     }
     let mut s = st();
     poll(&mut s);
+    #[cfg(target_os="linux")]
+    if s.native_seat.is_some_and(|(e,_)|native_right::handle(e)==handle){return 4;} // a real generic, axis-only controller
     slot_for(&s.pads, handle).and_then(|i| s.pads[i]).map_or(0, |p| reported_type(p.family, active_bindings(&s).and_then(|b| b.target_hint)))
 }
 
 extern "C" fn for_index(_t: This, i: i32) -> u64 {
     let mut s = st();
     poll(&mut s);
+    #[cfg(target_os="linux")]
+    if i==0 && let Some((e,_))=s.native_seat{return native_right::handle(e);}
     s.pads.get(i as usize).copied().flatten().map_or(0, |p| pad_handle(i as usize, p))
 }
 
 extern "C" fn index_of(_t: This, handle: u64) -> i32 {
-    current_slot(handle).map_or(-1, |i| i as i32)
+    #[cfg(target_os="linux")]
+    {
+        let mut s=st();poll(&mut s);
+        if s.native_seat.is_some_and(|(e,_)|native_right::handle(e)==handle){return 0;}
+        slot_for(&s.pads,handle).map_or(-1,|i|i as i32)
+    }
+    #[cfg(not(target_os="linux"))]
+    {current_slot(handle).map_or(-1, |i| i as i32)}
 }
 
 #[cfg(test)]

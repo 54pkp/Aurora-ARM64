@@ -93,7 +93,31 @@ pub(crate) fn paint_passive_library_projection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bigpicture::steam_ui::library::{cover_was_painted, paint_focus_last};
     use egui::{Pos2, Shape, TextureId, vec2};
+
+    #[test]
+    fn w52_grid_partitions_only_the_final_focus_and_keeps_resting_order() {
+        let mut cells: Vec<_> = (1000..1036).collect();
+        let original = cells.clone();
+        let mut checks = 0;
+        paint_focus_last(&mut cells, |&n| { checks += 1; n == 1013 });
+        assert_eq!(checks, 14);
+        assert_eq!(cells.pop(), Some(1013));
+        assert!(cells.into_iter().eq(original.iter().copied().filter(|&n| n != 1013)));
+        let mut cells = original.clone();
+        paint_focus_last(&mut cells, |&n| n == 2048);
+        assert_eq!(cells, original);
+    }
+
+    #[test]
+    fn w52_grid_cover_receipt_uses_actual_body_not_the_registered_caption() {
+        let body = Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(100.0, 100.0));
+        let cover = Rect::from_min_max(egui::pos2(10.0, 0.0), egui::pos2(30.0, 10.0));
+        assert!(!cover_was_painted(cover, body));
+        assert!(cover_was_painted(cover.translate(vec2(0.0, 0.1)), body));
+        assert!(!cover_was_painted(cover.translate(vec2(f32::NAN, 0.0)), body));
+    }
 
     #[test]
     fn mixed_projection_clips_an_unrepacked_sparse_tail_at_150_percent_and_auto() {

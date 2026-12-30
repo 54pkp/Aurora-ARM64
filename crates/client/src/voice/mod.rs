@@ -1713,6 +1713,72 @@ impl StatusOutbox {
     }
 }
 
+// Only the existing media-start actions are deferred. Their original
+// authority and identity still belong to the reducer; no new call/accept
+// or microphone grant is synthesized by a timer.
+struct PendingMonitorRing {
+    session: VoiceSessionScope,
+    outgoing: Option<VoiceCallScope>,
+    incoming: Vec<VoiceInviteTicket>,
+    expires: tokio::time::Instant,
+}
+impl PendingMonitorRing {
+    fn current(&self, machine: &Machine, now: tokio::time::Instant) -> bool {
+        now < self.expires && self.owns(machine)
+    }
+    fn owns(&self,machine:&Machine)->bool {
+        machine.session_scope() == Some(self.session) &&
+            (self.outgoing.is_some_and(|call| machine.call_scope() == Some(call) &&
+                machine.state().call.is_some_and(|state| state.phase == CallPhase::Ringing))
+            || (machine.state().call.is_none_or(|state| state.phase != CallPhase::InCall)
+                && self.incoming.iter().any(|ticket| machine.matches_invite(*ticket))))
+    }
+
+    // A deferred cue never captures the old output. Some(None) is a real
+    // current Follow Default choice, distinct from waiting/retired.
+    fn output_if_released(&self,machine:&Machine,now:tokio::time::Instant,released:bool)
+        -> Option<Option<String>> {
+        (released && self.current(machine,now)).then(||machine.settings.output.clone())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitorEngineStep { Retired, Waiting, Expired, Start }
+
+struct PendingMonitorEngine {
+    call: VoiceCallScope,
+    answer: String,
+    expires: tokio::time::Instant,
+}
+impl PendingMonitorEngine {
+    fn owns(&self, machine: &Machine) -> bool {
+        machine.session_scope() == Some(self.call.session)
+            && machine.call_scope() == Some(self.call)
+            && machine.state().call.is_some_and(|s|s.phase==CallPhase::Connecting)
+    }
+
+    fn step(&self,machine:&Machine,now:tokio::time::Instant,transport_current:bool,released:bool)
+        -> MonitorEngineStep {
+        if !transport_current || !self.owns(machine) {MonitorEngineStep::Retired}
+        else if now>=self.expires {MonitorEngineStep::Expired}
+        else if !released {MonitorEngineStep::Waiting}
+        else {MonitorEngineStep::Start}
+    }
+}
+
+/// The receiver always uses the *current* reducer settings after retirement,
+/// not settings captured alongside a pending SDP answer.
+fn monitor_engine_config(machine:&Machine)->EngineConfig {
+    EngineConfig {
+        input: machine.settings.input.clone(),
+        output: machine.settings.output.clone(),
+        input_gain: machine.settings.input_volume,
+        output_gain: machine.settings.output_volume,
+        muted: true,
+        deaf: machine.deaf(),
+        push_to_talk: configured_ptt(&machine.settings),
+    }
+}
+
 struct Runner {
     conn: Option<Connection>,
     status: StatusOutbox,
@@ -1745,6 +1811,11 @@ struct Runner {
     engine: Option<(VoiceCallScope, Arc<Engine>)>,
     transport: Option<Transport>,
     ring: Option<Ringer>,
+    monitor_ring: Option<PendingMonitorRing>,
+    // Retain the exact live cue witness so a route edit can retire the old
+    // output before an eligible replacement, without a renewed deadline.
+    ring_witness: Option<(PendingMonitorRing,Option<String>)>,
+    monitor_engine: Option<PendingMonitorEngine>,
     pending: BTreeMap<SteamId, VoiceInviteTicket>,
     retired: RetiredChats,
     voice_chat: Option<u64>,
@@ -1784,6 +1855,9 @@ impl Runner {
             engine: None,
             transport: None,
             ring: None,
+            monitor_ring: None,
+            ring_witness:None,
+            monitor_engine: None,
             pending: BTreeMap::new(),
             retired: RetiredChats::default(),
             voice_chat: None,
@@ -2288,16 +2362,7 @@ impl Runner {
         }
         let remote = RemoteKey::from_description(&answer).ok_or("Unidentified Steam voice endpoint")?;
         link.apply_answer(&answer)?;
-        let config = EngineConfig {
-            input: machine.settings.input.clone(),
-            output: machine.settings.output.clone(),
-            input_gain: machine.settings.input_volume,
-            output_gain: machine.settings.output_volume,
-            // Starting a receiver is never microphone authorization.
-            muted: true,
-            deaf: machine.deaf(),
-            push_to_talk: configured_ptt(&machine.settings),
-        };
+        let config=monitor_engine_config(machine);
         let tx = self.tx.clone();
         let callback = tx.clone();
         let setup = self.engine_setup.checked_add(1).ok_or("Voice setup identity exhausted")?;
@@ -2606,6 +2671,7 @@ impl Runner {
     }
 
     fn stop_engine(&mut self) {
+        self.monitor_engine=None;
         self.status = StatusOutbox::default();
         if let Some(mut link) = self.link.take() {
             link.close();
@@ -2709,16 +2775,20 @@ impl Runner {
                     });
                 }
                 Action::StartEngine { answer } => {
-                    if let Some(call) = call.filter(|c| self.is_current(machine, c.session))
-                        && let Err(reason) = self.start_engine(&answer, call, machine)
-                    {
-                        let _ = self.tx.send(Msg::ForCall(
-                            call,
-                            Input::Engine(voice::EngineEvent::Failed(reason)),
-                        ));
+                    if let Some(call) = call.filter(|c| self.is_current(machine, c.session)) {
+                        // Keep the original reducer answer while waiting;
+                        // repeated replies must not replace or extend it.
+                        if self.monitor_engine.as_ref().is_some_and(|p| p.call == call) { continue; }
+                        self.monitor_engine=None;
+                        self.advance_monitor_engine(PendingMonitorEngine {
+                            call, answer, expires:tokio::time::Instant::now()+SETUP_TIMEOUT,
+                        },machine);
                     }
                 }
-                Action::StopEngine => self.stop_engine(),
+                Action::StopEngine => {
+                    self.monitor_engine = None;
+                    self.stop_engine();
+                }
                 Action::JoinRoom { group, room } => {
                     if let Some(call) = call.filter(|c| c.target == (CallTarget::Room { group, room })
                         && self.is_current(machine, c.session))
@@ -2827,8 +2897,17 @@ impl Runner {
                 Action::InputDevice(id) => self.engine(|engine| engine.set_input_device(id)),
                 Action::OutputDevice(id) => self.engine(|engine| engine.set_output_device(id)),
                 Action::Ring(on) => {
-                    self.ring = (on && session.is_some_and(|s| self.is_current(machine, s)))
-                        .then(|| Ringer::start(machine.settings.output.clone()));
+                    self.monitor_ring = None;
+                    self.ring = None;
+                    self.ring_witness=None;
+                    if let Some(session) = session.filter(|s| on && self.is_current(machine, *s)) {
+                        self.advance_monitor_ring(PendingMonitorRing {
+                            session, outgoing: call.filter(|_| machine.state().call
+                                .is_some_and(|state| state.phase == CallPhase::Ringing)),
+                            incoming:machine.state().incoming_tickets,
+                            expires:tokio::time::Instant::now()+RING_TIMEOUT,
+                        },machine);
+                    }
                 }
                 Action::RingTimer => {
                     let Some(call) = call else { continue };
@@ -3075,7 +3154,71 @@ impl Runner {
         changed||hotplug&&labels_changed
     }
 
+    fn start_engine_after_monitor(&mut self, answer: &str, call: VoiceCallScope, machine: &Machine) {
+        if let Err(reason) = self.start_engine(answer, call, machine) {
+            let _ = self.tx.send(Msg::ForCall(
+                call, Input::Engine(voice::EngineEvent::Failed(reason)),
+            ));
+        }
+    }
+
+    fn monitor_handoff_due(&self) -> Option<tokio::time::Instant> {
+        (self.monitor_ring.is_some() || self.monitor_engine.is_some())
+            .then(|| tokio::time::Instant::now() + Duration::from_millis(40))
+    }
+
+    fn advance_monitor_ring(&mut self,pending:PendingMonitorRing,machine:&Machine) {
+        let now=tokio::time::Instant::now();
+        if !self.is_current(machine,pending.session)||!pending.current(machine,now){return;}
+        let released=local_monitor::handoff_ready(pending.session);
+        let now=tokio::time::Instant::now();
+        if !pending.current(machine,now){return;}
+        if let Some(output)=pending.output_if_released(machine,now,released) {
+            self.ring=Some(Ringer::start(output.clone()));
+            self.ring_witness=Some((pending,output));
+        } else {self.monitor_ring=Some(pending);}
+    }
+
+    fn advance_monitor_engine(&mut self,pending:PendingMonitorEngine,machine:&Machine) {
+        let now=tokio::time::Instant::now();
+        let transport_current=self.is_current(machine,pending.call.session)
+            && self.engine.is_none() && self.link.is_some()
+            && self.transport.as_ref().is_some_and(|t|t.scope==pending.call);
+        // Do not even query/retire the local monitor for a stale answer.
+        let first=pending.step(machine,now,transport_current,false);
+        let next=if first==MonitorEngineStep::Waiting {
+            let released=local_monitor::handoff_ready(pending.call.session);
+            pending.step(machine,tokio::time::Instant::now(),transport_current,released)
+        }else{first};
+        match next {
+            MonitorEngineStep::Retired=>{},
+            MonitorEngineStep::Expired=>{
+                let _=self.tx.send(Msg::ForCall(pending.call,
+                    Input::Engine(voice::EngineEvent::Failed("Local microphone test did not release in time".into()))));
+            }
+            MonitorEngineStep::Waiting=>self.monitor_engine=Some(pending),
+            MonitorEngineStep::Start=>self.start_engine_after_monitor(&pending.answer,pending.call,machine),
+        }
+    }
+
+    fn drive_monitor_handoff(&mut self,machine:&Machine) {
+        // Existing active cue: immediately seal the old route on an output
+        // edit, and only re-admit the original still-current unexpired cue.
+        // No new user operation, no new deadline, no fallback endpoint.
+        if self.ring_witness.as_ref().is_some_and(|(pending,_)|
+            !self.is_current(machine,pending.session)||!pending.owns(machine)) {
+            self.ring=None;
+            self.ring_witness=None;
+        } else if self.ring_witness.as_ref().is_some_and(|(_,output)|output!=&machine.settings.output) {
+            self.ring=None;
+            self.monitor_ring=self.ring_witness.take().map(|(pending,_)|pending);
+        }
+        if let Some(pending)=self.monitor_ring.take(){self.advance_monitor_ring(pending,machine);}
+        if let Some(pending)=self.monitor_engine.take(){self.advance_monitor_engine(pending,machine);}
+    }
+
     fn publish(&mut self, machine: &mut Machine) {
+        self.drive_monitor_handoff(machine);
         self.prune_status(machine);
         let scope = machine.call_scope();
         // Activation may precede Joined/Reported. Recheck on that transition,
@@ -3145,7 +3288,8 @@ impl Runner {
             let idle = self.is_current(machine, session)
                 && self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, session))
                 && scope.is_none() && self.engine.is_none() && self.transport.is_none()
-                && self.ring.is_none() && self.pending.is_empty()
+                && self.ring.is_none() && self.monitor_ring.is_none()
+                && self.monitor_engine.is_none() && self.pending.is_empty()
                 && self.edits.devices.is_empty();
             local_monitor::publish_actor(session, &machine.settings,
                 self.edits.inventory.as_ref(), idle, self.edits.inventory_query);
@@ -3942,6 +4086,9 @@ impl Runner {
         self.actions(actions, machine);
         self.stop_engine();
         self.ring = None;
+        self.monitor_ring = None;
+        self.ring_witness=None;
+        self.monitor_engine = None;
         self.pending.clear();
         self.retired = RetiredChats::default();
         self.room_wire = RoomWire::default();
@@ -3990,7 +4137,8 @@ async fn run(
     let mut machine = Machine::new(0, VoiceSettings::default());
     let mut runner = Runner::new(tx, sink, epoch, capture);
     loop {
-        let due = runner.status.due().into_iter().chain(runner.duplex.due()).min();
+        let due = runner.status.due().into_iter().chain(runner.duplex.due())
+            .chain(runner.monitor_handoff_due()).min();
         // One actor-owned deadline, not one spawned timer per status
         // toggle. Give already queued state/revocation messages priority.
         let msg = tokio::select! {
@@ -5253,6 +5401,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn w52_local_monitor_deferred_ring_expires_and_never_replays_retired_invite() {
+        use super::*;
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let mut machine = Machine::new(1, VoiceSettings::default());
+        machine.bind_session(session);
+        let now = tokio::time::Instant::now();
+        machine.handle_session(session, Input::Notice(Notice::CallRequested { voice_chat: 46, from: 10 }));
+        let original = machine.invitation(10).unwrap();
+        let pending = PendingMonitorRing { session, outgoing: None,
+            incoming: vec![original], expires: now + RING_TIMEOUT };
+        assert!(pending.current(&machine, now));
+        assert!(!pending.current(&machine, now + RING_TIMEOUT));
+        // Same peer on a new invitation never inherits the deferred ringtone.
+        machine.handle_session(session, Input::Notice(Notice::Ended { voice_chat: 46 }));
+        machine.handle_session(session, Input::Notice(Notice::CallRequested { voice_chat: 47, from: 10 }));
+        assert!(machine.invitation(10).is_some());
+        assert!(!pending.current(&machine, now));
+        assert!(!machine.microphone_authorized());
+        let fresh = machine.invitation(10).unwrap();
+        machine.handle_session(session, Input::Op(VoiceOp::Accept(fresh)));
+        let call = machine.call_scope().unwrap();
+        let engine = PendingMonitorEngine {call,answer:"synthetic only".into(),expires:now+SETUP_TIMEOUT};
+        assert!(engine.owns(&machine));
+        machine.handle_session(session, Input::Op(VoiceOp::Leave));
+        assert!(!engine.owns(&machine));
+        assert!(!machine.microphone_authorized());
+        machine.bind_session(VoiceSessionScope { account: 1, epoch: 3 });
+        assert!(!pending.current(&machine, now));
+    }
+
+    #[test]
+    fn w52_monitor_handoff_ring_engine_require_release_and_use_current_output_without_retargeting() {
+        use super::*;
+        let session=VoiceSessionScope{account:1,epoch:2};
+        let mut machine=Machine::new(1,VoiceSettings::default());
+        machine.bind_session(session);
+        let now=tokio::time::Instant::now();
+        machine.handle_session(session,Input::Notice(Notice::CallRequested{voice_chat:46,from:10}));
+        let ticket=machine.invitation(10).unwrap();
+        let ring=PendingMonitorRing{session,outgoing:None,incoming:vec![ticket],expires:now+RING_TIMEOUT};
+        machine.settings.output=Some("fixture-old-output".into());
+        assert_eq!(ring.output_if_released(&machine,now,false),None);
+        machine.settings.output=Some("fixture-new-output".into());
+        assert_eq!(ring.output_if_released(&machine,now,false),None);
+        assert_eq!(ring.output_if_released(&machine,now,true),Some(Some("fixture-new-output".into())));
+        machine.settings.output=None;
+        assert_eq!(ring.output_if_released(&machine,now,true),Some(None));
+        assert_eq!(ring.output_if_released(&machine,now+RING_TIMEOUT,true),None);
+        machine.handle_session(session,Input::Op(VoiceOp::Accept(ticket)));
+        let call=machine.call_scope().unwrap();
+        let pending=PendingMonitorEngine{call,answer:"fixture-only".into(),expires:now+SETUP_TIMEOUT};
+        assert_eq!(pending.step(&machine,now,true,false),MonitorEngineStep::Waiting);
+        assert_eq!(pending.step(&machine,now,false,true),MonitorEngineStep::Retired);
+        machine.settings.output=Some("fixture-current-engine-output".into());
+        assert_eq!(pending.step(&machine,now,true,true),MonitorEngineStep::Start);
+        let config=monitor_engine_config(&machine);
+        assert_eq!(config.output.as_deref(),Some("fixture-current-engine-output"));
+        assert!(config.muted);
+        assert!(!machine.microphone_authorized());
+        assert_eq!(pending.step(&machine,now+SETUP_TIMEOUT,true,true),MonitorEngineStep::Expired);
+        machine.handle_session(session,Input::Op(VoiceOp::Leave));
+        machine.handle_session(session,Input::Notice(Notice::CallRequested{voice_chat:47,from:10}));
+        assert_eq!(ring.output_if_released(&machine,now,true),None);
+        assert_eq!(pending.step(&machine,now,true,true),MonitorEngineStep::Retired);
+        let fresh=machine.invitation(10).unwrap();
+        machine.handle_session(session,Input::Op(VoiceOp::Accept(fresh)));
+        let new_call=machine.call_scope().unwrap();
+        assert_ne!(new_call,call);
+        assert!(!Runner::engine_origin_matches(Some(new_call),Some((new_call,2)),call,1));
+        assert!(!Runner::engine_origin_matches(Some(new_call),Some((new_call,2)),new_call,1));
+        assert!(Runner::engine_origin_matches(Some(new_call),Some((new_call,2)),new_call,2));
+        assert_eq!(pending.step(&machine,now,true,true),MonitorEngineStep::Retired);
+        assert!(!machine.microphone_authorized());
+    }
     #[test]
     fn w37_remote_end_during_incoming_answer_does_not_send_peer_wide_end() {
         let (peer, chat) = (10, 46);

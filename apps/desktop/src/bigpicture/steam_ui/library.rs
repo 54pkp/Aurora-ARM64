@@ -2017,6 +2017,28 @@ fn painted_options_card(model: &LibraryModel, focus: &Focus, clip: Rect) -> Opti
     rect.intersect(clip).is_positive().then(|| options_card(model, focus.current)).flatten()
 }
 
+/// Move only the final focus owner; keep the old relative order of all
+/// other painted rows. Registration order remains unchanged.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn paint_focus_last<T>(cells: &mut [T], is_focused: impl FnMut(&T) -> bool) {
+    if let Some(index) = cells.iter().position(is_focused) {
+        cells[index..].rotate_left(1);
+    }
+}
+
+/// An input-only registration (including a visible caption) cannot prove the
+/// actual cover was submitted inside the gallery painter's body clip.
+pub(super) fn cover_was_painted(cover: Rect, body: Rect) -> bool {
+    cover.is_finite() && body.is_finite() && cover.intersect(body).is_positive()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CurrentGridMenuCard {
+    pass: u64,
+    card: Gap6PaintedCard,
+    complete: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Gap6PaintedCard {
     frame: u64,
@@ -2424,7 +2446,7 @@ pub(crate) fn draw(
     // egui can lay out the same frame more than once. Never reuse the result of
     // an earlier pass when this pass does not draw a card at all.
     ui.data_mut(|d| {
-        d.remove::<Gap6PaintedCard>(paint_key);
+        d.remove::<CurrentGridMenuCard>(paint_key);
         d.remove::<Gap6LibraryFooter>(footer_key);
     });
     // Card order, GridAnchor and footer actions all consume the same immutable
@@ -2732,21 +2754,25 @@ pub(crate) fn draw(
         super::super::shortcuts::open_create_program(bp, ui, f);
         return (height, None);
     }
+    let frame = ui.ctx().cumulative_frame_nr();
+    let menu_card = ui.data(|d| d.get_temp::<CurrentGridMenuCard>(paint_key))
+        .filter(|proof| proof.pass == ui.ctx().cumulative_pass_nr() && !ui.ctx().will_discard())
+        .and_then(|proof| proof.card.current(frame, model, bp.focus.current).map(|_| proof));
     let footer = Gap6LibraryFooter::from_library(
-        ui.ctx().cumulative_frame_nr(), model, bp.focus.current,
-        ui.data(|d| d.get_temp::<Gap6PaintedCard>(paint_key)),
+        frame, model, bp.focus.current, menu_card.filter(|proof| proof.complete).map(|proof| proof.card),
         steam_layout && keyboard_ready && action.is_none(),
     );
     publish_gap6_library_footer(ui, bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints), footer);
-    // Physical Start and special Library views keep their existing handling.
-    // Ordinary keyboard F9 shares the exact projection used by the label
-    // and touch. Never reinterpret an edge after this paint changes focus.
+    // Ordinary keyboard F9 shares the label/touch projection. Physical Start
+    // can target a partially shown cover, as before, but never a virtual row
+    // or a different focus owner acquired during this paint.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mixed_options = is_typed_collection(model).then(|| {
         // Both the physical/key action and a secondary click consume the one
         // proof made by the actual mixed painter. Never use a registered but
         // clipped, moved or virtual row as an options opener.
-        let requested = !moving_before_grid && !bp.focus.moved && (page_options || keyboard_options);
+        let requested = !moving_before_grid && !bp.focus.moved && before_grid == bp.focus.current
+            && (page_options || keyboard_options);
         mixed_collection::painted_options_card(bp, ui, model, requested)
             .map(LibraryAction::GameOptions)
             .or_else(|| (page_options && !bp.focus.moved).then_some(LibraryAction::LibraryOptions))
@@ -2756,8 +2782,12 @@ pub(crate) fn draw(
     let options = if let Some(options) = mixed_options {
         options
     } else if page_options && !bp.focus.moved {
-        painted_options_card(model, &bp.focus, ui.clip_rect()).map(LibraryAction::GameOptions)
-            .or(Some(LibraryAction::LibraryOptions))
+        let game = if ordinary_game_gallery(model.active_tab) {
+            menu_card.filter(|_| !moving_before_grid && before_grid == bp.focus.current).map(|proof| proof.card.app)
+        } else {
+            painted_options_card(model, &bp.focus, ui.clip_rect())
+        };
+        game.map(LibraryAction::GameOptions).or(Some(LibraryAction::LibraryOptions))
     } else if keyboard_options && ordinary_game_gallery(model.active_tab) {
         gap6_keyboard_game_options(footer,
             !moving_before_grid && !bp.focus.moved && !ui.ctx().will_discard(),
@@ -4434,37 +4464,67 @@ fn library_focus_art_slot(ui: &Ui, in_game: bool) -> Id {
 fn library_warm_indices(plan: &LibraryGridPlan, top: f32, clip: Rect, height: f32,
     strip: f32, stride: f32, shift: f32, focus: Option<usize>) -> Vec<usize>
 {
-    let range = |at| plan.registration_ranges(at,clip,height,strip,stride,None,None)[0].clone();
-    let mut result = Vec::new();
-    let mut add = |index| {
-        if result.len() < LIBRARY_WARM_CANDIDATES && !result.contains(&index) { result.push(index); }
+    let near = plan.registration_ranges(top,clip,height,strip,stride,None,None)[0].clone();
+    // The real clamped destination wins over the near rows on an RT/LT jump.
+    let incoming = if shift.is_finite() && shift.abs() >= 0.5 {
+        let target = top + shift;
+        let start = plan.rows.partition_point(|&(_,y)| target+y+height+strip<=clip.top());
+        let end = plan.rows.partition_point(|&(_,y)| target+y<clip.bottom());
+        plan.row_range(start.min(end), end)
+    } else { 0..0 };
+    prioritized_cover_rows(focus, incoming, near, shift > 0.0)
+}
+
+// Exactly the original priority (focus, real destination, near rows), with
+// constant-time dedup between the two contiguous row ranges. No full-grid walk.
+fn prioritized_cover_rows(focus: Option<usize>, incoming: std::ops::Range<usize>,
+    near: std::ops::Range<usize>, backwards: bool) -> Vec<usize>
+{
+    fn ordered(range: std::ops::Range<usize>, backwards: bool) -> impl Iterator<Item=usize> {
+        let (start, end) = (range.start, range.end);
+        (0..range.len().min(LIBRARY_WARM_CANDIDATES))
+            .map(move |n| if backwards { end - 1 - n } else { start + n })
+    }
+    // Only the prefix selected from incoming participates in dedup.
+    let from_incoming = if backwards {
+        incoming.end.saturating_sub(LIBRARY_WARM_CANDIDATES).max(incoming.start)..incoming.end
+    } else {
+        incoming.start..incoming.start.saturating_add(LIBRARY_WARM_CANDIDATES).min(incoming.end)
     };
-    if let Some(focus)=focus { add(focus); }
-    // Use the real clamped scroller destination when available; it wins over
-    // neighbours in the direction of travel even on a large RT/LT jump.
-    if shift.is_finite() && shift.abs() >= 0.5 {
-        let target=top+shift;
-        let start=plan.rows.partition_point(|&(_,y)| target+y+height+strip<=clip.top());
-        let end=plan.rows.partition_point(|&(_,y)| target+y<clip.bottom());
-        let incoming=plan.row_range(start.min(end),end);
-        if shift>0.0 {
-            for i in incoming.rev().take(LIBRARY_WARM_CANDIDATES) { add(i); }
-        } else {
-            for i in incoming.take(LIBRARY_WARM_CANDIDATES) { add(i); }
+    focus.into_iter()
+        .chain(ordered(incoming, backwards).filter(|&i| Some(i) != focus))
+        .chain(ordered(near, backwards).filter(|i| Some(*i) != focus && !from_incoming.contains(i)))
+        .take(LIBRARY_WARM_CANDIDATES).collect()
+}
+
+#[test]
+fn w52_grid_warm_priority_matches_old_sequence_with_thousand_game_ranges() {
+    let old = |focus, incoming: std::ops::Range<usize>, near: std::ops::Range<usize>, backwards| {
+        let mut output: Vec<usize> = Option::<usize>::into_iter(focus).collect();
+        for range in [incoming, near] {
+            let picks: Vec<_> = if backwards { range.rev().take(64).collect() }
+                else { range.take(64).collect() };
+            for i in picks {
+                if output.len() < 64 && !output.contains(&i) { output.push(i); }
+            }
+        }
+        output
+    };
+    for backwards in [false, true] {
+        for incoming in [0..0, 1000..1008, 1000..1080, 9000..12000] {
+            for near in [0..0, 998..1020, 980..1110, 11950..11999] {
+                for focus in [None, Some(998), Some(1001), Some(11999)] {
+                    assert_eq!(prioritized_cover_rows(focus, incoming.clone(), near.clone(), backwards),
+                        old(focus, incoming.clone(), near.clone(), backwards));
+                }
+            }
         }
     }
-    let near=range(top);
-    if shift>0.0 {
-        for i in near.rev().take(LIBRARY_WARM_CANDIDATES) { add(i); }
-    } else {
-        for i in near.take(LIBRARY_WARM_CANDIDATES) { add(i); }
-    }
-    result
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prewarm_library_covers(ui: &Ui, in_game: bool, art_scope: Option<Id>, art: Option<gap15::PortraitArt<'_>>,
-    model: &LibraryModel, indices: impl IntoIterator<Item=usize>, card: impl Fn(usize)->Rect, clip: Rect,
+fn prewarm_library_covers<'a>(ui: &Ui, in_game: bool, art_scope: Option<Id>, art: Option<gap15::PortraitArt<'_>>,
+    cards: impl IntoIterator<Item=(&'a LibraryCapsuleItem, Rect)>, clip: Rect,
     painted: &std::collections::HashSet<AppId>, now: f64)
 {
     let slot=library_cover_warm_key(ui,in_game);
@@ -4479,12 +4539,10 @@ fn prewarm_library_covers(ui: &Ui, in_game: bool, art_scope: Option<Id>, art: Op
         warm.bind(scope,frame,now);
         warm.remaining
     });
-    for index in indices {
+    for (item, rect) in cards {
         if remaining==0 {break;}
-        let Some(item)=model.games.get(index) else {continue;};
         if item.app_id==0 || item.soundtrack || model::art::is_shortcut_app_id(item.app_id)
             || painted.contains(&item.app_id) {continue;}
-        let rect=card(index);
         if !rect.is_finite() || !rect.is_positive() || rect.intersect(clip).is_positive() {continue;}
         let key=library_warm_bucket(item.app_id,rect.size()*ppp);
         let admitted=ui.data_mut(|d|d.get_temp_mut_or_default::<LibraryCoverWarm>(slot).reserve(key,now));
@@ -4756,10 +4814,11 @@ fn draw_capsule_grid(
     // pointer takeover or a trigger page jump. Paint each card once, with the
     // final owner last. Keep the ordinary zoom fade on cards that lost focus.
     let paint_focus = bp.focus.current;
+    let paint_focus_index = paint_focus.and_then(|id| plan.index_of(id));
     if interactive {
         // Pointer registration and an RT/LT jump may pick a different item
         // this very frame. Store what was actually focused, not its predecessor.
-        let index = paint_focus.and_then(|id| plan.index_of(id));
+        let index = paint_focus_index;
         let anchor = index.and_then(|index| super::super::screens::library_search::GridAnchor::at(
             index, ids.len(), |i| ids[i]));
         ui.ctx().data_mut(|data| data.insert_temp(observation_key, LibraryGridFocusObservation {
@@ -4773,17 +4832,13 @@ fn draw_capsule_grid(
             opened_detail: action.is_some() && !input.x && !input.y && !input.lb && !input.rb,
         }));
     }
-    if ordinary_game_gallery(model.active_tab) && let Some(focus) = paint_focus
-        && let Some(index) = plan.index_of(focus)
-        && let Some(item) = model.games.get(index)
-        && let Some(&rect) = activation.paint.current.complete.get(&focus.with(item.app_id))
-    {
-        // Only the live body clip, not the outer Library UI clip, knows about
-        // the sticky tab strip and actual scrolling card registration.
-        let key = gap6_library_paint_key(ui);
-        let frame = ui.ctx().cumulative_frame_nr();
-        ui.data_mut(|d| d.insert_temp(key, Gap6PaintedCard { frame, focus, app: item.app_id, index, rect }));
-    }
+    let menu_registration = (activation.active && ordinary_game_gallery(model.active_tab))
+        .then(|| paint_focus.zip(paint_focus_index)).flatten()
+        .and_then(|(focus, index)| {
+            let item = model.games.get(index)?;
+            let complete = activation.paint.current.complete.get(&focus.with(item.app_id)).copied();
+            Some((focus, index, complete))
+        });
     activation.finish(ui);
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     for (idx, _, hit) in &mut visible_cells {
@@ -4835,7 +4890,7 @@ fn draw_capsule_grid(
     // Draw the focused portrait's material behind all cards. At most one
     // private cache job is outstanding; missing/unsafe assets keep old paint.
     let mut focused_portrait = None;
-    let material = measured.zip(paint_focus.and_then(|id|plan.index_of(id))).and_then(|(unit,index)| {
+    let material = measured.zip(paint_focus_index).and_then(|(unit,index)| {
         let entry = visible_cells.iter().find(|(i, _, hit)| *i == index && hit.focused)?;
         let resting = entry.1;
         if !resting.intersect(paint_clip).is_positive() { return None; }
@@ -4958,6 +5013,20 @@ fn draw_capsule_grid(
             )
         };
         if spread == 0.0 {
+            if let Some((focus, index, complete)) = menu_registration
+                && index == item_idx && !ui.ctx().will_discard()
+                && cover_was_painted(shown, paint_clip)
+            {
+                let key = gap6_library_paint_key(ui);
+                let card = Gap6PaintedCard {
+                    frame: ui.ctx().cumulative_frame_nr(), focus, app: item.app_id, index,
+                    rect: complete.unwrap_or_else(|| tile(index)),
+                };
+                let pass = ui.ctx().cumulative_pass_nr();
+                ui.data_mut(|d| d.insert_temp(key, CurrentGridMenuCard {
+                    pass, card, complete: complete.is_some(),
+                }));
+            }
             let painted = egui::emath::GuiRounding::round_to_pixels(shown, ui.pixels_per_point());
             if let Some(unit) = measured {
                 let badges = live_card_badges(input.family_state, item);
@@ -5016,10 +5085,11 @@ fn draw_capsule_grid(
     if let Some(owner)=art_scope.filter(|_|action.is_none() && !model.search_open && paint_clip.is_positive()) {
         let shift = {let sc=bp.scroller("page");sc.pos-sc.target};
         let pending=library_warm_indices(&plan,top,paint_clip,card_size.y,date_h,row_h,shift,
-            paint_focus.and_then(|id|plan.index_of(id)));
+            paint_focus_index);
         let painted:std::collections::HashSet<_>=visible_cells.iter().map(|(i,_,_)|model.games[*i].app_id).collect();
-        prewarm_library_covers(ui,bp.in_game(),Some(owner),
-            input.game_art,model,pending,&card,paint_clip,&painted,input.now);
+        prewarm_library_covers(ui,bp.in_game(),Some(owner),input.game_art,
+            pending.into_iter().filter_map(|i| model.games.get(i).map(|item| (item, card(i)))),
+            paint_clip,&painted,input.now);
     } else {
         let key=library_cover_warm_key(ui,bp.in_game());
         ui.data_mut(|d|d.remove::<LibraryCoverWarm>(key));

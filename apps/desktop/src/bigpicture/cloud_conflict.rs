@@ -820,6 +820,7 @@ pub(crate) struct ReviewSession {
     opened_frame: u64,
     last_presented_frame: Option<u64>,
     last_input_scope: Option<(u64, SteamId, u64)>,
+    last_layout_scope: Option<Id>,
     presentation_visit: u64,
     reading: ReviewReading,
     confirm_latched: bool,
@@ -859,6 +860,7 @@ impl ReviewSession {
             opened_frame: frame,
             last_presented_frame: None,
             last_input_scope: None,
+            last_layout_scope: None,
             presentation_visit: REVIEW_VISITS.fetch_add(1, Ordering::Relaxed),
             reading: ReviewReading::default(),
             confirm_latched: false,
@@ -1058,6 +1060,24 @@ impl ReviewSession {
             }))
             .with((card.left().to_bits(), card.top().to_bits(), card.width().to_bits(),
                 card.height().to_bits(), scale.to_bits()))
+            // Pixels-per-point/text scale can change while logical card
+            // bounds stay identical. Retire the entrance/press proof too,
+            // not just the staged source and its pointer revision.
+            .with(self.last_layout_scope)
+    }
+
+    fn observe_layout_scope(&mut self, viewport: Rect, s: f32, text_s: f32, ppp: f32, frame: u64) {
+        let scope = Id::new((viewport.left().to_bits(), viewport.top().to_bits(),
+            viewport.right().to_bits(), viewport.bottom().to_bits(), s.to_bits(),
+            text_s.to_bits(), ppp.to_bits()));
+        if self.last_layout_scope.replace(scope).is_some_and(|old| old != scope) {
+            // A source staged under another size cannot be confirmed by the
+            // first press at the new size. Reading and owned Back still work.
+            self.pending_source = None;
+            self.reset_focus();
+            self.source_revision = self.source_revision.wrapping_add(1);
+            self.last_confirm_frame = Some(frame);
+        }
     }
 
     fn reading_id(&self) -> Id {
@@ -2138,7 +2158,7 @@ struct ReviewGameName {
 }
 
 impl ReviewGameName {
-    fn measure(p: &egui::Painter, name: &str, inner_w: f32, s: f32) -> Self {
+    fn measure(p: &egui::Painter, name: &str, inner_w: f32, s: f32, text_s: f32) -> Self {
         let offset = vec2(44.0 * s, 36.0 * s);
         let name: String = name
             .chars()
@@ -2149,7 +2169,7 @@ impl ReviewGameName {
             &name,
             0.0,
             egui::TextFormat {
-                font_id: w::font_semibold(18.0 * s),
+                font_id: w::font_semibold(18.0 * text_s),
                 color: Color32::PLACEHOLDER,
                 ..Default::default()
             },
@@ -2173,7 +2193,7 @@ impl ReviewGameName {
 /// will be painted. A wrapped translation owns its full row height; the hit
 /// rectangle cannot outlive the shown text or borrow space from another row.
 fn measure_review_footer(
-    ui: &Ui, controls: &[(ReviewControl, &str)], width: f32, s: f32, steam: bool,
+    ui: &Ui, controls: &[(ReviewControl, &str)], width: f32, s: f32, text_s: f32, steam: bool,
 ) -> (Vec<ReviewFooterButton>, f32) {
     let nominal = (if steam { zoo::BUTTON_HEIGHT_CSS * s } else { 54.0 * s }).max(44.0);
     let gap = if steam { zoo::MODAL_BUTTON_ROW_GAP_CSS * s } else { 12.0 * s };
@@ -2187,10 +2207,11 @@ fn measure_review_footer(
         let mut height = nominal;
         let mut galley = None;
         let mut complete = true;
-        if steam {
+        if steam || text_s != s {
             let scale = s.clamp(0.5, 4.0);
+            let font_scale = text_s.clamp(0.5, 4.0);
             let text = format!("{}  {label}", control.icon());
-            let font = w::font(16.0 * scale);
+            let font = w::font(16.0 * font_scale);
             let no_wrap = ui.painter().layout_no_wrap(text.clone(), font.clone(), Color32::PLACEHOLDER);
             bw = legacy_width.max(review_footer_ink(&no_wrap).width()
                 + 2.0 * zoo::BUTTON_PAD_X_CSS * scale).ceil().min(width);
@@ -2200,7 +2221,7 @@ fn measure_review_footer(
             job.halign = egui::Align::Center;
             job.append(&text, 0.0, egui::TextFormat {
                 font_id: font, color: Color32::PLACEHOLDER,
-                line_height: Some(20.0 * scale), ..Default::default()
+                line_height: Some(20.0 * font_scale), ..Default::default()
             });
             let room = (bw - 2.0 * pad_x).max(1.0);
             job.wrap.max_width = (room - 1.0).max(1.0);
@@ -2227,18 +2248,24 @@ fn measure_review_footer(
     (buttons, y + row_height)
 }
 
+fn review_footer_budget(card_height: f32, inner_pad: f32, header_height: f32,
+    warning_height: f32, source_height: f32, s: f32) -> f32 {
+    (card_height - 2.0 * inner_pad - header_height - warning_height
+        - source_height - 48.0 * s).max(0.0)
+}
+
 /// A physically too-short card retains the real Cancel rather than painting
 /// clipped affirmative controls above its reading/warning region.
 fn fit_review_footer(ui: &Ui, controls: &[(ReviewControl, &str)], width: f32, s: f32,
-    steam: bool, height_budget: f32) -> (Vec<ReviewFooterButton>, f32, bool) {
-    let (buttons, height) = measure_review_footer(ui, controls, width, s, steam);
-    if !steam || height <= height_budget {
+    text_s: f32, steam: bool, height_budget: f32, cancel_budget: f32) -> (Vec<ReviewFooterButton>, f32, bool) {
+    let (buttons, height) = measure_review_footer(ui, controls, width, s, text_s, steam);
+    if (!steam && text_s == s) || height <= height_budget {
         return (buttons, height, false);
     }
     let cancel: Vec<_> = controls.iter().copied()
         .filter(|(control, _)| *control == ReviewControl::Action(ConflictAction::Cancel)).collect();
-    let (buttons, height) = measure_review_footer(ui, &cancel, width, s, steam);
-    if height <= height_budget {
+    let (buttons, height) = measure_review_footer(ui, &cancel, width, s, text_s, steam);
+    if height <= cancel_budget {
         (buttons, height, true)
     } else {
         (Vec::new(), 0.0, true) // Existing owned fresh Back still cancels.
@@ -2298,6 +2325,10 @@ pub(crate) fn show(
     let input_visible = window_focused && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99;
     let nav_sounds = bp.nav_sound_policy(f.app);
     let page_visit = bp.page_focus_epoch;
+    // Geometry is the same manual/DPI scale as Frame; accessibility text
+    // is independent, and must reach both measuring and actual paint.
+    let s = f.s.min((screen.width() / 700.0).max(0.1)).min((screen.height() / 620.0).max(0.1));
+    let text_s = s * bp.settings.ensure_accessibility_loaded().ui_text_scale_factor();
 
     let Some(session) = bp.cloud_conflict.session.as_mut() else { return };
     session.observe_presentation(frame, input_visible);
@@ -2305,6 +2336,9 @@ pub(crate) fn show(
         ui.ctx().request_repaint();
     }
     session.retire_stale_source(frame);
+    if input_pass && input_visible {
+        session.observe_layout_scope(screen, s, text_s, ui.ctx().pixels_per_point(), frame);
+    }
     let block=crate::builtin::library::family_cloud_resume_block(&f.app.state,session.origin);
     session.observe_family_block(block,frame);
     let armed = session.armed(frame);
@@ -2343,9 +2377,6 @@ pub(crate) fn show(
         })
         .unwrap_or_else(|| format!("App {app_id}"));
 
-    // Preserve ordinary 1.42x and text scaling; compact windows still keep
-    // both card targets and the separate footer within the modal viewport.
-    let s = f.s.min((screen.width() / 700.0).max(0.1)).min((screen.height() / 620.0).max(0.1));
     let steam_skin = f.is_steam_skin();
     let steam_theme = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
     let t = steam_theme.as_ref().unwrap_or(&f.t);
@@ -2378,12 +2409,9 @@ pub(crate) fn show(
         (control, label)
     }).collect();
     // Compute card layout height cleanly for Deck (1280x800) and desktop monitors.
-    let game_name = ReviewGameName::measure(p, &game_name, inner_w, s);
+    let game_name = ReviewGameName::measure(p, &game_name, inner_w, s, text_s);
     let header_h = game_name.header_h;
     let max_card_h = (screen.height() - 64.0 * s).max(400.0 * s);
-    let footer_budget = (max_card_h - 2.0 * inner_pad - header_h - 40.0 * s).max(0.0);
-    let (footer_buttons, needed_btn_h, footer_cancel_only) =
-        fit_review_footer(ui, &footer_labels, inner_w, s, steam_skin, footer_budget);
 
     let upload_warning = t!("Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud.");
     let warning_text = if summary.can_use_cloud {
@@ -2396,8 +2424,7 @@ pub(crate) fn show(
     } else {
         upload_warning.to_owned()
     };
-    let warning = p.layout(warning_text, w::font(15.5 * s), t.text,
-        (inner_w - 26.0 * s).max(1.0));
+    let warning = review_wrapped(p, &warning_text, w::font(15.5 * text_s), t.text, inner_w - 26.0 * s);
     let warning_h = warning.size().y.max(20.0 * s) + 10.0 * s;
     let gap = if steam_skin { zoo::MODAL_DUAL_COLUMN_GAP_CSS * s } else { 16.0 * s };
     let col_w = ((inner_w - gap) / 2.0).max(1.0);
@@ -2413,15 +2440,21 @@ pub(crate) fn show(
         (t!("Files"), cloud_files), (t!("Modified"), timestamp_label(summary.cloud_latest_time)),
         (t!("Total size"), summary.cloud_size_label()), (t!("Storage"), t!("Steam Cloud").to_string()),
     ];
-    let local_rows = layout_meta_rows(p, t, s, col_w, &local_metadata);
-    let cloud_rows = layout_meta_rows(p, t, s, col_w, &cloud_metadata);
-    let compare_h = meta_card_height(s, &local_rows).max(meta_card_height(s, &cloud_rows));
     let cloud_title = t!("Cloud saves");
     let local_title = t!("Local saves");
+    let local_meta = ReviewMetaCard::measure(p, t, s, text_s, col_w, local_title, &local_metadata);
+    let cloud_meta = ReviewMetaCard::measure(p, t, s, text_s, col_w, cloud_title, &cloud_metadata);
+    let compare_h = local_meta.height.max(cloud_meta.height);
     let compact_titles = [cloud_title, local_title].map(|title|
-        p.layout(title.to_owned(), w::font_bold(17.0 * s), t.text, (col_w - 50.0 * s).max(1.0)));
+        review_wrapped(p, title, w::font_bold(17.0 * text_s), t.text, col_w - 50.0 * s));
     let compact_source_h = compact_titles.iter().map(|title| title.size().y + 16.0 * s)
         .fold((38.0 * s).max(44.0), f32::max);
+    // Start with measured warning and source geometry, not a nominal 40px.
+    // A wrapped footer must leave room for both sources and a scroll viewport.
+    let footer_budget = review_footer_budget(max_card_h, inner_pad, header_h, warning_h, compact_source_h, s);
+    let cancel_budget = (max_card_h - 2.0 * inner_pad - header_h).max(0.0);
+    let (footer_buttons, needed_btn_h, footer_cancel_only) =
+        fit_review_footer(ui, &footer_labels, inner_w, s, text_s, steam_skin, footer_budget, cancel_budget);
     let file_row_h = 34.0 * s;
     let extra_row_h = 24.0 * s;
     let files_block_pad = 12.0 * s;
@@ -2481,8 +2514,7 @@ pub(crate) fn show(
         if note_text.is_empty() { scoped_bypass_reason().to_owned() }
         else { format!("{}\n{}", note_text, scoped_bypass_reason()) }
     } else { note_text.into_owned() };
-    let note_galley = p.layout(note_text.clone(), w::font(15.5 * s), note_color,
-        (inner_w - 26.0 * s).max(1.0));
+    let note_galley = review_wrapped(p, &note_text, w::font(15.5 * text_s), note_color, inner_w - 26.0 * s);
     let backup_note_h = if note_text.is_empty() { 0.0 } else { note_galley.size().y.max(20.0 * s) + 6.0 * s };
     let file_gap = if ideal_files > 0 { 6.0 * s } else { 0.0 };
     let fixed_read_h = compare_h + 14.0 * s + backup_note_h;
@@ -2500,7 +2532,7 @@ pub(crate) fn show(
         session.reset_controls(frame);
     }
     let identity = session.presentation_identity(page_visit, f.app.state.steam_id,
-        f.app.state.launch_epoch, card, s, active).with(header_h.to_bits());
+        f.app.state.launch_epoch, card, s, active).with((header_h.to_bits(), text_s.to_bits()));
     let mut entrance = None;
     let mut ready = !steam_skin && active;
     if steam_skin {
@@ -2532,9 +2564,14 @@ pub(crate) fn show(
     let reading_id = session.reading_id();
     let control_identity = identity.with(body.source_strip.is_some());
     let modal_clip = card.intersect(screen).intersect(ui.clip_rect());
-    let warning_visible = review_fully_visible(warning_rect, inner.intersect(modal_clip));
+    let warning_visible = !warning.elided
+        && review_footer_ink(&warning).width() <= inner.width() - 26.0 * s
+        && review_fully_visible(warning_rect, inner.intersect(modal_clip));
     let reading_visible = body.reading.height() >= 24.0 * s && review_fully_visible(body.reading, modal_clip);
-    let can_show_choice = warning_visible && reading_visible && !footer_cancel_only;
+    let titles_fit = compact_titles.iter().all(|g| !g.elided
+        && review_footer_ink(g).width() <= col_w - 48.0 * s);
+    let can_show_choice = warning_visible && reading_visible && !footer_cancel_only
+        && (body.source_strip.is_none() || titles_fit);
     // A reflow that hides the comparison or the overwrite warning cannot
     // preserve the affirmative highlight for a later, newly visible visit.
     if !can_show_choice && session.pending_source.is_some() {
@@ -2605,11 +2642,10 @@ pub(crate) fn show(
         review_scroller(&mut files_ui, body.reading, reading_id, scroll, page, s, |ui| {
             let width = ui.available_width().max(1.0);
             let columns = ((width - gap) / 2.0).max(1.0);
-            let note = ui.painter().layout(note_text.clone(), w::font(15.5 * s), note_color,
-                (width - 26.0 * s).max(1.0));
-            let cloud = layout_meta_rows(ui.painter(), t, s, columns, &cloud_metadata);
-            let local = layout_meta_rows(ui.painter(), t, s, columns, &local_metadata);
-            let compare = meta_card_height(s, &cloud).max(meta_card_height(s, &local));
+            let note = review_wrapped(ui.painter(), &note_text, w::font(15.5 * text_s), note_color, width - 26.0 * s);
+            let cloud = ReviewMetaCard::measure(ui.painter(), t, s, text_s, columns, cloud_title, &cloud_metadata);
+            let local = ReviewMetaCard::measure(ui.painter(), t, s, text_s, columns, local_title, &local_metadata);
+            let compare = cloud.height.max(local.height);
             let compare_y = if note_text.is_empty() { 0.0 } else { note.size().y.max(20.0 * s) + 14.0 * s };
             let prefix_h = compare_y + compare + 8.0 * s;
             let (_, rect) = ui.allocate_space(vec2(width, prefix_h));
@@ -2618,11 +2654,11 @@ pub(crate) fn show(
                 paint_review_note(p, rect.min, s, note_icon, note, note_color);
             }
             let left = Rect::from_min_size(rect.min + vec2(0.0, compare_y), vec2(columns, compare));
-            paint_meta_card(p, t, s, steam_skin, left, icons::CLOUD_CHECK, cloud_title, &cloud, cloud_accent);
-            paint_meta_card(p, t, s, steam_skin, left.translate(vec2(columns + gap, 0.0)),
-                icons::DESKTOP, local_title, &local, local_accent);
-            session.reading.reflow(true, width, s, prefix_h);
-            paint_conflict_content(ui, &session.report, &mut session.reading, s, t.text, t.text_dim, t.accent);
+            cloud.paint(p, t, s, steam_skin, left, icons::CLOUD_CHECK, cloud_accent);
+            local.paint(p, t, s, steam_skin, left.translate(vec2(columns + gap, 0.0)),
+                icons::DESKTOP, local_accent);
+            session.reading.reflow(true, width, text_s, prefix_h);
+            paint_conflict_content(ui, &session.report, &mut session.reading, text_s, t.text, t.text_dim, t.accent);
         });
     }
 
@@ -2638,8 +2674,8 @@ pub(crate) fn show(
     let cloud_rect = Rect::from_min_size(pos2(inner.left(), source_top), vec2(col_w, source_h));
     let local_rect = cloud_rect.translate(vec2(col_w + gap, 0.0));
     let source_cards = [
-        (ConflictAction::UseCloudWithBackup, cloud_rect, icons::CLOUD_CHECK, cloud_title, &cloud_rows, cloud_accent),
-        (ConflictAction::KeepLocalUpload, local_rect, icons::DESKTOP, local_title, &local_rows, local_accent),
+        (ConflictAction::UseCloudWithBackup, cloud_rect, icons::CLOUD_CHECK, &cloud_meta, cloud_accent),
+        (ConflictAction::KeepLocalUpload, local_rect, icons::DESKTOP, &local_meta, local_accent),
     ];
     let footer_offset = vec2(inner.left(), buttons_top);
     let footer_clip = inner.intersect(modal_clip);
@@ -2652,7 +2688,7 @@ pub(crate) fn show(
     // This is a presentation change, not a user move to Cancel. Drain stale
     // confirmation/click on this pass; fresh Back retains its explicit veto.
     let ready = ready && !recovered;
-    for (i, (action, rect, icon, title, rows, accent)) in source_cards.into_iter().enumerate() {
+    for (i, (action, rect, icon, meta, accent)) in source_cards.into_iter().enumerate() {
         let control = ReviewControl::Action(action);
         let radius = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 12.0 * s });
         if in_scroll_view {
@@ -2664,7 +2700,7 @@ pub(crate) fn show(
             p.galley(pos2(rect.left() + 42.0 * s, rect.center().y - title.size().y / 2.0),
                 title.clone(), t.text);
         } else {
-            paint_meta_card(p, t, s, steam_skin, rect, icon, title, rows, accent);
+            meta.paint(p, t, s, steam_skin, rect, icon, accent);
         }
         let visible = painted.contains(control);
         if ready && visible {
@@ -2696,8 +2732,8 @@ pub(crate) fn show(
             let clip = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), list_h));
             files_ui.set_clip_rect(body.reading.intersect(modal_clip));
             review_scroller(&mut files_ui, clip, reading_id, scroll, page, s, |ui| {
-                session.reading.reflow(false, ui.available_width(), s, 0.0);
-                paint_conflict_content(ui, &session.report, &mut session.reading, s, t.text, t.text_dim, t.accent);
+                session.reading.reflow(false, ui.available_width(), text_s, 0.0);
+                paint_conflict_content(ui, &session.report, &mut session.reading, text_s, t.text, t.text_dim, t.accent);
             });
             y += list_h + file_gap;
         }
@@ -3061,22 +3097,60 @@ impl MetaRow {
     }
 }
 
+fn review_wrapped(p: &egui::Painter, value: &str, font: egui::FontId, color: Color32, width: f32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(value, 0.0, egui::TextFormat { font_id: font, color, ..Default::default() });
+    job.wrap.max_width = (width - 1.0).max(1.0);
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
+struct ReviewMetaCard {
+    title: Arc<egui::Galley>,
+    rows: Vec<MetaRow>,
+    first_row_offset: f32,
+    height: f32,
+}
+
+impl ReviewMetaCard {
+    fn measure(p: &egui::Painter, t: &ui::Theme, s: f32, text_s: f32, width: f32,
+        title: &str, values: &[(&str, String)]) -> Self {
+        let title = review_wrapped(p, title, w::font_bold(18.0 * text_s), t.text, width - 56.0 * s);
+        let rows = layout_meta_rows_scaled(p, t, s, text_s, width, values);
+        let first_row_offset = (34.0 * s).max(title.size().y + 10.0 * s);
+        let height = (28.0 * s + first_row_offset + rows.iter().map(|r| r.height(s)).sum::<f32>())
+            .max(156.0 * s);
+        Self { title, rows, first_row_offset, height }
+    }
+
+    fn paint(&self, p: &egui::Painter, t: &ui::Theme, s: f32, steam: bool, rect: Rect, icon: &str, accent: Color32) {
+        paint_meta_card_measured(p, t, s, steam, rect, icon, &self.title, &self.rows, self.first_row_offset, accent);
+    }
+}
+
+#[cfg(test)]
 fn layout_meta_rows(p: &egui::Painter, t: &ui::Theme, s: f32, card_w: f32, rows: &[(&str, String)]) -> Vec<MetaRow> {
+    layout_meta_rows_scaled(p, t, s, s, card_w, rows)
+}
+
+fn layout_meta_rows_scaled(p: &egui::Painter, t: &ui::Theme, s: f32, text_s: f32, card_w: f32, rows: &[(&str, String)]) -> Vec<MetaRow> {
     let width = (card_w - 28.0 * s).max(1.0);
     rows.iter().map(|(key, text)| {
         // Let long translated timestamps take a full, wrapping row rather
         // than ellipsizing either the value or its localized label.
-        let label = p.layout((*key).to_owned(), w::font(15.0 * s), t.text_dim, width);
-        let value = p.layout(text.clone(), w::font_semibold(15.0 * s), t.text, width);
+        let label = review_wrapped(p, key, w::font(15.0 * text_s), t.text_dim, width);
+        let value = review_wrapped(p, text, w::font_semibold(15.0 * text_s), t.text, width);
         let stacked = label.size().x + 8.0 * s + value.size().x > width;
         MetaRow { label, value, stacked }
     }).collect()
 }
 
+#[cfg(test)]
 fn meta_card_height(s: f32, rows: &[MetaRow]) -> f32 {
     (62.0 * s + rows.iter().map(|r| r.height(s)).sum::<f32>()).max(156.0 * s)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn paint_meta_card(
     p: &egui::Painter,
@@ -3088,6 +3162,15 @@ fn paint_meta_card(
     title: &str,
     rows: &[MetaRow],
     accent: Color32,
+) {
+    let title = review_wrapped(p, title, w::font_bold(18.0 * s), t.text, rect.width() - 56.0 * s);
+    paint_meta_card_measured(p, t, s, steam_skin, rect, icon, &title, rows, 34.0 * s, accent);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_meta_card_measured(
+    p: &egui::Painter, t: &ui::Theme, s: f32, steam_skin: bool, rect: Rect,
+    icon: &str, title: &Arc<egui::Galley>, rows: &[MetaRow], first_row_offset: f32, accent: Color32,
 ) {
     if steam_skin {
         zoo::paint_field_card(p, rect, false, s);
@@ -3115,22 +3198,15 @@ fn paint_meta_card(
         w::font(20.0 * s),
         accent,
     );
-    paint::line(
-        p,
-        pos2(inner.left() + 28.0 * s, inner.top()),
-        Align2::LEFT_TOP,
-        title,
-        w::font_bold(18.0 * s),
-        t.text,
-        inner.width() - 28.0 * s,
-    );
+    p.galley(pos2(inner.left() + 28.0 * s, inner.top()), title.clone(), t.text);
     if steam_skin {
+        let y = inner.top() + first_row_offset - 6.0 * s;
         p.line_segment(
-            [pos2(inner.left(), inner.top() + 28.0 * s), pos2(inner.right(), inner.top() + 28.0 * s)],
+            [pos2(inner.left(), y), pos2(inner.right(), y)],
             Stroke::new((1.0 * s).max(1.0), super::steam_skin::SpPalette::FIELD_SEPARATOR),
         );
     }
-    let mut ry = inner.top() + 34.0 * s;
+    let mut ry = inner.top() + first_row_offset;
     for row in rows {
         p.galley(pos2(inner.left(), ry), row.label.clone(), t.text_dim);
         let vy = if row.stacked { ry + row.label.size().y } else { ry };
@@ -3434,7 +3510,7 @@ mod tests {
                     (ReviewControl::Continue, "Continue reviewing the selected local copy before replacing any cloud files"),
                     (ReviewControl::Action(ConflictAction::CheckAgain), "Wait for the current synchronization check to be confirmed"),
                 ];
-                let (buttons, height) = measure_review_footer(ui, &labels, 285.0, scale, true);
+                let (buttons, height) = measure_review_footer(ui, &labels, 285.0, scale, scale, true);
                 assert_eq!(buttons.len(), labels.len());
                 assert!(buttons[1].local.height() > (zoo::BUTTON_HEIGHT_CSS * scale).max(44.0));
                 for (i, button) in buttons.iter().enumerate() {
@@ -3451,13 +3527,13 @@ mod tests {
                     paint_review_footer_button(ui.painter(), button.local, galley, zoo::ZooButtonState::Idle, scale);
                 }
                 let (cancel, cancel_height, restricted) =
-                    fit_review_footer(ui, &labels, 285.0, scale, true, 80.0);
+                    fit_review_footer(ui, &labels, 285.0, scale, scale, true, 80.0, 80.0);
                 assert!(restricted);
                 assert_eq!(cancel.len(), 1);
                 assert_eq!(cancel[0].control, ReviewControl::Action(ConflictAction::Cancel));
                 assert!(cancel[0].label_complete && cancel_height <= 80.0);
                 let (empty, height, restricted) =
-                    fit_review_footer(ui, &labels, 285.0, scale, true, 1.0);
+                    fit_review_footer(ui, &labels, 285.0, scale, scale, true, 1.0, 1.0);
                 assert!(restricted && empty.is_empty() && height == 0.0);
                 witnessed = true;
             });
@@ -5670,8 +5746,8 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let width = cloud_review_width(view, 40.0 * s, s) - 56.0 * s;
                 let inner = Rect::from_min_size(pos2(45.0 * s, 64.0 * s), vec2(width, h - 150.0 * s));
-                let name = ReviewGameName::measure(ui.painter(), &long, inner.width(), s);
-                let short = ReviewGameName::measure(ui.painter(), "Fixture", inner.width(), s);
+                let name = ReviewGameName::measure(ui.painter(), &long, inner.width(), s, s);
+                let short = ReviewGameName::measure(ui.painter(), "Fixture", inner.width(), s, s);
                 assert_eq!(short.galley.rows.len(), 1);
                 assert!(name.header_h > short.header_h && name.galley.elided);
                 let footer_top = inner.bottom() - 110.0 * s;
@@ -5913,9 +5989,9 @@ mod tests {
                     (offline, "Launch without synchronizing the two very long synthetic device names")];
                 let width = 300.0 * scale;
                 let inner = Rect::from_min_size(pos2(32.0, 20.0), vec2(width, 790.0));
-                let (_, one_row) = measure_review_footer(ui, &labels[1..2], width, scale, true);
+                let (_, one_row) = measure_review_footer(ui, &labels[1..2], width, scale, scale, true);
                 let budget = if collapse { one_row } else { inner.height() };
-                let (buttons, height, cancel_only) = fit_review_footer(ui, &labels, width, scale, true, budget);
+                let (buttons, height, cancel_only) = fit_review_footer(ui, &labels, width, scale, scale, true, budget, budget);
                 assert_eq!(cancel_only, collapse);
                 let offset = vec2(inner.left(), inner.bottom() - height - 8.0);
                 let body = review_body(inner, 82.0, offset.y - 42.0 * scale, 12.0 * scale,
@@ -6140,6 +6216,145 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52_cloud_manual_scale_measures_large_text_before_arming_controls() {
+        let title = "Local saves on a synthetic drive / Lokale Sicherungsdateien";
+        let game = "Synthetic long title / Sehr langer Spielname ".repeat(12);
+        let warning = "Review the exact copy before continuing. Back will leave the files unchanged. ";
+        let labels = [
+            (ReviewControl::Continue, "Continue with the reviewed copy"),
+            (ReviewControl::Action(ConflictAction::Cancel), "Cancel without modifying files"),
+        ];
+        for ((width, height, req), factor) in [(1280.0, 800.0, 1.0_f32),
+            (1920.0, 1080.0, 1.42), (1920.0, 1080.0, 1.5), (960.0, 600.0, 1.5)]
+            .into_iter().flat_map(|view| [(view, 1.0_f32), (view, 1.5_f32)])
+        {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let theme = ui::Theme::daylight();
+            let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let s = req.min(screen.width() / 700.0).min(screen.height() / 620.0);
+                let text_s = s * factor;
+                let outer = cloud_review_width(screen.width(), 26.0 * s, s);
+                let inner_w = outer - 56.0 * s;
+                let gap = 16.0 * s;
+                let w = (inner_w - gap) / 2.0;
+                let p = ui.painter();
+                let report_rows = [("Modified", String::from("2099-12-31 23:59:59 UTC+13:45")),
+                    ("Total size", String::from("\u{2014}")), ("Files", String::from("8"))];
+                let card = ReviewMetaCard::measure(p, &theme, s, text_s, w, title, &report_rows);
+                assert!(!card.title.elided);
+                assert_eq!(card.title.job.text, title);
+                assert!(card.first_row_offset >= card.title.size().y + 9.0 * s);
+                assert!(card.rows.iter().all(|r| !r.label.elided && !r.value.elided));
+                assert_eq!(card.rows[1].value.job.text, "\u{2014}");
+                let pos = pos2(30.0, 35.0);
+                card.paint(p, &theme, s, true, Rect::from_min_size(pos, vec2(w, card.height)), "", theme.accent);
+
+                let header = ReviewGameName::measure(p, &game, inner_w, s, text_s);
+                assert!(header.galley.rows.len() <= 2);
+                let warn = review_wrapped(p, &warning.repeat(2), w::font(15.5 * text_s), theme.text,
+                    inner_w - 26.0 * s);
+                let inner = Rect::from_min_size(pos2(0.0, 0.0), vec2(inner_w, screen.height() - 120.0 * s));
+                let source_h = (44.0 * s).max(44.0);
+                let budget = review_footer_budget(inner.height() + 56.0 * s, 28.0 * s, header.header_h,
+                    warn.size().y.max(20.0 * s) + 10.0 * s, source_h, s);
+                let (buttons, footer_h, cancel_only) = fit_review_footer(ui, &labels, inner_w, s, text_s, true, budget, budget);
+                assert!(!cancel_only && buttons.len() == 2, "choice available at {req}/{factor}");
+                assert!(buttons.iter().all(|button| button.label_complete));
+                let (only, _, fallback) = fit_review_footer(ui, &labels, inner_w, s, text_s, true, 1.0, footer_h);
+                assert!(fallback && only.len() == 1 && only[0].label_complete);
+                assert_eq!(only[0].control, ReviewControl::Action(ConflictAction::Cancel));
+                let pinned = review_warning_rect(inner, inner.bottom() - footer_h, &warn, s);
+                let body = review_body(inner, header.header_h, pinned.top(), 16.0 * s,
+                    (card.height + 600.0 * s).max(900.0 * s), source_h);
+                let strip = body.source_strip.expect("long comparison scrolls below the header");
+                assert!(body.reading.height() >= 24.0 * s);
+                assert!(body.reading.bottom() < strip.top() && strip.bottom() < pinned.top());
+                assert!(header.header_h <= body.reading.top() && pinned.bottom() <= inner.bottom() - footer_h + 0.01);
+            });
+            rendered.textures_delta.clear();
+            assert!(rendered.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.job.text == title && !text.galley.elided)));
+        }
+    }
+
+    #[test]
+    fn w52_cloud_manual_scale_retires_staged_choice_but_keeps_owned_back() {
+        use ConflictAction::{Cancel, KeepLocalUpload};
+        use ReviewControl::{Action, Continue};
+        let old = sample_report(true);
+        let mut session = ReviewSession::open(7, old.app_id, PathBuf::from("fixture/copy"),
+            old.clone(), None, DriveLocation::Internal, 10);
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        session.observe_layout_scope(view, 1.0, 1.0, 1.0, 10);
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 11), None);
+        assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+        session.set_focus(Continue);
+        let before = session.source_revision;
+        session.observe_layout_scope(view, 1.0, 1.5, 1.0, 12);
+        assert_ne!(before, session.source_revision);
+        assert_eq!(session.focused_control(), Action(Cancel));
+        assert!(session.selected_source().is_none());
+        assert_eq!(session.click_control(Continue, 12), None);
+        assert_eq!(session.handle_press(Press::B, 12), Some(Cancel), "owned Back remains a veto");
+
+        // A late replacing report is a different receipt even at the same
+        // geometry. Preserving the reading view never permits the old draft.
+        let mut next = old.clone();
+        next.review = Some(Arc::new(()));
+        session.replace_presented_report(next, 13);
+        assert!(!session.admits_dispatch(KeepLocalUpload, 7, true, Some(&old)));
+        assert_eq!(session.click_control(Continue, 14), None);
+    }
+
+    #[test]
+    fn w52_cloud_density_identity_keeps_reading_but_retires_old_source_contact() {
+        use ConflictAction::{Cancel, KeepLocalUpload};
+        use ReviewControl::{Action, Continue};
+        let original = sample_report(true);
+        let mut session = ReviewSession::open(7, original.app_id, PathBuf::from("fixture/copy"),
+            original.clone(), None, DriveLocation::Internal, 10);
+        let viewport = Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,800.0));
+        let card = Rect::from_min_size(pos2(100.0,100.0),vec2(600.0,420.0));
+        let contact = Rect::from_min_size(pos2(150.0,450.0),vec2(180.0,48.0));
+        session.observe_layout_scope(viewport,1.0,1.5,1.0,10);
+        let reading = session.reading_id();
+        assert_eq!(session.click_control(Action(KeepLocalUpload),11),None);
+        assert_eq!(session.selected_source(),Some(KeepLocalUpload));
+        session.set_focus(Continue);
+        let first = session.presentation_identity(4,7,session.login_epoch,card,1.0,true);
+        let pointer = session.pointer_control_id(first,Continue,contact);
+        let revision = session.source_revision;
+        session.observe_layout_scope(viewport,1.0,1.5,1.0,12);
+        assert_eq!(session.source_revision,revision, "same geometry does not retire a live review");
+        assert_eq!(first,session.presentation_identity(4,7,session.login_epoch,card,1.0,true));
+
+        // Density alone at identical logical bounds is a new presentation,
+        // and the exact old affirmative contact can no longer confirm.
+        session.observe_layout_scope(viewport,1.0,1.5,1.25,13);
+        let second = session.presentation_identity(4,7,session.login_epoch,card,1.0,true);
+        assert_ne!(first,second);
+        assert_ne!(pointer,session.pointer_control_id(second,Continue,contact));
+        assert_ne!(revision,session.source_revision);
+        assert_eq!(reading,session.reading_id());
+        assert!(session.selected_source().is_none());
+        assert_eq!(session.click_control(Continue,13),None);
+        assert_eq!(session.handle_press(Press::B,13),Some(Cancel));
+
+        // Keep the same display geometry but change the exact conflict token.
+        // A replacement must own its own identity and cannot dispatch the old.
+        let mut replacement = original.clone();
+        replacement.review = Some(Arc::new(()));
+        session.replace_presented_report(replacement,14);
+        let replaced = session.presentation_identity(4,7,session.login_epoch,card,1.0,true);
+        assert_ne!(second,replaced);
+        assert_eq!(reading,session.reading_id());
+        assert!(!session.admits_dispatch(KeepLocalUpload,7,true,Some(&original)));
+        assert_eq!(session.click_control(Continue,15),None);
     }
 
     #[test]

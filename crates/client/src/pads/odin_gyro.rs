@@ -1,7 +1,7 @@
 //! Read-only evidence for the Odin 3 managed Deck target without a native
 //! SDL gamepad handle. Never a controller, calibration ticket or output lease.
 pub(super) mod game;
-mod analog_consumer;
+pub(super) mod analog_consumer;
 #[cfg(any(test,all(target_os = "linux",target_arch = "aarch64")))]
 mod target_identity;
 

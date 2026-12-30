@@ -10,6 +10,7 @@
                 try_recording_property_config, try_recording_property_snapshot,
                 recording_property_unknown, RecordingPropertyAvailability,
                 recording_property_presentation, RecordingPropertyPresentation,
+                recording_property_off_saved_choice, recording_property_off_feedback, recording_property_card_cue,
                 try_recording_property_policy, RecordingPolicyWarmKey, poll_recording_policy_warm,
                 start_recording_policy_warm, PropertyManualAction, PropertyDiscardReview,
                 PropertyDiscardReturn, property_discard_review_key, property_discard_key,
@@ -434,12 +435,6 @@
                 retire_recording_input(ui.ctx());
             }
             // Global Off remains a master ceiling, not a write of per-game Off.
-            let mode_label = if master_off { t!("Off") }
-                else if presentation == RecordingPropertyPresentation::Unavailable { t!("Unavailable") } else { match mode {
-                RecordingMode::Off => t!("Off"),
-                RecordingMode::Manual => t!("Manual"),
-                RecordingMode::Background => t!("Background"),
-            } };
             if !odin_body {
                 let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
                 primitives::sp_section_header(ui.painter(), hdr, t!("Game Recording"), s);
@@ -482,20 +477,28 @@
             {
                 t!("Changing recording mode ends the current authorization.")
             } else { t!("Capture settings") };
-            let status_text = if master_off { t!("Game recording is disabled for all games.") } else { reason };
-            let rec_act = if odin_body {
+            // Master Off can coexist with an already submitted save. Report
+            // only the same game's observed feedback; never arm a new action.
+            let off_feedback = recording_property_off_feedback(master_off,
+                launch.is_some() && ctl.app_id == Some(id), ctl.state.as_ref(), ctl.recent);
+            let status_text = if master_off {
+                let off = t!("Game recording is disabled for all games.");
+                match off_feedback {
+                    Some(RecentRecordingState::Saving) => format!("{off}\n{}", t!("Saving")),
+                    Some(RecentRecordingState::Saved { duration_ms }) =>
+                        format!("{off}\n{}: {duration_ms} ms", t!("Clip saved")),
+                    Some(RecentRecordingState::Failed { reason }) =>
+                        format!("{off}\n{}: {}", t!("Recording save not confirmed"), reason.message()),
+                    _ => off.to_owned(),
+                }
+            } else { reason.to_owned() };
+            // The existing Manage route provides local usage, retained clips
+            // and gallery entry without another standalone source card.
+            let local_hint = t!("Existing recordings remain on this device.");
+            let rec_act = if odin_body || master_off {
                 let heading = t!("Game Recording");
                 let manage_label = t!("Manage Game Recording");
-                let hint = if master_off {
-                    Some(reason)
-                } else if runtime_current {
-                    match recent {
-                        Some(RecentRecordingState::Failed { reason }) => Some(reason.message()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                let hint = Some(local_hint);
                 let pad = (12.0 * s).min(width * 0.08);
                 let inner_w = (width - 2.0 * pad).max(1.0);
                 let gap = 12.0 * s;
@@ -508,7 +511,7 @@
                     .min(if stacked { inner_w } else { inner_w * 0.45 });
                 let text_w = if stacked { inner_w } else { inner_w - btn_w - gap };
                 let title_galley = recording_wrapped_galley(painter, heading, title_font.clone(), text_w);
-                let status_galley = recording_wrapped_galley(painter, status_text, desc_font.clone(), text_w);
+                let status_galley = recording_wrapped_galley(painter, &status_text, desc_font.clone(), text_w);
                 let hint_galley = hint.map(|hint| recording_wrapped_galley(painter, hint, desc_font, text_w));
                 let manage_galley = recording_wrapped_galley(painter, manage_label, title_font, btn_w - 16.0 * s);
                 let status_top = title_galley.size().y + 4.0 * s;
@@ -542,7 +545,7 @@
                         p.rect_filled(button, radius, btn_fill);
                         paint::line_galley(&p, text_at, Align2::LEFT_TOP, heading, title_galley, title_ink);
                         paint::line_galley(&p, text_at + vec2(0.0, status_top), Align2::LEFT_TOP,
-                            status_text, status_galley, desc_ink);
+                            &status_text, status_galley, desc_ink);
                         if let (Some(hint), Some(galley)) = (hint, hint_galley) {
                             paint::line_galley(&p, text_at + vec2(0.0, hint_top), Align2::LEFT_TOP,
                                 hint, galley, desc_ink);
@@ -557,7 +560,7 @@
                 y += row_h;
                 guarded_complete_property_row(ui,&mut bp.focus,settings_id,r,clip,settings_scope,|ui,focus|
                     primitives::sp_row_action(ui, focus, settings_id, r, clip,
-                        t!("Game Recording"), Some(status_text),
+                        t!("Game Recording"), Some(&status_text),
                         Some(t!("Manage Game Recording")), false, s).activated)
             };
             if rec_act && recording_property_input_pass(ui.ctx()) {
@@ -586,25 +589,41 @@
             // rows before placing controls. The well owns the stacked hit.
             let policy_input_scope = identity.filter(|_| policy_ready && clean_input && capture_input_ready)
                 .map(|scope| scope.with(runtime_scope));
-            let policy_act = if odin_body {
+            // A display-only read of already cached policy is allowed even
+            // if the independent runtime projection was unavailable.
+            let saved_off_choice = recording_property_off_saved_choice(master_off,
+                observed_policy.or_else(|| master_off.then(|| try_recording_property_policy(owner,id)).flatten()));
+            let saved_off_label = saved_off_choice.and_then(|choice|
+                GameRecordingPolicy::OPTIONS.iter().position(|&value| value == choice))
+                .map(|index| (t!("Saved recording preference"), options[index]));
+            // A real Inherit choice still tells the user what the global
+            // setting resolves to, without repeating the Manage status row.
+            let inherited_mode_label = (presentation == RecordingPropertyPresentation::GamePolicy
+                && policy == Ok(GameRecordingPolicy::Inherit)).then(|| match mode {
+                    RecordingMode::Off => t!("Off"),
+                    RecordingMode::Manual => t!("Manual"),
+                    RecordingMode::Background => t!("Background"),
+                }).map(|label| (t!("Recording mode"), label));
+            let policy_act = if odin_body || master_off {
                 let p = ui.painter();
                 let pad = (12.0 * s).min(width * 0.08);
                 let inner = (width - 2.0 * pad).max(1.0);
                 let title_font = w::font(SpTypography::FIELD_LABEL * s);
                 let cue_font = w::font(SpTypography::FIELD_DESC * s);
-                let cue = if master_off { t!("This game will not be recorded.") }
+                let cue_base = if master_off { t!("This game will not be recorded.") }
                 else if !property_available { t!("Capture settings unavailable") }
                 else if mode_hold.is_some() || policy_ready { policy_cue }
                 else if policy.is_err() {
                     t!("Capture settings unavailable")
                 } else { t!("Unavailable") };
+                let cue = recording_property_card_cue(cue_base, saved_off_label.or(inherited_mode_label));
                 let value_w = paint::text_width(p, policy_value, title_font.clone());
                 let well_w = (if policy_ready { (value_w + 48.0 * s).clamp(250.0 * s, 290.0 * s) }
                     else { 250.0 * s }).min(inner * 0.5);
                 let inline_left = (inner - well_w - 12.0 * s).max(1.0);
                 let stacked = recording_property_stack(
                     paint::text_width(p, title, title_font.clone()),
-                    paint::text_width(p, cue, cue_font.clone()),
+                    paint::text_width(p, &cue, cue_font.clone()),
                     value_w + 36.0 * s, inline_left, well_w,
                 );
                 let well_w = if stacked { inner } else { well_w };
@@ -612,7 +631,7 @@
                 let face_pad = (12.0 * s).min(well_w * 0.12);
                 let arrow_lane = (24.0 * s).min(well_w * 0.23);
                 let label = recording_wrapped_galley(p, title, title_font.clone(), text_w);
-                let sub = recording_wrapped_galley(p, cue, cue_font, text_w);
+                let sub = recording_wrapped_galley(p, &cue, cue_font, text_w);
                 let value = recording_wrapped_galley(p, policy_value, title_font,
                     (well_w - face_pad - arrow_lane).max(1.0));
                 let line_gap = 4.0 * s;
@@ -653,7 +672,7 @@
                         paint::line_galley(&p, pos2(left+pad,text_top), Align2::LEFT_TOP,
                             title, label.clone(), text);
                         paint::line_galley(&p, pos2(left+pad,text_top+label.size().y+line_gap),
-                            Align2::LEFT_TOP, cue, sub, description);
+                            Align2::LEFT_TOP, &cue, sub, description);
                         paint::line_galley(&p, pos2(well.left()+face_pad,well.center().y),
                             Align2::LEFT_CENTER, policy_value, value, ink);
                         let tip = pos2(well.right() - arrow_lane * 0.5, well.center().y);
@@ -742,23 +761,10 @@
                 row.bottom() + if odin_body { card_gap } else { 0.0 }
             };
 
-            // An explicit saved choice remains visible under master Off,
-            // independent of the effective-disabled dropdown and capture grant.
-            let mode_detail = if master_off {
-                match policy {
-                    Ok(GameRecordingPolicy::Inherit) => None,
-                    Ok(_) => policy_index.map(|idx| (t!("Saved recording preference"), options[idx])),
-                    Err(_) => Some((t!("Saved recording preference"), t!("Unavailable"))),
+            if !odin_body && !master_off {
+                if let Some((label, detail)) = inherited_mode_label {
+                    y = paint_recording_info(ui, y, label, detail);
                 }
-            } else if master_mode.is_none() {
-                // No current master observation: the default Off placeholder
-                // says nothing about the independent saved preference.
-                None
-            } else {
-                Some((mode_label, reason))
-            };
-            if let Some((label, detail)) = mode_detail {
-                y = paint_recording_info(ui, y, label, detail);
             }
             let visit = bp.page_since.to_bits();
             // Review lifetime requires at least one real complete row of the
@@ -1035,7 +1041,7 @@
                     &t!("Background retention preference ({min} min)", min = minutes),
                     t!("Applies to the next authorization. It can shorten but cannot extend the current authorization."));
             }
-            if !super::super::property_recording_audio_available() {
+            if !master_off && !super::super::property_recording_audio_available() {
                 if odin_body {
                     y = paint_recording_info(ui, y, t!("Game audio"), t!("Unavailable"));
                 } else {
@@ -1044,17 +1050,20 @@
                     y = r.bottom();
                 }
             }
-            if odin_body {
-                y = paint_recording_info(ui, y, t!("Capture settings"),
-                    t!("Aurora on this device, not Steam cloud settings"));
-            } else {
-                primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    t!("Capture settings"),
-                    t!("Aurora on this device, not Steam cloud settings"), s);
-                y += row_h;
+            if !odin_body && !master_off {
+                y = paint_recording_info(ui, y, t!("Local recording options"), local_hint);
             }
             #[cfg(target_os = "linux")]
-            if property_link_policy::available(f.app.demo, f.app.state.steam_id, id, f.app.state.online()).0 {
+            if master_off {
+                // The direct shortcut is consolidated into Manage. Retire
+                // any previous gallery gesture/focus on this paint; Manage
+                // and the existing game-details/main-menu Media paths remain.
+                let media_id=Id::unique(("bp-game-recording-media",id));
+                ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(media_id.with("complete-row-input")));
+                if bp.focus.current==Some(media_id) {
+                    reset_recording_focus(&mut bp.focus, view_clear.then_some(settings_id));
+                }
+            } else if property_link_policy::available(f.app.demo, f.app.state.steam_id, id, f.app.state.online()).0 {
                 let media_act = if odin_body {
                     let label=t!("Screenshots and game clips");
                     let value=Some(t!("Open"));

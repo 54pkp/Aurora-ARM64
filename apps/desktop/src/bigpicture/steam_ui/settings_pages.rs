@@ -4980,6 +4980,17 @@ mod row_renderer {
             let previous_account=child.ctx().data(|d|d.get_temp::<AccountMatrixReceipt>(account_key));
             let mut account_rows=Vec::new();
             let mut account_visible=Vec::new();
+            let witnessed_account_cell = account_scope.and_then(|scope| child.ctx()
+                .data(|d| d.get_temp::<AccountNoticeBookmark>(bookmark_key))
+                .filter(|bookmark| bookmark.matches(scope)).map(|bookmark| bookmark.cell));
+            let hold_account_cell = |bp: &BigPicture, child: &Ui, id: Id, email_return: bool| {
+                let witnessed = if email_return && bp.preferred == Some(id) { Some(id) }
+                    else { witnessed_account_cell };
+                notifications::hold_locked_matrix_focus(id, bp.focus.current, witnessed,
+                    account_scope.is_some() && body_input.active && child.is_enabled()
+                        && child.is_visible() && !skin_overlay && !child.ctx().will_discard())
+            };
+            let account_pointer_scope = |on| notifications::account_matrix_contact(account_scope, on);
             let mut account_header:Option<(Rect,[std::sync::Arc<egui::Galley>;4])>=None;
             let mut sticky_header:Option<(Rect,[std::sync::Arc<egui::Galley>;4])>=None;
             let draw_account_header=|rect:Rect, headings:&[std::sync::Arc<egui::Galley>;4], sticky:bool|{
@@ -5112,6 +5123,20 @@ mod row_renderer {
                                     account_body.active&&child.is_enabled()&&child.is_visible()&&!skin_overlay,
                                     !account_body.scrolling&&account_body.visible(email_rect,Some(control)));
                                 settings_paint::paint_account_notification_checkbox(&q,email_rect,value.unwrap_or(false),enabled,control_scale);
+                                if !enabled && hold_account_cell(bp, &child, id, true) {
+                                    bp.focus.take_press();
+                                    let hit = account_body.focus_item(&mut bp.focus, &child, id, email_rect, Rect::NOTHING);
+                                    let bounds = (id, row.top()-row_top-reserve, row.bottom()-row_top);
+                                    if hit.focused {
+                                        bp.settings.last_row_index = Some(rendered_rows.len());
+                                        reveal = Some(bounds);
+                                        steam_skin_settings::paint_settings_field_card(&q,email_rect,true,row_scale);
+                                        settings_paint::paint_account_notification_checkbox(&q,email_rect,
+                                            value.unwrap_or(false),false,control_scale);
+                                    }
+                                    rendered_rows.push(bounds);
+                                    account_rows.push(id);
+                                }
                                 if enabled {
                                     let bounds=(id,row.top()-row_top-reserve,row.bottom()-row_top);
                                     let index=rendered_rows.len();
@@ -5137,8 +5162,9 @@ mod row_renderer {
                                         && !child.ctx().will_discard()&&child.ctx().current_pass_index()==0
                                         && account_body.visible(email_rect,Some(control));
                                     if visible {account_visible.push((id,email_rect,value.unwrap_or(false),true));}
-                                    let activation=account_body.activate(&child,id,&hit,email_rect,Some(control));
-                                    if stable&&activation!=Activation::None {
+                                    let contact = notification_provider::notification_email::pointer_scope(bp,f,child.ctx(),&cell.key);
+                                    let activation=account_body.activate_scoped(&child,id,&hit,email_rect,Some(control),cell_clip,contact);
+                                    if stable && contact.is_some() && activation!=Activation::None {
                                         route_settings_action(&mut picked,f.actions,true,None,cell.act);
                                     } else if hit.focused&&!stable {child.ctx().request_repaint();}
                                 }
@@ -5146,11 +5172,27 @@ mod row_renderer {
                         }
                         for (cell,rect) in cells.into_iter().zip(geometry.cells.into_iter().skip(1)) {
                             let Some(cell)=cell else{continue;};
-                            // Disabled/linked observations are real checks but never
-                            // tab stops or hit targets.
+                            // Locked observations never accept input. Keep just
+                            // the previously focused cell as a navigation source
+                            // while a receipt is pending or Feed is linked.
                             settings_paint::paint_account_notification_checkbox(&q,rect,cell.on,cell.enabled,control_scale);
-                            if !cell.enabled {continue;}
                             let id=Id::unique(("bp-set-row",section,cell.key.as_str()));
+                            if !cell.enabled {
+                                if hold_account_cell(bp, &child, id, false) {
+                                    bp.focus.take_press();
+                                    let hit = account_body.focus_item(&mut bp.focus, &child, id, rect, Rect::NOTHING);
+                                    let bounds = (id, row.top()-row_top-reserve, row.bottom()-row_top);
+                                    if hit.focused {
+                                        bp.settings.last_row_index = Some(rendered_rows.len());
+                                        reveal = Some(bounds);
+                                        steam_skin_settings::paint_settings_field_card(&q,rect,true,row_scale);
+                                        settings_paint::paint_account_notification_checkbox(&q,rect,cell.on,false,control_scale);
+                                    }
+                                    rendered_rows.push(bounds);
+                                    account_rows.push(id);
+                                }
+                                continue;
+                            }
                             let bounds=(id,row.top()-row_top-reserve,row.bottom()-row_top);
                             let index=rendered_rows.len();
                             rendered_rows.push(bounds);
@@ -5180,8 +5222,9 @@ mod row_renderer {
                             let stable=visible && account_scope.is_some_and(|scope|previous_account.as_ref()
                                 .is_some_and(|prior|prior.presented(scope,account_frame,witness)));
                             if visible {account_visible.push(witness);}
-                            let activation=account_body.activate(&child,id,&hit,rect,Some(control));
-                            if stable && activation!=Activation::None {
+                            let contact = account_pointer_scope(cell.on);
+                            let activation=account_body.activate_scoped(&child,id,&hit,rect,Some(control),cell_clip,contact);
+                            if stable && contact.is_some() && activation!=Activation::None {
                                 // The original CM action retains final authority.
                                 route_settings_action(&mut picked,f.actions,true,None,cell.act);
                             } else if visible && hit.focused && !stable {
@@ -6158,6 +6201,9 @@ mod row_renderer {
                             && (notification_provider::matrix_position(&key).is_some() || fixed_mail_fallback);
                         let toggle_id = Id::unique(("bp-set-row", section, key.as_str()));
                         let pre_focused = steam_skin && bp.focus.current == Some(toggle_id);
+                        let known_email = email_row && notification_provider::notification_email::known_option(&key);
+                        let held_locked = !enabled && ((account_fallback && !fixed_mail_fallback) || known_email)
+                            && hold_account_cell(bp, &child, toggle_id, known_email);
                         // Specialized notification fallbacks keep their own
                         // existing visual policy. HC never changes permission.
                         let high_contrast = body_high_contrast && !account_fallback;
@@ -6195,13 +6241,13 @@ mod row_renderer {
                         } else {
                             (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
                         };
-                        let label_rows = if email_row { usize::MAX } else if nickname_preview || (steam_skin && section == FRIENDS_CHAT
+                        let label_rows = if email_row || account_fallback { usize::MAX } else if nickname_preview || (steam_skin && section == FRIENDS_CHAT
                             && (key == "friends-avatar-motion" || key.starts_with("friends-category-") || key.starts_with("friends-favorites-compact-"))) {
                             4
                         } else { settings_text_rows(steam_skin, 2) };
                         let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, label_rows);
                         let show_note = note_geometry && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
-                        let note_rows = if email_row {usize::MAX}else{settings_text_rows(steam_skin, 3)};
+                        let note_rows = if email_row || account_fallback {usize::MAX}else{settings_text_rows(steam_skin, 3)};
                         let mut note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room,note_rows));
                         let base_h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                         let reader_hint=(steam_skin&&steam_launcher&&section==ACCESSIBILITY&&key=="disp-reader-enabled"
@@ -6217,8 +6263,17 @@ mod row_renderer {
                             Rect::from_min_max(r.min,pos2(r.right(),r.top()+base_h))
                         }else{r};
                         let (id, hit, shown) = if (email_row || account_fallback) && !enabled {
-                            steam_skin_settings::paint_settings_field_card(&q,action_rect,false,row_scale);
-                            (toggle_id,Hit{focused:false,activated:false,glow:0.0,response:None},action_rect)
+                            let hit = if held_locked {
+                                bp.focus.take_press();
+                                let hit = body_input.focus_item(&mut bp.focus, &child, toggle_id, action_rect, Rect::NOTHING);
+                                let bounds = (toggle_id, action_rect.top()-row_top, action_rect.bottom()-row_top);
+                                bp.settings.last_row_index = Some(rendered_rows.len());
+                                rendered_rows.push(bounds);
+                                reveal = Some(bounds);
+                                hit
+                            } else { Hit{focused:false,activated:false,glow:0.0,response:None} };
+                            steam_skin_settings::paint_settings_field_card(&q,action_rect,hit.focused,row_scale);
+                            (toggle_id,hit,action_rect)
                         } else {
                             register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, action_rect, &label)
                         };
@@ -6355,8 +6410,20 @@ mod row_renderer {
                             let stable=notification_provider::notification_email::painted(bp,f,child.ctx(),&key,
                                 r,row_clip.intersect(q.clip_rect()),body_input.active&&child.is_enabled()&&child.is_visible()&&!skin_overlay,
                                 !body_input.scrolling&&body_input.visible(r,primary));
-                            dispatch_body(&child,&mut picked,f.actions,id,&hit,r,primary,stable&&enabled,None,act);
-                            if hit.focused&&!stable {child.ctx().request_repaint();}
+                            if enabled {
+                                let contact=notification_provider::notification_email::pointer_scope(bp,f,child.ctx(),&key);
+                                let activation=body_input.activate_scoped(&child,id,&hit,r,primary,row_clip,contact);
+                                if stable && contact.is_some() && activation!=Activation::None {
+                                    route_settings_action(&mut picked,f.actions,true,None,act);
+                                    body_input.confirm(child.ctx(), activation);
+                                }
+                                if known_email && hit.focused && body_input.active && !child.ctx().will_discard()
+                                    && let Some(scope)=account_scope {
+                                    let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
+                                    child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
+                                }
+                            }
+                            if enabled && hit.focused&&!stable {child.ctx().request_repaint();}
                         } else if fixed_mail_fallback {
                             // A known fixed email check is paint-only, never a delivery receipt.
                         } else if account_fallback {
@@ -6374,8 +6441,10 @@ mod row_renderer {
                                 let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
                                 child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
                             }
-                            let activation=body_input.activate(&child,id,&hit,r,primary);
-                            if stable && activation!=Activation::None{
+                            let contact=account_pointer_scope(on);
+                            let activation=if enabled {body_input.activate_scoped(&child,id,&hit,r,primary,row_clip,contact)}
+                                else {Activation::None};
+                            if stable && contact.is_some() && activation!=Activation::None{
                                 route_settings_action(&mut picked,f.actions,true,(!enabled).then_some(note.as_str()),act);
                             }else if visible && hit.focused && !stable{
                                 child.ctx().request_repaint();
@@ -6714,7 +6783,12 @@ mod row_renderer {
                             let stable=notification_provider::notification_email::painted(bp,f,child.ctx(),&key,
                                 r,row_clip.intersect(q.clip_rect()),body_input.active&&child.is_enabled()&&child.is_visible()&&!skin_overlay,
                                 !body_input.scrolling&&body_input.visible(r,None));
-                            dispatch_body(&child,&mut picked,f.actions,id,&hit,r,None,stable,None,act);
+                            let contact=notification_provider::notification_email::pointer_scope(bp,f,child.ctx(),&key);
+                            let activation=body_input.activate_scoped(&child,id,&hit,r,None,row_clip,contact);
+                            if stable && contact.is_some() && activation!=Activation::None {
+                                route_settings_action(&mut picked,f.actions,true,None,act);
+                                body_input.confirm(child.ctx(),activation);
+                            }
                             if hit.focused&&!stable {child.ctx().request_repaint();}
                             continue;
                         }

@@ -2383,6 +2383,11 @@ fn soundtrack_caption(label: &str) -> String {
         && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(180).collect()
 }
 
+fn soundtrack_time(ms:u64)->String{
+    let seconds=ms/1000;
+    format!("{}:{:02}",seconds/60,seconds%60)
+}
+
 fn draw_soundtrack_tracks(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, top: f32, can_dispatch: bool,
 ) -> f32 {
@@ -2432,7 +2437,7 @@ fn draw_soundtrack_tracks(
     // Always reserve one heading row so backend readback cannot move the
     // targets under an in-flight pointer contact or pad focus.
     let readback = super::soundtrack::snapshot(f.app).filter(|snapshot| snapshot.app_id == id);
-    if let Some(snapshot) = readback {
+    if let Some(snapshot) = readback.as_ref() {
         // A title cannot identify a unique file across discs. Show the real
         // playback title once, not a guessed "playing" badge on every match.
         let title = soundtrack_caption(&snapshot.title);
@@ -2449,6 +2454,47 @@ fn draw_soundtrack_tracks(
         && bp.game_gear_menu.is_none() && !bp.cloud_conflict.is_open()
         && !f.app.overlay.is_visible() && super::handoff::focused(ui.ctx())
         && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    // Stable QAM transport witness and fresh exact clock are independent.
+    // An asynchronous sample from another app, track or install cannot mark
+    // a same-name row or authorize a seek. Reserve every control row while
+    // the local player is supported, even when duration is not known yet.
+    let clock=super::soundtrack::track_clock(f.app).filter(|clock|
+        readback.as_ref().is_some_and(|read|read.generation==clock.generation)
+        && album.tracks.iter().any(|track|clock.matches_track(&album.root_dir,&track.path)));
+    let mut play_album=false;
+    let mut seek=None;
+    if player_available{
+        let progress=clock.as_ref().and_then(|clock|clock.position_ms.zip(clock.duration_ms))
+            .map(|(position,duration)|format!("{} / {}",soundtrack_time(position),soundtrack_time(duration)))
+            .unwrap_or_default();
+        info(&mut y,t!("Progress"),&progress);
+        let row=rect_at(y);
+        y+=row_h;
+        if interactive{
+            let hit=sp_row_action(ui,&mut bp.focus,Id::new(("bp-soundtrack-play-album",key)),row,
+                if clip.contains_rect(row){clip}else{Rect::NOTHING},t!("Play Album"),None,None,false,s);
+            play_album=hit.activated&&soundtrack_detail_can_activate(clip,row,bp.focus.moved||bp.focus.last_dir.is_some());
+        }else if row.intersects(clip){
+            sp_row_info(ui.painter(),row,t!("Play Album"),"",s);
+        }
+        for (forward,tag,label) in [(false,"back",format!("{} −10 s",t!("Seek"))),
+            (true,"forward",format!("{} +10 s",t!("Seek")))]{
+            let row=rect_at(y);
+            y+=row_h;
+            if interactive && let Some(clock)=clock.as_ref()
+                && let Some(target)=clock.seek_target(forward) {
+                let target_id=Id::new(("bp-soundtrack-seek",key,tag,clock.generation,clock.duration_ms));
+                let value=soundtrack_time(target);
+                let hit=sp_row_action(ui,&mut bp.focus,target_id,row,
+                    if clip.contains_rect(row){clip}else{Rect::NOTHING},&label,None,Some(&value),false,s);
+                if hit.activated&&soundtrack_detail_can_activate(clip,row,bp.focus.moved||bp.focus.last_dir.is_some()){
+                    seek=Some((clock.generation,clock.duration_ms,forward));
+                }
+            }else if row.intersects(clip){
+                sp_row_info(ui.painter(),row,&label,t!("Unavailable"),s);
+            }
+        }
+    }
     let mut selected = None;
     for (index, track) in album.tracks.iter().enumerate() {
         let row = rect_at(y);
@@ -2456,7 +2502,12 @@ fn draw_soundtrack_tracks(
         let Ok(relative) = track.path.strip_prefix(&album.root_dir) else { continue; };
         let name = soundtrack_caption(&track.title);
         let label = format!("{:02}.  {}", track.track_number.unwrap_or((index + 1) as u32), name);
-        let format = track.format.extension().to_uppercase();
+        let mut format = track.format.extension().to_uppercase();
+        if clock.as_ref().is_some_and(|clock|clock.matches_track(&album.root_dir,&track.path))
+            && let Some(snapshot)=readback.as_ref() {
+            format.push_str(" · ");
+            format.push_str(if snapshot.paused{t!("Paused")}else{t!("Listening")});
+        }
         if interactive {
             let hit_clip = if clip.contains_rect(row) { clip } else { Rect::NOTHING };
             let hit = sp_row_action(ui, &mut bp.focus, soundtrack_track_focus(key, relative),
@@ -2473,14 +2524,22 @@ fn draw_soundtrack_tracks(
             sp_row_info(ui.painter(), row, &label, &format, s);
         }
     }
-    if let Some(track) = selected {
-        // Recheck the live binding before requesting audio. An accepted
-        // request is not a playback receipt; only the service snapshot is.
-        let live_rows = soundtrack_detail_rows(f.app, id);
-        if soundtrack_detail_key(bp, f.app, id, &live_rows) == Some(key)
-            && !super::soundtrack::play(f.app, id, &album, track)
-        {
-            f.actions.push(Action::Toast(t!("Unavailable").into()));
+    if selected.is_some()||play_album||seek.is_some(){
+        // Recheck live binding and exact playback generation before dispatch.
+        // A successful queued request is not a playback/position receipt.
+        let live_rows=soundtrack_detail_rows(f.app,id);
+        if soundtrack_detail_key(bp,f.app,id,&live_rows)==Some(key){
+            let accepted=if let Some((generation,duration,forward))=seek{
+                super::soundtrack::track_clock(f.app).filter(|live|live.generation==generation
+                    &&live.duration_ms==duration&&album.tracks.iter().any(|track|live.matches_track(&album.root_dir,&track.path)))
+                    .and_then(|live|live.seek_target(forward))
+                    .is_some_and(|target|super::soundtrack::transport(f.app,generation,super::soundtrack::Transport::Seek(target)))
+            }else if play_album{
+                super::soundtrack::play_album(f.app,id,&album)
+            }else{
+                selected.is_some_and(|track|super::soundtrack::play(f.app,id,&album,track))
+            };
+            if !accepted{f.actions.push(Action::Toast(t!("Unavailable").into()));}
         }
     }
     y - top + 16.0 * s
@@ -2509,6 +2568,15 @@ fn soundtrack_detail_jobs_never_adopt_a_prior_owner_visit_or_copy() {
         soundtrack_track_focus(key, std::path::Path::new("Disc 2/Silent.wav")));
 }
 
+#[test]
+fn w52_soundtrack_time_and_duplicate_title_rows_are_not_interchangeable() {
+    let key=SoundtrackDetailKey{owner:3,login:5,app:8,visit:13,sources:Id::new("virtual album")};
+    assert_eq!(soundtrack_time(0),"0:00");
+    assert_eq!(soundtrack_time(65_432),"1:05");
+    assert_eq!(soundtrack_time(3_665_000),"61:05");
+    assert_ne!(soundtrack_track_focus(key,std::path::Path::new("Disc1/Same.flac")),
+        soundtrack_track_focus(key,std::path::Path::new("Disc2/Same.flac")));
+}
 #[test]
 fn soundtrack_detail_clipped_or_navigation_edge_cannot_send_play() {
     let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 200.0));
@@ -5374,7 +5442,7 @@ fn news_linked_paragraph(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, at: egui::Pos2, width: f32,
     kind: store::html::ArticleTextKind, runs: &[store::html::ArticleRun], ordinal: usize,
     focused_reader: bool, previous: Option<&NewsVideoFrame>, current: &mut NewsVideoFrame,
-) -> f32 {
+) -> (f32, std::sync::Arc<egui::Galley>) {
     use crate::builtin::store::{article_link_job, article_link_rects, article_review_url};
     let s = f.s;
     let (job, spans) = article_link_job(kind, runs, width, 21.0 * s, 27.0 * s, f.t.text_dim, f.t.accent);
@@ -5414,7 +5482,7 @@ fn news_linked_paragraph(
     }
     let Some((link_id, target, url)) = review.filter(|(id, target, _)|
         current.link_review.as_ref().is_some_and(|(active, active_target)| active == id && active_target == target))
-    else { return bottom + 16.0 * s; };
+    else { return (bottom + 16.0 * s, galley); };
     let y = bottom + 10.0 * s;
     let title = news_reading_text(t!("Open in browser"), w::font_semibold(22.0 * s), f.t.text, width);
     let title_r = news_reading_galley(ui.painter(), pos2(at.x, y), title, f.t.text);
@@ -5464,7 +5532,7 @@ fn news_linked_paragraph(
         current.link_review = None;
         ui.ctx().request_repaint();
     }
-    result_bottom
+    (result_bottom, galley)
 }
 
 fn news_link_direction(ids: &[Id], links: &[Id], source: Id, dir: super::focus::Dir) -> Option<Id> {
@@ -5885,13 +5953,11 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 }
                 store::html::Block::Linked { kind, runs } => {
                     if *kind == store::html::ArticleTextKind::Heading { y += 10.0 * s; }
+                    let (bottom, _galley) = news_linked_paragraph(bp, ui, f, pos2(left, y), width,
+                        *kind, runs, ordinal, focused_reader, previous.as_ref(), &mut video);
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let (job, _) = crate::builtin::store::article_link_job(
-                        *kind, runs, width, 21.0 * s, 27.0 * s, f.t.text_dim, f.t.accent);
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    flow.text(flow_scope.with(("linked", ordinal)), y - top, p.layout_job(job));
-                    y = news_linked_paragraph(bp, ui, f, pos2(left, y), width, *kind, runs, ordinal,
-                        focused_reader, previous.as_ref(), &mut video);
+                    flow.text(flow_scope.with(("linked", ordinal)), y - top, _galley);
+                    y = bottom;
                 }
                 store::html::Block::Image(url) => {
                     if let Some(url) = store::html::valid_http_url(url) {
@@ -5909,7 +5975,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                     y = news_video_card(bp, ui, f, box_head, steam_skin, ordinal, id,
                         previous.as_ref(), &mut video);
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    flow.extent(flow_scope.with(("video", ordinal, id)), start - top, y - top);
+                    flow.card_extent(flow_scope.with(("video", ordinal, id)), start - top, y - top - 20.0 * s);
                 }
             }
         }
@@ -5930,9 +5996,9 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         // Match the host clamp, including the reader's bottom padding, so a
-        // settled end follows a late image or scale reflow without disturbing
-        // a mid-article anchor or a still-pending scroll.
-        flow.set_view_end(content_height, f.view.height());
+        // settled or explicitly targeted end follows a reflow. A mid-article
+        // reading position and its unfinished movement keep separate anchors.
+        flow.set_home_view_end(content_height, f.view.height());
         let same_reader = focused_reader && bp.page() == Page::News(id, index);
         flow.apply(bp, ui.ctx(), Id::new("bp-home-news-flow"), same_reader);
     }
@@ -10296,6 +10362,18 @@ fn detail_exit_closing(state: &client::State, id: AppId) -> bool {
     state.game_exit_status(id) == client::GameExitStatus::Closing
 }
 
+// The detail overlay can outlive its playing instance for a frame. In
+// that state there is no current game menu; use the actual library action.
+fn detail_game_button(
+    in_game: bool, playing: Option<AppId>, id: AppId, action: MainAction,
+) -> GameButton {
+    game_button(in_game && playing.is_some(), playing, id, action)
+}
+
+fn detail_exit_has_problem(status: client::GameExitStatus) -> bool {
+    matches!(status, client::GameExitStatus::Failed | client::GameExitStatus::Rejected)
+}
+
 fn detail_running_face(
     current: Option<AppId>, id: AppId, target: GameButton, closing: Option<&str>,
 ) -> Option<super::steam_ui::detail::PrimaryCtaKind> {
@@ -10326,6 +10404,22 @@ fn w52_detail_only_the_closing_instance_retires_resume_and_stop() {
     assert_eq!(detail_running_face(None, app, GameButton::Normal, Some(closing)), None);
     assert_eq!(detail_running_face(Some(app), 43, GameButton::CurrentGameMenu, Some(closing)),
         Some(C::CurrentGameMenu));
+}
+
+#[test]
+fn w52_detail_live_instance_owns_overlay_destinations() {
+    use client::GameExitStatus::*;
+    let app = 42;
+    assert_eq!(detail_game_button(true, Some(app), app, MainAction::Play), GameButton::Resume);
+    assert_eq!(detail_game_button(true, Some(43), app, MainAction::Play), GameButton::CurrentGameMenu);
+    // Even if the UI overlay is still visible, a lost/ended instance
+    // cannot route the new Play or Verify face to a dead game's menu.
+    assert_eq!(detail_game_button(true, None, app, MainAction::Play), GameButton::Normal);
+    assert_eq!(detail_game_button(true, None, app, MainAction::IntegrityVerification), GameButton::Normal);
+    assert_eq!(detail_game_button(false, Some(app), app, MainAction::Play), GameButton::Normal);
+    for status in [Available, Unavailable, Closing, Rejected, Failed] {
+        assert_eq!(detail_exit_has_problem(status), matches!(status, Rejected | Failed));
+    }
 }
 
 pub(crate) fn build_game_detail_model(
@@ -10369,10 +10463,23 @@ pub(crate) fn build_game_detail_model(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut collections = collections;
 
+    let exit_status = f.app.state.game_exit_status(id);
+    let exit_problem = (!soundtrack && detail_exit_has_problem(exit_status)).then(|| {
+        crate::overlay::GameStopReview::status_text(&f.app.state, id, false).to_owned()
+    });
     let primary_cta = if soundtrack {
         PrimaryCtaKind::SoundtrackBrowse {
             downloaded: soundtrack_copy.is_some(),
         }
+    } else if let Some(face) = (exit_status == client::GameExitStatus::Closing).then(|| {
+        // This ongoing instance readback does not depend on the local copy
+        // remaining selected or mounted while the game is closing.
+        let label = crate::overlay::GameStopReview::status_text_in(
+            ui.ctx(), &f.app.state, id, None, f.app.qam_identity_epochs(), true,
+        );
+        detail_running_face(f.app.state.playing, id, GameButton::Normal, Some(label))
+    }).flatten() {
+        face
     } else if detail_copy_unavailable(bp, id, installed.as_ref()) {
         PrimaryCtaKind::Status { label: t!("Unavailable").into(), icon: icons::INFO }
     } else {
@@ -10381,7 +10488,7 @@ pub(crate) fn build_game_detail_model(
         })
         .unwrap_or(MainAction::StorePage);
         let action = reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref());
-        let target = game_button(bp.in_game(), f.app.state.playing, id, action);
+        let target = detail_game_button(bp.in_game(), f.app.state.playing, id, action);
         let preparation = f.app.launch_progress.for_app(id);
         let preparing = client::STANDALONE_ARM
             && action == MainAction::Preparing
@@ -10397,12 +10504,7 @@ pub(crate) fn build_game_detail_model(
                 preparation == crate::launch_popup::Preparation::Steam,
             )
         };
-        let closing = detail_exit_closing(&f.app.state, id).then(|| {
-            crate::overlay::GameStopReview::status_text_in(
-                ui.ctx(), &f.app.state, id, None, f.app.qam_identity_epochs(), true,
-            )
-        });
-        if let Some(face) = detail_running_face(f.app.state.playing, id, target, closing) {
+        if let Some(face) = detail_running_face(f.app.state.playing, id, target, None) {
             face
         } else {
             match action {
@@ -10649,6 +10751,7 @@ pub(crate) fn build_game_detail_model(
         favorite,
         active_tab: bp.steam_detail_tab,
         primary_cta,
+        exit_problem,
         cloud_status,
         cloud_syncing,
         cloud_requires_attention,
@@ -10741,7 +10844,7 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let native_job: Option<()> = None;
     let state = &f.app.state;
-    let target = game_button(bp.in_game(), state.playing, id, action);
+    let target = detail_game_button(bp.in_game(), state.playing, id, action);
     let preparing = client::STANDALONE_ARM && action == MainAction::Preparing && target == GameButton::Normal;
     let cancel_scope = detail_cancel_scope(state, copy.as_ref(),
         preparing && f.app.launch_progress.for_app(id) == crate::launch_popup::Preparation::Local && !f.app.demo)
@@ -10758,7 +10861,8 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     };
     let licensed = detail_catalog_license(state, id);
     let owner = super::identity::viewer(state);
-    let closing = !soundtrack && detail_exit_closing(state, id);
+    let exit_status = (!soundtrack).then(|| state.game_exit_status(id));
+    let closing = exit_status == Some(client::GameExitStatus::Closing);
     let allowed = !closing && !detail_copy_unavailable(bp, id, copy.as_ref())
         && (soundtrack || shared_job || cancel || target != GameButton::Normal
             || (!preparing && match action {
@@ -10789,7 +10893,8 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
         (copy.as_ref().map(|g| (&g.install_dir, &g.library, g.last_updated,
             std::mem::discriminant(&g.state))), client::family::state_fingerprint(state),
             licensed, soundtrack, std::mem::discriminant(&action), action_flags,
-            std::mem::discriminant(&target), cancel, shared_job, closing),
+            std::mem::discriminant(&target), cancel, shared_job,
+            exit_status.as_ref().map(std::mem::discriminant)),
         (download, worker, native_job, state.download_queue.contains(&id),
             cancel_scope.map(client::LaunchScope::turn_key),
             detail_operation_receipt(action,pending_worker,integrity)),
@@ -11043,7 +11148,7 @@ fn dispatch_game_detail_action(
             })
             .unwrap_or(MainAction::StorePage);
             let main_act = reconcile_detail_download_action(main_act, &f.app.state, id, installed.as_ref());
-            let target = game_button(bp.in_game(), f.app.state.playing, id, main_act);
+            let target = detail_game_button(bp.in_game(), f.app.state.playing, id, main_act);
             if target==GameButton::Normal && matches!(main_act,MainAction::Play|MainAction::Install|MainAction::Update)
                 && !detail_catalog_license(&f.app.state,id){
                 f.actions.push(Action::Toast(t!("License unavailable").into()));return;
@@ -11058,7 +11163,11 @@ fn dispatch_game_detail_action(
             let preparing = client::STANDALONE_ARM
                 && main_act == MainAction::Preparing
                 && target == GameButton::Normal;
-            if shared_job {
+            if target == GameButton::Resume {
+                bp.leave(ui.ctx());
+            } else if target == GameButton::CurrentGameMenu {
+                bp.open_menu(f.now);
+            } else if shared_job {
                 open_detail_downloads(bp, ui, f, id, installed.as_ref());
             } else if preparing {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -11068,10 +11177,6 @@ fn dispatch_game_detail_action(
                 {
                     crate::launch_popup::send_detail_cancel(f.app, original, f.now);
                 }
-            } else if target == GameButton::Resume {
-                bp.leave(ui.ctx());
-            } else if target == GameButton::CurrentGameMenu {
-                bp.open_menu(f.now);
             } else if main_act == MainAction::ViewPendingDownloads {
                 // This is the general Downloads destination, not a claim on
                 // any copy's hero row, pause, resume, cancel, or install.
@@ -16815,10 +16920,12 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let front = with_store(f.app, f.actions, |st, cx| st.front_for(cx)).flatten();
     match front {
         None if !online => {
+            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),None,true);
             store_link_notice(ui, f, y);
             y += 400.0 * s;
         }
         None => {
+            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),None,false);
             heading(ui, f, &mut y, t!("Featured"));
             for i in 0..3 {
                 let r = Rect::from_min_size(pos2(f.view.left() + f.pad + i as f32 * 586.0 * s, y), vec2(560.0 * s, 320.0 * s));
@@ -16827,6 +16934,7 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             y += 400.0 * s;
         }
         Some(Err(e)) => {
+            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),None,true);
             empty(bp, ui, f, y, icons::WARNING, t!("The store couldn't load"), &i18n::tr_dyn(&e), None);
             y += 400.0 * s;
         }
@@ -16837,6 +16945,7 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 ids.iter().map(|id| (*id, if online { st.shown(*id) }
                     else { st.big_picture_cached_visibility(*id) })).collect()
             }).unwrap_or_default();
+            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),Some((featured,sections,&shown)),false);
             let ok = |id: &AppId| shown.get(id).copied().flatten() == Some(true);
             if !shown.values().any(|&visibility| visibility == Some(true)) {
                 if online && shown.values().any(Option::is_none) {
@@ -16859,15 +16968,14 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let mut order = 0;
             if !featured.is_empty() {
                 heading(ui, f, &mut y, t!("Featured"));
-                let tiles = shelf(bp, ui, f, &mut y, "featured", featured.len(), vec2(560.0 * s, 320.0 * s), |i| Id::unique(("bp-feat", featured[i].app_id)));
+                let tiles = shelf(bp, ui, f, &mut y, "featured", featured.len(), vec2(560.0 * s, 320.0 * s), |i| store_shelf::home_featured_id(featured[i].app_id));
                 for (i, r, hit) in tiles {
                     store_tile(bp, ui, f, r, &hit, order + i, featured[i], shown.get(&featured[i].app_id).copied().flatten(), true);
                 }
                 order += 2;
                 y += 90.0 * s;
             }
-            for sec in sections.iter().filter(|s| !s.items.is_empty()
-                || crate::builtin::store::NativeShelf::from_key(&s.id).is_some()).take(6) {
+            for sec in store_shelf::home_sections(sections) {
                 let mut seen = std::collections::BTreeSet::new();
                 let items: Vec<&store::Item> = sec.items.iter()
                     .filter(|i| ok(&i.app_id) && seen.insert(i.app_id)).collect();
@@ -16880,7 +16988,7 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 }
                 if items.is_empty() {continue;}
                 let key = format!("sec-{}", sec.id);
-                let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| Id::unique(("bp-sec", &sec.id, items[i].app_id)));
+                let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| store_shelf::home_section_id(&sec.id, items[i].app_id));
                 for (i, r, hit) in tiles {
                     store_tile(bp, ui, f, r, &hit, order + i, items[i], shown.get(&items[i].app_id).copied().flatten(), false);
                 }
@@ -16988,7 +17096,9 @@ fn store_tile_with_query_price(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         bp.bg_want = Some(item.app_id);
     }
     if hit.activated {
+        let origin=store_shelf::home_opener(bp,ui,f,hit);
         bp.open(Page::StoreApp(item.app_id), f.now);
+        store_shelf::remember_home(bp,ui,item.app_id,origin);
     }
 }
 
@@ -21853,7 +21963,8 @@ fn steam_downloads(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let integrity_ids:Vec<Id>=vec![];
 
-    let [mut upcoming, scheduled, mut unscheduled, mut history]: [Vec<Re5DownloadRow>; 4] = Default::default();
+    #[allow(unused_mut)] // only native actor-backed reservations enter this section
+    let [mut upcoming, mut scheduled, mut unscheduled, mut history]: [Vec<Re5DownloadRow>; 4] = Default::default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut skip_policies = Vec::new();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -22004,6 +22115,10 @@ fn steam_downloads(
             updates.iter().map(|(id, ..)| lib.download_update_mode(cx.state.steam_id, *id)).collect()
         }).unwrap_or_default()
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut planned = if updates.is_empty() { Default::default() } else {
+        with_library(f.app, f.actions, |lib, cx| lib.deferred_update_labels(cx.state)).unwrap_or_default()
+    };
     // The terminal AppID cache alone does not identify a job. Query the
     // existing retained per-app receipts once; a new worker, queued or held
     // task never inherits an old result or recovery contact.
@@ -22041,8 +22156,22 @@ fn steam_downloads(
                 text: super::manage::auto_update_label(mode).to_owned(), error: false,
             };
         }
-        // The installed-copy snapshot has no due timestamp. Neither a
-        // preferred priority, the local window nor the next scan is a booking.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(timing) = planned.remove(&(*id, path.clone())) {
+            use crate::builtin::library::DownloadTiming::*;
+            match timing {
+                Planned(at) => {
+                    row.right_status = Re5DownloadRightStatus::Text { text: at, error: false };
+                    scheduled.push(row);
+                    continue;
+                }
+                AvailableWindow(from, to) => {
+                    let label = download_queue::available_hours(i18n::language(), from, to);
+                    if row.meta.is_empty() { row.meta = label; } else { row.meta.push_str(&format!(" · {label}")); }
+                }
+            }
+        }
+        // Even a known permitted window stays in Unscheduled without a live timer.
         unscheduled.push(row);
     }
     for d in completed {
@@ -24699,6 +24828,8 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
             y = all_rect.bottom() + 16.0 * s;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut fallback_plans = with_library(f.app, f.actions, |lib, cx| lib.deferred_update_labels(cx.state)).unwrap_or_default();
         for (n, (uid, name, size, lib_path, required)) in updates.iter().enumerate() {
             let status = if *required {
                 t!("Update required · {size}", size = ui::bytes(*size))
@@ -24706,6 +24837,14 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 t!("An update is available.").to_string()
             } else {
                 t!("Cached version differs").to_string()
+            };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let status = match fallback_plans.remove(&(*uid, lib_path.clone())) {
+                Some(crate::builtin::library::DownloadTiming::Planned(at)) => format!(
+                    "{} · {at}", i18n::steam_loc_or("#Downloads_Section_Scheduled", "Scheduled")),
+                Some(crate::builtin::library::DownloadTiming::AvailableWindow(from, to)) => format!(
+                    "{status} · {}", download_queue::available_hours(i18n::language(), from, to)),
+                None => status,
             };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let row_id = view.with((*uid, lib_path));
@@ -26556,6 +26695,8 @@ fn friend_action_clip(ui: &Ui, f: &Frame) -> Rect {
 }
 
 /// A friend: who they are, what they play, and what you can do together.
+pub(super) mod friend_nickname;
+
 fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: model::SteamId) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -26600,6 +26741,7 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
         bp.bg_want = Some(g);
     }
     y = av.bottom() + 56.0 * s;
+    if let Some(height)=friend_nickname::draw(bp,ui,f,y,top) {return height;}
 
     // Default to the safe message composer, not the nearest invite/join
     // from the previous page. Explicit navigation and Back memory remain valid.
@@ -26673,6 +26815,15 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
             ui.ctx().request_repaint();
         }
 
+        let action=static_action("nickname");
+        let controller_before=bp.focus.controller_press_on(action);
+        let (rect,hit)=next(bp,ui,f,action,icons::USER_CIRCLE,t!("Add nickname…"),Kind::Secondary);
+        let shown=FriendInvitePresentation {scope,action:(),rect,clip:friend_action_clip(ui,f)};
+        if friend_invite_accepts(bp,ui,f,shown,10,&hit,controller_before) {
+            friend_nickname::open(bp,ui,f,id,action);
+            return y+112.0*s-top;
+        }
+
         let mut sent = false;
         for (invite, label) in crate::shell::invite_options(&f.app.state) {
             let (lane, action) = scope.action(&invite);
@@ -26733,7 +26884,7 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
 
 mod chat_emoticons;
 mod chat_history;
-mod chat_invites;
+pub(super) mod chat_invites;
 mod quick_chat;
 
 /// The chat's message history (scrolls with up/down while focused).

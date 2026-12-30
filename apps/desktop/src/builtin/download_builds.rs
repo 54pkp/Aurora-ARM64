@@ -332,6 +332,40 @@ impl super::Library {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None)
     }
 
+    /// Pure projection of the existing Downloads build probe and actor booking.
+    /// Do not schedule a scan, read a manifest, or issue an install from rendering.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn deferred_update_labels(&self, state: &client::State)
+        -> std::collections::HashMap<(AppId, PathBuf), super::DownloadTiming> {
+        let mut out = std::collections::HashMap::new();
+        let Some(flags) = self.flags.as_ref().and_then(|f| f.lock().ok().map(|f| *f)) else { return out; };
+        let Some(rules) = self.auto_update_rules(state, flags) else { return out; };
+        if !rules.gate || !current_beta_scope(state, self.account, rules.owner, rules.epoch) { return out; }
+        let Some((from, to)) = rules.window.filter(|&(a,b)| a < 24 && b < 24 && a != b) else { return out; };
+        let window = client::download::ScheduleWindow::from_hours(from, to);
+        let live = client::download::active_throttle_policy();
+        if !live.auto_updates_enabled || live.allowed_window != Some(window) { return out; }
+        let now = Instant::now();
+        let probe = &self.download_builds;
+        for (index, game) in probe.input.iter().enumerate() {
+            let id = game.app_id;
+            let pref = self.games.get(&id);
+            if !Self::automatic_update_intent(pref.map_or(0, |s| s.auto_update), rules.inherited)
+                || state.download_held(id) || state.download_queue.contains(&id)
+                || state.held.worker().is_some_and(|(a, _)| a == id) { continue; }
+            let Some((installed, branch)) = probe.get(rules.owner, rules.epoch, index, game, now) else { continue; };
+            if *installed == 0 || pref.is_some_and(|s| !s.branch.is_empty() && s.branch != *branch) { continue; }
+            let Some(app) = state.apps.as_ref().and_then(|apps| apps.get(&id)).filter(|a| a.app_id == id && !a.is_dlc()) else { continue; };
+            let Some(release) = client::download::auto_guard::Release::lookup(branch, &app.branches) else { continue; };
+            if state.held.skip_auto(id, Some(&release)) { continue; }
+            let Some(volume) = probe.volumes.iter().find(|(p, _)| p == &game.library).and_then(|(_, vol)| vol.as_ref().ok()) else { continue; };
+            let timing = self.auto_queued.planned_local_time(rules.owner, rules.epoch, id, &game.library, &release, window, volume)
+                .map(super::DownloadTiming::Planned).unwrap_or(super::DownloadTiming::AvailableWindow(from, to));
+            out.insert((id, game.library.clone()), timing);
+        }
+        out
+    }
+
     pub(crate) fn update_controls(
         ctx: &egui::Context, state: &client::State, active: bool,
         rows: &[(AppId, String, u64, PathBuf, bool)],

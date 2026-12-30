@@ -297,11 +297,13 @@ fn audio_output(v: &Value) -> bool {
 struct PlaybackEvents {
     entry: Option<u64>,
     saw_start: bool,
-    playing_at: Option<Instant>,
+    playing_at: Option<ClockStamp>,
     end: Option<bool>,
+    end_at:Option<ClockStamp>,
 }
 impl PlaybackEvents {
-    fn observe(&mut self, msg: &Value, now: Instant) {
+    fn observe(&mut self, msg: &Value, now: impl Into<ClockStamp>) {
+        let now=now.into();
         if msg.get("request_id").is_some() {
             return;
         }
@@ -315,6 +317,7 @@ impl PlaybackEvents {
                 self.bind_entry(entry());
             }
             Some("end-file") => {
+                self.end_at=Some(now);
                 self.end = Some(
                     self.end.is_none()
                         && self.entry.is_some()
@@ -322,7 +325,7 @@ impl PlaybackEvents {
                         && msg.get("reason").and_then(Value::as_str) == Some("eof")
                         && msg.get("file_error").is_none_or(Value::is_null)
                         && self.playing_at.is_some_and(|at| {
-                            now.checked_duration_since(at).is_some_and(|age| age <= FRESH)
+                            now.fresh_since(at)
                         }),
                 );
             }
@@ -356,9 +359,9 @@ impl PlaybackEvents {
         }
     }
 
-    fn note_readback(&mut self, paused: Option<bool>, now: Instant) {
+    fn note_readback(&mut self, paused: Option<bool>, now: impl Into<ClockStamp>) {
         match paused {
-            Some(false) => self.playing_at = Some(now),
+            Some(false) => self.playing_at = Some(now.into()),
             Some(true) => self.playing_at = None,
             // An EOF can remove path/output during the successive RPCs;
             // let the prior authenticated, short-lived readback age out.
@@ -366,6 +369,10 @@ impl PlaybackEvents {
         }
     }
 
+    fn end_current(&self,now:ClockStamp)->io::Result<bool>{
+        if self.end==Some(true)&&!self.end_at.is_some_and(|at|now.fresh_since(at)){return Err(denied());}
+        self.end()
+    }
     fn end(&self) -> io::Result<bool> {
         match self.end {
             Some(true) => Ok(true),
@@ -376,7 +383,7 @@ impl PlaybackEvents {
 }
 
 enum PlaybackRead {
-    State(Option<bool>),
+    State(Option<(bool,ClockValues)>),
     Eof,
 }
 
@@ -394,6 +401,7 @@ impl Player {
         s: &Shared,
         token: u64,
         intent: PlaybackIntent,
+        start_paused:bool,
         live: impl Fn() -> bool,
         before_spawn: impl Fn() -> bool,
     ) -> io::Result<Self> {
@@ -485,14 +493,14 @@ impl Player {
         if intent == PlaybackIntent::Album {
             let playlist = player.get("playlist")?;
             player.events.bind_playlist(&playlist);
-            if player.events.end()? {
+            if player.events.end_current(ClockStamp::now())? {
                 return Err(denied());
             }
         }
         if !live() {
             return Err(denied());
         }
-        player.pause(false)?;
+        player.pause(start_paused)?;
         Ok(player)
     }
     // A manual replacement needs positive termination of the former child
@@ -523,7 +531,7 @@ impl Player {
             }
             let msg: Value = serde_json::from_slice(&line).map_err(|_| denied())?;
             if self.album_end {
-                self.events.observe(&msg, Instant::now());
+                self.events.observe(&msg, ClockStamp::now());
             }
             if msg.get("request_id").and_then(Value::as_u64) != Some(self.serial) {
                 continue;
@@ -552,23 +560,26 @@ impl Player {
         if self.child.0.try_wait()?.is_some() {
             return Err(denied());
         }
-        if self.events.end()? {
+        if self.events.end_current(ClockStamp::now())? {
             return Ok(PlaybackRead::Eof);
         }
-        let read = self.readback()?;
+        let read = self.readback();
+        // The final metadata RPC may lose its reply after a positively
+        // authenticated EOF. Classify that exact current event first.
+        if self.events.end_current(ClockStamp::now())? {
+            return Ok(PlaybackRead::Eof);
+        }
+        let read=read?;
         if self.child.0.try_wait()?.is_some() {
             return Err(denied());
         }
-        if self.events.end()? {
-            return Ok(PlaybackRead::Eof);
-        }
         if self.album_end {
-            self.events.note_readback(read, Instant::now());
+            self.events.note_readback(read.map(|(paused,_)|paused), ClockStamp::now());
         }
         Ok(PlaybackRead::State(read))
     }
 
-    fn readback(&mut self) -> io::Result<Option<bool>> {
+    fn readback(&mut self) -> io::Result<Option<(bool,ClockValues)>> {
         let path = self.get("path")?;
         if path.as_str() != Some("fd://0") {
             // A disappearing path can be part of normal teardown. Another
@@ -594,8 +605,32 @@ impl Player {
         if !audio_output(&self.get("audio-out-params")?) {
             return Ok(None);
         }
-        Ok(self.get("pause")?.as_bool())
+        let Some(paused)=self.get("pause")?.as_bool() else{return Ok(None);};
+        let values=self.clock_values()?;
+        Ok(Some((paused,values)))
     }
+    fn clock_values(&mut self)->io::Result<ClockValues>{
+        let position=milliseconds(&self.get("time-pos")?);
+        let duration=milliseconds(&self.get("duration")?);
+        let seekable=self.get("seekable")?.as_bool()==Some(true);
+        Ok(ClockValues::new(position,duration,seekable))
+    }
+    fn seek(&mut self,target:u64)->io::Result<()> {
+        // Do not infer seekability from a file extension or successful play.
+        // Recheck the current private peer's seek window immediately before the RPC.
+        if self.events.end_current(ClockStamp::now())?||!self.clock_values()?.admits(target)
+            ||self.events.end_current(ClockStamp::now())?{return Ok(());}
+        self.events.playing_at=None;
+        // An accepted command is not a progress receipt. Poll the same peer;
+        // an unsupported seek simply leaves its real position unchanged.
+        self.rpc(json!(["seek",target as f64/1000.0,"absolute+exact"]))?;
+        Ok(())
+    }
+}
+fn milliseconds(value:&Value)->Option<u64>{
+    let seconds=value.as_f64()?;
+    (seconds.is_finite()&&seconds>=0.0&&seconds<=(u64::MAX/1000) as f64)
+        .then(||(seconds*1000.0).round() as u64)
 }
 // Prepare exactly one adjacent entry, while the old player is still
 // owned. The opened handle is returned by value, never re-opened by path.
@@ -680,7 +715,7 @@ impl Playing {
         let track = album.tracks.get(idx).ok_or_else(denied)?;
         let f = album.file(track)?;
         let generation = next_id().ok_or_else(denied)?;
-        let player = Player::start(f, track.format, s, token, intent, live, || true)?;
+        let player = Player::start(f, track.format, s, token, intent, false, live, || true)?;
         Ok(Self {
             token,
             grant,
@@ -699,7 +734,8 @@ impl Playing {
         {
             let mut slot = s.lock().map_err(|_| denied())?;
             if !slot.as_mut().is_some_and(|a| {
-                a.claim_album_end(self.token, &self.grant, Instant::now())
+                a.latest_generation==Some(self.generation)
+                    && a.claim_album_end(self.token, &self.grant, Instant::now())
             }) {
                 return Ok(None);
             }
@@ -713,8 +749,8 @@ impl Playing {
     }
 
     fn update(mut self, s: &Shared) -> io::Result<Option<Self>> {
-        let paused = match self.player.truth()? {
-            PlaybackRead::State(paused) => paused,
+        let read = match self.player.truth()? {
+            PlaybackRead::State(read) => read,
             PlaybackRead::Eof => {
                 let defer = s.lock().map_err(|_| denied())?.as_mut().is_some_and(|a| {
                     a.defer_album_end_for_skip(self.token, &self.grant, self.generation, Instant::now())
@@ -732,7 +768,7 @@ impl Playing {
             .as_mut()
             .filter(|a| a.token == self.token)
             .ok_or_else(denied)?;
-        let view = paused.map(|paused| Snapshot {
+        let view = read.map(|(paused,_)| Snapshot {
             app_id: self.grant.app_id,
             title: self.album.tracks[self.idx].title.clone(),
             paused,
@@ -740,10 +776,11 @@ impl Playing {
             can_previous: self.idx > 0,
             generation: self.generation,
         });
-        if !a.worker_readback(self.token, &self.grant, view, Instant::now()) {
+        if !a.worker_clock_readback(self.token,&self.grant,self.generation,view,
+            &self.album.tracks[self.idx].rel,read.map(|(_,values)|values),ClockStamp::now()) {
             return Err(denied());
         }
-        if paused.is_some() {
+        if read.is_some() {
             self.since = Instant::now();
         }
         if self.since.elapsed() > Duration::from_secs(4) {
@@ -756,33 +793,36 @@ impl Playing {
         if generation != this.generation {
             return Ok(this);
         }
-        let ticket = {
+        let (ticket,was_paused) = {
             let mut slot = s.lock().map_err(|_| denied())?;
             let a = slot
                 .as_mut()
                 .filter(|a| a.token == this.token && a.grant == this.grant)
                 .ok_or_else(denied)?;
-            if !a.begin_pending(generation, action, Instant::now()) {
+            if !a.begin_pending_at(generation,action,ClockStamp::now()) {
                 return Ok(this);
             }
+            let was_paused=a.view.as_ref().is_some_and(|(view,_)|view.paused);
             // Keep the worker's raw pause state until readback. The public
             // snapshot is already hidden; switching tracks also retires the raw proof.
             if matches!(action, Transport::Next | Transport::Previous) {
                 a.view = None;
+                a.clock=None;
             }
-            a.pending.ok_or_else(denied)?
+            (a.pending.ok_or_else(denied)?,was_paused)
         };
         match action {
             Transport::Pause | Transport::Resume => {
                 this.player.pause(action == Transport::Pause)?;
                 Ok(this)
             }
-            Transport::Next | Transport::Previous => this.skip(s, ticket),
+            Transport::Next | Transport::Previous => this.skip(s,ticket,was_paused),
+            Transport::Seek(target)=>{this.player.seek(target)?;Ok(this)},
             Transport::Stop => Err(denied()),
         }
     }
 
-    fn skip(self, s: &Shared, ticket: PendingTransport) -> io::Result<Self> {
+    fn skip(self,s:&Shared,ticket:PendingTransport,was_paused:bool)->io::Result<Self>{
         let token = self.token;
         let preflight_live = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a| {
             a.skip_preflight_current(token, &self.grant, ticket, Instant::now())
@@ -822,7 +862,7 @@ impl Playing {
                 a.skip_preflight_current(token, &grant, ticket, Instant::now())));
             let live = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
                 a.skip_ticket_current(token, &grant, ticket, Instant::now())));
-            Player::start(handle, track.format, s, token, intent, live, before_spawn)
+            Player::start(handle, track.format, s, token, intent, was_paused, live, before_spawn)
         })?;
         Ok(Self {
             token, grant, intent, album, idx, generation, player, since: Instant::now(),
@@ -877,6 +917,27 @@ pub(super) fn run(s: Shared, rx: Receiver<Request>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_soundtrack_eof_freshness_uses_virtual_boottime_and_real_entry(){
+        let start=Instant::now();
+        let stamp=|mono_ms,boot_ms|ClockStamp{mono:start+Duration::from_millis(mono_ms),boot:Some(Duration::from_millis(boot_ms))};
+        let entry=json!({"event":"start-file","playlist_entry_id":7});
+        let eof=json!({"event":"end-file","playlist_entry_id":7,"reason":"eof"});
+        let mut events=PlaybackEvents::default();
+        events.observe(&entry,stamp(0,1000));
+        events.note_readback(Some(false),stamp(10,1010));
+        events.observe(&eof,stamp(20,120_000));
+        assert!(events.end_current(stamp(20,120_000)).is_err(),"stale pre-suspend output cannot advance");
+        let mut events=PlaybackEvents::default();
+        events.observe(&entry,stamp(0,1000));
+        events.note_readback(Some(false),stamp(10,1010));
+        events.observe(&eof,stamp(20,1020));
+        assert!(matches!(events.end_current(stamp(30,1030)),Ok(true)));
+        assert!(events.end_current(stamp(30,120_000)).is_err(),"latched completion also expires");
+        assert_eq!(milliseconds(&json!(12.345)),Some(12345));
+        assert_eq!(milliseconds(&json!(-1)),None);
+        assert_eq!(milliseconds(&Value::Null),None);
+    }
     #[test]
     fn w52_manual_skip_preflights_exact_adjacent_handle_before_handoff() {
         use std::cell::{Cell, RefCell};

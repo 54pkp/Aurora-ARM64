@@ -127,6 +127,8 @@ pub enum Request {
     InputLayoutApplied { revision: u64 },
     /// Obtain the current authenticated instance/document stamp; not an activation.
     InputActionContext { revision: u64 },
+    /// Discover a private read-only channel; TCP never returns controller axes.
+    NativeRightOpen { revision:u64, instance:u64, digest:String },
     /// A distinct post-dispatch observation of the game-side action mixer.
     InputActionObserved(InputActionObservation),
     /// The game asked for Steam's overlay: `dialog` is "invite" (target: lobby
@@ -537,6 +539,7 @@ pub enum Reply {
     InputConfig { bindings: String, source: String },
     InputLayout { revision: u64, bindings: String, source: String },
     InputActionContext { instance: u64, layout_sha256: String },
+    NativeRightEndpoint { address:String, host_pid:u32, epoch:u64, device:u32 },
     /// EResult, the item's folder, size on disk and last update time.
     UgcDownloaded { eresult: i32, folder: String, size: u64, updated: u32 },
     LbFound { found: bool, id: i32, count: i32, sort: i32, display: i32, name: String },

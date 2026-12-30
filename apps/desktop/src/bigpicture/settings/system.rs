@@ -7,6 +7,8 @@ use audio_mixer::{
 use audio_mixer::SettingsAudioServer;
 
 mod update_channels;
+#[cfg(any(test, target_os = "linux"))]
+mod game_input_use;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AudioVisitKey {
@@ -181,6 +183,11 @@ fn game_audio_choices(snap:&SettingsAudioSnapshot,kind:SettingsAudioKind,ticket:
                 enabled:ready && !selected && request.command_if_fresh(snap).is_some(),
                 ticket,request});
         }
+    if kind == SettingsAudioKind::Input
+        && let Some(label) = choices.iter().find(|row| row.current).map(|row| row.label.clone())
+    {
+        choices[0].label = format!("{} ({label})", t!("Default"));
+    }
     Some(choices)
 }
 
@@ -193,6 +200,7 @@ pub(in crate::bigpicture) struct GameAudioView {
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 #[derive(Default)]
 pub(in crate::bigpicture) struct GameAudioReadback {
+    input_idle: game_input_use::IdleInterval,
     readback: SettingsAudioReadback,
     invocation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -203,6 +211,7 @@ impl GameAudioReadback {
         self.invocation=Some(invocation);
     }
     pub fn retire(&mut self) {
+        self.input_idle.revoke();
         self.readback.retire();
         self.invocation=None;
     }
@@ -218,6 +227,11 @@ impl GameAudioReadback {
         let empty=|reason|GameAudioView { choices:Vec::new(),current:t!("Unknown").into(),reason };
         if !self.live() || !bp.in_game_normal_play() || f.app.demo || f.app.exiting {
             self.retire();return empty(t!("Unavailable"));
+        }
+        let game_input = direction == AudioDirection::Input;
+        if game_input {
+            self.input_idle.observe(f.app.state.voice.call.is_some(), f.app.state.voice_call_scope.is_some(),
+                recording::RecordingManager::qam_input_route_idle());
         }
         let now=Instant::now();
         self.readback.observe_visit(AudioVisitKey::current(bp,f,ctx),ctx.cumulative_frame_nr(),now);
@@ -248,7 +262,7 @@ impl GameAudioReadback {
             f.app._rt.spawn(async move {
                 if !invocation.load(Ordering::Acquire)||!visit.load(Ordering::Acquire){return;}
                 let ceiling=audio_mixer::AudioUiPrefs::load_from_disk().max_safe_volume_pct;
-                let sample=settings_audio_sample().await;
+                let sample=settings_audio_sample_for(game_input).await;
                 if !invocation.load(Ordering::Acquire)||!visit.load(Ordering::Acquire){return;}
                 let mut packet=AudioProbeSnapshot::new(ticket,sample,None);
                 packet.game_ceiling=Some(ceiling);
@@ -277,7 +291,7 @@ impl GameAudioReadback {
                 && bp.sys_status.controls.mic_volume_pct.is_some() && bp.sys_status.controls.mic_muted.is_some()
                 && current.volume.is_some() && current.mute.is_some(),
         };
-        let capture_idle=kind!=SettingsAudioKind::Input || snap.captures_idle==Some(true);
+        let capture_idle=!game_input || self.input_idle.ticket().is_some() && snap.captures_idle==Some(true);
         let ready=!busy && managed && capture_idle && policy.includes(&current.target);
         let Some(choices)=game_audio_choices(snap,kind,packet.ticket,ceiling,ready,direction.gain_label()) else{
             return GameAudioView{current:current_label,..empty(t!("Unavailable"))};
@@ -285,6 +299,9 @@ impl GameAudioReadback {
         let reason=if busy{t!("Applying audio change…")}else if !capture_idle{
             t!("Input selection is unavailable while capture is active or unverified.")
         }else if !ready{t!("Read-only")}else{""};
+        let current_label = if game_input {
+            choices.iter().find(|row| row.current).map_or(current_label, |row| row.label.clone())
+        } else { current_label };
         GameAudioView{choices,current:current_label,reason}
     }
     pub fn submit(&mut self,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,choice:GameAudioChoice)->bool {
@@ -296,6 +313,12 @@ impl GameAudioReadback {
         let Some(graph)=packet.graph.as_ref() else{return false;};
         let request=choice.request;
         let snap=&graph.verified;
+        let input_idle = if request.target.kind == SettingsAudioKind::Input {
+            self.input_idle.observe(f.app.state.voice.call.is_some(), f.app.state.voice_call_scope.is_some(),
+                recording::RecordingManager::qam_input_route_idle());
+            let Some(interval) = self.input_idle.ticket() else { return false; };
+            Some(interval)
+        } else { None };
         let expected=graph.routes.clone();
         let clear=matches!(request.edit,SettingsAudioEdit::FollowDefault{..});
         if (if clear{request.clear_default_if_fresh(snap).is_none()}else{request.command_if_fresh(snap).is_none()}){return false;}
@@ -330,7 +353,7 @@ impl GameAudioReadback {
         let wake=current_wake_epoch();
         let deadline=now+AUDIO_EXPIRES;
         f.app._rt.spawn(async move {
-            let sample=settings_audio_execute(&request,&expected,&visit,output_guard.as_ref(),Some((invocation.as_ref(),wake,deadline))).await
+            let sample=settings_audio_execute(&request,&expected,&visit,output_guard.as_ref(),Some((invocation.as_ref(),wake,deadline)),input_idle.as_deref()).await
                 .map_err(|_|AudioSampleError::Unavailable);
             let edit=if sample.is_ok(){AudioEditOutcome::Confirmed{preferred_sink:None,dock:None}}else{AudioEditOutcome::Unconfirmed};
             let mut packet=AudioProbeSnapshot::new(ticket,sample,Some(edit));
@@ -2394,7 +2417,9 @@ fn audio_device_row(
 mod w50_audio_node_and_mixer_readback {
     use super::*;
 
-    fn graph() -> SettingsAudioSnapshot {
+    fn graph() -> SettingsAudioSnapshot { graph_with_second_input(false) }
+
+    fn graph_with_second_input(duplicate: bool) -> SettingsAudioSnapshot {
         use serde_json::json;
         let server = audio_mixer::SettingsAudioServer { cookie: 1, socket_device: 2, socket_inode: 3 };
         let node = |kind, index, serial, name: &str, label: &str, volume| SettingsAudioNode {
@@ -2411,7 +2436,7 @@ mod w50_audio_node_and_mixer_readback {
             captures_idle: Some(true), policy: None,
         };
         // Real policy parser, no backend requests or forged capability.
-        let raw = json!([
+        let mut raw = json!([
             {"type":"PipeWire:Interface:Core","id":0,"info":{"cookie":501}},
             {"type":"PipeWire:Interface:Client","id":8,"info":{"props":{"object.serial":30,"application.process.binary":"wireplumber"}}},
             {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default","object.serial":31,"client.id":"8"},
@@ -2419,7 +2444,18 @@ mod w50_audio_node_and_mixer_readback {
                     {"subject":0,"key":"default.audio.sink","value":{"name":"fixture-out"}}]},
             {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"fixture-in","object.serial":21,"media.class":"Audio/Source"}}},
             {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"fixture-out","object.serial":11,"media.class":"Audio/Sink"}}}
-        ]).to_string();
+        ]);
+        if duplicate {
+            let mut other = snapshot.nodes[1].clone();
+            other.target.name = "fixture-in-b".into();
+            other.target.index = 30;
+            other.target.serial = 31;
+            other.is_default = false;
+            snapshot.nodes.push(other);
+            raw.as_array_mut().unwrap().push(json!({"id":30,"type":"PipeWire:Interface:Node",
+                "info":{"props":{"node.name":"fixture-in-b","object.serial":31,"media.class":"Audio/Source"}}}));
+        }
+        let raw = raw.to_string();
         snapshot.policy = audio_mixer::settings_route_policy(raw.as_bytes(),
             "Settings\n └─ Default Configured Devices:", (2,3), &snapshot);
         assert!(snapshot.policy.is_some());
@@ -2455,6 +2491,22 @@ mod w50_audio_node_and_mixer_readback {
         snap.nodes.retain(|node|node.target.kind!=SettingsAudioKind::Input);
         assert!(game_audio_choices(&snap,SettingsAudioKind::Input,ticket,100,true,"Input").is_none());
         assert!(game_audio_choices(&snap,SettingsAudioKind::Output,ticket,100,true,"Output").is_some());
+    }
+
+
+    #[test]
+    fn w52_game_input_duplicate_public_labels_keep_actual_readback_not_saved_pin() {
+        let mut snap = graph_with_second_input(true);
+        // The default actually in use is the first input, not the saved pin.
+        snap.policy.as_mut().unwrap().configured[1] = Some("fixture-in-b".into());
+        let ticket = AudioTicket { visit:1, request:2, started_at:Instant::now(), output_generation:Some(3) };
+        let rows = game_audio_choices(&snap, SettingsAudioKind::Input, ticket,100,true,"Microphone").unwrap();
+        let current = rows.iter().find(|r|r.current).unwrap();
+        let pinned = rows.iter().find(|r|r.selected).unwrap();
+        assert_ne!(current.label, pinned.label);
+        assert!(!current.selected && !pinned.current);
+        assert_eq!(rows[0].label, format!("{} ({})",t!("Default"),current.label));
+        assert!(rows.iter().all(|r| !r.label.contains("fixture-in")));
     }
 
     fn selector(snap: &SettingsAudioSnapshot, kind: SettingsAudioKind, ready: bool, why: &str,
@@ -7709,6 +7761,11 @@ async fn settings_wire_observe(server: SettingsAudioServer)
 
 #[cfg(target_os = "linux")]
 async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
+    settings_audio_sample_for(false).await
+}
+
+#[cfg(target_os = "linux")]
+async fn settings_audio_sample_for(game_input: bool) -> Result<SampledAudio, AudioSampleError> {
     use AudioSampleError::{ScopeChanged, Unavailable};
     use SettingsAudioKind::*;
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
@@ -7749,6 +7806,11 @@ async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
         if raw.len() > 4 * 1024 * 1024 { return None; }
         serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok().map(|rows| rows.is_empty())
     });
+    // In-game input requires both Pulse and native PipeWire capture to be idle.
+    // The running Settings/launcher and output paths retain their original policy.
+    let captures_idle = if game_input {
+        game_input_use::capture_idle(captures_idle, native_policy.as_ref().map(|(dump, ..)| dump.as_slice()))
+    } else { captures_idle };
     let mut verified = SettingsAudioSnapshot { server, nodes, captures_idle, policy: None };
     verified.policy = native_policy.and_then(|(dump,status,socket,capability)| {
         let mut policy = audio_mixer::settings_route_policy(&dump,&status,socket,&verified)?;
@@ -7820,14 +7882,18 @@ async fn settings_audio_execute(
     request: &SettingsAudioRequest, expected: &AudioRouteIdentity, visit_live: &std::sync::atomic::AtomicBool,
     output_guard:Option<&SettingsOutputWriteGuard>,
     game_invocation: Option<(&std::sync::atomic::AtomicBool,u64,Instant)>,
+    input_idle: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<SampledAudio, ()> {
     use std::sync::atomic::Ordering;
+    let game_input = game_invocation.is_some() && request.target.kind == SettingsAudioKind::Input;
     let live = || visit_live.load(Ordering::Acquire)
+        && (!game_input || input_idle.is_some_and(|ticket| ticket.load(Ordering::Acquire))
+            && recording::RecordingManager::qam_input_route_idle())
         && game_invocation.is_none_or(|(lease,wake,deadline)|lease.load(Ordering::Acquire)
             && current_wake_epoch()==wake&&Instant::now()<deadline);
     let _writer = AUDIO_JOB.try_lock().map_err(|_| ())?;
     if !live() { return Err(()); }
-    let before = settings_audio_sample().await.map_err(|_| ())?;
+    let before = settings_audio_sample_for(game_input).await.map_err(|_| ())?;
     if before.graph.routes != *expected || output_guard.is_some_and(|guard|!guard.matches_graph(&before.graph)) { return Err(()); }
     let clear = matches!(&request.edit, SettingsAudioEdit::FollowDefault { .. });
     let clear_args = if clear { Some(request.clear_default_if_fresh(&before.graph.verified).ok_or(())?) } else { None };
@@ -7859,7 +7925,7 @@ async fn settings_audio_execute(
             || settings_wpctl_stamp() != policy.clear_binary() { return Err(()); }
         // Recheck the native capability/manager and both routes immediately
         // before the one directional command, under the existing visit and job lock.
-        let final_before = settings_audio_sample().await.map_err(|_| ())?;
+        let final_before = settings_audio_sample_for(game_input).await.map_err(|_| ())?;
         if final_before.graph.routes != *expected
             || output_guard.is_some_and(|guard|!guard.matches_graph(&final_before.graph))
             || request.clear_default_if_fresh(&final_before.graph.verified) != Some(clear_args)
@@ -7889,7 +7955,7 @@ async fn settings_audio_execute(
             // The game-side input direction is particularly sensitive:
             // verify capture-idle, exact selected source and mute again at
             // the final read boundary before the only route command.
-            let last = settings_audio_sample().await.map_err(|_| ())?;
+            let last = settings_audio_sample_for(game_input).await.map_err(|_| ())?;
             if last.graph.routes != *expected
                 || request.command_if_fresh(&last.graph.verified).as_ref() != Some(&args)
                 || settings_audio_peer().as_ref() != Some(&(peer.clone(), dev, ino))
@@ -7904,7 +7970,7 @@ async fn settings_audio_execute(
     }
     for attempt in 0..5 {
         if !live() { return Err(()); }
-        let after = settings_audio_sample().await.map_err(|_| ())?;
+        let after = settings_audio_sample_for(game_input).await.map_err(|_| ())?;
         if after.graph.routes.server != expected.server || !live() { return Err(()); }
         if request.confirmed(&after.graph.verified) && expected.confirms(&after.graph.routes, request)
             && output_guard.is_none_or(|guard|guard.matches_requested(&after.graph)) {
@@ -7966,7 +8032,7 @@ fn submit_settings_audio(
         ctx.request_repaint();
         let ctx = ctx.clone();
         f.app._rt.spawn(async move {
-            let sample = settings_audio_execute(&request, &expected, &visit_live,output_guard.as_ref(),None).await.map_err(|_| AudioSampleError::Unavailable);
+            let sample = settings_audio_execute(&request, &expected, &visit_live,output_guard.as_ref(),None,None).await.map_err(|_| AudioSampleError::Unavailable);
             let edit = if sample.is_ok() {
                 let preferred_sink = (request.target.kind == SettingsAudioKind::Output
                     && matches!(request.edit, SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. })).then_some(request.target.name);

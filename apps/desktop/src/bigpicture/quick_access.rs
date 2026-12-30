@@ -5401,11 +5401,15 @@ fn paint_steam_qam_outer_backdrop(
     let glass = (!acc_high_contrast).then(|| super::menu::root_glass_sample(
         painter.ctx(), super::menu::DrawerEdge::Right, extent)).flatten();
     let glass_extent = glass.map_or(extent, |glass| glass.extent);
+    // Use the same current ROOT glass geometry as the Guide, independent
+    // of local QAM layout/text density. Missing root evidence retains the
+    // existing explicit caller scale (e.g. independent/fixture surfaces).
+    let glass_scale = super::steam_ui::chrome::root_launcher_glass_scale(painter.ctx()).unwrap_or(scale);
     super::steam_ui::modal_backdrop_gl::paint_launcher_qam_backdrop(
         painter,
         bounds,
         panel_left,
-        scale,
+        glass_scale,
         glass_extent,
         !acc_high_contrast,
     );
@@ -17102,6 +17106,60 @@ fn qam_notice_effect(
     })
 }
 
+use super::screens::chat_invites::{self, QamIncomingInvite, QamInviteNotice, QamInviteNoticeIndex};
+
+fn qam_invite_preview(
+    state: &client::State, notice: &model::Notification,
+    route: QamInviteNotice, privacy: QamChatPrivacy,
+) -> (&'static str, String) {
+    privacy.preview(notice.kind, || match route {
+        QamInviteNotice::Card(card) => (icons::CHATS, card.label(state, false)),
+        QamInviteNotice::Uncertain => (icons::CHATS, t!("Unavailable").to_owned()),
+        QamInviteNotice::Ordinary => crate::shell::notification_preview_text(state, notice, false),
+    })
+}
+
+/// Only open the conversation already associated with the still-current
+/// managed invitation. Never send a message, launch, join or treat text as an action.
+fn qam_open_invite(
+    bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context, card: QamIncomingInvite,
+) -> bool {
+    if f.app.demo || f.app.exiting || ctx.will_discard() || ctx.current_pass_index() != 0
+        || !chat_invites::qam_incoming(&*f.app, ctx, bp.in_game()).contains(&card)
+    { return false; }
+    bp.open(Page::Chat(card.target), f.now);
+    true
+}
+
+fn qam_incoming_rows(
+    rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>,
+    privacy: QamChatPrivacy, notice_limit: usize,
+) -> bool {
+    let cards = chat_invites::qam_incoming(&*f.app, rows.ui.ctx(), bp.in_game());
+    let state = &f.app.state;
+    // A service row, if it actually correlates, already links to this card.
+    // Remaining local typed records require no fabricated notification/read state.
+    let notices = || state.notifications.iter().flat_map(|n| n.items.iter()).take(notice_limit);
+    let index = QamInviteNoticeIndex::new(state, notices());
+    let covered: Vec<_> = notices().filter(|_| state.notification_live())
+        .filter_map(|n| match index.resolve(n, &cards) {
+            QamInviteNotice::Card(card) => Some(card.identity), _ => None,
+        }).collect();
+    let mut remaining = cards.into_iter().filter(|c| !covered.contains(&c.identity)).take(8).peekable();
+    if remaining.peek().is_some() {
+        rows.separator();
+        rows.heading(t!("New chat messages"));
+    }
+    for card in remaining {
+        let label = card.label(&f.app.state, privacy.hidden());
+        if qa_button(rows, card.identity, icons::CHATS, &label, icons::CARET_RIGHT, false)
+            && qam_open_invite(bp, f, rows.ui.ctx(), card) {
+            return true;
+        }
+    }
+    false
+}
+
 fn steam_notification_rows(
     rows: &mut DrawerRows<'_>,
     bp: &mut BigPicture,
@@ -17115,6 +17173,9 @@ fn steam_notification_rows(
     let data = state.notifications.as_ref();
     let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
     let privacy = QamChatPrivacy::current(flags.hide_chat_previews);
+    let incoming = chat_invites::qam_incoming(&*f.app, rows.ui.ctx(), bp.in_game());
+    let invite_index = QamInviteNoticeIndex::new(state,
+        data.into_iter().flat_map(|n| n.items.iter()).take(activity::MAX_NOTIFICATIONS));
     let read_scope = QamNotificationReadScope::capture(state);
     let unread = data.map_or(0, |inbox| inbox.unread);
     if *preferences_open {
@@ -17139,15 +17200,15 @@ fn steam_notification_rows(
         confirmations: data.map_or(0, |inbox| inbox.confirmations),
         items: data.into_iter().flat_map(|inbox| &inbox.items).take(activity::MAX_NOTIFICATIONS).enumerate()
             .map(|(index, notice)| {
-                let (_, preview_text) = privacy.preview(notice.kind, || {
-                    crate::shell::notification_preview_text(state, notice, false)
-                });
+                let invite = invite_index.resolve(notice, &incoming);
+                let (_, preview_text) = qam_invite_preview(state, notice, invite, privacy);
                 let age = ui::ago(notice.time);
                 NotificationRowItem {
                     id: notice.id,
                     index,
                     time: notice.time,
                     is_chat: notice.kind == 13,
+                    invite_identity: invite.identity(),
                     preview_text,
                     age_label: match qam_notification_read_note(state, Some(notice.id)) {
                         Some(note) if !notice.read => format!("{age} · {note}"),
@@ -17167,7 +17228,8 @@ fn steam_notification_rows(
         |ui, id, index, rect| {
             if let Some(notice) = data.and_then(|inbox| activity::matching_notice(
                 actor == state.steam_id, &inbox.items, id, index, |n| n.id,
-            )).filter(|notice| !privacy.hides_preview(notice.kind))
+            )).filter(|notice| !privacy.hides_preview(notice.kind)
+                && invite_index.resolve(notice, &incoming) != QamInviteNotice::Uncertain)
             {
                 let (icon, _) = crate::shell::notification_preview_text(state, notice, false);
                 crate::shell::notification_picture_scaled(
@@ -17183,6 +17245,9 @@ fn steam_notification_rows(
         .then_some((f.app.state.steam_id, f.app.state.launch_epoch)))
         || model.refresh != f.app.state.notification_refresh
     { return false; }
+    if action.is_none() && !*preferences_open {
+        return qam_incoming_rows(rows, bp, f, privacy, activity::MAX_NOTIFICATIONS);
+    }
     let Some(effect) = action.and_then(|action| qam_notice_effect(actor, &f.app.state, f.app.demo, action)) else {
         return false;
     };
@@ -17236,12 +17301,24 @@ fn steam_notification_rows(
             )) else {
                 return false;
             };
-            let queued = f.actions.len();
-            let navigated = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, notice, f.actions);
-            if let Some(&Action::OpenChat(id)) = f.actions.get(queued) {
-                f.actions.remove(queued);
-                bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+            let route = invite_index.resolve(notice, &incoming);
+            if model.items.get(index).is_none_or(|row| row.invite_identity != route.identity()) {
+                return false;
             }
+            let navigated = match route {
+                QamInviteNotice::Card(card) => f.app.state.notification_live()
+                    && qam_open_invite(bp, f, rows.ui.ctx(), card),
+                QamInviteNotice::Uncertain => false,
+                QamInviteNotice::Ordinary => {
+                    let queued = f.actions.len();
+                    let opened = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, notice, f.actions);
+                    if let Some(&Action::OpenChat(id)) = f.actions.get(queued) {
+                        f.actions.remove(queued);
+                        bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+                    }
+                    opened
+                }
+            };
             if activity::read_after_open(navigated, mark_one, model.refresh == f.app.state.notification_refresh)
                 && qam_request_notification_read(f, rows.ui.ctx(), read_scope, Some(id)) {
                 rows.ui.ctx().request_repaint();
@@ -17496,7 +17573,11 @@ fn notification_rows(
         bp.open(Page::Notifications, f.now);
         return true;
     }
+    if qam_incoming_rows(rows, bp, f, privacy, 15) { return true; }
+    let incoming = chat_invites::qam_incoming(&*f.app, rows.ui.ctx(), bp.in_game());
     let data = f.app.state.notifications.as_ref();
+    let invite_index = QamInviteNoticeIndex::new(&f.app.state,
+        data.into_iter().flat_map(|n| n.items.iter()).take(15));
     if let Some(d) = data {
         let mut summary = Vec::new();
         if d.pending_gifts > 0 {
@@ -17522,13 +17603,15 @@ fn notification_rows(
     if let Some(data) = data.filter(|n| !n.items.is_empty()) {
         let mut navigated = false;
         let mut mark_read_id: Option<u64> = None;
+        let mut incoming_selected = None;
         let s = rows.s;
         for (idx, n) in data.items.iter().take(15).enumerate() {
-            let (icon, text) = privacy.preview(n.kind, || {
-                crate::shell::notification_preview_text(&f.app.state, n, false)
-            });
+            let route = invite_index.resolve(n, &incoming);
+            let (icon, text) = qam_invite_preview(&f.app.state, n, route, privacy);
             let rect = rows.next_rect(82.0);
-            let (hit, is_steam) = qa_tile(rows, Id::unique(("bp-qa-notification", n.id, idx)), rect);
+            let id = Id::unique(("bp-qa-notification", n.id, idx));
+            let id = route.identity().map_or(id, |key| id.with(key));
+            let (hit, is_steam) = qa_tile(rows, id, rect);
             if rect.intersects(rows.clip) {
                 let color = if is_steam && hit.focused {
                     palette.focus_text
@@ -17540,7 +17623,7 @@ fn notification_rows(
                 let time_fg = if is_steam && hit.focused { palette.focus_subtext } else { rows.theme.text_faint };
                 let pic = Rect::from_center_size(rect.left_center() + vec2(38.0 * s, 0.0), vec2(50.0 * s, 50.0 * s));
                 let p = rows.ui.painter();
-                if privacy.hides_preview(n.kind) {
+                if privacy.hides_preview(n.kind) || route == QamInviteNotice::Uncertain {
                     p.text(pic.center(), Align2::CENTER_CENTER, icons::CHATS, w::font(20.0 * s), rows.theme.text_dim);
                 } else {
                     crate::shell::notification_picture_scaled(rows.ui, rows.theme, &f.app.state, n, icon, pic, s, false);
@@ -17571,16 +17654,31 @@ fn notification_rows(
                 }
             }
             if hit.activated && !navigated {
-                if !n.read && !f.app.demo {
-                    mark_read_id = Some(n.id);
-                }
-                let queued = f.actions.len();
-                navigated = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, n, f.actions);
-                if let Some(&Action::OpenChat(id)) = f.actions.get(queued) {
-                    f.actions.remove(queued);
-                    bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+                match route {
+                    QamInviteNotice::Uncertain => {}
+                    // Deferred until the immutable notification snapshot is
+                    // released; below we revalidate the actual typed card.
+                    QamInviteNotice::Card(card) => {
+                        if f.app.state.notification_live() {
+                            incoming_selected = Some((card, n.id, !n.read));
+                            navigated = true;
+                        }
+                    }
+                    QamInviteNotice::Ordinary => {
+                        if !n.read && !f.app.demo { mark_read_id = Some(n.id); }
+                        let queued = f.actions.len();
+                        navigated = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, n, f.actions);
+                        if let Some(&Action::OpenChat(id)) = f.actions.get(queued) {
+                            f.actions.remove(queued);
+                            bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
+                        }
+                    }
                 }
             }
+        }
+        if let Some((card, id, unread)) = incoming_selected {
+            navigated = qam_open_invite(bp, f, rows.ui.ctx(), card);
+            if navigated && unread && !f.app.demo { mark_read_id = Some(id); }
         }
         if let Some(id) = mark_read_id
             && qam_request_notification_read(f, rows.ui.ctx(), read_scope, Some(id))
@@ -21123,12 +21221,12 @@ fn w52_root_drawer_glass_direct_swap_keeps_real_paint_without_moving_panel_or_re
     use super::menu::{self, DrawerEdge::{Left, Right}, RootGlassScope};
     use super::steam_ui::main_menu::{self, MainMenuModel, MainMenuRoute, MainMenuScope};
     let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
-    for s in [1.0_f32, 1.5] {
+    for (s, ppp) in [(1.0_f32, 1.0_f32), (1.42, 1.0), (1.5, 1.0), (1.0, 1.5), (1.5, 2.0)] {
         let ctx = egui::Context::default();
         let _gl = super::steam_ui::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
         let body = Rect::from_min_max(pos2(0.0, 40.0*s), pos2(1920.0, 1080.0-40.0*s));
         let scope = RootGlassScope { owner: 17, login: 2, page: 3, playing: None, playing_revision: 5,
-            screen: full, body, picture_scale: s, ppp: 1.0, text_scale: 100, high_contrast: false };
+            screen: full, body, picture_scale: s, ppp, text_scale: 100, high_contrast: false };
         let model = MainMenuModel { active_route: MainMenuRoute::Home, running_game: None, settings_update_pending: false };
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -21137,7 +21235,10 @@ fn w52_root_drawer_glass_direct_swap_keeps_real_paint_without_moving_panel_or_re
         let mut draw = |side: menu::DrawerEdge, switch: Option<(menu::DrawerEdge, menu::DrawerEdge)>,
                         scope: RootGlassScope, panel: f32, now: f64, closing: Option<f64>, instant: bool, visible: bool| {
             let mut sigmas = Vec::new();
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), focused: true, ..Default::default() }, |ui| {
+            let mut raw = egui::RawInput { screen_rect: Some(full), focused: true, ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!((ui.ctx().pixels_per_point() - ppp).abs() < 0.001);
                 menu::begin_root_glass(ui.ctx(), Some((scope, side)), switch);
                 menu::root_glass_motion(ui.ctx(), side, 1.0, now, closing, 0.30, instant);
                 if !visible { return; }
@@ -21171,23 +21272,60 @@ fn w52_root_drawer_glass_direct_swap_keeps_real_paint_without_moving_panel_or_re
             assert_eq!(callbacks.len(), sigmas.len(), "actual admitted callbacks must match the painted output");
             (callbacks, body_mask, sigmas)
         };
+        let compare_same_pre_glass = |left_sigma: f32, right_sigma: f32| {
+            use super::steam_ui::modal_backdrop_paint::{BlurKernel, blur_rgba8};
+            // Use the real admitted production parameters in the shared CPU
+            // implementation, not an assumed screenshot or a simulated GL pass.
+            let left = BlurKernel::launcher_qam(left_sigma, ppp).unwrap();
+            let right = BlurKernel::launcher_qam(right_sigma, ppp).unwrap();
+            assert_eq!(left.radius, right.radius);
+            assert_eq!(left.weights, right.weights);
+            const W: usize = 96;
+            const H: usize = 64;
+            let source: Vec<u8> = (0..W * H).flat_map(|i| {
+                let v = if (i % W / 12 + i / W / 9) % 2 == 0 { 30 } else { 210 };
+                [v, 255-v, v, (i % 191 + 64) as u8]
+            }).collect();
+            let mut l = source.clone();
+            let mut r = source.clone();
+            assert!(blur_rgba8(&mut l, W, H, Rect::from_min_max(pos2(20., 5.), pos2(W as f32, 59.)), &left));
+            assert!(blur_rgba8(&mut r, W, H, Rect::from_min_max(pos2(0., 5.), pos2(76., 59.)), &right));
+            let mut changed = false;
+            for y in 5..59 {
+                for x in 20..76 {
+                    let i = (y * W + x) * 4;
+                    assert_eq!(&l[i..i+4], &r[i..i+4], "same source, shared exposed pixel {x},{y}");
+                    assert_eq!(l[i+3], source[i+3], "destination alpha retained");
+                    changed |= l[i..i+3] != source[i..i+3];
+                }
+            }
+            assert!(changed, "the common overlap must be blurred, not a sharp fallback");
+            assert_eq!(&l[..W*4*5], &source[..W*4*5]);
+            assert_eq!(&r[..W*4*5], &source[..W*4*5]);
+        };
         let (left, mask, sigmas) = draw(Left, None, scope, 0.4, 1.0, None, false, true);
         assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s*0.4).abs() < 0.001));
+        let left_partial = sigmas.clone();
         let alpha = (255.0 * 0.70 * 0.4_f32).round() as u8;
         assert_eq!(mask, vec![alpha]);
         assert!(left[0].left() > body.left());
         let (right, mask, sigmas) = draw(Right, Some((Left, Right)), scope, 0.0, 1.1, None, false, true);
-        // Preserve the independently calibrated right 6 CSS point token.
-        // P2 sigma unification is separate; the normalized prior strength is continuous.
-        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 6.0*s*0.4).abs() < 0.001));
+        // Both actual admitted callbacks must now agree at the inherited
+        // openness, not merely at the same normalized animation strength.
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s*0.4).abs() < 0.001));
+        assert_eq!(sigmas, left_partial);
+        compare_same_pre_glass(left_partial[0], sigmas[0]);
         assert_eq!(mask, vec![alpha], "first right frame must match the actual prior paint");
         assert_eq!(right[0], body, "new panel still starts fully retracted");
         assert!(right.iter().skip(1).all(|r| !r.intersect(body).is_positive()));
         let (_, mask, sigmas) = draw(Right, None, scope, 1.0, 1.5, None, false, true);
         assert_eq!(mask, vec![179]);
-        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 6.0*s).abs() < 0.001));
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s).abs() < 0.001));
+        let right_full = sigmas.clone();
         let (left, mask, sigmas) = draw(Left, Some((Right, Left)), scope, 0.0, 1.6, None, false, true);
         assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s).abs() < 0.001));
+        assert_eq!(sigmas, right_full);
+        compare_same_pre_glass(sigmas[0], right_full[0]);
         assert_eq!(mask, vec![179], "steady right-to-left must not flash clear");
         assert_eq!(left[0], body);
         let (_, closing, _) = draw(Left, None, scope, 0.35, 1.8, Some(1.7), false, true);
@@ -21215,6 +21353,67 @@ fn w52_root_drawer_glass_direct_swap_keeps_real_paint_without_moving_panel_or_re
         let contrast = RootGlassScope { high_contrast: true, ..changed };
         let (callbacks, mask, _) = draw(Right, Some((Left, Right)), contrast, 0.0, 2.8, None, false, true);
         assert!(callbacks.is_empty() && mask.is_empty(), "contrast/geometry state may not inherit");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_idle_drawer_glass_uses_current_root_geometry_not_local_text_scale() {
+    use super::steam_ui::{chrome, main_menu::{self, MainMenuModel, MainMenuRoute, MainMenuScope}, modal_backdrop_gl};
+    use super::system::display_ergonomics::ViewScalePreference::{Auto, Manual};
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let body = Rect::from_min_max(pos2(0.0, 40.0), pos2(1920.0, 1020.0));
+    let model = MainMenuModel { active_route: MainMenuRoute::Home, running_game: None, settings_update_pending: false };
+    for (mode, picture, ppp, text, expected) in [
+        (Auto { restore: 1.35 }, 1.23_f32, 1.0_f32, 150_u8, 1.42_f32),
+        (Manual(1.35), 1.2, 1.5, 125, 1.2),
+        (Auto { restore: 1.35 }, 0.9, 2.0, 150, 1.42),
+    ] {
+        let mut receipts = [Vec::new(), Vec::new()];
+        for (i, left) in [true, false].into_iter().enumerate() {
+            let ctx = egui::Context::default();
+            let _gl = modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut selection = main_menu::MainMenuSelection::default();
+            let palette = SteamSkinPalette::steam_deck_dark();
+            let mut raw = egui::RawInput { screen_rect: Some(full), focused: true, ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                chrome::publish_root_launcher_geometry_with_text(ui.ctx(), full, Some(mode), picture,
+                    f32::from(text) / 100.0);
+                assert!((chrome::root_launcher_glass_scale(ui.ctx()).unwrap() - expected).abs() < 0.001);
+                // Existing menu/content projection still hides the root
+                // geometry from nonstock text; glass is the narrow exception.
+                assert!(chrome::root_launcher_geometry_scale(ui.ctx()).is_none());
+                if left {
+                    focus.begin_drawer(ui, None, false, |_| false, true);
+                    // Measured Home density fallback is picture * 5/6.
+                    let _ = main_menu::draw_with_shortcut(&mut focus, &mut scroll, &mut selection,
+                        MainMenuScope::default(), ui, full, picture * (5.0/6.0), 1.0, 0.0,
+                        false, false, false, false, &model, None, None, Some(body), false);
+                } else {
+                    let (layout, scale) = LauncherQamFrame {
+                        full, body, picture_scale: picture, auto_view: mode.is_auto(),
+                    }.layout(ppp, text, false, 1.0);
+                    assert!(scale > expected, "nonstock text affects QAM rows, not glass");
+                    let p = ui.painter().with_clip_rect(full);
+                    paint_steam_qam_outer_backdrop(&p, layout.bounds, layout.panel_rect.left(), scale, 1.0, false, false);
+                    let _ = draw_steam_qam_panel(ui, layout, &palette, scale, 1.0, false);
+                }
+                receipts[i] = modal_backdrop_gl::take_test_glass_sigmas(ui.ctx());
+            });
+            out.textures_delta.clear();
+            let callbacks = out.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Callback(_))).count();
+            assert_eq!(callbacks, 2, "one exposed body and disjoint footer callback");
+            assert_eq!(receipts[i].len(), callbacks);
+            assert!(receipts[i].iter().all(|sigma| (*sigma - 8.0*expected).abs() < 0.001));
+            let mut next = ctx.run_ui(raw, |ui| {
+                assert!(chrome::root_launcher_glass_scale(ui.ctx()).is_none(), "no stale root geometry");
+            });
+            next.textures_delta.clear();
+        }
+        assert_eq!(receipts[0], receipts[1], "actual left and right callbacks have equal sigma");
     }
 }
 

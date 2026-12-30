@@ -1139,12 +1139,20 @@ pub(crate) fn retain_linear_still_for_pass(
     id: egui::TextureId,
 ) -> bool {
     if let Some(cache) = ctx.data(|d| d.get_temp::<Arc<UnloadUnused>>(bounded_texture_loader_key())) {
-        // Also reject a texture already freed by the texture manager, e.g. an
-        // automatically discarded egui size bucket.
-        if ctx.tex_manager().read().meta(id).is_none() {
+        // Require a live, context-local handle. A sized cover may have been
+        // borrowed from a neighboring size; the owning URI still pays its cost.
+        let manager = ctx.tex_manager();
+        let manager = manager.read();
+        let Some(meta) = manager.meta(id) else { return false };
+        let owner = meta.name.as_str();
+        let request = crate::sized_images::scroll_cover(uri);
+        if owner != uri && request.and_then(|cover| cover.nearby(owner)).is_none() {
             return false;
         }
-        return lock_unpoisoned(&cache.lru).lend_linear(uri, id, std::time::Instant::now());
+        if request.is_some_and(|cover| !crate::local_art::is_registered_uri(cover.source)) {
+            return false;
+        }
+        return lock_unpoisoned(&cache.lru).lend_linear(owner, id, std::time::Instant::now());
     }
     // The offline preview doesn't install the bounded network image cache.
     // Its regular egui loader still owns a real texture identified by its URI.
@@ -1164,9 +1172,39 @@ impl egui::load::TextureLoader for UnloadUnused {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str, texture_options: egui::TextureOptions, size_hint: egui::SizeHint) -> egui::load::TextureLoadResult {
+        let cover = (texture_options == egui::TextureOptions::LINEAR)
+            .then(|| crate::sized_images::scroll_cover(uri)).flatten();
+        if let Some(cover) = cover {
+            if !crate::local_art::is_registered_uri(cover.source) {
+                return Err(LoadError::Loading("local artwork registration retired".into()));
+            }
+            // Exact live sizes remain first priority. Reuse a modestly larger
+            // uploaded texture without an additional decode or GPU allocation.
+            if let Some(texture) = self.borrow_scroll_cover(ctx, uri, cover, true) {
+                return Ok(egui::load::TexturePoll::Ready { texture });
+            }
+            // The request can reverse before the old bucket gets painted. If
+            // it finished decoding, upload under its existing owner URI so
+            // both buckets still share one real GPU texture.
+            if let Some(owner) = crate::sized_images::existing_scroll_raster(cover, uri)
+                && let Ok(egui::load::TexturePoll::Ready { texture }) =
+                    self.inner.load(ctx, &owner, texture_options, size_hint)
+            {
+                lock_unpoisoned(&self.lru).touch_ready(
+                    &owner, std::time::Instant::now(), texture_options, texture.id,
+                );
+                return Ok(egui::load::TexturePoll::Ready { texture });
+            }
+        }
         let result = self.inner.load(ctx, uri, texture_options, size_hint);
         if let Ok(egui::load::TexturePoll::Ready { texture }) = &result {
             lock_unpoisoned(&self.lru).touch_ready(uri, std::time::Instant::now(), texture_options, texture.id);
+        } else if let Some(cover) = cover && matches!(result, Ok(egui::load::TexturePoll::Pending { .. })) {
+            // Repaint remains armed by the exact request. The old texture only
+            // bridges Pending; never mask terminal or animation-fallback errors.
+            if let Some(texture) = self.borrow_scroll_cover(ctx, uri, cover, false) {
+                return Ok(egui::load::TexturePoll::Ready { texture });
+            }
         }
         result
     }
@@ -1193,6 +1231,41 @@ impl egui::load::TextureLoader for UnloadUnused {
 }
 
 impl UnloadUnused {
+    fn borrow_scroll_cover(
+        &self, ctx: &egui::Context, uri: &str, cover: crate::sized_images::ScrollCover<'_>,
+        sufficient: bool,
+    ) -> Option<egui::load::SizedTexture> {
+        if !crate::local_art::is_registered_uri(cover.source) {
+            return None;
+        }
+        let manager = ctx.tex_manager();
+        let manager = manager.read();
+        let mut lru = lock_unpoisoned(&self.lru);
+        if let Some(id) = lru.used.get(uri).and_then(|entry| entry.linear_id) {
+            let meta = manager.meta(id)?;
+            let size = egui::vec2(meta.size[0] as f32, meta.size[1] as f32);
+            return lru.lend_linear(uri, id, std::time::Instant::now())
+                .then_some(egui::load::SizedTexture::new(id, size));
+        }
+        let (owner, id, size) = lru.used.iter().filter_map(|(owner, entry)| {
+            let bucket = cover.nearby(owner)?;
+            let id = entry.linear_id?;
+            let meta = manager.meta(id)?;
+            if meta.name != *owner || (sufficient && !cover.fits(bucket, meta.size))
+            {
+                return None;
+            }
+            let area = meta.size[0].saturating_mul(meta.size[1]);
+            let rank = if sufficient { area } else { usize::MAX - area };
+            Some(((rank, owner), id, egui::vec2(meta.size[0] as f32, meta.size[1] as f32)))
+        }).min_by(|a, b| a.0.cmp(&b.0))
+            .map(|((_, owner), id, size)| (owner.clone(), id, size))?;
+        // Refresh the real owner without making an alias entry or adding a
+        // handle. Budget, current-pass protection and forget stay on owner.
+        lru.lend_linear(&owner, id, std::time::Instant::now())
+            .then_some(egui::load::SizedTexture::new(id, size))
+    }
+
     fn sweep(&self, pass_index: u64, now: std::time::Instant) {
         // Check GPU byte ceiling outside `self.lru` lock so spikes past
         // MAX_TEXTURE_BYTES trigger immediate eviction on the same frame
@@ -2499,6 +2572,70 @@ mod tests {
         ctx.forget_all_images();
         assert!(!retain_linear_still_for_pass(&ctx, a, replacement));
         assert_eq!(lock_unpoisoned(&cache.lru).len(), 0);
+    }
+
+    const SCROLL_ART: &str = "https://fixture.invalid/game/cover.webp?owner=one";
+    struct ScrollPixels(std::sync::atomic::AtomicUsize);
+
+    impl egui::load::ImageLoader for ScrollPixels {
+        fn id(&self) -> &str { "w52-art-decode-scroll-fixture" }
+        fn load(&self, _: &egui::Context, uri: &str, _: egui::SizeHint) -> egui::load::ImageLoadResult {
+            let Some(cover) = crate::sized_images::scroll_cover(uri) else {
+                return Err(LoadError::NotSupported);
+            };
+            self.0.fetch_add(1, Ordering::Relaxed);
+            if cover.source != SCROLL_ART {
+                return Err(LoadError::Loading("HTTP 404 fixture".into()));
+            }
+            if cover.w >= 192 {
+                return Err(LoadError::Loading(ui::widgets::USE_ORIGINAL_IMAGE.into()));
+            }
+            if cover.w == 128 {
+                return Ok(egui::load::ImagePoll::Pending { size: None });
+            }
+            Ok(egui::load::ImagePoll::Ready { image: Arc::new(egui::ColorImage::filled(
+                [cover.w as usize, cover.h as usize], egui::Color32::WHITE,
+            )) })
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    #[test]
+    fn w52_scroll_texture_keeps_one_owner_and_never_masks_errors() {
+        let ctx = egui::Context::default();
+        let calls = Arc::new(ScrollPixels(Default::default()));
+        ctx.add_image_loader(calls.clone());
+        install_bounded_texture_loader(&ctx);
+        let cache = ctx.data(|d| d.get_temp::<Arc<UnloadUnused>>(bounded_texture_loader_key())).unwrap();
+        let url = |source, w, h| ui::widgets::sized_url(source, egui::vec2(w, h), true);
+        let old = url(SCROLL_ART, 96.0, 160.0);
+        let smaller = url(SCROLL_ART, 64.0, 128.0);
+        let larger = url(SCROLL_ART, 128.0, 192.0);
+        let animated = url(SCROLL_ART, 192.0, 256.0);
+        let changed = url("https://fixture.invalid/game/cover.webp?owner=two", 64.0, 128.0);
+        let load = |uri: &str| cache.load(&ctx, uri, egui::TextureOptions::LINEAR, Default::default());
+        let ready_id = |result: egui::load::TextureLoadResult| match result.unwrap() {
+            egui::load::TexturePoll::Ready { texture } => texture.id,
+            _ => panic!("expected a live texture"),
+        };
+
+        let id = ready_id(load(&old));
+        let bytes = cache.byte_size();
+        assert_eq!(ready_id(load(&smaller)), id);
+        assert_eq!(calls.0.load(Ordering::Relaxed), 1, "prior size key needed a second request");
+        assert_eq!(cache.byte_size(), bytes, "reverse scaling must not allocate a second handle");
+        assert_eq!(ready_id(load(&larger)), id, "keep drawing while the true larger size is pending");
+        assert_eq!(calls.0.load(Ordering::Relaxed), 2);
+        assert!(retain_linear_still_for_pass(&ctx, &larger, id));
+        assert!(!retain_linear_still_for_pass(&ctx, &changed, id));
+        assert!(matches!(load(&changed), Err(LoadError::Loading(reason)) if reason.starts_with("HTTP 404")));
+        assert!(matches!(load(&animated), Err(LoadError::Loading(reason)) if reason == ui::widgets::USE_ORIGINAL_IMAGE));
+        assert_eq!(lock_unpoisoned(&cache.lru).handle_count(), 1);
+        ctx.forget_all_images();
+        assert!(!retain_linear_still_for_pass(&ctx, &smaller, id));
+        assert_eq!(cache.byte_size(), 0);
     }
 
     #[test]

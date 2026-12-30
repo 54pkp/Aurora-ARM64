@@ -13,6 +13,8 @@ use egui::{
 pub(crate) use glyphs::{GlyphStyle, SteamGlyph, paint_glyph, paint_home_deck_badge};
 use i18n::{Lang, tr_for_language};
 pub(crate) use paint::GlyphFamily;
+// The shared main-menu painter aliases the identical production glass parameters.
+use crate::modal_backdrop_paint;
 
 #[path = "../../../apps/desktop/src/bigpicture/steam_ui/controller_calibration_paint.rs"]
 mod controller_calibration_paint;
@@ -840,6 +842,10 @@ fn install_chrome_footer_test_fonts(ctx: &egui::Context) {
 }
 
 include!("../../../apps/desktop/src/bigpicture/steam_ui/chrome_paint.rs");
+// Mirror model::{AppId, SteamId} used by the production Home include.
+// Keep the paint-only harness independent of the application/model crates.
+type AppId = u32;
+type SteamId = u64;
 include!("../../../apps/desktop/src/bigpicture/steam_ui/home_recents_paint.rs");
 include!("../../../apps/desktop/src/bigpicture/steam_ui/capsule_fallback_paint.rs");
 

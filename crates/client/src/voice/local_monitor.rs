@@ -127,7 +127,17 @@ impl Registry {
         self.session == Some(scope.witness.session)
             && self.actor.as_ref() == Some(&scope.witness)
             && (!playback || scope.has_output())
-            && self.active.as_ref().is_none_or(|a| a.monitor.readback().released)
+            && self.release_confirmed()
+    }
+
+    fn release_confirmed(&self) -> bool {
+        self.active.as_ref().is_none_or(|a| a.monitor.released())
+    }
+
+    fn handoff_ready(&mut self, session: VoiceSessionScope) -> bool {
+        if self.session != Some(session) { return false; }
+        self.publish(session, None);
+        self.release_confirmed()
     }
 
     fn claim(&mut self, scope: &Scope, gesture: u64, playback: bool) -> bool {
@@ -154,6 +164,13 @@ pub(super) fn disconnect_epoch(epoch: u64) {
 }
 pub(super) fn block(session: VoiceSessionScope) {
     if let Ok(mut r) = REGISTRY.lock() { r.publish(session, None); }
+}
+
+/// Media-owner handoff: does not grant consent, consume a gesture, perform
+/// device I/O, or wait. Only the exact current actor may observe release;
+/// an older session's still-retiring monitor remains a process-wide fence.
+pub(super) fn handoff_ready(session: VoiceSessionScope) -> bool {
+    REGISTRY.lock().is_ok_and(|mut r| r.handoff_ready(session))
 }
 pub(super) fn publish_actor(session: VoiceSessionScope, settings: &VoiceSettings,
     inventory: Option<&DeviceLists>, idle: bool, query: u64) {
@@ -268,6 +285,26 @@ mod tests {
         r.bind(session);
         assert!(!r.claim(&scope, 13, false));
         assert!(r.actor.is_none());
+    }
+
+    #[test]
+    fn w52_local_mic_handoff_revokes_actor_and_needs_fresh_gesture_after_occupancy() {
+        let session=VoiceSessionScope {account:7,epoch:9};
+        let mut r=Registry::new();
+        r.bind(session);
+        let w=witness_fixture(session);
+        let scope=Scope {witness:w.clone(),login:2,visit:1,view:AccessView::Friends(None)};
+        r.publish(session,Some(w.clone()));
+        assert!(r.claim(&scope,10,true));
+        assert!(!r.handoff_ready(VoiceSessionScope {account:7,epoch:8}));
+        assert!(r.handoff_ready(session)); // no active worker in this pure registry fixture
+        assert!(!r.claim(&scope,11,false));
+        r.publish(session,Some(w));
+        assert!(!r.claim(&scope,10,true));
+        assert!(r.claim(&scope,11,false));
+        r.retain(None);
+        r.publish(session,None);
+        assert!(!r.claim(&scope,12,false));
     }
 
     #[test]

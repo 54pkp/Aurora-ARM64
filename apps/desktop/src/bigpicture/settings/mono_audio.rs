@@ -188,6 +188,28 @@ mod tests {
     }
 
     #[test]
+    fn w52_mono_audio_background_return_reads_current_receipt_without_toggling() {
+        let mut gate = EdgeFence::default();
+        let on = Observed { enabled: true, input_epoch: 4, ..Default::default() };
+        let returned = Visit { visit: 2, opened: 3, ..visit() };
+        gate.present(Some(visit()), 1, on, false, false);
+        let shown = gate.present(Some(visit()), 2, on, true, true).unwrap();
+        assert!(!shown.blocked);
+        assert!(gate.present(None, 3, on, true, false).is_none());
+        let pending = Observed { pending: true, input_epoch: 5, ..Default::default() };
+        assert!(gate.present(None, 4, pending, true, false).is_none());
+        let stale_off = gate.present(Some(returned), 5, pending, false, true).unwrap();
+        assert_eq!(gate.accept(shown, pending, true), None);
+        assert_eq!(gate.accept(stale_off, pending, true), None);
+        let recovered = Observed { enabled: true, input_epoch: 5, ..Default::default() };
+        let transition = gate.present(Some(returned), 6, recovered, false, false).unwrap();
+        assert_eq!(gate.accept(transition, recovered, true), None);
+        let current = gate.present(Some(returned), 7, recovered, false, false).unwrap();
+        assert_eq!(gate.accept(current, recovered, true), Some(false));
+        assert_eq!(gate.accept(current, recovered, true), None);
+    }
+
+    #[test]
     fn w50_mono_audio_stale_scope_touch_release_and_mixed_edges_rejected() {
         let mut gate = EdgeFence::default();
         let off = Observed::default();

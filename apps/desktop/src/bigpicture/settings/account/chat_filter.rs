@@ -1,13 +1,22 @@
-//! Native read-only chat filtering review; only deliberate user input requests
-//! the current actor's typed policy. No words, messages or preference writes.
+//! Native chat filtering review; read, stage one explicit edit, and confirm
+//! on a distinct fresh gesture. No words, messages or optimistic settings.
 use super::*;
 use client::chat_policy::{ChatFilterSetting, ChatPolicyFailure, ChatPolicyField, ChatPolicyScope,
-    ChatPolicyStatus, ChatPolicyVisit};
+    ChatPolicyStatus, ChatPolicyVisit, ChatPolicyEdit, ChatPolicyReview};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(in crate::bigpicture::settings) const MANAGE: &str = "chat-filter-manage";
 const BACK: &str = "chat-filter-back";
 const READ: &str = "chat-filter-read";
+const MODE: &str = "chat-filter-mode";
+const FRIENDS: &str = "chat-filter-friends";
+const CONFIRM: &str = "chat-filter-confirm";
+const CANCEL: &str = "chat-filter-cancel";
+
+fn own_choice(bp:&BigPicture)->bool {
+    bp.settings.chat_filter.current.is_some() && bp.settings.listed_dropdown.opened.as_ref()
+        .is_some_and(|(origin,_)|origin.section==FRIENDS_CHAT && origin.row==row_id(MODE))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Origin {
@@ -25,7 +34,7 @@ fn root_scope(bp: &BigPicture, state: &client::State, demo: bool, exiting: bool,
 {
     if !bp.active || !bp.is_steam_skin() || bp.in_game() || bp.page()!=Page::Settings
         || bp.settings.section!=FRIENDS_CHAT || ctx.viewport_id()!=egui::ViewportId::ROOT
-        || !listed_dropdown_root(bp) || settings_dropdown_visible(bp)
+        || !listed_dropdown_root(bp) || (settings_dropdown_visible(bp) && !own_choice(bp))
         || bp.settings.steam_theme_nav.is_open() || bp.is_lock_screen_active()
         || bp.launch_modal_owns_input() || bp.guide_chord_sheet || bp.shortcut_picker.is_some()
         || bp.game_gear_menu.is_some() || bp.library_filter_drawer.is_some()
@@ -87,6 +96,15 @@ struct Review {
     origin: Origin,
     visit: ChatPolicyVisit,
     parent_scroll: (f32,f32),
+    draft: Option<Draft>,
+    unconfirmed: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Draft { review: ChatPolicyReview, edit: ChatPolicyEdit }
+impl Draft {
+    fn key(self)->&'static str {
+        match self.edit {ChatPolicyEdit::Mode(_)=>MODE,ChatPolicyEdit::ExcludeFriends(_)=>FRIENDS}
+    }
 }
 
 static NEXT_VISIT: AtomicU64=AtomicU64::new(1);
@@ -184,6 +202,7 @@ fn submit(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,observed:ChatPolicy
     let Some(review)=bp.settings.chat_filter.current.as_mut()else{return;};
     let wake=ctx.clone();
     // The return is only queue admission. Never infer policy/success from it.
+    review.draft=None;review.unconfirmed=false;
     let _queued=explicit_read(review,&f.app.state,observed,|visit|
         f.app.client.try_read_chat_policy(&f.app.state,visit,move||wake.request_repaint()));
     ctx.request_repaint();
@@ -195,7 +214,7 @@ fn open(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,turn:Turn){
     let Some(scope)=ChatPolicyScope::new(turn.origin.owner,turn.origin.login,sequence)else{return;};
     let Some(visit)=ChatPolicyVisit::new(scope)else{return;};
     let scroll=bp.scroller("rows");let parent_scroll=(scroll.pos,scroll.target);
-    bp.settings.chat_filter.current=Some(Review{origin:turn.origin,visit,parent_scroll});
+    bp.settings.chat_filter.current=Some(Review{origin:turn.origin,visit,parent_scroll,draft:None,unconfirmed:false});
     let id=visit_id(turn.origin.viewport);
     ctx.data_mut(|d|d.insert_temp(id,sequence));
     set_body_focus(bp,row_id(BACK),(0.0,0.0));
@@ -207,6 +226,12 @@ fn open(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,turn:Turn){
 pub(in crate::bigpicture::settings) fn back(bp:&mut BigPicture)->bool{
     if bp.page()!=Page::Settings||bp.settings.section!=FRIENDS_CHAT
         || !listed_dropdown_root(bp)||settings_dropdown_visible(bp){return false;}
+    if let Some(draft)=bp.settings.chat_filter.current.as_mut().and_then(|r|r.draft.take()){
+        let scroll=bp.scroller("rows");let scroll=(scroll.pos,scroll.target);
+        bp.settings.chat_filter.generation=bp.settings.chat_filter.generation.saturating_add(1);
+        set_body_focus(bp,row_id(draft.key()),scroll);
+        return true;
+    }
     let Some(mut review)=bp.settings.chat_filter.current.take()else{return false;};
     review.visit.revoke();
     bp.settings.chat_filter.retire();
@@ -305,6 +330,8 @@ fn status_text(status:ChatPolicyStatus)->&'static str{
         ChatPolicyStatus::Failed(ChatPolicyFailure::InvalidReply)=>t!("Invalid response"),
         ChatPolicyStatus::Failed(ChatPolicyFailure::ServerRejected)=>t!("Request rejected"),
         ChatPolicyStatus::Failed(ChatPolicyFailure::RateLimited)=>t!("Try again later"),
+        ChatPolicyStatus::Failed(ChatPolicyFailure::Changed)=>t!("Readback expired"),
+        ChatPolicyStatus::Failed(ChatPolicyFailure::Unconfirmed)=>t!("Not confirmed"),
     }
 }
 
@@ -336,6 +363,80 @@ fn readout_rows(status:ChatPolicyStatus)->Vec<Row>{
     rows
 }
 
+// Mode 0 is a readback of a legacy opt-out, not an official menu choice.
+const MODES:[ChatFilterSetting;3]=[ChatFilterSetting::Enabled,
+    ChatFilterSetting::EnabledAllowProfanity,ChatFilterSetting::Disabled];
+
+fn stage(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,turn:Turn,
+    review:ChatPolicyReview,edit:ChatPolicyEdit,from_dropdown:bool)
+{
+    if !current_turn(bp,f,ctx,turn) || settings_dropdown_visible(bp) {return;}
+    if from_dropdown {
+        // The listed native picker consumes its own fresh selection, closes,
+        // then dispatches Pick with same-current menu identity. Never accept
+        // a synthetic step, opening A, other popup or a stale callback.
+        if !bp.settings.listed_dropdown.closed_this_frame(ctx)
+            || !matches!(edit,ChatPolicyEdit::Mode(_)) {return;}
+    } else if !consume(ctx,turn) {return;}
+    let Some(r)=bp.settings.chat_filter.current.as_mut() else{return;};
+    if r.visit.review(&f.app.state)!=Some(review)||edit.desired(review.values()).is_none() {return;}
+    if r.draft.is_some(){return;}
+    r.unconfirmed=false;r.draft=Some(Draft{review,edit});
+    let scroll=bp.scroller("rows");let scroll=(scroll.pos,scroll.target);
+    bp.settings.chat_filter.generation=bp.settings.chat_filter.generation.saturating_add(1);
+    // Confirmation begins on a new visit-generation and neutral frame.
+    set_body_focus(bp,row_id(CONFIRM),scroll);
+    ctx.request_repaint();
+}
+
+fn confirm(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,turn:Turn,draft:Draft){
+    if !current_turn(bp,f,ctx,turn)||settings_dropdown_visible(bp)||!consume(ctx,turn){return;}
+    let Some(r)=bp.settings.chat_filter.current.as_mut()else{return;};
+    if r.draft!=Some(draft){return;}
+    r.draft=None;
+    let wake=ctx.clone();
+    // Queue admission cannot change the confirmed display; only the
+    // actor's new truthful readback can. Never automatically retry.
+    let queued=r.visit.review(&f.app.state)==Some(draft.review)
+        && f.app.client.try_edit_chat_policy(&f.app.state,&mut r.visit,draft.review,draft.edit,
+            move||wake.request_repaint());
+    r.unconfirmed=!queued;
+    let scroll=bp.scroller("rows");let scroll=(scroll.pos,scroll.target);
+    bp.settings.chat_filter.generation=bp.settings.chat_filter.generation.saturating_add(1);
+    set_body_focus(bp,row_id(READ),scroll);
+    ctx.request_repaint();
+}
+
+fn edit_rows(rows:&mut Vec<Row>,turn:Turn,review:ChatPolicyReview){
+    // A review is constructed only from the exact complete readback.
+    let values=review.values();
+    let (ChatPolicyField::Value(mode),ChatPolicyField::Value(friends))=
+        (values.text_filter_setting,values.ignore_friends) else{return;};
+    rows[0]=Row::Info{label:title(),value:t!("Current readback").into()};
+    rows[2]=choice(MODE,t!("Text filter setting"),"",mode_label(mode),false,false,
+        menu_step(MODES.into_iter().map(mode_label),MODES.iter().position(|v|*v==mode),
+            move|bp,f,ctx,change| {
+                let ChoiceChange::Pick(index)=change else{return;};
+                if let Some(&mode)=MODES.get(index){
+                    stage(bp,f,ctx,turn,review,ChatPolicyEdit::Mode(mode),true);
+                }
+            }));
+    rows[3]=toggle(FRIENDS,t!("Exclude friends from filtering"),"",friends,
+        act(move|bp,f,ctx|stage(bp,f,ctx,turn,review,ChatPolicyEdit::ExcludeFriends(!friends),false)));
+}
+
+fn draft_label(draft:Draft)->String{
+    let before=draft.review.values();
+    match (draft.edit,before.text_filter_setting,before.ignore_friends) {
+        (ChatPolicyEdit::Mode(next),ChatPolicyField::Value(old),_) =>
+            format!("{}: {} → {}",t!("Text filter setting"),mode_label(old),mode_label(next)),
+        (ChatPolicyEdit::ExcludeFriends(next),_,ChatPolicyField::Value(old)) =>
+            format!("{}: {} → {}",t!("Exclude friends from filtering"),
+                if old{t!("Yes")}else{t!("No")},if next{t!("Yes")}else{t!("No")}),
+        _=>t!("Not confirmed").into(),
+    }
+}
+
 /// Return Some only while the actual policy subpage owns this section.
 /// Its data is never persisted or re-exposed on the parent.
 pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context)->Option<Vec<Row>>{
@@ -345,14 +446,35 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
     if turn.visit.is_none(){return None;}
     let review=bp.settings.chat_filter.current.as_mut()?;
     let observed=status(&mut review.visit,origin,&f.app.state);
+    let readback=if let ChatPolicyStatus::Reported(values)=observed{
+        review.visit.review(&f.app.state).filter(|r|r.values()==values)
+    }else{None};
+    // Any expiry/hint/session change/re-read retires the old unconfirmed draft.
+    if review.draft.is_some_and(|d|Some(d.review)!=readback){review.draft=None;review.unconfirmed=true;}
+    let draft=review.draft;
+    let failed=review.unconfirmed;
     if let Some(after)=review.visit.repaint_after(){
         ctx.request_repaint_after(after.max(std::time::Duration::from_millis(10)));
     }
     let mut rows=readout_rows(observed);
+    if let Some(draft)=draft{
+        rows[0]=Row::Info{label:title(),value:t!("Current readback").into()};
+        rows.push(Row::Info{label:t!("Review changes").into(),value:draft_label(draft)});
+        rows.push(action_row(CONFIRM,icons::CHECK,t!("Confirm change"),act(move|bp,f,ctx|
+            confirm(bp,f,ctx,turn,draft))));
+        rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|{
+            if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){back(bp);ctx.request_repaint();}
+        })));
+    }else if !failed{
+        if let Some(readback)=readback{edit_rows(&mut rows,turn,readback);}
+    }
+    if failed || matches!(observed,ChatPolicyStatus::Failed(ChatPolicyFailure::Changed|ChatPolicyFailure::Unconfirmed)){
+        rows.push(Row::Info{label:t!("Not confirmed").into(),value:t!("Refresh").into()});
+    }
     rows.push(action_row(BACK,icons::CARET_LEFT,t!("Back"),act(move|bp,f,ctx|{
         if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){back(bp);ctx.request_repaint();}
     })));
-    if can_read(origin,observed,observed){
+    if draft.is_none()&&can_read(origin,observed,observed){
         let caption=match observed{
             ChatPolicyStatus::NotRequested=>t!("Read"),
             ChatPolicyStatus::Reported(_)=>t!("Refresh"),
@@ -385,7 +507,7 @@ mod tests {
         s.account="synthetic".into();s
     }
     fn review(o:Origin,id:u64)->Review{
-        Review{origin:o,visit:ChatPolicyVisit::new(ChatPolicyScope::new(o.owner,o.login,id).unwrap()).unwrap(),parent_scroll:(23.0,24.0)}
+        Review{origin:o,visit:ChatPolicyVisit::new(ChatPolicyScope::new(o.owner,o.login,id).unwrap()).unwrap(),parent_scroll:(23.0,24.0),draft:None,unconfirmed:false}
     }
     #[test]
     fn w52_chat_filter_explicit_gate_one_gesture_and_current_visit(){
@@ -512,4 +634,41 @@ mod tests {
         assert!(ui.retire());assert!(ui.current.is_none());assert_eq!(ui.generation,1);
         assert_ne!(next_visit(),next_visit());
     }
+    #[test]
+    fn w52_chat_filter_native_modes_and_exact_dropdown_origin_are_not_confirmation(){
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        bp.settings.chat_filter.current=Some(review(origin(),41));
+        let mode=ChatFilterSetting::Enabled;
+        assert_eq!(MODES.len(),3);
+        assert!(!MODES.contains(&ChatFilterSetting::SteamLabOptedOut));
+        assert!(ChatPolicyEdit::Mode(mode).desired(client::chat_policy::ChatPolicyValues{
+            text_filter_setting:ChatPolicyField::Value(mode),ignore_friends:ChatPolicyField::Value(false)}).is_none());
+        let row=|key:&str| {
+            let step=menu_step(MODES.into_iter().map(mode_label),Some(0),|_,_,_,_|panic!("opening is not selection"));
+            let root=ListedChoiceOrigin{section:FRIENDS_CHAT,row:row_id(key),
+                title:"synthetic".into(),value:mode_label(mode),options:step.menu.clone().unwrap()};
+            (root,step)
+        };
+        let (wrong,step)=row(FRIENDS);
+        bp.settings.listed_dropdown.route_row(&ctx,wrong,step,true);
+        assert!(!own_choice(&bp));
+        bp.settings.listed_dropdown.close(&ctx);
+        // Independent real picker context avoids pretending a close/open in
+        // the same frame is a fresh physical input.
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        bp.settings.chat_filter.current=Some(review(origin(),42));
+        let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+            let (right,step)=row(MODE);
+            bp.settings.listed_dropdown.route_row(ui.ctx(),right,step,true);
+            assert!(own_choice(&bp));
+            assert!(bp.settings.chat_filter.current.as_ref().unwrap().draft.is_none());
+            assert_eq!(bp.settings.chat_filter.generation,0);
+        });
+        output.textures_delta.clear();
+        bp.settings.listed_dropdown.close(&ctx);
+        assert!(!own_choice(&bp));
+    }
+
 }

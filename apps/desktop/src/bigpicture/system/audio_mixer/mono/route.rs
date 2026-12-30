@@ -7,7 +7,8 @@
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-use super::NODE_PREFIX as PREFIX;
+use super::{NODE_PREFIX as PREFIX, RECEIPT_AGE};
+use std::time::Instant;
 const ROUTE_KEY: &str = "default.audio.sink";
 const CONFIGURED_KEY: &str = "default.configured.audio.sink";
 const TYPE_JSON: &str = "Spa:String:JSON";
@@ -295,6 +296,12 @@ impl RestoreAuthority {
         self == Self::Published
     }
 
+    // Both the re-probe and the write must fit inside the lease's last
+    // verified receipt window. An old matching graph is not fresh authority.
+    fn within_window(self, now: Instant, deadline: Instant) -> bool {
+        self.permits_probe() && now < deadline
+    }
+
     fn target<'a>(
         self,
         plan: &'a Plan,
@@ -304,6 +311,14 @@ impl RestoreAuthority {
     ) -> Option<&'a str> {
         (self.permits_probe() && plan.can_restore(graph, pid, inlet))
             .then_some(plan.target.node.name.as_str())
+    }
+
+    fn release_target<'a>(
+        self, plan: &'a Plan, graph: &Graph, pid: u32,
+        inlet: Option<&Node>, outlet: Option<&Node>,
+    ) -> Option<&'a str> {
+        self.target(plan, graph, pid, inlet)
+            .filter(|_| plan.readback(Some(graph), pid, inlet, outlet) == Readback::Confirmed)
     }
 }
 
@@ -527,6 +542,7 @@ mod runtime {
         outlet: Option<Node>,
         released: bool,
         restore: RestoreAuthority,
+        restore_deadline: Instant,
         _exclusive: Exclusive,
     }
     impl Lease {
@@ -544,6 +560,7 @@ mod runtime {
                 outlet: None,
                 released: false,
                 restore: RestoreAuthority::default(),
+                restore_deadline: Instant::now(),
                 _exclusive: exclusive,
             };
             if !lease.start(current) { return Err(!lease.release()); }
@@ -572,7 +589,8 @@ mod runtime {
                         // Resample only in the original confirmation window.
                         // A proved route change retires this attempt, rather
                         // than allowing a later sample to revive its lease.
-                        let confirm_until = Instant::now() + Duration::from_millis(1800);
+                        let confirm_until = Instant::now() + RECEIPT_AGE;
+                        self.restore_deadline = confirm_until;
                         let confirm_current = || current() && Instant::now() < confirm_until;
                         let mut saw_inlet_default = graph.default == self.plan.inlet;
                         while confirm_current() && self.alive() {
@@ -588,7 +606,10 @@ mod runtime {
                             }
                             if !confirm_current() || !self.alive() { return false; }
                             match readback {
-                                Readback::Confirmed => return true,
+                                Readback::Confirmed => {
+                                    self.restore_deadline = Instant::now() + RECEIPT_AGE;
+                                    return true;
+                                }
                                 Readback::Revoked => return false,
                                 Readback::Unavailable => std::thread::sleep(Duration::from_millis(40)),
                             }
@@ -617,6 +638,9 @@ mod runtime {
             if !current() || !self.alive() {
                 return Readback::Revoked;
             }
+            if readback == Readback::Confirmed {
+                self.restore_deadline = Instant::now() + RECEIPT_AGE;
+            }
             readback
         }
 
@@ -631,11 +655,22 @@ mod runtime {
             // Do not let a later equal-looking snapshot reacquire a revoked
             // write. A lease that did not publish the default owns only its
             // nodes. Healthy Off still revalidates before restoring.
-            let restored = if self.restore.permits_probe() && self.alive() {
-                observe(&|| true).is_some_and(|graph| {
-                    self.restore.target(&self.plan, &graph, pid, self.inlet.as_ref())
-                        .is_none_or(|name| set_default(name, &|| true))
-                })
+            let authority = self.restore;
+            let deadline = self.restore_deadline;
+            let fresh = || authority.within_window(Instant::now(), deadline);
+            let restored = if fresh() && self.alive() {
+                match observe(&fresh) {
+                    Some(graph) if fresh() => {
+                        self.restore.release_target(&self.plan, &graph, pid,
+                            self.inlet.as_ref(), self.outlet.as_ref())
+                            .is_none_or(|name| !fresh() || set_default(name, &fresh))
+                    }
+                    // A probe that exhausts the receipt window has no write
+                    // authority. Stop our child and let current session policy
+                    // resolve the default; do not revive a past endpoint.
+                    _ if !fresh() => true,
+                    _ => false,
+                }
             } else {
                 true
             };
@@ -947,6 +982,75 @@ mod tests {
             Readback::Revoked
         );
         assert!(replaced.target(&plan, &active, 44, Some(&inlet)).is_none());
+    }
+
+    #[test]
+    fn w52_mono_release_probe_never_reacquires_expired_default() {
+        let mut rows = graph_rows();
+        let original_name = "alsa_output.card.stereo";
+        let plan = Plan::new(&graph(&rows, original_name).unwrap(), "release").unwrap();
+        create(&mut rows, &plan);
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = active.pair(&plan, 44, &plan.target).unwrap();
+        let mut authority = RestoreAuthority::default();
+        let at = Instant::now();
+        let deadline = at + RECEIPT_AGE;
+        assert!(!authority.within_window(at, deadline));
+        authority.published();
+        assert!(authority.within_window(at, deadline));
+        assert_eq!(authority.release_target(&plan, &active, 44, Some(&inlet), Some(&outlet)), Some(original_name));
+        // A manual per-app output change after the last poll but before Off's
+        // final probe cannot restore the old default, despite owned inlet.
+        let mut bypass = rows.clone();
+        bypass.push(json!({"id":17,"type":"PipeWire:Interface:Link","info":{
+            "output-node-id":777,"output-port-id":778,"input-node-id":5,"input-port-id":6,"state":"active"}}));
+        let bypass = graph(&bypass, &plan.inlet).unwrap();
+        assert!(authority.target(&plan, &bypass, 44, Some(&inlet)).is_some());
+        assert!(authority.release_target(&plan, &bypass, 44, Some(&inlet), Some(&outlet)).is_none());
+        // Off was requested with a current receipt, but a slow final probe
+        // consumes the remaining authority. Same graph cannot authorize write.
+        assert!(authority.within_window(deadline - std::time::Duration::from_millis(1), deadline));
+        assert!(!authority.within_window(deadline, deadline));
+        assert!(!authority.within_window(deadline + RECEIPT_AGE, deadline));
+        authority.retire();
+        assert!(!authority.within_window(at, deadline));
+        assert!(authority.target(&plan, &active, 44, Some(&inlet)).is_none());
+    }
+
+    #[test]
+    fn w52_mono_per_app_manual_levels_follow_actual_sink_after_release() {
+        use super::super::super::parse_pulse_stream_sample;
+        fn row(index: u32, sink: u32, object: u64, pid: u32, left: u32, right: u32, mute: &str, name: &str, group: &str) -> String {
+            format!("Sink Input #{index}\n    Sink: {sink}\n    Mute: {mute}\n    Channel Map: front-left,front-right\n    Volume: front-left: {left} / {}% / 0.00 dB, front-right: {right} / {}% / 0.00 dB\n    Properties:\n        object.serial = \"{object}\"\n        pipewire.sec.pid = \"{pid}\"\n        node.name = \"{name}\"\n        node.group = \"{group}\"\n        application.name = \"fixture\"\n", left * 100 / 65536, right * 100 / 65536)
+        }
+        let verify = |raw: &str, sink: u32, level: u8, muted: bool| {
+            let sample = parse_pulse_stream_sample(raw);
+            assert_eq!(sample.streams.len(), 2);
+            let game = sample.streams.iter().find(|s| s.stream_id == "41").unwrap();
+            let player = sample.streams.iter().find(|s| s.stream_id == "42").unwrap();
+            assert_eq!(game.pulse_receipt.unwrap().sink, sink);
+            assert_eq!(game.observed_pulse_volume(), Some(level));
+            assert_eq!(game.observed_pulse_mute(), Some(muted));
+            assert_eq!(player.observed_pulse_volume(), Some(25));
+            assert_eq!(player.observed_pulse_mute(), Some(true));
+            assert_eq!(sample.gains.len(), 2);
+        };
+        let sample = |sink, gain, mute| {
+            row(41, sink, 410, 101, gain, gain, mute, "game", "game")
+                + &row(42, sink, 420, 102, 16384, 16384, "yes", "player", "player")
+        };
+        verify(&sample(5, 32768, "no"), 5, 50, false);
+        // Mono inlet is a routing node, not a third independently mutable app.
+        let active = sample(9, 32768, "no") + &row(43, 5, 430, 44, 65536, 65536, "no",
+            "aurora.accessibility.mono.44-1.out", "aurora.accessibility.mono.44-1");
+        verify(&active, 9, 50, false);
+        // Explicit user adjustment while routed via mono is actual data, not
+        // an activation-time volume/mute snapshot to replay at Off.
+        verify(&sample(9, 49152, "yes"), 9, 75, true);
+        verify(&sample(21, 49152, "yes"), 21, 75, true);
+        let args = Plan::route_args("alsa_output.card.stereo").unwrap();
+        assert_eq!(&args[..4], ["-n", "default", "0", ROUTE_KEY]);
+        assert!(!args.iter().any(|arg| arg.contains("volume") || arg.contains("mute") || arg.contains("configured")));
     }
 
     #[test]

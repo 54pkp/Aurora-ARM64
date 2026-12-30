@@ -25,6 +25,9 @@ pub(super) enum Decision { Continue, Cancel, Unchanged, Save(NativeCommandEdit) 
 pub(super) struct Draft {
     original: NativeCommandEdit,
     edit: NativeCommandEdit,
+    // Draft-local values, keyed by stable command ID and activation kind.
+    // Switching kinds must not reset a previously configured duration.
+    remembered_timings: Vec<(u32, NativeActivator)>,
     page: Page,
     focus: Option<Row>,
     revision: u64,
@@ -113,7 +116,7 @@ impl Draft {
         };
         let next_id=match &edit {NativeCommandEdit::Program(p)=>p.commands.iter().map(|c|c.id).max()
             .unwrap_or(0).checked_add(1).unwrap_or(0),_=>1};
-        Some(Self{original:edit.clone(),edit,page:Page::List,focus:None,revision:1,next_id,before_first_paint:true,armed:false})
+        Some(Self{original:edit.clone(),edit,remembered_timings:Vec::new(),page:Page::List,focus:None,revision:1,next_id,before_first_paint:true,armed:false})
     }
     pub(super) fn revision(&self)->u64 {self.revision}
     pub(super) fn changed(&self)->bool {self.edit!=self.original}
@@ -144,6 +147,18 @@ impl Draft {
     }
     fn command_mut(&mut self,id:u32)->Option<&mut NativeCommand> {
         self.commands_mut()?.iter_mut().find(|c|c.id==id)
+    }
+    fn remember_timing(&mut self,id:u32,activator:NativeActivator) {
+        if timing(activator).is_none() {return;}
+        if let Some((_,old))=self.remembered_timings.iter_mut().find(|(command,old)|
+            *command==id && activator_choice(*old)==activator_choice(activator)) {
+            *old=activator;
+        }else{self.remembered_timings.push((id,activator));}
+    }
+    fn remembered_activator(&self,id:u32,choice:NativeActivator)->NativeActivator {
+        if let Some(c)=self.command(id) && activator_choice(c.activator)==choice {return c.activator;}
+        self.remembered_timings.iter().find(|(command,a)|*command==id && activator_choice(*a)==choice)
+            .map(|(_,a)|*a).unwrap_or(choice)
     }
     fn go(&mut self,page:Page,focus:Option<Row>) {
         self.page=page;self.focus=focus;
@@ -231,7 +246,10 @@ impl Draft {
                 if self.command(id).is_some(){
                     for a in [NativeActivator::Press,NativeActivator::LongPress{hold_ms:500},
                         NativeActivator::DoublePress{window_ms:300},NativeActivator::HoldRepeat{period_ms:100}] {
-                        rows.push((ChooseActivator(a),activator_label(a).into()));
+                        let value=self.remembered_activator(id,a);
+                        let label=if let Some(ms)=timing(value){format!("{} ({ms} ms)",activator_label(a))}
+                            else{activator_label(a).into()};
+                        rows.push((ChooseActivator(a),label));
                     }
                 }
                 rows.push((Back,t!("Cancel").into()));
@@ -261,8 +279,8 @@ impl Draft {
             Cancel=>return Decision::Cancel,
             Save=>return if !self.changed(){Decision::Unchanged}else if matches!(&self.edit,
                 NativeCommandEdit::Program(p) if !p.valid()){Decision::Continue}else{Decision::Save(self.edit.clone())},
-            Inherit=>{self.edit=NativeCommandEdit::Inherit;self.go(Page::List,Some(Save));}
-            Unbound=>{self.edit=NativeCommandEdit::Unbound;self.go(Page::List,Some(Save));}
+            Inherit=>{self.edit=NativeCommandEdit::Inherit;self.remembered_timings.clear();self.go(Page::List,Some(Save));}
+            Unbound=>{self.edit=NativeCommandEdit::Unbound;self.remembered_timings.clear();self.go(Page::List,Some(Save));}
             Main(id)=>self.go(Page::Main(id),None),
             AddMain=>self.go(Page::Target(Slot::New),None),
             EditTarget(slot)=>{
@@ -313,11 +331,18 @@ impl Draft {
                 }
             },
             ChooseActivator(a)=>if let Page::Activator(id)=self.page {
-                if let Some(c)=self.command_mut(id){ if std::mem::discriminant(&c.activator)!=std::mem::discriminant(&a){c.activator=a;} }
+                if let Some(old)=self.command(id).map(|c|c.activator){
+                    let next=self.remembered_activator(id,a);
+                    self.remember_timing(id,old);
+                    if let Some(c)=self.command_mut(id){c.activator=next;}
+                }
                 self.go(Page::Main(id),Some(EditActivator(id)));
             },
             ChooseTiming(ms)=>if let Page::Timing(id)=self.page {
-                if let Some(c)=self.command_mut(id){if let Some(a)=with_timing(c.activator,ms){c.activator=a;}}
+                if let Some(a)=self.command(id).and_then(|c|with_timing(c.activator,ms)){
+                    if let Some(c)=self.command_mut(id){c.activator=a;}
+                    self.remember_timing(id,a);
+                }
                 self.go(Page::Main(id),Some(EditTiming(id)));
             },
             MoveMain(id,down)=>{
@@ -340,6 +365,7 @@ impl Draft {
                     cs.remove(i);
                     neighbor=cs.get(i).or_else(||i.checked_sub(1).and_then(|j|cs.get(j))).map(|c|Main(c.id));
                 }
+                self.remembered_timings.retain(|(command,_)|*command!=id);
                 if self.commands().is_empty(){self.edit=NativeCommandEdit::Inherit;}
                 self.go(Page::List,neighbor.or(Some(if self.next_id!=0 {AddMain}else{Cancel})));
             }
@@ -504,6 +530,78 @@ mod tests {
         assert!(face_neutral([(0,0),(0x4000,0)]));
         assert!(!face_neutral([(0x1000,0),(0,0)]));
         assert!(!face_neutral([(0,0x2000)]));
+    }
+
+    #[test]
+    fn w52_pad_command_timing_roundtrip_keeps_nonpreset_values_by_command_and_kind(){
+        use Row::*;
+        let starting=NativeCommandProgram{commands:vec![
+            NativeCommand{id:7,target:NativeTarget::X,activator:NativeActivator::LongPress{hold_ms:647},
+                subcommands:vec![NativeTarget::Y,NativeTarget::B]},
+            NativeCommand{id:11,target:NativeTarget::Y,activator:NativeActivator::DoublePress{window_ms:357},
+                subcommands:vec![NativeTarget::X]},
+        ]};
+        let mut d=Draft::new(None,Some(&starting)).unwrap();
+        let selected=|d:&Draft|{let (_,rows,i)=d.options();rows[i].0};
+        let long=NativeActivator::LongPress{hold_ms:500};
+        let double=NativeActivator::DoublePress{window_ms:300};
+        d.choose(Main(7));
+        d.choose(EditTiming(7));
+        assert_eq!(selected(&d),ChooseTiming(647));
+        assert_eq!(d.choose(ChooseTiming(646)),Decision::Continue,"unlisted duration cannot silently submit");
+        assert_eq!(selected(&d),ChooseTiming(647));
+        assert!(d.back());
+        d.choose(EditActivator(7));
+        assert_eq!(selected(&d),ChooseActivator(long));
+        assert!(d.options().1.iter().any(|(r,label)|*r==ChooseActivator(long)&&label.contains("647 ms")));
+        assert!(d.back());
+        assert!(!d.changed());
+        d.choose(EditActivator(7));
+        d.choose(ChooseActivator(double));
+        d.choose(EditTiming(7));
+        d.choose(ChooseTiming(400));
+        d.choose(EditActivator(7));
+        d.choose(ChooseActivator(long));
+        d.choose(EditTiming(7));
+        assert_eq!(selected(&d),ChooseTiming(647));
+        d.choose(ChooseTiming(750));
+        d.choose(EditActivator(7));
+        d.choose(ChooseActivator(NativeActivator::Press));
+        d.choose(EditActivator(7));
+        d.choose(ChooseActivator(double));
+        d.choose(EditTiming(7));
+        assert_eq!(selected(&d),ChooseTiming(400));
+        assert!(d.back());
+        d.choose(EditActivator(7));
+        d.choose(ChooseActivator(long));
+        d.choose(EditTiming(7));
+        assert_eq!(selected(&d),ChooseTiming(750));
+        assert!(d.back());
+        d.choose(OpenSub(7,1));
+        d.choose(MoveSub(7,1,false));
+        assert!(d.back());
+        assert_eq!(selected(&d),OpenSub(7,0));
+        d.choose(MoveMain(7,true));
+        assert!(d.back());
+        assert_eq!(selected(&d),Main(7));
+        d.choose(Main(11));
+        d.choose(EditTiming(11));
+        assert_eq!(selected(&d),ChooseTiming(357),"another command retains its independent exact value");
+        assert!(d.back());assert!(d.back());
+        let Decision::Save(NativeCommandEdit::Program(p))=d.choose(Save) else{panic!("explicit proposal");};
+        assert!(p.valid());
+        assert_eq!(p.commands[0],starting.commands[1]);
+        assert_eq!(p.commands[1],NativeCommand{id:7,target:NativeTarget::X,activator:NativeActivator::LongPress{hold_ms:750},
+            subcommands:vec![NativeTarget::B,NativeTarget::Y]});
+        assert_eq!(d.choose(Cancel),Decision::Cancel);
+        let mut reopened=Draft::new(None,Some(&starting)).unwrap();
+        reopened.choose(Main(7));reopened.choose(EditTiming(7));
+        assert_eq!(selected(&reopened),ChooseTiming(647),"cancel leaves source unchanged");
+        assert!(reopened.back());assert!(reopened.back());
+        assert_eq!(reopened.choose(Save),Decision::Unchanged);
+        let mut committed=Draft::new(None,Some(&p)).unwrap();
+        committed.choose(Main(7));committed.choose(EditTiming(7));
+        assert_eq!(selected(&committed),ChooseTiming(750),"saved exact value survives reopen");
     }
 
     #[test]

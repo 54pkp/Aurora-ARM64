@@ -107,6 +107,7 @@ fn request_name(request: &Request) -> &'static str {
         Request::InputLayoutApplied { .. } => "InputLayoutApplied",
         Request::InputActionContext { .. } => "InputActionContext",
         Request::InputActionObserved(..) => "InputActionObserved",
+        Request::NativeRightOpen {..} => "NativeRightOpen",
         Request::Overlay { .. } => "Overlay",
         Request::TextInputOpen { .. } => "TextInputOpen",
         Request::TextInputDismiss { .. } => "TextInputDismiss",
@@ -157,6 +158,22 @@ pub fn request(req: Request) -> Option<Reply> {
         }
     };
     exchange(&file, token, req, what, started)
+}
+
+/// This optional endpoint is only bootstrapped on the *same* concrete managed
+/// loopback target. Never reread an address/token pair after validating it.
+#[cfg(target_os="linux")]
+pub(crate) fn native_right_bootstrap(bootstrap:&str,token:&str,req:Request)->Option<Reply>{
+    if !matches!(&req,Request::NativeRightOpen{..}) || token.len()!=32 || !token.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+    let ports=bootstrap.strip_prefix("tcp:127.0.0.1:")?;
+    let port=|s:&str|(!s.is_empty() && s.bytes().all(|b|b.is_ascii_digit())).then(||s.parse::<u16>().ok()).flatten().filter(|n|*n!=0);
+    let mut xs=ports.split('/');let main=port(xs.next()?)?;
+    if xs.next().is_some_and(|s|port(s).is_none()) || xs.next().is_some(){return None;}
+    let address=std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST,main));
+    let limit=Duration::from_millis(100);let t=Instant::now();
+    let stream=std::net::TcpStream::connect_timeout(&address,limit).ok()?;
+    stream.set_read_timeout(Some(limit)).ok()?;stream.set_write_timeout(Some(limit)).ok()?;
+    exchange(&stream,token.to_owned(),req,"NativeRightOpen",t)
 }
 
 const MAX_IPC_REPLY: u64 = 64 << 20;

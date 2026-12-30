@@ -1,6 +1,9 @@
 //! Uncommitted native automatic admission, separate from admitted workers.
 use super::{InstallRequest, LocalClockTime, ThrottlePolicy, auto_guard::Release};
 use model::SteamId;
+use std::{path::{Path, PathBuf}, sync::{Arc, Weak}};
+#[path = "deferred_time.rs"]
+mod deferred_time;
 
 fn valid(time: LocalClockTime) -> bool { time.hour < 24 && time.minute < 60 }
 
@@ -22,16 +25,43 @@ pub(crate) fn admit<T>(
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn local_now() -> Option<LocalClockTime> {
-    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .ok().and_then(|dt| libc::time_t::try_from(dt.as_secs()).ok())?;
+    let local = local_parts(unix_now()?)?;
+    if !(0..24).contains(&local.tm_hour) || !(0..60).contains(&local.tm_min) { return None; }
+    Some(LocalClockTime { hour: local.tm_hour as u8, minute: local.tm_min as u8 })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn unix_now() -> Option<i64> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs().try_into().ok()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn local_parts(unix: i64) -> Option<libc::tm> {
+    let unix = libc::time_t::try_from(unix).ok()?;
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
     // POSIX writes a local tm into this stack buffer, or returns null.
     let local = unsafe {
         if libc::localtime_r(&unix, tm.as_mut_ptr()).is_null() { return None; }
         tm.assume_init()
     };
-    if !(0..24).contains(&local.tm_hour) || !(0..60).contains(&local.tm_min) { return None; }
-    Some(LocalClockTime { hour: local.tm_hour as u8, minute: local.tm_min as u8 })
+    Some(local)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn offset_at(unix: i64) -> Option<i32> { local_parts(unix)?.tm_gmtoff.try_into().ok() }
+
+fn plan_window(policy: &ThrottlePolicy) -> Option<(u16, u16)> {
+    let w = policy.allowed_window?;
+    (policy.auto_updates_enabled && valid(w.start) && valid(w.end) && w.start != w.end)
+        .then(|| (w.start.minutes_since_midnight(), w.end.minutes_since_midnight()))
+}
+
+struct Booking {
+    opening: deferred_time::Opening,
+    revision: u64,
+    library: PathBuf,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    target: Option<super::odin::Target>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +89,8 @@ struct PublishedOffer {
     epoch: u64,
     release: Option<Release>,
     publication: std::sync::Arc<()>,
+    // Only the actor's retained candidate owns the timer. The UI cannot keep it alive.
+    booking: Weak<Booking>,
 }
 
 struct OfferHandle {
@@ -88,7 +120,7 @@ impl Drop for OfferHandle {
 }
 
 #[derive(Clone)]
-pub struct AutomaticUpdateIntent(std::sync::Arc<OfferHandle>);
+pub struct AutomaticUpdateIntent(std::sync::Arc<OfferHandle>, Option<super::ScheduleWindow>);
 
 impl AutomaticUpdateBook {
     pub fn seen(&self, app: model::AppId, release: &Option<Release>) -> bool {
@@ -107,10 +139,33 @@ impl AutomaticUpdateBook {
             .is_some_and(|r| r.owner == owner && r.epoch == epoch && r.release == release) { return None; }
         let publication = std::sync::Arc::new(());
         rows.admitted.remove(&app);
-        rows.pending.insert(app, PublishedOffer { owner, epoch, release, publication: publication.clone() });
+        rows.pending.insert(app, PublishedOffer { owner, epoch, release, publication: publication.clone(), booking: Weak::new() });
         Some(AutomaticUpdateIntent(std::sync::Arc::new(OfferHandle {
             rows: std::sync::Arc::downgrade(&self.0), app, publication,
-        })))
+        }), None))
+    }
+
+    fn booked(&self, owner: SteamId, epoch: u64, app: model::AppId, library: &Path, release: &Release,
+        rule: (&ThrottlePolicy, u64), now: i64, offset: impl Fn(i64) -> Option<i32>) -> Option<Arc<Booking>> {
+        let window = plan_window(rule.0)?;
+        let rows = self.0.lock().ok()?;
+        let row = rows.pending.get(&app)?;
+        if (row.owner, row.epoch) != (owner, epoch) || row.release.as_ref() != Some(release) { return None; }
+        let plan = row.booking.upgrade()?;
+        (plan.library == library && plan.revision == rule.1 && plan.opening.current(now, window, offset))
+            .then_some(plan)
+    }
+
+    /// Display-only. No offer, worker, scan, queue write, or scheduler timer is created here.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn planned_local_time(&self, owner: SteamId, epoch: u64, app: model::AppId, library: &Path,
+        release: &Release, expected: super::ScheduleWindow, volume: &local::odin_storage::LibraryId) -> Option<String> {
+        let (policy, rev) = super::automatic_plan_policy();
+        if policy.allowed_window != Some(expected) { return None; }
+        let plan = self.booked(owner, epoch, app, library, release, (&policy, rev), unix_now()?, offset_at)?;
+        if !plan.target.as_ref()?.matches_update_volume(volume) { return None; }
+        let t = local_parts(plan.opening.unix)?;
+        Some(format!("{:04}-{:02}-{:02} {:02}:{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min))
     }
 
     pub fn revoke(&mut self, app: model::AppId) {
@@ -143,6 +198,11 @@ impl Drop for AutomaticUpdateBook {
 }
 
 impl AutomaticUpdateIntent {
+    /// A closed-window discovery is only a proposal for the actor's timer.
+    /// It cannot spend the first-pinning path on receipt of the command.
+    pub fn for_window(mut self, window: super::ScheduleWindow) -> Self { self.1 = Some(window); self }
+    pub(crate) fn prepare_window(&self) -> Option<super::ScheduleWindow> { self.1 }
+
     fn valid(&self, rows: &OfferRows, scope: AdmissionScope, app: model::AppId, release: Option<&Release>) -> bool {
         self.0.app == app && self.0.matches(rows) && rows.pending.get(&app).is_some_and(|row|
             row.owner == scope.owner && row.epoch == scope.login_epoch && row.release.as_ref() == release)
@@ -173,9 +233,48 @@ pub(crate) struct DeferredAutomatic {
     pub intent: AutomaticUpdateIntent,
     pub request: InstallRequest,
     pub release: Release,
+    booking: Option<Arc<Booking>>,
 }
 
 impl DeferredAutomatic {
+    pub(crate) fn new(scope: AdmissionScope, intent: AutomaticUpdateIntent, request: InstallRequest, release: Release) -> Self {
+        Self { scope, intent, request, release, booking: None }
+    }
+
+    pub(crate) fn deadline(&self) -> Option<std::time::SystemTime> {
+        let unix = self.booking.as_ref()?.opening.unix.try_into().ok()?;
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(unix))
+    }
+
+    pub(crate) fn unplan(&mut self) { self.booking = None; }
+
+    fn arm(&mut self, rule: (&ThrottlePolicy, u64), now: i64, offset: impl Fn(i64) -> Option<i32>) -> bool {
+        let window = plan_window(rule.0);
+        if let (Some(plan), Some(window)) = (&self.booking, window)
+            && plan.revision == rule.1 && plan.opening.current(now, window, &offset) { return true; }
+        self.unplan();
+        let Some(opening) = window.and_then(|w| deferred_time::Opening::next(now, w, &offset)) else { return false; };
+        let Some(book) = self.intent.0.rows.upgrade() else { return false; };
+        let Ok(mut rows) = book.lock() else { return false; };
+        let app = self.request.app_id;
+        if !self.intent.valid(&rows, self.scope, app, Some(&self.release)) { return false; }
+        let Some(row) = rows.pending.get_mut(&app) else { return false; };
+        let plan = Arc::new(Booking { opening, revision: rule.1, library: self.request.library.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: self.request.target.clone(),
+        });
+        row.booking = Arc::downgrade(&plan);
+        self.booking = Some(plan);
+        true
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn arm_current(&mut self) -> bool {
+        let Some(now) = unix_now() else { self.unplan(); return false; };
+        let (policy, rev) = super::automatic_plan_policy();
+        self.arm((&policy, rev), now, offset_at)
+    }
+
     pub(crate) fn release_current(&self, scope: AdmissionScope, current: Option<&Release>) -> bool {
         self.scope.owner != 0 && self.scope == scope && current == Some(&self.release)
             && self.release.valid_for(&self.request.branch)
@@ -276,7 +375,7 @@ mod tests {
         assert!(!b.current(AdmissionScope { login_epoch: 5, ..s }, 42, Some(&replacement)));
         drop(a);
         assert!(another.current(s, 43, Some(&r)));
-        let waiting = DeferredAutomatic { scope: s, intent: b.clone(), request: native_request(), release: replacement.clone() };
+        let waiting = DeferredAutomatic::new(s, b.clone(), native_request(), replacement.clone());
         assert!(!waiting.release_current(AdmissionScope { generation: 10, ..s }, Some(&replacement)));
         assert!(b.current(s, 42, Some(&replacement)));
         book.clear(); // logout, then switch back to the same numeric owner
@@ -290,12 +389,64 @@ mod tests {
     }
 
     #[test]
+    fn m23_deferred_actor_deadline_binding_revoke_and_same_game_replacement() {
+        let scope = sample_scope();
+        let mut book = AutomaticUpdateBook::default();
+        let app = 42;
+        let old = release(77);
+        let new = release((1_u64 << 32) + 77);
+        let clock = |_| Some(0);
+        let now = 12 * 3600 + 31;
+        let utc_at = 22 * 3600;
+        let window = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(22, 6)), ..Default::default() };
+        let path = Path::new("fixture-library");
+        let intent = book.publish(scope.owner, scope.login_epoch, app, Some(old.clone())).unwrap()
+            .for_window(window.allowed_window.unwrap());
+        let read = |b: &AutomaticUpdateBook, app, library: &Path, rel: &Release, rev| {
+            b.booked(scope.owner, scope.login_epoch, app, library, rel, (&window, rev), now, clock)
+                .map(|p| p.opening.unix)
+        };
+        // A preference and published offer do not produce a per-game appointment.
+        assert_eq!(read(&book, app, path, &old, 8), None);
+        let mut pending = DeferredAutomatic::new(scope, intent.clone(), native_request(), old.clone());
+        assert!(pending.arm((&window, 8), now, clock));
+        assert_eq!(pending.deadline(), std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(utc_at as u64)));
+        assert_eq!(read(&book, app, path, &old, 8), Some(utc_at));
+        assert_eq!(read(&book, app + 1, path, &old, 8), None);
+        assert_eq!(read(&book, app, Path::new("other-volume"), &old, 8), None);
+        assert_eq!(read(&book, app, path, &new, 8), None);
+        assert_eq!(read(&book, app, path, &old, 9), None); // changed away and back
+        assert!(book.booked(scope.owner + 1, scope.login_epoch, app, path, &old, (&window, 8), now, clock).is_none());
+        assert!(book.booked(scope.owner, scope.login_epoch + 1, app, path, &old, (&window, 8), now, clock).is_none());
+        // Polling while closed preserves the original attempt rather than sliding the deadline.
+        assert!(pending.arm((&window, 8), now + 5, clock));
+        assert_eq!(read(&book, app, path, &old, 8), Some(utc_at));
+        let changed = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(23, 7)), ..window };
+        assert!(pending.arm((&changed, 9), now + 10, clock));
+        assert_eq!(read(&book, app, path, &old, 8), None);
+        let next = book.publish(scope.owner, scope.login_epoch, app, Some(new.clone())).unwrap();
+        assert_eq!(read(&book, app, path, &new, 8), None);
+        drop(pending);
+        let mut replacement = DeferredAutomatic::new(scope, next.clone(), native_request(), new.clone());
+        assert!(replacement.arm((&window, 8), now, clock));
+        assert_eq!(read(&book, app, path, &new, 8), Some(utc_at));
+        // Manual preemption drops the actor timer, even if the offer still has a clone.
+        drop(replacement);
+        assert!(next.current(scope, app, Some(&new)));
+        assert_eq!(read(&book, app, path, &new, 8), None);
+        let mut resumed = DeferredAutomatic::new(scope, next, native_request(), new.clone());
+        assert!(resumed.arm((&window, 8), now, clock));
+        book.retain_pending(|_, _, _| false); // offline/revoked, actor need not have polled
+        assert_eq!(read(&book, app, path, &new, 8), None);
+    }
+
+    #[test]
     fn w52_deferred_automatic_candidate_same_owner_epoch_generation_release_only() {
         let scope = AdmissionScope { owner: 12, login_epoch: 4, generation: 9 };
         let release = Release { branch: "public".into(), build_id: 77 };
         let mut book = AutomaticUpdateBook::default();
         let intent = book.publish(scope.owner, scope.login_epoch, 42, Some(release.clone())).unwrap();
-        let candidate = DeferredAutomatic { scope, intent, request: native_request(), release: release.clone() };
+        let candidate = DeferredAutomatic::new(scope, intent, native_request(), release.clone());
         assert!(candidate.release_current(scope, Some(&release)));
         assert!(!candidate.release_current(AdmissionScope { owner: 13, ..scope }, Some(&release)));
         assert!(!candidate.release_current(AdmissionScope { login_epoch: 5, ..scope }, Some(&release)));

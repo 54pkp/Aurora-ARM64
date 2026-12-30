@@ -1789,6 +1789,141 @@ fn latest_at(state: &client::State, target: ChatTarget, now_unix: Option<u64>) -
     Some(Card { from, app: invite.app_id, time, ordinal, destination, friend })
 }
 
+/// A QAM row is only a local link to an already managed chat card. Neither
+/// the notification payload nor the chat prose can become a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) struct QamIncomingInvite {
+    pub(in crate::bigpicture) target: ChatTarget,
+    pub(in crate::bigpicture) identity: Id,
+    pub(in crate::bigpicture) time: u64,
+    from: SteamId,
+    app: AppId,
+}
+
+impl QamIncomingInvite {
+    pub(in crate::bigpicture) fn label(self, state: &client::State, private: bool) -> String {
+        if private { t!("New chat messages").to_owned() } else { caption(state, self.app) }
+    }
+}
+
+fn qam_invite_at(state: &client::State, login: GroupInviteLogin, target: ChatTarget,
+    now: u64, guard: &InviteGuard) -> Option<QamIncomingInvite>
+{
+    if state.steam_id != login.owner || state.launch_epoch != login.epoch { return None; }
+    let card = latest_at(state, target, Some(now))?;
+    if let ChatTarget::Group(group, room) = target {
+        let history = state.group_messages.get(&(group, room))?;
+        if history.iter().filter(|m| (m.group_id, m.chat_id, m.time, m.ordinal)
+            == (group, room, card.time, card.ordinal)).count() != 1 { return None; }
+    }
+    let tail = invite_id(state, target)?;
+    if guard.account_scope == Some(Id::unique(("bp-chat-invite-owner", state.steam_id)))
+        && (guard.retired.contains(&Some(tail))
+            || matches!(guard.decision(tail), InviteDecision::Dismissed | InviteDecision::Declined)
+            || (guard.last_online == Some(tail) && guard.session_scope != Some(
+                super::chat_history::reader_scope(login.owner, login.login, login.epoch, target))))
+    { return None; }
+    let identity = Id::unique(("qam-incoming-invite", login, target, card));
+    Some(QamIncomingInvite { target, identity, time: card.time, from: card.from, app: card.app })
+}
+
+pub(in crate::bigpicture) fn qam_incoming(
+    app: &crate::app::SteamApp, ctx: &egui::Context, in_game: bool,
+) -> Vec<QamIncomingInvite> {
+    let Some(login) = GroupInviteLogin::from_app(app) else { return Vec::new(); };
+    let state = &app.state;
+    let now = super::now_unix();
+    let guard = ctx.data(|d| d.get_temp::<InviteGuard>(guard_key(in_game))).unwrap_or_default();
+    let mut cards: Vec<_> = state.chats.iter().map(|(id, _)| ChatTarget::Friend(*id))
+        .chain(state.group_messages.iter().map(|(&(group, room), _)| ChatTarget::Group(group, room)))
+        .filter_map(|target| qam_invite_at(state, login, target, now, &guard)).collect();
+    cards.sort_by_key(|c| (std::cmp::Reverse(c.time), c.identity.value()));
+    if let Some(delay) = cards.iter().filter_map(|c| invite_expiry_delay(c.time, now)).min() {
+        ctx.request_repaint_after(delay);
+    }
+    cards
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum QamInviteNotice {
+    Ordinary,
+    Card(QamIncomingInvite),
+    Uncertain,
+}
+
+impl QamInviteNotice {
+    pub(in crate::bigpicture) fn identity(self) -> Option<Id> {
+        match self {
+            Self::Ordinary => None,
+            Self::Card(card) => Some(card.identity),
+            Self::Uncertain => Some(Id::unique("qam-invite-uncertain")),
+        }
+    }
+}
+
+/// kind/from/time alone are insufficient to route a group notification.
+/// Require an exact unique received message from the already typed history,
+/// not an AppID guess, raw JSON link, invitation prose or nearby timestamp.
+pub(in crate::bigpicture) struct QamInviteNoticeIndex {
+    rows: std::collections::HashMap<(SteamId, u64), (usize, Option<(ChatTarget, AppId)>)>,
+}
+
+impl QamInviteNoticeIndex {
+    pub(in crate::bigpicture) fn new<'a>(
+        state: &client::State, notices: impl Iterator<Item = &'a model::Notification>,
+    ) -> Self {
+        // Build once per bounded notification view, not once per notice or
+        // painted avatar. Only exact keys of kind13 are needed.
+        let mut rows: std::collections::HashMap<_, (usize, Option<(ChatTarget, AppId)>)> = notices
+            .filter(|n| n.kind == 13 && n.time != 0)
+            .filter_map(|n| n.from.filter(|&id| id != 0 && id != state.steam_id)
+                .map(|id| ((id, n.time), (0, None)))).collect();
+        let has_keys = !rows.is_empty();
+        let mut observe = |target, from, time, invite: Option<&GameInvite>| {
+            if let Some((count, typed)) = rows.get_mut(&(from, time)) {
+                *count = count.saturating_add(1);
+                if let Some(invite) = invite { *typed = Some((target, invite.app_id)); }
+            }
+        };
+        if has_keys {
+            for (&id, history) in state.chats.iter() {
+                for m in history.iter().filter(|m| m.friend == id && m.from == id) {
+                    observe(ChatTarget::Friend(id), m.from, m.time, m.invite.as_ref());
+                }
+            }
+            for (&(group, room), history) in state.group_messages.iter() {
+                for m in history.iter().filter(|m| m.group_id == group && m.chat_id == room) {
+                    // Even a retracted or inaccessible typed row prevents us
+                    // from guessing that it was a direct-friend notification.
+                    observe(ChatTarget::Group(group, room), m.from, m.time, m.invite.as_ref());
+                }
+            }
+        }
+        Self { rows }
+    }
+
+    pub(in crate::bigpicture) fn resolve(
+        &self, notice: &model::Notification, cards: &[QamIncomingInvite],
+    ) -> QamInviteNotice {
+        use QamInviteNotice::*;
+        if notice.kind != 13 { return Ordinary; }
+        let Some(sender) = notice.from else { return Ordinary; };
+        let Some(&(matches, Some((target, app)))) = self.rows.get(&(sender, notice.time))
+            else { return Ordinary; };
+        if matches != 1 || app == 0
+            || notice.app_id.is_some_and(|id| id != 0 && id != 753 && id != app) { return Uncertain; }
+        cards.iter().find(|c| c.target == target && c.time == notice.time && c.from == sender && c.app == app)
+            .copied().map_or(Uncertain, Card)
+    }
+}
+
+#[cfg(test)]
+fn qam_invite_notice(
+    state: &client::State, notice: &model::Notification, cards: &[QamIncomingInvite],
+) -> QamInviteNotice {
+    QamInviteNoticeIndex::new(state, std::iter::once(notice)).resolve(notice, cards)
+}
+
 #[cfg(test)]
 fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
     latest_at(state, target, None)
@@ -2504,6 +2639,39 @@ mod tests {
                 (ordinal - 1) as usize, "", Some(&invite)).unwrap());
         }
         (state, login, tickets)
+    }
+
+    #[test]
+    fn w52_qam_invite_notice_requires_typed_unique_current_chat_and_hides_preview() {
+        let (mut state, login, _) = group_ticket_fixture();
+        let target = ChatTarget::Group(3, 4);
+        let history = state.group_messages.get_or_default((3, 4));
+        history.truncate(1);
+        let invite = GameInvite { app_id: 42, connect: "+connect_lobby 5".into() };
+        history[0].group_invite = None;
+        history[0].invite = Some(invite.clone());
+        let guard = InviteGuard::default();
+        let card = qam_invite_at(&state, login, target, 9, &guard).expect("empty typed group invitation");
+        assert_eq!(card.label(&state, true), t!("New chat messages"));
+        assert!(!card.label(&state, false).contains("+connect_lobby"));
+        let n = model::Notification { id: 7, kind: 13, time: 9, from: Some(2), ..Default::default() };
+        assert_eq!(qam_invite_notice(&state, &n, &[card]), QamInviteNotice::Card(card));
+        assert!(qam_invite_at(&state, login, target, 9 + INVITE_MAX_AGE_SECS + 1, &guard).is_none());
+        assert_eq!(qam_invite_notice(&state, &n, &[]), QamInviteNotice::Uncertain);
+        state.chats.get_or_default(2).push(model::ChatMessage {
+            friend: 2, from: 2, time: 9, text: String::new(), invite: Some(invite.clone()),
+            group_invite: None, media: vec![],
+        });
+        let direct = qam_invite_at(&state, login, ChatTarget::Friend(2), 9, &guard).unwrap();
+        assert_ne!(card.identity, direct.identity);
+        assert_eq!(qam_invite_notice(&state, &n, &[card, direct]), QamInviteNotice::Uncertain);
+        state.group_messages.get_or_default((3,4))[0].deleted = true;
+        assert!(qam_invite_at(&state, login, target, 9, &guard).is_none());
+        assert_eq!(qam_invite_notice(&state, &n, &[direct]), QamInviteNotice::Uncertain);
+        state.chats.get_or_default(2)[0].invite = None;
+        state.chats.get_or_default(2)[0].text = "steam://run/42//fake".into();
+        assert!(qam_invite_at(&state, login, ChatTarget::Friend(2), 9, &guard).is_none());
+        assert_eq!(qam_invite_notice(&state, &n, &[]), QamInviteNotice::Uncertain);
     }
 
     #[test]

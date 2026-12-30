@@ -534,11 +534,58 @@
         if let Some(old) = old { old.retire(); }
         ui.ctx().data_mut(|d| d.remove::<Arc<SteamStatusWatch>>(steam_status_key));
         None
-    }.unwrap_or([None; PROPERTY_INPUT_STATUS_LEN]);
+    };
+
+    // A globally unavailable observation is not five independent negative
+    // device findings. Keep the shared uncertainty explicit once, while a
+    // partially known observation still names each individual unknown row.
+    fn connection_readout(observation: Option<ConnectionCounts>)
+        -> (bool, [(String, bool); PROPERTY_INPUT_STATUS_LEN])
+    {
+        let counts = observation.unwrap_or([None; PROPERTY_INPUT_STATUS_LEN]);
+        let global_unknown = counts.iter().all(Option::is_none);
+        let rows = counts.map(|count| {
+            let text = match count {
+                Some(0) => t!("Disconnected").to_owned(),
+                Some(1) => t!("Connected").to_owned(),
+                Some(n) => format!("{} ({n})", t!("Connected")),
+                None if global_unknown => String::new(),
+                None => t!("Not verified").to_owned(),
+            };
+            (text, count.is_some_and(|n| n > 0))
+        });
+        (global_unknown, rows)
+    }
+
+    #[cfg(test)]
+    {
+        // Executed by the real controller Properties paint fixture. Missing,
+        // expired or entirely unverified producer states never fabricate a
+        // disconnection; only a known-empty complete sample produces zeros.
+        for observation in [None, Some([None; PROPERTY_INPUT_STATUS_LEN])] {
+            let (global_unknown, rows) = connection_readout(observation);
+            assert!(global_unknown);
+            assert!(rows.iter().all(|(text, connected)| text.is_empty() && !connected));
+        }
+        let (global_unknown, rows) = connection_readout(Some([Some(0); PROPERTY_INPUT_STATUS_LEN]));
+        assert!(!global_unknown);
+        assert!(rows.iter().all(|(text, connected)| text == t!("Disconnected") && !connected));
+        let (global_unknown, rows) = connection_readout(Some([Some(0), Some(1), None, Some(2), None]));
+        assert!(!global_unknown);
+        assert_eq!(rows[0], (t!("Disconnected").to_owned(), false));
+        assert_eq!(rows[1], (t!("Connected").to_owned(), true));
+        assert_eq!(rows[2], (t!("Not verified").to_owned(), false));
+        assert_eq!(rows[3], (format!("{} (2)", t!("Connected")), true));
+        assert_eq!(rows[4], (t!("Not verified").to_owned(), false));
+    }
+    let (global_connection_unknown, connection_rows) = connection_readout(connection_counts);
 
     // One status panel, separate configured policy and observed connection.
     // Scanned device names, paths and IDs are deliberately not UI data.
     let status_title = format!("{} · {}", t!("Steam Input"), t!("Status"));
+    let status_title = if global_connection_unknown {
+        format!("{status_title}\n{}: {}", t!("Connection"), t!("Not verified"))
+    } else { status_title };
     let indent = if odin_body { (20.0 * s).min(width * 0.08) } else { 0.0 };
     let matrix_w = (width - indent).max(0.0);
     let heading_text = ui.painter().layout(status_title, w::font(14.0 * s),
@@ -565,8 +612,8 @@
     ];
     // All three real status columns wrap independently. Reserve the maximum
     // measured line height per row before painting or positioning later fields.
-    let measured: Vec<_> = rows.into_iter().zip(connection_counts)
-        .map(|(row, count)| {
+    let measured: Vec<_> = rows.into_iter().zip(connection_rows)
+        .map(|(row, (connection, connected))| {
             use client::ControllerFamily::*;
             use PropertyControllerStatus::*;
             let (label, policy_label) = match row {
@@ -581,12 +628,6 @@
                 }
                 SteamController => (t!("Steam Controller"), t!("Not verified").to_owned()),
             };
-            let connection = match count {
-                Some(0) => t!("Disconnected").to_string(),
-                Some(1) => t!("Connected").to_string(),
-                Some(n) => format!("{} ({n})", t!("Connected")),
-                None => t!("Not verified").to_string(),
-            };
             let p = ui.painter();
             let galleys = [
                 p.layout(label.to_owned(), w::font(14.0 * s), SpPalette::GREYNEUTRAL_12, columns[0]),
@@ -594,7 +635,7 @@
                 p.layout(connection, w::font(14.0 * s), SpPalette::GREYNEUTRAL_12, columns[2]),
             ];
             let height = galleys.iter().map(|g| g.size().y).fold(0.0_f32, f32::max);
-            (galleys, (30.0 * s).max(height + 6.0 * s), count.is_some_and(|n| n > 0))
+            (galleys, (30.0 * s).max(height + 6.0 * s), connected)
         }).collect();
     let panel_h = measured.iter().map(|(_, h, _)| *h).sum::<f32>() + 5.0 * s;
     let panel = Rect::from_min_size(pos2(left + indent, y), vec2(matrix_w, panel_h));

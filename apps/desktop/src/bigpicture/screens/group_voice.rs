@@ -275,12 +275,62 @@ pub(super) fn transport_stage(state: &State, expected: model::voice::VoiceSessio
     }
 }
 
+
+/// Paint-only aliases for identical visible names. IDs decide the stable
+/// order but are never printed, and the labels never decide an action target.
+pub(super) fn member_labels(rows: &mut [(u64, String)]) {
+    let mut names = std::collections::HashMap::<String, Vec<u64>>::new();
+    for (id, label) in rows.iter() {
+        names.entry(label.clone()).or_default().push(*id);
+    }
+    for ids in names.values_mut().filter(|ids| ids.len() > 1) {
+        ids.sort_unstable();
+    }
+    for (id, label) in rows {
+        if let Some(ids) = names.get(label).filter(|ids| ids.len() > 1)
+            && let Ok(index) = ids.binary_search(id)
+        {
+            // Put the ordinal first so a narrow galley cannot elide it.
+            *label = format!("#{} · {label}", index + 1);
+        }
+    }
+}
+
+/// The gain operation requires both the name and the focused button. Revealing
+/// only the button can leave an apparently enabled but permanently inert row.
+pub(super) fn member_reveal(previous: Option<(egui::Rect, egui::Rect)>,
+    required: egui::Rect, clip: egui::Rect, navigation: bool) -> bool {
+    required.is_finite() && required.is_positive() && clip.is_finite() && clip.is_positive()
+        && required.height() <= clip.height()
+        && required.left() >= clip.left() && required.right() <= clip.right()
+        && !clip.contains_rect(required)
+        && (navigation || previous.is_some_and(|(old, aperture)|
+            aperture.contains_rect(old) && (old != required || aperture != clip)))
+}
 pub(super) fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, group_id: u64) -> f32 {
     friends_voice::show_voice(bp, ui, f, top, View::Group(group_id))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_group_member_scroll_aliases_serialize_no_identity_and_survive_reorder() {
+        use super::member_labels;
+        let source: Vec<_> = (1000..1192).rev().map(|id| (id,
+            if id % 2 == 0 { "Même nom • 同名".to_owned() } else { format!("Fixture {}", id - 1000) })).collect();
+        let mut before = source.clone();
+        let mut reordered = source;
+        reordered.reverse();
+        member_labels(&mut before);
+        member_labels(&mut reordered);
+        before.sort_unstable_by_key(|row| row.0);
+        assert_eq!(before, reordered);
+        assert_eq!(before[0].1, "#1 · Même nom • 同名");
+        assert_eq!(before[1].1, "Fixture 1");
+        assert_eq!(before[190].1, "#96 · Même nom • 同名");
+        assert!(!before[190].1.contains("1190"));
+    }
+
     #[test]
     fn ui_w12_only_unique_voice_channels_are_actionable() {
         use model::{ChatGroup, ChatRoomChannel};

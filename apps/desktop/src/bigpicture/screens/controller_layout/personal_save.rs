@@ -458,6 +458,35 @@ impl Pending {
     }
 }
 
+/// The chosen set (or layer) comes only from the parsed personal/community
+/// document. Native actions may be shown but cannot be edited from this view.
+pub(super) fn selected_review_lines(preview: &Preview, selected: usize) -> Vec<String> {
+    let Some(set) = selected.checked_sub(1).and_then(|i|preview.action_sets.get(i)) else {return Vec::new()};
+    let title = summary_caption(if set.title.is_empty() {&set.name} else {&set.title});
+    let mut rows = vec![format!("{} · {}", if set.is_layer {t!("Layer")} else {t!("Action Set")},title)];
+    for (group,input,actions) in &set.bindings {
+        rows.push(format!("{} · {} → {}",summary_caption(group),summary_caption(input),
+            summary_commands(actions.iter().map(|action|summary_caption(action)).collect())));
+    }
+    rows
+}
+
+pub(super) fn paint_selected_review(preview: &Preview, selected: usize, bp: &mut BigPicture,
+    ui: &Ui, f: &Frame, y: &mut f32, key: Id) {
+    let left=f.view.left()+f.pad;
+    let width=(f.view.width()-2.0*f.pad).max(1.0);
+    for (i,line) in selected_review_lines(preview,selected).into_iter().enumerate() {
+        let top=*y;
+        let p=ui.painter().with_clip_rect(f.view.intersect(ui.clip_rect()));
+        let ink=paint::wrapped(&p,pos2(left+8.0*f.s,top+4.0*f.s),&line,w::font(18.0*f.s),
+            f.t.text_dim,(width-16.0*f.s).max(1.0),usize::MAX);
+        let row=Rect::from_min_size(pos2(left,top),vec2(width,ink.bottom()-top+6.0*f.s));
+        let hit=bp.focus.item(ui,key.with((selected,i)),row,f.view.intersect(ui.clip_rect()),Place::Page);
+        if hit.focused {bp.focus.ring_around_clipped(row,4.0*f.s,f.view.intersect(ui.clip_rect()));}
+        *y=row.bottom()+6.0*f.s;
+    }
+}
+
 pub(super) struct PersonalRename {
     proof: std::sync::Arc<PersonalProof>,
     record: PersonalTemplate,
@@ -529,6 +558,7 @@ pub(super) fn draw_rename(picker: &mut Picker, proof: &std::sync::Arc<PersonalPr
                         picker.personal_rows = None;
                         picker.notice = Some(Notice::PersonalRenamed(record.id, record.revision));
                         picker.personal_record = Some(record);
+                        picker.summary_set = 0;
                         close = true;
                     }
                     RenameReply::InvalidName => edit.failure = Some(t!("Already exists")),
@@ -823,4 +853,26 @@ mod tests {
         assert!(rx.try_recv().is_err());assert_eq!(writes,1);
         drop(token);assert!(Worker::acquire().is_some());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_personal_and_community_set_review_never_mixes_neighbor_bindings() {
+    let mut first=Preview::new(LayoutDocument::automatic());
+    first.action_sets=vec![
+        client::ActionSetSummary {name:"first".into(),title:"Twin".into(),is_layer:false,
+            bindings:vec![("button_a".into(),"press".into(),vec!["first-only".into()])]},
+        client::ActionSetSummary {name:"layer".into(),title:"Twin".into(),is_layer:true,
+            bindings:vec![("button_b".into(),"press".into(),vec!["second-only".into()])]},
+    ];
+    assert!(selected_review_lines(&first,0).is_empty());
+    let a=selected_review_lines(&first,1).join(" ");
+    let b=selected_review_lines(&first,2).join(" ");
+    assert!(a.contains("first-only") && !a.contains("second-only"));
+    assert!(b.contains("second-only") && !b.contains("first-only"));
+    assert!(a.contains(t!("Action Set")) && b.contains(t!("Layer")));
+    assert!(selected_review_lines(&first,3).is_empty());
+    let mut replacement=Preview::new(LayoutDocument::automatic());
+    replacement.action_sets.clear();
+    assert!(selected_review_lines(&replacement,1).is_empty());
 }
