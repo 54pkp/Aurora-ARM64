@@ -18,6 +18,7 @@ mod extra_paint;
 #[allow(unused_imports)]
 pub(crate) use extra_paint::{
     CANDIDATE_BANNER_YELLOW, CANDIDATE_BAR_HEIGHT_CSS, CandidateBarFocus, CandidateBarLayout,
+    CandidateBarStatus,
     EMOJI_CATEGORY_BAR_HEIGHT_CSS, EMOJI_CATEGORY_COUNT, EMOJI_PANEL_HEIGHT_CSS,
     EMOJI_TAB_ACTIVE_BG, EMOJI_TAB_IDLE_BG, EMOJI_TAB_SEPARATOR_BG, EmojiPanelLayout,
     STEAM_EMOJI_KEYS, STEAM_OSK_SHIFT_LABEL_ALPHA, STEAM_SYMBOL_KEYS,
