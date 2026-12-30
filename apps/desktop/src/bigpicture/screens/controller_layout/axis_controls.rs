@@ -520,7 +520,7 @@ mod tests {
                 let hit = focus.current.and_then(|id| ui.ctx().read_response(id)).map(|r| r.interact_rect);
                 result = (outcome, focus.current, hit);
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             result
         };
         let owner = Id::unique("fixture-axis-open");
@@ -714,7 +714,7 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(2500.0,1000.0))),
                 ..Default::default()
             }, |ui| paint_trigger_axis(ui.painter(),card,s,rt.axis,true,Color32::WHITE));
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Rect(r) if r.fill == cfg_paint::CARD_IDLE_BG && r.rect == card)));
             assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,

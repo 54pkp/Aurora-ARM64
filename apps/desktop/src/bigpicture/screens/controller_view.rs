@@ -1342,6 +1342,7 @@ mod tests {
     use super::*;
     use crate::bigpicture::focus::Place;
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use crate::test_textures::finish_frame;
     use egui::{Event, Modifiers, Pos2, RawInput, Shape, pos2, vec2};
 
     #[test]
@@ -1444,7 +1445,7 @@ mod tests {
                 assert!(presses.is_empty());
                 assert!(handle_direct_back(&mut bp)); // duplicate host dispatch
             });
-            back.textures_delta.clear();
+            finish_frame(&ctx, &mut back);
             assert!(!is_open(&bp));
             assert_eq!(bp.focus.current,old_focus);
             assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(0.0,0.0));
@@ -1475,7 +1476,7 @@ mod tests {
         let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", None));
         });
-        output.textures_delta.clear();
+        finish_frame(&ctx, &mut output);
         let view = bp.settings.layout_view.active.as_mut().unwrap();
         for state in [None, Some(ReadState::Checking), Some(ReadState::Failed), Some(ReadState::Preview)] {
             view.read = state;
@@ -1538,13 +1539,13 @@ mod tests {
                 panic!("a restoration-frame press must not read the selected layout")
             }));
         });
-        warm.textures_delta.clear();
+        finish_frame(ctx, &mut warm);
         assert!(!is_open(bp));
         let mut released = ctx.run_ui(fixture_input(vec![enter_edge(false)]), |ui| {
             bp.focus.begin(ui, None, fixture_confirm(ui, false));
             assert!(!bp.focus.item(ui, opener, row, screen().intersect(ui.clip_rect()), Place::Page).activated);
         });
-        released.textures_delta.clear();
+        finish_frame(ctx, &mut released);
         // A separate down edge must act on the preceding frame's real row.
         let mut out = ctx.run_ui(fixture_input(vec![enter_edge(true)]), |ui| {
             bp.focus.begin(ui, None, fixture_confirm(ui, true));
@@ -1552,7 +1553,7 @@ mod tests {
             assert!(hit.activated, "the visible opener must accept a new controller press");
             assert!(open_from_hit(bp, ui, origin.clone(), row, hit.activated, || Some((choice.clone(), "Virtual game".into(), None))));
         });
-        out.textures_delta.clear();
+        finish_frame(ctx, &mut out);
         assert!(is_open(bp));
     }
 
@@ -1597,10 +1598,10 @@ mod tests {
             bp.focus.begin(ui, None, true);
             assert!(draw_active(&mut bp, ui, Some(&origin), &choice, 20.0, 14.0, 860.0, 1.0).is_some());
         });
+        finish_frame(&ctx, &mut out);
         assert!(out.shapes.iter().any(|shape| contains(&shape.shape, "Decoded fixture mapping")));
         assert!(out.shapes.iter().any(|shape| contains(&shape.shape, "Known radial fixture")));
         assert!(!out.shapes.iter().any(|shape| contains(&shape.shape, "Must not display disabled slot")));
-        out.textures_delta.clear();
         let state = &bp.settings.layout_view;
         assert_eq!(state.active.as_ref().unwrap().snapshot, read);
         assert_eq!(state.assets.as_ref().unwrap().document.as_ref().unwrap().write(), original_doc);
@@ -1623,7 +1624,7 @@ mod tests {
             "preset" { "id" "0" "name" "First" }
             "preset" { "id" "1" "name" "Different preset at the same index" }
         }"#).unwrap();
-        ctx.run_ui(RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
             let navigate = |bp: &BigPicture, keys: [bool; 4]| {
                 let view = bp.settings.layout_view.active.as_ref().unwrap();
@@ -1648,7 +1649,8 @@ mod tests {
             view.retain_gamepad_group(&changed);
             view.snapshot = changed;
             assert_eq!(view.surface_selection(ViewSurface::Gamepad).group, 0);
-        }).textures_delta.clear();
+        });
+        finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -1665,7 +1667,7 @@ mod tests {
         let mut opened = ctx.run_ui(frame.clone(), |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
         });
-        opened.textures_delta.clear();
+        finish_frame(&ctx, &mut opened);
         let mut selected = ctx.run_ui(frame.clone(), |ui| {
             let mut next = vec![(Press::Rb, false), (Press::A, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut next, true) && next.is_empty());
@@ -1678,7 +1680,7 @@ mod tests {
             assert!(handle_direct_back(&mut bp));
             assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().selection.group, 1);
         });
-        selected.textures_delta.clear();
+        finish_frame(&ctx, &mut selected);
         let mut back = ctx.run_ui(frame, |ui| {
             assert!(!transition_frame(&bp, ui.ctx()));
             let mut presses = vec![(Press::B, false)];
@@ -1686,7 +1688,7 @@ mod tests {
             assert_eq!(bp.focus.current, Some(opener_id(42)));
             assert_eq!(bp.scroller("page").target, 40.0);
         });
-        back.textures_delta.clear();
+        finish_frame(&ctx, &mut back);
     }
 
     #[test]
@@ -1703,7 +1705,7 @@ mod tests {
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
         });
-        out.textures_delta.clear();
+        finish_frame(&ctx, &mut out);
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
             let mut batch = vec![(Press::Rb, false), (Press::A, false), (Press::X, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut batch, true));
@@ -1716,7 +1718,7 @@ mod tests {
             assert!(!is_open(&bp));
             assert_eq!(bp.focus.current, Some(opener_id(42)));
         });
-        out.textures_delta.clear();
+        finish_frame(&ctx, &mut out);
         assert_eq!(doc.write(), saved);
     }
 
@@ -1740,7 +1742,7 @@ mod tests {
                     assert_eq!(draw_active(&mut bp, ui, Some(&origin), &BindingChoice::Auto, 20.0, 14.0, 860.0, 1.0), Some(0.0));
                 },
             );
-            results.textures_delta.clear();
+            finish_frame(&ctx, &mut results);
             assert_eq!(bp.focus.current, Some(opener_id(42)));
             bp.focus.current = None;
             bp.preferred = None;
@@ -1760,7 +1762,7 @@ mod tests {
             bp.back(3.0); // Existing launcher Back route, independent new frame.
             bp.back(3.0); // Duplicate direct edge cannot escape the returned page.
         });
-        back.textures_delta.clear();
+        finish_frame(&ctx, &mut back);
         assert!(!is_open(&bp));
         assert_eq!(bp.page(), Page::Controller(42));
     }
@@ -1785,8 +1787,8 @@ mod tests {
                 panic!("discarded or later pass must not resolve any layout")
             }));
         });
+        finish_frame(&ctx, &mut rejected);
         assert_eq!(rejected.platform_output.num_completed_passes, 2);
-        rejected.textures_delta.clear();
         assert!(!is_open(&bp));
         let mut accepted = ctx.run_ui(fixture_input(vec![]), |ui| {
             bp.focus.begin(ui, None, false);
@@ -1794,7 +1796,7 @@ mod tests {
             assert!(open_from_hit(&mut bp, ui, origin.clone(), full, true,
                 || Some((BindingChoice::Auto, "Synthetic fixture".to_owned(), None))));
         });
-        accepted.textures_delta.clear();
+        finish_frame(&ctx, &mut accepted);
         assert!(is_open(&bp));
     }
 
@@ -1883,13 +1885,13 @@ mod tests {
             let mut opened = ctx.run_ui(fixture_input(vec![]), |ui| {
                 assert!(begin(&mut bp, ui.ctx(), origin.clone(), &BindingChoice::Auto, "Fixture", None));
             });
-            opened.textures_delta.clear();
+            finish_frame(&ctx, &mut opened);
             let mut back = ctx.run_ui(fixture_input(vec![]), |ui| {
                 let mut batch = vec![(Press::B, false)];
                 assert!(capture(&mut bp, ui.ctx(), &mut batch, true) && batch.is_empty());
                 assert_eq!(bp.focus.current, Some(opener_id(42)));
             });
-            back.textures_delta.clear();
+            finish_frame(&ctx, &mut back);
             assert_eq!(bp.settings.layout_view.return_to.as_ref(), Some(&origin));
             let mut next = origin.clone();
             change(&mut next);
@@ -1908,9 +1910,9 @@ mod tests {
         let mut opened = ctx.run_ui(fixture_input(vec![]), |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &BindingChoice::Auto, "Fixture", None));
         });
-        opened.textures_delta.clear();
+        finish_frame(&ctx, &mut opened);
         let mut back = ctx.run_ui(fixture_input(vec![]), |_| assert!(close(&mut bp)));
-        back.textures_delta.clear();
+        finish_frame(&ctx, &mut back);
         bp.focus.current = Some(new_focus);
         apply_return_for_origin(&mut bp, Some(&origin));
         assert_eq!(bp.focus.current, Some(opener_id(42)));
@@ -1935,7 +1937,7 @@ mod tests {
         let mut opened = ctx.run_ui(fixture_input(vec![]), |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &BindingChoice::Auto, "Fixture", None));
         });
-        opened.textures_delta.clear();
+        finish_frame(&ctx, &mut opened);
         let new_focus = Id::unique("w52-current-visit-focus");
         bp.focus.current = Some(new_focus);
         bp.preferred = Some(new_focus);
@@ -1945,7 +1947,7 @@ mod tests {
             scroll.target = 9.0;
         }
         let mut revoked = ctx.run_ui(fixture_input(vec![]), |_| invalidate(&mut bp));
-        revoked.textures_delta.clear();
+        finish_frame(&ctx, &mut revoked);
         assert!(!is_open(&bp));
         assert!(bp.settings.layout_view.return_to.is_none());
         assert_eq!(bp.focus.current, Some(new_focus));
@@ -1971,7 +1973,7 @@ mod tests {
             let mut out=ctx.run_ui(RawInput { screen_rect:Some(screen()),..Default::default() },|ui| {
                 assert_eq!(draw_active(&mut bp,ui,Some(&next),&saved,20.0,14.0,860.0,1.0),Some(0.0));
             });
-            out.textures_delta.clear();
+            finish_frame(&ctx, &mut out);
             assert!(!is_open(&bp) && bp.settings.layout_view.assets.is_none());
         }
     }
@@ -1991,9 +1993,9 @@ mod tests {
             assert!(!fixture_confirm(ui, false));
             assert!(draw_active(&mut bp, ui, Some(&origin), &saved, 20.0, 14.0, 860.0, 1.0).is_some());
         });
+        finish_frame(&ctx, &mut first);
         assert!(!first.shapes.iter().any(|shape| contains(&shape.shape, "Private stale synthetic VDF")));
         assert!(first.shapes.iter().any(|shape| contains(&shape.shape, layout_unresolved())));
-        first.textures_delta.clear();
 
         let mut replaced = origin.clone();
         replaced.visit.owner += 1;
@@ -2002,7 +2004,7 @@ mod tests {
                 physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }], ..Default::default() },
             |ui| assert_eq!(draw_active(&mut bp, ui, Some(&replaced), &saved, 20.0, 14.0, 860.0, 1.0), Some(0.0)),
         );
-        retired.textures_delta.clear();
+        finish_frame(&ctx, &mut retired);
         assert!(!is_open(&bp));
         assert!(bp.settings.layout_view.assets.is_none());
 
@@ -2028,7 +2030,7 @@ mod tests {
             assert!(begin(&mut bp,ui.ctx(),origin.clone(),&choice,"Fixture",None));
             bp.settings.layout_view.active.as_mut().unwrap().read=Some(ReadState::Checking);
         });
-        frame.textures_delta.clear();
+        finish_frame(&ctx, &mut frame);
         let key=bp.settings.layout_view.active.as_ref().unwrap().read_key();
         let mut other=exact.clone();other.set_title("synthetic unrelated body");
         let payload=|doc|ReadPayload{document:Err(()),local_preview:Some(doc),
@@ -2048,7 +2050,7 @@ mod tests {
             assert_eq!(view.snapshot.group_count(ViewSelection{surface:ViewSurface::Desktop,group:0}),0);
             assert!(view.gyro_document.is_none() && view.gyro_cfg.is_err());
         });
-        frame.textures_delta.clear();
+        finish_frame(&ctx, &mut frame);
     }
 
     #[test]
@@ -2083,7 +2085,7 @@ mod tests {
             assert!(begin(&mut bp,ui.ctx(),origin.clone(),&choice,"Fixture",None));
             bp.settings.layout_view.active.as_mut().unwrap().read=Some(ReadState::Checking);
         });
-        start.textures_delta.clear();
+        finish_frame(&ctx, &mut start);
         let key=bp.settings.layout_view.active.as_ref().unwrap().read_key();
         let mut stale=key.clone();stale.origin.preference_revision+=1;
         let payload=||ReadPayload{document:Err(()),local_preview:Some(doc.clone()),template:None,cfg:None,gyro_cfg:Err(())};
@@ -2095,7 +2097,7 @@ mod tests {
             assert_eq!(view.snapshot.group_count(view.selection),2);
             assert_eq!(view.snapshot.group_count(ViewSelection{surface:ViewSurface::Desktop,group:0}),0);
         });
-        ready.textures_delta.clear();
+        finish_frame(&ctx, &mut ready);
         let mut group=ctx.run_ui(fixture_input(vec![]),|ui|{
             let mut batch=vec![(Press::Rb,false),(Press::A,false)];
             assert!(capture(&mut bp,ui.ctx(),&mut batch,true) && batch.is_empty());
@@ -2103,7 +2105,7 @@ mod tests {
             assert_eq!(view.selection.group,1);
             assert_eq!(bp.focus.current,Some(view.scope.group_button(true)));
         });
-        group.textures_delta.clear();
+        finish_frame(&ctx, &mut group);
         // Explicit group/source replacement with a different real command
         // at that reused index must retire the selected group to the first.
         let changed=LayoutDocument::parse(&raw.replace("second_command","different_current")).unwrap();
@@ -2118,7 +2120,7 @@ mod tests {
             assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().read,Some(ReadState::Failed));
             assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().snapshot.group_count(ViewSelection::default()),0);
         });
-        replaced.textures_delta.clear();
+        finish_frame(&ctx, &mut replaced);
         // A no-op RB on current Gamepad is still owned here and cannot
         // activate the focused Back button with the simultaneous A.
         let mut boundary=ctx.run_ui(fixture_input(vec![]),|ui|{
@@ -2128,7 +2130,7 @@ mod tests {
             assert!(capture(&mut bp,ui.ctx(),&mut batch,true) && batch.is_empty());
             assert!(is_open(&bp));
         });
-        boundary.textures_delta.clear();
+        finish_frame(&ctx, &mut boundary);
         let mut back=ctx.run_ui(fixture_input(vec![]),|ui|{
             let mut batch=vec![(Press::A,false),(Press::Rb,false),(Press::B,false)];
             assert!(capture(&mut bp,ui.ctx(),&mut batch,true) && batch.is_empty());
@@ -2137,7 +2139,7 @@ mod tests {
             let scroll=bp.scroller("page");
             assert_eq!((scroll.pos,scroll.target),(28.0,40.0));
         });
-        back.textures_delta.clear();
+        finish_frame(&ctx, &mut back);
         assert_eq!(doc.write(),original);
     }
 
@@ -2151,7 +2153,7 @@ mod tests {
             let state = &mut bp.settings.layout_view;
             state.active.as_mut().unwrap().read = Some(ReadState::Checking);
         });
-        opened.textures_delta.clear();
+        finish_frame(&ctx, &mut opened);
         let state = &mut bp.settings.layout_view;
         let old = state.active.as_ref().unwrap().read_key();
         let retired = Arc::new(AtomicBool::new(false));
@@ -2168,7 +2170,7 @@ mod tests {
             assert_eq!(bp.scroller("page").pos, 28.0);
             assert_eq!(bp.scroller("page").target, 40.0);
         });
-        back.textures_delta.clear();
+        finish_frame(&ctx, &mut back);
         assert!(retired.load(Ordering::Acquire));
         assert!(bp.settings.layout_view.flight.is_some(), "B is revocation, not permission to start another read");
         bp.settings.layout_view.reset();
@@ -2178,7 +2180,7 @@ mod tests {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "New", None));
             bp.settings.layout_view.active.as_mut().unwrap().read = Some(ReadState::Checking);
         });
-        fresh.textures_delta.clear();
+        finish_frame(&ctx, &mut fresh);
         let state = &mut bp.settings.layout_view;
         let current = state.active.as_ref().unwrap().read_key();
         assert_ne!(old.generation, current.generation);
@@ -2220,7 +2222,7 @@ mod tests {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Cold", None));
             bp.settings.layout_view.active.as_mut().unwrap().read = Some(ReadState::Checking);
         });
-        out.textures_delta.clear();
+        finish_frame(&ctx, &mut out);
         let state = &mut bp.settings.layout_view;
         let current = state.active.as_ref().unwrap().read_key();
         let mut foreign = Vec::new();
@@ -2280,7 +2282,7 @@ mod tests {
             assert!(begin(&mut bp,ui.ctx(),origin.clone(),&choice,"Fixture",None));
             bp.settings.layout_view.active.as_mut().unwrap().read=Some(ReadState::Checking);
         });
-        opened.textures_delta.clear();
+        finish_frame(&ctx, &mut opened);
         let key=bp.settings.layout_view.active.as_ref().unwrap().read_key();
         for mapped in [true,false,true] {
             let mut result=ctx.run_ui(fixture_input(vec![]),|ui|{
@@ -2309,7 +2311,7 @@ mod tests {
                         v.read_key()==key && v.read==Some(if mapped {ReadState::Ready}else{ReadState::Missing}))).is_some());
                 assert!(is_open(&bp));
             });
-            result.textures_delta.clear();
+            finish_frame(&ctx, &mut result);
         }
         let mut back=ctx.run_ui(fixture_input(vec![]),|ui|{
             let mut presses=vec![(Press::B,false),(Press::A,false)];
@@ -2318,7 +2320,7 @@ mod tests {
             assert_eq!(bp.focus.current,Some(opener_id(42)));
             assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(28.0,40.0));
         });
-        back.textures_delta.clear();
+        finish_frame(&ctx, &mut back);
         assert_eq!(doc.write(),original);
     }
 
@@ -2358,7 +2360,7 @@ mod tests {
                 assert_eq!(bp.focus.current, Some(scope.surface_id(expected)));
                 assert!(is_open(&bp));
             });
-            output.textures_delta.clear();
+            finish_frame(&ctx, &mut output);
         }
         let mut output = ctx.run_ui(fixture_input(vec![]), |ui| {
             let mut back = vec![(Press::B,false)];
@@ -2369,7 +2371,7 @@ mod tests {
             apply_return_with(&mut bp,Some(&origin),|_,ticket|ticket.devices.can_restore(&observed));
             assert_eq!(bp.focus.current, Some(opener_id(42)));
         });
-        output.textures_delta.clear();
+        finish_frame(&ctx, &mut output);
     }
 
     #[test]
@@ -2407,7 +2409,7 @@ mod tests {
         let mut opened = ctx.run_ui(fixture_input(vec![]), |ui| {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
         });
-        opened.textures_delta.clear();
+        finish_frame(&ctx, &mut opened);
         let mut first = ctx.run_ui(fixture_input(vec![footer_edge(egui::Key::F6, true, false)]), |ui| {
             let mut batch = vec![(Press::A, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut batch, true) && batch.is_empty());
@@ -2416,7 +2418,7 @@ mod tests {
             assert_eq!(bp.focus.current, Some(view.scope.surface_id(ViewSurface::Desktop)));
             assert!(transition_frame(&bp, ui.ctx()));
         });
-        first.textures_delta.clear();
+        finish_frame(&ctx, &mut first);
         let mut next = ctx.run_ui(fixture_input(vec![footer_edge(egui::Key::F6, false, false)]), |ui| {
             let mut batch = vec![(Press::Rb, false), (Press::A, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut batch, true) && batch.is_empty());
@@ -2424,7 +2426,7 @@ mod tests {
             assert_eq!(view.selection, ViewSelection { surface: ViewSurface::Gamepad, group: 0 });
             assert_eq!(bp.focus.current, Some(view.scope.surface_id(ViewSurface::Gamepad)));
         });
-        next.textures_delta.clear();
+        finish_frame(&ctx, &mut next);
         let mut group = ctx.run_ui(fixture_input(vec![]), |ui| {
             let mut batch = vec![(Press::Rb, false), (Press::A, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut batch, true) && batch.is_empty());
@@ -2432,7 +2434,7 @@ mod tests {
             assert_eq!(view.selection, ViewSelection { surface: ViewSurface::Gamepad, group: 1 });
             assert_eq!(bp.focus.current, Some(view.scope.group_button(true)));
         });
-        group.textures_delta.clear();
+        finish_frame(&ctx, &mut group);
         let mut opposite = ctx.run_ui(fixture_input(vec![
             footer_edge(egui::Key::F6, true, false), footer_edge(egui::Key::F7, true, false),
         ]), |ui| {
@@ -2440,7 +2442,7 @@ mod tests {
             assert!(capture(&mut bp, ui.ctx(), &mut batch, true) && batch.is_empty());
             assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().selection.group, 1);
         });
-        opposite.textures_delta.clear();
+        finish_frame(&ctx, &mut opposite);
         // Fresh A is not suppressed by a retired transition on the next frame.
         let mut lateral = ctx.run_ui(fixture_input(vec![
             footer_edge(egui::Key::F6, false, false), footer_edge(egui::Key::F7, false, false),
@@ -2457,7 +2459,7 @@ mod tests {
             assert!(capture(&mut bp, ui.ctx(), &mut batch, true));
             assert_eq!(batch, [(Press::A, false)]);
         });
-        lateral.textures_delta.clear();
+        finish_frame(&ctx, &mut lateral);
         let mut desktop = ctx.run_ui(fixture_input(vec![footer_edge(egui::Key::F6, true, false)]), |ui| {
             let mut batch = Vec::new();
             assert!(capture(&mut bp, ui.ctx(), &mut batch, true));
@@ -2466,7 +2468,7 @@ mod tests {
             assert_eq!(view.gamepad_group, 1);
             assert_eq!(bp.focus.current, Some(view.scope.surface_id(ViewSurface::Desktop)));
         });
-        desktop.textures_delta.clear();
+        finish_frame(&ctx, &mut desktop);
         let mut gamepad = ctx.run_ui(fixture_input(vec![
             footer_edge(egui::Key::F6, false, false), footer_edge(egui::Key::F7, true, false),
         ]), |ui| {
@@ -2478,14 +2480,14 @@ mod tests {
             assert_eq!(view.gamepad_group, 1);
             assert_eq!(bp.focus.current, Some(view.scope.surface_id(ViewSurface::Gamepad)));
         });
-        gamepad.textures_delta.clear();
+        finish_frame(&ctx, &mut gamepad);
         let mut back = ctx.run_ui(fixture_input(vec![footer_edge(egui::Key::F6, true, false)]), |ui| {
             let mut batch = vec![(Press::A, false), (Press::B, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut batch, true) && batch.is_empty());
             assert!(!is_open(&bp));
             assert_eq!(bp.focus.current, Some(opener_id(42)));
         });
-        back.textures_delta.clear();
+        finish_frame(&ctx, &mut back);
     }
 
 
@@ -2508,7 +2510,7 @@ mod tests {
             let mut opened = ctx.run_ui(input(), |ui| {
                 assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Synthetic deck", Some(&doc)));
             });
-            opened.textures_delta.clear();
+            finish_frame(&ctx, &mut opened);
             let view = bp.settings.layout_view.active.as_ref().unwrap();
             let scope = view.scope;
             let snapshot = view.snapshot.clone();
@@ -2519,7 +2521,7 @@ mod tests {
                 assert!(draw_active(&mut bp, ui, Some(&origin), &choice, 64.0, 50.0, 1792.0, scale).is_some());
                 assert!(bp.focus.exists(left) && bp.focus.exists(gyro));
             });
-            first.textures_delta.clear();
+            finish_frame(&ctx, &mut first);
             for (dir, expected) in [(Dir::Right, gyro), (Dir::Left, left)] {
                 let mut moved = ctx.run_ui(input(), |ui| {
                     let mut batch = vec![(Press::Move(dir), false), (Press::A, false), (Press::X, false)];
@@ -2532,7 +2534,7 @@ mod tests {
                     assert_eq!(view.selection, selection);
                     assert_eq!(view.snapshot, snapshot);
                 });
-                moved.textures_delta.clear();
+                finish_frame(&ctx, &mut moved);
             }
             let mut back = ctx.run_ui(input(), |ui| {
                 let mut batch = vec![(Press::Move(Dir::Right), false), (Press::B, false), (Press::A, false)];
@@ -2542,7 +2544,7 @@ mod tests {
                 let scroll = bp.scroller("page");
                 assert_eq!((scroll.pos, scroll.target), (28.0, 40.0));
             });
-            back.textures_delta.clear();
+            finish_frame(&ctx, &mut back);
             assert_eq!(doc.write(), original);
         }
     }
@@ -2556,7 +2558,7 @@ mod tests {
             assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Slow", None));
             bp.settings.layout_view.active.as_mut().unwrap().read = Some(ReadState::Checking);
         });
-        out.textures_delta.clear();
+        finish_frame(&ctx, &mut out);
         let state = &mut bp.settings.layout_view;
         let key = state.active.as_ref().unwrap().read_key();
         let retired = Arc::new(AtomicBool::new(false));

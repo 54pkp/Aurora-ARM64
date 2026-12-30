@@ -1290,7 +1290,7 @@ mod tests {
                 ctx.request_discard("synthetic stale confirmation");
             }
         });
-        out.textures_delta.clear();assert_eq!(out.platform_output.num_completed_passes,2);
+        crate::test_textures::finish_frame(&ctx,&mut out);assert_eq!(out.platform_output.num_completed_passes,2);
         assert!(!retired.current());assert!(rx.try_recv().is_err());
         let accepted=Arc::new(Lease::new(None,None));
         let (tx,rx)=mpsc::sync_channel(1);
@@ -1302,7 +1302,7 @@ mod tests {
                 origin_frame,origin_proven:false,frame:origin_frame,pass:origin_pass,
             }));
         });
-        out.textures_delta.clear();assert!(!accepted.current());assert!(rx.try_recv().is_err());
+        crate::test_textures::finish_frame(&ctx,&mut out);assert!(!accepted.current());assert!(rx.try_recv().is_err());
         let mut out=ctx.run_ui(Default::default(),|ui|{
             let ctx=ui.ctx();
             assert_eq!(origin_frame.checked_add(1),Some(ctx.cumulative_frame_nr()));
@@ -1312,10 +1312,10 @@ mod tests {
                 origin_frame,origin_proven:true,frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr(),
             }));
         });
-        out.textures_delta.clear();assert!(accepted.current());assert!(rx.try_recv().is_ok());
+        crate::test_textures::finish_frame(&ctx,&mut out);assert!(accepted.current());assert!(rx.try_recv().is_ok());
         // An actual next frame without the private owner immediately retires
         // the pending authorization, not merely after the safety deadline.
-        let mut out=ctx.run_ui(Default::default(),|_|{});out.textures_delta.clear();
+        let mut out=ctx.run_ui(Default::default(),|_|{});crate::test_textures::finish_frame(&ctx,&mut out);
         assert!(!accepted.current());assert!(rx.try_recv().is_err());
     }
 

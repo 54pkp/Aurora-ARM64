@@ -471,7 +471,7 @@ mod tests{
             assert!(next > editor_start.y + 18.0*1.5*4.0, "the original four-line cap would hide part of the scope");
             assert!(painter.clip_rect().contains_rect(row.card));
         });
-        result.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut result);
         let text = result.shapes.iter().find_map(|clipped| match &clipped.shape {
             egui::Shape::Text(text) if text.galley.job.text == label => Some((text, clipped.clip_rect)),
             _ => None,

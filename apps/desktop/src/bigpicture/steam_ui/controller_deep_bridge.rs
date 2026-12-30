@@ -84,7 +84,7 @@ mod w45_property_controller_layout_tests {
     #[test]
     fn compact_150_percent_keeps_long_title_note_and_value_in_same_card() {
         let ctx = Context::default();
-        ctx.run_ui(RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
             let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 800.0));
             let painter = Painter::new(ui.ctx().clone(), LayerId::background(), rect);
             let words = [
@@ -111,13 +111,14 @@ mod w45_property_controller_layout_tests {
                 assert!(value.right() <= layout.well.right() - layout.well_pad - 2.0 * layout.chevron + 1.0);
                 assert!(layout.text.iter().all(|galley| !galley.elided));
             }
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
     fn ordinary_wide_card_retains_the_existing_presentation() {
         let ctx = Context::default();
-        ctx.run_ui(RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
             let painter = Painter::new(ui.ctx().clone(), LayerId::background(), Rect::EVERYTHING);
             for odin in [false, true] {
                 assert!(stacked_property_controller(
@@ -126,7 +127,8 @@ mod w45_property_controller_layout_tests {
                     820.0, 1.0, odin,
                 ).is_none());
             }
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 }
 

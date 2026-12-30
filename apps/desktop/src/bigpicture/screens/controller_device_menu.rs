@@ -427,7 +427,7 @@ fn w52_device_gear_menu_row_retires_replaced_contact_and_restores_real_gear() {
                 assert_eq!(accepted,expected);
                 bp.focus.end(&[id],id);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx,&mut out);
         }
     }
 }

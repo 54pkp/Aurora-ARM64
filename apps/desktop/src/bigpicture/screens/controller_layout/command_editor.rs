@@ -529,7 +529,7 @@ mod tests {
                     let hit=focus.current.and_then(|id|ui.ctx().read_response(id)).map(|r|r.interact_rect);
                     result=(outcome,allow,hit);
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx,&mut out);
                 result
             };
             let open=frame(&mut d,vec![],false);
@@ -583,7 +583,7 @@ mod tests {
                 let (neutral,repeat)=raw_neutral(ui,pad_neutral);
                 armed=d.allow_pass(ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard(),neutral,repeat);
             });
-            out.textures_delta.clear();armed
+            crate::test_textures::finish_frame(&ctx,&mut out);armed
         };
         let key=|pressed,repeat|Event::Key{key:Key::Enter,physical_key:None,pressed,repeat,modifiers:Modifiers::NONE};
         assert!(!frame(&mut draft,vec![key(true,false)],false));
@@ -626,7 +626,7 @@ mod tests {
                     neutral, pass,
                 );
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             allowed
         };
         assert!(!frame(&mut draft, true, vec![], false)); // first neutral arms
