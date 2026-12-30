@@ -621,10 +621,18 @@ impl WebInput {
             draft.web_open_frame = Some(frame_nr);
             keys.clear();
             retire_web_frame(ui.ctx());
-            ui.scope(|ui| {
-                ui.disable();
-                let _ = draft.draw(ui, screen, s, t, now, OskInput::default());
-            });
+            // frame() receives a shared &Ui from both platform routes.
+            // egui 0.37's scope()/new_child() require &mut Ui; a separate
+            // paint-only surface preserves the real caller and its clip.
+            if ui.is_visible() {
+                let mut passive = Ui::new(
+                    ui.ctx().clone(), ui.id().with(("web-input-opening", draft.web_id)),
+                    egui::UiBuilder::new().max_rect(ui.max_rect()).layer_id(ui.layer_id())
+                        .style(ui.style().clone()).disabled(),
+                );
+                passive.set_clip_rect(ui.clip_rect());
+                let _ = draft.draw(&passive, screen, s, t, now, OskInput::default());
+            }
             ui.ctx().request_repaint();
             return None;
         }
@@ -1073,6 +1081,10 @@ mod tests {
         assert_eq!(run(&mut editor, Press::Rt), None);
         msg["id"] = json!(8);
         assert!(editor.message(&msg).is_none());
+        // A predecessor's Back may arrive in the successor's opening batch.
+        // The new field survives that batch; its next Back still cancels.
+        assert_eq!(run(&mut editor, Press::B), None);
+        assert!(editor.is_open());
         assert_eq!(run(&mut editor, Press::B), Some(json!({"id":8,"cancel":true})));
         assert_eq!(run(&mut editor, Press::B), None);
     }
