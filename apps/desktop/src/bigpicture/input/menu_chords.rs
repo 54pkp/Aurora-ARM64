@@ -199,9 +199,17 @@ pub(crate) fn guide_owns_frame(ctx: &Context, shown: bool) -> bool {
     })
 }
 
+/// A configured edge plus presentation-only provenance. Never retain the
+/// actual physical key or make its presence a condition of the action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScopedMenuPress {
+    pub(crate) press: Press,
+    pub(crate) physical: bool,
+}
+
 // Invoke solely at the real foreground launcher root dispatch after all
 // text/OSK/modal/quick-chat shields, never at shared widget keyboard helpers.
-pub(crate) fn take_press(ctx: &Context, pair: &MenuChords, allowed: bool) -> Option<Press> {
+fn take_press_with_source(ctx: &Context, pair: &MenuChords, allowed: bool) -> Option<ScopedMenuPress> {
     if !allowed || !pair.valid() || ctx.viewport_id() != ViewportId::ROOT
         || ctx.will_discard() || ctx.current_pass_index() != 0
     { return None; }
@@ -212,8 +220,13 @@ pub(crate) fn take_press(ctx: &Context, pair: &MenuChords, allowed: bool) -> Opt
         if i.events.iter().any(|e|matches!(e,Event::WindowFocused(false))) {
             return None;
         }
-        take_events(&mut i.events, pair)
+        take_events_with_source(&mut i.events, pair)
     })
+}
+
+#[cfg(test)]
+pub(crate) fn take_press(ctx: &Context, pair: &MenuChords, allowed: bool) -> Option<Press> {
+    take_press_with_source(ctx, pair, allowed).map(|edge| edge.press)
 }
 
 // A ROOT route must see the frames with no candidate as well: the settings
@@ -274,8 +287,8 @@ pub(crate) fn current_root_pair(ctx: &Context, owner: ScreenshotUiScope) -> Opti
 /// first pass. Ineligible surfaces are observed only; their events stay
 /// with their original owner. If a modifier hold has been retired, even
 /// another mapped key cannot dispatch until an eligible quiet frame.
-pub(crate) fn take_scoped_press(ctx: &Context,
-    route: Option<(ScreenshotUiScope, &MenuChords)>) -> Option<Press>
+pub(crate) fn take_scoped_press_with_source(ctx: &Context,
+    route: Option<(ScreenshotUiScope, &MenuChords)>) -> Option<ScopedMenuPress>
 {
     if ctx.viewport_id() != ViewportId::ROOT || ctx.current_pass_index() != 0
         || ctx.will_discard()
@@ -340,7 +353,7 @@ pub(crate) fn take_scoped_press(ctx: &Context,
             let matched = ctx.input(|i| i.events.iter().any(|event| matches!(event,
                 Event::Key { key, pressed: true, modifiers, .. }
                     if pair.matches(*key, *modifiers).is_some())));
-            let action = take_press(ctx, pair, true);
+            let action = take_press_with_source(ctx, pair, true);
             if matched { state.retire(Some(pair)); }
             action
         }
@@ -355,13 +368,26 @@ pub(crate) fn take_scoped_press(ctx: &Context,
     press
 }
 
+#[cfg(test)]
+pub(crate) fn take_scoped_press(ctx: &Context, route: Option<(ScreenshotUiScope, &MenuChords)>) -> Option<Press> {
+    take_scoped_press_with_source(ctx, route).map(|edge| edge.press)
+}
+
+#[cfg(test)]
 fn take_events(events: &mut Vec<Event>, pair: &MenuChords) -> Option<Press> {
+    take_events_with_source(events, pair).map(|edge| edge.press)
+}
+
+fn take_events_with_source(events: &mut Vec<Event>, pair: &MenuChords) -> Option<ScopedMenuPress> {
     let mut accepted = None;
     let mut count = 0;
     events.retain(|e| {
-        let Event::Key { key, pressed: true, repeat, modifiers, .. } = e else { return true };
+        let Event::Key { key, physical_key, pressed: true, repeat, modifiers, .. } = e else { return true };
         let Some(press) = pair.matches(*key, *modifiers) else { return true; };
-        if !*repeat { count += 1; accepted = Some(press); }
+        if !*repeat {
+            count += 1;
+            accepted = Some(ScopedMenuPress { press, physical: physical_key.is_some() });
+        }
         // Matching repeats cannot reach the old Shift+Tab LB mapping.
         false
     });
@@ -888,6 +914,31 @@ mod tests {
         let mut events = vec![edge(Key::Tab,false,true,false),edge(Key::F2,false,false,false)];
         assert_eq!(take_events(&mut events,&pair),None);
         assert_eq!(events.len(),2);
+    }
+
+    #[test]
+    fn w53_menu_chord_reports_only_its_accepted_edge_provenance() {
+        let pair = MenuChords::default();
+        let mut physical = edge(Key::Tab, true, false, false);
+        if let Event::Key { physical_key, .. } = &mut physical {
+            *physical_key = Some(Key::Tab);
+        }
+        let synthetic = edge(Key::Tab, true, false, false);
+        let mut repeat = physical.clone();
+        if let Event::Key { repeat, .. } = &mut repeat {
+            *repeat = true;
+        }
+        let guide = |physical| Some(ScopedMenuPress { press: Press::Guide, physical });
+        for (mut events, expected) in [
+            (vec![physical.clone()], guide(true)),
+            (vec![synthetic.clone(), repeat.clone()], guide(false)),
+            (vec![repeat], None),
+            (vec![synthetic, physical.clone()], None),
+            (vec![physical, edge(Key::Escape, false, false, false)], None),
+        ] {
+            assert_eq!(take_events_with_source(&mut events, &pair), expected);
+            assert!(!events.iter().any(|event| matches!(event, Event::Key { key: Key::Tab, .. })));
+        }
     }
 
     #[test]
