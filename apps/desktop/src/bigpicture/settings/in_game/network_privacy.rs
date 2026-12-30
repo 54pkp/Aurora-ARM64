@@ -494,7 +494,8 @@ mod tests {
     #[test]
     fn m26l_network_privacy_real_picker_retires_when_the_offer_changes() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
             let v = visit(7, 8);
             let live = NetworkShareView { mode: 1, published: true, ..Default::default() };
             let mut gate = Gate::default();
@@ -525,6 +526,7 @@ mod tests {
             assert_eq!(dropdown.close(ctx), Some((OVERLAY, row_id(KEY))));
             assert!(dropdown.fresh.is_none());
         });
+        output.textures_delta.clear();
     }
 
     #[test]
