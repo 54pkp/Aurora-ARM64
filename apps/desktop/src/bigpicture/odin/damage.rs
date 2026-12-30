@@ -81,9 +81,23 @@ pub(super) struct Damage {
     suppressed_frames: u64,
 }
 
+#[derive(Clone, Copy)]
+enum MeshFootprint {
+    Allocated,
+    Live,
+}
+
 fn comparable<'a>(
     primitives: impl IntoIterator<Item = &'a ClippedPrimitive>,
     textures: &TexturesDelta,
+) -> bool {
+    comparable_with_footprint(primitives, textures, MeshFootprint::Allocated)
+}
+
+fn comparable_with_footprint<'a>(
+    primitives: impl IntoIterator<Item = &'a ClippedPrimitive>,
+    textures: &TexturesDelta,
+    footprint: MeshFootprint,
 ) -> bool {
     let freed = &textures.free;
     // The painter draws before applying frees. It can keep this scene as a
@@ -111,10 +125,14 @@ fn comparable<'a>(
         {
             return false;
         }
+        let (vertices, indices) = match footprint {
+            MeshFootprint::Allocated => (mesh.vertices.capacity(), mesh.indices.capacity()),
+            MeshFootprint::Live => (mesh.vertices.len(), mesh.indices.len()),
+        };
         bytes = bytes
             .saturating_add(size_of::<ClippedPrimitive>())
-            .saturating_add(mesh.vertices.capacity() * size_of::<egui::epaint::Vertex>())
-            .saturating_add(mesh.indices.capacity() * size_of::<u32>());
+            .saturating_add(vertices * size_of::<egui::epaint::Vertex>())
+            .saturating_add(indices * size_of::<u32>());
         if bytes > MAX_RETAINED_BYTES {
             return false;
         }
@@ -145,7 +163,14 @@ fn retain_scene(
             .iter()
             .filter(|item| !viewport_empty_mesh_scissor(item, ppp, bounds))
     };
-    comparable(visible(), textures).then(|| visible().cloned().collect::<Vec<_>>().into())
+    // A small visible mesh can still own scratch capacity from a much
+    // larger draw. Do not pin that allocation, or treat it as more pixels
+    // and force the same static frame to be submitted on each logic wake.
+    if !comparable_with_footprint(visible(), textures, MeshFootprint::Live) {
+        return None;
+    }
+    let compact: Scene = visible().cloned().collect();
+    comparable(compact.iter(), textures).then_some(compact)
 }
 
 // Match the former fingerprint and mesh equality without a full hash pass.
@@ -631,6 +656,60 @@ mod tests {
         assert_eq!(damage.suppressed_frames, 120);
         // An independent visible producer still changes the submitted scene.
         assert!(damage.prepare(make_scene(target), 1.5, &textures, Some("guide"), true).is_some());
+    }
+
+    #[test]
+    fn m26c_static_drawer_keeps_compact_damage_across_game_menu_game() {
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        let size = [40, 24];
+        // Fullscreen native clips and real indexed triangles. Only spare
+        // storage differs; the worker must still receive its full original.
+        let frame = |right: bool, reserve: bool| {
+            let mut scene = square();
+            let clip = scene[0].clip_rect;
+            let Primitive::Mesh(mesh) = &mut scene[0].primitive else { unreachable!() };
+            if reserve {
+                // epaint::Mesh::clear keeps its high-water index allocation.
+                mesh.reserve_triangles(MAX_RETAINED_BYTES / (3 * size_of::<u32>()) + 1);
+                mesh.clear();
+                mesh.add_colored_rect(clip, Color32::WHITE);
+            }
+            if right {
+                for v in &mut mesh.vertices { v.pos.x += 4.; }
+            }
+            scene
+        };
+        let ppp = 1.25;
+        let prepare = |d: &mut Damage, scene, idle| {
+            d.prepare_sized(scene, ppp, size, &textures, None, idle)
+        };
+
+        assert!(prepare(&mut damage, vec![], true).unwrap().is_empty());
+        let first = prepare(&mut damage, frame(false, true), false).unwrap();
+        for slot in 0..120 {
+            assert!(prepare(&mut damage, frame(false, slot == 0), true).is_none(),
+                "settled Guide submitted again at idle slot {slot}");
+        }
+        let reference = &damage.last.as_ref().expect("compact Guide reference").scene;
+        assert!(!Arc::ptr_eq(&first, reference));
+        let Primitive::Mesh(original) = &first[0].primitive else { unreachable!() };
+        let Primitive::Mesh(cached) = &reference[0].primitive else { unreachable!() };
+        assert!(original.indices.capacity() * size_of::<u32>() > MAX_RETAINED_BYTES);
+        assert_eq!(cached.indices, original.indices);
+        assert!(cached.indices.capacity() * size_of::<u32>() < MAX_RETAINED_BYTES);
+        // The first QAM geometry and an explicitly active pass still draw.
+        assert!(prepare(&mut damage, frame(true, true), true).is_some());
+        assert!(prepare(&mut damage, frame(true, false), false).is_some());
+        assert!(prepare(&mut damage, frame(true, false), true).is_none());
+        // A rejected worker submission is never credited as an attachment.
+        let (mut slot, mut dirty) = (false, false);
+        damage.retry_rejected(&mut slot, &mut dirty);
+        assert!(slot && dirty);
+        assert!(prepare(&mut damage, frame(true, true), true).is_some());
+        assert!(prepare(&mut damage, vec![], true).unwrap().is_empty());
+        assert!(prepare(&mut damage, vec![], true).is_none());
+        assert_eq!((damage.committed_frames, damage.suppressed_frames), (6, 122));
     }
 
     #[test]
