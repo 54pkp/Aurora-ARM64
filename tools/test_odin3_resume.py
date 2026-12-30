@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -771,6 +772,29 @@ def _policy_span(source: Path, first: str, last: str) -> str:
     return text[begin:end]
 
 
+def _snapshot_struct(source: Path, first: str) -> str:
+    """Extract one top-level field-only struct, never a following item."""
+    text = source.read_text(encoding="utf-8")
+    if not first.endswith(" {") or text.count(first) != 1:
+        raise ValueError(f"resume fixture snapshot declaration changed: {source}")
+    begin = text.index(first)
+    body = begin + len(first)
+    if (begin and text[begin - 1] != "\n") or text[body:body + 1] != "\n":
+        raise ValueError(f"resume fixture snapshot declaration boundary changed: {source}")
+    end = body + 1
+    # The production structs have one indented field/attribute/comment per
+    # line. A column-zero closing brace ends this exact declaration; an
+    # intervening top-level item instead means the boundary is malformed.
+    # _snapshot_fields still validates the full field list before projection.
+    for line in text[end:].splitlines(keepends=True):
+        end += len(line)
+        if line.rstrip("\n") == "}":
+            return text[begin:end]
+        if line.strip() and not line.startswith((" ", "\t")):
+            raise ValueError(f"resume fixture snapshot struct boundary changed: {source}")
+    raise ValueError(f"resume fixture snapshot struct boundary changed: {source}")
+
+
 def _snapshot_fields(block: str, *fields: str) -> str:
     # Copy the declaration/derives and exactly the requested data fields,
     # preserving field visibility, type, order and any cfg attributes.
@@ -797,6 +821,65 @@ def _snapshot_fields(block: str, *fields: str) -> str:
     if found != set(fields):
         raise ValueError(f"missing resume fixture snapshot fields: {sorted(set(fields) - found)}")
     return header + " {\n" + "\n".join(selected) + "\n}\n"
+
+
+class ResumeSnapshotBoundaryTests(unittest.TestCase):
+    MARKER = "#[derive(Default)]\npub struct Snapshot {"
+
+    def _project(self, source: str, *fields: str) -> str:
+        with tempfile.TemporaryDirectory(prefix="resume-snapshot-boundary-") as temp:
+            path = Path(temp) / "snapshot.rs"
+            path.write_text(source, encoding="utf-8")
+            return _snapshot_fields(_snapshot_struct(path, self.MARKER), *fields)
+
+    def test_snapshot_stops_before_adjacent_test_or_impl(self):
+        body = (
+            self.MARKER + "\n"
+            '    #[cfg(target_os = "linux")]\n'
+            "    pub(crate) revision: u64,\n"
+            "    unselected: Option<String>,\n"
+            "    pub value: Option<u32>,\n}\n"
+        )
+        source = body + (
+            "\n#[cfg(test)]\n#[test]\nfn inserted() {\n"
+            "    let _ = Snapshot::default();\n"
+            "}\n\nimpl Snapshot {\n}\n"
+        )
+        self.assertEqual(
+            self._project(source, "value", "revision"),
+            self.MARKER + "\n"
+            '    #[cfg(target_os = "linux")]\n'
+            "    pub(crate) revision: u64,\n"
+            "    pub value: Option<u32>,\n}\n",
+        )
+        # A unique, properly closed declaration at EOF is also exact.
+        self.assertEqual(
+            self._project(body.rstrip("\n"), "value"),
+            self.MARKER + "\n    pub value: Option<u32>,\n}\n",
+        )
+
+    def test_snapshot_rejects_missing_ambiguous_or_malformed_boundary(self):
+        valid = self.MARKER + "\n    pub value: u32,\n}\n"
+        for source in (
+            valid.replace("Snapshot", "Other"),
+            valid + valid,
+            "not a declaration " + valid,
+            valid.replace(" {\n", " { other\n"),
+            valid[:-2],
+            valid[:-2] + "\n#[test]\nfn other() {\n}\n",
+        ):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self._project(source, "value")
+
+    def test_snapshot_rejects_missing_duplicate_or_invalid_field(self):
+        for body in (
+            "    other: u32,\n",
+            "    pub value: u32,\n    value: u32,\n",
+            "    pub value: u32\n",
+            "    invalid field line\n    pub value: u32,\n",
+        ):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                self._project(self.MARKER + "\n" + body + "}\n", "value")
 
 
 def _resume_guardian_boundary(desktop_src: Path) -> str:
@@ -842,10 +925,10 @@ def _resume_probe_source(desktop_src: Path) -> str:
         "\nfn should_skip_boot_window_icon(",
     )
     status = _snapshot_fields(
-        _policy_span(
+        _snapshot_struct(
             desktop_src / "bigpicture" / "system.rs",
-            "/// Read-only snapshot rendered by the top bar, Quick Access drawer, and System settings.",
-            '\n#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]\n#[derive(Default)]\nstruct SharedAudio',
+            "/// Read-only snapshot rendered by the top bar, Quick Access drawer, and System settings.\n"
+            "#[derive(Clone, Debug, Default, PartialEq)]\npub struct SystemStatus {",
         ),
         "controls", "brightness_percent",
     )
@@ -879,10 +962,9 @@ def _write_resume_snapshot_fixture(system_src: Path, system_dst: Path) -> None:
         "\nimpl Backlight {",
     )
     controls = _snapshot_fields(
-        _policy_span(
+        _snapshot_struct(
             source,
             "#[derive(Clone, Default, Debug, PartialEq)]\npub struct Controls {",
-            "\nimpl Controls {",
         ),
         "light", "light_raw", "light_observation_revision", "light_route_revision",
         "pending_light", "unavailable", "loading",
@@ -1038,6 +1120,11 @@ def _write_resume_project(project: Path) -> None:
 
 
 def main():
+    # The standalone CI entry point also runs the pure extraction regressions
+    # before generating or compiling the private-D-Bus probe.
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ResumeSnapshotBoundaryTests)
+    if not unittest.TextTestRunner().run(suite).wasSuccessful():
+        raise SystemExit(1)
     with tempfile.TemporaryDirectory(prefix="odin3-resume-") as temp:
         project = Path(temp)
         _write_resume_project(project)
