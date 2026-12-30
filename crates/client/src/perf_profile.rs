@@ -2731,10 +2731,65 @@ mod tests {
 
     #[test]
     fn s04_03_native_and_proton_export_env_all_five_overlay_levels_and_dxvk_fps() {
-        // Verify 5-level OverlayLevel u8 round-trip and env markers.
-        for (idx, level) in OverlayLevel::ALL.iter().copied().enumerate() {
+        // Pin the five display configurations independently of the production token tables.
+        let levels = [
+            (OverlayLevel::Off, None, "no_display"),
+            (OverlayLevel::Fps, Some("fps"), "fps_only"),
+            (
+                OverlayLevel::HorizontalBar,
+                Some("horizontal_bar"),
+                "horizontal,frame_timing,cpu_stats,gpu_stats,battery,battery_watt",
+            ),
+            (
+                OverlayLevel::Detailed,
+                Some("detailed"),
+                "cpu_stats,gpu_stats,cpu_temp,gpu_temp,ram,vram,frame_timing,battery,battery_watt",
+            ),
+            (
+                OverlayLevel::Full,
+                Some("full"),
+                concat!(
+                    "cpu_stats,gpu_stats,cpu_temp,gpu_temp,ram,vram,frame_timing,battery,battery_watt,",
+                    "cpu_mhz,gpu_core_clock,swap,vulkan_driver",
+                ),
+            ),
+        ];
+        assert_eq!(OverlayLevel::ALL.len(), levels.len());
+        for (idx, (level, marker, display_config)) in levels.into_iter().enumerate() {
+            assert_eq!(OverlayLevel::ALL[idx], level);
             assert_eq!(level.as_u8(), idx as u8);
             assert_eq!(OverlayLevel::from_u8(idx as u8), level);
+
+            for (program, user_dxvk) in [("native-game", None), ("proton", None), ("proton", Some("45"))] {
+                let context = format!("{program}, level {idx}, user DXVK cap {user_dxvk:?}");
+                let profile = PerformanceProfile {
+                    fps_limit: FpsLimit::Fps60,
+                    overlay_level: level,
+                    ..Default::default()
+                };
+                let inherited = user_dxvk.map_or_else(BTreeMap::new, |cap| {
+                    BTreeMap::from([("DXVK_FRAME_RATE".to_owned(), cap.to_owned())])
+                });
+                let mut cmd = Command::new(program);
+                cmd.env("AURORA_PERF_OVERLAY", "stale");
+                let injected = apply_profile_to_command_recording_limit(
+                    &mut cmd, &profile, &inherited, &[], None, |_| false,
+                );
+                let child = effective_command_env(&cmd, &inherited);
+                let value = |key: &str| child.get(key).map(String::as_str);
+                let expected_config = if user_dxvk.is_some() {
+                    display_config.to_owned()
+                } else {
+                    format!("{display_config},fps_limit=60")
+                };
+                assert_eq!(value("AURORA_PERF_OVERLAY"), marker, "{context}");
+                assert_eq!(value("AURORA_PERF_FPS_LIMIT"), Some("60"), "{context}");
+                assert_eq!(value("DXVK_FRAME_RATE"), user_dxvk.or(Some("60")), "{context}");
+                assert_eq!(value("MANGOHUD"), Some("1"), "{context}");
+                assert_eq!(value("MANGOHUD_CONFIG"), Some(expected_config.as_str()), "{context}");
+                let expected_injection = user_dxvk.is_none().then_some(60);
+                assert_eq!((injected.dxvk, injected.mangohud), (expected_injection, expected_injection), "{context}");
+            }
         }
         assert_eq!(OverlayLevel::from_u8(99), OverlayLevel::Full);
 
@@ -2784,8 +2839,10 @@ mod tests {
         let proton_envs = cmd_env_map(&proton_cmd);
         assert_eq!(proton_envs.get("AURORA_PERF_FPS_LIMIT").and_then(|v| v.as_deref()), Some("40"));
         assert_eq!(proton_envs.get("AURORA_PERF_OVERLAY").and_then(|v| v.as_deref()), Some("full"));
-        // User's explicit DXVK_FRAME_RATE=45 was not overwritten.
+        // Keep the user's cap in the effective child env; Aurora's marker is only intent.
         assert!(!proton_envs.contains_key("DXVK_FRAME_RATE"));
+        let proton_child = effective_command_env(&proton_cmd, &proton_base);
+        assert_eq!(proton_child.get("DXVK_FRAME_RATE").map(String::as_str), Some("45"));
         // Framegen active suppresses conflicting tearing/FSR env keys.
         assert!(!proton_envs.contains_key("MESA_VK_WSI_PRESENT_MODE"));
         assert!(!proton_envs.contains_key("WINE_FULLSCREEN_FSR"));
@@ -2795,7 +2852,12 @@ mod tests {
             assert!(!proton_envs.contains_key(key), "must not mutate protected key {key}");
         }
         let full_mh = proton_envs.get("MANGOHUD_CONFIG").and_then(|v| v.as_deref()).unwrap();
-        assert!(full_mh.contains("cpu_stats") && full_mh.contains("vulkan_driver") && full_mh.contains("fps_limit=40"), "{full_mh}");
+        let fields: Vec<_> = full_mh.split(',').collect();
+        assert!(fields.contains(&"cpu_stats") && fields.contains(&"vulkan_driver"), "{full_mh}");
+        assert!(
+            !fields.iter().any(|field| field.starts_with("fps_limit=")),
+            "an explicit DXVK cap must not be stacked with a MangoHud cap: {full_mh}",
+        );
     }
 
     #[test]
