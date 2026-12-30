@@ -6654,6 +6654,62 @@ fn w52_select_same_named_second_device_against_fresh_generation() {
     assert_eq!(selected, Some(requested));
 }
 
+#[cfg(test)]
+#[test]
+fn w52_m23_selector_focus_and_fixed_key_capture_do_not_cross_owners() {
+    use crate::bigpicture::input::menu_chords::{self as chords, Draft, DraftEdge, EditScope, FixedAction, MenuChords, Which};
+    use egui::{Context, Event, Key, Modifiers, RawInput, ViewportId};
+
+    let ctx = Context::default();
+    let visit = Visit { owner: 17, game: 42, opened: 51 };
+    let target = ("controller-37", 9);
+    let old = device_selection_id(visit, 10, true, false, target.0, target.1);
+    let new = device_selection_id(visit, 11, true, false, target.0, target.1);
+    let long_inventory: Vec<_> = (0..48).map(|i|
+        device_selection_id(visit, 11, true, false, &format!("controller-{i}"), 9)).collect();
+    assert_eq!(long_inventory[37], new);
+    assert_eq!(long_inventory.iter().filter(|&&id| id == new).count(), 1);
+    let scope = EditScope {
+        owner: crate::app::ScreenshotUiScope::synthetic(17, 12, Some(13)),
+        visit: 40, opened: 1, viewport: ViewportId::ROOT,
+    };
+    let key = |pressed, repeat| Event::Key {
+        key: Key::B, physical_key: None, pressed, repeat,
+        modifiers: Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE },
+    };
+    ctx.run_ui(RawInput::default(), |ui| {
+        let ctx = ui.ctx();
+        chords::store_draft(ctx, Some(Draft::new(scope, Which::Guide,
+            MenuChords::default(), ctx.cumulative_frame_nr())));
+    }).textures_delta.clear();
+
+    let mut selection = Some(target);
+    ctx.run_ui(RawInput { events: vec![key(true, false)], ..Default::default() }, |ui| {
+        let ctx = ui.ctx();
+        assert!(!crate::bigpicture::exit_shortcut(ctx));
+        let mut draft = chords::draft(ctx).unwrap();
+        assert_eq!(chords::take_draft_edge(ctx, &mut draft), DraftEdge::None);
+        assert_eq!(draft.reserved, Some(FixedAction::ExitBigPicture));
+        assert!(draft.replacement().is_none());
+        assert_eq!(rekey_same_device_row(Some(old), old, new, &target, Some(&target)), Some(new));
+        let replacement = (target.0, target.1 + 1);
+        assert_eq!(rekey_same_device_row(Some(old), old, new, &target, Some(&replacement)), None);
+        assert!(!select_device_from_fresh(&mut selection, target, Some(replacement)));
+        assert_eq!(selection, Some(target));
+        chords::store_draft(ctx, None);
+        ctx.input_mut(|i| i.events.push(key(true, false)));
+        assert!(!crate::bigpicture::exit_shortcut(ctx));
+    }).textures_delta.clear();
+    for event in [key(true, true), key(false, false)] {
+        ctx.run_ui(RawInput { events: vec![event], ..Default::default() }, |ui| {
+            assert!(!crate::bigpicture::exit_shortcut(ui.ctx()));
+        }).textures_delta.clear();
+    }
+    ctx.run_ui(RawInput { events: vec![key(true, false)], ..Default::default() }, |ui| {
+        assert!(crate::bigpicture::exit_shortcut(ui.ctx()));
+    }).textures_delta.clear();
+}
+
 fn commit_device_row(picker: &mut Picker, endpoint: NativeEndpoint, gyro: bool) -> bool {
     let readback = client::poll_controllers();
     if gyro {
