@@ -1,6 +1,7 @@
 //! Read-only projection of the last Bluetooth publication. The parent owns
 //! all live controls, cache refresh, and navigation; this file only paints
-//! anonymous counts and cached radio state, and emits a Back action.
+//! anonymous counts and cached radio state, and emits a Back action. Its isolated
+//! contact helper also validates the parent device row's pointer receipt without doing I/O.
 
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,91 @@ pub(super) fn entry_id() -> Id {
 
 pub(super) fn back_id() -> Id {
     Id::unique(("bp-set-row", BLUETOOTH, BACK_KEY))
+}
+
+/// The generic Settings pointer lease already checks the actionable row, clipping and
+/// scroll position. Its projected primary up does not say which physical finger ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowContact {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+#[derive(Clone, Copy)]
+struct RowPress {
+    row: Id,
+    rect: Rect,
+    clip: Rect,
+    frame: u64,
+    source: RowContact,
+}
+
+impl RowPress {
+    fn previous_source(self, row: Id, rect: Rect, clip: Rect, frame: u64) -> Option<RowContact> {
+        (self.row == row && self.rect == rect && self.clip == clip
+            && self.frame.checked_add(1) == Some(frame)).then_some(self.source)
+    }
+}
+
+fn row_contact_edges(
+    events: &[egui::Event], rect: Rect, mut held: Option<RowContact>,
+) -> (Option<RowContact>, bool) {
+    use egui::{Event, PointerButton, TouchPhase};
+    let native = matches!(held, Some(RowContact::Touch(..)))
+        || events.iter().any(|e| matches!(e, Event::Touch { .. }));
+    let native_end = events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::End, .. }));
+    let mut released = false;
+    for event in events {
+        let (source, phase, pos) = match *event {
+            Event::WindowFocused(false) => return (None, false),
+            Event::PointerGone if held.is_some() => return (None, false),
+            Event::Touch { device_id, id, phase, pos, .. } =>
+                (RowContact::Touch(device_id, id), phase, pos),
+            Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } if !native =>
+                (RowContact::Mouse, if pressed { TouchPhase::Start } else { TouchPhase::End }, pos),
+            Event::PointerMoved(pos) if held == Some(RowContact::Mouse) && !native =>
+                (RowContact::Mouse, TouchPhase::Move, pos),
+            // A projected up without the matching native End is not its receipt.
+            Event::PointerButton { button: PointerButton::Primary, pressed: false, .. }
+                if native && !native_end =>
+                return (None, false),
+            _ => continue,
+        };
+        if !rect.contains(pos) { return (None, false); }
+        match phase {
+            TouchPhase::Start if held.is_none() && !released => held = Some(source),
+            TouchPhase::Move if held == Some(source) => {}
+            TouchPhase::End if held == Some(source) => { held = None; released = true; }
+            _ => return (None, false),
+        }
+    }
+    (held, released)
+}
+
+/// One short-lived receipt per viewport, never one cache entry per scan ticket.
+/// The row ID includes the original publication, controller, object and operation.
+pub(super) fn current_row_release(ui: &Ui, row: Id, rect: Rect, clip: Rect, eligible: bool) -> bool {
+    let ctx = ui.ctx();
+    // The same input batch on a discarded/replayed layout must not mint a new receipt.
+    if ctx.current_pass_index() != 0 { return false; }
+    let key = Id::unique(("bluetooth-current-row-contact", ctx.viewport_id()));
+    let frame = ctx.cumulative_frame_nr();
+    let active = eligible && ui.is_visible() && !ctx.will_discard()
+        && ui.input(|i| i.raw.focused && i.viewport().focused != Some(false)
+            && i.viewport().minimized != Some(true));
+    let old = ctx.data(|d| d.get_temp::<RowPress>(key));
+    let previous = old.and_then(|p| p.previous_source(row, rect, clip, frame));
+    let (held, released) = if active {
+        ui.input(|i| row_contact_edges(&i.raw.events, rect, previous))
+    } else {
+        (None, false)
+    };
+    if let Some(source) = held {
+        ctx.data_mut(|d| d.insert_temp(key, RowPress { row, rect, clip, frame, source }));
+    } else if old.is_some_and(|p| p.row == row) {
+        ctx.data_mut(|d| d.remove::<RowPress>(key));
+    }
+    released
 }
 
 fn info_id(key: &'static str) -> Id {
@@ -275,6 +361,54 @@ mod tests {
     // Locally administered synthetic addresses and invented labels, not device data.
     const FIXTURE_ADDR: &str = "02:00:00:00:00:01";
     const FIXTURE_NAME: &str = "Private fixture name";
+
+    #[test]
+    fn w52_bluetooth_release_requires_original_device_contact_and_row() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase::*};
+        let p = egui::pos2(35.0, 25.0);
+        let r = Rect::from_min_size(egui::pos2(10.0, 10.0), vec2(140.0, 52.0));
+        let other = r.translate(vec2(0.0, 60.0));
+        let t = |device, id, phase| Event::Touch {
+            device_id: TouchDeviceId(device), id: TouchId(id), phase, pos: p, force: None,
+        };
+        let mouse = |pressed| Event::PointerButton {
+            pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let (held, reset) = row_contact_edges(&[t(1, 7, Start), mouse(true)], r, None);
+        assert!(held.is_some() && !reset);
+        assert_eq!(row_contact_edges(&[t(1, 7, Move)], r, held).0, held);
+        for events in [
+            vec![t(2, 7, End), mouse(false)], vec![t(1, 8, End), mouse(false)],
+            vec![mouse(false)], vec![t(1, 7, Cancel), mouse(false)],
+            vec![t(1, 9, Start), t(1, 7, End)], vec![Event::PointerGone, t(1, 7, End)],
+            vec![t(1, 7, End), Event::WindowFocused(false)],
+        ] {
+            assert_eq!(row_contact_edges(&events, r, held), (None, false));
+        }
+        let up = [t(1, 7, End), mouse(false), Event::PointerGone];
+        assert_eq!(row_contact_edges(&up, r, held), (None, true));
+        assert_eq!(row_contact_edges(&up, r, None), (None, false), "new same-name ticket");
+        assert_eq!(row_contact_edges(&up, other, held), (None, false), "resorted geometry");
+        assert_eq!(row_contact_edges(&[mouse(true), mouse(false)], r, None), (None, true));
+        assert_eq!(row_contact_edges(&[t(1, 7, Start), t(1, 7, End)], r, None), (None, true));
+    }
+
+    #[test]
+    fn w52_bluetooth_changed_ticket_or_geometry_retires_original_contact() {
+        let original = Id::unique(("paired-synthetic", 1_u8));
+        let replacement = Id::unique(("paired-synthetic", 2_u8));
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(140.0, 52.0));
+        let clip = rect.expand(10.0);
+        let held = RowPress {
+            row: original, rect, clip, frame: 9,
+            source: RowContact::Touch(egui::TouchDeviceId(1), egui::TouchId(7)),
+        };
+        assert_eq!(held.previous_source(original, rect, clip, 10), Some(held.source));
+        assert_eq!(held.previous_source(replacement, rect, clip, 10), None);
+        assert_eq!(held.previous_source(original, rect.translate(vec2(0.0, 1.0)), clip, 10), None);
+        assert_eq!(held.previous_source(original, rect, clip.shrink(1.0), 10), None);
+        assert_eq!(held.previous_source(original, rect, clip, 12), None);
+    }
 
     fn publication(now: Instant) -> (Instant, BluetoothProbeSnapshot) {
         let mut snapshot = BluetoothProbeSnapshot {
