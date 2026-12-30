@@ -971,60 +971,59 @@ POINTER_JS = r"""
     }
     window.scrollBy(0, dy);
   };
-  const x = Number(ev.x) || 0;
-  const y = Number(ev.y) || 0;
-  const kind = ev.kind;
-  const hit = document.elementFromPoint(x, y) || document.body;
-  if (!hit) return;
+  const x = ev.x, y = ev.y, kind = ev.kind;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const hit = document.elementFromPoint(x, y);
   if (kind === "wheel") {
-    scrollAt(hit, Number(ev.delta) || 0);
+    if (hit) scrollAt(hit, Number(ev.delta) || 0);
     return;
   }
-  const st = window.__auroraLoopbackPtr || null;
+  const st = window.__auroraLoopbackPtr;
+  const targetOf = el => el && (el.closest("a[href],button,input,select,textarea,[role=button],[role=tab],[role=switch],label") || el);
+  const emit = (el, type, buttons) => {
+    const Ctor = type.startsWith("pointer") ? PointerEvent : MouseEvent;
+    el.dispatchEvent(new Ctor(type, {bubbles:true, cancelable:true, clientX:x, clientY:y,
+      pointerId:1, isPrimary:true, pointerType:"touch", buttons}));
+  };
+  if (typeof ev.contact !== "string" || !ev.contact.length) return;
   if (kind === "down") {
-    window.__auroraLoopbackPtr = { hit, x, y, lastY: y, dragged: false };
-    hit.dispatchEvent(new PointerEvent("pointerdown", {
-      bubbles: true, cancelable: true, clientX: x, clientY: y,
-      pointerId: 1, isPrimary: true, pointerType: "touch", buttons: 1
-    }));
-    hit.dispatchEvent(new MouseEvent("mousedown", {
-      bubbles: true, cancelable: true, clientX: x, clientY: y, buttons: 1
-    }));
-  } else if (kind === "move" && st) {
-    if (!st.dragged && Math.hypot(x - st.x, y - st.y) > 8) st.dragged = true;
-    if (st.dragged && y !== st.lastY) {
-      scrollAt(st.hit, st.lastY - y);
-      st.lastY = y;
-    } else {
-      hit.dispatchEvent(new PointerEvent("pointermove", {
-        bubbles: true, cancelable: true, clientX: x, clientY: y,
-        pointerId: 1, isPrimary: true, pointerType: "touch", buttons: 1
-      }));
-    }
-  } else if (kind === "up") {
     window.__auroraLoopbackPtr = null;
-    hit.dispatchEvent(new PointerEvent("pointerup", {
-      bubbles: true, cancelable: true, clientX: x, clientY: y,
-      pointerId: 1, isPrimary: true, pointerType: "touch", buttons: 0
-    }));
-    hit.dispatchEvent(new MouseEvent("mouseup", {
-      bubbles: true, cancelable: true, clientX: x, clientY: y, buttons: 0
-    }));
-    if (!st || !st.dragged) {
-      const target = hit.closest("a[href],button,input,select,textarea,[role=button],[role=tab],[role=switch],label") || hit;
-      if (typeof target.focus === "function") target.focus({ preventScroll: true });
-      hit.dispatchEvent(new MouseEvent("click", {
-        bubbles: true, cancelable: true, clientX: x, clientY: y
-      }));
-    }
-  } else if (kind === "cancel") {
+    if (st && st.hit.isConnected) emit(st.hit, "pointercancel", 0);
+    if (!hit) return;
+    window.__auroraLoopbackPtr = {id:ev.contact, hit, target:targetOf(hit), href:window.location.href,
+      x, y, lastY:y, dragged:false};
+    emit(hit, "pointerdown", 1);
+    emit(hit, "mousedown", 1);
+    return;
+  }
+  if (!st || st.id !== ev.contact) return;
+  if (kind === "cancel" || !hit || !st.hit.isConnected || st.href !== window.location.href) {
     window.__auroraLoopbackPtr = null;
-    if (st && st.hit) {
-      st.hit.dispatchEvent(new PointerEvent("pointercancel", {
-        bubbles: true, cancelable: true, clientX: x, clientY: y,
-        pointerId: 1, isPrimary: true, pointerType: "touch", buttons: 0
-      }));
-    }
+    if (st.hit.isConnected) emit(st.hit, "pointercancel", 0);
+    return;
+  }
+  if (kind !== "move" && kind !== "up") return;
+  // An up can be the only sample after down. Include its movement exactly once.
+  st.dragged ||= ev.tap === false || Math.hypot(x - st.x, y - st.y) > 8;
+  if (st.dragged && y !== st.lastY) {
+    scrollAt(st.hit, st.lastY - y);
+    st.lastY = y;
+  }
+  if (kind === "move") {
+    if (!st.dragged) emit(hit, "pointermove", 1);
+    return;
+  }
+  window.__auroraLoopbackPtr = null;
+  const sameTarget = () => st.target.isConnected && st.href === window.location.href &&
+    st.target === targetOf(document.elementFromPoint(x, y));
+  const tap = !st.dragged && targetOf(hit) === st.target && sameTarget();
+  const release = tap ? hit : st.hit;
+  emit(release, "pointerup", 0);
+  emit(release, "mouseup", 0);
+  // A release or focus handler can itself navigate or replace the row.
+  if (tap && sameTarget()) {
+    if (typeof st.target.focus === "function") st.target.focus({preventScroll:true});
+    if (sameTarget()) emit(document.elementFromPoint(x, y), "click", 0);
   }
 })
 """
@@ -1753,8 +1752,26 @@ mod linux {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointerOwner {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PointerSample {
+    kind: &'static str,
+    pos: [i32; 2],
+    serial: u64,
+    dragged: bool,
+}
+
 #[derive(Clone, Copy)]
 struct TouchContact {
+    owner: PointerOwner,
+    serial: u64,
+    size: [u32; 2],
+    last_frame: u64,
     origin: [i32; 2],
     last: [i32; 2],
     rect: Rect,
@@ -1763,7 +1780,9 @@ struct TouchContact {
 
 impl TouchContact {
     fn beyond_slop(&self, p: [i32; 2]) -> bool {
-        (p[0] - self.origin[0]).pow(2) + (p[1] - self.origin[1]).pow(2) > TOUCH_SLOP * TOUCH_SLOP
+        let dx = i64::from(p[0]) - i64::from(self.origin[0]);
+        let dy = i64::from(p[1]) - i64::from(self.origin[1]);
+        dx * dx + dy * dy > i64::from(TOUCH_SLOP).pow(2)
     }
 }
 
@@ -1783,6 +1802,7 @@ pub(crate) struct LoopbackWebView {
     blocked_notice_until: Option<Instant>,
     started_at: Instant,
     contact: Option<TouchContact>,
+    next_contact: u64,
     retry_requested: bool,
 }
 
@@ -1821,6 +1841,7 @@ impl LoopbackWebView {
             blocked_notice_until: None,
             started_at: Instant::now(),
             contact: None,
+            next_contact: 0,
             retry_requested: false,
         }
     }
@@ -1879,6 +1900,7 @@ impl LoopbackWebView {
             blocked_notice_until: None,
             started_at: Instant::now(),
             contact: None,
+            next_contact: 0,
             retry_requested: false,
         };
         (view, cmd_rx, ev_tx, frames)
@@ -1953,6 +1975,7 @@ impl LoopbackWebView {
                     can_back,
                     can_forward,
                 } => {
+                    if loading { self.cancel_touch(); }
                     self.loading = loading;
                     self.can_back = can_back;
                     self.can_forward = can_forward;
@@ -2019,6 +2042,7 @@ impl LoopbackWebView {
                         self.retry_requested = true;
                     }
                 } else {
+                    self.cancel_touch();
                     self.loading = true;
                     self.send_cmd(json!({"action": "reload"}));
                 }
@@ -2026,12 +2050,14 @@ impl LoopbackWebView {
             }
             Press::Lb => {
                 if self.failure.is_none() {
+                    self.cancel_touch();
                     self.send_cmd(json!({"action": "nav", "data": "back"}));
                 }
                 LoopbackInputResult::Consumed
             }
             Press::Rb => {
                 if self.failure.is_none() {
+                    self.cancel_touch();
                     self.send_cmd(json!({"action": "nav", "data": "forward"}));
                 }
                 LoopbackInputResult::Consumed
@@ -2078,13 +2104,13 @@ impl LoopbackWebView {
             let [x, y] = contact.last;
             self.send_cmd(json!({
                 "action": "pointer",
-                "data": {"kind": "cancel", "x": x, "y": y}
+                "data": {"kind": "cancel", "contact": contact.serial.to_string(), "x": x, "y": y}
             }));
         }
     }
 
     fn forward_pointer(&mut self, ctx: &egui::Context, rect: Rect, active: bool) {
-        if !active || self.failure.is_some() || self.texture.is_none() {
+        if !active || self.loading || self.failure.is_some() || self.texture.is_none() {
             self.cancel_touch();
             return;
         }
@@ -2092,15 +2118,25 @@ impl LoopbackWebView {
             return;
         }
         let mut next = self.contact;
-        let (events, wheel) = ctx.input(|input| collect_pointer(&mut next, input, rect, self.size));
+        let frame = ctx.cumulative_frame_nr();
+        let (events, wheel) = ctx.input(|input| collect_pointer(&mut next, &mut self.next_contact, frame, input, rect, self.size));
+        // All commands share this sender on the UI thread: do not enqueue only
+        // half a frame's gesture, and keep room to retire an outstanding down.
+        let capacity = self.commands.as_ref().map_or(0, mpsc::Sender::capacity);
+        if !events.is_empty() && events.len() + usize::from(next.is_some()) > capacity {
+            self.cancel_touch();
+            return;
+        }
         self.contact = next;
-        for (kind, [x, y]) in events {
+        for sample in events {
+            let [x, y] = sample.pos;
             self.send_cmd(json!({
                 "action": "pointer",
-                "data": {"kind": kind, "x": x, "y": y}
+                "data": {"kind":sample.kind, "x":x, "y":y, "contact":sample.serial.to_string(), "tap":!sample.dragged}
             }));
         }
-        if let Some(([x, y], delta)) = wheel {
+        if let Some(([x, y], delta)) = wheel
+            && self.commands.as_ref().is_some_and(|tx| tx.capacity() > usize::from(self.contact.is_some())) {
             self.send_cmd(json!({
                 "action": "pointer",
                 "data": {"kind": "wheel", "x": x, "y": y, "delta": delta}
@@ -2123,6 +2159,7 @@ impl LoopbackWebView {
         };
         let screen = ctx.content_rect();
         if !screen.is_positive() {
+            self.cancel_touch();
             return LoopbackAction::None;
         }
         let steam_skin = paint::is_steam_skin_ctx(ctx);
@@ -2155,7 +2192,7 @@ impl LoopbackWebView {
 
         let mut close_clicked = false;
         let mut reload_clicked = false;
-        let mut retry_clicked = std::mem::take(&mut self.retry_requested);
+        let mut retry_clicked = active && std::mem::take(&mut self.retry_requested);
         let mut back_hist_clicked = false;
         let mut fwd_hist_clicked = false;
         let mut viewport_rect = Rect::NOTHING;
@@ -2375,22 +2412,25 @@ impl LoopbackWebView {
                 }
             });
 
-        if close_clicked {
+        if active && close_clicked {
             self.teardown();
             return LoopbackAction::Close;
         }
-        if retry_clicked {
+        if active && retry_clicked {
             self.restart(ctx);
             return LoopbackAction::None;
         }
-        if reload_clicked {
+        if active && reload_clicked {
+            self.cancel_touch();
             self.loading = true;
             self.send_cmd(json!({"action": "reload"}));
         }
-        if back_hist_clicked {
+        if active && back_hist_clicked {
+            self.cancel_touch();
             self.send_cmd(json!({"action": "nav", "data": "back"}));
         }
-        if fwd_hist_clicked {
+        if active && fwd_hist_clicked {
+            self.cancel_touch();
             self.send_cmd(json!({"action": "nav", "data": "forward"}));
         }
         if viewport_rect.is_positive() {
@@ -2467,155 +2507,150 @@ fn error_message(err: ViewerError) -> &'static str {
     }
 }
 
+// The full texture maps to [0,width) x [0,height), not width-1 pixel centers.
+// Match the main Decky renderer; the right and bottom edges belong to no pixel.
+fn loopback_pixel(rect: Rect, size: [u32; 2], pos: Pos2) -> Option<[i32; 2]> {
+    if !rect.is_finite()
+        || !rect.is_positive()
+        || !pos.is_finite()
+        || size.iter().any(|&n| n == 0 || n > i32::MAX as u32)
+        || pos.x < rect.left()
+        || pos.x >= rect.right()
+        || pos.y < rect.top()
+        || pos.y >= rect.bottom()
+    {
+        return None;
+    }
+    let axis = |p: f32, min: f32, max: f32, n: u32| {
+        (((f64::from(p) - f64::from(min)) * f64::from(n) / (f64::from(max) - f64::from(min))) as i32)
+            .clamp(0, (n - 1) as i32)
+    };
+    Some([axis(pos.x, rect.left(), rect.right(), size[0]), axis(pos.y, rect.top(), rect.bottom(), size[1])])
+}
+
 fn collect_pointer(
     contact: &mut Option<TouchContact>,
+    next_contact: &mut u64,
+    frame: u64,
     input: &InputState,
     rect: Rect,
     size: [u32; 2],
-) -> (Vec<(&'static str, [i32; 2])>, Option<([i32; 2], f32)>) {
+) -> (Vec<PointerSample>, Option<([i32; 2], f32)>) {
     let mut events = Vec::new();
     let mut wheel = None;
-    let cancel = |contact: &mut Option<TouchContact>, events: &mut Vec<(&'static str, [i32; 2])>| {
+    let sample =
+        |kind, c: TouchContact| PointerSample { kind, pos: c.last, serial: c.serial, dragged: c.dragged };
+    let cancel = |contact: &mut Option<TouchContact>, out: &mut Vec<PointerSample>| {
         if let Some(c) = contact.take() {
-            events.push(("cancel", c.last));
+            out.push(sample("cancel", c));
         }
     };
     if !input.focused
         || !rect.is_finite()
         || !rect.is_positive()
-        || input
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::WindowFocused(false)))
+        || input.events.iter().any(|e| matches!(e, Event::WindowFocused(false)))
     {
         cancel(contact, &mut events);
         return (events, None);
     }
-    if contact.is_some_and(|c| c.rect != rect) {
+    if contact.is_some_and(|c| {
+        c.rect != rect
+            || c.size != size
+            || (frame != c.last_frame && c.last_frame.checked_add(1) != Some(frame))
+    }) {
         cancel(contact, &mut events);
     }
-    let pixel = |pos: Pos2| {
-        if !rect.contains(pos) {
-            return None;
-        }
-        let p = (pos - rect.min) / rect.size();
-        Some([
-            (p.x * size[0].saturating_sub(1) as f32).round() as i32,
-            (p.y * size[1].saturating_sub(1) as f32).round() as i32,
-        ])
-    };
+    if let Some(c) = contact.as_mut() {
+        c.last_frame = frame;
+    }
+    let pixel = |pos| loopback_pixel(rect, size, pos);
+    let have_touch = input.events.iter().any(|e| matches!(e, Event::Touch { .. }));
+    let touch_stream = have_touch || contact.is_some_and(|c| matches!(c.owner, PointerOwner::Touch(..)));
+    if have_touch && contact.is_some_and(|c| c.owner == PointerOwner::Mouse) {
+        cancel(contact, &mut events);
+    }
     let mut starts = 0usize;
-    let mut trailing_move: Option<usize> = None;
+    let mut trailing = None;
     for event in &input.events {
-        match *event {
-            Event::PointerButton {
-                button: PointerButton::Primary,
-                pressed: true,
-                pos,
-                ..
-            } => {
-                cancel(contact, &mut events);
-                trailing_move = None;
-                let Some(p) = pixel(pos) else { continue };
-                if starts >= MAX_TOUCH_STARTS {
-                    break;
-                }
-                starts += 1;
-                *contact = Some(TouchContact {
-                    origin: p,
-                    last: p,
-                    rect,
-                    dragged: false,
-                });
-                events.push(("down", p));
+        let (owner, phase, pos) = match *event {
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                (PointerOwner::Touch(device_id, id), phase, pos)
             }
-            Event::PointerMoved(pos) => {
-                let Some(c) = contact.as_mut() else { continue };
-                let Some(p) = pixel(pos) else {
-                    cancel(contact, &mut events);
-                    trailing_move = None;
-                    continue;
-                };
-                if c.last == p {
-                    continue;
-                }
-                c.last = p;
-                if c.beyond_slop(p) {
-                    c.dragged = true;
-                }
-                if let Some(i) = trailing_move {
-                    events[i] = ("move", p);
+            Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } if !touch_stream => {
+                (PointerOwner::Mouse, if pressed { TouchPhase::Start } else { TouchPhase::End }, pos)
+            }
+            Event::PointerMoved(pos) if !touch_stream => (PointerOwner::Mouse, TouchPhase::Move, pos),
+            Event::PointerGone if !have_touch => {
+                cancel(contact, &mut events);
+                trailing = None;
+                continue;
+            }
+            _ => continue,
+        };
+        if phase == TouchPhase::Start {
+            if contact.is_some_and(|c| c.owner != owner) {
+                continue;
+            }
+            if contact.is_some() {
+                // Duplicate down without a matching release does not create a
+                // new target for the first contact's eventual release.
+                cancel(contact, &mut events);
+                trailing = None;
+                continue;
+            }
+            trailing = None;
+            let Some(p) = pixel(pos) else { continue };
+            if starts >= MAX_TOUCH_STARTS {
+                continue;
+            }
+            let Some(serial) = next_contact.checked_add(1) else { continue };
+            *next_contact = serial;
+            starts += 1;
+            let c = TouchContact {
+                owner,
+                serial,
+                size,
+                last_frame: frame,
+                origin: p,
+                last: p,
+                rect,
+                dragged: false,
+            };
+            events.push(sample("down", c));
+            *contact = Some(c);
+            continue;
+        }
+        let Some(c) = contact.as_mut().filter(|c| c.owner == owner) else { continue };
+        let p = pixel(pos);
+        if phase == TouchPhase::Cancel || p.is_none() {
+            cancel(contact, &mut events);
+            trailing = None;
+            continue;
+        }
+        let p = p.unwrap();
+        let first_crossing = !c.dragged && c.beyond_slop(p);
+        c.dragged |= first_crossing;
+        if phase == TouchPhase::End {
+            c.last = p;
+            events.push(sample("up", *c));
+            *contact = None;
+            trailing = None;
+        } else if c.last != p {
+            c.last = p;
+            if first_crossing {
+                // Seal the first threshold crossing, even if the last event in
+                // this raw-input batch returns inside the original tap radius.
+                if let Some(i) = trailing.take() {
+                    events[i] = sample("move", *c);
                 } else {
-                    trailing_move = Some(events.len());
-                    events.push(("move", p));
+                    events.push(sample("move", *c));
                 }
+            } else if let Some(i) = trailing {
+                events[i] = sample("move", *c);
+            } else {
+                trailing = Some(events.len());
+                events.push(sample("move", *c));
             }
-            Event::PointerButton {
-                button: PointerButton::Primary,
-                pressed: false,
-                pos,
-                ..
-            } => {
-                trailing_move = None;
-                if let Some(c) = contact.take() {
-                    let p = pixel(pos).unwrap_or(c.last);
-                    events.push(("up", p));
-                }
-            }
-            Event::PointerGone => {
-                trailing_move = None;
-                cancel(contact, &mut events);
-            }
-            Event::Touch { phase, pos, .. } => match phase {
-                TouchPhase::Start => {
-                    cancel(contact, &mut events);
-                    trailing_move = None;
-                    let Some(p) = pixel(pos) else { continue };
-                    if starts >= MAX_TOUCH_STARTS {
-                        break;
-                    }
-                    starts += 1;
-                    *contact = Some(TouchContact {
-                        origin: p,
-                        last: p,
-                        rect,
-                        dragged: false,
-                    });
-                    events.push(("down", p));
-                }
-                TouchPhase::Move => {
-                    let Some(c) = contact.as_mut() else { continue };
-                    let Some(p) = pixel(pos) else {
-                        cancel(contact, &mut events);
-                        trailing_move = None;
-                        continue;
-                    };
-                    if c.last != p {
-                        c.last = p;
-                        if c.beyond_slop(p) {
-                            c.dragged = true;
-                        }
-                        if let Some(i) = trailing_move {
-                            events[i] = ("move", p);
-                        } else {
-                            trailing_move = Some(events.len());
-                            events.push(("move", p));
-                        }
-                    }
-                }
-                TouchPhase::End => {
-                    trailing_move = None;
-                    if let Some(c) = contact.take() {
-                        let p = pixel(pos).unwrap_or(c.last);
-                        events.push(("up", p));
-                    }
-                }
-                TouchPhase::Cancel => {
-                    trailing_move = None;
-                    cancel(contact, &mut events);
-                }
-            },
-            _ => {}
         }
     }
     if input.smooth_scroll_delta.y != 0.0
@@ -2834,6 +2869,199 @@ mod tests {
         assert_eq!(cmds.try_recv().unwrap(), json!({"action": "dispose"}));
         assert!(view.texture.is_none());
         assert!(view.commands.is_none());
+    }
+
+    // Standalone Node/vm companion to the Rust packet/geometry regression below.
+    // Extract this raw string and pass the production POINTER_JS string as
+    // pointerSource. No Node, WebKit or service dependency in ordinary Rust tests.
+    #[allow(dead_code)]
+    const LOOPBACK_TAP_NODE_REPLAY: &str = r##"
+const assert = require("node:assert/strict"), vm = require("node:vm");
+let checked = 0;
+for (const [lang, labels] of [["en", ["Settings", "Details"]], ["zh-CN", ["\u8bbe\u7f6e", "\u8be6\u60c5"]]]) {
+  for (const scale of [1, 1.42]) {
+    for (const test of ["tap","fast","moved","return","edge","cancel","orphan","sibling","old","lostMove","replace","eight","nine","navigate","twice"]) {
+      let page = "A", removed = false, removeOnUp = false;
+      const focus = [], clicks = [], scroll = [], history = ["A"];
+      const window = {location:{href:"fixture:A"},scrollBy:(_, y)=>scroll.push(y)};
+      class E { constructor(type, opts) { Object.assign(this,opts,{type}); } }
+      const row = (key, label) => ({
+        key, label, isConnected:true, closest(){return this;},
+        focus(){focus.push(this.label);}, dispatchEvent(e) {
+          if(e.type==="pointerup" && removeOnUp){this.isConnected=false;removed=true;}
+          if(e.type==="click"){clicks.push(key);if(key==="A"){page="B";history.push(page);window.location.href="fixture:B";}}
+        }
+      });
+      const a=row("A",labels[0]), b=row("B",labels[1]), other=row("other","other");
+      const document={body:null,documentElement:{},elementFromPoint:(x,y)=>
+        x<0||x>=320||y<0||y>=200?null:page==="B"?b:x<104&&!removed?a:other};
+      const send=vm.runInNewContext(pointerSource,{window,document,PointerEvent:E,MouseEvent:E,getComputedStyle:()=>({overflowY:"visible"})});
+      const css=(physical,origin)=>Math.floor((physical-origin)/scale);
+      const at=(kind,x,y,contact="1",tap=true)=>send({kind,contact,tap,
+        x:css(11+(x+.2)*scale,11),y:css(23+(y+.2)*scale,23)});
+      if(test!=="orphan")at("down",100,100);
+      let expectedScroll=[], accepted=false;
+      switch(test){
+        case "tap": case "twice": at("up",101,101);accepted=true;if(test==="twice")at("up",101,101);break;
+        case "fast": at("up",100,135);expectedScroll=[-35];break;
+        case "moved": at("move",100,135);at("up",100,135);expectedScroll=[-35];break;
+        case "return": at("move",100,135);at("move",100,100);at("up",100,100);expectedScroll=[-35,35];break;
+        case "edge": at("up",320,100);break;
+        case "cancel": at("cancel",100,100); at("up",100,100);break;
+        case "orphan": at("up",100,100);break;
+        case "sibling": at("up",104,100);break;
+        case "old": at("up",101,100,"another");break;
+        case "lostMove": at("up",101,100,"1",false);break;
+        case "replace": removeOnUp=true;at("up",101,100);break;
+        case "eight": at("up",100,108);accepted=true;break;
+        case "nine": at("up",100,109);expectedScroll=[-9];break;
+        case "navigate": window.location.href="fixture:other";at("up",100,100);break;
+      }
+      const id=lang+"/"+scale+"/"+test;
+      assert.deepEqual(scroll,expectedScroll,id);assert.deepEqual(clicks,accepted?["A"]:[],id);
+      assert.deepEqual(focus,accepted?[labels[0]]:[],id);assert.deepEqual(history,accepted?["A","B"]:["A"],id);
+      checked++;
+    }
+  }
+}
+console.log("production POINTER_JS: "+checked+" synthetic cases passed");
+"##;
+
+    #[test]
+    fn loopback_touch_distinguishes_release_swipe_from_tap() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for lang in [Lang::SimplifiedChinese, Lang::English] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0_f32, 1.42] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let rect = Rect::from_min_size(pos2(12., 60.), vec2(320., 200.) * scale);
+                    let xy = |x, y| rect.min + vec2(x, y) * scale;
+                    let button = |pos, pressed| Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    };
+                    let finger = |device, id, phase, pos| Event::Touch {
+                        device_id: egui::TouchDeviceId(device),
+                        id: egui::TouchId(id),
+                        phase,
+                        pos,
+                        force: None,
+                    };
+                    let target = LoopbackTarget::parse("http://localhost:9090/fixture-A").unwrap();
+                    let (mut view, mut cmds, state, frames) =
+                        LoopbackWebView::test_harness(rt.handle().clone(), target, [320, 200]);
+                    let loaded = |can_back| ViewerEvent::State { loading: false, can_back, can_forward: false };
+                    state.try_send(loaded(false)).unwrap();
+                    *frames.lock().unwrap() = Some(ColorImage::filled([320, 200], Color32::BLACK));
+                    let draw = |v: &mut LoopbackWebView,
+                                textures: &mut crate::test_textures::FrameTextures,
+                                events,
+                                active| {
+                        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                            v.update(ui.ctx());
+                            v.forward_pointer(ui.ctx(), rect, active);
+                        });
+                        textures.finish(&mut out);
+                    };
+                    let packets = |rx: &mut mpsc::Receiver<Value>| {
+                        let mut list = Vec::new();
+                        while let Ok(msg) = rx.try_recv() {
+                            assert_eq!(msg["action"], "pointer");
+                            list.push(msg["data"].clone());
+                        }
+                        list
+                    };
+                    let kinds = |pkt: &[Value]| {
+                        pkt.iter().map(|v| v["kind"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+                    };
+                    let start = xy(100.25, 100.25);
+                    let far = xy(100.25, 135.25);
+                    let right = pos2(rect.right(), start.y);
+                    assert_eq!(loopback_pixel(rect, [320, 200], right), None);
+                    assert_eq!(loopback_pixel(rect, [320, 200], pos2(start.x, rect.bottom())), None);
+                    assert_eq!(loopback_pixel(rect, [320, 200], xy(319.1, 199.1)), Some([319, 199]));
+                    assert_eq!(loopback_pixel(rect, [320, 200], xy(297.1, 99.1)), Some([297, 99]));
+                    draw(&mut view, &mut textures, vec![button(start, true), button(far, false)], true);
+                    let p = packets(&mut cmds);
+                    assert_eq!(kinds(&p), ["down", "up"]);
+                    assert_eq!(p[0]["contact"], p[1]["contact"]);
+                    assert_eq!(p[1]["tap"], false);
+                    assert_eq!(p[1]["y"], 135);
+
+                    draw(
+                        &mut view,
+                        &mut textures,
+                        vec![
+                            button(start, true),
+                            Event::PointerMoved(far),
+                            Event::PointerMoved(start),
+                            button(start, false),
+                        ],
+                        true,
+                    );
+                    let p = packets(&mut cmds);
+                    assert_eq!(kinds(&p), ["down", "move", "move", "up"]);
+                    assert_eq!(p[1]["y"], 135);
+                    assert_eq!(p[2]["y"], 100);
+                    assert_eq!(p[3]["tap"], false);
+
+                    draw(
+                        &mut view,
+                        &mut textures,
+                        vec![button(start, true), button(right, false), button(start, false)],
+                        true,
+                    );
+                    assert_eq!(kinds(&packets(&mut cmds)), ["down", "cancel"]);
+                    draw(
+                        &mut view,
+                        &mut textures,
+                        vec![button(start, true), button(start, true), button(start, false)],
+                        true,
+                    );
+                    assert_eq!(kinds(&packets(&mut cmds)), ["down", "cancel"]);
+                    // Egui mirror events and another device reusing the finger ID
+                    // cannot complete or replace the original, still-drawn owner.
+                    draw(
+                        &mut view,
+                        &mut textures,
+                        vec![
+                            finger(1, 7, TouchPhase::Start, start),
+                            button(start, true),
+                            finger(2, 7, TouchPhase::End, start),
+                            button(start, false),
+                        ],
+                        true,
+                    );
+                    let owned = packets(&mut cmds);
+                    assert_eq!(kinds(&owned), ["down"]);
+                    draw(&mut view, &mut textures, vec![finger(1, 7, TouchPhase::End, start)], true);
+                    let tap = packets(&mut cmds);
+                    assert_eq!(kinds(&tap), ["up"]);
+                    assert_eq!(tap[0]["tap"], true);
+                    assert_eq!(tap[0]["contact"], owned[0]["contact"]);
+
+                    // A navigation between down and up retires the original
+                    // drawn contact even when both load-state events arrive together.
+                    draw(&mut view, &mut textures, vec![button(start, true)], true);
+                    assert_eq!(kinds(&packets(&mut cmds)), ["down"]);
+                    state
+                        .try_send(ViewerEvent::State { loading: true, can_back: true, can_forward: false })
+                        .unwrap();
+                    state.try_send(loaded(true)).unwrap();
+                    draw(&mut view, &mut textures, vec![button(start, false)], true);
+                    assert!(view.can_back && !view.can_forward);
+                    assert_eq!(kinds(&packets(&mut cmds)), ["cancel"]);
+                    draw(&mut view, &mut textures, vec![button(start, true)], true);
+                    assert_eq!(kinds(&packets(&mut cmds)), ["down"]);
+                    draw(&mut view, &mut textures, vec![], false);
+                    draw(&mut view, &mut textures, vec![button(start, false)], true);
+                    assert_eq!(kinds(&packets(&mut cmds)), ["cancel"]);
+                }
+            });
+        }
     }
 
     #[test]

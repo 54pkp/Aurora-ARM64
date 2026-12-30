@@ -612,6 +612,14 @@ pub(super) struct Host {
     wheel: Option<touch::WheelWitness>,
     ctx: egui::Context,
     loopback_view: Option<LoopbackWebView>,
+    // Owned by this exact Host/renderer visit, never transferable to another plugin.
+    loopback_return: Option<LoopbackReturn>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopbackReturn {
+    AwaitParentPaint,
+    Painted(u64),
 }
 
 // Non-blocking backstop slightly above renderer::mount_timeout() (12s) so a
@@ -1147,6 +1155,7 @@ impl Host {
             wheel: None,
             ctx: rows.ui.ctx().clone(),
             loopback_view: None,
+            loopback_return: None,
         }
     }
     fn send(&mut self, action: Action) {
@@ -1261,6 +1270,7 @@ impl Host {
         self.pointer = None;
         self.wheel = None;
         self.loopback_view = None;
+        self.loopback_return = None;
     }
     pub(super) fn always_render(&self) -> bool {
         self.always_render && self.failure.is_none() && !self.fixture && self.loopback_view.is_none()
@@ -1268,7 +1278,9 @@ impl Host {
     pub(super) fn pause(&mut self) {
         self.back_pressure_until = None;
         self.launch_options.retire();
-        self.loopback_view = None;
+        if self.loopback_view.take().is_some() {
+            self.loopback_return = Some(LoopbackReturn::AwaitParentPaint);
+        }
         self.cancel_touch();
         self.editor.cancel();
         self.keys.clear();
@@ -1308,9 +1320,10 @@ impl Host {
     }
 
     pub(super) fn resume(&mut self) {
-        if self.loopback_view.is_some() {
+        if self.loopback_view.is_some() || self.loopback_return_fenced() {
             return;
         }
+        self.loopback_return = None;
         // Panel calls resume only for active rows, before drain_ui_actions.
         self.launch_options.active_pass = Some(self.ctx.cumulative_pass_nr());
         self.resume_renderer();
@@ -1340,11 +1353,35 @@ impl Host {
     }
     fn close_loopback_webview(&mut self) {
         if self.loopback_view.take().is_some() {
-            // Only Panel::resume can attest a visible active pass.
-            self.resume_renderer();
+            // The raw-input batch that just closed a child belongs to that child.
+            // Keep the original parent renderer (and its saved focus) hidden.
+            self.loopback_return = Some(LoopbackReturn::AwaitParentPaint);
             self.ctx.request_repaint();
         }
     }
+
+    fn loopback_return_fenced(&self) -> bool {
+        match self.loopback_return {
+            Some(LoopbackReturn::AwaitParentPaint) => true,
+            Some(LoopbackReturn::Painted(frame)) => frame == self.ctx.cumulative_frame_nr(),
+            None => false,
+        }
+    }
+
+    fn finish_loopback_parent_paint(&mut self, active_return: bool, visible: Rect) {
+        if active_return && visible.is_finite() && visible.is_positive()
+            && self.loopback_return == Some(LoopbackReturn::AwaitParentPaint)
+        {
+            self.resume_renderer();
+            if !self.paused && self.failure.is_none() {
+                // A second pass or a synthetic press in the same frame is still
+                // stale; the first fresh batch after this paint can use the page.
+                self.loopback_return = Some(LoopbackReturn::Painted(self.ctx.cumulative_frame_nr()));
+                self.ctx.request_repaint();
+            }
+        }
+    }
+
     pub(super) fn recoverable_focus(&self) -> Option<&'static str> {
         let recoverable = match self.failure {
             Some(Fault::Renderer) => true,
@@ -1508,6 +1545,7 @@ impl Host {
             || !self.reviews.is_empty()
             || self.focused_review.is_some()
             || self.loopback_view.is_some()
+            || self.loopback_return_fenced()
     }
 
     pub(super) fn input(&mut self, p: Press) -> bool {
@@ -1527,7 +1565,7 @@ impl Host {
                 LoopbackInputResult::PassThrough => false,
             };
         }
-        if self.paused {
+        if self.paused || self.loopback_return_fenced() {
             // Keep system controls outside the plugin, but don't forward
             // its queued button actions before the visibility handoff.
             return key(p).is_some() || matches!(p, Press::Scroll(_));
@@ -2528,20 +2566,25 @@ impl Host {
         // prepare_show may drain a keyboard notice after QAM sampled its body
         // input gate. The WebInput now owns this pass, including the native
         // sticky Back above the web canvas; point() only fences the canvas.
-        if !rows.active || !self.editing() {
-            return self.paint_prepared_rows(rows, plugin);
+        // An active prelude is not an actual parent paint: a native modal, a
+        // loading surface or a clipped host may still own the screen. Register
+        // the parent geometry without replaying this frame's input.
+        let returning = self.loopback_view.is_none() && self.loopback_return_fenced()
+            && self.reviews.is_empty() && !self.editing();
+        if !rows.active || (!returning && !self.editing()) {
+            return self.paint_prepared_rows(rows, plugin, false);
         }
 
         self.cancel_touch();
         rows.focus.retire_drawer_pointer_for_repaint();
         rows.focus.take_press();
         rows.active = false;
-        let nav = self.paint_prepared_rows(rows, plugin);
+        let nav = self.paint_prepared_rows(rows, plugin, returning);
         rows.active = true;
         nav
     }
 
-    fn paint_prepared_rows(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
+    fn paint_prepared_rows(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin, active_return: bool) -> Option<Navigation> {
         if rows.active && self.launch_options_view_live()
             && self.launch_options.active_pass == Some(self.ctx.cumulative_pass_nr())
         {
@@ -2629,6 +2672,7 @@ impl Host {
                     body.y = rect.bottom();
                     let cover = overlay_notice
                         .and_then(|notice| paint_steam_overlay_notice(body.ui.painter(), full_rect, notice, body.s));
+                    self.finish_loopback_parent_paint(active_return, rect.intersect(body.clip).intersect(body.ui.painter().clip_rect()));
                     self.point(body, rect, cover);
                 } else {
                     let ctx = body.ui.ctx().clone();
@@ -2725,6 +2769,7 @@ impl Host {
             Color32::WHITE,
         );
         rows.y = rows.y.max(rect.bottom());
+        self.finish_loopback_parent_paint(active_return, rect.intersect(rows.clip).intersect(rows.ui.painter().clip_rect()));
         self.point(rows, rect, None);
         None
     }
@@ -2984,6 +3029,7 @@ mod tests {
             wheel: None,
             ctx: egui::Context::default(),
             loopback_view: None,
+            loopback_return: None,
         };
         (host, sender, input)
     }
@@ -6046,21 +6092,178 @@ mod odin_host_link_tests {
     #[test]
     fn host_loopback_overlay_closes_on_b_and_resumes_plugin_for_qam() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let (mut host, _events, mut input) = tests::harness();
-        host.paused = true;
-        let target = LoopbackTarget::parse("http://127.0.0.1:9090/ui/yacd/").unwrap();
-        let (view, mut cmds, _ev_tx, _frames) = LoopbackWebView::test_harness(rt.handle().clone(), target, [640, 400]);
-        host.loopback_view = Some(view);
-        assert!(host.preempts_collection_input());
-        assert!(host.input(Press::Move(Dir::Down)));
-        assert_eq!(cmds.try_recv().unwrap(), json!({"action": "key", "data": "down"}));
-        assert!(input.try_recv().is_err());
+        use super::super::{Panel, inventory::Status};
+        use crate::bigpicture::focus::{Focus, Place};
 
-        // B closes the loopback overlay and resumes the underlying plugin in QAM.
-        assert!(host.input(Press::B));
-        assert!(host.loopback_view.is_none());
-        assert!(!host.paused);
-        assert_eq!(cmds.try_recv().unwrap(), json!({"action": "dispose"}));
-        assert!(matches!(input.try_recv(), Ok(Action::Page(v)) if v["action"] == "visible" && v["data"] == true));
+        let plugin = Plugin {
+            name: "Fixture".into(),
+            version: Some("1".into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("1".into()),
+        };
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(720., 540.));
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                for s in [1.0_f32, 1.42] {
+                    for mouse_close in [false, true] {
+                        let (mut host, _events, mut input) = tests::harness();
+                        let ctx = host.ctx.clone();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        ctx.data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::unique("aurora_active_skin"),
+                                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+                            )
+                        });
+                        host.plugin_name = plugin.name.clone();
+                        host.plugin_version = plugin.version.clone();
+                        host.image = Some(ctx.load_texture(
+                            "original-loaded-parent",
+                            ColorImage::filled([4, 4], Color32::BLACK),
+                            TextureOptions::LINEAR,
+                        ));
+                        let original_image = host.image.as_ref().unwrap().id();
+                        let mut focus = Focus::default();
+                        let origin = qa_id("decky-back");
+                        focus.current = Some(origin);
+                        host.pause();
+                        assert!(
+                            matches!(input.try_recv(),Ok(Action::Page(v)) if v==json!({"action":"visible","data":false}))
+                        );
+                        let target = LoopbackTarget::parse("http://localhost:9090/fixture").unwrap();
+                        let (view, mut cmds, _ev_tx, _frames) =
+                            LoopbackWebView::test_harness(rt.handle().clone(), target, [640, 400]);
+                        host.loopback_view = Some(view);
+                        let mut panel = Panel::default();
+                        panel.host = Some(host);
+                        let route =
+                            |panel: &mut Panel, p| panel.input_with_collection_surface(p, Some(origin), || true);
+                        // Use the same QAM dispatch used by the controller drain.
+                        assert!(route(&mut panel, Press::Move(Dir::Down)));
+                        assert_eq!(cmds.try_recv().unwrap(), json!({"action":"key","data":"down"}));
+                        assert!(input.try_recv().is_err());
+                        let draw = |panel: &mut Panel,
+                                    focus: &mut Focus,
+                                    tex: &mut crate::test_textures::FrameTextures,
+                                    active: bool,
+                                    events: Vec<egui::Event>,
+                                    post_key: bool| {
+                            let mut out = ctx.run_ui(
+                                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                                |ui| {
+                                    ui.set_clip_rect(screen);
+                                    focus.begin_drawer(ui, None, false, |_| false, false);
+                                    let host = panel.host.as_mut().unwrap();
+                                    if active {
+                                        host.resume();
+                                    }
+                                    let mut rows = DrawerRows {
+                                        ui,
+                                        theme: &Theme::default(),
+                                        focus,
+                                        clip: screen,
+                                        span: screen.x_range(),
+                                        y: 0.,
+                                        s,
+                                        active,
+                                        place: Place::Page,
+                                        open_style: false,
+                                    };
+                                    assert!(host.show(&mut rows, &plugin).is_none());
+                                    if post_key {
+                                        assert!(route(panel, Press::A));
+                                    }
+                                },
+                            );
+                            tex.finish(&mut out);
+                        };
+                        if mouse_close {
+                            draw(&mut panel, &mut focus, &mut textures, true, vec![], false);
+                            draw(&mut panel, &mut focus, &mut textures, true, vec![], false);
+                            let pos = ctx
+                                .read_response(egui::Id::unique("loopback-back"))
+                                .unwrap()
+                                .interact_rect
+                                .center();
+                            let button = |pressed| egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            };
+                            draw(
+                                &mut panel,
+                                &mut focus,
+                                &mut textures,
+                                true,
+                                vec![egui::Event::PointerMoved(pos), button(true)],
+                                false,
+                            );
+                            draw(&mut panel, &mut focus, &mut textures, true, vec![button(false)], true);
+                        } else {
+                            assert!(route(&mut panel, Press::B));
+                        }
+                        assert!(panel.host.as_ref().unwrap().loopback_view.is_none());
+                        assert_eq!(cmds.try_recv().unwrap(), json!({"action":"dispose"}));
+                        assert!(cmds.try_recv().is_err());
+                        for press in [Press::A, Press::B, Press::Move(Dir::Left)] {
+                            assert!(route(&mut panel, press));
+                        }
+                        assert!(input.try_recv().is_err());
+                        // Neither an ordinary prelude nor an inactive paint authorizes
+                        // the old renderer. Same-frame trailing input is never replayed.
+                        panel.host.as_mut().unwrap().resume();
+                        draw(&mut panel, &mut focus, &mut textures, false, vec![], false);
+                        assert!(panel.host.as_ref().unwrap().paused);
+                        assert!(input.try_recv().is_err());
+                        draw(&mut panel, &mut focus, &mut textures, true, vec![], true);
+                        assert!(
+                            matches!(input.try_recv(),Ok(Action::Page(v)) if v==json!({"action":"visible","data":true}))
+                        );
+                        assert!(input.try_recv().is_err());
+                        assert_eq!(focus.current, Some(origin));
+                        assert_eq!(panel.host.as_ref().unwrap().image.as_ref().unwrap().id(), original_image);
+                        let mut fresh = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |_| {
+                                assert!(route(&mut panel, Press::A));
+                            },
+                        );
+                        textures.finish(&mut fresh);
+                        assert!(
+                            matches!(input.try_recv(),Ok(Action::Page(v)) if v==json!({"action":"key","data":"accept"}))
+                        );
+                        assert!(input.try_recv().is_err());
+
+                        // A different inventory owner must retire the hidden host,
+                        // not inherit its pending return or its original image.
+                        let host = panel.host.as_mut().unwrap();
+                        host.pause();
+                        assert!(
+                            matches!(input.try_recv(),Ok(Action::Page(v)) if v==json!({"action":"visible","data":false}))
+                        );
+                        let t = LoopbackTarget::parse("http://localhost:9090/second").unwrap();
+                        let (view, mut retired, _state, _frames) =
+                            LoopbackWebView::test_harness(rt.handle().clone(), t, [320, 200]);
+                        host.loopback_view = Some(view);
+                        assert!(host.input(Press::B));
+                        assert_eq!(retired.try_recv().unwrap(), json!({"action":"dispose"}));
+                        let replacement = Plugin { name: "Different fixture".into(), ..plugin.clone() };
+                        assert!(matches!(
+                            host.take_terminal_navigation(&replacement),
+                            Some(Some(Navigation::Back))
+                        ));
+                        assert!(host.loopback_return.is_none() && host.image.is_none());
+                        while let Ok(action) = input.try_recv() {
+                            assert!(
+                                !matches!(action,Action::Page(v) if v["action"]=="key" || v==json!({"action":"visible","data":true}))
+                            );
+                        }
+                    }
+                }
+            });
+        }
     }
 }
