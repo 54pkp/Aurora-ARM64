@@ -3868,6 +3868,7 @@ fn publish_color_receipt(observed: DisplayColorPersist) {
     let profile = client::store::preview_root();
     let old = COLOR_PREFERENCE_RECEIPT.get();
     if old.is_some_and(|p| p.profile == profile && p.settings == settings && p.night_mode == night_mode) { return; }
+    color_editor::revoke_sdr_receipt_lease();
     let revision = old.map_or(1, |p| p.revision.wrapping_add(1));
     COLOR_PREFERENCE_RECEIPT.set(Some(ColorEditWitness { settings, night_mode, profile, revision }));
 }
@@ -3905,12 +3906,19 @@ fn commit_display_color_from_snapshot(
     let observed = persist(&expected, &desired)?;
     // Accept unrelated confirmed changes but never publish a readback that
     // still has an old value (or a third value) for a field we just edited.
-    let mut raw = serde_json::to_value(observed).map_err(std::io::Error::other)?;
-    if display_ergonomics::merge_preference_fields(&expected, &desired, &observed, &mut raw)? != observed {
-        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "display edit not confirmed"));
-    }
+    let observed = confirmed_color_fields(&expected, &desired, observed)?;
     publish_display_readback(settings, ctx, observed);
     Ok(true)
+}
+
+fn confirmed_color_fields(expected: &DisplayColorPersist, desired: &DisplayColorPersist, observed: DisplayColorPersist)
+    -> std::io::Result<DisplayColorPersist>
+{
+    let mut raw = serde_json::to_value(observed).map_err(std::io::Error::other)?;
+    if display_ergonomics::merge_preference_fields(expected, desired, &observed, &mut raw)? != observed {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "display edit not confirmed"));
+    }
+    Ok(observed)
 }
 
 fn publish_display_readback(settings: &mut SettingsState, ctx: &egui::Context, observed: DisplayColorPersist) {
@@ -8435,8 +8443,17 @@ pub(in crate::bigpicture) fn persist_display_color_parts(
     expected: &DisplayColorPersist,
     desired: &DisplayColorPersist,
 ) -> std::io::Result<DisplayColorPersist> {
-    use std::io::{Error, ErrorKind};
     let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
+    persist_display_color_at(&path, expected, desired, || true)
+}
+
+// The standalone editor captures this path on admission. Only its blocking worker
+// supplies a revocable check; existing QAM and Settings commits keep their contract.
+fn persist_display_color_at(path: &std::path::Path, expected: &DisplayColorPersist,
+    desired: &DisplayColorPersist, current: impl Fn() -> bool,
+) -> std::io::Result<DisplayColorPersist> {
+    use std::io::{Error, ErrorKind};
+    if !current() { return Err(ErrorKind::WouldBlock.into()); }
     let color_changed = expected.color_settings != desired.color_settings;
     if color_changed {
         // A slider or preset derives its meaning from the full color choice,
@@ -8446,7 +8463,7 @@ pub(in crate::bigpicture) fn persist_display_color_parts(
             return Err(Error::new(ErrorKind::WouldBlock, "display color basis changed"));
         }
     }
-    let observed = display_ergonomics::persist_preference_fields(&path, expected, desired, DisplayColorPersist::default())?;
+    let observed = display_ergonomics::persist_preference_fields_checked(path, expected, desired, DisplayColorPersist::default(), current)?;
     if color_changed && observed.color_settings.sanitized() != desired.color_settings {
         return Err(Error::new(ErrorKind::WouldBlock, "display color basis not confirmed"));
     }
