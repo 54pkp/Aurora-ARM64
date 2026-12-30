@@ -1474,6 +1474,7 @@ pub(super) struct Gate {
     mute_visible: Option<Arc<AtomicBool>>,
     gain_rect: Option<egui::Rect>,
     mute_rect: Option<egui::Rect>,
+    control_observation: ControlObservation,
     surface: Option<TrackSurface>,
     last_frame: Option<u64>,
     visit: Option<Arc<AtomicBool>>,
@@ -1531,6 +1532,7 @@ impl Gate {
         revoke(&mut self.mute_visible);
         self.gain_rect = None;
         self.mute_rect = None;
+        self.control_observation = ControlObservation::default();
         self.surface = None;
     }
 
@@ -1729,8 +1731,9 @@ impl Gate {
     }
     fn take_focus_hold(&mut self,rows:&DrawerRows<'_>,now:Instant)->TrackFocusHold{
         let mut hold=std::mem::take(&mut self.focus_hold);
+        // Only a control repainted in this pass can renew the hold. An old
+        // Gate can survive a long pause before the first unavailable sample.
         hold.prepare(rows.focus.current,now);
-        self.remember_focus(&mut hold,rows.focus.current,now);
         hold
     }
     fn finish_focus_hold(&mut self,mut hold:TrackFocusHold,rows:&mut DrawerRows<'_>,
@@ -2040,6 +2043,19 @@ impl Gate {
         // must end capture rather than apply an old press to the moved track.
         let gain_same = same_surface && gain_visible && self.gain_rect == gain_rect;
         let mute_same = same_surface && mute_visible && self.mute_rect == mute_rect;
+        let observation = ControlObservation {
+            gain_visible,
+            observed_mute: mute,
+            mute_visible,
+        };
+        let (gain_continuous, mute_continuous) =
+            self.control_observation.continues(observation, consecutive && same_surface);
+        if !gain_continuous {
+            self.pointer_owner = false;
+        }
+        if !mute_continuous {
+            self.mute_pointer_owner = false;
+        }
         if !gain_same {
             self.pointer_owner = false;
             // A logical track can keep focus, but no previously painted
@@ -2054,7 +2070,7 @@ impl Gate {
         let in_mute = pointer.zip(mute_rect).is_some_and(|(pos, rect)| rect.contains(pos));
         let had_mute_pointer = self.mute_pointer_owner;
         let gesture = if pressed || down || released {
-            let captured = gain_same && in_gain
+            let captured = gain_continuous && gain_same && in_gain
                 && gain_response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
             Gesture::Pointer {
                 pressed,
@@ -2079,12 +2095,13 @@ impl Gate {
         // A stable logical track can keep focus through a list reorder, but
         // a new scale or viewport must paint before it accepts a fresh step.
         let mut volume = self.reduce(frame, leased, gesture, pending,
-            proposed.filter(|_| gain_visible && same_surface
+            proposed.filter(|_| gain_continuous
                 && (!pointer_frame || (gain_same && in_gain && pointer_changed))));
         self.gain_pointer_pos = if self.pointer_owner && gain_visible { pointer } else { None };
         self.surface = Some(surface);
         self.gain_rect = gain_rect;
         self.mute_rect = mute_rect;
+        self.control_observation = observation;
         if !gain_visible {
             self.pointer_owner = false;
             revoke(&mut self.gain_visible);
@@ -2096,7 +2113,7 @@ impl Gate {
             revoke(&mut self.mute_visible);
         }
         if pressed {
-            self.mute_pointer_owner = consecutive && mute_same && in_mute
+            self.mute_pointer_owner = mute_continuous && mute_same && in_mute
                 && mute_response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
         }
         let pointer_mute = mute_same && in_mute && released
@@ -2107,7 +2124,7 @@ impl Gate {
         if !mute_visible || released || !down {
             self.mute_pointer_owner = false;
         }
-        if consecutive && !pending && mute_visible && mute_activated && (pointer_mute || pad_mute)
+        if mute_continuous && !pending && mute_activated && (pointer_mute || pad_mute)
             && let (Some(binding), Some(visit), Some(was)) = (leased, self.visit.as_ref(), mute)
         {
             return Some(Intent {
@@ -2120,6 +2137,28 @@ impl Gate {
             });
         }
         volume
+    }
+}
+
+/// Paint facts for two independent controls on one exact track. The sibling
+/// may keep the track binding alive through an unavailable sample, but cannot
+/// carry either control's gesture. A changed mute readback also changes the
+/// meaning of a held gain/mute edit, even with identical geometry and route.
+#[derive(Clone, Copy, Default)]
+struct ControlObservation {
+    gain_visible: bool,
+    observed_mute: Option<bool>,
+    mute_visible: bool,
+}
+
+impl ControlObservation {
+    fn continues(self, next: Self, stable_row: bool) -> (bool, bool) {
+        let stable_mute = stable_row && self.observed_mute == next.observed_mute;
+        (
+            stable_mute && self.gain_visible && next.gain_visible,
+            stable_mute && self.mute_visible && next.mute_visible
+                && next.observed_mute.is_some(),
+        )
     }
 }
 
@@ -2450,8 +2489,8 @@ impl Mixer {
         pending: bool,
     ) -> Option<Intent> {
         let now=Instant::now();
+        // The current real row is remembered below, not the old paint.
         self.focus_hold.prepare(rows.focus.current,now);
-        for gate in self.rows.values(){self.focus_hold.remember_gate(gate,rows.focus.current,now);}
         let Some(latest) = publication else {
             // Temporary sample loss drops every existing writable Gate/lease.
             // HostControls::sync_audio_scope/reset already clears the hold on
@@ -5366,6 +5405,79 @@ mod tests {
             )));
             assert!(frame(clip, selected, false, 0).0.is_none(), "no replay of confirmation");
         }
+    }
+
+    #[test]
+    fn m25h_mixer_repaint_cannot_borrow_the_sibling_controls_gesture() {
+        let a = w33_track(41, Some(74), 19, Some(19), 38);
+        let b = w33_track(42, Some(75), 20, Some(20), 21);
+        let complete = w33_observed(&format!("{a}{b}"));
+        let mut gain_missing = complete.clone();
+        gain_missing[1].pulse_receipt.as_mut().unwrap().observed_gain = false;
+        let mut mute_missing = complete.clone();
+        mute_missing[1].pulse_receipt.as_mut().unwrap().observed_mute = None;
+        let mut muted = complete.clone();
+        muted[1].pulse_receipt.as_mut().unwrap().observed_mute = Some(true);
+        muted[1].muted = true;
+        let reordered = [complete[1].clone(), complete[0].clone()];
+        let latest = w33_publication(&complete);
+        let neighbor = select_stream(None, latest, &complete[0]).unwrap().row_id();
+        let target = select_stream(None, latest, &complete[1]).unwrap();
+        let gain_id = target.row_id();
+        let mute_id = qa_id(&format!("{}:mute", target.row_key()));
+        assert_ne!(neighbor, gain_id);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 900.0));
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let theme = Theme::default();
+        let mut focus = Focus::default();
+        let mut mixer = Mixer::default();
+        let mut frame = |streams: &[AppAudioStream], id, press, delta| {
+            let publication = w33_publication(streams);
+            let mut intent = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    focus.current = Some(id);
+                    focus.begin_drawer(ui, None, press, |_| false, false);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut focus, clip: screen,
+                        span: Rangef::new(120.0, 640.0), y: 60.0, s: 1.0,
+                        active: true, place: Place::Page, open_style: true,
+                    };
+                    intent = mixer.draw(&mut rows, Step { item: Some(id), delta },
+                        Some(publication), true, false);
+                    assert!(rows.focus.exists(id));
+                    rows.focus.end(&[neighbor], neighbor);
+                    assert_eq!(rows.focus.current, Some(id));
+                },
+            );
+            output.textures_delta.clear();
+            intent
+        };
+        assert!(frame(&complete, gain_id, false, 0).is_none());
+        let held = frame(&reordered, gain_id, false, 1).unwrap();
+        assert_eq!(held.authorize(latest), Some(("42", TrackChange::Volume(26))));
+        assert!(frame(&gain_missing, gain_id, false, 1).is_none());
+        assert!(!held.active());
+        assert!(frame(&complete, gain_id, false, 1).is_none(),
+            "the independently visible mute control cannot arm a restored gain row");
+        assert!(frame(&complete, gain_id, false, 0).is_none());
+        assert_eq!(frame(&complete, gain_id, false, 1).unwrap().authorize(latest),
+            Some(("42", TrackChange::Volume(26))));
+
+        assert!(frame(&complete, mute_id, false, 0).is_none());
+        let old_mute = frame(&complete, mute_id, true, 0).unwrap();
+        assert!(frame(&mute_missing, mute_id, false, 0).is_none());
+        assert!(!old_mute.active());
+        assert!(frame(&complete, mute_id, true, 0).is_none(),
+            "the independently visible gain cannot arm the restored mute row");
+        assert!(frame(&muted, mute_id, true, 0).is_none(),
+            "a changed readback on the same geometry cannot turn a queued confirm into unmute");
+        assert!(frame(&muted, mute_id, false, 0).is_none());
+        assert_eq!(frame(&muted, mute_id, true, 0).unwrap().authorize(w33_publication(&muted)),
+            Some(("42", TrackChange::Mute { was: true, set: false })));
     }
 
     #[test]
