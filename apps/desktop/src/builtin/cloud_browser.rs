@@ -881,6 +881,7 @@ mod tests {
         // Exercise the production row scope and real button with the
         // renderer's nested layouts and reorder, without a click or cloud command.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let theme = ui::Theme::daylight();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(660.0, 400.0));
@@ -903,7 +904,7 @@ mod tests {
                     });
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             if order == [0, 1] { ids = next; } else { assert_eq!(ids, next); }
         }
         assert_ne!(ids[0], ids[1]);

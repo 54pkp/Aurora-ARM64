@@ -284,6 +284,7 @@ mod w122_downloads {
     #[test]
     fn w122_downloads_actual_painters_count_only_their_emitted_visible_rects() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0,240.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
             let ctx = ui.ctx();
@@ -321,6 +322,6 @@ mod w122_downloads {
             assert_eq!(probe.action_backplates,Some(0));
             assert!(probe.action_visible_pt.is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 }

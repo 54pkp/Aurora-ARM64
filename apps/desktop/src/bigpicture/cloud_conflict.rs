@@ -3763,6 +3763,7 @@ mod tests {
     #[test]
     fn w52_cloud_footer_complete_text_and_hit_rect_share_wrapped_rows() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
         for scale in [1.0, 1.25, 1.5] {
@@ -3802,7 +3803,7 @@ mod tests {
                 assert!(restricted && empty.is_empty() && height == 0.0);
                 witnessed = true;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(witnessed);
         }
     }
@@ -3810,12 +3811,13 @@ mod tests {
     #[test]
     fn w29_cloud_d01_entire_content_uses_completed_shown_card_and_fake_clock() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,false);
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,540.0));
         let card=Rect::from_center_size(screen.center(),vec2(500.0,220.0));
         let color=Color32::from_rgb(120,80,40);
         let identity=Id::new("synthetic-cloud-entrance");
-        let run=|time| {
+        let mut run=|time| {
             let mut result=None;
             let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen),time:Some(time),focused:true,..Default::default() }, |ui| {
                 let (shown,_,guard)=zoo::paint_d01_entrance_gated(ui,screen,card,1.0,true,identity,true,1.0);
@@ -3824,12 +3826,12 @@ mod tests {
                 ui.painter().rect_filled(target,0.0,color);
                 result=Some((shown,target,guard.confirmation_allowed()));
             });
+            textures.finish(&mut out);
             let (shown,target,ready)=result.unwrap();
             let alpha=out.shapes.iter().find_map(|clipped| match &clipped.shape {
                 egui::Shape::Rect(r) if r.rect==target => Some(r.fill.a()),
                 _=>None,
             }).unwrap_or(0); // At zero alpha the production helper replaces the body shape with Noop.
-            out.textures_delta.clear();
             (shown,ready,alpha)
         };
         let first=run(1.0);
@@ -3852,6 +3854,7 @@ mod tests {
     #[test]
     fn w29_cloud_reduced_motion_drains_opening_release_and_fences_new_identity() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,540.0));
         let card=Rect::from_center_size(screen.center(),vec2(500.0,220.0));
@@ -3859,7 +3862,7 @@ mod tests {
         let event=|pressed| egui::Event::PointerButton {pos:point,button:egui::PointerButton::Primary,
             pressed,modifiers:egui::Modifiers::NONE};
         let identity=Id::new("synthetic-cloud-old");
-        let run=|time, active, id: Id, events| {
+        let mut run=|time, active, id: Id, events| {
             let mut result=(false,false);
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(time),
                 focused:true,events,..Default::default()}, |ui| {
@@ -3870,7 +3873,7 @@ mod tests {
                 let click=ready && ui.interact(target,id.with("affirmative"),Sense::click()).clicked();
                 result=(ready,click);
             });
-            out.textures_delta.clear(); result
+            textures.finish(&mut out); result
         };
         assert_eq!(run(1.0,true,identity,vec![egui::Event::PointerMoved(point),event(true)]),(false,false));
         assert!(!run(1.016,true,identity,vec![]).1);
@@ -3887,6 +3890,7 @@ mod tests {
     #[test]
     fn w29_cloud_discarded_entrance_presentation_does_not_arm() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes=std::num::NonZeroUsize::new(2).unwrap());
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,540.0));
@@ -3899,19 +3903,20 @@ mod tests {
                 ui.ctx().request_discard("synthetic cloud frame invalidated");
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut ready=true;
         let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(1.016),focused:true,..Default::default()}, |ui| {
             let (_,_,guard)=zoo::paint_d01_entrance_gated(ui,screen,card,1.0,true,id,true,1.0);
             ready=guard.confirmation_allowed();
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!ready, "discarded pass cannot credit complete presentation");
     }
 
     #[test]
     fn review_file_viewport_can_scroll_past_preview_without_truncating_rows() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut report = CloudReport { app_id: 440, ..Default::default() };
         for i in 0..12 {
             let name = format!("subfolder/long-save-slot-{i:02}.sav");
@@ -3927,6 +3932,7 @@ mod tests {
                 ..Default::default() }, |ui| review_scroller(ui, area, Id::new("w46-scroll"),
                     if frame > 0 { 2 } else { 0 }, 0, 1.0, |ui| paint_conflict_content(ui, &report,
                         &mut reading, 1.0, Color32::WHITE, Color32::GRAY, Color32::BLUE)));
+            textures.finish(&mut out);
             for shape in &out.shapes {
                 if let egui::Shape::Text(t) = &shape.shape {
                     if t.galley.job.text.starts_with("subfolder/") {
@@ -3940,7 +3946,6 @@ mod tests {
                     }
                 }
             }
-            out.textures_delta.clear();
         }
         assert!(first_y.is_some() && moved, "controller must scroll the file viewport, not the buttons");
     }
@@ -3968,6 +3973,7 @@ mod tests {
 
         for s in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             for (width, expect_stacked) in [(390.0_f32, true), (720.0_f32, false)] {
                 let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 460.0));
@@ -3984,6 +3990,7 @@ mod tests {
                             paint_conflict_content(ui, &row, &mut ReviewReading::default(),
                                 s, Color32::WHITE, Color32::GRAY, Color32::BLUE);
                         });
+                    textures.finish(&mut out);
                     assert_eq!(stacked, Some(expect_stacked));
                     let pos_for = |wanted: &str| {
                         out.shapes.iter().find_map(|shape| match &shape.shape {
@@ -4021,7 +4028,6 @@ mod tests {
                     ] {
                         assert!(area.contains_rect(Rect::from_min_size(pos, size)));
                     }
-                    out.textures_delta.clear();
                 }
             }
         }
@@ -4130,6 +4136,7 @@ mod tests {
         let warning = "上传可覆盖云端存档；下载可覆盖本地存档。 Review which copy can be replaced before continuing.";
         for s in [1.0_f32, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(820.0, 640.0));
             let inner = screen.shrink(28.0 * s);
@@ -4158,9 +4165,7 @@ mod tests {
                         paint_conflict_content(ui, &next, &mut reading, s, Color32::WHITE, Color32::GRAY, Color32::BLUE);
                     });
                 });
-                // Keep the actual shapes, retire each atlas delta in this
-                // renderer-free geometry fixture before inspecting/dropping.
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 for shape in &output.shapes {
                     if let egui::Shape::Text(text) = &shape.shape {
                         if text.galley.job.text == warning {
@@ -4185,6 +4190,7 @@ mod tests {
             .flat_map(|scale| [(scale, false), (scale, true)])
         {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 560.0));
             let inner = view.shrink(28.0 * s);
@@ -4224,6 +4230,7 @@ mod tests {
                             paint_review_note(ui.painter(), region.min, s, "!", note, Color32::WHITE);
                         });
                 });
+                textures.finish(&mut out);
                 for shape in &out.shapes {
                     if let egui::Shape::Text(text) = &shape.shape
                         && text.galley.job.text == note
@@ -4236,7 +4243,6 @@ mod tests {
                             && end >= viewport.top();
                     }
                 }
-                out.textures_delta.clear();
                 if tail_seen { break; }
             }
             assert!(tail_seen, "wrapped tail must be readable at {s}, keyboard={keyboard}");
@@ -4251,6 +4257,7 @@ mod tests {
         let session = modal.session.as_mut().unwrap();
         session.click_control(Action(KeepLocalUpload), 11);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 450.0));
         let target = Rect::from_center_size(view.center(), vec2(130.0, 45.0));
         let point = target.center();
@@ -4258,14 +4265,14 @@ mod tests {
         let event = |pressed| egui::Event::PointerButton {
             pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         };
-        let render = |session: &ReviewSession, time, events| {
+        let mut render = |session: &ReviewSession, time, events| {
             let mut clicked = false;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(view), time: Some(time), events, focused: true, ..Default::default()
             }, |ui| {
                 clicked = ui.interact(target, session.pointer_control_id(presented, Continue, target), Sense::click()).clicked();
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             clicked
         };
         let old = session.pointer_control_id(presented, Continue, target);
@@ -4317,6 +4324,7 @@ mod tests {
             assert!(width <= view - 2.0 * pad && width <= 920.0 * s);
             let compare = Rect::from_min_size(pos2(4.0, 8.0), vec2((width - 72.0 * s) / 2.0, 156.0 * s));
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let theme = ui::Theme::daylight();
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -4324,7 +4332,7 @@ mod tests {
                     &[("上次修改时间", stamp.to_owned()), ("总大小", "425 KiB".to_owned())]);
                 paint_meta_card(ui.painter(), &theme, s, true, compare, "", "云端存档", &rows, theme.accent);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let text = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text == stamp => Some(text),
                 _ => None,
@@ -4350,6 +4358,7 @@ mod tests {
 
         for steam in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let theme = ui::Theme::daylight();
             let s = 1.5;
@@ -4360,7 +4369,7 @@ mod tests {
                 card = Rect::from_min_size(pos2(8.0, 8.0), vec2(250.0, meta_card_height(s, &rows)));
                 paint_meta_card(ui.painter(), &theme, s, steam, card, "", "Compare", &rows, theme.accent);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let bounds = |wanted: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.job.text.as_str() == wanted => {
                     assert!(!t.galley.elided);
@@ -4379,6 +4388,7 @@ mod tests {
     fn w50_cloud_compare_wraps_long_localized_device_and_timestamp_without_overlap() {
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let theme = ui::Theme::daylight();
             let stamp = "2026年12月29日 星期二 23:59:59，协调世界时偏移 +08:00";
@@ -4392,7 +4402,7 @@ mod tests {
                 compare = Rect::from_min_size(pos2(8.0, 8.0), vec2(width, meta_card_height(s, &rows)));
                 paint_meta_card(ui.painter(), &theme, s, true, compare, "", "Local", &rows, theme.accent);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let drawn = |wanted| out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.job.text.as_str() == wanted => {
                     assert!(t.galley.rows.len() > 1 && !t.galley.elided);
@@ -5466,6 +5476,7 @@ mod tests {
         for steam in [false, true] {
             for stamp in ["Wednesday, September 30, 2026, 11:59:59 PM", "2026年12月22日 星期二 23时59分59秒"] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let theme = ui::Theme::daylight();
                 let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 300.0));
@@ -5475,7 +5486,7 @@ mod tests {
                     let card = Rect::from_min_size(area.min, vec2(area.width(), meta_card_height(1.0, &rows)));
                     paint_meta_card(ui.painter(), &theme, 1.0, steam, card, "", "Cloud", &rows, theme.accent);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let shape = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(t) if t.galley.job.text == stamp => Some(t),
                     _ => None,
@@ -6222,6 +6233,7 @@ mod tests {
             (1920.0, 1080.0, 1.5)]
         {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(view, h));
             let mut header = Rect::NOTHING;
@@ -6243,7 +6255,7 @@ mod tests {
                     Align2::RIGHT_CENTER, "Synthetic drive", 1.05 * s, Color32::BLUE, Color32::WHITE);
                 name.paint(&p, inner.min, Color32::WHITE);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let drawn = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(g) if g.galley.job.text.as_str() == long.as_str() => Some((shape.clip_rect, g)),
                 _ => None,
@@ -6446,6 +6458,7 @@ mod tests {
         let cancel = Action(Cancel);
         let offline = Action(PlayWithoutSyncing);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 850.0));
         let rows = w46_compare_fixture();
@@ -6514,9 +6527,9 @@ mod tests {
                 shot = Some(Shot { focus, recovered, result, offline: offline_rect,
                     reading: body.reading, revision: s.source_revision });
             });
+            textures.finish(&mut output);
             assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(text) if text.galley.text().ends_with("Cancel"))));
-            output.textures_delta.clear();
             shot.unwrap()
         };
         let pointer = |pos, pressed| egui::Event::PointerButton {
@@ -6666,6 +6679,7 @@ mod tests {
         ];
         for (w, h, s) in [(1280.0, 800.0, 1.0), (1920.0, 1080.0, 1.42), (1920.0, 1080.0, 1.5)] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let theme = ui::Theme::daylight();
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -6697,7 +6711,7 @@ mod tests {
                 assert!(strip.expand(0.1).contains_rect(cloud) && strip.expand(0.1).contains_rect(local));
                 assert!(cloud.right() < local.left() && body.reading.bottom() < strip.top() && strip.bottom() < footer_top);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
@@ -6716,6 +6730,7 @@ mod tests {
         {
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let theme = ui::Theme::daylight();
             let mut rendered = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -6759,7 +6774,7 @@ mod tests {
                 assert!(body.reading.bottom() < strip.top() && strip.bottom() < pinned.top());
                 assert!(header.header_h <= body.reading.top() && pinned.bottom() <= inner.bottom() - footer_h + 0.01);
             });
-            rendered.textures_delta.clear();
+            textures.finish(&mut rendered);
             assert!(rendered.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
                 if text.galley.job.text == title && !text.galley.elided)));
         }
@@ -6894,7 +6909,8 @@ mod tests {
             let identity = s.presentation_identity(0, s.owner, s.login_epoch, screen, 1.0, true);
             let old_id = s.pointer_control_id(identity, choice, target);
             let ctx = egui::Context::default();
-            let render = |s: &ReviewSession, frame: u32, event| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut render = |s: &ReviewSession, frame: u32, event| {
                 let mut clicked = false;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
                     time: Some(f64::from(frame) / 60.0), events: event, ..Default::default()
@@ -6902,7 +6918,7 @@ mod tests {
                     clicked = ui.interact(target, s.pointer_control_id(identity, choice, target),
                         Sense::click()).clicked();
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 clicked
             };
             let at = target.center();
@@ -6928,6 +6944,7 @@ mod tests {
         let note = format!("First line\n{}\nEND_REASON", "Synthetic check-only explanation ".repeat(48));
         for scale in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut note_tail_seen = false;
             let mut footer = None;
@@ -6977,6 +6994,7 @@ mod tests {
                             paint_review_note(ui.painter(), r.min + vec2(0.0, note_y), 1.0, "!", problem, Color32::YELLOW);
                         });
                 });
+                textures.finish(&mut out);
                 for shape in &out.shapes {
                     if let egui::Shape::Text(text) = &shape.shape
                         && text.galley.job.text == note
@@ -6993,7 +7011,6 @@ mod tests {
                             && shape.clip_rect.contains_rect(tail);
                     }
                 }
-                out.textures_delta.clear();
                 if note_tail_seen { break; }
                 frame += 1;
             }
@@ -7114,6 +7131,7 @@ mod tests {
             // 4) Chinese long text at 100% and 150% scale (both side-by-side and stacked):
             // Local/Cloud labels, disambiguated sizes, and degraded notices wrap without elision or overlap.
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let theme = ui::Theme::daylight();
             for (view_w, view_h, scale, text_factor, expect_stacked) in [
@@ -7156,13 +7174,13 @@ mod tests {
                     paint_review_note(ui.painter(), prefix.min + vec2(0.0, note_top), scale, icons::WARNING, note, theme.away);
                     paint_conflict_content(ui, &same_ts_kb, &mut ReviewReading::default(), text_s, Color32::WHITE, Color32::GRAY, theme.accent);
                 });
+                textures.finish(&mut out);
                 let has_text = |needle: &str| out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if !text.galley.elided && text.galley.job.text.as_str() == needle));
                 assert!(has_text(t!("Cloud saves")) && has_text(t!("Local saves")));
                 assert!(has_text(&local_total) && has_text(&cloud_total));
                 assert!(has_text(&cloud_line) && has_text(&local_line));
                 assert!(has_text(&tight_shortage));
-                out.textures_delta.clear();
             }
         });
     }
