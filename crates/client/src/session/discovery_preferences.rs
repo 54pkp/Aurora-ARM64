@@ -35,8 +35,10 @@ impl Query {
 // than re-encoding the prost struct, which would discard unknown fields.
 #[derive(Clone, PartialEq, Message)]
 struct SettingsReply {
-    #[prost(string, optional, tag = "1")]
-    country: Option<String>,
+    // Preserve multiplicity: a duplicate country must not pick a region via
+    // protobuf's last-value-wins rule and authorize a scoped write.
+    #[prost(string, repeated, tag = "1")]
+    country: Vec<String>,
     #[prost(bytes = "vec", repeated, tag = "2")]
     settings: Vec<Vec<u8>>,
 }
@@ -69,6 +71,12 @@ impl Snapshot {
         }
         let SettingsReply { country, mut settings } =
             SettingsReply::decode(body).map_err(|_| INVALID.to_owned())?;
+        let country = match country.as_slice() {
+            [] => None,
+            [code] if code.is_empty() => None,
+            [code] if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) => Some(code.clone()),
+            _ => return Err(INVALID.into()),
+        };
         // Don't silently overwrite fragments of a duplicate settings message.
         if settings.len() != 1 {
             return Err(INVALID.into());
@@ -128,14 +136,9 @@ impl Snapshot {
         if !found {
             return Err("Steam did not report this discovery preference. Reload before editing.".into());
         }
-        let country = match self.country.as_deref() {
-            None | Some("") => None,
-            Some(code) if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) => Some(code.to_owned()),
-            _ => return Err("Steam returned an invalid discovery queue country.".into()),
-        };
         Ok(ChangeRequest {
             queue_type: Some(kind),
-            country_code: country,
+            country_code: self.country.clone(),
             settings_changed: Some(true),
             settings: Some(bytes),
             // Do not explicitly rebuild or skip any items from this settings surface.
@@ -235,6 +238,13 @@ async fn exchange(wire: &impl StoreWire, query: Query, current: &impl Fn() -> bo
     ensure_current(current)?;
     let after = wire.read(query.kind).await?;
     ensure_current(current)?;
+    // The independent read has no country argument. If the write specified
+    // one, its value must be witnessed by a readback for that same region,
+    // not by the same boolean in another (or uncertified) regional snapshot.
+    if request.country_code.as_deref().is_some_and(|expected|
+        !after.country.as_deref().is_some_and(|observed| observed.eq_ignore_ascii_case(expected))) {
+        return Err("Steam did not confirm the discovery preference region. Reload and try again.".into());
+    }
     if after.flags[usize::from(index)] != Some(value) {
         return Err("Steam did not confirm the discovery preference change. Reload and try again.".into());
     }
@@ -278,9 +288,15 @@ mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::{Mutex, atomic::{AtomicBool, Ordering}}};
 
+    fn settings_bytes(wire: &[u8], countries: &[&str]) -> Vec<u8> {
+        SettingsReply {
+            country: countries.iter().map(|country| (*country).to_owned()).collect(),
+            settings: vec![wire.to_vec()],
+        }.encode_to_vec()
+    }
+
     fn settings(wire: &[u8]) -> Snapshot {
-        let body = SettingsReply { country: Some("JP".into()), settings: vec![wire.to_vec()] }.encode_to_vec();
-        Snapshot::from_wire(&body).unwrap()
+        Snapshot::from_wire(&settings_bytes(wire, &["JP"])).unwrap()
     }
 
     #[test]
@@ -325,6 +341,7 @@ mod tests {
 
     struct Fixture {
         answers: Mutex<VecDeque<Option<bool>>>,
+        countries: Mutex<VecDeque<Option<&'static str>>>,
         calls: Mutex<Vec<&'static str>>,
         live: AtomicBool,
         revoke_after_read: bool,
@@ -336,6 +353,7 @@ mod tests {
         fn new(answers: impl IntoIterator<Item = Option<bool>>) -> Self {
             Self {
                 answers: Mutex::new(answers.into_iter().collect()),
+                countries: Mutex::new(VecDeque::new()),
                 calls: Mutex::new(Vec::new()),
                 live: AtomicBool::new(true),
                 revoke_after_read: false,
@@ -353,7 +371,12 @@ mod tests {
             if self.revoke_after_read {
                 self.live.store(false, Ordering::Relaxed);
             }
-            Ok(match value { Some(value) => settings(&[0x48, u8::from(value)]), None => settings(&[]) })
+            let country = self.countries.lock().unwrap().pop_front().unwrap_or(Some("JP"));
+            let flag = value.map(|value| [0x48, u8::from(value)]);
+            Snapshot::from_wire(&settings_bytes(
+                flag.as_ref().map_or(&[][..], |flag| flag.as_slice()),
+                country.as_slice(),
+            ))
         }
         async fn change(&self, req: &ChangeRequest) -> Result<(), String> {
             assert_eq!(req.queue_type, Some(0));
@@ -385,6 +408,42 @@ mod tests {
         wire.refuse_change = true;
         assert!(exchange(&wire, query, &|| true).await.is_err());
         assert_eq!(wire.calls.into_inner().unwrap(), ["read", "change"]);
+    }
+
+    #[tokio::test]
+    async fn w53_m28z_write_readback_must_witness_the_selected_region() {
+        let query = Query::new(0, Some((0, true))).unwrap();
+        for (before, after, confirmed) in [
+            (Some("JP"), Some("jp"), true),
+            (Some("JP"), Some("US"), false),
+            (Some("JP"), None, false),
+            (Some("JP"), Some(""), false),
+            (None, None, true), // legacy default-region write and read
+            (None, Some("JP"), true),
+        ] {
+            let mut wire = Fixture::new([Some(false), Some(true)]);
+            wire.countries = Mutex::new(VecDeque::from([before, after]));
+            assert_eq!(exchange(&wire, query, &|| true).await.is_ok(), confirmed, "{before:?} -> {after:?}");
+            assert_eq!(wire.calls.into_inner().unwrap(), ["read", "change", "read"]);
+        }
+
+        // A new, passive read can recover the currently reported region;
+        // neither an earlier region nor a failed write request is reused.
+        let mut wire = Fixture::new([Some(true)]);
+        wire.countries = Mutex::new(VecDeque::from([Some("US")]));
+        let passive = Query::new(0, None).unwrap();
+        assert_eq!(exchange(&wire, passive, &|| true).await.unwrap()[0], Some(true));
+        assert_eq!(wire.calls.into_inner().unwrap(), ["read"]);
+    }
+
+    #[test]
+    fn w53_m28z_ambiguous_region_is_not_a_preference_snapshot() {
+        for countries in [&["JP", "US"][..], &["JP", "JP"][..], &["???"][..]] {
+            assert!(Snapshot::from_wire(&settings_bytes(&[0x48, 1], countries)).is_err());
+        }
+        let legacy = Snapshot::from_wire(&settings_bytes(&[0x48, 1], &[])).unwrap();
+        assert_eq!(legacy.country, None);
+        assert_eq!(legacy.flags[0], Some(true));
     }
 
     #[tokio::test]
