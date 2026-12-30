@@ -153,14 +153,21 @@ fn main() {
         }
     }
     fs::write(out.join("touch_presentation.rs"), touch_presentation(&root)).unwrap();
-    let process_guard = repo.join("apps/desktop/src/bigpicture/system/process_guard.rs");
-    assert!(process_guard.symlink_metadata().unwrap().is_file());
-    println!("cargo:rerun-if-changed={}", process_guard.display());
-    fs::write(
-        out.join("process_guard_module.rs"),
-        format!("#[path={process_guard:?}] pub(crate) mod process_guard;\n"),
-    )
-    .unwrap();
+    // Import only the shared sample reader for the production runtime's
+    // telemetry path, not the full Quick Access UI or a fixture stand-in.
+    for (name, source) in [
+        ("process_guard", "system/process_guard.rs"),
+        ("framegen_status", "quick_access/framegen_status/layer_sample.rs"),
+    ] {
+        let path = repo.join("apps/desktop/src/bigpicture").join(source);
+        assert!(path.symlink_metadata().unwrap().is_file());
+        println!("cargo:rerun-if-changed={}", path.display());
+        fs::write(
+            out.join(format!("{name}_module.rs")),
+            format!("#[path={path:?}] pub(crate) mod {name};\n"),
+        )
+        .unwrap();
+    }
     fs::write(
         out.join("parent.rs"),
         select(
