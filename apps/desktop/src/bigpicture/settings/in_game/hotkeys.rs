@@ -245,6 +245,7 @@ fn release_key(ctx: &egui::Context) -> Id {
 struct CapturePadSession {
     release: CaptureRelease,
     pads: usize,
+    mark: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -272,19 +273,24 @@ fn clear_capture_temp(ctx: &egui::Context) {
 fn observe_pad_session(session: &mut Option<CapturePadSession>, release: CaptureRelease,
     pads: usize) -> PadDeviceTransition
 {
+    observe_pad_session_marked(session, release, pads, None)
+}
+fn observe_pad_session_marked(session: &mut Option<CapturePadSession>, release: CaptureRelease,
+    pads: usize, mark: Option<u64>) -> PadDeviceTransition
+{
     match *session {
         Some(current) if current.release == release => {
             if pads < current.pads {
                 PadDeviceTransition::Disconnected
-            } else if pads > current.pads {
-                *session = Some(CapturePadSession { release, pads });
+            } else if pads > current.pads || current.mark != mark {
+                *session = Some(CapturePadSession { release, pads, mark });
                 PadDeviceTransition::Reconnected
             } else {
                 PadDeviceTransition::Unchanged
             }
         }
         _ => {
-            *session = Some(CapturePadSession { release, pads });
+            *session = Some(CapturePadSession { release, pads, mark });
             PadDeviceTransition::Unchanged
         }
     }
@@ -395,10 +401,11 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         ctx.request_repaint();
         return;
     }
+    let mark = crate::bigpicture::input::capture_pad_mark(ctx);
     let pad_transition = if admitted_pass {
         let key = pad_session_key(ctx);
         let mut session = ctx.data(|d| d.get_temp::<CapturePadSession>(key));
-        let transition = observe_pad_session(&mut session, CaptureRelease::from(&draft), bp.pads);
+        let transition = observe_pad_session_marked(&mut session, CaptureRelease::from(&draft), bp.pads, mark);
         ctx.data_mut(|d| {
             if let Some(live) = session { d.insert_temp(key, live); }
         });
@@ -418,8 +425,27 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     // Keep only the fact of a competing key batch, never the input contents.
     // Inspect before take_draft_edge consumes even rejected keys.
     let reconnected = pad_transition == PadDeviceTransition::Reconnected;
-    let before_reconnect = reconnected.then(|| draft.clone());
+    // Retire the whole old pad batch before the reducer (including Back).
+    // Keyboard Escape remains the independent owner. A held replacement
+    // cannot borrow the previous physical confirmation fence.
+    let fresh_pad = draft.fresh_inventory_pad(ctx);
+    if reconnected || mark.is_some_and(|m| m & 1 == 0) {
+        if !fresh_pad { draft.retire_pad(); }
+        let witness = witness_key(ctx);
+        ctx.data_mut(|d| { d.remove::<ConfirmationFence>(witness); });
+    }
+    let before_capture = draft.clone();
+    let before_reconnect = (reconnected && !fresh_pad).then(|| draft.clone());
     let (key_batch, edge, waiting_release, clear_release) = capture_edge(ctx, &mut draft);
+    if mark != crate::bigpicture::input::capture_pad_mark(ctx) {
+        let mut retired = before_capture;
+        retired.retire_pad();
+        let witness = witness_key(ctx);
+        ctx.data_mut(|d| { d.remove::<ConfirmationFence>(witness); });
+        menu_chords::store_draft(ctx, Some(retired));
+        ctx.request_repaint();
+        return;
+    }
     if edge == DraftEdge::Cancel {
         cancel_capture(bp,f,ctx,&draft);
         return;
@@ -502,6 +528,14 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         });
     let (confirm,cancel,edited)=panel.inner;
     if !admitted_pass { return; }
+    if mark != crate::bigpicture::input::capture_pad_mark(ctx) {
+        let mut retired = before_capture;
+        retired.retire_pad();
+        ctx.data_mut(|d| { d.remove::<ConfirmationFence>(witness_key); });
+        menu_chords::store_draft(ctx, Some(retired));
+        ctx.request_repaint();
+        return;
+    }
     if ctx.will_discard() {
         menu_chords::store_draft(ctx, Some(captured_draft));
         ctx.request_repaint();
@@ -567,10 +601,11 @@ fn begin_row(key: &'static str, title: &str, visit: Option<Visit>, frame: u64,
         let key = release_key(ctx);
         let pads_key = pad_session_key(ctx);
         let witness = witness_key(ctx);
+        let mark = crate::bigpicture::input::capture_pad_mark(ctx);
         ctx.data_mut(|d| {
             if held { d.insert_temp(key, release); }
             else { d.remove::<CaptureRelease>(key); }
-            d.insert_temp(pads_key, CapturePadSession { release, pads: bp.pads });
+            d.insert_temp(pads_key, CapturePadSession { release, pads: bp.pads, mark });
             d.remove::<ConfirmationFence>(witness);
         });
         menu_chords::store_draft(ctx,Some(draft));
