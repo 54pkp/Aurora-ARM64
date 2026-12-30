@@ -7293,16 +7293,45 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
         pressed,
         modifiers: Modifiers::NONE,
     };
-    let draw = |events| {
+    // This headless gesture fixture still owns a renderer's texture lifetime
+    // across frames (including the warm-up that uploads the font atlas).
+    let mut textures = std::collections::HashMap::<_, std::sync::Arc<egui::ColorImage>>::new();
+    let mut draw = |events| {
         let mut motion = 0.0;
         let mut clicked = false;
-        let _ = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
             |ui| {
                 motion += storage_detail_drag_delta(ui, body, id);
                 clicked |= ui.interact(row, id.with("row"), egui::Sense::click()).clicked();
             },
         );
+        let sets = std::mem::take(&mut output.textures_delta.set);
+        let frees = std::mem::take(&mut output.textures_delta.free);
+        for (id, patches) in sets {
+            for patch in patches {
+                let egui::ImageData::Color(image) = patch.image;
+                if let Some([x, y]) = patch.pos {
+                    let target = std::sync::Arc::make_mut(textures.get_mut(&id).expect("patch before upload"));
+                    let [w, h] = image.size;
+                    assert!(w > 0 && x + w <= target.size[0] && y + h <= target.size[1]);
+                    for (row, src) in image.pixels.chunks_exact(w).enumerate() {
+                        let offset = (y + row) * target.size[0] + x;
+                        target.pixels[offset..offset + w].copy_from_slice(src);
+                    }
+                } else {
+                    textures.insert(id, image);
+                }
+            }
+        }
+        for primitive in ctx.tessellate(output.shapes, output.pixels_per_point) {
+            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                assert!(textures.contains_key(&mesh.texture_id), "mesh used an unbound texture");
+            }
+        }
+        for id in frees {
+            assert!(textures.remove(&id).is_some(), "free before upload");
+        }
         (motion, clicked)
     };
 
@@ -7314,6 +7343,15 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
     assert!(!draw(vec![edge(end, false)]).1, "a swipe release is not a row tap");
     assert_eq!(draw(vec![edge(end, true)]), (0.0, false));
     assert_eq!(draw(vec![edge(end, false)]), (0.0, true));
+
+    // Reversing a swipe over the same row must not turn its release into a tap.
+    assert_eq!(draw(vec![edge(end, true)]), (0.0, false));
+    let (motion, clicked) = draw(vec![Event::PointerMoved(start)]);
+    assert!(motion > 0.0, "a reverse swipe moves toward higher rows");
+    assert!(!clicked);
+    assert!(!draw(vec![edge(start, false)]).1, "reverse swipe is not a row tap");
+    assert_eq!(draw(vec![edge(start, true)]), (0.0, false));
+    assert_eq!(draw(vec![edge(start, false)]), (0.0, true));
 }
 
 #[allow(clippy::too_many_arguments)]
