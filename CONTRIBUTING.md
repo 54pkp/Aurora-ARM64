@@ -36,3 +36,29 @@ installed copies of the app update themselves from it.
 
 Copy `crates/i18n/locales/ru.toml`, translate the right-hand side, and add a
 `Lang` variant in `crates/i18n/src/lib.rs`.
+
+## Headless egui test textures
+
+Shape/input-only tests should call `crate::test_textures::finish_frame(&ctx, &mut out)`
+after every `run_ui` or `end_pass`, including warm-up and sizing frames.
+It consumes real uploads/frees in order and leaves `out.shapes` and other
+nontexture output available. The private cache lives for one egui Context;
+Context clones share it, independent contexts do not. Use one consumer
+throughout a Context's life; do not mix this helper with an explicit cache
+for different frames of the same Context.
+
+Tests that inspect texture uploads or sample rendered pixels should keep a
+single explicit `FrameTextures::default()` and use
+`textures.with_frame(&mut out, |frame, output| { ... })` (sample
+`frame.image(id)` after uploads, before frees). Preserve real specialized
+samplers, upload assertions, and failure paths. A callback that mutably
+captures fixture state or an explicit cache is `FnMut`: bind it as
+`let mut draw_frame = ...;` or pass `&mut` to a caller expecting
+`FnMut`; do not capture the same `&mut FrameTextures` in multiple
+live closures. For shape-only callbacks, `finish_frame` removes that
+explicit mutable-cache capture.
+
+Run `python tools/check_headless_textures.py --root <absolute-source-root> --base <full-ancestor-SHA>`
+and targeted regressions against the actual build. Never discard or clear
+nonempty deltas, swallow assertions, use user directories, or load private
+materials in test fixtures.
