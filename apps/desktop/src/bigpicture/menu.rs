@@ -2489,7 +2489,11 @@ impl Menu {
                 (None, None) => true,
                 _ => false,
             };
-            if unchanged { return true; }
+            // A continuity change alters the warning even if the same transfer
+            // is still present. Reuse the existing re-review and input fence.
+            if unchanged && old.download_continuity == state.download_continuity {
+                return true;
+            }
             if matches!(self.view,View::ConfirmSystem(_)) && self.scoped_power.0.is_some(){
                 self.retire_power_review();
                 return false;
@@ -10644,17 +10648,52 @@ fn m29d_confirm_quit_review_invalidates_on_continuity_or_job_change() {
     // confirmation and snap focus back to Cancel for re-review.
     for next_continuity in [C::FrozenReviewPending, C::FrozenAccepted, C::Unknown] {
         menu.focus.current = View::ConfirmQuit.confirm_id();
+        assert!(menu.capture_pad(Press::A));
         let next = Review { download_continuity: Some(next_continuity), ..first.clone() };
         assert!(!menu.review(&next, false));
+        assert_eq!(menu.view, View::ConfirmQuit);
         assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+        assert!(menu.reviewed.is_none());
+        assert!(!menu.release_pad(Some(std::time::Duration::from_millis(20))));
+        // As in draw, consume the retired frame and wait through release.
+        assert!(menu.take_frame_cancellation());
+        assert!(menu.pointer_quarantined(true, false));
+        assert!(menu.pointer_quarantined(false, true));
+        assert!(!menu.pointer_quarantined(false, false));
+        assert!(!menu.review(&next, false)); // first fresh review frame
         assert!(menu.review(&next, false));
     }
 
-    // Swapping to another job also invalidates permits_dispatch.
+    // At activation time, even if the job identity has not changed, a new
+    // continuity classification must revoke the older reviewed warning.
     let (live_review, _) = review_snapshot(View::ConfirmQuit, &state, &power);
+    let previous = Review {
+        download_continuity: Some(if live_review.download_continuity == Some(C::PersistedOrdinary) {
+            C::FrozenReviewPending
+        } else {
+            C::PersistedOrdinary
+        }),
+        ..live_review.clone()
+    };
+    let mut menu = Menu::new(0.0);
+    menu.set_view(View::ConfirmQuit);
+    assert!(!menu.review(&previous, false));
+    assert!(menu.review(&previous, false));
+    menu.focus.current = View::ConfirmQuit.confirm_id();
+    assert!(menu.capture_pad(Press::A));
+    assert!(!menu.permits_dispatch(View::ConfirmQuit, &state, &power, false));
+    assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+    assert!(!menu.release_pad(Some(std::time::Duration::from_millis(20))));
+    assert!(menu.take_frame_cancellation());
+    assert!(!menu.pointer_quarantined(false, false));
+
+    // Swapping to another job also invalidates permits_dispatch, after a
+    // fresh review and a neutral frame have reopened the action.
     assert!(!menu.review(&live_review, false));
     assert!(menu.review(&live_review, false));
     assert!(menu.permits_dispatch(View::ConfirmQuit, &state, &power, false));
+    menu.focus.current = View::ConfirmQuit.confirm_id();
+    assert!(menu.capture_pad(Press::A));
     state.downloads.remove(&42);
     state.downloads.insert(
         99,
@@ -10666,4 +10705,10 @@ fn m29d_confirm_quit_review_invalidates_on_continuity_or_job_change() {
     );
     assert!(!menu.permits_dispatch(View::ConfirmQuit, &state, &power, false));
     assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+    assert!(!menu.release_pad(Some(std::time::Duration::from_millis(20))));
+    assert!(menu.take_frame_cancellation());
+    assert!(!menu.pointer_quarantined(false, false));
+    menu.input(&[(Press::B, false)], 1.0);
+    assert_eq!(menu.view, View::Power);
+    assert!(menu.closing.is_none());
 }
