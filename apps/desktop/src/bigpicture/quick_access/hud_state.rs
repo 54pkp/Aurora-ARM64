@@ -77,25 +77,45 @@ pub(super) fn preview_level(
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) fn paint_preview(rows: &mut super::DrawerRows<'_>, level: PerfOverlayLevel, text_scale_pct: u8) {
-    use super::super::perf_hud_layout::{HudLocale, paint_qam_layout_preview};
+    use super::super::{paint, perf_hud_layout::{HudLocale, paint_qam_layout_preview}};
+    use egui::{Align2, Rect, pos2, vec2};
 
     // Use the row's scroll coordinates, not the remaining visible clipped
     // height, so layout and following focus rows never jump during a scroll.
     let height = rows.ui.ctx().content_rect().height();
     let width = rows.span.span();
-    if !width.is_finite() || width <= 1.0 || !height.is_finite() || height <= 1.0 {
+    let s = rows.s;
+    if !level.is_visible() || !s.is_finite() || s <= 0.0 || !rows.y.is_finite()
+        || !rows.span.min.is_finite() || !width.is_finite() || width <= 8.0 * s
+        || !height.is_finite() || height <= 1.0
+    {
         return;
     }
-    rows.caption(i18n::t!("Overlay preview"));
-    let viewport = egui::Rect::from_min_size(egui::pos2(rows.span.min, rows.y), egui::vec2(width, height));
+    // Same 6/26/6 pitch and left inset as DrawerRows::caption, but keep
+    // the heading and its scroll space provisional until the actual preview
+    // can be laid out. An impossible narrow preview must leave no orphan
+    // caption (and an Off level never reserves any body height).
+    let caption = Rect::from_min_size(
+        pos2(rows.span.min + 4.0 * s, rows.y + 6.0 * s),
+        vec2(width - 8.0 * s, 26.0 * s),
+    );
+    let viewport = Rect::from_min_size(pos2(rows.span.min, caption.bottom() + 6.0 * s), vec2(width, height));
     let painter = rows.ui.painter().with_clip_rect(rows.clip);
-    if let Some(layout) = paint_qam_layout_preview(
+    let Some(layout) = paint_qam_layout_preview(
         &painter, viewport, level, f32::from(text_scale_pct) / 100.0, HudLocale::current(),
-    ) {
-        rows.y = layout.panel_rect.bottom() + 8.0 * rows.s;
+    ) else { return; };
+    // Explicitly honor the drawer's current body clip, not only the
+    // ancestor UI clip. Both caption and preview are pure paint, no hit ID.
+    if caption.intersect(painter.clip_rect()).is_positive() {
+        paint::line(
+            &painter.with_clip_rect(caption), caption.left_center(), Align2::LEFT_CENTER,
+            i18n::t!("Overlay preview"), ui::widgets::font_semibold(15.5 * s),
+            rows.theme.text_faint, caption.width(),
+        );
     }
+    rows.y = layout.panel_rect.bottom() + 8.0 * s;
 }
 
 #[cfg(test)]
@@ -152,6 +172,82 @@ mod tests {
         assert_eq!(preview_level(Some(resumed), Some(resumed), Some(FullVertical)), Some(FullVertical));
         assert_eq!(preview_level(Some(reopened_a), Some(original), Some(FullVertical)), None, "A→B→A");
         assert_eq!(state(Some(reopened_a), Some(reopened_a), Some(Off)), Some(CoveredHudState::OffPreference));
+    }
+
+    #[test]
+    fn m29e_live_preview_same_height_across_clip_and_no_off_or_orphan_heading() {
+        use egui::{Rect, pos2, vec2, Id, Rangef, FontDefinitions, FontFamily};
+        use super::super::super::focus::{Focus, Place};
+
+        let ctx = egui::Context::default();
+        let mut fonts = FontDefinitions::default();
+        let fallback = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(ui::widgets::font_semibold(16.0).family, fallback);
+        ctx.set_fonts(fonts);
+        let theme = ui::Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let row_id = Id::unique("synthetic-game-qam-focus");
+        let mut focus = Focus::default();
+        focus.current = Some(row_id);
+        let caption = i18n::t!("Overlay preview");
+        for pct in [100_u8, 125, 150] {
+            let s = 1.42 * f32::from(pct) / 100.0;
+            for level in PerfOverlayLevel::ALL {
+                let mut final_y = None;
+                for clip in [
+                    // Native 660px QAM has a 90px rail plus body.
+                    Rect::from_min_max(pos2(1350.0, 100.0), pos2(1920.0, 1030.0)),
+                    Rect::from_min_max(pos2(1350.0, 180.0), pos2(1920.0, 1030.0)),
+                    Rect::from_min_max(pos2(1350.0, 1000.0), pos2(1920.0, 1030.0)),
+                ] {
+                    let mut after = 100.0;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        ui.ctx().memory_mut(|m| m.request_focus(row_id));
+                        let mut rows = super::super::DrawerRows {
+                            ui, theme: &theme, focus: &mut focus, clip,
+                            span: Rangef::new(1375.0, 1895.0), y: 100.0, s, active: true,
+                            place: Place::Page, open_style: true,
+                        };
+                        paint_preview(&mut rows, level, pct);
+                        after = rows.y;
+                        assert_eq!(rows.focus.current, Some(row_id));
+                        assert_eq!(ui.ctx().memory(|m| m.focused()), Some(row_id));
+                    });
+                    out.textures_delta.clear();
+                    if level.is_visible() {
+                        assert!(after > 100.0);
+                        if let Some(expected) = final_y { assert_eq!(after, expected); }
+                        final_y = Some(after);
+                    } else { assert_eq!(after, 100.0); }
+                    let mut captions = 0;
+                    for shape in &out.shapes {
+                        if let egui::Shape::Text(t) = &shape.shape {
+                            // Both the real placeholder readings and caption
+                            // are confined to the native drawer's visible body.
+                            if shape.clip_rect.is_positive() {
+                                assert!(clip.contains_rect(shape.clip_rect));
+                            }
+                            if t.galley.text() == caption {
+                                captions += 1;
+                                assert!(level.is_visible() && clip.contains_rect(shape.clip_rect));
+                            }
+                        }
+                    }
+                    assert_eq!(captions, usize::from(level.is_visible() && clip.top() == 100.0));
+                }
+            }
+            // The 8px fixture cannot fit a caption or the HUD. No orphan
+            // heading and no pretend scroll extent on a narrow drawer.
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut rows = super::super::DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(1375.0, 1383.0), y: 100.0, s, active: true,
+                    place: Place::Page, open_style: true };
+                paint_preview(&mut rows, PerfOverlayLevel::FullVertical, pct);
+                assert_eq!(rows.y, 100.0);
+            });
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == caption)));
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
