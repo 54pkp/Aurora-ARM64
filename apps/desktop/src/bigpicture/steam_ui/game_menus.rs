@@ -5843,6 +5843,7 @@ fn w52_locked_updates_keep_the_value_and_source_but_register_no_action() {
             assert!(!activated);
             assert_ne!(focus.current, Some(row));
         });
+        textures.finish(&mut out);
         assert!(ctx.read_response(row).is_none(), "busy row must not register a touch target");
         let rect = |expected| out.shapes.iter().find_map(|shape| {
             if let egui::Shape::Text(text) = &shape.shape && text.galley.job.text == expected {
@@ -5855,7 +5856,6 @@ fn w52_locked_updates_keep_the_value_and_source_but_register_no_action() {
         let subtitle_rect = rect(subtitle.as_str());
         assert!(value_rect.bottom() < subtitle_rect.top());
         assert!(viewport.contains_rect(subtitle_rect) && subtitle_rect.bottom() < bottom);
-        textures.finish(&mut out);
     }
 }
 
@@ -5879,6 +5879,7 @@ fn w52_update_selector_long_localized_value_and_source_are_measured_not_elided()
             (_,bottom)=wide_update_selector(ui,&mut focus,id,screen,20.0,20.0,500.0,label,
                 Some(help),value,Some(source),None,WideBody{top:20.0,unit:scale});
         });
+        textures.finish(&mut out);
         let rects=[label,help,value,source].map(|expected|out.shapes.iter().find_map(|shape|{
             if let egui::Shape::Text(text)=&shape.shape && text.galley.job.text==expected {
                 assert!(!text.galley.elided);
@@ -5887,7 +5888,6 @@ fn w52_update_selector_long_localized_value_and_source_are_measured_not_elided()
         }).expect("full localized row drawn"));
         for rect in rects {assert!(screen.contains_rect(rect)&&rect.bottom()<=bottom);}
         assert!(rects.windows(2).all(|pair|pair[0].bottom()<=pair[1].top()+0.5));
-        textures.finish(&mut out);
     }
 }
 
@@ -13508,6 +13508,7 @@ mod tests {
                 self.scroll.pos = self.scroll.target;
                 assert!(actions.is_empty(), "navigation must not submit any action");
             });
+            self.textures.finish(&mut out);
             self.last_labels = collect_text_strings(&out.shapes);
             self.visible_labels.clear();
             fn visible(shape: &egui::Shape, clip: Rect, labels: &mut Vec<String>) {
@@ -13525,7 +13526,6 @@ mod tests {
             for shape in &out.shapes {
                 visible(&shape.shape, shape.clip_rect.intersect(view), &mut self.visible_labels);
             }
-            self.textures.finish(&mut out);
             compact
         }
 
@@ -18675,10 +18675,10 @@ mod tests {
                     assert!(focused.min.distance(rect.min) < 0.01 && focused.max.distance(rect.max) < 0.01);
                     assert_eq!(ui.ctx().read_response(id).is_some(), clip.contains_rect(rect));
                 });
+                textures.finish(&mut out);
                 let painted = out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if text.galley.text() == label));
                 assert_eq!(painted, clip.contains_rect(rect));
-                textures.finish(&mut out);
                 acted
             };
             let at = pos2(row.center().x, clip.bottom() - 4.0);
@@ -18794,12 +18794,12 @@ mod tests {
                         assert_eq!(focus.controller_press_on(row), had_confirm);
                     }
                 });
+                textures.finish(&mut out);
                 if let Some(reason) = reason {
                     assert_eq!(writes, 0);
                     let ink = collect_text_strings(&out.shapes);
                     assert!(ink.iter().any(|line| line == reason));
                 }
-                textures.finish(&mut out);
             }
             assert_eq!(writes, 1);
         }
@@ -19360,6 +19360,7 @@ mod tests {
                 assert_eq!(focus.current, Some(GamePropertiesTab::General.id()));
                 assert!(focus.take_press(), "a read-only diagnostic cannot consume A");
             });
+            textures.finish(&mut out);
             let labels = collect_text_strings(&out.shapes);
             assert!(labels.iter().any(|text| text == value), "{state:?}");
             for label in [t!("FPS limit"), t!("Performance overlay level"), t!("Scaling mode"),
@@ -19371,7 +19372,6 @@ mod tests {
                 else { t!("Read-only").to_owned() };
             assert!(labels.iter().any(|text| text == t!("Status")));
             assert!(labels.iter().any(|text| text == &status));
-            textures.finish(&mut out);
         }
     }
 

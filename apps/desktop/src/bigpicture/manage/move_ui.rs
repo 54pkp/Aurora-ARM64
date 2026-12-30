@@ -4013,9 +4013,9 @@ fn every_move_review_explains_save_protection_independently_of_capacity_probe() 
         let next = paint_move_save_protection(ui, 16.0, 20.0, 360.0, 1.0, egui::Color32::WHITE);
         assert!(next > 30.0, "note must reserve space above the confirmation buttons");
     });
+    textures.finish(&mut out);
     let painted = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
         if text.galley.job.text == move_save_protection_note()));
-    textures.finish(&mut out);
     assert!(painted);
 }
 

@@ -7193,7 +7193,7 @@ mod tests {
         let theme = Theme::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let origin = Id::unique("w52-guide-page");
-        let paint = |extent: f32| {
+        let mut paint = |extent: f32| {
             let mut panel = Rect::NOTHING;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 panel = drawer_panel_on_edge(ui, &theme, screen, 400.0, 1.0, extent, "w52-guide", DrawerEdge::Left).0;
@@ -8182,7 +8182,7 @@ mod power_tests {
             running_game: None,
             settings_update_pending: false,
         };
-        let paint = |menu: &mut Menu, now| {
+        let mut paint = |menu: &mut Menu, now| {
             let Some((extent, _)) = drawer_position(
                 now, menu.opened, menu.closing, SpMotion::MAIN_MENU_SLIDE_SECS, false,
             ) else {

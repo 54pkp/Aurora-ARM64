@@ -8710,9 +8710,9 @@ mod tests {
                 field_rect = rect;
                 bp.focus.end(&[opener], opener);
             });
+            textures.finish(&mut output);
             assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
                 if r.rect == field_rect && r.corner_radius == paint::radius(4.0 * scale))));
-            textures.finish(&mut output);
 
             assert!(bp.open_status_draft(scope));
             bp.detail_status.as_mut().unwrap().text = "Synthetic draft 界".into();
@@ -11609,6 +11609,7 @@ mod tests {
                 let too_narrow = Rect::from_min_size(rect.min, vec2(26.0, rect.height()));
                 assert!(!detail_action_slot_clip(ui, too_narrow, view).is_positive());
             });
+            textures.finish(&mut out);
             let (phase_text, measured) = if progress.is_some() {
                 let (state, percent) = phase.rsplit_once(' ').expect("measured test label");
                 (state, Some(percent))
@@ -11626,7 +11627,6 @@ mod tests {
             assert_eq!(text[1].0, phase_text);
             assert!(text[0].1 < text[1].1, "command may not occupy phase line");
             if let Some(percent) = measured { assert_eq!(text[2].0, percent); }
-            textures.finish(&mut out);
 
         }
         model.primary_cta = PrimaryCtaKind::Status { label: "Paused".into(), icon: icons::DOWNLOAD };
@@ -11664,12 +11664,12 @@ mod tests {
             assert!(!detail_primary_cta_button(ui, &mut focus, detail_play_id(model.app_id),
                 rect, view, &model, style).activated);
         });
+        textures.finish(&mut out);
         let measured = out.shapes.iter().filter_map(|p| match &p.shape {
             egui::Shape::Text(text) if text.galley.job.text == "63%" => Some(text),
             _ => None,
         }).count();
         assert_eq!(measured, 1, "the actual measured suffix must remain legible");
-        textures.finish(&mut out);
     }
 
     #[test]
@@ -13936,11 +13936,11 @@ mod tests {
                         assert!(!bp.focus.exists(detail_play_id(app)) && !bp.focus.exists(detail_stop_id(app)));
                     }
                 });
+                textures.finish(&mut out);
                 // A phase presentation never borrows the previous fraction.
                 if let Some((_, expected)) = detail_transfer_copy(&model).and_then(|(_, phase)| phase.rsplit_once(' ')) {
                     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == expected)));
                 }
-                textures.finish(&mut out);
                 result
             };
             let play = detail_play_id(app);

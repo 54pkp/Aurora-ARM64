@@ -681,8 +681,8 @@ mod tests {
                 assert!(!accepted && !full);
                 assert_eq!(rows.focus.current, Some(body));
             });
-            assert!(!out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
             textures.finish(&mut out);
+            assert!(!out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
         }
     }
 
