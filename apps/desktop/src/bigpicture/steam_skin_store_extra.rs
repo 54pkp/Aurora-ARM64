@@ -307,8 +307,9 @@ pub(crate) fn paint_edition_row(p: &Painter, row: &EditionRowLayout, focused: bo
 #[test]
 fn w52_native_edition_row_wraps_long_names_and_amounts_at_all_scales() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
-    let out = ctx.run_ui(Default::default(), |ui| {
+    let mut out = ctx.run_ui(Default::default(), |ui| {
         let painter = ui.painter();
         for scale in [0.85, 1.0, 1.25, 1.42, 1.5] {
             for width in [230.0, 480.0, 960.0] {
@@ -326,14 +327,15 @@ fn w52_native_edition_row_wraps_long_names_and_amounts_at_all_scales() {
             }
         }
     });
-    out.drop_without_applying_deltas();
+    textures.finish(&mut out);
 }
 #[cfg(test)]
 #[test]
 fn w52_edition_sizing_bounds_extreme_names_without_eliding_the_live_quote() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
-    let out = ctx.run_ui(Default::default(), |ui| {
+    let mut out = ctx.run_ui(Default::default(), |ui| {
         let long_name = "真正的超长版本名称 / Super-long localized edition ".repeat(32);
         for scale in [1.0, 1.25, 1.42, 1.5] {
             for width in [240.0, 480.0, 960.0] {
@@ -359,7 +361,7 @@ fn w52_edition_sizing_bounds_extreme_names_without_eliding_the_live_quote() {
             }
         }
     });
-    out.drop_without_applying_deltas();
+    textures.finish(&mut out);
 }
 
 // ============================================================================
@@ -1976,6 +1978,7 @@ mod tests {
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(980.0, 720.0));
             let area = Rect::from_min_size(pos2(24.0, 10.0), vec2(380.0, 380.0 * scale));
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -1988,7 +1991,7 @@ mod tests {
                     assert!(area.contains_rect(line), "{scale}: {line:?}");
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             for line in [title, body, summary.as_str()] {
                 assert!(output.shapes.iter().any(|s| matches!(
                     &s.shape, egui::Shape::Text(text) if text.galley.text() == line
@@ -2071,6 +2074,7 @@ mod tests {
     fn w09_discovery_paints_playable_as_an_amber_deck_rating() {
         crate::builtin::with_language(i18n::Lang::English, || {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
             let layout = compute_discovery_layout(screen, 1.0);
@@ -2083,7 +2087,7 @@ mod tests {
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| paint_discovery_card(ui.painter(), &layout, &spec, 1.0),
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let text = out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text() == "Steam Deck: Playable" => Some(t),
                 _ => None,
@@ -2200,6 +2204,7 @@ mod tests {
             let screen=Rect::from_min_size(pos2(0.0,0.0),size);
             let layout=compute_discovery_layout(screen,scale);
             let ctx=egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                 let font=w::font_semibold(14.5*scale);
@@ -2207,7 +2212,7 @@ mod tests {
                 assert_eq!(discovery_price_text(ui.painter(),&spec,font,2000.0),"¥108.00  (¥200.00 long comparison)");
                 paint_discovery_card(ui.painter(),&layout,&spec,scale);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut price=false;
             for item in &out.shapes {
                 if let egui::Shape::Text(text)=&item.shape {
@@ -2252,6 +2257,7 @@ mod tests {
                 compat: CompatTier::Unknown, focused_action: None, wishlisted: false,
             };
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut layout = compute_discovery_layout(screen, scale);
             let mut out = ctx.run_ui(
@@ -2266,7 +2272,7 @@ mod tests {
                     paint_discovery_card(ui.painter(), &layout, &spec, scale);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let texts = out.shapes.iter().filter_map(|item| match &item.shape {
                 egui::Shape::Text(text) => Some(text),
                 _ => None,
