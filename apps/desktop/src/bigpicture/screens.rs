@@ -27689,15 +27689,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             bp.osk.cancel_confirm();
         }
     } else if bp.chat_emoticon_picker && !quick_was_open {
-        let (tray_h, picked) = chat_emoticons::draw_tray(bp, ui, f, left, right, stack_bottom, head_bottom, steam_skin);
-        stack_bottom -= tray_h;
-        if let Some(token) = picked {
-            if chat_emoticons::insert_token(&mut bp.osk, &mut bp.drafts.text, &token) {
-                ui.ctx().request_repaint();
-            }
-            bp.chat_emoticon_picker = false;
-            bp.focus.current = Some(input_id);
-        }
+        stack_bottom -= chat_emoticons::draw_tray(bp, ui, f, left, right, stack_bottom, head_bottom, steam_skin);
     }
 
     // The history fills the rest and scrolls; newest at the bottom.
