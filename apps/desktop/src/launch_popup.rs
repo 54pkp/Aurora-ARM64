@@ -958,22 +958,16 @@ enum FailureDestination { GameDetails, Compatibility }
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn ordinary_failure_destination(outcome: Option<&client::LaunchOutcome>) -> Option<FailureDestination> {
     let Some(client::LaunchOutcome::Failed(reason)) = outcome else { return None };
+    use crate::builtin::library::launch_hint::{CompatibilityRecovery, compatibility_recovery};
+    if let Some((target, _)) = compatibility_recovery(reason, true) {
+        return Some(match target {
+            CompatibilityRecovery::Tools => FailureDestination::Compatibility,
+            CompatibilityRecovery::GameDetails => FailureDestination::GameDetails,
+        });
+    }
     match reason.as_str() {
-        _ if client::missing_compat_tool_name(reason).is_some() =>
-            Some(FailureDestination::Compatibility),
-        "No compatible Proton installation was found. Check the library drive and installed tools."
-        | "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools."
-        | "The installed game files do not match the saved platform. Open Compatibility and choose an installed version."
-        | "This compatibility tool needs x86 translation on ARM64. Enable FEX/binfmt or select an installed ARM64-native tool."
-        | "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."
-        | "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game."
-        | "The saved compatibility preference is invalid or stale. Open Compatibility and choose a valid tool."
-        => Some(FailureDestination::Compatibility),
         NATIVE_GAME_FILE
-        | "Storage changed. Select the library again."
-        | "The game folder or library manifest is unavailable."
         | "The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry."
-        | "The selected game copy or compatibility tool is unavailable. Reconnect its library or check Compatibility."
         | "Offline" | "Game launch could not be verified."
         => Some(FailureDestination::GameDetails),
         _ if exact_launch_dependency_copy(reason, false, true).is_some() =>
@@ -1014,8 +1008,16 @@ fn scoped_failure_copy_for_target(
             client::cloud::CloudIssue::from_choice_failure(reason),
         )),
         Failed(reason) => {
-            if native && let Some(copy) = exact_launch_dependency_copy(reason, zh_cn, true) {
-                return Some(copy);
+            if native {
+                // Preserve the exact native/backend translations first. Share
+                // the remaining fixed preflight reasons with the actual
+                // Compatibility and library surfaces. No unbound tool name.
+                if let Some(copy) = exact_launch_dependency_copy(reason, zh_cn, true) {
+                    return Some(copy);
+                }
+                if let Some((_, copy)) = crate::builtin::library::launch_hint::compatibility_recovery(reason, false) {
+                    return Some(copy);
+                }
             }
             Some(match reason.as_str() {
                 "The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry." =>
@@ -1067,8 +1069,9 @@ fn scoped_popup_failure_copy(
     // Exact current terminal only. A tool key can be sensitive even when
     // syntactically valid; offer the nameless recovery, never echo that key.
     if native && let client::LaunchOutcome::Failed(reason) = outcome {
-        if client::missing_compat_tool_name(reason).is_some() {
-            return Some(t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.").to_owned());
+        use crate::builtin::library::launch_hint::{compatibility_missing_tool_name, compatibility_recovery};
+        if compatibility_missing_tool_name(reason).is_some() {
+            return compatibility_recovery(reason, true).map(|(_, copy)| copy.to_owned());
         }
         match reason.as_str() {
             "The game folder or library manifest is unavailable." =>
@@ -5177,6 +5180,95 @@ mod tests {
         let mut keys = FailureKeys { accept: true, direction: -1, back: true, ..Default::default() };
         keys.suppress_confirmation_while_reading();
         assert!(keys.reading_gesture && keys.back && !keys.accept && keys.direction == 0);
+    }
+
+    #[test]
+    fn w52_m24c_exact_compatibility_recovery_keeps_copy_and_manual_same_game_destination() {
+        use client::{LaunchOutcome as O, LaunchScope, LaunchPhase};
+        use crate::builtin::library::launch_hint::{CompatibilityRecovery, compatibility_recovery};
+        let scope = LaunchScope { owner: 7, login_epoch: 2, app_id: 42, turn: 9, phase: LaunchPhase::Prepare };
+        for (reason, target, shared, copy) in [
+            ("No compatible Proton installation was found. Check the library drive and installed tools.",
+                FailureDestination::Compatibility, CompatibilityRecovery::Tools,
+                t!("No compatible Proton installation was found. Check the library drive and installed tools.")),
+            ("no launch option for this system",
+                FailureDestination::GameDetails, CompatibilityRecovery::GameDetails, t!("No launch option for this OS")),
+            ("The selected removable library is unavailable. Reconnect the same SD card or drive, then return to the game and retry.",
+                FailureDestination::GameDetails, CompatibilityRecovery::GameDetails,
+                t!("The selected removable library is unavailable. Reconnect the same SD card or drive, then return to the game and retry.")),
+            ("The game folder or library manifest is unavailable.",
+                FailureDestination::GameDetails, CompatibilityRecovery::GameDetails,
+                t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying.")),
+            ("The selected Proton or compatibility tool is unavailable.",
+                FailureDestination::Compatibility, CompatibilityRecovery::Tools,
+                t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.")),
+        ] {
+            let outcome = O::Failed(reason.into());
+            assert_eq!(compatibility_recovery(reason, false), Some((shared, copy)));
+            assert_eq!(scoped_failure_copy_for_target(&outcome, true, false), Some(copy));
+            assert_eq!(scoped_popup_failure_copy(&scope, &outcome, true, false).as_deref(), Some(copy));
+            assert_eq!(ordinary_failure_destination(Some(&outcome)), Some(target));
+            let cloud = O::CloudFailed(reason.into());
+            assert!(ordinary_failure_destination(Some(&cloud)).is_none());
+            let appended = O::Failed(format!("{reason} /private/fixture token=fixture-secret"));
+            assert!(ordinary_failure_destination(Some(&appended)).is_none());
+
+            // This is exactly the existing owner guard used immediately
+            // before Close dispatch; no navigation or client command runs.
+            let mut state = client::State::default();
+            state.steam_id = scope.owner;
+            state.launch_epoch = scope.login_epoch;
+            state.phase = client::state::Phase::LoggedIn;
+            state.launch_scope = Some(scope);
+            state.launch_outcome = Some(outcome);
+            state.playing_revision = 5;
+            let mut popup = LaunchPopup::new(scope.app_id, "Fixture".into(), 0.0);
+            popup.stage = Stage::Failed { message: copy.into(), preformatted: true };
+            popup.native_failure = Some(NativeFailureOrigin {
+                scope, instance: popup.instance, playing_revision: state.playing_revision, missing_executable: false,
+            });
+            assert!(failure_action_owner(&popup, &state, 42, popup.instance, None));
+            assert!(!failure_action_owner(&popup, &state, 99, popup.instance, None));
+            assert!(!failure_action_owner(&popup, &state, 42, popup.instance + 1, None));
+            let mut focus = FailureFocus::default();
+            assert_eq!(focus.step(1, true, 0, true, false), None, "opener A cannot navigate");
+            assert_eq!(focus.step(2, true, 0, true, false), Some(FailureAction::Close));
+            assert_eq!(failure_close_destination(Some(target), false, true), Some(target));
+            assert_eq!(focus.step(3, true, 0, true, true), Some(FailureAction::Close));
+            assert_eq!(failure_close_destination(Some(target), true, true), None);
+            state.launch_scope = Some(LaunchScope { turn: scope.turn + 1, ..scope });
+            assert!(!failure_action_owner(&popup, &state, 42, popup.instance, None));
+            state.launch_scope = Some(LaunchScope { app_id: 99, ..scope });
+            assert!(!failure_action_owner(&popup, &state, 42, popup.instance, None));
+            state.launch_scope = Some(scope);
+            state.playing_revision += 1;
+            assert!(!failure_action_owner(&popup, &state, 42, popup.instance, None));
+        }
+
+        let missing = t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.");
+        for reason in [
+            client::format_missing_compat_tool("fixture-secret"),
+            "The selected Proton version 'fixture-secret' is unavailable. Reconnect its library drive or select another version in Compatibility.".into(),
+        ] {
+            let outcome = O::Failed(reason.clone());
+            assert!(compatibility_recovery(&reason, false).is_none());
+            assert_eq!(compatibility_recovery(&reason, true), Some((CompatibilityRecovery::Tools, missing)));
+            assert_eq!(scoped_failure_copy_for_target(&outcome, true, false), Some(t!("Launch failed. The game was not started.")));
+            let copy = scoped_popup_failure_copy(&scope, &outcome, true, false).unwrap();
+            assert_eq!(copy, missing);
+            assert!(!copy.contains("fixture-secret"));
+            assert_eq!(ordinary_failure_destination(Some(&outcome)), Some(FailureDestination::Compatibility));
+        }
+        for malformed in [
+            "The selected Proton version '/private/tool' is unavailable. Reconnect its library drive or select another version in Compatibility.",
+            "The selected Proton version 'fixture' is unavailable. Reconnect its library drive or select another version in Compatibility. token=fixture-secret",
+        ] {
+            let outcome = O::Failed(malformed.into());
+            assert!(compatibility_recovery(malformed, true).is_none());
+            assert!(ordinary_failure_destination(Some(&outcome)).is_none());
+            assert_eq!(scoped_popup_failure_copy(&scope, &outcome, true, false).as_deref(),
+                Some(t!("Launch failed. The game was not started.")));
+        }
     }
 
     #[test]

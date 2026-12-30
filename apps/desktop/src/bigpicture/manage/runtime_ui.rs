@@ -558,21 +558,14 @@ fn inherited_global_tool_block(
 #[cfg(any(target_os = "linux", test))]
 fn compatibility_selection_note(snap: &GameRuntimeSnapshot, needs_arm64: bool) -> Option<&'static str> {
     let EffectiveRuntime::Unavailable { reason } = &snap.resolution.effective else { return None };
-    match reason.as_str() {
-        "No installed game executable matches the available launch options. Check the library drive and verify the game files." =>
-            return Some(t!("No installed game executable matches the available launch options. Check the library drive and verify the game files.")),
-        "The game folder or library manifest is unavailable." =>
-            return Some(t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying.")),
-        "The installed game files do not match the saved platform. Open Compatibility and choose an installed version." =>
-            return Some(t!("The saved compatibility choice is unavailable for this installation.")),
-        "No compatible Proton installation was found. Check the library drive and installed tools." =>
-            return Some(t!("No compatible Proton installation was found. Check the library drive and installed tools.")),
-        _ => {}
+    use crate::builtin::library::launch_hint::{compatibility_missing_tool_name, compatibility_recovery};
+    if reason == "The installed game files do not match the saved platform. Open Compatibility and choose an installed version." {
+        return Some(t!("The saved compatibility choice is unavailable for this installation."));
     }
+    if let Some((_, copy)) = compatibility_recovery(reason, false) { return Some(copy); }
     if snap.resolution.selected_tool_valid || !snap.has_windows_build { return None; }
     let name = snap.config.compat_tool.as_deref()?;
-    let named_failure = reason == &format!("The selected Proton version '{name}' is unavailable. Reconnect its library drive or select another version in Compatibility.")
-        || client::missing_compat_tool_name(reason).is_some_and(|reported| reported == name);
+    let named_failure = compatibility_missing_tool_name(reason).is_some_and(|reported| reported == name);
     if !named_failure || tool_name_matches(name, client::NATIVE) || tool_name_matches(name, client::DEFAULT_PROTON) {
         return None;
     }
@@ -1702,6 +1695,16 @@ mod tests {
         assert_eq!(compatibility_selection_note(&snap, true),
             Some(t!("No compatible Proton installation was found. Check the library drive and installed tools.")));
         assert_eq!(snap.config.compat_tool, None);
+        for (reason, copy) in [
+            ("no launch option for this system", t!("No launch option for this OS")),
+            ("The selected removable library is unavailable. Reconnect the same SD card or drive, then return to the game and retry.",
+                t!("The selected removable library is unavailable. Reconnect the same SD card or drive, then return to the game and retry.")),
+        ] {
+            snap.config.compat_tool = Some(name.into());
+            snap.resolution.effective = EffectiveRuntime::Unavailable { reason: reason.into() };
+            assert_eq!(compatibility_selection_note(&snap, true), Some(copy));
+            assert_eq!(snap.config.compat_tool.as_deref(), Some(name));
+        }
     }
 
     #[test]

@@ -31,49 +31,89 @@ pub(crate) fn preview(mode: Option<&LaunchMode>) -> String {
     }
 }
 
-/// Display-only classification of the exact local preflight contracts.
-/// Missing registration and a missing mount are distinct; the combined
-/// preparation error deliberately remains ambiguous. Never treat them as a
-/// successful plan or a request to reset a saved tool.
-pub(crate) fn compatibility_failure_hint(reason: &str) -> Option<String> {
-    let named = client::missing_compat_tool_name(reason).or_else(|| {
+/// Only known local preflight contracts may select a recovery destination.
+/// This is presentation data, never permission to launch, reset, or install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompatibilityRecovery { Tools, GameDetails }
+
+pub(crate) fn compatibility_missing_tool_name(reason: &str) -> Option<&str> {
+    client::missing_compat_tool_name(reason).or_else(|| {
         let name = reason.strip_prefix("The selected Proton version '")?
             .strip_suffix("' is unavailable. Reconnect its library drive or select another version in Compatibility.")?;
-        // Reuse the same validation contract for the snapshot resolver's key.
+        // The snapshot resolver uses a different exact template. Apply the
+        // actor's same name-validation contract before recognizing it.
         let canonical = client::format_missing_compat_tool(name);
         client::missing_compat_tool_name(&canonical).is_some().then_some(name)
-    });
-    if let Some(name) = named {
+    })
+}
+
+/// Nameless fixed display copy for a current local failure. Only the visible
+/// authenticated popup may use a named receipt (and never prints its name).
+/// The library/runtime preview may separately display its local saved name;
+/// absent-card/toast callers request only fixed reasons, not dynamic metadata.
+pub(crate) fn compatibility_recovery(
+    reason: &str, allow_named: bool,
+) -> Option<(CompatibilityRecovery, &'static str)> {
+    use CompatibilityRecovery::{GameDetails, Tools};
+    if allow_named && compatibility_missing_tool_name(reason).is_some() {
+        return Some((Tools, t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.")));
+    }
+    const TOOL_REASONS: &[&str] = &[
+        "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.",
+        "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.",
+        "No compatible Proton installation was found. Check the library drive and installed tools.",
+        "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game.",
+        "The saved compatibility preference is invalid or stale. Open Compatibility and choose a valid tool.",
+        "The installed game files do not match the saved platform. Open Compatibility and choose an installed version.",
+        "This compatibility tool needs x86 translation on ARM64. Enable FEX/binfmt or select an installed ARM64-native tool.",
+    ];
+    const DETAIL_REASONS: &[&str] = &[
+        "Storage changed. Select the library again.",
+        "The game folder is unavailable. Check the library drive or SD card.",
+        "The selected removable library is unavailable. Reconnect the same SD card or drive, then return to the game and retry.",
+        "The game library manifest is missing or the library drive is unmounted. Reconnect the SD card or verify the game files.",
+        "The game working folder is unavailable. Verify the game files.",
+        "No installed game executable matches the available launch options. Check the library drive and verify the game files.",
+        "The Steam library used for Proton is unavailable. Check the library folder.",
+    ];
+    match reason {
+        "The selected Proton or compatibility tool is unavailable." =>
+            Some((Tools, t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."))),
+        "The game folder or library manifest is unavailable." =>
+            Some((GameDetails, t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying."))),
+        "The selected game copy or compatibility tool is unavailable. Reconnect its library or check Compatibility." =>
+            Some((GameDetails, t!("The selected game copy or compatibility tool is unavailable."))),
+        // A launch option can be absent for reasons other than tools. Do not
+        // fabricate a missing Proton install or an ARM64 candidate.
+        "no launch option for this system" =>
+            Some((GameDetails, t!("No launch option for this OS"))),
+        _ => TOOL_REASONS.iter().copied().find(|key| *key == reason)
+            .map(|key| (Tools, i18n::tr(key)))
+            .or_else(|| DETAIL_REASONS.iter().copied().find(|key| *key == reason)
+                .map(|key| (GameDetails, i18n::tr(key)))),
+    }
+}
+
+/// Display-only preview of the exact local preflight contracts. Missing
+/// registration and an unavailable mount are distinct; the combined case
+/// remains ambiguous. A preview never authorizes preference mutation.
+pub(crate) fn compatibility_failure_hint(reason: &str) -> Option<String> {
+    if let Some(name) = compatibility_missing_tool_name(reason) {
         let name: String = name.chars().take(96).collect();
         return Some(format!("{} {}", t!("Selected compatibility tool '{name}' is unavailable. Reset to Automatic or choose an installed tool.", name = name),
             t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.")));
     }
     let text = match reason {
-        "Storage changed. Select the library again." =>
-            t!("Storage changed. Select the library again."),
-        "The game folder or library manifest is unavailable." =>
-            t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying."),
         "The selected game copy or compatibility tool is unavailable. Reconnect its library or check Compatibility." =>
             return Some(format!("{} {} / {}", t!("The selected game copy or compatibility tool is unavailable."),
                 t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying."),
                 t!("Refresh compatibility tools"))),
-        "This compatibility tool needs x86 translation on ARM64. Enable FEX/binfmt or select an installed ARM64-native tool." =>
-            t!("This compatibility tool needs x86 translation on ARM64. Enable FEX/binfmt or select an installed ARM64-native tool."),
         "This ARM64 compatibility tool cannot run on this x86-64 Linux host. Select an installed x86-64 tool in the game's Compatibility settings." =>
             t!("This ARM64 compatibility tool cannot run on this x86-64 Linux host. Select an installed x86-64 tool in the game's Compatibility settings."),
-        "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."
-        | "The selected Proton or compatibility tool is unavailable." =>
-            t!("The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."),
-        "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools." =>
-            t!("The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools."),
-        "No compatible Proton installation was found. Check the library drive and installed tools." =>
-            t!("No compatible Proton installation was found. Check the library drive and installed tools."),
-        "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game." =>
-            t!("The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game."),
         _ if reason.starts_with("Selected compatibility tool '")
             || reason.starts_with("The selected Proton version '") =>
             t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh."),
-        _ => return None,
+        _ => compatibility_recovery(reason, false)?.1,
     };
     Some(text.to_owned())
 }
@@ -139,6 +179,12 @@ mod tests {
         let wrong = "This ARM64 compatibility tool cannot run on this x86-64 Linux host. Select an installed x86-64 tool in the game's Compatibility settings.";
         assert_eq!(text(wrong), t!("This ARM64 compatibility tool cannot run on this x86-64 Linux host. Select an installed x86-64 tool in the game's Compatibility settings."));
         assert!(compatibility_failure_hint("Unknown failure").is_none());
+        assert_eq!(text("no launch option for this system"), t!("No launch option for this OS"));
+        let removable = "The selected removable library is unavailable. Reconnect the same SD card or drive, then return to the game and retry.";
+        assert_eq!(text(removable), i18n::tr(removable));
+        assert_ne!(text(removable), none);
+        assert_ne!(text(removable), preview(None));
+        assert!(compatibility_recovery("Unknown failure", true).is_none());
     }
 
     #[test]
