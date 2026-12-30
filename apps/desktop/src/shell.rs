@@ -3527,6 +3527,7 @@ fn w52_settings_target_toast_follows_actual_scroll_popup_replacement_and_expiry(
     }
 }
 
+#[cfg(test)]
 #[test]
 fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
     use crate::app::Toast;
