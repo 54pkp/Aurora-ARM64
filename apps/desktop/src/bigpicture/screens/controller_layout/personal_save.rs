@@ -824,6 +824,9 @@ pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &
                             },
                         }
                         picker.switch(View::PersonalTemplates);
+                        picker.personal_record_opener = Some(PersonalRecordOpener {
+                            scope: record.scope.clone(), id: record.id, revision: record.revision, scroll: 0.0,
+                        });
                         picker.personal_record = Some(record);
                         picker.notice = Some(Notice::TemplateApplied);
                         bp.focus.take_press();
@@ -1178,6 +1181,33 @@ mod tests {
         assert!(picker.view == View::TemplatePreview(template));
         picker.switch(View::Templates);
         assert!(picker.template_copy_return.is_none());
+    }
+
+    #[test]
+    fn m27z_personal_record_opener_preserves_saved_record_on_back() {
+        let scope = PersonalScope {
+            owner: 7, app: 42,
+            device: PersonalDevice { id: "fixture".into(), backend: "SDL3".into(), vendor: 1, product: 2 },
+        };
+        let record = PersonalTemplate {
+            id: 99, revision: 3, scope: scope.clone(),
+            origin: PersonalOrigin { choice: BindingChoice::Auto, revision: 1, document: LayoutDocument::automatic().write() },
+            content: PersonalContent::Document(LayoutDocument::automatic().write()),
+        };
+        let mut picker = Picker {
+            view: View::PersonalTemplates,
+            personal_record: Some(record.clone()),
+            personal_record_opener: Some(PersonalRecordOpener {
+                scope, id: record.id, revision: record.revision, scroll: 0.0,
+            }),
+            ..Picker::default()
+        };
+        assert!(picker.back());
+        assert!(picker.view == View::PersonalTemplates && picker.personal_record.is_none());
+        let anchor = picker.return_personal_record.as_ref().expect("saved record return anchor");
+        assert!(anchor.matches(&record));
+        assert!(picker.back(), "duplicate Back before list repaint must be consumed");
+        assert!(picker.view == View::PersonalTemplates);
     }
 
     #[test]

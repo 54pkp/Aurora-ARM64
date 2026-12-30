@@ -8344,6 +8344,11 @@ fn draw_steam_choose_config(
             if return_template == Some(tpl_id) || personal_restored.as_ref().is_some_and(|opener|
                 opener.target == PersonalReturnTarget::Template(tpl_id)) {
                 restore_template_focus(bp, cid);
+                let scroll = bp.scroller("page");
+                if let Some((start, end)) = community_browse::restored_card_reveal_span(scroll.pos, rect, hit_clip) {
+                    scroll.reveal(start, end, hit_clip.height(), 4.0 * cs);
+                    ui.ctx().request_repaint();
+                }
             }
             let focused = if editing || search_transition { false } else {
                 let hit = bp.focus.item(ui, cid, rect, hit_clip, Place::Page);
@@ -8367,12 +8372,12 @@ fn draw_steam_choose_config(
         if active_tab == 3 {
             use crate::builtin::settings::NativeCommunityStatus as Status;
             let online = f.app.state.online() && f.app.state.launch_epoch != 0;
-            let status = remote_page.as_ref().map_or_else(|| if picker.live_community.as_ref().is_some_and(|live| live.failed) {
-                Status::Failed
-            } else { Status::Idle }, |page| page.status);
+            let (status, first) = community_browse::live_query_state(
+                remote_page.as_ref(),
+                picker.live_community.as_ref().and_then(|live| live.failed_request),
+            );
             let can_query = online && status != Status::Loading;
             let first_label = if status == Status::Failed { t!("Retry") } else { t!("Refresh") };
-            let first = remote_page.as_ref().is_none_or(|page| page.status != Status::Failed || page.retry_first);
             let status_note = if !online {
                 if f.app.state.online() { t!("Unavailable") } else { t!("Sign in and go online to browse Community Layouts.") }
             }
@@ -8458,6 +8463,11 @@ fn draw_steam_choose_config(
             let cid = Id::unique(("bp-personal-layouts", scope.owner, id, picker.epoch, revision));
             if personal_restored.as_ref().is_some_and(|opener| opener.target == PersonalReturnTarget::Personal) {
                 restore_template_focus(bp, cid);
+                let scroll = bp.scroller("page");
+                if let Some((start, end)) = community_browse::restored_card_reveal_span(scroll.pos, rect, hit_clip) {
+                    scroll.reveal(start, end, hit_clip.height(), 4.0 * cs);
+                    ui.ctx().request_repaint();
+                }
             }
             let focused = if editing || search_transition { false } else {
                 let hit = bp.focus.item(ui, cid, rect, hit_clip, Place::Page);
@@ -8485,7 +8495,14 @@ fn draw_steam_choose_config(
                 || personal_restored.as_ref().is_some_and(|opener|
                     opener.target == PersonalReturnTarget::Catalog(item.clone())))
                 && selectable
-            { restore_template_focus(bp, cid); }
+            {
+                restore_template_focus(bp, cid);
+                let scroll = bp.scroller("page");
+                if let Some((start, end)) = community_browse::restored_card_reveal_span(scroll.pos, rect, hit_clip) {
+                    scroll.reveal(start, end, hit_clip.height(), 4.0 * cs);
+                    ui.ctx().request_repaint();
+                }
+            }
             let focused = if !selectable || editing || search_transition { false } else {
                 let hit = bp.focus.item(ui, cid, rect, hit_clip, Place::Page);
                 if hit.focused {
@@ -13531,6 +13548,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 let record_key = key(usize::MAX - 4).with((record.id, record.revision));
                                 if returned.as_ref().is_some_and(|anchor| anchor.matches(record)) {
                                     restore_template_focus(bp, record_key);
+                                    let clip = f.view.intersect(ui.clip_rect());
+                                    let scroll = bp.scroller("page");
+                                    if let Some((start, end)) = community_browse::restored_card_reveal_span(scroll.pos, row, clip) {
+                                        scroll.reveal(start, end, clip.height(), 4.0 * s);
+                                        ui.ctx().request_repaint();
+                                    }
                                 }
                                 let hit = layout_action_row(bp, ui, f, record_key, row, icons::CONTROLLER,
                                     &format!("{}. {}", i + 1, personal_title(record)), t!("Saved"));
@@ -13666,6 +13689,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                             PersonalContent::Document(proof.document.write())).ok()
                                     });
                                     if let Some(record) = result {
+                                        picker.personal_record_opener = Some(PersonalRecordOpener {
+                                            scope: record.scope.clone(), id: record.id, revision: record.revision, scroll: 0.0,
+                                        });
                                         picker.personal_record = Some(record);
                                         picker.personal_rows = templates::personal_templates(&proof.scope).ok();
                                         picker.notice = Some(Notice::TemplateApplied);
