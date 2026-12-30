@@ -7684,3 +7684,9 @@
 "Changes apply when the game restarts.|controller" = "重启游戏后生效"
 "Discard|recording" = "丢弃"
 "Me" = "我"
+
+# M29X: recording destination storage / volume errors.
+"Recording destination is read-only" = "录制目标位置为只读"
+"Recording destination is missing or unmounted" = "录制目标位置不存在或已卸载"
+"Recording destination permission denied" = "没有访问录制目标位置的权限"
+"Recording destination I/O error" = "录制目标位置发生 I/O 错误"

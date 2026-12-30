@@ -7814,3 +7814,9 @@
 "Changes apply when the game restarts.|controller" = "Изменения вступят в силу после перезапуска игры."
 "Discard|recording" = "Отменить изменения"
 "Me" = "Я"
+
+# M29X: recording destination storage / volume errors.
+"Recording destination is read-only" = "Том назначения записи доступен только для чтения"
+"Recording destination is missing or unmounted" = "Том назначения записи отсутствует или отключён"
+"Recording destination permission denied" = "Нет прав доступа к тому назначения записи"
+"Recording destination I/O error" = "Ошибка ввода-вывода тома назначения записи"

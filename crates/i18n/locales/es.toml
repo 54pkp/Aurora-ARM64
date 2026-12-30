@@ -7690,3 +7690,9 @@
 "Changes apply when the game restarts.|controller" = "Los cambios se aplicarán al reiniciar el juego."
 "Discard|recording" = "Descartar"
 "Me" = "Yo"
+
+# M29X: recording destination storage / volume errors.
+"Recording destination is read-only" = "El destino de grabación es de solo lectura"
+"Recording destination is missing or unmounted" = "El destino de grabación falta o está desmontado"
+"Recording destination permission denied" = "Permiso denegado en el destino de grabación"
+"Recording destination I/O error" = "Error de E/S en el destino de grabación"
