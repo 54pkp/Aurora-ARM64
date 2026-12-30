@@ -493,9 +493,12 @@ async fn w52_plugin_focus_uninstall_preview_back_and_visible_cancel_keep_exact_o
         let selected = Selection::Loader(index);
         let row = selected.id(catalog).unwrap();
         let name = catalog.uninstall_target(selected).unwrap();
-        page.selected = Some(selected);
         section.focus.current = Some(row);
         section.scroll.pos = 113.0;
+        // Use the same production selection route as the painted list. Direct
+        // assignment bypasses capture of the exact manifest/filter opener.
+        assert!(matches!(page.select_management_item(selected), Navigation::Focus(BACK)));
+        assert_eq!(page.catalog_opener_target(), row);
         page.remember_list(&mut section);
         let action = row.with("uninstall");
         section.focus.current = Some(action);
