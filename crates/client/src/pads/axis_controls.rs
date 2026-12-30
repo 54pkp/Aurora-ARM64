@@ -10,6 +10,9 @@ pub(super) struct StickGate {
     // Source-specific release witnesses, not a timeout or the zeroed output.
     armed: [bool; 2],
     retired: [bool; 2],
+    // Last active neutral radius, tightened across unacknowledged route changes.
+    // A wider replacement cannot manufacture a release of the physical source.
+    release_radius: [Option<f32>; 2],
 }
 impl StickGate {
     pub(super) fn has_boundary(&self) -> bool {
@@ -27,7 +30,7 @@ impl StickGate {
         let route=route.filter(|(_,t)|t.valid() && t.stick_adjusted());
         let original_pairs=[[original.lx,original.ly],[original.rx,original.ry]];
         let cal=calibration.clamped();
-        let centered=core::array::from_fn::<_,2,_>(|i| {
+        let geometry=core::array::from_fn::<_,2,_>(|i| {
             let (dead,curve)=if i==0 {(cal.left_deadzone,ergonomics.left_stick)}
                 else {(cal.right_deadzone,ergonomics.right_stick)};
             let base=game_deadzone.unwrap_or_else(||dead.max(curve.clamped().inner_deadzone));
@@ -37,15 +40,22 @@ impl StickGate {
             let selected=route.and_then(|(_,t)|t.stick(side).deadzone_pct)
                 .map_or(base,|pct|base.min(f32::from(pct)/100.0));
             let magnitude=(f32::from(raw[2*i])/32767.0).hypot(f32::from(raw[2*i+1])/32767.0);
-            original_pairs[i]==[0,0] && magnitude<=selected.clamp(0.0,0.5)
+            (selected.clamp(0.0,0.5), magnitude)
         });
+        let centered=|i:usize, radius:&mut Option<f32>| {
+            let (selected,magnitude)=geometry[i];
+            let limit=radius.map_or(selected,|old|old.min(selected));
+            *radius=Some(limit);
+            original_pairs[i]==[0,0] && magnitude<=limit
+        };
         let mut out=[[output.lx,output.ly],[output.rx,output.ry]];
         let Some(route)=route else {
             self.revoke();
             for i in 0..2 {
                 if self.retired[i] {
                     out[i]=[0,0];
-                    self.retired[i]=!centered[i] || menu&(1<<i)!=0;
+                    self.retired[i]=!centered(i,&mut self.release_radius[i]) || menu&(1<<i)!=0;
+                    if !self.retired[i] { self.release_radius[i]=None; }
                 }
             }
             put(output,out);
@@ -66,8 +76,11 @@ impl StickGate {
                 self.armed[i]=false;continue;
             }
             if !self.armed[i] {
-                self.armed[i]=centered[i];continue;
+                self.armed[i]=centered(i,&mut self.release_radius[i]);
+                if self.armed[i] { self.release_radius[i]=Some(geometry[i].0); }
+                continue;
             }
+            self.release_radius[i]=Some(geometry[i].0);
             let (dead,mut curve)=if i==0 {(cal.left_deadzone,ergonomics.left_stick)}
                 else {(cal.right_deadzone,ergonomics.right_stick)};
             if let Some(c)=config.curve { curve.curve=c; }
@@ -137,6 +150,55 @@ mod tests {
         let lease=Some(((1,2,3,6),t));
         sample(lease,&center,0,&mut gate,&mut out);
         assert_eq!(sample(lease,&held,0,&mut gate,&mut out),[0,0,-4000,2000]);
+    }
+
+    #[test]
+    fn m26h_wider_replacement_or_cleared_route_cannot_reuse_a_held_axis() {
+        let cal = PadCalibration::default();
+        let ergo = haptics::ControllerErgonomicsProfile::default();
+        for side in [NativeStickSide::Left, NativeStickSide::Right] {
+            let i = side.index();
+            for clear in [false, true] {
+                for sign in [-1i16, 1] {
+                    let mut old = ScopedAxisTuning::default();
+                    old.stick_mut(side).deadzone_pct = Some(0);
+                    let old = Some(((1, 2, 3, 4), old));
+                    let mut next = ScopedAxisTuning::default();
+                    next.stick_mut(side).deadzone_pct = Some(30);
+                    next.stick_mut(side).invert_x = true;
+                    next.set_stick_invert_y(side, true);
+                    let next = (!clear).then_some(((1, 2, 3, 5), next));
+                    let mut gate = StickGate::default();
+                    let mut sample = |route, x: i16, y: i16, menu| {
+                        let mut raw = [0; 4];
+                        raw[2*i] = x;
+                        raw[2*i+1] = y;
+                        let q = |v: f32| (v*32767.0).round() as i16;
+                        let (bx, by) = apply_stick_ergonomics(f32::from(x)/32767.0,
+                            f32::from(y)/32767.0, if i==0 {cal.left_deadzone} else {cal.right_deadzone},
+                            if i==0 {ergo.left_stick} else {ergo.right_stick}, None);
+                        let mut base = VirtualPadState::default();
+                        if i==0 { (base.lx,base.ly)=(q(bx),q(by)); } else { (base.rx,base.ry)=(q(bx),q(by)); }
+                        let mut out = base;
+                        gate.project(route, raw, &cal, &ergo, None, menu, &base, &mut out);
+                        if i==0 {[out.lx,out.ly]} else {[out.rx,out.ry]}
+                    };
+                    assert_eq!(sample(old, 0, 0, 0), [0,0]);
+                    let low = sample(old, sign*1000, -sign*1000, 0);
+                    assert_eq!([low[0].signum(), low[1].signum()], [sign,-sign]);
+                    // Without returning to the old neutral zone, the same physical
+                    // stroke first appears centered under the replacement and then grows.
+                    assert_eq!(sample(next, sign*1000, -sign*1000, 0), [0,0]);
+                    assert_eq!(sample(next, sign*15000, -sign*15000, 0), [0,0]);
+                    assert_eq!(sample(next, 0, 0, 1<<i), [0,0]);
+                    assert_eq!(sample(next, sign*15000, -sign*15000, 0), [0,0]);
+                    assert_eq!(sample(next, 0, 0, 0), [0,0]);
+                    let actual = sample(next, sign*15000, -sign*15000, 0);
+                    let polarity = if clear { sign } else { -sign };
+                    assert_eq!([actual[0].signum(), actual[1].signum()], [polarity, -polarity]);
+                }
+            }
+        }
     }
 
     #[test]

@@ -437,6 +437,52 @@ impl Draft {
 mod tests {
     use super::*;
     #[test]
+    fn m26h_memory_layout_keys_mouse_and_axis_follow_the_selected_set_and_explicit_clear() {
+        use super::super::super::Preview;
+        use client::{Control, LayoutDocument, Output};
+        let mut live = LayoutDocument::parse(r#""controller_mappings" {
+            "actions" { "Walk" { "title" "Walking" } "Drive" { "title" "Driving" } }
+            "group" { "id" "1" "inputs" { "button_a" { "activators" { "Full_Press" {
+                "bindings" { "binding" "key_press SPACE" } } } } } }
+            "group" { "id" "2" "inputs" { "button_a" { "activators" { "Full_Press" {
+                "bindings" { "binding" "mouse_button RIGHT" } } } } } }
+            "group" { "id" "3" "mode" "relative_mouse" }
+            "group" { "id" "4" "mode" "joystick_move" "settings" { "output_joystick" "1" } }
+            "preset" { "id" "0" "name" "Walk" "group_source_bindings"
+                { "1" "button_diamond active" "3" "left_joystick active" } }
+            "preset" { "id" "1" "name" "Drive" "group_source_bindings"
+                { "2" "button_diamond active" "4" "left_joystick active" } }
+        }"#).unwrap();
+        let check = |doc: &LayoutDocument, set, button: Output, vector: Output| {
+            let decoded = LayoutDocument::parse(&doc.write()).unwrap();
+            let map = decoded.legacy_map_for_set(Some(set), &[]).unwrap();
+            let preview = Preview::new(decoded);
+            for (control, out) in [(Control::A, button), (Control::LeftStick, vector)] {
+                assert_eq!(map.0.get(&control), Some(&vec![out.clone()]));
+                assert_eq!(preview.legacy.get(&control), map.0.get(&control));
+                assert!(preview.rows.iter().any(|(name, values)|
+                    *name == control.name() && *values == vec![Some(out.display_label())]));
+            }
+        };
+        check(&live, "Walk", Output::Key(0x20), Output::MouseMove);
+        let old = live.write();
+        let mut draft = live.clone();
+        draft.set_binding(Control::A, &Output::MouseButton(5));
+        check(&draft, "Walk", Output::MouseButton(5), Output::MouseMove);
+        drop(draft); // A discarded in-memory proposal never reaches runtime.
+        assert_eq!(live.write(), old);
+        live.set_legacy_startup_set(Some("Drive")).unwrap();
+        let right = Output::Pad(Control::RightStick);
+        check(&live, "Drive", Output::MouseButton(2), right.clone());
+        live.set_binding(Control::A, &Output::Unassigned);
+        check(&live, "Drive", Output::Unassigned, right.clone());
+        live.clear_binding(Control::A); // Remove override, inherit this set, not Walk.
+        check(&live, "Drive", Output::MouseButton(2), right);
+        live.set_legacy_startup_set(Some("Walk")).unwrap();
+        check(&live, "Walk", Output::Key(0x20), Output::MouseMove);
+    }
+
+    #[test]
     fn w52_native_command_real_dropdown_rekeys_old_touch_and_controller_after_subview_back() {
         use crate::bigpicture::{focus::Focus,paint,steam_ui::primitives::{sp_dropdown_overlay_owned,SpDropdownOutcome}};
         use egui::{Context,Id,Pos2,Rect,RawInput,Event,PointerButton,Modifiers,vec2};
