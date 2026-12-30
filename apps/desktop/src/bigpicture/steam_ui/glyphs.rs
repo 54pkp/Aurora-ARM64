@@ -47,15 +47,34 @@ pub(crate) fn effective_steam_pad_mode(
 pub(crate) enum HintInputContext { #[default] Unproved, Pad, Keyboard, Mouse, Touch, Neutral }
 
 impl HintInputContext {
-    pub(crate) fn observe(events: &[egui::Event], mapped_key: impl Fn(egui::Key)->bool) -> Option<Self> {
-        let has_touch = events.iter().any(|event| matches!(event, egui::Event::Touch{..}));
-        // Direct touch emits a synthetic pointer edge too. Retire that mirror
-        // rather than letting it falsely select a mouse/keyboard legend.
-        events.iter().rev().find_map(|event| match event {
-            egui::Event::Touch { phase:egui::TouchPhase::Start,.. } => Some(Self::Touch),
-            egui::Event::PointerButton { pressed:true,.. } if !has_touch => Some(Self::Mouse),
-            egui::Event::Key { key, physical_key:Some(_), pressed:true, repeat:false,
-                modifiers, .. } if *modifiers==egui::Modifiers::NONE && mapped_key(*key) => Some(Self::Keyboard),
+    pub(crate) fn observe(
+        events: &[egui::Event],
+        mapped_key: impl Fn(egui::Key) -> bool,
+    ) -> Option<Self> {
+        use egui::{Event, PointerButton, TouchPhase};
+
+        events.iter().enumerate().rev().find_map(|(index, event)| match event {
+            Event::Touch { phase: TouchPhase::Start, .. } => Some(Self::Touch),
+            Event::PointerButton { pos, button, pressed: true, .. } => {
+                let same_touch_start = |event: &Event| matches!(
+                    event,
+                    Event::Touch { phase: TouchPhase::Start, pos: at, .. } if at == pos
+                );
+                // egui-winit projects a touch start as a primary down at the
+                // same point, normally immediately after its PointerMoved.
+                // Move/End/Cancel don't emit downs. A separate mouse edge
+                // must remain eligible even in a batch containing touch.
+                let before = &events[..index];
+                let mirror = *button == PointerButton::Primary && match before {
+                    [.., start, Event::PointerMoved(at)] if at == pos => same_touch_start(start),
+                    [.., start] => same_touch_start(start),
+                    [] => false,
+                };
+                (!mirror).then_some(Self::Mouse)
+            }
+            Event::Key {
+                key, physical_key: Some(_), pressed: true, repeat: false, modifiers, ..
+            } if *modifiers == egui::Modifiers::NONE && mapped_key(*key) => Some(Self::Keyboard),
             _ => None,
         })
     }
@@ -176,6 +195,72 @@ impl SteamGlyph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_m29g_footer_observes_independent_mouse_edges_in_mixed_batches() {
+        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        use HintInputContext::{Keyboard, Mouse, Touch};
+
+        let finger = pos2(40.0, 40.0);
+        let mouse = pos2(71.0, 51.0);
+        let touch = |phase| Event::Touch {
+            device_id: TouchDeviceId(7),
+            id: TouchId(1),
+            phase,
+            pos: finger,
+            force: None,
+        };
+        let pointer = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mouse_down = || pointer(mouse, PointerButton::Primary, true);
+        let mirror = || pointer(finger, PointerButton::Primary, true);
+        let key = || Event::Key {
+            key: Key::Home,
+            physical_key: Some(Key::Home),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let observe = |events: &[Event]| HintInputContext::observe(events, |k| k == Key::Home);
+
+        // native start and its same-coordinate pointer projection
+        let tap = || vec![touch(TouchPhase::Start), Event::PointerMoved(finger), mirror()];
+        assert_eq!(observe(&tap()), Some(Touch));
+        assert_eq!(observe(&[touch(TouchPhase::Start), mirror()]), Some(Touch));
+        let mut latest_mouse = tap();
+        latest_mouse.push(mouse_down());
+        assert_eq!(observe(&latest_mouse), Some(Mouse));
+        let mut latest_touch = vec![mouse_down()];
+        latest_touch.extend(tap());
+        assert_eq!(observe(&latest_touch), Some(Touch));
+
+        for phase in [TouchPhase::Move, TouchPhase::End, TouchPhase::Cancel] {
+            assert_eq!(observe(&[touch(phase), mouse_down()]), Some(Mouse));
+            assert_eq!(observe(&[mouse_down(), touch(phase)]), Some(Mouse));
+            // Coordinates alone cannot suppress a real down: these touch phases
+            // do not emit one, even when the mouse is at the same location.
+            assert_eq!(observe(&[touch(phase), mirror()]), Some(Mouse));
+        }
+        assert_eq!(
+            observe(&[touch(TouchPhase::End), pointer(finger, PointerButton::Primary, false), Event::PointerGone]),
+            None
+        );
+        assert_eq!(
+            observe(&[touch(TouchPhase::Start), pointer(finger, PointerButton::Secondary, true)]),
+            Some(Mouse)
+        );
+
+        let mut latest_key = tap();
+        latest_key.extend([mouse_down(), key()]);
+        assert_eq!(observe(&latest_key), Some(Keyboard));
+        let mut key_then_touch = vec![key()];
+        key_then_touch.extend(tap());
+        assert_eq!(observe(&key_then_touch), Some(Touch));
+    }
 
     fn collect_shape<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
         if let Shape::Vec(children) = shape {

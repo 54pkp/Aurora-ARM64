@@ -17550,6 +17550,67 @@ mod layout_tests {
     }
 
     #[test]
+    fn w53_m29g_footer_auto_uses_last_independent_input_but_queued_pad_wins() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        use steam_ui::glyphs::HintInputContext as Source;
+
+        let mut bp = BigPicture {
+            active: true,
+            deck_preview: true,
+            device: Device::Pad,
+            ..Default::default()
+        };
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        let finger = pos2(35.0, 48.0);
+        let mouse = pos2(80.0, 52.0);
+        let touch = |phase| Event::Touch {
+            device_id: TouchDeviceId(4),
+            id: TouchId(2),
+            phase,
+            pos: finger,
+            force: None,
+        };
+        let primary = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let ctx = egui::Context::default();
+        let observe = |bp: &mut BigPicture, events| {
+            ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |_| {
+                bp.observe_steam_hint_input(&ctx);
+            }).textures_delta.clear();
+        };
+
+        observe(&mut bp, vec![touch(TouchPhase::Start), Event::PointerMoved(finger), primary(finger, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Touch);
+        assert!(bp.effective_pad_mode(ButtonHintMode::Auto));
+        observe(&mut bp, vec![touch(TouchPhase::Move), primary(mouse, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Mouse);
+        assert!(!bp.effective_pad_mode(ButtonHintMode::Auto));
+        assert!(bp.effective_pad_mode(ButtonHintMode::Controller));
+
+        observe(&mut bp, vec![touch(TouchPhase::End), primary(finger, false), Event::PointerGone]);
+        assert_eq!(bp.steam_hint_context, Source::Mouse, "a touch release is not a new modality");
+        observe(&mut bp, vec![touch(TouchPhase::Start), Event::PointerMoved(finger), primary(finger, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Touch);
+        bp.queued.push(Press::A);
+        observe(&mut bp, vec![touch(TouchPhase::End), primary(finger, false), Event::PointerGone, primary(mouse, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Touch, "raw observation must defer to the queued pad");
+        assert_eq!(bp.drain_presses(Vec::new(), 1.0), [(Press::A, false)]);
+        assert_eq!(bp.steam_hint_context, Source::Pad);
+        assert!(bp.effective_pad_mode(ButtonHintMode::Auto));
+        assert!(!bp.effective_pad_mode(ButtonHintMode::Keyboard));
+
+        observe(&mut bp, vec![touch(TouchPhase::Start), Event::PointerMoved(finger), primary(finger, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Touch);
+        observe(&mut bp, vec![touch(TouchPhase::End), primary(mouse, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Mouse);
+        assert!(!bp.effective_pad_mode(ButtonHintMode::Auto));
+    }
+
+    #[test]
     fn deck_preview_keeps_auto_controller_hints_after_keyboard_navigation() {
         let ctx = egui::Context::default();
         let mut bp = BigPicture { deck_preview: true, device: Device::Pad, ..Default::default() };
