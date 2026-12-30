@@ -1,4 +1,5 @@
-//! Launcher-only shortcut value, exact event admission, and scoped edit state.
+//! Scoped editor for menu and recording bindings. Only the launcher menu
+//! commands can be admitted through the egui key path.
 use egui::{Context, Event, Id, Key, Modifiers, ViewportId};
 use serde::{Deserialize, Serialize};
 use crate::app::ScreenshotUiScope;
@@ -67,6 +68,15 @@ impl Chord {
         })
     }
 
+    /// A deliberately small compositor namespace. No bare text, AltGr,
+    /// Meta, system/function/Guide key or free-form IPC command is accepted.
+    pub(crate) fn recording_symbol(&self) -> Option<char> {
+        let bytes = self.key.as_bytes();
+        (self.ctrl && self.shift && !self.alt && bytes.len() == 1
+            && bytes[0].is_ascii_alphanumeric() && self.fixed_conflict().is_none())
+            .then(|| char::from(bytes[0]).to_ascii_lowercase())
+    }
+
     pub(crate) fn label(&self) -> String {
         let mut result = String::new();
         if self.shift { result.push_str("Shift+"); }
@@ -78,12 +88,22 @@ impl Chord {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Which { Guide, Quick }
+pub(crate) enum Which { Guide, Quick, Manual, Recent }
+impl Which {
+    pub(crate) const ALL: [Self; 4] = [Self::Guide, Self::Quick, Self::Manual, Self::Recent];
+    pub(crate) fn recording(self) -> bool { matches!(self, Self::Manual | Self::Recent) }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MenuChords {
     guide: Option<Chord>,
     quick: Option<Chord>,
+    // Older settings contain only the two menu bindings. Neither an absent
+    // field nor Reset registers a shortcut or changes the native Guide chord.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual: Option<Chord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recent: Option<Chord>,
 }
 
 impl Default for MenuChords {
@@ -91,20 +111,24 @@ impl Default for MenuChords {
         Self {
             guide: Chord::new(Key::Tab, true, false, false),
             quick: Chord::new(Key::Tab, true, true, false),
+            manual: None,
+            recent: None,
         }
     }
 }
 
 impl MenuChords {
     pub(crate) fn get(&self, which: Which) -> Option<&Chord> {
-        match which { Which::Guide => self.guide.as_ref(), Which::Quick => self.quick.as_ref() }
+        match which { Which::Guide => self.guide.as_ref(), Which::Quick => self.quick.as_ref(), Which::Manual => self.manual.as_ref(), Which::Recent => self.recent.as_ref() }
     }
     pub(crate) fn set(&mut self, which: Which, value: Option<Chord>) {
-        match which { Which::Guide => self.guide = value, Which::Quick => self.quick = value }
+        match which { Which::Guide => self.guide = value, Which::Quick => self.quick = value, Which::Manual => self.manual = value, Which::Recent => self.recent = value }
     }
     pub(crate) fn valid(&self) -> bool {
-        self.guide.as_ref().is_none_or(Chord::valid) && self.quick.as_ref().is_none_or(Chord::valid)
-            && !(self.guide.is_some() && self.guide == self.quick)
+        Which::ALL.into_iter().all(|which| self.get(which).is_none_or(|chord| {
+            chord.valid() && (!which.recording() || chord.recording_symbol().is_some())
+                && !Which::ALL.into_iter().any(|other| other != which && self.get(other) == Some(chord))
+        }))
     }
     pub(crate) fn replaced(&self, which: Which, value: Option<Chord>) -> Option<Self> {
         // Do not make persisted historical collisions invalidate the whole
@@ -365,6 +389,20 @@ impl Draft {
         self.invalid = false;
         self.value = value;
     }
+    fn cycle_recording(&mut self, forward: bool) {
+        if !self.which.recording() { return; }
+        // Directional controls can reach every offered combination or Unbound.
+        // B is already reserved by Exit Big Picture.
+        const SYMBOLS: &[u8] = b"0123456789ACDEFGHIJKLMNOPQRSTUVWXYZ";
+        let n = SYMBOLS.len() + 1;
+        let index = self.value.as_ref().and_then(Chord::recording_symbol)
+            .and_then(|c| SYMBOLS.iter().position(|b| char::from(*b).eq_ignore_ascii_case(&c)))
+            .map_or(0, |i| i + 1);
+        let next = (index + if forward { 1 } else { n - 1 }) % n;
+        self.update(next.checked_sub(1).and_then(|i| Key::from_name(&char::from(SYMBOLS[i]).to_string()))
+            .and_then(|k| Chord::new(k, true, true, false)));
+    }
+
     pub(crate) fn reset(&mut self) {
         self.update(MenuChords::default().get(self.which).cloned());
     }
@@ -375,7 +413,7 @@ impl Draft {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DraftEdge { None, Cancel, Confirm }
+pub(crate) enum DraftEdge { None, Cancel, Confirm, Previous, Next, Reset }
 
 fn draft_id(ctx: &Context) -> Id { Id::unique(("w50-menu-chord-edit", ctx.viewport_id())) }
 pub(crate) fn draft(ctx: &Context) -> Option<Draft> {
@@ -485,12 +523,29 @@ pub(crate) fn take_draft_edge(ctx: &Context, draft: &mut Draft) -> DraftEdge {
     {
         return DraftEdge::Cancel;
     }
-    if edges.is_empty() { return pad.unwrap_or(DraftEdge::None); }
+    if edges.is_empty() {
+        match pad {
+            Some(DraftEdge::Previous | DraftEdge::Next) if draft.which.recording() => {
+                draft.cycle_recording(pad == Some(DraftEdge::Next));
+                return DraftEdge::None;
+            }
+            Some(DraftEdge::Reset) if draft.which.recording() => {
+                draft.reset();
+                return DraftEdge::None;
+            }
+            Some(DraftEdge::Previous | DraftEdge::Next | DraftEdge::Reset) => return DraftEdge::None,
+            _ => return pad.unwrap_or(DraftEdge::None),
+        }
+    }
     if edges.len() != 1 || pad.is_some() { return DraftEdge::None; }
     let (key, mods) = edges[0];
     if mods == Modifiers::NONE && key == Key::Enter { return DraftEdge::Confirm; }
     if let Some(value) = Chord::from_edge(key, mods) {
+        let unsupported = draft.which.recording() && value.recording_symbol().is_none()
+            && value.fixed_conflict().is_none()
+            && !Which::ALL.into_iter().any(|other| other != draft.which && draft.initial.get(other) == Some(&value));
         draft.update(Some(value));
+        if unsupported { draft.invalid = true; draft.conflict = false; }
     } else if let Some(reserved) = fixed_action(key, mods) {
         // F12/Shift+Escape cannot become menu chords; retain only the
         // reservation category for the explanatory UI, not a raw key log.
@@ -530,6 +585,46 @@ mod tests {
             assert_eq!(take_scoped_press(ctx, route), None);
         }).textures_delta.clear();
         result
+    }
+
+    #[test]
+    fn w52_recording_chords_are_opt_in_distinct_and_do_not_become_raw_menu_presses() {
+        let defaults = MenuChords::default();
+        let wire = serde_json::to_value(&defaults).unwrap();
+        assert!(wire.get("manual").is_none() && wire.get("recent").is_none());
+        let old: MenuChords = serde_json::from_value(wire).unwrap();
+        assert_eq!(old, defaults);
+        let key = Chord::new(Key::R, true, true, false).unwrap();
+        let configured = old.replaced(Which::Manual, Some(key.clone())).unwrap();
+        assert_eq!(configured.get(Which::Manual).unwrap().recording_symbol(), Some('r'));
+        for other in [Which::Guide, Which::Quick, Which::Recent] {
+            assert!(configured.replaced(other, Some(key.clone())).is_none());
+        }
+        assert!(old.replaced(Which::Manual, Chord::new(Key::B, true, true, false)).is_none());
+        assert!(old.replaced(Which::Recent, Chord::new(Key::R, false, true, false)).is_none());
+        assert_eq!(configured.matches(Key::R, Modifiers {
+            ctrl: true, shift: true, command: true, ..Modifiers::NONE
+        }), None);
+        assert_eq!(configured.replaced(Which::Manual, None), Some(old));
+    }
+
+    #[test]
+    fn w52_recording_pad_cycle_skips_exit_and_reset_cancels_only_the_draft() {
+        let scope = EditScope { owner: ScreenshotUiScope::synthetic(3, 2, Some(5)),
+            visit: 4, opened: 7, viewport: ViewportId::ROOT };
+        let mut draft = Draft::new(scope, Which::Recent, MenuChords::default(), 1);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..35 {
+            draft.cycle_recording(true);
+            assert!(seen.insert(draft.value.as_ref().unwrap().recording_symbol().unwrap()));
+        }
+        assert!(!seen.contains(&'b'));
+        draft.cycle_recording(true);
+        assert!(draft.value.is_none());
+        draft.cycle_recording(false);
+        assert!(draft.value.is_some());
+        draft.reset();
+        assert_eq!(draft.replacement(), Some(MenuChords::default()));
     }
 
     #[test]

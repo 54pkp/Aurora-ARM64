@@ -6,14 +6,18 @@ use crate::bigpicture::input::menu_chords::{self, Draft, DraftEdge, EditScope, F
 
 const GUIDE: &str = "w50-menu-chord-guide";
 const QUICK: &str = "w50-menu-chord-quick";
+const MANUAL: &str = "w52-recording-manual-shortcut";
+const RECENT: &str = "w52-recording-save30-shortcut";
 
 fn which(key: &str) -> Option<Which> {
-    match key { GUIDE => Some(Which::Guide), QUICK => Some(Which::Quick), _ => None }
+    match key { GUIDE => Some(Which::Guide), QUICK => Some(Which::Quick), MANUAL => Some(Which::Manual), RECENT => Some(Which::Recent), _ => None }
 }
 fn title(which: Which) -> &'static str {
     match which {
         Which::Guide => t!("Main Menu shortcut key(s)"),
         Which::Quick => t!("Quick Access Menu shortcut key(s)"),
+        Which::Manual => t!("Manual recording"),
+        Which::Recent => t!("Save last 30 seconds"),
     }
 }
 fn value(chord: Option<&menu_chords::Chord>) -> String {
@@ -24,9 +28,9 @@ enum ConflictTarget { Fixed(FixedAction), Menu(Which) }
 
 fn conflict_target(draft: &Draft) -> Option<ConflictTarget> {
     if let Some(action)=draft.reserved { return Some(ConflictTarget::Fixed(action)); }
-    let other=match draft.which {Which::Guide=>Which::Quick,Which::Quick=>Which::Guide};
-    (draft.conflict && draft.value.is_some() && draft.initial.get(other)==draft.value.as_ref())
-        .then_some(ConflictTarget::Menu(other))
+    if !draft.conflict || draft.value.is_none() { return None; }
+    Which::ALL.into_iter().find(|&other| other != draft.which && draft.initial.get(other) == draft.value.as_ref())
+        .map(ConflictTarget::Menu)
 }
 
 fn conflict_caption(target: ConflictTarget) -> String {
@@ -198,14 +202,14 @@ fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEd
 
 fn confirm_intent(edge: DraftEdge, pointer_confirm: bool, keys: CaptureKeys, pointer_batch: bool) -> bool {
     match edge {
-        DraftEdge::Cancel => false,
+        DraftEdge::Cancel | DraftEdge::Previous | DraftEdge::Next | DraftEdge::Reset => false,
         DraftEdge::Confirm => !pointer_confirm && !pointer_batch && keys != CaptureKeys::Competing,
         DraftEdge::None => pointer_confirm && pointer_batch && keys == CaptureKeys::Quiet,
     }
 }
 
 fn opener_id(which: Which) -> Id {
-    let key = match which { Which::Guide => GUIDE, Which::Quick => QUICK };
+    let key = match which { Which::Guide => GUIDE, Which::Quick => QUICK, Which::Manual => MANUAL, Which::Recent => RECENT };
     Id::unique(("bp-set-row", OVERLAY, key))
 }
 
@@ -280,8 +284,12 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
             ui.set_width(width);
             ui.label(egui::RichText::new(t!("Configure shortcut")).size(24.0*scale).strong());
             ui.label(egui::RichText::new(title(draft.which)).size(16.0*scale));
-            let instruction = if waiting_release { t!("Release the modifier keys to continue.") }
-                else { t!("Press a key combination") };
+            let instruction = if waiting_release {
+                t!("Release the modifier keys to continue.").to_owned()
+            } else if draft.which.recording() {
+                format!("Ctrl+Shift + A–Z / 0–9   ·   ← →   ·   Y {}   ·   B {}",
+                    t!("Reset to default"), t!("Cancel"))
+            } else { t!("Press a key combination").to_owned() };
             ui.label(egui::RichText::new(instruction).size(16.0*scale));
             let text = value(draft.value.as_ref());
             ui.add_sized(vec2(ui.available_width(), (44.0*scale).max(36.0)),
@@ -388,8 +396,9 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     let shown = f.app.prefs.menu_chord_view(visit.map(|v|v.owner));
     let frame = ctx.cumulative_frame_nr();
     rows.push(Row::Info { label:t!("Hotkeys").into(),value:String::new() });
-    rows.push(begin_row(GUIDE,title(Which::Guide),visit,frame,Which::Guide,shown.clone()));
-    rows.push(begin_row(QUICK,title(Which::Quick),visit,frame,Which::Quick,shown));
+    for (key, which) in [(GUIDE, Which::Guide), (QUICK, Which::Quick), (MANUAL, Which::Manual), (RECENT, Which::Recent)] {
+        rows.push(begin_row(key, title(which), visit, frame, which, shown.clone()));
+    }
 }
 
 #[cfg(test)]

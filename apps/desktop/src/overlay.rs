@@ -2380,6 +2380,8 @@ pub struct Overlay {
     /// Cross-thread queue of Odin overlay/drawer actions received via Sway IPC.
     #[cfg(target_os = "linux")]
     sway_odin_presses: Arc<std::sync::Mutex<Vec<crate::bigpicture::input::Press>>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) recording_keys: recording_keys::Channel,
     // Notes and pasted links share game/account boundaries. TextEdit keeps
     // focus and undo state separately from the cleared backing strings.
     editor_epoch: u64,
@@ -2527,6 +2529,8 @@ impl Overlay {
             sway_retired: Default::default(),
             #[cfg(target_os = "linux")]
             sway_odin_presses: Arc::new(std::sync::Mutex::new(Vec::new())),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            recording_keys: Default::default(),
             editor_epoch: 0,
             controller_bridge: ControllerBridgeStatus::default(),
             timer: OverlayTimerState::new(),
@@ -5132,6 +5136,264 @@ fn dispatch_sway_ipc_action(
 fn queue_sway_screenshot(allowed: bool, flag: &AtomicBool) -> bool {
     flag.store(allowed,Ordering::Release);
     allowed
+}
+
+// Only the explicitly configured chord of an already armed recording mode
+// is registered. We never read raw keyboard input or use ticks as consent.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod recording_keys {
+    use serde_json::Value;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Key {
+        pub symbol: char,
+        pub manual: bool,
+        pub publication: u64,
+    }
+
+    impl Key {
+        fn token(self) -> String {
+            let verb = if self.manual { "manual" } else { "recent" };
+            format!("nop aurora-record-{verb}-{:x}-{}", self.publication, self.symbol)
+        }
+
+        fn command(self, enable: bool) -> Option<String> {
+            if self.publication == 0 || !(self.symbol.is_ascii_lowercase() || self.symbol.is_ascii_digit()) {
+                return None;
+            }
+            let chord = format!("--no-repeat Control+Shift+{}", self.symbol);
+            Some(if enable {
+                format!("bindsym {chord} {}", self.token())
+            } else {
+                format!("unbindsym {chord}")
+            })
+        }
+
+        fn accepts(self, kind: u32, event: &Value) -> bool {
+            if kind != super::SWAY_BINDING_EVENT || event["change"] != "run" {
+                return false;
+            }
+            let binding = &event["binding"];
+            let Some(mods) = binding["event_state_mask"].as_array() else { return false };
+            let Some(symbols) = binding["symbols"].as_array() else { return false };
+            let symbol = self.symbol.to_string();
+            binding["input_type"] == "keyboard"
+                && binding["command"].as_str() == Some(self.token().as_str())
+                && binding["symbol"].as_str() == Some(symbol.as_str())
+                && symbols.len() == 1 && symbols[0] == binding["symbol"]
+                && mods.len() == 2 && mods.iter().any(|m| m == "Shift")
+                && mods.iter().any(|m| m == "Control" || m == "Ctrl")
+        }
+    }
+
+    // This is the private generated Odin layout. Never take a chord away
+    // from a desktop session or an imported/user-supplied key map.
+    fn managed_layout(config: &str) -> bool {
+        let mut guide = false;
+        let mut quick = false;
+        for line in config.lines().map(str::trim) {
+            match line {
+                "bindsym --no-repeat Mod4+1 nop aurora-guide" => guide = true,
+                "bindsym --no-repeat Mod4+2 nop aurora-qam" => quick = true,
+                "bindsym --no-repeat Mod4+x nop aurora-osk"
+                | "bindsym --no-repeat F12 nop aurora-screenshot" => {}
+                _ if line.starts_with("bindsym --locked XF86") && line.contains(" nop aurora-")
+                    && !line.contains(['+', ';', ',']) => {}
+                _ if line.starts_with("bindsym --no-repeat Mod4+Shift+d exec exec ")
+                    && !line.contains([';', ',']) => {}
+                _ => {
+                    let lower = line.to_ascii_lowercase();
+                    if lower.contains("bindsym") || lower.contains("bindcode")
+                        || lower.starts_with("include") || lower.starts_with("mode ") {
+                        return false;
+                    }
+                }
+            }
+        }
+        guide && quick
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mod native {
+        use super::{Key, Value};
+        use super::super::LinuxWake;
+        use crate::bigpicture::{ReplayQueueStamp, capture_registered_recording_key};
+        use std::os::fd::AsRawFd;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+        use tokio::sync::watch;
+        use tokio::time::timeout;
+
+        type Pending = Arc<Mutex<Option<(Key, ReplayQueueStamp)>>>;
+        #[derive(Default)]
+        pub(crate) struct Channel {
+            sender: Option<watch::Sender<Option<Key>>>,
+            pending: Pending,
+        }
+
+        impl Channel {
+            pub(crate) fn update(&mut self, requested: Option<(char, bool, u64)>,
+                rt: &tokio::runtime::Runtime, ctx: &egui::Context) -> Option<ReplayQueueStamp> {
+                let key = requested.map(|(symbol, manual, publication)| Key { symbol, manual, publication });
+                if self.sender.is_none() && key.is_some() {
+                    if !crate::odin_session::is_drm_session()
+                        || std::env::var("AURORA_WAYLAND_SESSION").as_deref() != Ok("drm") {
+                        return None;
+                    }
+                    let pid = std::env::var("AURORA_SWAY_PID").ok()?.parse::<u32>().ok().filter(|p| *p > 0)?;
+                    let path = std::env::var("SWAYSOCK").ok()?;
+                    let (sender, receiver) = watch::channel(None);
+                    rt.spawn(drive(receiver, self.pending.clone(), LinuxWake::new(ctx), path, pid));
+                    self.sender = Some(sender);
+                }
+                let sender = self.sender.as_ref()?;
+                let changed = *sender.borrow() != key;
+                if changed {
+                    sender.send_replace(key);
+                    self.pending.lock().ok()?.take();
+                    return None;
+                }
+                let (source, stamp) = self.pending.lock().ok()?.take()?;
+                (Some(source) == key && source.manual == stamp.is_manual()).then_some(stamp)
+            }
+        }
+
+        async fn read(stream: &mut UnixStream) -> Option<(u32, Value)> {
+            let mut header = [0u8; 14];
+            stream.read_exact(&mut header).await.ok()?;
+            if &header[..6] != b"i3-ipc" { return None; }
+            let n = u32::from_ne_bytes(header[6..10].try_into().ok()?) as usize;
+            if n > 256 * 1024 { return None; }
+            let kind = u32::from_ne_bytes(header[10..14].try_into().ok()?);
+            let mut data = vec![0; n];
+            stream.read_exact(&mut data).await.ok()?;
+            Some((kind, serde_json::from_slice(&data).ok()?))
+        }
+
+        async fn rpc(stream: &mut UnixStream, kind: u32, body: &str) -> Option<Value> {
+            let mut out = b"i3-ipc".to_vec();
+            out.extend_from_slice(&(body.len() as u32).to_ne_bytes());
+            out.extend_from_slice(&kind.to_ne_bytes());
+            out.extend_from_slice(body.as_bytes());
+            stream.write_all(&out).await.ok()?;
+            let (reply, value) = read(stream).await?;
+            (reply == kind).then_some(value)
+        }
+
+        async fn connect(path: &str, pid: u32) -> Option<UnixStream> {
+            let stream = UnixStream::connect(path).await.ok()?;
+            crate::odin_session::verify_sway_fd(stream.as_raw_fd(), pid).ok()?;
+            Some(stream)
+        }
+
+        async fn command(stream: &mut UnixStream, key: Key, enable: bool) -> Option<()> {
+            let reply = rpc(stream, 0, &key.command(enable)?).await?;
+            let [one] = reply.as_array()?.as_slice() else { return None };
+            (one["success"] == true).then_some(())
+        }
+
+        async fn drive(mut rx: watch::Receiver<Option<Key>>, pending: Pending, wake: LinuxWake,
+            path: String, pid: u32) {
+            let deadline = Duration::from_millis(900);
+            while rx.changed().await.is_ok() {
+                let Some(key) = *rx.borrow_and_update() else { continue };
+                // The subscription belongs to this one publication. Dropping
+                // its socket also discards buffered events from the old game.
+                let mut installed = false;
+                let setup = async {
+                    let mut stream = connect(&path, pid).await?;
+                    let config = rpc(&mut stream, 9, "").await?;
+                    if !super::managed_layout(config["config"].as_str()?) || rx.has_changed().ok()? {
+                        return None;
+                    }
+                    command(&mut stream, key, true).await?;
+                    installed = true;
+                    if rpc(&mut stream, 2, r#"["binding"]"#).await?["success"] != true {
+                        return None;
+                    }
+                    Some(stream)
+                };
+                let session = timeout(deadline, setup).await;
+                if let Ok(Some(mut stream)) = session {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            changed = rx.changed() => {
+                                // Re-arm changed() for the outer loop after unbinding.
+                                if changed.is_ok() { rx.mark_changed(); }
+                                break;
+                            }
+                            event = read(&mut stream) => {
+                                let Some((kind, event)) = event else { break };
+                                if !key.accepts(kind, &event) { continue; }
+                                let Some(stamp) = capture_registered_recording_key(key.publication, key.manual)
+                                    else { continue };
+                                if let Ok(mut slot) = pending.lock() {
+                                    if slot.is_none() {
+                                        *slot = Some((key, stamp));
+                                        drop(slot);
+                                        wake.request();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut slot) = pending.lock() { slot.take(); }
+                if installed {
+                    let release = async {
+                        let mut stream = connect(&path, pid).await?;
+                        command(&mut stream, key, false).await
+                    };
+                    if !matches!(timeout(deadline, release).await, Ok(Some(()))) {
+                        tracing::warn!("Could not release managed recording shortcut");
+                    }
+                }
+                if rx.has_changed().is_err() { break; }
+                // A transient disconnect must not permanently lose a
+                // previously installed chord for the current game.
+                if installed && matches!(rx.has_changed(), Ok(false)) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if rx.has_changed().is_ok() { rx.mark_changed(); }
+                }
+            }
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) use native::Channel;
+
+    #[test]
+    fn w52_recording_key_requires_exact_binding_mode_and_live_publication() {
+        let k = Key { symbol: 'r', manual: true, publication: 37 };
+        let evt = serde_json::json!({"change":"run","binding":{
+            "input_type":"keyboard","symbol":"r","symbols":["r"],
+            "event_state_mask":["Shift","Control"],"command":k.token()
+        }});
+        let binding = super::SWAY_BINDING_EVENT;
+        assert!(k.accepts(binding, &evt));
+        assert!(!k.accepts(super::SWAY_TICK_EVENT, &evt));
+        assert!(!(Key { manual: false, ..k }).accepts(binding, &evt));
+        assert!(!(Key { publication: 38, ..k }).accepts(binding, &evt));
+        for (field, value) in [
+            ("event_state_mask", serde_json::json!(["Control","Shift","Mod4"])),
+            ("input_type", serde_json::json!("mouse")),
+            ("symbol", serde_json::json!("t")),
+            ("symbols", serde_json::json!(["r","t"])),
+            ("command", serde_json::json!("nop aurora-repaint"))
+        ] {
+            let mut wrong = evt.clone();
+            wrong["binding"][field] = value;
+            assert!(!k.accepts(binding, &wrong));
+        }
+        assert_eq!(k.command(false).unwrap(), "unbindsym --no-repeat Control+Shift+r");
+        assert!((Key { symbol: ';', ..k }).command(true).is_none());
+        let config = "bindsym --no-repeat Mod4+1 nop aurora-guide\nbindsym --no-repeat Mod4+2 nop aurora-qam";
+        assert!(managed_layout(config));
+        assert!(!managed_layout(&format!("{config}\nbindsym Ctrl+Shift+r nop user-chord")));
+        assert!(!managed_layout(&format!("{config}\ninclude other.conf")));
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]

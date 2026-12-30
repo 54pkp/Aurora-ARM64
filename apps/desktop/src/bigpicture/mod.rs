@@ -6361,8 +6361,8 @@ impl ReplayQueueOwner {
         }
     }
 
-    // The old unbridged PadEvent producer is Background-only. Only the original
-    // guard socket capture can stamp the explicitly armed Manual operation.
+    // Unbridged PadEvents are Background-only. Native guard holds and
+    // registered compositor shortcuts have distinct authenticated producers.
     fn stamp(&mut self,queued_at:Instant)->Option<ReplayQueueStamp>{
         self.stamp_guard(queued_at,false)
     }
@@ -6374,6 +6374,15 @@ impl ReplayQueueOwner {
     fn stamp_guard_hold(&mut self, publication: u64, queued_at: Instant) -> Option<ReplayQueueStamp> {
         if self.guard_publication() != Some(publication) { return None; }
         self.stamp_guard(queued_at, true)
+    }
+
+    fn stamp_registered_key(&mut self, publication: u64, manual: bool, queued_at: Instant) -> Option<ReplayQueueStamp> {
+        if self.guard_publication() != Some(publication)
+            || matches!(self.intent, ReplayQueueIntent::Manual(_)) != manual
+        {
+            return None;
+        }
+        self.stamp_guard(queued_at, manual)
     }
 
     fn stamp_guard(&mut self,queued_at:Instant,manual_capture:bool)->Option<ReplayQueueStamp>{
@@ -6441,6 +6450,11 @@ pub(super) fn guard_replay_publication() -> Option<u64> {
 pub(super) fn capture_guard_replay_queue_stamp(publication: u64) -> Option<ReplayQueueStamp> {
     replay_queue_owner().lock().unwrap_or_else(|e| e.into_inner())
         .stamp_guard_hold(publication, Instant::now())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn capture_registered_recording_key(publication: u64, manual: bool) -> Option<ReplayQueueStamp> {
+    replay_queue_owner().lock().ok()?.stamp_registered_key(publication, manual, Instant::now())
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6578,6 +6592,37 @@ fn trigger_scoped_replay(app: &mut SteamApp, now: f64, uncovered: bool, queued: 
         };
         if let Err(reason)=result{app.toast(now,t!("Recording"),i18n::tr(reason));}
     }
+}
+
+#[test]
+fn w52_recording_keyboard_events_cannot_retarget_after_cover_game_or_mode_change() {
+    let at = Instant::now();
+    let game = ReplayQueueTarget {
+        scope: RecordingScope { account: 1, app_id: 2, session: 3, output: "synthetic".into() },
+        launch_epoch: 4, login_generation: 5, game_instance: 6,
+    };
+    let mut owner = ReplayQueueOwner::default();
+    assert!(owner.stamp_registered_key(0, false, at).is_none());
+    owner.publish(Some(game.clone()));
+    let background = owner.guard_publication().unwrap();
+    let save = owner.stamp_registered_key(background, false, at).unwrap();
+    assert!(owner.stamp_registered_key(background, true, at).is_none());
+    owner.publish(None);
+    owner.publish(Some(game.clone()));
+    assert!(!owner.admit(&save, Some(&game), at));
+    assert!(owner.stamp_registered_key(background, false, at).is_none());
+    let start = ReplayQueueIntent::Manual(manual_clip_key::Phase::Start { segment: 7 });
+    owner.publish_intent(Some(game.clone()), start);
+    let manual = owner.guard_publication().unwrap();
+    assert!(owner.stamp(at).is_none());
+    assert!(owner.stamp_registered_key(manual, false, at).is_none());
+    let edge = owner.stamp_registered_key(manual, true, at).unwrap();
+    let mut other = game.clone();
+    other.game_instance += 1;
+    assert!(!owner.admit(&edge, Some(&other), at));
+    assert!(owner.admit(&edge, Some(&game), at));
+    assert!(!owner.admit(&edge, Some(&game), at));
+    assert!(owner.stamp_registered_key(manual, true, at).is_none());
 }
 
 #[test]
@@ -11664,8 +11709,15 @@ impl BigPicture {
             if menu_editor {
                 if self.queued.iter().any(|p|*p==Press::B) {
                     menu_keys::queue_draft_pad(&ctx,menu_keys::DraftEdge::Cancel);
-                } else if self.queued.as_slice()==[Press::A] && self.pointer_hint.is_none() {
-                    menu_keys::queue_draft_pad(&ctx,menu_keys::DraftEdge::Confirm);
+                } else if self.pointer_hint.is_none() {
+                    let edge = match self.queued.as_slice() {
+                        [Press::A] => Some(menu_keys::DraftEdge::Confirm),
+                        [Press::Move(Dir::Left)] => Some(menu_keys::DraftEdge::Previous),
+                        [Press::Move(Dir::Right)] => Some(menu_keys::DraftEdge::Next),
+                        [Press::Y] => Some(menu_keys::DraftEdge::Reset),
+                        _ => None,
+                    };
+                    if let Some(edge) = edge { menu_keys::queue_draft_pad(&ctx, edge); }
                 }
             }
             // The modal consumes raw keyboard locally on its actual draw.
