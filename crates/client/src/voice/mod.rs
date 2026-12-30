@@ -1173,6 +1173,10 @@ struct SettingsEdits {
     devices: BTreeMap<SettingsField, (VoiceSettingsTicket, VoiceSettingsChange)>,
     inventory_query: u64,
     inventory: Option<DeviceLists>,
+    // One bounded graph read. Route changes and explicit refresh merge into
+    // the latest scoped request without allowing its old response to publish.
+    inventory_flight:Option<(VoiceSessionScope,u64,bool)>,
+    inventory_wanted:Option<(VoiceSessionScope,u64,bool)>,
 }
 
 impl SettingsEdits {
@@ -1719,6 +1723,8 @@ struct Runner {
     capture_proof: Option<InputCaptureProof>,
     duplex: duplex::Tracker,
     engine_setup: u64,
+    output_label_route:Option<(VoiceCallScope,u64,voice::audio::DeviceRoute)>,
+    output_label_scope:Option<(VoiceCallScope,u64)>,
     processing_seq: u64,
     processing_request: Option<ProcessingRequest>,
     processing_proof: Option<(ProcessingStamp, voice::engine::InputProcessingReadback)>,
@@ -1763,6 +1769,8 @@ impl Runner {
             capture_proof: None,
             duplex: Default::default(),
             engine_setup: 0,
+            output_label_route:None,
+            output_label_scope:None,
             processing_seq: 0, processing_request: None, processing_proof: None,
             member_request: None, member_proof: None,
             groups: None,
@@ -2973,12 +2981,98 @@ impl Runner {
         Some(true)
     }
 
-    fn refresh_output_route(&self, machine: &mut Machine) -> bool {
+    fn changed_output_label(&mut self,next:Option<(VoiceCallScope,u64,voice::audio::DeviceRoute)>)->bool{
+        if self.output_label_route==next{return false;}
+        self.output_label_route=next;
+        true
+    }
+
+    fn start_inventory(&mut self){
+        if self.edits.inventory_flight.is_some(){return;}
+        let Some((session,query,notify))=self.edits.inventory_wanted.take()else{return;};
+        self.edits.inventory_flight=Some((session,query,notify));
+        // Route-wake unit fixtures deliver synthetic inventory completions.
+        // No newly introduced automatic device enumeration in test builds.
+        #[cfg(test)]
+        if !notify{
+            let _=self.tx.send(Msg::DeviceList(session,query,None));
+            return;
+        }
+        let Some(runtime)=tokio::runtime::Handle::try_current().ok()else{
+            self.edits.inventory_flight=None;
+            return;
+        };
+        let epoch=self.epoch.clone();
+        let tx=self.tx.clone();
+        runtime.spawn_blocking(move||{
+            if epoch.load(Ordering::Acquire)==session.epoch{
+                let _=tx.send(Msg::DeviceList(session,query,read_devices()));
+            }
+        });
+    }
+
+    fn replace_inventory(&mut self,machine:&mut Machine,request:Option<(VoiceSessionScope,bool)>){
+        // Invalidate the old title data before a new read or any device
+        // choice. None is unknown, not an empty confirmed inventory.
+        let query=machine.settings.readback.revision.checked_add(1);
+        if let Some(query)=query{machine.settings.readback.revision=query;}
+        self.edits.inventory_query=query.unwrap_or(0);
+        self.edits.inventory=None;
+        self.edits.inventory_wanted=request.zip(query).map(|((session,notify),query)|(session,query,notify));
+        machine.settings.readback.inventory_revision=None;
+        voice_event(&self.sink,VoiceEvent::Settings(machine.settings.clone()));
+        voice_event(&self.sink,VoiceEvent::Devices {inputs:Vec::new(),outputs:Vec::new()});
+        self.start_inventory();
+    }
+
+    fn finish_inventory(&mut self,machine:&mut Machine,session:VoiceSessionScope,query:u64,lists:Option<DeviceLists>){
+        let Some((owner,waiting,notify))=self.edits.inventory_flight else{return;};
+        if owner!=session||waiting!=query{return;}
+        // A same-node-name recreation is a different service identity even
+        // if the label wake is behind this worker reply in the mailbox.
+        if self.is_current(machine,session){self.refresh_output_route(machine);}
+        self.edits.inventory_flight=None;
+        if self.is_current(machine,session)&&self.edits.inventory_query==query {
+            let (inputs,outputs)=lists.clone().unwrap_or_default();
+            voice_event(&self.sink,VoiceEvent::Devices{inputs,outputs});
+            machine.settings.readback.inventory_revision=lists.as_ref().map(|_|query);
+            self.edits.inventory=lists;
+            voice_event(&self.sink,VoiceEvent::Settings(machine.settings.clone()));
+            if notify&&self.edits.inventory.is_none(){
+                (self.sink)(Event::VoiceRejected("Couldn't list voice audio devices".into()));
+            }
+        }
+        self.start_inventory();
+    }
+
+    fn refresh_output_route(&mut self, machine: &mut Machine) -> bool {
         let scope = machine.call_scope().filter(|call| self.is_current(machine, call.session)
             && machine.settings.readback.session == Some(call.session));
+        let setup=self.engine_setup;
         let observed = scope.and_then(|call| self.with_live_output(call,
-            |_, route| Self::observe_active_output(machine, call, route))).flatten();
-        observed.unwrap_or_else(|| machine.settings.readback.output_device.verified_route.take().is_some())
+            |_,route|Self::observe_active_output(machine,call,route)
+                .map(|changed|(changed,(call,setup,route.clone()))))).flatten();
+        let (changed,stamp)=match observed {
+            Some((changed,stamp))=>(changed,Some(stamp)),
+            None=>(machine.settings.readback.output_device.verified_route.take().is_some(),None),
+        };
+        let had_label=self.output_label_route.is_some();
+        let next_scope=stamp.as_ref().map(|(call,setup,_)|(*call,*setup));
+        // The first activation merely records its original route. Automatic
+        // inventory reads are for actual loss/replacement within that scope,
+        // not every initial join or a call that never had playback.
+        let hotplug=had_label||next_scope.is_some()&&self.output_label_scope==next_scope;
+        let labels_changed=self.changed_output_label(stamp);
+        if let Some(next)=next_scope{self.output_label_scope=Some(next);}
+        else if scope.map(|call|(call,setup))!=self.output_label_scope{self.output_label_scope=None;}
+        if hotplug&&labels_changed&&machine.settings.readback.session.is_some(){
+            let request=scope.filter(|_|machine.state().call.is_some_and(|call|call.phase==CallPhase::InCall))
+                .map(|call|(call.session,false));
+            // Route labels only follow a current call. Leave never launches
+            // an autonomous inventory probe; existing explicit refresh stays.
+            self.replace_inventory(machine,request);
+        }
+        changed||hotplug&&labels_changed
     }
 
     fn publish(&mut self, machine: &mut Machine) {
@@ -3484,20 +3578,9 @@ impl Runner {
             // leaves/rejoins. The native UI supplies a freshly projected stream ticket.
             VoiceOp::SetPersonVolume(_, _) => return,
             VoiceOp::ListDevices => {
-                let Some(query) = machine.settings.readback.revision.checked_add(1) else { return; };
+                if machine.settings.readback.revision==u64::MAX{return;}
                 local_monitor::block(session);
-                self.edits.inventory_query = query;
-                self.edits.inventory = None;
-                machine.settings.readback.revision = query;
-                machine.settings.readback.inventory_revision = None;
-                voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
-                let epoch = self.epoch.clone();
-                let tx = self.tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    if epoch.load(Ordering::Acquire) == session.epoch {
-                        let _ = tx.send(Msg::DeviceList(session, query, read_devices()));
-                    }
-                });
+                self.replace_inventory(machine,Some((session,true)));
                 return;
             }
             other => other,
@@ -3866,6 +3949,8 @@ impl Runner {
         self.clear_groups();
         machine.settings = VoiceSettings::default();
         self.edits = SettingsEdits::default();
+        self.output_label_route=None;
+        self.output_label_scope=None;
         self.publish(machine);
         (self.sink)(Event::VoiceSessionScope(None));
     }
@@ -4097,16 +4182,8 @@ async fn run(
                     );
                 }
             }
-            Msg::DeviceList(session, query, lists) if runner.is_current(&machine, session)
-                && runner.edits.inventory_query == query => {
-                let (inputs, outputs) = lists.clone().unwrap_or_default();
-                voice_event(&runner.sink, VoiceEvent::Devices { inputs, outputs });
-                machine.settings.readback.inventory_revision = lists.as_ref().map(|_| query);
-                runner.edits.inventory = lists;
-                voice_event(&runner.sink, VoiceEvent::Settings(machine.settings.clone()));
-                if runner.edits.inventory.is_none() {
-                    (runner.sink)(Event::VoiceRejected("Couldn't list voice audio devices".into()));
-                }
+            Msg::DeviceList(session, query, lists) => {
+                runner.finish_inventory(&mut machine,session,query,lists);
             }
             Msg::OfflineDeviceChecked(session, request, input, selection, available)
                 if runner.is_current(&machine, session) => {
@@ -5437,6 +5514,59 @@ mod tests {
         m.handle_call(call, Input::Engine(voice::EngineEvent::MediaLost));
         assert_eq!(Runner::observe_active_output(&mut m, call, &output), None);
         assert!(!m.microphone_authorized());
+    }
+
+    #[test]
+    fn w52_output_hotswap_same_node_name_invalidates_label_identity_and_call_scope(){
+        let session=VoiceSessionScope{account:7,epoch:3};
+        let call=VoiceCallScope{session,generation:1,target:CallTarget::Friend(9)};
+        let (mut runner,_,_)=offline_friend_runner(session.epoch);
+        let old=voice::audio::DeviceRoute{id:"private".into(),serial:8,instance:4};
+        assert!(runner.changed_output_label(Some((call,1,old.clone()))));
+        assert!(!runner.changed_output_label(Some((call,1,old.clone()))));
+        let recreated=voice::audio::DeviceRoute{serial:9,..old.clone()};
+        assert!(runner.changed_output_label(Some((call,1,recreated.clone()))));
+        assert!(runner.changed_output_label(Some((call,2,recreated.clone()))));
+        assert!(runner.changed_output_label(None));
+        assert!(!runner.changed_output_label(None));
+        let new_call=VoiceCallScope{generation:2,..call};
+        assert!(runner.changed_output_label(Some((new_call,2,recreated))));
+    }
+
+    #[test]
+    fn w52_output_hotswap_inventory_coalesces_and_retires_old_label_receipts(){
+        let session=VoiceSessionScope{account:7,epoch:3};
+        let (mut runner,_,_)=offline_friend_runner(session.epoch);
+        let mut machine=Machine::new(7,VoiceSettings::default());
+        machine.bind_session(session);
+        machine.settings.readback.session=Some(session);
+        machine.settings.output=Some("private".into());
+        let lists=|name:&str|(Vec::new(),vec![AudioDevice{id:"private".into(),name:name.into()}]);
+        runner.edits.inventory=Some(lists("Old headset"));
+        runner.replace_inventory(&mut machine,Some((session,false)));
+        let first=runner.edits.inventory_query;
+        assert!(machine.settings.readback.inventory_revision.is_none()&&runner.edits.inventory.is_none());
+        assert_eq!(runner.edits.inventory_flight,Some((session,first,false)));
+        // Device disappears, then same-name new route comes back while the
+        // first synthetic read is delayed. Keep only the newest query.
+        runner.replace_inventory(&mut machine,None);
+        runner.replace_inventory(&mut machine,Some((session,false)));
+        let latest=runner.edits.inventory_query;
+        assert!(latest>first);
+        assert_eq!(runner.edits.inventory_flight,Some((session,first,false)));
+        assert_eq!(runner.edits.inventory_wanted,Some((session,latest,false)));
+        runner.finish_inventory(&mut machine,session,first,Some(lists("Old headset")));
+        assert!(runner.edits.inventory.is_none()&&machine.settings.readback.inventory_revision.is_none());
+        assert_eq!(runner.edits.inventory_flight,Some((session,latest,false)));
+        runner.finish_inventory(&mut machine,VoiceSessionScope{epoch:4,..session},latest,Some(lists("Wrong owner")));
+        assert!(runner.edits.inventory.is_none());
+        runner.finish_inventory(&mut machine,session,latest,Some(lists("New headset")));
+        assert_eq!(machine.settings.readback.inventory_revision,Some(latest));
+        assert_eq!(runner.edits.inventory.as_ref().unwrap().1[0].name,"New headset");
+        runner.finish_inventory(&mut machine,session,first,Some(lists("Delayed old headset")));
+        assert_eq!(runner.edits.inventory.as_ref().unwrap().1[0].name,"New headset");
+        assert_eq!(machine.settings.output.as_deref(),Some("private"));
+        assert!(!machine.microphone_authorized());
     }
 
     #[test]
