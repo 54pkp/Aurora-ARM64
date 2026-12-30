@@ -358,8 +358,49 @@ pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<Profil
     Ok(e)
 }
 
-/// Save name, real name, custom URL, location and summary.
-pub async fn save_info(web: &Web, e: &ProfileEdit) -> Result<(), String> {
+/// Minimal General projection, independent of Privacy and owned items.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GeneralValues {
+    pub name: String, pub real: String, pub url: String, pub summary: String, pub hide: bool,
+    pub location: (String, String, String, String),
+}
+
+impl GeneralValues {
+    pub fn read(e: &ProfileEdit) -> Self {
+        Self { name: e.persona_name.clone(), real: e.real_name.clone(), url: e.custom_url.clone(),
+            summary: e.summary.clone(), hide: e.hide_awards,
+            location: (e.country.clone(), e.state.clone(), e.city.clone(), e.location_text.clone()) }
+    }
+    pub fn apply(&self, e: &mut ProfileEdit) {
+        e.persona_name.clone_from(&self.name); e.real_name.clone_from(&self.real);
+        e.custom_url.clone_from(&self.url); e.summary.clone_from(&self.summary);
+        e.hide_awards = self.hide;
+        e.country.clone_from(&self.location.0); e.state.clone_from(&self.location.1);
+        e.city.clone_from(&self.location.2); e.location_text.clone_from(&self.location.3);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GeneralTicket { pub owner: model::SteamId, pub epoch: u64, pub serial: u64 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeneralOutcome { Accepted, Rejected(String), Unconfirmed }
+
+/// The browser edit/info data, not an owned-items/privacy RPC or a display
+/// name cached in the client. Do not accept a missing edit form as a read.
+pub async fn read_general(web: &Web) -> Result<GeneralValues, String> {
+    let body = crate::market::page(web, &format!("{COMMUNITY}/profiles/{}/edit/info", web.me)).await?;
+    let d = data_attr(&body, "data-profile-edit").ok_or("Profile details unavailable")?;
+    if d.get("strPersonaName").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
+        || ["strRealName","strCustomURL","strSummary"].iter().any(|k| d.get(*k).and_then(Value::as_str).is_none())
+        || !d.get("LocationData").is_some_and(Value::is_object)
+        || !matches!(d.get("ProfilePreferences").and_then(|v| num(v, "hide_profile_awards")), Some(0 | 1)) {
+        return Err("Incomplete profile details".into());
+    }
+    Ok(GeneralValues::read(&parse(&body)?))
+}
+
+async fn post_general(web: &Web, e: &ProfileEdit) -> Result<(reqwest::StatusCode, Value), String> {
     let form = [
         ("sessionID", web.session_id.clone()),
         ("type", "profileSave".into()),
@@ -389,9 +430,31 @@ pub async fn save_info(web: &Web, e: &ProfileEdit) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let status = r.status();
     let v: Value = r.json().await.unwrap_or(Value::Null);
+    Ok((status, v))
+}
+
+/// Preserve the traditional API and messages for existing callers.
+pub async fn save_info(web: &Web, e: &ProfileEdit) -> Result<(), String> {
+    let (status, v) = post_general(web, e).await?;
     match num(&v, "success") {
         Some(1) => Ok(()),
         _ => Err(Some(text(&v, "errmsg")).filter(|m| !m.is_empty()).map(|m| strip_tags(&m)).unwrap_or_else(|| format!("Steam answered {status}"))),
+    }
+}
+
+pub async fn save_general(web: &Web, value: &GeneralValues) -> GeneralOutcome {
+    let mut e = ProfileEdit::default();
+    value.apply(&mut e);
+    let Ok((status, v)) = post_general(web, &e).await else { return GeneralOutcome::Unconfirmed; };
+    general_outcome(status, &v)
+}
+
+fn general_outcome(status: reqwest::StatusCode, v: &Value) -> GeneralOutcome {
+    if !status.is_success() { return GeneralOutcome::Unconfirmed; }
+    match num(v, "success") {
+        Some(1) => GeneralOutcome::Accepted,
+        Some(_) => GeneralOutcome::Rejected(strip_tags(&text(v,"errmsg"))),
+        None => GeneralOutcome::Unconfirmed,
     }
 }
 

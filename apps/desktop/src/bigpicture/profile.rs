@@ -13,7 +13,7 @@ use crate::builtin::profile::{
 };
 use crate::builtin::profile::{ProfileContentAccess, current_profile_info, profile_subject_access};
 use crate::builtin::profile::edit::{
-    AvatarPicker, AvatarPickerScope, Lease, SaveBatch, cancel_general, complete_privacy,
+    AvatarPicker, AvatarPickerScope, GeneralFlight, Lease, SaveBatch, cancel_general, complete_privacy,
     observed_privacy, privacy_scope, refresh_draft, restrict_children,
 };
 use client::{Command, Event};
@@ -306,6 +306,7 @@ pub(crate) struct EditState {
     privacy_binding: Option<(SteamId, u64)>,
     privacy_lease: Option<Lease>,
     batch: SaveBatch,
+    general: GeneralFlight,
     asked_locations: HashSet<(Option<String>, Option<String>)>,
     pub active_field: Option<EditField>,
     pub filter: String,
@@ -343,6 +344,7 @@ impl EditState {
     }
 
     fn bind_privacy(&mut self, scope: Option<(SteamId, u64)>) -> bool {
+        self.general.bind(scope);
         if self.privacy_binding == scope { return false; }
         let interrupted = self.privacy_write.is_pending();
         self.privacy_binding = scope;
@@ -357,6 +359,36 @@ impl EditState {
         state.profile_edit.as_ref().filter(|_| !self.awaiting_current_read)
     }
 }
+
+#[derive(Clone, Copy, Default)]
+struct SeenPresence { status: Option<model::PersonaState>, app: Option<AppId> }
+
+impl SeenPresence {
+    fn observe(&mut self, delta: &client::state::LibraryFriendPresenceDelta) {
+        use client::state::LibraryFriendGameDelta;
+        use model::PersonaState::{Offline, Invisible};
+        if let Some(status) = delta.status {
+            if matches!(self.status, None | Some(Offline | Invisible)) || status.is_none() { self.app = None; }
+            self.status = status;
+        }
+        if matches!(self.status, None | Some(Offline | Invisible)) { self.app = None; }
+        else {
+            match delta.game {
+                LibraryFriendGameDelta::Known(app) => self.app = app.filter(|id| *id != 0),
+                LibraryFriendGameDelta::Unknown => self.app = None,
+                LibraryFriendGameDelta::Unchanged => {}
+            }
+        }
+    }
+}
+
+fn badge_retryable(error: &str) -> bool {
+    // Stable categories only: unknown, permissions and malformed pages are
+    // never retry authority. Do not inspect arbitrary server prose for words.
+    matches!(error, "Badge service temporarily unavailable" | "operation timed out")
+}
+
+type BadgeVisit = (SteamId, u64, SteamId, u64);
 
 type CardReadKey = (SteamId, AppId, bool);
 
@@ -469,6 +501,10 @@ pub(crate) struct ProfileState {
     /// (steam_id, list_tag, key): tag 1=Badges, 2=Reviews, 3=Groups.
     lists_requested: HashSet<(SteamId, u8, u32)>,
     card_reads: CardReads,
+    // Only the stamped CM packet conveys a nonfriend's status; the raw
+    // Personas map also contains name-only, cached and search results.
+    presence_scope: Option<(SteamId, u64)>,
+    presence: client::read_cache::ReadCache<SteamId, SeenPresence, 512>,
     showcase_requested: HashSet<SteamId>,
     social_requested: HashSet<SteamId>,
     pub games_search: String,
@@ -579,6 +615,8 @@ impl ProfileState {
         self.showcase_requested.clear();
         self.social_requested.clear();
         self.card_reads.bind(None);
+        self.presence_scope = None;
+        self.presence.clear();
     }
 
     fn bind_comment_scope(&mut self, owner: SteamId, subject: SteamId) {
@@ -690,8 +728,25 @@ impl ProfileState {
             | Event::LoginFailed(_) | Event::LoginCancelled | Event::ConnectionError { .. } => {
                 self.retire_session(actions);
             }
-            Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => self.card_reads.bind(None),
+            Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => {
+                self.card_reads.bind(None);
+                self.presence_scope = None;
+                self.presence.clear();
+            }
+            Event::LibraryFriendPresence { owner, epoch, deltas }
+                if self.presence_scope == Some((*owner, *epoch)) && my_id == *owner => {
+                for entry in deltas.iter().filter(|d| d.peer != 0 && d.peer != *owner) {
+                    self.presence.get_or_default(entry.peer).observe(entry);
+                }
+            }
+            Event::Badges { steam_id, .. } => { self.lists_requested.remove(&(*steam_id, 1, 0)); }
             Event::LaunchEpoch { owner, epoch } => {
+                let binding = (*owner != 0 && *owner == my_id && *epoch != 0).then_some((*owner, *epoch));
+                if binding != self.presence_scope {
+                    self.presence.clear();
+                    self.presence_scope = binding;
+                    self.lists_requested.retain(|(_, tag, _)| *tag != 1);
+                }
                 self.edit.cancel_avatar_picker();
                 if self.card_reads.owner_epoch.is_some_and(|binding| binding != (*owner, *epoch)) {
                     self.card_reads.bind(None);
@@ -748,6 +803,21 @@ impl ProfileState {
                 if *steam_id == my_id && self.edit.badges_asked.is_some_and(|(owner, _)| owner == *steam_id) => {
                 self.edit.badges_asked = None;
             }
+            Event::GeneralProfileSaved { ticket, values, outcome } => {
+                if let Some(message) = self.edit.general.saved(*ticket, values, outcome, self.edit.privacy_binding.or(self.presence_scope), |c| client.send(c)) {
+                    actions.push(Action::Toast(i18n::tr(message).into()));
+                }
+            }
+            Event::GeneralProfileRead { write, attempt, result } => {
+                if let Some(message) = self.edit.general.finish(*write, *attempt, result, self.edit.privacy_binding.or(self.presence_scope),
+                    &mut self.edit.base, &mut self.edit.draft) {
+                    actions.push(Action::Toast(i18n::tr(message).into()));
+                    if result.is_ok() {
+                        client.send(Command::LoadProfile { steam_id: write.owner });
+                        self.requested.remove(&write.owner);
+                    }
+                }
+            }
             Event::ProfileEdit(res) => {
                 if self.edit.asked {
                     self.edit.reloading = false;
@@ -756,7 +826,7 @@ impl ProfileState {
                     let awaiting_ack = matches!(self.edit.privacy_write, ProfilePrivacyWrite::AwaitingSave { .. });
                     let observed = res.as_ref().ok().and_then(|edit| observed_privacy(edit, self.edit.privacy_binding));
                     if let Ok(e) = res {
-                        refresh_draft(&mut self.edit.base, &mut self.edit.draft, e);
+                        self.edit.general.refresh(&mut self.edit.base, &mut self.edit.draft, e);
                         // Don't show an early result, a different session, or
                         // incomplete privacy settings as the observed choices.
                         if awaiting_ack || observed.is_none() {
@@ -811,21 +881,55 @@ impl ProfileState {
         }
     }
 
+    fn badge_visit(&self, state: &client::State, page_epoch: u64, id: SteamId) -> Option<BadgeVisit> {
+        let (owner, epoch) = privacy_scope(state)?;
+        let visit = self.visit?;
+        (visit.page_epoch == page_epoch && visit.viewer == owner && visit.visible_subject == id
+            && visit.session_revision == self.session_revision && native_profile_access(state, id) == ProfileContentAccess::Open)
+            .then_some((owner, epoch, id, page_epoch))
+    }
+
+    fn retry_badges(&mut self, state: &client::State, client: &client::Client, key: BadgeVisit, page_epoch: u64) -> bool {
+        let id = key.2;
+        if self.badge_visit(state, page_epoch, id) != Some(key)
+            || !matches!(state.badges.get(&id), Some(Err(e)) if badge_retryable(e))
+            || !self.lists_requested.insert((id, 1, 0)) { return false; }
+        client.send(Command::LoadBadges { steam_id: id });
+        true
+    }
+
+    fn initial_badges(&mut self, state: &client::State, client: &client::Client, id: SteamId) {
+        if native_profile_access(state, id) == ProfileContentAccess::Open && can_fetch(state)
+            && !state.badges.contains_key(&id) && self.lists_requested.insert((id, 1, 0)) {
+            client.send(Command::LoadBadges { steam_id: id });
+        }
+    }
+
+    fn observed_presence(&self, state: &client::State, id: SteamId) -> Option<model::Persona> {
+        if !can_fetch(state) || native_profile_access(state, id) != ProfileContentAccess::Open { return None; }
+        if id == state.steam_id {
+            let (_, me) = super::settings::account_avatar_snapshot(state, state.account == "demo", false)?;
+            return Some(project_profile_presence(state, me?.clone()));
+        }
+        if state.account == "demo" || state.friends.get(&id) == Some(&Relationship::Friend) {
+            return state.personas.get(&id).filter(|p| p.steam_id == id).cloned().map(|p| project_profile_presence(state, p));
+        }
+        if self.presence_scope.is_none() || self.presence_scope != privacy_scope(state) { return None; }
+        let seen = self.presence.get(&id)?;
+        Some(project_profile_presence(state, model::Persona {
+            steam_id: id, state: seen.status?, game_app_id: seen.app, ..Default::default()
+        }))
+    }
+
     fn request_social(&mut self, state: &client::State, client: &client::Client, id: SteamId) {
         if id == 0 || !can_fetch(state) {
             return;
         }
-        let have_badges = state.badges.contains_key(&id);
-        let have_comments = state.comments.contains_key(&id);
-        if have_badges && have_comments {
+        self.initial_badges(state, client, id);
+        if state.comments.contains_key(&id) {
             self.social_requested.remove(&id);
         } else if self.social_requested.insert(id) {
-            if !have_badges {
-                client.send(Command::LoadBadges { steam_id: id });
-            }
-            if !have_comments {
-                client.send(Command::LoadComments { steam_id: id, start: 0 });
-            }
+            client.send(Command::LoadComments { steam_id: id, start: 0 });
         }
         if !state.reviews.contains_key(&(id, 1)) && self.lists_requested.insert((id, 2, 1)) {
             client.send(Command::LoadReviews { steam_id: id, page: 1 });
@@ -1522,6 +1626,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     let mut y = top + 24.0 * s;
 
     let persona = profile_identity_persona(&f.app.state, id);
+    let observed = bp.profile.observed_presence(&f.app.state, id);
     let info = open.then(|| current_profile_info(&f.app.state, id)).flatten().cloned();
     let name = profile_display_name(&f.app.state, id);
     let level = if f.app.demo && mine {
@@ -1570,7 +1675,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         if !avatar_url.is_some_and(|url| w::paint_cover(ui, av_inner, url, av_rad)) {
             paint::skeleton(ui, pt, av_inner, av_rad);
         }
-        let status_col = profile_presence_color(&persona, &f.t, steam_skin);
+        let status_col = observed.as_ref().map_or(pt.text_faint, |p| profile_presence_color(p, &f.t, steam_skin));
         if let Some(frame) = frame {
             w::paint_cover(ui, av_outer, frame, CornerRadius::ZERO);
         } else {
@@ -1603,7 +1708,11 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             }
         }
         let status_str = if online && open {
-            crate::shell::status_text(&f.app.state, &persona)
+            observed.as_ref().map_or_else(|| t!("Unknown").to_string(), |p| {
+                if !mine && f.app.state.friends.get(&id) != Some(&Relationship::Friend)
+                    && p.state == model::PersonaState::Offline { t!("Offline").to_string() }
+                else { crate::shell::status_text(&f.app.state, p) }
+            })
         } else if !online {
             offline_status_label(&f.app.state).to_string()
         } else {
@@ -1714,14 +1823,14 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     }
 
     // ---- Currently in game banner ----
-    if open && persona.in_game() {
+    if let Some(persona) = observed.as_ref().filter(|p| p.in_game()) {
         let game = persona
             .game_name
             .clone()
             .or_else(|| persona.game_app_id.and_then(|g| f.app.state.app_name(g).map(String::from)))
             .unwrap_or_default();
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 98.0 * s));
-        let target = profile_running_game_target(id, &persona);
+        let target = profile_running_game_target(id, persona);
         let hit = target.map(|(_, focus_id)| bp.focus.item(ui, focus_id, rect, ui.clip_rect(), Place::Page));
         let ingame_rad = surface_radius(14.0, steam_skin, s);
         let ingame_col = if steam_skin { SpPalette::FRIEND_IN_GAME } else { f.t.in_game };
@@ -1955,9 +2064,17 @@ fn profile_links_grid(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32
 }
 
 fn profile_badges_strip(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId) -> f32 {
-    let Some(Ok(b)) = f.app.state.badges.get(&id).cloned() else {
-        return y;
-    };
+    let badges = f.app.state.badges.get(&id).cloned();
+    if let Some(Err(error)) = &badges {
+        if section_header_button(bp, ui, f, left, &mut y, width, t!("Badges"),
+            Some((Id::unique(("bp-prof-all-badges", id)), None, t!("See all")))) {
+            bp.open(Page::ProfileBadges(id), f.now);
+        }
+        let reason = if error == "private" { t!("These badges are hidden") } else { t!("Unavailable") };
+        paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, reason, w::font(18.0 * f.s), f.t.text_dim, width);
+        return y + 40.0 * f.s;
+    }
+    let Some(Ok(b)) = badges else { return y; };
     let s = f.s;
     if section_header_button(
         bp,
@@ -2808,7 +2925,8 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         profile_access_back(bp, ui, f, y, id, if access == ProfileContentAccess::Open { ProfileContentAccess::Offline } else { access });
         return y - top + 340.0 * s;
     }
-    bp.profile.request_social(&f.app.state, &f.app.client, id);
+    // The badges page never re-arms unrelated comments, reviews or groups.
+    bp.profile.initial_badges(&f.app.state, &f.app.client, id);
     let name = profile_display_name(&f.app.state, id);
 
     let title = if mine { t!("Your badges").to_string() } else { t!("{name}'s badges", name = name) };
@@ -2825,11 +2943,27 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             return y - top + 32.0 * s;
         }
         Some(Err(e)) => {
-            let body = if e == "private" { t!("Its owner has chosen to keep it private.").to_string() } else { e };
-            if back_empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These badges are hidden"), &body) {
+            let pending = bp.profile.lists_requested.contains(&(id, 1, 0));
+            let (icon, title, body) = if e == "private" {
+                (icons::LOCK_SIMPLE, t!("These badges are hidden"), t!("Its owner has chosen to keep it private."))
+            } else {
+                (icons::PLUGS, t!("Unavailable"), if pending { t!("Retry requested. Waiting for Steam.") } else { "" })
+            };
+            if back_empty(bp, ui, f, y, icon, title, body) {
                 bp.back(f.now);
+                return y - top + 420.0 * s;
             }
-            return y - top + 340.0 * s;
+            if !pending && badge_retryable(&e) && bp.page() == Page::ProfileBadges(raw_id)
+                && ui.is_enabled() && ui.is_visible() && !f.app.exiting
+                && let Some(key) = bp.profile.badge_visit(&f.app.state, bp.page_focus_epoch, id) {
+                let retry = Id::unique(("bp-prof-retry-badges", key));
+                let (rect, hit) = profile_button(bp, ui, f, retry, pos2(left, y + 310.0 * s),
+                    150.0 * s, Some(icons::REFRESH), t!("Retry"), Kind::Secondary);
+                if hit.activated && ui.clip_rect().contains_rect(rect) {
+                    bp.profile.retry_badges(&f.app.state, &f.app.client, key, bp.page_focus_epoch);
+                }
+            }
+            return y - top + 420.0 * s;
         }
         Some(Ok(b)) => b,
     };
@@ -3531,7 +3665,7 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
     }
     if bp.profile.edit.draft.is_none() && !bp.profile.edit.reloading {
         if let Some(Ok(e)) = bp.profile.edit.cached(&f.app.state) {
-            refresh_draft(&mut bp.profile.edit.base, &mut bp.profile.edit.draft, e);
+            bp.profile.edit.general.seed(privacy_scope(&f.app.state), &mut bp.profile.edit.base, &mut bp.profile.edit.draft, e);
             if let Some(d) = &mut bp.profile.edit.draft { d.privacy = ProfilePrivacy::default(); }
             if let Some(base) = &mut bp.profile.edit.base { base.privacy = ProfilePrivacy::default(); }
         }
@@ -4064,7 +4198,19 @@ fn cycle_location(list: &[(String, String)], current: &mut String, delta: i32) -
 }
 
 fn edit_general(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, clip: Rect) -> f32 {
-    let saving = bp.profile.edit.saving();
+    let scope = privacy_scope(&f.app.state);
+    bp.profile.edit.general.bind(scope);
+    let saving = bp.profile.edit.saving() || bp.profile.edit.general.active() || GeneralFlight::shared_busy(&f.app.state);
+    if bp.profile.edit.general.retryable(scope) {
+        paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP,
+            bp.profile.edit.general.retry_label(), w::font(16.0 * f.s), f.t.text_dim, width);
+        y += 32.0 * f.s;
+        let (row, hit) = profile_button(bp, ui, f, Id::unique(("bp-general-read-retry", scope, bp.page_focus_epoch)),
+            pos2(left,y), 0.0, Some(icons::REFRESH), t!("Retry"), Kind::Secondary);
+        if hit.activated && bp.page() == Page::ProfileEdit && ui.is_enabled() && ui.is_visible() && ui.clip_rect().contains_rect(row)
+            && let Some(cmd) = bp.profile.edit.general.read(scope) { f.app.client.send(cmd); }
+        y = row.bottom() + 12.0 * f.s;
+    }
     edit_section_header(
         ui,
         f,
@@ -4154,13 +4300,18 @@ fn edit_general(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
         (&orig.persona_name, &orig.real_name, &orig.custom_url, &orig.country, &orig.state, &orig.city, &orig.summary, orig.hide_awards)
             != (&d.persona_name, &d.real_name, &d.custom_url, &d.country, &d.state, &d.city, &d.summary, d.hide_awards)
     });
-    let (save, cancel) = edit_save_bar(bp, ui, f, left, &mut y, changed, saving, !d.persona_name.trim().is_empty(), "general");
+    let valid = !d.persona_name.trim().is_empty() && GeneralFlight::admitted_base(&f.app.state, orig.as_ref());
+    let (save, cancel) = edit_save_bar(bp, ui, f, left, &mut y, changed, saving, valid, "general");
     if cancel {
         if let Some(base) = orig { cancel_general(&mut d, &base); }
         bp.profile.edit.active_field = None;
         bp.osk.reset_focus();
     } else if save {
-        bp.profile.send_saves(f, vec![Command::SaveProfileInfo(Box::new(d.clone()))], vec![]);
+        if f.app.demo {
+            bp.profile.send_saves(f, vec![Command::SaveProfileInfo(Box::new(d.clone()))], vec![]);
+        } else if let Some(cmd) = bp.profile.edit.general.begin(&f.app.state, &d) {
+            f.app.client.send(cmd);
+        }
     }
     bp.profile.edit.draft = Some(d);
     y
@@ -4970,6 +5121,127 @@ fn paint_profile_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise production Page/Focus/command paths in a child with a private
+    // demo bootstrap. Once constructed, replace the client with a sink. The
+    // rendering contexts below have no network image loader.
+    fn native_profile_receipts(badges_case: bool) {
+        const CHILD:&str="AURORA_M30U_PROFILE_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let home=tempfile::tempdir().unwrap();
+            let t=std::thread::current(); let mut c=std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact",t.name().unwrap(),"--nocapture","--skip","--demo","--skip","--no-local","--skip","--no-auto-login"]);
+            for key in ["HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_CACHE_HOME","STEAM_ROOT"] {
+                c.env(key,home.path());
+            }
+            let o=c.env(CHILD,"1").env("RUST_MIN_STACK","8388608").output().unwrap();
+            assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("M30U-profile-frames-complete"),"{o:?}");
+            return;
+        }
+        let _preview=client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let mut app=crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()),None);
+        assert!(app.demo);
+        let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
+        app.client=client::Client::from_sender(tx); app.demo=false;
+        let owner=76_561_198_000_000_011_u64; let peer=owner+1; let epoch=4;
+        fn frame(ctx:&egui::Context, textures:&mut crate::test_textures::FrameTextures,
+            bp:&mut BigPicture, app:&mut crate::app::SteamApp, scale:f32, now:&mut f64, press:bool) -> Vec<String> {
+            *now+=0.3;
+            let screen=Rect::from_min_size(pos2(0.,0.),vec2(1600.*scale,1300.*scale));
+            let mut out=ctx.run_ui(egui::RawInput{focused:true,time:Some(*now),screen_rect:Some(screen),..Default::default()},|ui|{
+                bp.focus.begin(ui,None,press);
+                let mut actions=Vec::new();
+                let mut f=Frame { app,actions:&mut actions,t:Theme::default(),s:scale,view:screen,pad:24.*scale,now:*now,
+                    x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0. };
+                match bp.page() {
+                    Page::Profile(id)=>{ profile_page(bp,ui,&mut f,0.,id); }
+                    Page::ProfileBadges(id)=>{ badges_page(bp,ui,&mut f,0.,id); }
+                    Page::Tab(Tab::Friends)=>{ super::super::screens::draw(bp,ui,&mut f,0.); }
+                    other=>panic!("unexpected {other:?}"),
+                }
+                let first:Vec<_>=bp.preferred.into_iter().collect();
+                bp.focus.end(&first,Id::NULL);
+            });
+            textures.with_frame(&mut out,|_,out|out.shapes.iter().filter_map(|s|match &s.shape {
+                egui::Shape::Text(t)=>Some(t.galley.job.text.clone()),_=>None
+            }).collect())
+        }
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] { for scale in [1.,1.5] {
+            i18n::set_language(lang);
+            let ctx=egui::Context::default();ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut now=1.;
+            let mut bp=BigPicture{active:true,..Default::default()};
+            super::super::steam_skin_switch::publish_active_skin(&ctx, super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.sync_skin_with_ctx(&ctx);
+            app.state=client::State::default();
+            let observe=|bp:&mut BigPicture,app:&mut crate::app::SteamApp,e:Event|{
+                app.state.apply(&e); bp.profile.on_event(&e,&app.client,app.state.steam_id,&mut Vec::new());
+            };
+            for e in [Event::LoggedIn{steam_id:owner,account:"fixture".into()},Event::LaunchEpoch{owner,epoch},Event::Link(client::Link::Online),
+                Event::Profile(model::ProfileInfo{steam_id:peer, visibility:Visibility::Public,..Default::default()})] {
+                observe(&mut bp,&mut app,e);
+            }
+            let err=|s:&str|Event::Badges{steam_id:peer,result:Err(s.to_string())};
+            observe(&mut bp,&mut app,err("Badge service temporarily unavailable"));
+            app.state.recent_players=Some(Ok(vec![model::RecentPlayer{steam_id:peer,name:"Synthetic peer".into(),avatar:String::new(),
+                app_id:Some(17),game_name:"Fixture".into(),played_at:String::new()}]));
+            let row=Id::unique(("bp-recent-player-row",peer));
+            bp.switch_tab(Tab::Friends,now,true); ctx.data_mut(|d|d.insert_temp(Id::unique("bp-friends-steam-tab"),2_usize));
+            for _ in 0..2 { frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false); }
+            assert!(bp.focus.exists(row)); bp.focus.current=Some(row);
+            frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,true);
+            assert_eq!(bp.page(),Page::Profile(peer));
+            let labels=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
+            if badges_case {
+                let tile=Id::unique(("bp-prof-link",peer,"badges"));
+                assert!(bp.focus.exists(tile)); bp.focus.current=Some(tile);
+                frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,true);
+                assert_eq!(bp.page(),Page::ProfileBadges(peer));
+                let labels=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
+                assert!(labels.iter().any(|s|s==t!("Retry")));
+                while rx.try_recv().is_ok() {}
+                let key=bp.profile.badge_visit(&app.state,bp.page_focus_epoch,peer).unwrap();
+                bp.focus.current=Some(Id::unique(("bp-prof-retry-badges",key)));
+                frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,true);
+                frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,true);
+                assert!(matches!(rx.try_recv(),Ok(Command::LoadBadges{steam_id}) if steam_id==peer));
+                assert!(rx.try_recv().is_err(),"no duplicate, comments, reviews or other target read");
+                observe(&mut bp,&mut app,err("private"));
+                let labels=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,true);
+                assert!(labels.iter().any(|s|s==t!("These badges are hidden")));
+                assert!(!labels.iter().any(|s|s==t!("Retry")));
+                observe(&mut bp,&mut app,Event::Badges{steam_id:peer,result:Ok(model::Badges{level:0,..Default::default()})});
+                let labels=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
+                assert!(labels.iter().any(|s|s==&t!("Level {n}",n=0)));
+                bp.back(now+0.1);assert_eq!(bp.page(),Page::Profile(peer));assert_eq!(bp.focus.current,Some(tile));
+                observe(&mut bp,&mut app,Event::LoggedIn{steam_id:owner+10,account:"fixture-next".into()});
+                assert!(!bp.profile.retry_badges(&app.state,&app.client,key,bp.page_focus_epoch));
+            } else {
+                assert!(labels.iter().any(|s|s==t!("Unknown")));
+                let stamp=|status,game| Event::LibraryFriendPresence{owner,epoch,deltas:vec![client::state::LibraryFriendPresenceDelta{
+                    peer,status:Some(Some(status)),game:client::state::LibraryFriendGameDelta::Known(game)}]};
+                observe(&mut bp,&mut app,stamp(model::PersonaState::Offline,None));
+                assert!(frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false).iter().any(|s|s==t!("Offline")));
+                observe(&mut bp,&mut app,stamp(model::PersonaState::Online,Some(17)));
+                frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
+                assert!(bp.focus.exists(Id::unique(("bp-prof-ingame",peer,17_u32))));
+                observe(&mut bp,&mut app,Event::Profile(model::ProfileInfo{steam_id:peer,visibility:Visibility::Private,..Default::default()}));
+                frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
+                assert!(!bp.focus.exists(Id::unique(("bp-prof-ingame",peer,17_u32))));
+                bp.back(now+0.1);assert_eq!(bp.page(),Page::Tab(Tab::Friends));
+                frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
+                assert_eq!(bp.focus.current,Some(row));
+                observe(&mut bp,&mut app,Event::Link(client::Link::Offline));
+                assert!(bp.profile.observed_presence(&app.state,peer).is_none());
+            }
+        }}
+        println!("M30U-profile-frames-complete");
+    }
+
+    #[test] fn w53_native_profile_badges_retry_is_explicit_and_scope_bound(){native_profile_receipts(true)}
+    #[test] fn w53_native_recent_nonfriend_profile_presence_requires_observation(){native_profile_receipts(false)}
 
     #[test]
     fn m29c_theme_editor_deduplicates_ids_and_paints_unavailable_without_avatar() {
