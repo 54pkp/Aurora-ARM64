@@ -15,9 +15,287 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use ui::{icons, widgets as w};
 
-// Backend only: the viewer has not yet exposed a Crop action. The service
-// binds to the exact successfully decoded viewer lease, not a bare path.
+// Owned screenshot crop-copy backend wired into the desktop lightbox viewer.
+// The service binds to the exact successfully decoded viewer lease, not a bare path.
 pub(crate) mod crop;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CropEdge {
+    Left,
+    Top,
+    Right,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CropDrag {
+    canvas: Rect,
+    pixels_per_point: f32,
+    start: egui::Pos2,
+    before: crop::CropRect,
+}
+
+enum CropUi {
+    Editing {
+        draft: crop::CropDraft,
+        source_tex: TextureHandle,
+        preview_tex: TextureHandle,
+        preview_rect: crop::CropRect,
+        rect: crop::CropRect,
+        drag: Option<CropDrag>,
+        drag_drained: bool,
+    },
+    Reviewing {
+        review: crop::CropReview,
+        preview_tex: TextureHandle,
+        shown_frame: Option<u64>,
+    },
+}
+
+fn rgba_to_color_image(rgba: &image::RgbaImage) -> egui::ColorImage {
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+}
+
+fn crop_error_message(err: crop::CropError) -> &'static str {
+    match err {
+        crop::CropError::Unavailable => t!("Crop copy is temporarily unavailable."),
+        crop::CropError::Stale => t!("The selected screenshot changed. Reopen it to crop."),
+        crop::CropError::InvalidSelection => t!("Select at least one pixel."),
+        crop::CropError::TooLarge => t!("This screenshot is too large to crop."),
+        crop::CropError::Cancelled => t!("Crop copy cancelled."),
+        crop::CropError::ReadFailed | crop::CropError::DecodeFailed => {
+            t!("This screenshot file is missing or unreadable.")
+        }
+        crop::CropError::PermissionDenied => t!("Permission denied"),
+        crop::CropError::StorageFull => t!("Not enough disk space"),
+        crop::CropError::EncodeFailed
+        | crop::CropError::WriteFailed
+        | crop::CropError::NameCollision => t!("Couldn't save a cropped copy."),
+        crop::CropError::PublicationUnconfirmed => {
+            t!("A copy may exist. Check the gallery before trying again.")
+        }
+    }
+}
+
+fn full_crop_rect((width, height): (u32, u32)) -> crop::CropRect {
+    crop::CropRect { x: 0, y: 0, width, height }
+}
+
+fn crop_rect_valid_for((width, height): (u32, u32), rect: crop::CropRect) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && rect.x.checked_add(rect.width).is_some_and(|right| right <= width)
+        && rect.y.checked_add(rect.height).is_some_and(|bottom| bottom <= height)
+}
+
+fn fit_crop_canvas(area: Rect, (w, h): (u32, u32)) -> Option<Rect> {
+    if !area.is_finite() || !area.is_positive() || w == 0 || h == 0 {
+        return None;
+    }
+    let size = vec2(w as f32, h as f32);
+    let scale = (area.width() / size.x).min(area.height() / size.y);
+    let canvas = Rect::from_center_size(area.center(), size * scale).intersect(area);
+    (canvas.is_finite() && canvas.is_positive()).then_some(canvas)
+}
+
+fn crop_screen_point(pixel: u32, min: f32, max: f32, count: u32) -> f32 {
+    let min = f64::from(min);
+    (min + (f64::from(max) - min) * f64::from(pixel) / f64::from(count)) as f32
+}
+
+fn crop_axis_points(a: f32, b: f32, min: f32, max: f32, count: u32) -> (u32, u32) {
+    let to_pixel = |point: f32| {
+        let min64 = f64::from(min);
+        let p = ((f64::from(point) - min64) / (f64::from(max) - min64)).clamp(0.0, 1.0)
+            * f64::from(count);
+        let nearest = p.round();
+        if point == crop_screen_point(nearest as u32, min, max, count) { nearest } else { p }
+    };
+    let first = (to_pixel(a.min(b)).floor() as u32).min(count - 1);
+    let last = to_pixel(a.max(b)).ceil() as u32;
+    (first, last.clamp(first + 1, count))
+}
+
+fn crop_rect_from_drag(
+    size: (u32, u32),
+    canvas: Rect,
+    start: egui::Pos2,
+    end: egui::Pos2,
+) -> Option<crop::CropRect> {
+    if size.0 == 0
+        || size.1 == 0
+        || !canvas.is_finite()
+        || !canvas.is_positive()
+        || !start.x.is_finite()
+        || !start.y.is_finite()
+        || !end.x.is_finite()
+        || !end.y.is_finite()
+        || !canvas.contains(start)
+    {
+        return None;
+    }
+    let (x, right) = crop_axis_points(start.x, end.x, canvas.left(), canvas.right(), size.0);
+    let (y, bottom) = crop_axis_points(start.y, end.y, canvas.top(), canvas.bottom(), size.1);
+    Some(crop::CropRect { x, y, width: right - x, height: bottom - y })
+}
+
+fn crop_screen_rect(size: (u32, u32), rect: crop::CropRect, canvas: Rect) -> Rect {
+    let x = |p| crop_screen_point(p, canvas.left(), canvas.right(), size.0);
+    let y = |p| crop_screen_point(p, canvas.top(), canvas.bottom(), size.1);
+    Rect::from_min_max(
+        egui::pos2(x(rect.x), y(rect.y)),
+        egui::pos2(x(rect.x + rect.width), y(rect.y + rect.height)),
+    )
+}
+
+fn nudge_crop_rect(
+    size: (u32, u32),
+    rect: crop::CropRect,
+    edge: CropEdge,
+    step: i32,
+) -> crop::CropRect {
+    if size.0 == 0 || size.1 == 0 {
+        return rect;
+    }
+    let (mut l, mut t, mut r, mut b) = (
+        rect.x,
+        rect.y,
+        rect.x.saturating_add(rect.width).min(size.0),
+        rect.y.saturating_add(rect.height).min(size.1),
+    );
+    match edge {
+        CropEdge::Left => l = l.saturating_add_signed(step).min(r.saturating_sub(1)),
+        CropEdge::Top => t = t.saturating_add_signed(step).min(b.saturating_sub(1)),
+        CropEdge::Right => r = r.saturating_add_signed(step).clamp(l.saturating_add(1), size.0),
+        CropEdge::Bottom => b = b.saturating_add_signed(step).clamp(t.saturating_add(1), size.1),
+    }
+    crop::CropRect {
+        x: l,
+        y: t,
+        width: r.saturating_sub(l).max(1),
+        height: b.saturating_sub(t).max(1),
+    }
+}
+
+fn apply_crop_drag(
+    size: (u32, u32),
+    rect: &mut crop::CropRect,
+    drag: &mut Option<CropDrag>,
+    drained: &mut bool,
+    surface: Option<(Rect, f32)>,
+    events: &[egui::Event],
+    primary_down: bool,
+    zoomed: bool,
+) {
+    let invalidated = zoomed
+        || events.iter().any(|event| {
+            matches!(event, egui::Event::Zoom(factor) if *factor != 1.0)
+                || matches!(
+                    event,
+                    egui::Event::WindowFocused(false)
+                        | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }
+                )
+        });
+    let surface = surface.filter(|_| !invalidated);
+    let cancel = |drag: &mut Option<CropDrag>, drained: &mut bool, rect: &mut crop::CropRect| {
+        if let Some(active) = drag.take() {
+            *rect = active.before;
+            *drained = true;
+        }
+    };
+    if drag.is_some_and(|active| Some((active.canvas, active.pixels_per_point)) != surface) {
+        cancel(drag, drained, rect);
+    }
+    for event in events {
+        match *event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } => {
+                if !*drained && drag.is_none() {
+                    if let Some((canvas, pixels_per_point)) = surface {
+                        if crop_rect_from_drag(size, canvas, pos, pos).is_some() {
+                            *drag = Some(CropDrag {
+                                canvas,
+                                pixels_per_point,
+                                start: pos,
+                                before: *rect,
+                            });
+                        }
+                    }
+                }
+            }
+            egui::Event::PointerMoved(pos) => {
+                if let Some(active) = *drag {
+                    let updated = surface.and_then(|(canvas, pixels_per_point)| {
+                        (active.canvas == canvas && active.pixels_per_point == pixels_per_point)
+                            .then(|| crop_rect_from_drag(size, canvas, active.start, pos))
+                            .flatten()
+                    });
+                    if let Some(next) = updated {
+                        *rect = next;
+                    } else {
+                        cancel(drag, drained, rect);
+                    }
+                }
+            }
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                ..
+            } => {
+                if let Some(active) = *drag {
+                    let updated = surface.and_then(|(canvas, pixels_per_point)| {
+                        (active.canvas == canvas && active.pixels_per_point == pixels_per_point)
+                            .then(|| crop_rect_from_drag(size, canvas, active.start, pos))
+                            .flatten()
+                    });
+                    if let Some(next) = updated {
+                        *rect = next;
+                    } else {
+                        cancel(drag, drained, rect);
+                    }
+                }
+                *drag = None;
+                *drained = false;
+            }
+            egui::Event::PointerGone
+            | egui::Event::WindowFocused(false)
+            | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
+                cancel(drag, drained, rect);
+            }
+            _ => {}
+        }
+    }
+    if !primary_down && (drag.is_some() || *drained) {
+        cancel(drag, drained, rect);
+        *drained = false;
+    }
+}
+
+fn refresh_edit_preview(
+    egui_ctx: &egui::Context,
+    ticket: u64,
+    draft: &crop::CropDraft,
+    rect: crop::CropRect,
+    preview_tex: &mut TextureHandle,
+    preview_rect: &mut crop::CropRect,
+) {
+    if *preview_rect != rect {
+        if let Ok(preview_rgba) = draft.preview(rect) {
+            *preview_tex = egui_ctx.load_texture(
+                format!("shot-crop-preview-{ticket}"),
+                rgba_to_color_image(&preview_rgba),
+                TextureOptions::LINEAR,
+            );
+            *preview_rect = rect;
+        }
+    }
+}
 
 const MAX_SHOT_DIM: u32 = 8192;
 const MAX_SHOT_ALLOC: u64 = 64 << 20;
@@ -250,6 +528,7 @@ pub struct Screenshots {
     viewer_pending: Option<ShotDecodeLease>,
     viewer_decoded: Option<ShotDecodeLease>,
     crop_ticket: u64,
+    crop_ui: Option<CropUi>,
     viewer_tex: Option<(PathBuf, TextureHandle)>,
     viewer_err: Option<String>,
     confirm_delete: Option<ShotDeleteReview>,
@@ -280,6 +559,7 @@ impl Screenshots {
             viewer_pending: None,
             viewer_decoded: None,
             crop_ticket: 0,
+            crop_ui: None,
             viewer_tex: None,
             viewer_err: None,
             confirm_delete: None,
@@ -474,19 +754,96 @@ impl Screenshots {
         image
     }
 
+    fn start_crop_ui_from_draft(
+        &mut self,
+        egui_ctx: &egui::Context,
+        draft: crop::CropDraft,
+        initial_rect: Option<crop::CropRect>,
+    ) -> Result<(), crop::CropError> {
+        let dims = draft.dimensions();
+        let full = full_crop_rect(dims);
+        let rect = initial_rect
+            .filter(|r| crop_rect_valid_for(dims, *r))
+            .unwrap_or(full);
+        let source_rgba = draft.preview(full)?;
+        let source_tex = egui_ctx.load_texture(
+            format!("shot-crop-src-{}", self.crop_ticket),
+            rgba_to_color_image(&source_rgba),
+            TextureOptions::LINEAR,
+        );
+        let preview_tex = if rect == full {
+            source_tex.clone()
+        } else {
+            let preview_rgba = draft.preview(rect)?;
+            egui_ctx.load_texture(
+                format!("shot-crop-preview-{}", self.crop_ticket),
+                rgba_to_color_image(&preview_rgba),
+                TextureOptions::LINEAR,
+            )
+        };
+        self.crop_ui = Some(CropUi::Editing {
+            draft,
+            source_tex,
+            preview_tex,
+            preview_rect: rect,
+            rect,
+            drag: None,
+            drag_drained: false,
+        });
+        Ok(())
+    }
+
+    fn enter_crop_mode(
+        &mut self,
+        egui_ctx: &egui::Context,
+        ctx: &mut Ctx,
+        initial_rect: Option<crop::CropRect>,
+    ) -> bool {
+        match self.begin_crop_copy(ctx) {
+            Ok(draft) => match self.start_crop_ui_from_draft(egui_ctx, draft, initial_rect) {
+                Ok(()) => {
+                    egui_ctx.request_repaint();
+                    true
+                }
+                Err(err) => {
+                    self.cancel_crop_copy();
+                    ctx.toast(crop_error_message(err));
+                    false
+                }
+            },
+            Err(err) => {
+                self.cancel_crop_copy();
+                if err == crop::CropError::Stale {
+                    self.refresh_after_delete_mismatch();
+                }
+                ctx.toast(crop_error_message(err));
+                false
+            }
+        }
+    }
+
     pub(crate) fn decode_file(file: std::fs::File, max_thumb: Option<(u32, u32)>) -> Result<egui::ColorImage, String> {
+        use image::ImageDecoder as _;
         let before = file.metadata().ok().and_then(|meta| shot_stamp(&meta))
             .ok_or("screenshot file identity unavailable")?;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_SHOT_DIM);
         limits.max_image_height = Some(MAX_SHOT_DIM);
         limits.max_alloc = Some(MAX_SHOT_ALLOC);
-        let reader = image::ImageReader::new(std::io::BufReader::new(&file))
+        let mut reader = image::ImageReader::new(std::io::BufReader::new(&file))
             .with_guessed_format()
             .map_err(|e| e.to_string())?;
-        let mut reader = reader;
-        reader.limits(limits);
-        let mut img = reader.decode().map_err(|e| e.to_string())?;
+        reader.limits(limits.clone());
+        let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+        // Mirror ImageReader::decode's output buffer reservation because
+        // ImageReader::into_decoder only enforces dimension/support limits.
+        limits.reserve(decoder.total_bytes()).map_err(|e| e.to_string())?;
+        decoder.set_limits(limits).map_err(|e| e.to_string())?;
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+        img.apply_orientation(orientation);
         if let Some((w, h)) = max_thumb {
             if img.width() > w || img.height() > h {
                 img = img.thumbnail(w, h);
@@ -1010,6 +1367,7 @@ impl Extension for Screenshots {
             && let Some(shot) = request_delete
         {
             if let Some(review) = self.begin_delete(&shot, frame_nr) {
+                self.cancel_crop_copy();
                 self.confirm_delete = Some(review);
             } else {
                 reload_now = true;
@@ -1087,10 +1445,37 @@ impl Extension for Screenshots {
 
         // Lightbox preview modal
         if let Some(view_path) = self.viewer.clone() {
-            let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let crop_still_current = match self.crop_ui.as_ref() {
+                Some(CropUi::Editing { draft, .. }) => draft.is_current(self, ctx),
+                Some(CropUi::Reviewing { review, .. }) => review.is_current(self, ctx),
+                None => true,
+            };
+            if !crop_still_current {
+                self.cancel_crop_copy();
+                ctx.toast(crop_error_message(crop::CropError::Stale));
+            }
+            enum CropAction {
+                None,
+                Start,
+                CancelCrop,
+                Preview,
+                Adjust(crop::CropRect),
+                ConfirmSave,
+            }
+            let input_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+            let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let mut close = escape && self.crop_ui.is_none();
+            let mut crop_action = if escape && self.crop_ui.is_some() {
+                CropAction::CancelCrop
+            } else {
+                CropAction::None
+            };
             let mut lightbox_delete: Option<ShotEntry> = None;
             let displayed = self.shots.iter().find(|shot| shot.path == view_path).cloned();
             let allow_delete = self.owned_delete_scope().is_some() && self.confirm_delete.is_none();
+            let allow_crop = self.crop_ui.is_none() && self.can_begin_crop_copy(ctx);
+            let crop_ticket = self.crop_ticket;
+            let mut crop_state = self.crop_ui.take();
             let width = (viewport.width() - 48.0).clamp(1.0, 820.0);
             let height = (viewport.height() - 160.0).clamp(1.0, 480.0);
             ui::widgets::modal(ui.ctx(), egui::Id::unique("screenshot-viewer-modal")).show(ui.ctx(), |ui| {
@@ -1098,8 +1483,15 @@ impl Extension for Screenshots {
                 let name = view_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 ui.add(egui::Label::new(w::text_semibold(&name, 14.5, t.text)).truncate());
                 ui.horizontal_wrapped(|ui| {
-                        if w::button(ui, &t, Some(icons::X), t!("Close"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                            close = true;
+                    if w::button(ui, &t, Some(icons::X), t!("Close"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                        close = true;
+                    }
+                    if crop_state.is_none() {
+                        if allow_crop
+                            && w::button(ui, &t, Some(icons::SLIDERS), t!("Crop screenshot"), w::Kind::Secondary, w::Size::Sm).clicked()
+                            && input_pass
+                        {
+                            crop_action = CropAction::Start;
                         }
                         if allow_delete && w::button(ui, &t, Some(icons::TRASH), t!("Delete"), w::Kind::Danger, w::Size::Sm).clicked() {
                             lightbox_delete = displayed.clone();
@@ -1119,43 +1511,401 @@ impl Extension for Screenshots {
                                 ctx.toast(t!("The library changed. Review your selection and try again."));
                             }
                         }
+                    } else {
+                        w::pill(ui, t!("Crop screenshot"), t.accent, t.raised);
+                    }
                 });
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(w::text(view_path.display().to_string(), 11.5, t.text_dim)).truncate());
                 ui.add_space(6.0);
-                let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-                match &self.viewer_tex {
-                    Some((p, tex)) if *p == view_path => {
-                        let ts = tex.size_vec2();
-                        let scale = (rect.width() / ts.x.max(1.0)).min(rect.height() / ts.y.max(1.0)).min(1.0);
-                        let sz = ts * scale;
-                        let dst = Rect::from_center_size(rect.center(), sz);
-                        ui.painter().image(
-                            tex.id(),
-                            dst,
-                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+                match &mut crop_state {
+                    None => {
+                        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                        match &self.viewer_tex {
+                            Some((p, tex)) if *p == view_path => {
+                                let ts = tex.size_vec2();
+                                let scale = (rect.width() / ts.x.max(1.0)).min(rect.height() / ts.y.max(1.0)).min(1.0);
+                                let sz = ts * scale;
+                                let dst = Rect::from_center_size(rect.center(), sz);
+                                ui.painter().image(
+                                    tex.id(),
+                                    dst,
+                                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            _ => {
+                                if let Some(err) = &self.viewer_err {
+                                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, err, w::font(13.0), t.danger);
+                                } else {
+                                    ui.put(Rect::from_center_size(rect.center(), vec2(32.0, 32.0)), egui::Spinner::new().size(28.0).color(t.accent));
+                                }
+                            }
+                        }
                     }
-                    _ => {
-                        if let Some(err) = &self.viewer_err {
-                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, err, w::font(13.0), t.danger);
+                    Some(CropUi::Editing {
+                        draft,
+                        source_tex,
+                        preview_tex,
+                        preview_rect,
+                        rect,
+                        drag,
+                        drag_drained,
+                    }) => {
+                        let src_dims = draft.dimensions();
+                        ui.horizontal_wrapped(|ui| {
+                            w::pill(ui, &format!("{}×{} px", src_dims.0, src_dims.1), t.text_dim, t.raised);
+                            ui.label(w::text_semibold(
+                                format!("{}×{} px  ({}, {})", rect.width, rect.height, rect.x, rect.y),
+                                12.5,
+                                t.text,
+                            ));
+                        });
+                        ui.add_space(6.0);
+                        let paint_canvas = |ui: &mut Ui,
+                                            canvas_w: f32,
+                                            stage_h: f32,
+                                            rect: &mut crop::CropRect,
+                                            drag: &mut Option<CropDrag>,
+                                            drag_drained: &mut bool| {
+                            let (stage_rect, stage_resp) = ui.allocate_exact_size(vec2(canvas_w, stage_h), Sense::drag());
+                            ui.painter().rect_filled(stage_rect, CornerRadius::same(4), t.raised);
+                            if let Some(canvas) = fit_crop_canvas(stage_rect, src_dims) {
+                                if input_pass {
+                                    let ppp = ui.ctx().pixels_per_point();
+                                    let (events, primary_down, zoomed) = ui.input(|i| {
+                                        (i.events.clone(), i.pointer.primary_down(), i.zoom_delta() != 1.0)
+                                    });
+                                    apply_crop_drag(
+                                        src_dims,
+                                        rect,
+                                        drag,
+                                        drag_drained,
+                                        Some((canvas, ppp)),
+                                        &events,
+                                        primary_down,
+                                        zoomed,
+                                    );
+                                }
+                                ui.painter().image(
+                                    source_tex.id(),
+                                    canvas,
+                                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                                let inside = crop_screen_rect(src_dims, *rect, canvas);
+                                let shade = Color32::from_black_alpha(154);
+                                for outside in [
+                                    Rect::from_min_max(canvas.min, egui::pos2(canvas.right(), inside.top())),
+                                    Rect::from_min_max(egui::pos2(canvas.left(), inside.bottom()), canvas.max),
+                                    Rect::from_min_max(
+                                        egui::pos2(canvas.left(), inside.top()),
+                                        egui::pos2(inside.left(), inside.bottom()),
+                                    ),
+                                    Rect::from_min_max(
+                                        egui::pos2(inside.right(), inside.top()),
+                                        egui::pos2(canvas.right(), inside.bottom()),
+                                    ),
+                                ] {
+                                    if outside.is_positive() {
+                                        ui.painter().rect_filled(outside, CornerRadius::ZERO, shade);
+                                    }
+                                }
+                                ui.painter().rect_stroke(
+                                    inside,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(2.0, t.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let _ = stage_resp.on_hover_cursor(egui::CursorIcon::Crosshair);
+                        };
+                        let paint_preview = |ui: &mut Ui,
+                                             preview_w: f32,
+                                             preview_h: f32,
+                                             rect: crop::CropRect,
+                                             preview_tex: &TextureHandle| {
+                            ui.label(w::text_semibold(t!("Preview"), 12.0, t.text_dim));
+                            let (prev_box, _) = ui.allocate_exact_size(vec2(preview_w, preview_h), Sense::hover());
+                            ui.painter().rect_filled(prev_box, CornerRadius::same(4), t.raised);
+                            if let Some(dst) = fit_crop_canvas(prev_box, (rect.width, rect.height)) {
+                                ui.painter().image(
+                                    preview_tex.id(),
+                                    dst,
+                                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                        };
+                        if width >= 520.0 {
+                            let stage_h = (height - 124.0).clamp(110.0, 320.0);
+                            let canvas_w = ((width - 12.0) * 0.68).max(1.0);
+                            let preview_w = (width - 12.0 - canvas_w).max(1.0);
+                            ui.horizontal(|ui| {
+                                paint_canvas(ui, canvas_w, stage_h, rect, drag, drag_drained);
+                                if drag.is_none() {
+                                    refresh_edit_preview(
+                                        ui.ctx(),
+                                        crop_ticket,
+                                        draft,
+                                        *rect,
+                                        preview_tex,
+                                        preview_rect,
+                                    );
+                                }
+                                ui.add_space(12.0);
+                                ui.vertical(|ui| {
+                                    paint_preview(ui, preview_w, (stage_h - 22.0).max(60.0), *rect, preview_tex);
+                                });
+                            });
                         } else {
-                            ui.put(Rect::from_center_size(rect.center(), vec2(32.0, 32.0)), egui::Spinner::new().size(28.0).color(t.accent));
+                            let stage_h = (height - 180.0).clamp(90.0, 220.0);
+                            paint_canvas(ui, width, stage_h, rect, drag, drag_drained);
+                            if drag.is_none() {
+                                refresh_edit_preview(
+                                    ui.ctx(),
+                                    crop_ticket,
+                                    draft,
+                                    *rect,
+                                    preview_tex,
+                                    preview_rect,
+                                );
+                            }
+                            ui.add_space(6.0);
+                            paint_preview(ui, width, 84.0, *rect, preview_tex);
+                        }
+                        ui.add_space(8.0);
+                        let coarse = ui.input(|i| i.modifiers.shift);
+                        let mut nudged = false;
+                        ui.horizontal_wrapped(|ui| {
+                            for (edge, label, axis) in [
+                                (CropEdge::Left, t!("Left"), src_dims.0),
+                                (CropEdge::Top, t!("Top"), src_dims.1),
+                                (CropEdge::Right, t!("Right"), src_dims.0),
+                                (CropEdge::Bottom, t!("Bottom"), src_dims.1),
+                            ] {
+                                let step = if coarse { (axis / 20).max(1) as i32 } else { 1 };
+                                ui.push_id(("shot-crop-edge", crop_ticket, edge as u8), |ui| {
+                                    ui.label(w::text(label, 12.0, t.text_dim));
+                                    if w::button(ui, &t, None, "\u{2212}", w::Kind::Secondary, w::Size::Sm).clicked()
+                                        && input_pass
+                                    {
+                                        *rect = nudge_crop_rect(src_dims, *rect, edge, -step);
+                                        *drag = None;
+                                        *drag_drained = false;
+                                        nudged = true;
+                                    }
+                                    if w::button(ui, &t, None, "+", w::Kind::Secondary, w::Size::Sm).clicked()
+                                        && input_pass
+                                    {
+                                        *rect = nudge_crop_rect(src_dims, *rect, edge, step);
+                                        *drag = None;
+                                        *drag_drained = false;
+                                        nudged = true;
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                        });
+                        if nudged {
+                            refresh_edit_preview(ui.ctx(), crop_ticket, draft, *rect, preview_tex, preview_rect);
+                            ui.ctx().request_repaint();
+                        }
+                        ui.add_space(8.0);
+                        ui.push_id(("shot-crop-edit-actions", crop_ticket), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if w::button(ui, &t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Sm).clicked()
+                                    && input_pass
+                                {
+                                    crop_action = CropAction::CancelCrop;
+                                }
+                                if w::button(ui, &t, Some(icons::RESTORE), t!("Reset"), w::Kind::Secondary, w::Size::Sm).clicked()
+                                    && input_pass
+                                {
+                                    *rect = full_crop_rect(src_dims);
+                                    *drag = None;
+                                    *drag_drained = false;
+                                    refresh_edit_preview(
+                                        ui.ctx(),
+                                        crop_ticket,
+                                        draft,
+                                        *rect,
+                                        preview_tex,
+                                        preview_rect,
+                                    );
+                                    ui.ctx().request_repaint();
+                                }
+                                if w::button(ui, &t, Some(icons::EYE), t!("Preview"), w::Kind::Primary, w::Size::Sm).clicked()
+                                    && input_pass
+                                    && drag.is_none()
+                                    && !*drag_drained
+                                {
+                                    crop_action = CropAction::Preview;
+                                }
+                            });
+                        });
+                    }
+                    Some(CropUi::Reviewing {
+                        review,
+                        preview_tex,
+                        shown_frame,
+                    }) => {
+                        let review_dims = review.dimensions();
+                        let review_rect = review.rect();
+                        let reviewed_frame = review.reviewed_frame();
+                        let first_shown = shown_frame.is_none();
+                        let confirm_ready = input_pass
+                            && frame_nr > reviewed_frame
+                            && shown_frame.is_some_and(|seen| frame_nr > seen);
+                        ui.horizontal_wrapped(|ui| {
+                            w::pill(ui, &format!("{}×{} px", review_dims.0, review_dims.1), t.accent, t.raised);
+                            ui.label(w::text(format!("({}, {})", review_rect.x, review_rect.y), 12.0, t.text_dim));
+                        });
+                        ui.add_space(6.0);
+                        let review_h = (height - 88.0).clamp(110.0, 360.0);
+                        let (stage, _) = ui.allocate_exact_size(vec2(width, review_h), Sense::hover());
+                        ui.painter().rect_filled(stage, CornerRadius::same(4), t.raised);
+                        if let Some(dst) = fit_crop_canvas(stage, review_dims) {
+                            ui.painter().image(
+                                preview_tex.id(),
+                                dst,
+                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.push_id(("shot-crop-review-actions", crop_ticket, reviewed_frame), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let cancel_btn = w::button(ui, &t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
+                                if first_shown {
+                                    cancel_btn.request_focus();
+                                }
+                                if cancel_btn.clicked() && input_pass {
+                                    crop_action = CropAction::CancelCrop;
+                                }
+                                if w::button(ui, &t, Some(icons::SLIDERS), t!("Adjust"), w::Kind::Secondary, w::Size::Md).clicked()
+                                    && confirm_ready
+                                {
+                                    crop_action = CropAction::Adjust(review_rect);
+                                }
+                                let save_clicked = ui
+                                    .add_enabled_ui(confirm_ready, |ui| {
+                                        w::button(ui, &t, Some(icons::CHECK), t!("Save cropped copy"), w::Kind::Primary, w::Size::Md)
+                                            .clicked()
+                                    })
+                                    .inner;
+                                if save_clicked && confirm_ready {
+                                    crop_action = CropAction::ConfirmSave;
+                                }
+                            });
+                        });
+                        if first_shown && !ui.ctx().will_discard() {
+                            *shown_frame = Some(frame_nr);
+                            ui.ctx().request_repaint();
                         }
                     }
                 }
             });
-            if !close && self.confirm_delete.is_none() && let Some(shot) = lightbox_delete {
+            if close {
+                drop(crop_state);
+                self.close_viewer();
+            } else if self.confirm_delete.is_none() && let Some(shot) = lightbox_delete {
+                drop(crop_state);
+                self.cancel_crop_copy();
                 if let Some(review) = self.begin_delete(&shot, frame_nr) {
                     self.confirm_delete = Some(review);
                 } else {
                     self.refresh_after_delete_mismatch();
                     ctx.toast(t!("The library changed. Review your selection and try again."));
                 }
-            }
-            if close {
-                self.close_viewer();
+            } else {
+                match crop_action {
+                    CropAction::None => {
+                        self.crop_ui = crop_state;
+                    }
+                    CropAction::Start => {
+                        self.crop_ui = crop_state;
+                        if self.crop_ui.is_none() && self.confirm_delete.is_none() && input_pass {
+                            self.enter_crop_mode(ui.ctx(), ctx, None);
+                        }
+                    }
+                    CropAction::CancelCrop => {
+                        if let Some(CropUi::Reviewing { review, .. }) = crop_state {
+                            let _ = self.confirm_crop_copy(ctx, review, false);
+                        } else {
+                            drop(crop_state);
+                            self.cancel_crop_copy();
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                    CropAction::Preview => {
+                        if let Some(CropUi::Editing { draft, rect, .. }) = crop_state {
+                            match self.review_crop_copy(ctx, draft, rect) {
+                                Ok(review) => {
+                                    let preview_rgba = review.preview();
+                                    let preview_tex = ui.ctx().load_texture(
+                                        format!("shot-crop-review-{}", self.crop_ticket),
+                                        rgba_to_color_image(&preview_rgba),
+                                        TextureOptions::LINEAR,
+                                    );
+                                    self.crop_ui = Some(CropUi::Reviewing {
+                                        review,
+                                        preview_tex,
+                                        shown_frame: None,
+                                    });
+                                    ui.ctx().request_repaint();
+                                }
+                                Err(err) => {
+                                    self.cancel_crop_copy();
+                                    if err == crop::CropError::Stale {
+                                        self.refresh_after_delete_mismatch();
+                                    }
+                                    ctx.toast(crop_error_message(err));
+                                }
+                            }
+                        } else {
+                            self.crop_ui = crop_state;
+                        }
+                    }
+                    CropAction::Adjust(rect) => {
+                        drop(crop_state);
+                        if self.confirm_delete.is_none() && input_pass {
+                            self.enter_crop_mode(ui.ctx(), ctx, Some(rect));
+                        } else {
+                            self.cancel_crop_copy();
+                        }
+                    }
+                    CropAction::ConfirmSave => {
+                        if let Some(CropUi::Reviewing { review, shown_frame, .. }) = crop_state {
+                            if input_pass
+                                && frame_nr > review.reviewed_frame()
+                                && shown_frame.is_some_and(|seen| frame_nr > seen)
+                            {
+                                match self.confirm_crop_copy(ctx, review, true) {
+                                    Ok(_copy) => {
+                                        self.refresh_after_delete_mismatch();
+                                        ctx.toast(t!("Cropped copy saved"));
+                                    }
+                                    Err(crop::CropError::PublicationUnconfirmed) => {
+                                        self.refresh_after_delete_mismatch();
+                                        ctx.toast(crop_error_message(crop::CropError::PublicationUnconfirmed));
+                                    }
+                                    Err(crop::CropError::Stale) => {
+                                        self.refresh_after_delete_mismatch();
+                                        ctx.toast(crop_error_message(crop::CropError::Stale));
+                                    }
+                                    Err(err) => {
+                                        ctx.toast(crop_error_message(err));
+                                    }
+                                }
+                            } else {
+                                let _ = self.confirm_crop_copy(ctx, review, false);
+                            }
+                        } else {
+                            self.crop_ui = crop_state;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1555,5 +2305,716 @@ mod screenshot_scope_tests {
     fn screenshots_manager_is_local_only_and_never_auto_uploads() {
         assert!(!client::ingame::AUTO_UPLOAD_SCREENSHOTS);
         assert!(!client::ingame::may_upload_screenshot(client::ingame::ScreenshotUploadPolicy::LocalOnly));
+    }
+
+    fn test_asymmetric_rgba(w: u32, h: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([(x * 21 + 10) as u8, (y * 29 + 15) as u8, (x * 7 + y * 13 + 40) as u8, 255])
+        })
+    }
+
+    fn encode_test_png(pixels: &image::RgbaImage, exif: Option<Vec<u8>>) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+        if let Some(chunk) = exif {
+            encoder.set_exif_metadata(chunk).unwrap();
+        }
+        encoder
+            .write_image(
+                pixels.as_raw(),
+                pixels.width(),
+                pixels.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        bytes
+    }
+
+    fn test_focused_input(size: egui::Vec2, ppp: f32, events: Vec<egui::Event>) -> egui::RawInput {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        raw.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                native_pixels_per_point: Some(ppp),
+                focused: Some(true),
+                minimized: Some(false),
+                ..Default::default()
+            },
+        );
+        raw
+    }
+
+    fn collect_painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(rows) => rows.iter().for_each(|row| walk(row, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn find_painted_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                egui::Shape::Vec(rows) => rows.iter().find_map(|row| walk(row, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| walk(&clipped.shape, needle))
+    }
+
+    fn setup_owned_viewer_fixture(
+        rt: &tokio::runtime::Runtime,
+        ctx: &egui::Context,
+        png_bytes: &[u8],
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        client::State,
+        local::LocalState,
+        Screenshots,
+        ShotDecodeLease,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        let root = tmp.path().canonicalize().unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let root = tmp.path().to_owned();
+        let owner = 76561197960265729u64;
+        let account = model::account_id(owner);
+        let dir = root
+            .join("userdata")
+            .join(account.to_string())
+            .join("760")
+            .join("remote")
+            .join("42")
+            .join("screenshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot_path = dir.join("20261231120000_1.png");
+        std::fs::write(&shot_path, png_bytes).unwrap();
+
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "tester".into();
+        state.steam_id = owner;
+        state.launch_epoch = 1;
+
+        let mut local = local::LocalState::default();
+        local.steam_root = root.clone();
+
+        let stamp = Screenshots::current_stamp(&root, &shot_path).unwrap();
+        let source = ShotSource { path: shot_path.clone(), stamp };
+        let decoded_img = Screenshots::decode_file(std::fs::File::open(&shot_path).unwrap(), None).unwrap();
+        let full_tex = ctx.load_texture("shot-full-test", decoded_img.clone(), TextureOptions::LINEAR);
+        let thumb_tex = ctx.load_texture("shot-thumb-test", decoded_img, TextureOptions::LINEAR);
+
+        let mut gallery = Screenshots::new(rt.handle().clone(), ctx.clone());
+        gallery.root = root.clone();
+        gallery.scope = Some(Scope::new(Some(owner), &root, false));
+        gallery.view_epoch = Some(state.launch_epoch);
+        gallery.shots = vec![ShotEntry {
+            app_id: 42,
+            name: "20261231120000_1.png".into(),
+            path: shot_path.clone(),
+            modified: 100,
+            stamp: Some(stamp),
+            kind: MediaKind::Screenshot,
+        }];
+        gallery.put_thumb(source.clone(), Some(thumb_tex));
+        gallery.viewer = Some(shot_path.clone());
+        gallery.viewer_tex = Some((shot_path.clone(), full_tex));
+        let lease = gallery.next_lease(source);
+        gallery.viewer_decoded = Some(lease.clone());
+
+        (tmp, shot_path, state, local, gallery, lease)
+    }
+
+    #[test]
+    fn w53_m29yu_desktop_crop_entry_hidden_and_rejected_for_shared_or_undecoded_viewer() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let png = encode_test_png(&test_asymmetric_rgba(12, 8), None);
+        let (_tmp, shot_path, state, local, mut gallery, lease) =
+            setup_owned_viewer_fixture(&rt, &ctx, &png);
+        let theme = ui::Theme::default();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let mut registry = extensions::Registry::default();
+        let screen = vec2(960.0, 720.0);
+
+        // 1. Owned decoded screenshot exposes Crop in the lightbox.
+        {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(gallery.can_begin_crop_copy(&ext_ctx));
+        }
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut out);
+        assert!(
+            collect_painted_texts(&out.shapes)
+                .iter()
+                .any(|text| text.contains(t!("Crop screenshot"))),
+            "owned decoded lightbox must expose Crop screenshot button"
+        );
+
+        // 2. Undecoded state (viewer_decoded == None) hides Crop and rejects begin_crop_copy.
+        gallery.viewer_decoded = None;
+        {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(!gallery.can_begin_crop_copy(&ext_ctx));
+            assert_eq!(gallery.begin_crop_copy(&ext_ctx).err(), Some(crop::CropError::Stale));
+        }
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut out);
+        let texts = collect_painted_texts(&out.shapes);
+        assert!(texts.iter().any(|text| text.contains(t!("Close"))));
+        assert!(
+            !texts.iter().any(|text| text.contains(t!("Crop screenshot"))),
+            "undecoded viewer must hide Crop screenshot button"
+        );
+
+        // 3. Shared read-only scope hides Crop and rejects begin_crop_copy even if decoded.
+        gallery.viewer_decoded = Some(lease.clone());
+        gallery.scope = Some(Scope::new(Some(state.steam_id), &local.steam_root, true));
+        {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(!gallery.can_begin_crop_copy(&ext_ctx));
+            assert_eq!(gallery.begin_crop_copy(&ext_ctx).err(), Some(crop::CropError::Stale));
+        }
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut out);
+        let texts = collect_painted_texts(&out.shapes);
+        assert!(texts.iter().any(|text| text.contains(t!("Close"))));
+        assert!(
+            !texts.iter().any(|text| text.contains(t!("Crop screenshot"))),
+            "shared read-only album must never expose Crop screenshot button"
+        );
+
+        // 4. Delete confirmation active or non-screenshot clip also rejects crop entry.
+        gallery.scope = Some(Scope::new(Some(state.steam_id), &local.steam_root, false));
+        gallery.viewer = Some(shot_path.clone());
+        gallery.viewer_decoded = Some(lease.clone());
+        gallery.shots[0].kind = MediaKind::Clip;
+        {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(!gallery.can_begin_crop_copy(&ext_ctx));
+            assert_eq!(gallery.begin_crop_copy(&ext_ctx).err(), Some(crop::CropError::Stale));
+        }
+        gallery.shots[0].kind = MediaKind::Screenshot;
+        gallery.confirm_delete = gallery.begin_delete(&gallery.shots[0], 1);
+        assert!(gallery.confirm_delete.is_some());
+        {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(!gallery.can_begin_crop_copy(&ext_ctx));
+            assert_eq!(gallery.begin_crop_copy(&ext_ctx).err(), Some(crop::CropError::Stale));
+        }
+    }
+
+    #[test]
+    fn w53_m29yu_desktop_crop_edit_review_confirm_requires_independent_frame_and_never_auto_uploads() {
+        // Geometry checks: drag mapping at fractional scale, edge fine-tuning, and full reset.
+        for scale in [1.0f32, 1.25, 1.42, 1.5] {
+            let stage = Rect::from_min_size(egui::pos2(24.0, 32.0), vec2(320.0, 200.0) * scale);
+            let canvas = fit_crop_canvas(stage, (1200, 600)).unwrap();
+            assert!(crop_rect_from_drag((1200, 600), canvas, stage.left_top(), canvas.center()).is_none());
+            let start = canvas.min + vec2(canvas.width() * 0.25, canvas.height() * 0.25);
+            let end = canvas.min + vec2(canvas.width() * 0.75, canvas.height() * 0.75);
+            let dragged = crop_rect_from_drag((1200, 600), canvas, start, end).unwrap();
+            assert_eq!(Some(dragged), crop_rect_from_drag((1200, 600), canvas, end, start));
+            assert!(dragged.x.abs_diff(300) <= 1 && dragged.y.abs_diff(150) <= 1);
+            assert!(dragged.width.abs_diff(600) <= 2 && dragged.height.abs_diff(300) <= 2);
+            let screen_box = crop_screen_rect((1200, 600), dragged, canvas);
+            assert!(canvas.contains_rect(screen_box));
+        }
+        let mut r = full_crop_rect((12, 8));
+        r = nudge_crop_rect((12, 8), r, CropEdge::Left, 100);
+        r = nudge_crop_rect((12, 8), r, CropEdge::Top, 100);
+        r = nudge_crop_rect((12, 8), r, CropEdge::Right, -100);
+        r = nudge_crop_rect((12, 8), r, CropEdge::Bottom, -100);
+        assert_eq!(r, crop::CropRect { x: 11, y: 7, width: 1, height: 1 });
+        r = full_crop_rect((12, 8));
+        assert_eq!(r, crop::CropRect { x: 0, y: 0, width: 12, height: 8 });
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let raw = test_asymmetric_rgba(12, 8);
+        let png = encode_test_png(&raw, None);
+        let (_tmp, shot_path, state, local, mut gallery, _lease) =
+            setup_owned_viewer_fixture(&rt, &ctx, &png);
+        let theme = ui::Theme::default();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let mut registry = extensions::Registry::default();
+        let screen = vec2(960.0, 720.0);
+
+        // Warm up frame so modal layout settles and cumulative_frame_nr >= 1.
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut out);
+
+        // Service-level same-frame confirm MUST be rejected with CropError::Stale.
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |_ui| {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            #[cfg(target_os = "linux")]
+            let draft = gallery.begin_crop_copy(&ext_ctx).unwrap();
+            #[cfg(not(target_os = "linux"))]
+            let draft = gallery.test_draft_for_current_viewer(&ext_ctx, raw.clone()).unwrap();
+            let selection = crop::CropRect { x: 2, y: 1, width: 6, height: 5 };
+            let review = gallery.review_crop_copy(&ext_ctx, draft, selection).unwrap();
+            assert_eq!(review.dimensions(), (6, 5));
+            assert_eq!(
+                gallery.confirm_crop_copy(&ext_ctx, review, true),
+                Err(crop::CropError::Stale),
+                "confirming on the exact same frame as review_crop_copy must fail"
+            );
+        });
+        textures.finish(&mut out);
+
+        // Enter Editing UI, verify real source dimensions + service preview texture upload.
+        {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            #[cfg(target_os = "linux")]
+            let draft = gallery.begin_crop_copy(&ext_ctx).unwrap();
+            #[cfg(not(target_os = "linux"))]
+            let draft = gallery.test_draft_for_current_viewer(&ext_ctx, raw.clone()).unwrap();
+            gallery.start_crop_ui_from_draft(&ctx, draft, None).unwrap();
+        }
+        let target_rect = crop::CropRect { x: 2, y: 1, width: 6, height: 5 };
+        if let Some(CropUi::Editing { draft, rect, preview_tex, preview_rect, .. }) = &mut gallery.crop_ui {
+            *rect = target_rect;
+            refresh_edit_preview(&ctx, gallery.crop_ticket, draft, *rect, preview_tex, preview_rect);
+            assert_eq!(*preview_rect, target_rect);
+        } else {
+            panic!("expected Editing state");
+        }
+        let edit_preview_id = match &gallery.crop_ui {
+            Some(CropUi::Editing { preview_tex, .. }) => preview_tex.id(),
+            _ => unreachable!(),
+        };
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.with_frame(&mut out, |frame, output| {
+            let texts = collect_painted_texts(&output.shapes);
+            assert!(texts.iter().any(|s| s.contains("12×8 px")), "source dims must be shown");
+            assert!(texts.iter().any(|s| s.contains("6×5 px")), "selection dims must be shown");
+            assert!(texts.iter().any(|s| s.contains(t!("Reset"))));
+            assert!(texts.iter().any(|s| s.contains(t!("Preview"))));
+            let uploaded = frame.image(edit_preview_id).expect("service preview texture must be resident");
+            assert_eq!(uploaded.size, [6, 5]);
+        });
+
+        // Settle Editing modal position before clicking the icon-prefixed Preview button.
+        let mut settled_edit_out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut settled_edit_out);
+        let preview_button_label = format!("{}  {}", icons::EYE, t!("Preview"));
+        let preview_pos = find_painted_text_center(&settled_edit_out.shapes, &preview_button_label)
+            .expect("Preview button must be painted");
+        let press = |pos| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let release = |pos| vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        for events in [press(preview_pos), release(preview_pos)] {
+            let mut out = ctx.run_ui(test_focused_input(screen, 1.0, events), |ui| {
+                let mut actions = Vec::new();
+                let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                gallery.page("screenshots", ui, &mut ext_ctx);
+            });
+            textures.finish(&mut out);
+        }
+        assert!(matches!(gallery.crop_ui, Some(CropUi::Reviewing { shown_frame: None, .. })));
+
+        // First frame displaying the frozen review marks shown_frame; second settles modal position.
+        let mut first_review_out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut first_review_out);
+        assert!(matches!(gallery.crop_ui, Some(CropUi::Reviewing { shown_frame: Some(_), .. })));
+        let mut settled_review_out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut settled_review_out);
+        let save_button_label = format!("{}  {}", icons::CHECK, t!("Save cropped copy"));
+        let save_pos = find_painted_text_center(&settled_review_out.shapes, &save_button_label)
+            .expect("Save cropped copy button must be painted in review state");
+
+        // Even a direct press+release on the first-shown frame (shown_frame reset to None) is blocked.
+        if let Some(CropUi::Reviewing { shown_frame, .. }) = &mut gallery.crop_ui {
+            *shown_frame = None;
+        }
+        let mut blocked_actions = Vec::new();
+        let mut blocked_out = ctx.run_ui(
+            test_focused_input(screen, 1.0, [press(save_pos), release(save_pos)].concat()),
+            |ui| {
+                let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut blocked_actions);
+                gallery.page("screenshots", ui, &mut ext_ctx);
+            },
+        );
+        textures.finish(&mut blocked_out);
+        assert!(
+            matches!(gallery.crop_ui, Some(CropUi::Reviewing { shown_frame: Some(_), .. })),
+            "Save button must stay disabled on the first frame the frozen review is shown"
+        );
+        assert!(blocked_actions.is_empty());
+
+        // Independent subsequent frame: clicking Save cropped copy executes confirm_crop_copy.
+        let ticket_before_save = gallery.crop_ticket;
+        let mut save_actions = Vec::new();
+        for events in [press(save_pos), release(save_pos)] {
+            let mut out = ctx.run_ui(test_focused_input(screen, 1.0, events), |ui| {
+                let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut save_actions);
+                gallery.page("screenshots", ui, &mut ext_ctx);
+            });
+            textures.finish(&mut out);
+        }
+        assert!(gallery.crop_ui.is_none());
+        assert_ne!(gallery.crop_ticket, ticket_before_save);
+        let toasts: Vec<String> = save_actions
+            .iter()
+            .filter_map(|a| match a {
+                extensions::Action::Toast(msg) => Some(msg.clone()),
+                _ => None,
+            })
+            .collect();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(toasts.iter().any(|msg| msg == t!("Cropped copy saved")), "toasts: {toasts:?}");
+            assert_eq!(std::fs::read(&shot_path).unwrap(), png, "original screenshot must remain untouched");
+            assert_eq!(gallery.shots.len(), 2, "gallery must refresh to include the saved copy");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &shot_path;
+            assert!(
+                toasts.iter().any(|msg| msg == t!("Crop copy is temporarily unavailable.")),
+                "independent frame confirm must pass fresh_affirmative (not Stale), got: {toasts:?}"
+            );
+        }
+
+        // Local crop save must never emit any network/upload command or enable auto-upload.
+        assert!(cmd_rx.try_recv().is_err(), "local crop save must never trigger upload commands");
+        assert!(!client::ingame::AUTO_UPLOAD_SCREENSHOTS);
+        assert!(!client::ingame::may_upload_screenshot(client::ingame::ScreenshotUploadPolicy::LocalOnly));
+    }
+
+    #[test]
+    fn w53_m29yu_desktop_crop_cancel_on_close_filter_account_and_layout_change() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let raw = test_asymmetric_rgba(10, 6);
+        let png = encode_test_png(&raw, None);
+        let (_tmp, shot_path, state, local, mut gallery, _lease) =
+            setup_owned_viewer_fixture(&rt, &ctx, &png);
+        let theme = ui::Theme::default();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let mut registry = extensions::Registry::default();
+        let screen = vec2(960.0, 720.0);
+
+        let start_live_editing = |gallery: &mut Screenshots,
+                                  state: &client::State,
+                                  registry: &mut extensions::Registry| {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(state, &local, &theme, 1.0, &client, registry, &mut actions);
+            #[cfg(target_os = "linux")]
+            let draft = gallery.begin_crop_copy(&ext_ctx).unwrap();
+            #[cfg(not(target_os = "linux"))]
+            let draft = gallery.test_draft_for_current_viewer(&ext_ctx, raw.clone()).unwrap();
+            gallery.start_crop_ui_from_draft(&ctx, draft, None).unwrap();
+        };
+
+        let make_live_review = |gallery: &mut Screenshots,
+                                state: &client::State,
+                                registry: &mut extensions::Registry| {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(state, &local, &theme, 1.0, &client, registry, &mut actions);
+            #[cfg(target_os = "linux")]
+            let draft = gallery.begin_crop_copy(&ext_ctx).unwrap();
+            #[cfg(not(target_os = "linux"))]
+            let draft = gallery.test_draft_for_current_viewer(&ext_ctx, raw.clone()).unwrap();
+            let review = gallery
+                .review_crop_copy(&ext_ctx, draft, crop::CropRect { x: 1, y: 1, width: 4, height: 4 })
+                .unwrap();
+            assert!(review.is_current(gallery, &ext_ctx));
+            review
+        };
+
+        let restore_viewer = |gallery: &mut Screenshots, state: &client::State| {
+            gallery.root = local.steam_root.clone();
+            gallery.scope = Some(Scope::new(Some(state.steam_id), &local.steam_root, false));
+            gallery.view_epoch = Some(state.launch_epoch);
+            gallery.layout_stamp = None;
+            gallery.confirm_delete = None;
+            gallery.viewer_pending = None;
+            gallery.viewer_err = None;
+            gallery.filter_app = None;
+            gallery.filter_kind = None;
+            let stamp = Screenshots::current_stamp(&local.steam_root, &shot_path).unwrap();
+            let source = ShotSource { path: shot_path.clone(), stamp };
+            gallery.shots = vec![ShotEntry {
+                app_id: 42,
+                name: "20261231120000_1.png".into(),
+                path: shot_path.clone(),
+                modified: 100,
+                stamp: Some(stamp),
+                kind: MediaKind::Screenshot,
+            }];
+            let img = Screenshots::decode_file(std::fs::File::open(&shot_path).unwrap(), None).unwrap();
+            let tex = ctx.load_texture("shot-full-restore", img, TextureOptions::LINEAR);
+            gallery.put_thumb(source.clone(), Some(tex.clone()));
+            gallery.viewer = Some(shot_path.clone());
+            gallery.viewer_tex = Some((shot_path.clone(), tex));
+            let fresh_lease = gallery.next_lease(source);
+            gallery.viewer_decoded = Some(fresh_lease);
+        };
+
+        // 1. Closing lightbox clears crop_ui, bumps crop_ticket, and revokes a live CropReview.
+        start_live_editing(&mut gallery, &state, &mut registry);
+        let ticket_before = gallery.crop_ticket;
+        gallery.close_viewer();
+        assert!(gallery.crop_ui.is_none());
+        assert!(gallery.viewer.is_none());
+        assert_ne!(gallery.crop_ticket, ticket_before);
+
+        restore_viewer(&mut gallery, &state);
+        let held_review = make_live_review(&mut gallery, &state, &mut registry);
+        gallery.close_viewer();
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |_ui| {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(!held_review.is_current(&gallery, &ext_ctx));
+            assert_eq!(gallery.confirm_crop_copy(&ext_ctx, held_review, true), Err(crop::CropError::Stale));
+        });
+        textures.finish(&mut out);
+
+        // 2. Switching filter_kind invalidates active crop_ui & live review on next frame.
+        restore_viewer(&mut gallery, &state);
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut out);
+        start_live_editing(&mut gallery, &state, &mut registry);
+        let ticket_before = gallery.crop_ticket;
+        gallery.filter_kind = Some(MediaKind::Screenshot);
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut out);
+        assert!(gallery.crop_ui.is_none());
+        assert_ne!(gallery.crop_ticket, ticket_before);
+
+        restore_viewer(&mut gallery, &state);
+        let held_review = make_live_review(&mut gallery, &state, &mut registry);
+        gallery.filter_app = Some(42);
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |_ui| {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(!held_review.is_current(&gallery, &ext_ctx));
+            assert_eq!(gallery.confirm_crop_copy(&ext_ctx, held_review, true), Err(crop::CropError::Stale));
+        });
+        textures.finish(&mut out);
+
+        // 3. Layout/scale change closes viewer, clears crop_ui, bumps crop_ticket, and revokes review.
+        restore_viewer(&mut gallery, &state);
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut out);
+        start_live_editing(&mut gallery, &state, &mut registry);
+        let ticket_before = gallery.crop_ticket;
+        let mut out = ctx.run_ui(test_focused_input(vec2(720.0, 540.0), 1.5, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut out);
+        assert!(gallery.crop_ui.is_none());
+        assert!(gallery.viewer.is_none());
+        assert_ne!(gallery.crop_ticket, ticket_before);
+
+        restore_viewer(&mut gallery, &state);
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+        });
+        textures.finish(&mut out);
+        let held_review = make_live_review(&mut gallery, &state, &mut registry);
+        let mut out = ctx.run_ui(test_focused_input(vec2(680.0, 500.0), 1.25, vec![]), |ui| {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.page("screenshots", ui, &mut ext_ctx);
+            assert!(!held_review.is_current(&gallery, &ext_ctx));
+            assert_eq!(gallery.confirm_crop_copy(&ext_ctx, held_review, true), Err(crop::CropError::Stale));
+        });
+        textures.finish(&mut out);
+
+        // 4. Account switch / LoggedOut event resets and invalidates active draft & live review.
+        restore_viewer(&mut gallery, &state);
+        start_live_editing(&mut gallery, &state, &mut registry);
+        let ticket_before = gallery.crop_ticket;
+        {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.on_event(&client::Event::LoggedOut { reason: String::new() }, &mut ext_ctx);
+        }
+        assert!(gallery.crop_ui.is_none());
+        assert!(gallery.viewer.is_none());
+        assert_ne!(gallery.crop_ticket, ticket_before);
+
+        restore_viewer(&mut gallery, &state);
+        let held_review = make_live_review(&mut gallery, &state, &mut registry);
+        {
+            let mut actions = Vec::new();
+            let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            gallery.on_event(&client::Event::LoggedOut { reason: String::new() }, &mut ext_ctx);
+        }
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |_ui| {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(!held_review.is_current(&gallery, &ext_ctx));
+            assert_eq!(gallery.confirm_crop_copy(&ext_ctx, held_review, true), Err(crop::CropError::Stale));
+        });
+        textures.finish(&mut out);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w53_m29yu_desktop_crop_linux_exif_roundtrip_preserves_original_and_refreshes_gallery() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        // Raw 6x4 image with EXIF Orientation 6 (Rotate90 CW) -> upright 4x6.
+        let mut raw = test_asymmetric_rgba(6, 4);
+        raw.put_pixel(0, 0, image::Rgba([240, 20, 30, 255])); // raw TL -> upright TR (3, 0)
+        raw.put_pixel(5, 0, image::Rgba([20, 230, 40, 255])); // raw TR -> upright BR (3, 5)
+        raw.put_pixel(0, 3, image::Rgba([30, 40, 245, 255])); // raw BL -> upright TL (0, 0)
+        raw.put_pixel(5, 3, image::Rgba([235, 210, 25, 255])); // raw BR -> upright BL (0, 5)
+        let mut exif6 = Vec::with_capacity(26);
+        exif6.extend_from_slice(&[0x49, 0x49, 0x2A, 0x00]);
+        exif6.extend_from_slice(&8u32.to_le_bytes());
+        exif6.extend_from_slice(&1u16.to_le_bytes());
+        exif6.extend_from_slice(&0x0112u16.to_le_bytes());
+        exif6.extend_from_slice(&3u16.to_le_bytes());
+        exif6.extend_from_slice(&1u32.to_le_bytes());
+        exif6.extend_from_slice(&6u16.to_le_bytes());
+        exif6.extend_from_slice(&0u16.to_le_bytes());
+        exif6.extend_from_slice(&0u32.to_le_bytes());
+        let png = encode_test_png(&raw, Some(exif6));
+
+        let (_tmp, shot_path, state, local, mut gallery, _lease) =
+            setup_owned_viewer_fixture(&rt, &ctx, &png);
+        let theme = ui::Theme::default();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let mut registry = extensions::Registry::default();
+        let screen = vec2(960.0, 720.0);
+
+        // Frame 1: begin_crop_copy reads EXIF-oriented (4, 6) raster, freezes review.
+        let mut review_slot = None;
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |_ui| {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            let draft = gallery.begin_crop_copy(&ext_ctx).unwrap();
+            assert_eq!(draft.dimensions(), (4, 6));
+            let rect = crop::CropRect { x: 0, y: 0, width: 4, height: 4 };
+            let review = gallery.review_crop_copy(&ext_ctx, draft, rect).unwrap();
+            assert_eq!(review.dimensions(), (4, 4));
+            review_slot = Some(review);
+        });
+        textures.finish(&mut out);
+
+        // Frame 2 (independent focused frame): confirm_crop_copy saves verified PNG copy.
+        let review = review_slot.take().unwrap();
+        let mut saved_copy = None;
+        let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |_ui| {
+            let mut actions = Vec::new();
+            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            saved_copy = Some(gallery.confirm_crop_copy(&ext_ctx, review, true).unwrap());
+        });
+        textures.finish(&mut out);
+        let copy = saved_copy.unwrap();
+        assert_eq!(copy.dimensions, (4, 4));
+        assert_ne!(copy.path, shot_path);
+        assert_eq!(copy.path.parent(), shot_path.parent());
+        assert_eq!(std::fs::read(&shot_path).unwrap(), png, "original file bytes must stay unchanged");
+
+        let decoded_copy = Screenshots::decode_file(std::fs::File::open(&copy.path).unwrap(), None).unwrap();
+        assert_eq!(decoded_copy.size, [4, 4]);
+        // Upright TL (0, 0) was raw BL (Blue); upright TR (3, 0) was raw TL (Red).
+        assert_eq!(decoded_copy.pixels[0], Color32::from_rgba_unmultiplied(30, 40, 245, 255));
+        assert_eq!(decoded_copy.pixels[3], Color32::from_rgba_unmultiplied(240, 20, 30, 255));
+
+        gallery.refresh_after_delete_mismatch();
+        assert_eq!(gallery.shots.len(), 2);
+        assert!(gallery.shots.iter().any(|s| s.path == shot_path));
+        assert!(gallery.shots.iter().any(|s| s.path == copy.path));
+        assert!(cmd_rx.try_recv().is_err());
     }
 }
