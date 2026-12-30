@@ -19264,7 +19264,8 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 #[path = "download_rate.rs"]
 mod download_rate;
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+// Shared download selection and fresh-input helpers are used by every skin/platform.
+// The module itself fences the native ARM queue/review implementation.
 pub(crate) mod download_queue;
 
 /// Keep the hero's admitted counters and phase when its rate window is unknown.

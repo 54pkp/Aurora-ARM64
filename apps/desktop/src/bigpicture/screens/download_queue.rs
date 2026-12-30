@@ -1,10 +1,24 @@
 //! Big Picture cancellation is a decision about one visible job. A queued
 //! removal must never turn into consent to delete an active download.
+// The logical selection/input contract serves both native and ordinary
+// downloads. Only the ARM client exposes its held queue/confirmation actor.
+// Keep the existing native items in this same module (no twin implementation
+// or path changes), with one explicit gate for each group of native items.
+use super::{AppId, BigPicture, Frame, Id, Ui};
+use model::SteamId;
+
+macro_rules! native_download_items {
+    ($($item:item)*) => {
+        $(#[cfg(all(target_os = "linux", target_arch = "aarch64"))] $item)*
+    };
+}
+
+native_download_items! {
 use super::super::steam_skin::SpPalette;
-use super::{AppId, BigPicture, Command, Frame, Id, Kind, Page, Tab, Ui, button, heading, icons, paint, pos2, t, w};
+use super::{Command, Kind, Page, Tab, button, heading, icons, paint, pos2, t, w};
 use crate::builtin::downloads::held_ui;
 use crate::odin_resume::{Input, InputStamp};
-use model::{DownloadStatus, SteamId};
+use model::DownloadStatus;
 use crate::bigpicture::settings::StorageIssue;
 use crate::builtin::downloads::{NativeTransferOutcome, NativeTransferResult};
 
@@ -323,11 +337,6 @@ fn cancel_decision(first: bool, moved: bool, dismiss: bool, stop: bool, focused:
 
 fn input(ui: &Ui) -> Option<Input> {
     ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL))
-}
-
-fn available(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
-    ui.is_enabled() && !f.app.demo && !f.app.exiting && !bp.launch_dialog
-        && bp.menu.is_none() && bp.quick_access.is_none() && super::super::handoff::focused(ui.ctx())
 }
 
 pub(super) fn review(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, queued: bool) {
@@ -1002,6 +1011,17 @@ fn published_cancel_neighbors(
         .collect::<Vec<_>>().into())
 }
 
+} // native queue review and storage/worker projections
+
+fn available(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+    ui.is_enabled() && !f.app.demo && !f.app.exiting && !bp.launch_dialog
+        && bp.menu.is_none() && bp.quick_access.is_none() && super::super::handoff::focused(ui.ctx())
+}
+
+fn pending_row_key(owner:SteamId,id:AppId)->Id{
+    Id::unique(("bp-re5-dl-queue",owner,id))
+}
+
 // A logical selection can follow one published app between roles, never the
 // old row number. A navigation handoff is not authority to act on either job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1046,8 +1066,11 @@ pub(super) fn settle_transfer_selection(
     });
     // A reviewed cancel has a stricter, receipt-based successor policy.
     // Let that ticket settle first; browsing must never consume its opener.
-    let cancel_key = cancel_focus_key(ui);
-    let cancel_pending = ui.data(|d| d.get_temp::<CancelFocus>(cancel_key).is_some());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let cancel_pending = ui.data(|d| d.get_temp::<CancelFocus>(cancel_focus_key(ui)).is_some());
+    // The ordinary desktop has no native CancelFocus receipt or modal.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let cancel_pending = false;
     if !active || cancel_pending || !available(bp, ui, f) || f.app.state.steam_id == 0 || f.app.state.launch_epoch == 0 {
         return false;
     }
@@ -1130,6 +1153,7 @@ pub(super) fn transfer_activation(stable: bool, controller: bool, fresh: bool,
     proven_pointer || (stable && controller && fresh && !pointer_busy && activated)
 }
 
+native_download_items! {
 #[derive(Clone)]
 struct CancelFocus {
     owner:SteamId,login:u64,original:AppId,expected:Target,neighbors:std::sync::Arc<[AppId]>,
@@ -1140,9 +1164,6 @@ enum CancelFocusResult { Wait, Retire, Focus(AppId) }
 
 fn cancel_focus_key(ui:&Ui)->Id{
     Id::unique(("bp-download-cancel-focus",ui.ctx().viewport_id()))
-}
-fn pending_row_key(owner:SteamId,id:AppId)->Id{
-    Id::unique(("bp-re5-dl-queue",owner,id))
 }
 fn cancel_focus_result(
     ticket: &CancelFocus,
@@ -1805,6 +1826,8 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, d: &Downlo
     }
 }
 
+} // native cancellation and result receipt paths
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1943,6 +1966,7 @@ mod tests {
         assert_eq!(update_section_target(480.0, 300.0, 510.0, 120.0, 1.0), 480.0);
     }
 
+    native_download_items! {
     use model::DownloadPhase as Phase;
 
     fn active_review_fixture() -> Review {
@@ -3142,4 +3166,5 @@ mod tests {
             }
         }
     }
+    } // native-only test fixtures
 }
