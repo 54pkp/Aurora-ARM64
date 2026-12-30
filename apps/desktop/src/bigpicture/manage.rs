@@ -2199,10 +2199,14 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         }
         y += row_step;
         if bp.workshop.has(id) || owned.as_ref().is_some_and(|a| a.categories.contains(&30)) {
-            if compact_row(bp, ui, f, Id::unique(("ws-history", owner, id)),
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                icons::CUBE, t!("Workshop activity"), t!("Read only")).activated {
-                bp.open(Page::Workshop(owner, id, None), f.now);
+            let source = super::screens::workshop::management_row_id(owner, id);
+            let row = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            let full = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+            if compact_row(bp, ui, f, source, row,
+                icons::CUBE, t!("View subscribed items"), t!("Workshop")).activated
+                && full.contains_rect(row)
+            {
+                super::screens::workshop::open_subscribed(bp, ui, f, id, source);
             }
             y += row_step;
         }
