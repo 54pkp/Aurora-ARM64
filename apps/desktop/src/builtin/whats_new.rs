@@ -85,6 +85,17 @@ pub(crate) fn merge_localized_events(
     per_app: usize,
     max_age_secs: u64,
 ) -> Vec<(AppId, usize, GameEvent)> {
+    merge_selected_events(batches, active_locale, now_unix, per_app, max_age_secs, false)
+}
+
+pub(crate) fn merge_selected_events(
+    batches: &[(AppId, &str, Arc<Vec<GameEvent>>)],
+    active_locale: &str,
+    now_unix: u64,
+    per_app: usize,
+    max_age_secs: u64,
+    updates_only: bool,
+) -> Vec<(AppId, usize, GameEvent)> {
     let active_locale = active_locale.trim();
     if per_app == 0 || active_locale.is_empty() {
         return Vec::new();
@@ -109,7 +120,7 @@ pub(crate) fn merge_localized_events(
     for (app_id, (app_priority, list, conflicted)) in current {
         if conflicted { continue; }
         for (index, event) in list.iter().enumerate() {
-            if event.time == 0
+            if (updates_only && !event.kind.is_update()) || event.time == 0
                 || (max_age_secs > 0 && now_unix.saturating_sub(event.time) >= max_age_secs)
             {
                 continue;
@@ -170,6 +181,25 @@ mod tests {
     fn candidate_apps_prioritizes_recent_dedupes_and_falls_back_to_installed() {
         let ids = candidate_apps([0, 10, 20, 10], [20, 30, 0, 40, 50], 4);
         assert_eq!(ids, vec![10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn w53_home_update_budget_keeps_fourth_origin_and_age_boundary() {
+        let now = 1_700_000_000;
+        let mut rows = Vec::new();
+        for (i, kind) in [EventKind::News, EventKind::InGameEvent, EventKind::News,
+            EventKind::MajorUpdate, EventKind::SmallUpdate].into_iter().enumerate() {
+            let mut event = make_event(&format!("gid-{i}"), "synthetic", now - i as u64);
+            event.kind = kind;
+            rows.push(event);
+        }
+        rows[4].time = now - DEFAULT_MAX_AGE_SECS;
+        let feeds = [(42, "english", Arc::new(rows))];
+        let all = merge_localized_events(&feeds, "english", now, DEFAULT_PER_APP, DEFAULT_MAX_AGE_SECS);
+        assert_eq!(all.iter().map(|p| p.1).collect::<Vec<_>>(), [0, 1, 2]);
+        let only = merge_selected_events(&feeds, "english", now, DEFAULT_PER_APP, DEFAULT_MAX_AGE_SECS, true);
+        assert_eq!(only.iter().map(|(app, index, event)| (*app, *index, event.gid.as_str())).collect::<Vec<_>>(),
+            [(42, 3, "gid-3")]);
     }
 
     #[test]

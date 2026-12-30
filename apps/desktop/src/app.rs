@@ -3287,6 +3287,10 @@ impl Toast {
         matches!(self.kind, ToastKind::DownloadComplete)
     }
 
+    pub(crate) fn is_friend_presence(&self) -> bool {
+        matches!(self.kind, ToastKind::FriendPresence(_))
+    }
+
     pub(crate) fn replay_feedback_key(&self) -> Option<ReplayFeedbackKey> {
         match self.kind {
             ToastKind::ReplayFeedback(key) => Some(key),
@@ -3459,10 +3463,16 @@ fn unseen_notification_previews<'a>(
     active: &[Toast],
     now: f64,
 ) -> impl Iterator<Item = &'a model::Notification> + use<'a> {
+    // Budget live Steam previews, not this packet, and never spend the
+    // same budget on local download, screenshot, or friend notifications.
+    // Account/transport retire and ordinary toast deadlines free capacity.
+    const PREVIEW_LIMIT: usize = 32;
     let mut seen = std::collections::HashSet::new();
+    let mut live = 0;
     for toast in active {
-        if let ToastKind::Steam(_, id) = toast.kind && id != 0 && toast.until > now {
-            seen.insert(id);
+        if let ToastKind::Steam(_, id) = toast.kind && toast.until.is_finite() && toast.until > now {
+            live += 1;
+            if id != 0 { seen.insert(id); }
         }
     }
     list.iter().filter(move |n| {
@@ -3470,7 +3480,7 @@ fn unseen_notification_previews<'a>(
             && !state.has_notification(n.id)
             && policy.allows(ToastKind::Steam(n.kind, n.id))
             && (n.id == 0 || seen.insert(n.id))
-    }).take(3)
+    }).take(PREVIEW_LIMIT.saturating_sub(live))
 }
 
 /// Feed the existing guard only a percentage with a known discharge direction.
@@ -4796,6 +4806,51 @@ mod popup_policy_tests {
     }
 
     #[test]
+    fn m29e_mixed_overflow_keeps_source_slots_order_and_unchanged_deadlines() {
+        use client::{Event, Link};
+        use model::{Persona, PersonaState, Relationship};
+
+        let mut state = client::State::default();
+        let mut feed = super::FriendPresenceFeed::default();
+        let mut receive = |event: Event| {
+            state.apply(&event);
+            feed.observe(&state, &event, true)
+        };
+        for event in [
+            Event::LoggedIn { steam_id: 7, account: "synthetic".into() },
+            Event::LaunchEpoch { owner: 7, epoch: 1 },
+            Event::Link(Link::Online),
+            Event::Friends(vec![(9, Relationship::Friend)]),
+            Event::Personas(vec![Persona {
+                steam_id: 9, last_logoff: Some(50), ..Default::default()
+            }]),
+        ] { assert!(receive(event).is_empty()); }
+        let friend = receive(Event::Personas(vec![Persona {
+            steam_id: 9, state: PersonaState::Online, last_logoff: Some(50), ..Default::default()
+        }])).pop().unwrap();
+        let make = |kind, at, label: &str| {
+            Toast::preview(kind, at, false, || (label.to_owned(), String::new()))
+        };
+        let mut queue = vec![
+            make(ToastKind::DownloadComplete, 1.0, "download"),
+            make(ToastKind::Screenshot { saved: true }, 1.25, "capture"),
+            make(ToastKind::FriendPresence(friend), 1.5, "friend"),
+        ];
+        queue.extend((0..4).map(|id| make(ToastKind::Steam(5, id + 1), 2.0, "wire")));
+        let pick = |queue: &[Toast], now, slots| crate::shell::select_visible_toasts(queue, now, slots, true)
+            .iter().map(|toast| (toast.title.clone(), toast.until)).collect::<Vec<_>>();
+        let names = |names: &[(&str, f64)]| names.iter().map(|(name, until)| (name.to_string(), *until)).collect::<Vec<_>>();
+        assert_eq!(pick(&queue, 2.0, 4), names(&[("wire", 7.0), ("friend", 6.5), ("capture", 6.25), ("download", 6.0)]));
+        assert_eq!(pick(&queue, 2.0, 3), names(&[("friend", 6.5), ("capture", 6.25), ("download", 6.0)]));
+        assert_eq!(pick(&queue, 2.0, 1), names(&[("wire", 7.0)]));
+        assert_eq!(pick(&queue, 6.0, 3), names(&[("wire", 7.0), ("friend", 6.5), ("capture", 6.25)]));
+        assert_eq!(pick(&queue, 6.5, 3), names(&[("wire", 7.0), ("wire", 7.0), ("wire", 7.0)]));
+        assert!(pick(&queue, 7.0, 4).is_empty());
+        super::retire_login_notices(&mut queue, &mut Vec::new(), &Event::LoginCancelled);
+        assert!(pick(&queue, 2.0, 4).is_empty());
+    }
+
+    #[test]
     fn w47_mixed_toast_burst_preserves_source_order_and_original_deadlines() {
         let make = |kind, at, title: &str| {
             Toast::preview(kind, at, false, || (title.to_owned(), String::new()))
@@ -4975,6 +5030,24 @@ mod popup_policy_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn m29e_steam_preview_capacity_is_live_not_per_packet() {
+        let state = client::State::default();
+        let policy = PopupPolicy::new(false, true, true);
+        let rows: Vec<_> = (1..=36).map(|id| model::Notification {
+            id, kind: 5, ..Default::default()
+        }).collect();
+        let active = |id| Toast::preview(ToastKind::Steam(5, id), 1.0, false, Default::default);
+        let local = Toast::preview(ToastKind::DownloadComplete, 1.0, false, Default::default);
+        let mut queue: Vec<_> = (10..=36).map(active).collect();
+        queue.push(local);
+        let pick = |now| super::unseen_notification_previews(&rows, &state, policy, &queue, now)
+            .map(|n| n.id).collect::<Vec<_>>();
+        assert_eq!(pick(2.0), [1, 2, 3, 4, 5]);
+        assert_eq!(pick(6.0), (1..=32).collect::<Vec<_>>());
+        assert!(rows.iter().all(|row| !row.read));
     }
 
     #[test]

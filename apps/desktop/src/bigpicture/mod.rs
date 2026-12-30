@@ -335,7 +335,6 @@ pub(crate) enum Page {
     Support(SteamId, Option<AppId>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Broadcasts(SteamId, Option<u64>),
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CommunityNews(SteamId, screens::community_news::View),
     Embedded(String, Option<String>),
     /// A store trailer, playing over the page.
@@ -479,7 +478,6 @@ impl Page {
     }
 
     fn key(&self) -> String {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Self::CommunityNews(owner, view) = self {
             return format!("community-news/{owner}/{}", view.key());
         }
@@ -12913,18 +12911,28 @@ impl BigPicture {
         let reading = matches!(self.stack.last(), Some(Page::Review(..) | Page::News(..)));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let reading = if let Some(Page::CommunityNews(owner, view @ screens::community_news::View::Article { .. })) = self.stack.last_mut() {
-            // A belongs to this reader, never to the tab behind it.
-            if press && dir.is_none() && ctx.current_pass_index() == 0
+            let input_live = ctx.current_pass_index() == 0
                 && self.menu.is_none() && self.quick_access.is_none() && !self.launch_dialog
-                && !app.demo && !app.exiting && app.state.playing.is_none()
-                && identity::viewer(&app.state) == Some(*owner) && handoff::focused(&ctx)
-                && view.is_current_article(app.qam_identity_epochs().0, app.state.hub.news_scope(),
-                    i18n::language().steam_name())
+                && handoff::focused(&ctx);
+            if let Some(retry) = (input_live && !ctx.will_discard()).then(||
+                view.locale_retry_target(app, *owner, self.page_focus_epoch, ctx.viewport_id())).flatten()
             {
-                view.toggle();
+                // Only the exact Retry focus may receive A. The page still
+                // proves a current visible geometry and consumes one edge.
+                press &= dir.is_none() && self.focus.current == Some(retry);
+                false
+            } else {
+                // A belongs to this reader, never to the tab behind it.
+                if press && dir.is_none() && input_live && !app.demo && !app.exiting
+                    && app.state.playing.is_none() && identity::viewer(&app.state) == Some(*owner)
+                    && view.is_current_article(app.qam_identity_epochs().0, app.state.hub.news_scope(),
+                        i18n::language().steam_name())
+                {
+                    view.toggle();
+                }
+                press = false;
+                true
             }
-            press = false;
-            true
         } else {
             reading
         };
@@ -14801,8 +14809,12 @@ impl BigPicture {
             if matches!(self.page(), Page::Broadcasts(_, Some(_))) {
                 hints[0].1 = t!("Play / pause").into();
                 hints.push((Press::X, t!("Mute / unmute").into()));
-            } else if let Some(Page::CommunityNews(_, screens::community_news::View::Article { alternate, revealed, .. })) = self.stack.last() {
-                if alternate.is_some() && !self.news_body_unavailable {
+            } else if let Some(Page::CommunityNews(owner, view @ screens::community_news::View::Article { alternate, revealed, .. })) = self.stack.last() {
+                if view.locale_retry_target(&*f.app, *owner, self.page_focus_epoch, ui.ctx().viewport_id())
+                    .is_some_and(|retry| self.focus.current == Some(retry))
+                {
+                    hints[0].1 = t!("Retry").into();
+                } else if alternate.is_some() && !self.news_body_unavailable {
                     hints[0].1 = if *revealed { t!("Hide spoilers") } else { t!("Show spoilers") }.into();
                 } else {
                     hints.remove(0);
@@ -17571,6 +17583,67 @@ mod layout_tests {
         assert_eq!(bp.steam_hint_context,C::Keyboard,"synthetic footer activation does not masquerade as pad");
         assert!(bp.effective_pad_mode(ButtonHintMode::Controller));
         assert!(!bp.effective_pad_mode(ButtonHintMode::Keyboard));
+    }
+
+    #[test]
+    fn w53_m29g_footer_auto_uses_last_independent_input_but_queued_pad_wins() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        use steam_ui::glyphs::HintInputContext as Source;
+
+        let mut bp = BigPicture {
+            active: true,
+            deck_preview: true,
+            device: Device::Pad,
+            ..Default::default()
+        };
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        let finger = pos2(35.0, 48.0);
+        let mouse = pos2(80.0, 52.0);
+        let touch = |phase| Event::Touch {
+            device_id: TouchDeviceId(4),
+            id: TouchId(2),
+            phase,
+            pos: finger,
+            force: None,
+        };
+        let primary = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let ctx = egui::Context::default();
+        let observe = |bp: &mut BigPicture, events| {
+            ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |_| {
+                bp.observe_steam_hint_input(&ctx);
+            }).textures_delta.clear();
+        };
+
+        observe(&mut bp, vec![touch(TouchPhase::Start), Event::PointerMoved(finger), primary(finger, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Touch);
+        assert!(bp.effective_pad_mode(ButtonHintMode::Auto));
+        observe(&mut bp, vec![touch(TouchPhase::Move), primary(mouse, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Mouse);
+        assert!(!bp.effective_pad_mode(ButtonHintMode::Auto));
+        assert!(bp.effective_pad_mode(ButtonHintMode::Controller));
+
+        observe(&mut bp, vec![touch(TouchPhase::End), primary(finger, false), Event::PointerGone]);
+        assert_eq!(bp.steam_hint_context, Source::Mouse, "a touch release is not a new modality");
+        observe(&mut bp, vec![touch(TouchPhase::Start), Event::PointerMoved(finger), primary(finger, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Touch);
+        bp.queued.push(Press::A);
+        observe(&mut bp, vec![touch(TouchPhase::End), primary(finger, false), Event::PointerGone, primary(mouse, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Touch, "raw observation must defer to the queued pad");
+        assert_eq!(bp.drain_presses(Vec::new(), 1.0), [(Press::A, false)]);
+        assert_eq!(bp.steam_hint_context, Source::Pad);
+        assert!(bp.effective_pad_mode(ButtonHintMode::Auto));
+        assert!(!bp.effective_pad_mode(ButtonHintMode::Keyboard));
+
+        observe(&mut bp, vec![touch(TouchPhase::Start), Event::PointerMoved(finger), primary(finger, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Touch);
+        observe(&mut bp, vec![touch(TouchPhase::End), primary(mouse, true)]);
+        assert_eq!(bp.steam_hint_context, Source::Mouse);
+        assert!(!bp.effective_pad_mode(ButtonHintMode::Auto));
     }
 
     #[test]
@@ -22203,7 +22276,6 @@ mod qa_state {
             Page::Support(..) => "Support",
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Page::Broadcasts(..) => "Broadcasts",
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Page::CommunityNews(..) => "CommunityNews",
             Page::Embedded(..) => "Embedded",
             Page::Video(..) => "Video",

@@ -850,9 +850,10 @@ impl SteamHeaderGroup {
             | Page::ProfileGroups(_)
             | Page::ProfileEdit
             | Page::Support(..)
+            | Page::CommunityNews(..)
             | Page::Embedded(..) => Self::OpaqueBlack { left: Native },
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Page::Workshop(..) | Page::Broadcasts(..) | Page::CommunityNews(..) => {
+            Page::Workshop(..) | Page::Broadcasts(..) => {
                 Self::OpaqueBlack { left: Native }
             }
 
@@ -1396,8 +1397,11 @@ fn footer_fresh_click(ui:&Ui, response:&egui::Response, scope:&FooterScope, pres
     let released=ui.input(|i|i.pointer.primary_released());
     let retained=!ctx.will_discard();
     // Response queries may acquire the Context lock. Resolve them before data_mut.
-    let clicked=released && response.clicked();
-    let pressed_here=pressed && response.is_pointer_button_down_on() && !released;
+    // egui can nominate a nearby widget even from outside its clipped slot.
+    // Require both pointer edges to actually land in that slot, in layer coordinates.
+    let in_slot = response.interact_pointer_pos().is_some_and(|pos| response.interact_rect.contains(pos));
+    let clicked=released && in_slot && response.clicked();
+    let pressed_here=pressed && in_slot && response.is_pointer_button_down_on() && !released;
     ctx.data_mut(|d| {
         let previous=d.get_temp::<FooterPressStamp>(key);
         let current=previous.filter(|p|p.scope==*scope && p.press==press && p.rect==hit
@@ -3521,15 +3525,49 @@ fn live_library_drawer_keyboard_cap(bp: &BigPicture, ui: &Ui, f: &Frame<'_>,
     library_drawer_keyboard_cap(current.as_ref().map(|view| &view.pair))
 }
 
-fn properties_keyboard_menu_glyph(
+fn keyboard_menu_chord_label(
     pair: Option<&super::super::input::menu_chords::MenuChords>,
-) -> SteamGlyph {
+) -> Option<String> {
     use super::super::input::menu_chords::Which;
     pair.filter(|pair| pair.valid())
         .and_then(|pair| pair.get(Which::Guide))
         .filter(|chord| chord.fixed_conflict().is_none())
-        .and_then(|chord| SteamGlyph::key_chord(&chord.label()))
+        .map(|chord| chord.label())
+}
+
+fn properties_keyboard_menu_glyph(
+    pair: Option<&super::super::input::menu_chords::MenuChords>,
+) -> SteamGlyph {
+    keyboard_menu_chord_label(pair)
+        .as_deref().and_then(SteamGlyph::key_chord)
         .unwrap_or(SteamGlyph::KeyCap("Home"))
+}
+
+fn home_keyboard_menu_chord(
+    bp: &BigPicture, ui: &Ui, owner: Option<crate::app::ScreenshotUiScope>,
+) -> Option<String> {
+    // Reuse the route actually observed by input instead of advertising a
+    // saved chord while a different root, drawer or private editor owns it.
+    if !bp.active || !bp.is_steam_home_page() || !ui.is_enabled() || !ui.is_visible()
+        || bp.menu.as_ref().is_some_and(|menu| !menu.gap6_main_root())
+        || bp.quick_access.is_some() || bp.library_filter_drawer.is_some()
+        || bp.game_gear_menu.is_some() || bp.force_quit.is_some()
+        || bp.shortcut_picker.is_some() || bp.launch_dialog || bp.launch_modal_owns_input()
+        || bp.pin_modal_open() || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
+        || footer_cover_owns_input(bp, ui.ctx())
+        || super::super::settings::settings_dropdown_visible(bp)
+        || super::super::input::menu_chords::modal_fenced(ui.ctx())
+        || ui.ctx().egui_wants_keyboard_input()
+    {
+        return None;
+    }
+    let pair = super::super::input::menu_chords::current_root_pair(ui.ctx(), owner?)?;
+    keyboard_menu_chord_label(Some(&pair))
+}
+
+fn gap6_chord_span(chord: &str, separator: f32, text_width: impl Fn(&str) -> f32) -> f32 {
+    chord.split('+').map(|cap| (text_width(cap) + 18.0).max(42.0))
+        .reduce(|width, cap| width + separator + cap).unwrap_or(0.0)
 }
 
 fn live_properties_keyboard_menu_glyph(bp: &BigPicture, ui: &Ui, f: &Frame<'_>) -> SteamGlyph {
@@ -3542,8 +3580,11 @@ fn live_properties_keyboard_menu_glyph(bp: &BigPicture, ui: &Ui, f: &Frame<'_>) 
     properties_keyboard_menu_glyph(view.as_ref().map(|view| &view.pair))
 }
 
-fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect,
-    page: &Page, library_menu_cap: Option<&'static str>) -> bool {
+fn draw_gap6_keyboard_footer(
+    bp: &mut BigPicture, ui: &mut Ui, screen: Rect, page: &Page,
+    (s, now, keyboard): (f32, f64, bool),
+    library_menu_cap: Option<&'static str>, home_menu_chord: Option<&str>,
+) -> bool {
     use footer_flow::Key;
     // Overlay owners still receive A/B/Guide from their existing input paths;
     // they must never reveal the covered grid's options or sort action.
@@ -3556,15 +3597,14 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     let home = matches!(page, Page::Tab(Tab::Home));
     let library = matches!(page, Page::Tab(Tab::Library));
     if !(home || library || matches!(page, Page::Game(_))) { return false; }
-    let keyboard = bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints);
     let profile = if sort {
         // Only a genuine keyboard edge/explicit keyboard preference gets keycaps;
         // the controller legend and other modals/OSK stay on their normal paths.
         if !keyboard || library_menu_cap.is_none() { return false; }
-        super::library::w201_sort_chrome_unit(ui, screen, f.s)
-    } else { gap6_keyboard_unit(bp, ui, screen, f.s, keyboard) };
+        super::library::w201_sort_chrome_unit(ui, screen, s)
+    } else { gap6_keyboard_unit(bp, ui, screen, s, keyboard) };
     let Some(u) = profile else { return false; };
-    let bar_h = reserved_footer_height(bp, ui, screen, f.s);
+    let bar_h = reserved_footer_height(bp, ui, screen, s);
     let text_factor = if sort { 1.0 } else { launcher_footer_text_factor(bp, ui.ctx()) };
     let font = w::font(29.0 * u * text_factor);
     let library_footer = if library && !overlay {
@@ -3583,19 +3623,26 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     } else { true };
     let bar = launcher_footer_rect(screen, bar_h);
     let p = ui.painter().with_clip_rect(bar);
+    let home_chord = home.then_some(home_menu_chord).flatten();
     let command = |key| match key {
-            Key::Menu => (library_menu_cap.unwrap_or("Home"), t!("Menu"), Some(Press::Guide)),
+            Key::Menu => (home_chord.or(library_menu_cap).unwrap_or("Home"), t!("Menu"), Some(Press::Guide)),
             Key::Filter => ("F3", t!("Filters"), Some(Press::X)),
             Key::Sort => ("F4", t!("Sort by"), Some(Press::Y)),
             Key::Options => ("F9", t!("Options"), (!library).then_some(Press::Start)),
             Key::Select => ("Enter", t!("Select"), Some(Press::A)),
             Key::Back => ("Esc", t!("Back"), Some(Press::B)),
         };
+    let width = |v: &str| p.layout_no_wrap(v.to_owned(), font.clone(), Color32::WHITE).size().x / u;
+    let separator = width("+") + 8.0;
     let Some(slots) = footer_flow::fitted_slots(
         library_footer.is_some_and(|footer| footer.filter_sort), options, bar.width() / u, |key| {
         let (cap,label,_) = command(key);
-        let width = |v: &str| p.layout_no_wrap(v.to_owned(), font.clone(), Color32::WHITE).size().x / u;
-        (width(cap),width(label))
+        let cap_text = if key == Key::Menu && home_chord.is_some() {
+            gap6_chord_span(cap, separator, width) - 18.0 // fitted_slots adds the outer cap padding
+        } else {
+            width(cap)
+        };
+        (cap_text,width(label))
     }) else { return false; };
     let odin = Some(if home { PageChrome::Home } else if library { PageChrome::Library } else { PageChrome::Detail });
     publish_footer_footprint(bp, ui, bar, text_factor);
@@ -3608,12 +3655,12 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
         let material = (library_footer.is_some()
             && bp.steam_library_tab == super::library::LibraryTab::Installed)
             .then_some(super::library_backplate_paint::paint_live_library_footer_glass as fn(&Painter, Rect));
-        paint_footer_chrome_with_material(&p, bar, &[], GlyphFamily::Keyboard, f.s, overlay, home && !overlay,
+        paint_footer_chrome_with_material(&p, bar, &[], GlyphFamily::Keyboard, s, overlay, home && !overlay,
             if overlay { None } else { odin }, material);
     }
     let cy = bar.center().y;
     let x = |v| screen.left() + v * u;
-    let last = bp.flash.filter(|(_, at)| (0.0..0.3).contains(&(f.now - at))).map(|(press,_)| press);
+    let last = bp.flash.filter(|(_, at)| (0.0..0.3).contains(&(now - at))).map(|(press,_)| press);
     for (key,l,kw,tx,r) in slots {
         let detail_select_key = key == Key::Select && detail_select.is_some();
         if detail_select_key && detail_select == Some(false) { continue; }
@@ -3633,10 +3680,27 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
         let active = resp.as_ref().is_some_and(egui::Response::is_pointer_button_down_on)
             || (press.is_some() && last==press);
         let ink = Color32::from_rgb(35,38,46);
-        p.rect_filled(key_rect, primitives::corner_radius(5.0*u),
-            if active { Color32::from_rgb(180,210,237) } else { Color32::WHITE });
-        p.with_clip_rect(hit.intersect(key_rect)).text(key_rect.center(), Align2::CENTER_CENTER,
-            cap, font.clone(), ink);
+        let draw_cap = |rect: Rect, text: &str| {
+            p.rect_filled(rect, primitives::corner_radius(5.0*u),
+                if active { Color32::from_rgb(180,210,237) } else { Color32::WHITE });
+            p.with_clip_rect(hit.intersect(rect)).text(rect.center(), Align2::CENTER_CENTER,
+                text, font.clone(), ink);
+        };
+        if key == Key::Menu && home_chord.is_some() {
+            let mut left = key_rect.left();
+            for (i, cap) in cap.split('+').enumerate() {
+                if i > 0 {
+                    p.with_clip_rect(hit).text(pos2(left + separator * u * 0.5, cy),
+                        Align2::CENTER_CENTER, "+", font.clone(), Color32::WHITE);
+                    left += separator * u;
+                }
+                let size = vec2((width(cap) + 18.0).max(42.0) * u, key_rect.height());
+                draw_cap(Rect::from_min_size(pos2(left, key_rect.top()), size), cap);
+                left += size.x;
+            }
+        } else {
+            draw_cap(key_rect, cap);
+        }
         p.with_clip_rect(hit).text(pos2(x(tx),cy), Align2::LEFT_CENTER, label,
             font.clone(), Color32::WHITE);
         if let Some(resp) = resp
@@ -3650,7 +3714,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
                 && Some(footer) == library_footer
                 && let Some(id) = footer.options()
             {
-                bp.open_game_gear_menu(id, f.now);
+                bp.open_game_gear_menu(id, now);
             }
             ui.ctx().request_repaint();
         }
@@ -3858,6 +3922,9 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         && !drawer_open && !modal_open && !footer_cover_owns_input(bp, ui.ctx())
         && !bp.launch_dialog && bp.shortcut_picker.is_none() && bp.gap6_keyboard_hints(hints_mode);
     let pad_mode = bp.effective_pad_mode(hints_mode) && !editor_keyboard;
+    let home_menu_chord = (!modal_open && !osk_open)
+        .then(|| home_keyboard_menu_chord(bp, ui, crate::app::ScreenshotUiScope::current(&f.app.state)))
+        .flatten();
     let library_guide = library_drawer_menu_prompt(bp, ui, &page);
     let library_menu_cap = library_guide.then(|| live_library_drawer_keyboard_cap(bp, ui, f, &page));
     // This is the Power menu itself, not a confirmation or a retiring
@@ -3869,9 +3936,12 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         && bp.menu.as_ref().is_some_and(|menu| menu.power_footer_guide_active());
     // The fixed keyboard legend has special real gear/sort/main-menu
     // branches; never use it for a different covered root (including QAM).
+    let keyboard = bp.gap6_keyboard_hints(hints_mode);
     if !power_guide && !conflict_open && !activate_open && !pin_open
         && bp.quick_access.is_none() && !properties_subsheet_open(bp, ui.ctx(), &page)
-        && draw_gap6_keyboard_footer(bp, ui, f, screen, &page, library_menu_cap) { return; }
+        && draw_gap6_keyboard_footer(bp, ui, screen, &page,
+            (f.s, f.now, keyboard),
+            library_menu_cap, home_menu_chord.as_deref()) { return; }
     let hints = steam_page_footer_prompts(
         &page,
         drawer_open,
@@ -3950,7 +4020,8 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     let menu_glyph = if properties_guide && !pad_mode {
         Some(live_properties_keyboard_menu_glyph(bp, ui, f))
     } else {
-        library_menu_cap.map(SteamGlyph::KeyCap)
+        home_menu_chord.as_deref().and_then(SteamGlyph::key_chord)
+            .or_else(|| library_menu_cap.map(SteamGlyph::KeyCap))
     };
     draw_footer_items_with_menu_cap(bp, ui, f.s, screen, pad_mode, f.now, &hints, menu_glyph);
 }
@@ -4113,11 +4184,14 @@ fn draw_footer_items_with_menu_cap(
         if storage_page && matches!(press, Press::X | Press::Y)
             && !settings_storage_edge_allowed(*press, bp.settings_storage_footer(ui.ctx()))
         { continue; }
-        let hit = Rect::from_center_size(
-            item_rect.center(),
-            vec2(item_rect.width(), item_rect.height().max(min_target)),
-        )
-        .intersect(bar_rect);
+        // The legend ink is deliberately offset below the bar's center. Fit
+        // its target inside the reserved band rather than clipping away part
+        // of the minimum touch height on compact viewports.
+        let height = item_rect.height().max(min_target).min(bar_rect.height());
+        let top = (item_rect.center().y - 0.5 * height)
+            .max(bar_rect.top()).min(bar_rect.bottom() - height);
+        let hit = Rect::from_min_max(pos2(item_rect.left(), top), pos2(item_rect.right(), top + height))
+            .intersect(bar_rect);
         // The paint slots are ordered left-to-right; expanded touch targets
         // share the gap but never steal a neighbouring action on narrow bars.
         let left = i.checked_sub(1).map_or(bar_rect.left(), |j|
@@ -4127,11 +4201,13 @@ fn draw_footer_items_with_menu_cap(
         let hit = hit.intersect(Rect::from_min_max(pos2(left, bar_rect.top()), pos2(right, bar_rect.bottom())))
             .intersect(ui.clip_rect());
         if !hit.is_positive() { continue; }
-        let resp = ui.interact(
-            hit,
-            Id::unique(("bp-steam-footer", &owner, hint_index, label)),
-            Sense::click(),
-        );
+        let id = Id::unique(("bp-steam-footer", &owner, hint_index, label));
+        let id = if !pad_mode && *press == Press::Guide && bp.is_steam_home_page() {
+            menu_glyph.map_or(id, |glyph| id.with(glyph))
+        } else {
+            id
+        };
+        let resp = ui.interact(hit, id, Sense::click());
         // Compact captions keep their actual localized semantics, never
         // discover or infer a Press from the abbreviated ink.
         if !label.is_empty() {
@@ -4977,6 +5053,147 @@ mod tests {
     }
 
     #[test]
+    fn m29g_home_menu_reads_only_the_live_root_binding() {
+        use crate::app::ScreenshotUiScope;
+        use crate::bigpicture::{menu::Menu, steam_skin_switch::ActiveSkin};
+        use super::super::super::input::menu_chords::{self, MenuChords, Which};
+        let ctx = egui::Context::default();
+        let owner = ScreenshotUiScope::synthetic(7, 1, None);
+        let different = ScreenshotUiScope::synthetic(8, 1, None);
+        let original = MenuChords::default();
+        let remapped: MenuChords = serde_json::from_str(
+            r#"{"guide":{"key":"K","shift":true,"ctrl":true,"alt":false},"quick":null}"#,
+        ).unwrap();
+        let mut unbound = remapped.clone();
+        unbound.set(Which::Guide, None);
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.stack.push(Page::Tab(Tab::Home));
+        for (pair, same_owner, focused, surface, expected) in [
+            (Some(&original), true, true, "home", Some("Shift+Tab")),
+            (Some(&remapped), true, true, "left_drawer", Some("Shift+Ctrl+K")),
+            (Some(&unbound), true, true, "left_drawer", None),
+            (Some(&original), false, true, "home", None),
+            (Some(&original), true, false, "home", None),
+            (Some(&original), true, true, "sheet", None),
+            (Some(&original), true, true, "qam", None),
+            (Some(&original), true, true, "game_foreground", None),
+            (None, true, true, "home", None),
+        ] {
+            bp.menu = (surface == "left_drawer").then(|| Menu::new(1.0));
+            bp.guide_chord_sheet = surface == "sheet";
+            bp.quick_access = (surface == "qam").then(||
+                quick_access::QuickAccess::new(1.0, quick_access::Section::System));
+            bp.surface = if surface == "game_foreground" { crate::bigpicture::PictureSurface::Drawer }
+                else { crate::bigpicture::PictureSurface::Launcher };
+            let mut out = ctx.run_ui(egui::RawInput { focused, ..Default::default() }, |ui| {
+                menu_chords::take_scoped_press(ui.ctx(), pair.map(|pair| (owner, pair)));
+                assert_eq!(home_keyboard_menu_chord(&bp, ui,
+                    Some(if same_owner { owner } else { different })).as_deref(), expected);
+            });
+            out.textures_delta.clear();
+        }
+        // Not observing a new frame must not reuse the last admitted pair.
+        for observe in [true, false] {
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                if observe {
+                    menu_chords::take_scoped_press(ui.ctx(), Some((owner, &original)));
+                }
+                assert_eq!(home_keyboard_menu_chord(&bp, ui, Some(owner)).as_deref(),
+                    observe.then_some("Shift+Tab"));
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn m29g_home_menu_paints_live_caps_and_retires_old_touch() {
+        use crate::bigpicture::{menu::Menu, steam_skin_switch::ActiveSkin};
+        let page = Page::Tab(Tab::Home);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for scenario in ["stable", "changed", "opened"] {
+            let ctx = egui::Context::default();
+            install_chrome_footer_test_fonts(&ctx);
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.settings.set_accessibility_for_test(Default::default());
+            bp.stack.push(page.clone());
+            let frame = |bp: &mut BigPicture, chord: Option<&str>, events| ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                sync_footer_session(&ctx, bp, (7, 1, 1));
+                assert!(draw_gap6_keyboard_footer(bp, ui, screen, &page,
+                    (1.42, 1.0, true), None, chord));
+            });
+            let default = Some("Shift+Tab");
+            let out = frame(&mut bp, default, vec![]);
+            let caps = collect_shapes(&out.shapes);
+            for part in ["Shift", "+", "Tab"] {
+                assert!(caps.iter().any(|s| matches!(s, egui::Shape::Text(text)
+                    if text.galley.job.text == part)), "missing cap {part}");
+            }
+            let scope = footer_action_scope(&bp, &ctx);
+            let id = Id::unique(("w195-gap6-footer", &scope, "Shift+Tab", Option::<Id>::None));
+            let target = ctx.read_response(id).expect("Menu has one live target").rect;
+            assert!(screen.contains_rect(target));
+            let pos = target.center();
+            let edge = |pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }];
+            frame(&mut bp, default, edge(true));
+            assert_eq!(bp.pointer_hint, None);
+            if scenario == "opened" { bp.menu = Some(Menu::new(2.0)); }
+            let next = if scenario == "changed" { Some("Shift+Ctrl+K") } else { default };
+            frame(&mut bp, next, edge(false));
+            assert_eq!(bp.pointer_hint, (scenario == "stable").then_some(Press::Guide));
+            if scenario == "stable" {
+                assert_eq!(bp.drain_pad_and_keys(&ctx, false), [(Press::Guide, false)]);
+                assert!(bp.drain_pad_and_keys(&ctx, false).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn m29g_home_narrow_footer_keeps_live_semantics_and_pad_glyph() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let page = Page::Tab(Tab::Home);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(672.0, 418.0));
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.settings.set_accessibility_for_test(Default::default());
+        bp.stack.push(page.clone());
+        let hints = steam_page_footer_prompts(&page, false, false, false, (None, None), "Back",
+            Some(HomeFooter::Carousel { options: false }));
+        let chord = SteamGlyph::key_chord("Shift+Ctrl+K");
+        let cap_shown = |out: &egui::FullOutput| collect_shapes(&out.shapes).iter().any(|shape|
+            matches!(shape, egui::Shape::Text(text) if text.galley.job.text == "Shift+Ctrl+K"));
+        for (pad, binding, expected) in [(false, chord, true), (true, chord, false),
+            (false, None, false)]
+        {
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                sync_footer_session(&ctx, &mut bp, (7, 1, 1));
+                draw_footer_items_with_menu_cap(&mut bp, ui, 1.5, screen, pad, 1.0, &hints, binding);
+            });
+            out.textures_delta.clear();
+            assert_eq!(cap_shown(&out), expected);
+            if expected {
+                let scope = footer_action_scope(&bp, &ctx);
+                let id = Id::unique(("bp-steam-footer", &scope, 0usize, &hints[0].1))
+                    .with(chord.unwrap());
+                let target = ctx.read_response(id).expect("narrow Menu still has its own target").rect;
+                assert!(screen.contains_rect(target) && target.width() > 0.0);
+            }
+        }
+    }
+
+    #[test]
     fn m27z_properties_footer_real_chord_and_guide_glyph() {
         use super::super::super::input::menu_chords::{self, MenuChords, Which};
         use egui::{Event, Key, Modifiers};
@@ -5028,6 +5245,7 @@ mod tests {
             install_chrome_footer_test_fonts(&ctx);
             let mut bp = BigPicture::default();
             bp.active = true;
+            bp.settings.set_accessibility_for_test(Default::default());
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
             bp.stack.push(page.clone());
             bp.manage.property_tab = tab;
@@ -5051,7 +5269,8 @@ mod tests {
             assert!(scope.allows(Some(Press::Guide)));
             let id = Id::unique(("bp-steam-footer", &scope, 0usize, &label));
             let rect = ctx.read_response(id).expect("narrow usable Menu target").rect;
-            assert!(screen.contains_rect(rect) && rect.width() > 0.0 && rect.height() >= paint::MIN_HIT_TARGET_PX);
+            assert!(screen.contains_rect(rect) && rect.width() > 0.0 && rect.height() >= paint::MIN_HIT_TARGET_PX,
+                "compact Menu hit {rect:?} on {tab:?}, {scenario}, pad={pad}");
             let pos = rect.center();
             let edge = |pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
                 pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
@@ -7363,6 +7582,8 @@ mod tests {
             install_chrome_footer_test_fonts(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / ppp, 1080.0 / ppp));
             let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.settings.set_accessibility_for_test(Default::default());
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
 
             let modes = [
@@ -7458,6 +7679,17 @@ mod tests {
                 let _ = run_footer(&mut bp, mode, picture, click_at(above, true));
                 let _ = run_footer(&mut bp, mode, picture, click_at(above, false));
                 assert_eq!(bp.pointer_hint.take(), None);
+
+                // A near miss is within egui's widget-picking radius. Neither
+                // entering after press nor leaving before release is a footer click.
+                let x = hit_rect.center().x;
+                let inside = pos2(x, hit_rect.top() + 1.0 / ppp);
+                let outside = pos2(x, hit_rect.top() - 1.0 / ppp);
+                for (down, up) in [(outside, inside), (inside, outside)] {
+                    let _ = run_footer(&mut bp, mode, picture, click_at(down, true));
+                    let _ = run_footer(&mut bp, mode, picture, click_at(up, false));
+                    assert_eq!(bp.pointer_hint.take(), None, "crossed Back edge at {ppp} ppp");
+                }
 
                 // Click on the painted scaled Back target must queue Press::B.
                 let pos = hit_rect.center();

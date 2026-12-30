@@ -545,48 +545,57 @@ fn channel_label(channel: Channel) -> &'static str {
 }
 
 fn lookup_note(lookup: Lookup) -> &'static str {
+    client_lookup_note_for(i18n::language(), lookup)
+}
+
+fn client_lookup_note_for(lang: i18n::Lang, lookup: Lookup) -> &'static str {
     match lookup {
-        Lookup::NoOsAdapter => os_lookup_note(lookup),
-        Lookup::ManualArchive => steam_system_text(
-            "Manual archive only; no verified release feed", "Archive manuelle uniquement ; aucun flux vérifié",
-            "Solo archivo manual; no hay fuente verificada", "Только ручной архив; нет проверенного источника выпусков",
-            "仅手动归档；未接通经验证的发布源",
+        Lookup::NoOsAdapter => os_lookup_note_for(lang, lookup),
+        Lookup::ManualArchive => steam_system_text_for(lang,
+            "Manual updates only", "Mises à jour manuelles uniquement",
+            "Solo actualizaciones manuales", "Только ручные обновления",
+            "仅支持手动更新",
         ),
-        Lookup::MissingTrust => steam_system_text(
-            "Independent verification key missing", "Clé de vérification indépendante absente",
-            "Falta la clave de verificación independiente", "Нет независимого ключа проверки",
-            "缺少独立验证公钥",
+        Lookup::MissingTrust => steam_system_text_for(lang,
+            "Update source not verified", "Source de mise à jour non vérifiée",
+            "Fuente de actualización no verificada", "Источник обновлений не подтверждён",
+            "更新来源未核实",
         ),
-        Lookup::ProviderGone => steam_system_text(
-            "Authenticated deployment provider not running", "Le fournisseur de déploiement authentifié est inactif",
-            "El proveedor de despliegue autenticado no está activo", "Доверенный поставщик развёртывания не запущен",
-            "经认证的部署提供者未运行或已换代",
+        Lookup::ProviderGone => steam_system_text_for(lang,
+            "Update service unavailable", "Service de mise à jour indisponible",
+            "Servicio de actualización no disponible", "Служба обновлений недоступна",
+            "更新服务不可用",
         ),
-        Lookup::Platform | Lookup::Paused => t!("Unavailable"),
-        Lookup::Checking => steam_system_text(
-            "Checking managed status…", "Lecture de l’état géré…", "Consultando el estado gestionado…",
-            "Проверка управляемого состояния…", "正在查询受管状态…",
+        Lookup::Platform | Lookup::Paused => i18n::tr_for_language(lang, "Unavailable"),
+        Lookup::Checking => steam_system_text_for(lang,
+            "Checking for updates…", "Recherche de mises à jour…",
+            "Buscando actualizaciones…", "Проверка обновлений…",
+            "正在检查更新…",
         ),
-        Lookup::WaitingForReader => steam_system_text(
-            "Waiting for the previous status check to finish", "En attente de la fin de la vérification précédente",
-            "Esperando a que termine la comprobación anterior", "Ожидание завершения предыдущей проверки",
-            "正在等待上一次状态检查结束",
+        Lookup::WaitingForReader => steam_system_text_for(lang,
+            "Finishing previous check…", "Fin de la vérification précédente…",
+            "Terminando comprobación anterior…", "Завершение предыдущей проверки…",
+            "正在完成上次检查…",
         ),
-        Lookup::Refused => steam_system_text(
-            "Managed read refused; retry", "Lecture gérée refusée ; réessayer", "Lectura gestionada rechazada; reintentar",
-            "Отказ в чтении; повторите попытку", "受管读取被拒绝；可重试",
+        Lookup::Refused => steam_system_text_for(lang,
+            "Update check unavailable", "Vérification indisponible",
+            "Comprobación no disponible", "Проверка недоступна",
+            "无法检查更新",
         ),
-        Lookup::TimedOut => steam_system_text(
-            "Managed read timed out; retry", "Délai de lecture dépassé ; réessayer", "Tiempo de consulta agotado; reintentar",
-            "Истекло время чтения; повторите", "受管读取超时；可重试",
+        Lookup::TimedOut => steam_system_text_for(lang,
+            "Update check timed out", "Délai de vérification dépassé",
+            "Tiempo de comprobación agotado", "Время проверки истекло",
+            "检查更新超时",
         ),
-        Lookup::Invalid => steam_system_text(
-            "Managed source or response invalid", "Source ou réponse gérée invalide", "Fuente o respuesta gestionada no válida",
-            "Недействительный источник или ответ", "受管来源或回执无效",
+        Lookup::Invalid => steam_system_text_for(lang,
+            "Update status unverified", "État des mises à jour non vérifié",
+            "Estado de actualización sin verificar", "Статус обновлений не подтверждён",
+            "更新状态未核实",
         ),
-        Lookup::Expired => steam_system_text(
-            "Managed status expired", "État géré expiré", "Estado gestionado caducado",
-            "Управляемые сведения устарели", "受管状态已过期",
+        Lookup::Expired => steam_system_text_for(lang,
+            "Update status expired", "État des mises à jour expiré",
+            "Estado de actualización caducado", "Сведения об обновлениях устарели",
+            "更新状态已过期",
         ),
         Lookup::Ready => "",
     }
@@ -703,6 +712,20 @@ fn channel_row(
     choice(target.key(), target.label(), note, value, locked, locked, step)
 }
 
+fn booted_os_image_channel_note() -> &'static str {
+    booted_os_image_channel_note_for(i18n::language())
+}
+
+fn booted_os_image_channel_note_for(lang: i18n::Lang) -> &'static str {
+    steam_system_text_for(lang,
+        "Booted image · unverified",
+        "Image en cours · non vérifié",
+        "Imagen en uso · sin verificar",
+        "Загруженный образ · не подтверждён",
+        "当前启动镜像 · 未核实",
+    )
+}
+
 fn os_channel_row(
     state: &Shared, epoch: u64, managed: Option<ManagedStatus>, lookup: Lookup,
     installed: Option<&InstalledOs>, now: Instant,
@@ -712,16 +735,8 @@ fn os_channel_row(
             .and_then(|status| status.current(now)).is_none()
         && let Some(image) = installed.and_then(|os| os.image.as_ref())
     {
-        let reason = steam_system_text(
-            "From the booted image; update choices are not verified",
-            "Image en cours ; choix de mise à jour non vérifiés",
-            "Imagen en uso; opciones de actualización sin verificar",
-            "Из загруженного образа; параметры обновления не подтверждены",
-            "来自当前启动镜像；更新选项尚未验证",
-        );
-        let booted = format!("{}: {}", booted_os_image_label(), image.tag);
-        return choice(OS_ROW, Target::Os.label(), reason, booted, true, true,
-            step_act(|_, _, _, _| {}));
+        return choice(OS_ROW, Target::Os.label(), booted_os_image_channel_note(),
+            image.tag.clone(), true, true, step_act(|_, _, _, _| {}));
     }
     channel_row(state, Target::Os, epoch, managed, lookup, now)
 }
@@ -1795,8 +1810,8 @@ mod tests {
             }
         }
         let fallback = os_channel_row(&state, 0, None, Lookup::ProviderGone, Some(&installed), now);
-        assert!(matches!(fallback, Row::Choice { value, step, .. }
-            if value == format!("{}: testing", booted_os_image_label()) && step.menu.is_none()));
+        assert!(matches!(fallback, Row::Choice { value, note, at_start: true, at_end: true, step, .. }
+            if value == "testing" && note == booted_os_image_channel_note() && step.menu.is_none()));
     }
 
     #[test]
@@ -1848,7 +1863,8 @@ mod tests {
             retry_os: true, retry_client: true, cache: t!("Unknown").into(),
             running: None, seen_request: 0, preview: None, resolution: None,
         });
-        assert!(matches!(&groups.beta[0], Row::Choice { key, value, at_start: true, at_end: true, step, .. } if key == OS_ROW && value == &format!("{}: testing", booted_os_image_label()) && step.menu.is_none()));
+        assert!(matches!(&groups.beta[0], Row::Choice { key, value, note, at_start: true, at_end: true, step, .. }
+            if key == OS_ROW && value == "testing" && note == booted_os_image_channel_note() && step.menu.is_none()));
         assert!(matches!(&groups.beta[1], Row::Choice { key, step, .. }
             if key == "sys-steam-update-channel" && step.menu.is_none()));
         assert_eq!(groups.updates.len(), 2);
@@ -2104,5 +2120,79 @@ mod tests {
         model.confirm(request, now, |_| Resolution::Refused);
         model.suspend_managed();
         assert!(model.resolution.is_none() && model.preview.is_none() && model.cache.is_none());
+    }
+
+    #[test]
+    fn m29d_channel_dropdown_is_concise_and_distinguishes_booted_image_from_verified_choices() {
+        let now = Instant::now();
+        let state = Shared::default();
+        let installed = InstalledOs {
+            version: "44 · 20261211.61f7c3c".into(),
+            cached_hint: None,
+            image: Some(providers::InstalledImage {
+                tag: "testing".into(),
+                reference: "ghcr.io/armada-os/armada:testing".into(),
+            }),
+        };
+
+        // 1. Unverified booted image: right dropdown carries only the short tag,
+        // left subtitle marks booted-image provenance, and refresh/retry controls stay concise.
+        let unverified = project_rows(&state, now, RowProjection {
+            installed_os: Some(installed.clone()), steam_channel: None,
+            os: None, client: None, os_epoch: 1, client_epoch: 1,
+            os_lookup: Lookup::NoOsAdapter, client_lookup: Lookup::ManualArchive,
+            retry_os: true, retry_client: true, cache: t!("Unknown").into(),
+            running: None, seen_request: 0, preview: None, resolution: None,
+        });
+        assert!(matches!(&unverified.updates[0], Row::Button { key, label, .. }
+            if key == OS_CHECK_ROW && label == t!("Check for updates")));
+        assert!(matches!(&unverified.beta[0], Row::Choice { key, value, note, at_start: true, at_end: true, step, .. }
+            if key == OS_ROW && value == "testing" && !value.contains(':')
+                && note == booted_os_image_channel_note() && step.menu.is_none()));
+        assert!(matches!(&unverified.maintenance[0], Row::Choice { key, value, note, at_start: true, at_end: true, step, .. }
+            if key == CLIENT_ROW && value == channel_label(Channel::Unknown)
+                && note == lookup_note(Lookup::ManualArchive) && step.menu.is_none()));
+        assert!(unverified.maintenance.iter().any(|row| matches!(row, Row::Button { key, label, .. }
+            if key == "sys-client-update-read-retry" && label.ends_with(t!("Retry")))));
+
+        // 2. Verified managed catalog: selectable dropdown with empty note, clearly distinct from booted image.
+        let os = status(Target::Os, now);
+        let client = status(Target::Client, now);
+        let verified = project_rows(&state, now, RowProjection {
+            installed_os: Some(installed), steam_channel: Some(SteamClientChannel::Stable),
+            os: Some(os), client: Some(client), os_epoch: 2, client_epoch: 2,
+            os_lookup: Lookup::Ready, client_lookup: Lookup::Ready,
+            retry_os: true, retry_client: true, cache: t!("Unknown").into(),
+            running: None, seen_request: 0, preview: None, resolution: None,
+        });
+        assert!(matches!(&verified.beta[0], Row::Choice { key, value, note, at_start: false, at_end: false, step, .. }
+            if key == OS_ROW && value == channel_label(Channel::Beta) && note.is_empty() && step.menu.is_some()));
+        assert!(matches!(&verified.maintenance[0], Row::Choice { key, value, note, at_start: false, at_end: false, step, .. }
+            if key == CLIENT_ROW && value == channel_label(Channel::Beta) && note.is_empty() && step.menu.is_some()));
+
+        // 3. All 5 languages keep concise, non-technical, distinct client status notes and booted-image note.
+        let phases = [
+            Lookup::ManualArchive, Lookup::MissingTrust, Lookup::ProviderGone,
+            Lookup::Checking, Lookup::WaitingForReader, Lookup::Refused,
+            Lookup::TimedOut, Lookup::Invalid, Lookup::Expired,
+        ];
+        let forbidden = [
+            "Managed read", "Manual archive", "verification key", "deployment provider",
+            "受管", "回执", "公钥", "部署提供者", "手动归档",
+        ];
+        for lang in i18n::Lang::ALL {
+            let notes = phases.map(|phase| client_lookup_note_for(lang, phase));
+            assert!(notes.iter().all(|note| !note.is_empty()));
+            assert_eq!(notes.iter().collect::<std::collections::BTreeSet<_>>().len(), notes.len());
+            for note in notes {
+                assert!(forbidden.iter().all(|term| !note.contains(term)), "technical jargon leaked: {note}");
+            }
+            let booted = booted_os_image_channel_note_for(lang);
+            assert!(!booted.is_empty());
+            if lang != i18n::Lang::English {
+                assert!(notes.iter().zip(phases).all(|(note, phase)| *note != client_lookup_note_for(i18n::Lang::English, phase)));
+                assert_ne!(booted, booted_os_image_channel_note_for(i18n::Lang::English));
+            }
+        }
     }
 }

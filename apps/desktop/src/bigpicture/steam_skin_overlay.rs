@@ -1049,11 +1049,14 @@ pub(crate) fn handle_launcher_toast_overflow(
     // requested hardware level is not an exclusion, only the actual slot.
     let hud = crate::shell::level_hud_exclusion(ctx);
     crate::shell::coalesce_feedback(&mut app.toasts, now);
-    let notices: Vec<_> = app.toasts.iter().rev().filter_map(|toast| {
-        let elapsed = crate::shell::steam_notice_elapsed_ms(toast, now)?;
-        let (title, body) = toast.display_parts(app.prefs.hide_chat_previews);
-        Some(LauncherToastCopy { title, body, elapsed })
-    }).take(4).collect();
+    let copies = |app: &crate::app::SteamApp, count| {
+        crate::shell::select_visible_toasts(&app.toasts, now, count, true).into_iter().filter_map(|toast| {
+            let elapsed = crate::shell::steam_notice_elapsed_ms(toast, now)?;
+            let (title, body) = toast.display_parts(app.prefs.hide_chat_previews);
+            Some(LauncherToastCopy { title, body, elapsed })
+        }).collect::<Vec<_>>()
+    };
+    let notices = copies(app, 4);
     if notices.is_empty() { return false; }
     let band = stack.band(header, footer, bottom_inset, focus, hud);
     let originals: Vec<_> = notices.iter().map(|notice| stack.card(ctx, notice, 8, 8)).collect();
@@ -1068,7 +1071,21 @@ pub(crate) fn handle_launcher_toast_overflow(
     request_launcher_toast_expiry(ctx, &app.toasts, now);
     if band.is_positive() && width >= 80.0 * scale {
         let reduced = toast_reduced_motion(&mut app.bigpicture, &app.prefs);
-        let cards = stack.complete_or_bounded(ctx, &notices, originals, band);
+        let mut cards = stack.complete_or_bounded(ctx, &notices, originals, band);
+        if cards.len() < notices.len() {
+            // When less room is actually available, select/measure for the
+            // smaller budget rather than clipping the reserved sources out
+            // of a preselected four-card stack.
+            for count in (1..notices.len()).rev() {
+                let fewer = copies(app, count);
+                let originals = fewer.iter().map(|notice| stack.card(ctx, notice, 8, 8)).collect();
+                let fitted = stack.complete_or_bounded(ctx, &fewer, originals, band);
+                if fitted.len() == fewer.len() {
+                    cards = fitted;
+                    break;
+                }
+            }
+        }
         stack.paint(ctx, cards, band, reduced);
     }
     true

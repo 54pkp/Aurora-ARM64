@@ -2444,6 +2444,10 @@ impl Drawer {
         accepted
     }
 
+    fn text_focus_ticket(&self) -> Option<u64> {
+        self.runtime.as_ref().and_then(|rt| rt.host.keyboard_ticket())
+    }
+
     fn has_open_text_request(&self, key: &TextRequestKey) -> bool {
         !self.closing && self.editor.as_ref().is_some_and(|ed| {
             ed.matches_steamworks_request(key) && ed.label().is_some()
@@ -4881,12 +4885,24 @@ pub(crate) fn open_game_keyboard_for_request(
         return true; // Retransmission of this exact callback is not a new field.
     }
     app.bigpicture.odin.clear_recovery();
+    let replaced = app.bigpicture.odin.drawer.is_some();
     if let Some(prev) = &mut app.bigpicture.odin.drawer {
         // A new field supersedes the previous session. Never turn an old
         // locally queued confirmation into input for the new destination.
         if let Some(reply) = prev.close(None) {
             send_steamworks_text_reply(&app.client, reply);
         }
+    }
+    if replaced {
+        // The old host's local ticket is revoked by close; also retire its
+        // captured controller edges before ACQUIRE for the new editor. Reuse
+        // the bridge's existing ordered RESYNC/INVALIDATED fence; no unpause.
+        if !app.bigpicture.odin.paused && let Some(bridge) = &mut app.bigpicture.odin.controller {
+            bridge.invalidate(false);
+        }
+        // The independent background queue admits only drawer chords. Those
+        // already queued belong to the outgoing surface, not the new request.
+        let _ = app.overlay.drain_sway_odin_presses();
     }
     match Drawer::open_steamworks_keyboard(main, app, req, bridge_owned) {
         Ok(mut drawer) => {
@@ -4930,6 +4946,7 @@ pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, key: &TextReques
     if !matched {
         return;
     }
+    let focus_ticket = app.bigpicture.odin.drawer.as_ref().and_then(Drawer::text_focus_ticket);
     if let Some(drawer) = &mut app.bigpicture.odin.drawer {
         let was_closing = drawer.closing;
         let bridge_owned = drawer.bridge_owned;
@@ -4954,7 +4971,10 @@ pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, key: &TextReques
             active: false,
             user_initiated: false,
         });
-        let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id));
+        let _ = match focus_ticket {
+            Some(ticket) => crate::odin_sway::text_target::restore_keyboard_focus_via_sway(Some(app_id), ticket),
+            None => crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id)),
+        };
     }
 }
 
@@ -5806,6 +5826,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         drawer.publish_refusal(&mut layer.failed_draft, main, app);
         if !live {
             let mut retired = layer.drawer.take().expect("the drawn drawer is still owned here");
+            let focus_ticket = retired.text_focus_ticket();
             if retired.idle_close_deadline.is_some() && target != Playback::Idle {
                 // This teardown belongs to the stopped title, not the new launch.
                 retired.focus_returned_on_dismiss = true;
@@ -5853,7 +5874,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                     let switched = was_closing
                         && retired.switched_window_revision == Some(app.state.playing_revision);
                     if !probe && !switched && !retired.navigation.as_ref().is_some_and(odin_layer::Navigation::granted) {
-                        let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id));
+                        let _ = match focus_ticket {
+                            Some(ticket) => crate::odin_sway::text_target::restore_keyboard_focus_via_sway(Some(app_id), ticket),
+                            None => crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id)),
+                        };
                     }
                 }
                 if bridge_owned
@@ -7814,6 +7838,43 @@ mod tests {
 
     fn test_steamworks_drawer(req: SteamworksTextInputRequest) -> Drawer {
         test_drawer(Some(game_keyboard::Editor::for_steamworks(req)))
+    }
+
+    #[test]
+    fn w53_m29d_same_game_replaced_drawer_cancels_only_old_request_and_retires_edges() {
+        for floating in [false, true] {
+            let old_request = SteamworksTextInputRequest {
+                app_id: 77, token: "fixture".into(), pid: 67,
+                request_id: 41, floating, password: false, multiline: false,
+                description: String::new(), char_max: 16, existing_text: String::new(), rect: None,
+            };
+            let current_request = SteamworksTextInputRequest { request_id: 42, ..old_request.clone() };
+            let old_key = old_request.key();
+            let current_key = current_request.key();
+            let mut old = test_steamworks_drawer(old_request);
+            old.mapped = true;
+            old.keys.extend([Press::Rt, Press::B]);
+            old.events.push(egui::Event::Text("synthetic predecessor".into()));
+            let cancelled = old.close(None).expect("one old cancellation");
+            assert_eq!(cancelled.key, old_key);
+            assert!(!cancelled.submitted);
+            assert!(old.keys.is_empty() && old.events.is_empty());
+            assert!(matches!(old.route_edge(Press::Rt), DrawerEdge::Consumed));
+            assert!(matches!(old.route_edge(Press::B), DrawerEdge::Consumed));
+            assert!(old.close(None).is_none());
+
+            let mut current = test_drawer(None);
+            current.keys.push(Press::ToggleOsk); // constructor-only edge
+            current.bind_steamworks_editor(current_request, (77, true, 2));
+            assert!(current.keys.is_empty());
+            assert!(current.has_open_text_request(&current_key));
+            assert!(!current.has_open_text_request(&old_key));
+            assert!(!current.editor.as_ref().unwrap().matches_steamworks_request(&old_key));
+            // A fresh explicit cancellation belongs only to the new key.
+            let DrawerEdge::Retired(Some(reply)) = current.route_edge(Press::B) else { panic!("new Back must cancel current field") };
+            assert_eq!(reply.key, current_key);
+            assert!(!reply.submitted);
+        }
     }
 
     #[test]

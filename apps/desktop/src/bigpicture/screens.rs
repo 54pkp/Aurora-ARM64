@@ -3,7 +3,6 @@
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod broadcasts;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod community_news;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod feed_thread;
@@ -297,6 +296,23 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
             feed_thread::page(bp, ui, f, top, owner, event, origin, launch, login, language),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::CommunityNews(owner, view) => community_news::page(bp, ui, f, top, owner, view),
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Page::CommunityNews(owner, community_news::View::Feed { event, origin, launch, login, language })
+            if origin != super::steam_ui::home::status_thread_object(event) =>
+        {
+            community_news::feed_page(bp, ui, f, top, owner, event, origin, launch, login, language)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Page::CommunityNews(..) => {
+            // Other CommunityNews variants have no production opener on this
+            // platform. In particular do not substitute an Article or editor.
+            bp.focus.take_press();
+            if ui.is_enabled() && ui.is_visible() {
+                bp.back(f.now);
+                ui.ctx().request_repaint();
+            }
+            0.0
+        }
         Page::Embedded(page, arg) if page == super::shortcuts::DETAIL_ROUTE => super::shortcuts::shortcut_detail_page(bp, ui, f, top, arg.as_deref()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::Embedded(page, arg) if page == hub_reader::ROUTE => hub_reader::draw(bp, ui, f, arg.as_deref()),
@@ -3292,9 +3308,28 @@ struct HomeNewsInputs {
     posts: Vec<(AppId, usize, store::events::GameEvent)>,
 }
 
+fn home_news_candidates(
+    first: Option<AppId>, recent: impl IntoIterator<Item = AppId>,
+    installed: Option<&InstalledRows>, eligible: impl Fn(AppId) -> bool,
+) -> Vec<AppId> {
+    use crate::builtin::library::whats_new::{candidate_apps, DEFAULT_MAX_APPS};
+    candidate_apps(first.into_iter().chain(recent).filter(|&id| eligible(id)),
+        installed.into_iter().flat_map(|rows| rows.keys().copied()).filter(|&id| eligible(id)),
+        DEFAULT_MAX_APPS)
+}
+
+#[test]
+fn w53_home_news_installed_without_history_keeps_only_eligible_games() {
+    let rows = InstalledRows::from([(10, 0), (20, 1), (30, 2), (40, 3)]);
+    let eligible = |id| id != 20 && id != 30; // hidden and soundtrack
+    assert_eq!(home_news_candidates(None, [], Some(&rows), eligible), [10, 40]);
+    assert_eq!(home_news_candidates(Some(20), [40, 30, 40], Some(&rows), eligible), [40, 10]);
+    assert!(home_news_candidates(None, [], None, eligible).is_empty());
+}
+
 fn home_news_inputs(
     f: &mut Frame, installed: Option<&InstalledRows>, recent: &[(AppId, String, u64)],
-    hidden: &std::collections::BTreeSet<AppId>,
+    hidden: &std::collections::BTreeSet<AppId>, updates_only: bool,
 ) -> HomeNewsInputs {
     let enabled = f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner()).show_whats_new;
     if !enabled { return HomeNewsInputs { enabled, loading: false, posts: Vec::new() }; }
@@ -3304,8 +3339,10 @@ fn home_news_inputs(
             let (_, i) = home_row(installed?, recent, hidden, &f.app.state, &f.app.local)?;
             Some(folder_rows(f.app).get(i)?.app_id)
         });
-    let ids: Vec<_> = first.into_iter().chain(recent.iter().map(|g| g.0).filter(|id| Some(*id) != first)).collect();
-    let (posts, loading) = with_library(f.app, f.actions, |lib, _| lib.home_whats_new_posts(&ids)).unwrap_or_default();
+    let ids = home_news_candidates(first, recent.iter().map(|g| g.0), installed,
+        |id| !hidden.contains(&id) && !is_soundtrack_app(&f.app.state, &f.app.local, id));
+    let (posts, loading) = with_library(f.app, f.actions, |lib, _|
+        lib.selected_home_news_posts(&ids, updates_only)).unwrap_or_default();
     HomeNewsInputs { enabled, loading, posts }
 }
 
@@ -3539,6 +3576,20 @@ pub(super) fn current_home_shared_post<'a>(state:&'a client::State,owner:model::
     matches.next().is_none().then_some(post)
 }
 
+// The platform-independent Home opener still requires one exact current
+// friend event and a positively selected read-only object. No URL or text is
+// retained in the navigation stack; the reader independently rechecks scope.
+fn home_readonly_shared_post_page(state: &client::State, owner: model::SteamId, event: Id, origin: Id,
+    launch: u64, login: u64, language: &'static str) -> Option<Page>
+{
+    use super::steam_ui::home::{HomeActivityTarget, status_thread_object};
+    if login == 0 || origin == status_thread_object(event) { return None; }
+    let post = current_home_shared_post(state, owner, launch, language, event)?;
+    home_activity_objects(event, post, true).iter()
+        .any(|item| item.focus_id == origin && item.target == HomeActivityTarget::Post)
+        .then(|| Page::CommunityNews(owner, community_news::View::feed(event, origin, launch, login, language)))
+}
+
 fn home_activity_objects(event: Id, post: &client::feed::Post,reader_allowed:bool) -> Vec<super::steam_ui::home::HomeActivityObject> {
     use super::steam_ui::home::{HomeActivityObject, HomeActivityTarget};
     let mut objects = Vec::new();
@@ -3595,7 +3646,10 @@ fn home_activity_keeps_distinct_real_entities_without_fake_image_route() {
     assert_eq!(objects[1].target, HomeActivityTarget::Workshop(3, 7));
     assert_ne!(objects[2].focus_id, objects[3].focus_id);
     assert!(!objects[2].target.openable());
-    assert_eq!(HomeActivityTarget::Post.openable(), cfg!(all(target_os = "linux", target_arch = "aarch64")));
+    assert!(HomeActivityTarget::Post.openable());
+    let arm = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+    assert_eq!(objects[1].target.openable(), arm);
+    assert_eq!(HomeActivityTarget::StatusThread.openable(), arm);
 }
 
 fn home_friends_activity(
@@ -3730,6 +3784,17 @@ fn w52_shared_post_reader_revalidates_exact_unique_current_event() {
     assert!(current_home_shared_post(&state,41,4,"english",event).is_none());
     assert!(current_home_shared_post(&state,42,3,"english",event).is_none());
     assert!(current_home_shared_post(&state,41,3,"schinese",event).is_none());
+    let target = home_activity_objects(event, &post, true).into_iter()
+        .find(|object| object.target == super::steam_ui::home::HomeActivityTarget::Post).unwrap();
+    let page = home_readonly_shared_post_page(&state, 41, event, target.focus_id, 3, 9, "english");
+    assert!(matches!(page, Some(Page::CommunityNews(41, community_news::View::Feed {
+        event: same_event, origin, launch: 3, login: 9, language: "english"
+    })) if same_event == event && origin == target.focus_id));
+    assert!(home_readonly_shared_post_page(&state, 41, event, target.focus_id, 3, 0, "english").is_none());
+    assert!(home_readonly_shared_post_page(&state, 42, event, target.focus_id, 3, 9, "english").is_none());
+    assert!(home_readonly_shared_post_page(&state, 41, event, target.focus_id, 4, 9, "english").is_none());
+    assert!(home_readonly_shared_post_page(&state, 41, event,
+        super::steam_ui::home::status_thread_object(event), 3, 9, "english").is_none());
     // A new count must update the visible card and the open reader without
     // changing either the event or the scoped reader target.
     for (comments, comments_reported, expected) in [
@@ -3951,6 +4016,29 @@ fn news_date_label(event: u64, now: u64, local_now: Option<u64>) -> String {
         NewsCalendarLabel::Yesterday => t!("Yesterday").to_owned(),
         NewsCalendarLabel::Absolute => ui::date(local_event.unwrap_or(event)),
     }
+}
+
+// The ready copy and recent tuple already belong to this Home model's
+// source generation. A stale/mismatched copy index must not lend another app's name.
+fn home_news_source_label<'a>(name: Option<&'a str>, app: AppId,
+    copy: Option<(AppId, &'a str)>, recent: &'a [(AppId, String, u64)]) -> &'a str {
+    name.map(str::trim).filter(|name| !name.is_empty())
+        .or_else(|| copy.filter(|(id, _)| *id == app).map(|(_, label)| label.trim()).filter(|label| !label.is_empty()))
+        .or_else(|| recent.iter().find_map(|(id, title, _)| {
+            let title = title.trim();
+            (*id == app && !title.is_empty()).then_some(title)
+        }))
+        .unwrap_or("")
+}
+
+#[test]
+fn m29e_home_news_source_uses_only_same_app_and_nonblank_labels() {
+    let copy = Some((12, "Installed name"));
+    let recent = [(11, "Wrong card".into(), 100), (12, " ".into(), 99), (12, "Recent exact title".into(), 98)];
+    assert_eq!(home_news_source_label(Some(" Known title "), 12, copy, &recent), "Known title");
+    assert_eq!(home_news_source_label(Some(" "), 12, copy, &recent), "Installed name");
+    assert_eq!(home_news_source_label(None, 12, Some((11, "Wrong copy")), &recent), "Recent exact title");
+    assert_eq!(home_news_source_label(None, 13, copy, &recent), "");
 }
 
 // Home never runs the action. The shared detail resolver supplies all live
@@ -4241,7 +4329,6 @@ fn home_store_platform_projection_filters_before_paging_and_skips_hidden_or_dupl
 fn build_home_model(
     bp: &BigPicture,
     f: &mut Frame,
-    updates_only: bool,
     news_inputs: HomeNewsInputs,
     installed: Option<&InstalledRows>,
     home_builds: Option<&std::collections::BTreeMap<AppId, (u64, String)>>,
@@ -4384,16 +4471,14 @@ fn build_home_model(
     let (news_loading, news) = if show_whats_new {
         let now_ts = now_unix();
         let local_now = news_local_wall_time(now_ts);
-        let cards = super::settings::gap7::visible_news(posts, updates_only, |(_, _, e)| e.kind.is_update())
+        let cards = posts.into_iter()
             .take(12)
             .map(|(app_id, post_index, e)| {
-                let game = f.app.state.app_name(app_id).unwrap_or_default().to_string();
-                let when = news_date_label(e.time, now_ts, local_now);
-                let source_meta = if game.is_empty() {
-                    when
-                } else {
-                    format!("{game} · {when}")
-                };
+                let copy = installed.and_then(|rows| rows.get(&app_id))
+                    .and_then(|&index| folder_rows(f.app).get(index))
+                    .map(|row| (row.app_id, row.name.as_str()));
+                let source_label = home_news_source_label(f.app.state.app_name(app_id), app_id, copy, recent).to_owned();
+                let date_label = news_date_label(e.time, now_ts, local_now);
                 let mut image_urls = Vec::with_capacity(3);
                 if let Some(u) = e.capsule {
                     image_urls.push(u);
@@ -4408,7 +4493,8 @@ fn build_home_model(
                     gid: e.gid,
                     title: e.title,
                     summary: e.summary,
-                    source_meta,
+                    source_label,
+                    date_label,
                     image_urls,
                 }
             })
@@ -4590,20 +4676,17 @@ fn apply_home_action(
                         feed_thread::open(bp, ui, f, owner, event, object);
                     }
                 }
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 HomeActivityTarget::Post => {
-                    let Some(owner)=owner else{return;};
-                    if bp.page()!=Page::Tab(Tab::Home)||f.app.demo||f.app.exiting||bp.in_game()
-                        ||f.app.state.playing.is_some()||f.app.qam_identity_epochs().0==0{return;}
-                    let language=i18n::language().steam_name();
-                    let launch=f.app.state.launch_epoch;
-                    if current_home_shared_post(&f.app.state,owner,launch,language,event).is_none(){return;}
-                    // The actual selected Home object retains its stable focus
-                    // and scroll through the existing open/back stack.
-                    bp.focus.current=Some(object);
-                    bp.open(Page::CommunityNews(owner,community_news::View::feed(
-                        event,object,launch,f.app.qam_identity_epochs().0,language)),
-                        f.now);
+                    let Some(owner) = owner else { return; };
+                    if bp.page() != Page::Tab(Tab::Home) || f.app.demo || f.app.exiting || bp.in_game()
+                        || f.app.state.playing.is_some() { return; }
+                    let Some(page) = home_readonly_shared_post_page(
+                        &f.app.state, owner, event, object, f.app.state.launch_epoch,
+                        f.app.qam_identity_epochs().0, i18n::language().steam_name(),
+                    ) else { return; };
+                    // The exact selected Home object and scroll remain return anchors.
+                    bp.focus.current = Some(object);
+                    bp.open(page, f.now);
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 HomeActivityTarget::Workshop(app, file) => {
@@ -4812,7 +4895,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         // Steam Home uses the Options menu, not the Aurora shelf's Y shortcut.
         bp.home_manage = None;
         let updates_only = f.app.prefs.bp_home_updates_only && !bp.in_game();
-        let news = home_news_inputs(f, installed, &recent, &hidden);
+        let news = home_news_inputs(f, installed, &recent, &hidden, updates_only);
         use super::steam_ui::home::{HomeFriendActivity, HomeTab};
         let owner = home_friend_owner(f.app);
         let language = i18n::language().steam_name();
@@ -4831,7 +4914,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let previous = ui.ctx().data(|d| d.get_temp::<HomeModelCache>(key));
         let model = previous.clone().and_then(|c| c.matching(fp))
             .unwrap_or_else(|| {
-                let model = std::sync::Arc::new(build_home_model(bp, f, updates_only, news, installed, folders.home_builds.get(),
+                let model = std::sync::Arc::new(build_home_model(bp, f, news, installed, folders.home_builds.get(),
                     &recent, &hidden, owner, &pinned, activity, specials, store_recommendations));
                 ui.ctx().data_mut(|d| d.insert_temp(key, HomeModelCache { fingerprint: fp, model: model.clone() }));
                 model
@@ -5597,6 +5680,40 @@ mod w20_news_visits {
     }
 
     #[test]
+    fn w53_rejected_news_locale_cannot_reanimate_old_visit() {
+        let mut bp = BigPicture::default();
+        bp.open_news_visit(ticket("exact-gid"), 1.0);
+        let french = NewsScope { language: "french", ..scope() };
+        bp.sync_news_scope(Some(&french));
+        assert!(bp.news_visit().unwrap().can_relocalize(&french));
+        finish_news_locale_begin(&mut bp, &french, false);
+        assert!(bp.news_visit().is_none());
+        bp.sync_news_scope(Some(&scope()));
+        assert!(bp.news_visit().is_none());
+    }
+
+    #[test]
+    fn w53_news_header_paints_localized_type_and_date_at_both_scales() {
+        let event = article("11", "synthetic");
+        for (scale, width) in [(1.0, 550.0), (1.5, 155.0)] {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let faces = fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(w::font_medium(19.0).family, faces);
+            ctx.set_fonts(fonts);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 16.0, 200.0));
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                paint_news_metadata(ui.painter(), pos2(8.0, 8.0), &event, scale, Color32::WHITE, width);
+            });
+            let expected = format!("{} · {}", i18n::tr_dyn(event.kind.label()),
+                ui::date(news_local_wall_time(event.time).unwrap_or(event.time)));
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.job.text == expected)));
+        }
+    }
+
+    #[test]
     fn w52_news_locale_only_hand_off_keeps_only_top_exact_route() {
         let mut bp = BigPicture::default();
         bp.open_news_visit(ticket("exact-gid"), 1.0);
@@ -6267,6 +6384,65 @@ fn w52_open_news_retry_offer_rejects_old_generation_visit_or_moved_rect() {
     assert!(!NewsRetryOffer { rect: rect.translate(vec2(0.0, 2.0)), ..current }.accepts(Some(first)));
 }
 
+// A temporarily absent extension is not proof the logged-in reader was
+// revoked. Bound the active-frame probes, then let a fresh gesture retry.
+#[derive(Clone, Copy, Default)]
+struct NewsLocaleWait {
+    misses: u8,
+    next: f64,
+    offer: Option<NewsRetryOffer>,
+}
+impl NewsLocaleWait {
+    fn retryable(self) -> bool { self.misses >= 3 }
+    fn due(self, now: f64) -> bool { !self.retryable() && now >= self.next }
+    fn miss(&mut self, now: f64) {
+        self.misses = self.misses.saturating_add(1);
+        self.next = now + 0.12;
+    }
+}
+
+fn finish_news_locale_begin(bp: &mut BigPicture, scope: &NewsScope, accepted: bool) {
+    if accepted {
+        if let Some(visit) = bp.news_visit_mut() {
+            visit.scope = scope.clone();
+            visit.published = None;
+            visit.locale_handoff = true;
+        }
+    } else {
+        // The provider rejected this exact reader scope. A later repaint or
+        // a language switch back must not resurrect its old body/authority.
+        bp.retire_news_entries_from(bp.stack.len().saturating_sub(1));
+    }
+}
+
+#[test]
+fn w53_news_locale_gate_is_bounded_and_retries_only_after_reset() {
+    let mut gate = NewsLocaleWait::default();
+    for now in [0.0, 1.0, 2.0] {
+        assert!(gate.due(now));
+        gate.miss(now);
+        assert!(!gate.due(now + 0.01));
+    }
+    assert!(gate.retryable());
+    assert!(!gate.due(300.0));
+    gate = NewsLocaleWait::default(); // explicit retry, not a repaint
+    assert!(gate.due(300.0));
+}
+
+fn paint_news_metadata(
+    painter: &egui::Painter, at: egui::Pos2, event: &store::events::GameEvent,
+    scale: f32, color: Color32, width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let kind = i18n::tr_dyn(event.kind.label());
+    let date = ui::date(news_local_wall_time(event.time).unwrap_or(event.time));
+    let galley = painter.layout_job(news_reading_text(&format!("{kind} · {date}"),
+        w::font_medium(19.0 * scale), color, width));
+    if Rect::from_min_size(at, galley.size()).intersect(painter.clip_rect()).is_positive() {
+        painter.galley(at, galley.clone(), color);
+    }
+    galley
+}
+
 fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, index: usize) -> f32 {
     let s = f.s;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6292,16 +6468,45 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             visit.app == id && visit.index == index && visit.can_relocalize(scope))
     {
         let gid = original.gid.clone();
-        let started = active && with_library(f.app, f.actions, |lib, ctx|
-            lib.begin_open_news_locale(ctx.state, id, &gid)).unwrap_or(false);
-        if started && let Some(visit) = bp.news_visit_mut() {
-            visit.scope = scope.clone();
-            visit.published = None;
-            visit.locale_handoff = true;
+        let visit_id = private_ui_id(("bp-news-locale", bp.page_state_key(), id, index, &gid, scope));
+        let wait_store = Id::new("bp-news-locale-wait");
+        let mut wait = ui.ctx().data(|d| d.get_temp::<(Id, NewsLocaleWait)>(wait_store))
+            .filter(|(key, _)| *key == visit_id).map(|(_, wait)| wait).unwrap_or_default();
+        let attempt = active && wait.due(f.now);
+        let result = if attempt {
+            with_library(f.app, f.actions, |lib, ctx| lib.begin_open_news_locale(ctx.state, id, &gid))
+        } else { None };
+        if let Some(accepted) = result {
+            ui.ctx().data_mut(|d| d.remove::<(Id, NewsLocaleWait)>(wait_store));
+            finish_news_locale_begin(bp, scope, accepted);
         } else {
+            if attempt { wait.miss(f.now); }
             bp.news_body_unavailable = true;
-            news_reader_status(bp, ui, f, status_column, t!("Loading…"), "", None, steam_skin);
-            if active { ui.ctx().request_repaint_after(std::time::Duration::from_millis(120)); }
+            let retry = wait.retryable().then(|| visit_id.with(("retry", bp.page_focus_epoch)));
+            let title = if retry.is_some() { t!("Article unavailable") } else { t!("Loading…") };
+            if let Some(retry) = retry {
+                bp.preferred = Some(retry);
+                if active && wait.offer.is_none() && !bp.focus.moved && bp.focus.last_dir.is_none()
+                    && bp.focus.current.is_none_or(|id| !super::is_bar_id(id)) {
+                    bp.focus.current = Some(retry);
+                    bp.focus.by_pointer = false;
+                }
+            }
+            let hit = news_reader_status(bp, ui, f, status_column, title, "", retry, steam_skin);
+            let previous = wait.offer.take();
+            if active && let (Some(retry), Some((rect, activated))) = (retry, hit) {
+                let offer = NewsRetryOffer { id: retry, frame: ui.ctx().cumulative_frame_nr(), rect };
+                if activated && offer.accepts(previous) && !bp.focus.moved && bp.focus.last_dir.is_none()
+                    && !ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    && !super::reader_frame_marked(ui.ctx(), "news-retry") {
+                    super::mark_reader_frame(ui.ctx(), "news-retry");
+                    wait = NewsLocaleWait::default();
+                    ui.ctx().request_repaint();
+                } else { wait.offer = Some(offer); }
+            } else if active && !wait.retryable() {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(wait_store, (visit_id, wait)));
             let scroll = bp.scroller("page");
             return f.view.height() + scroll.pos.max(scroll.target).max(0.0);
         }
@@ -6514,8 +6719,10 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let title_job = news_reading_text(&event.title, w::font_bold(38.0 * s), f.t.text, width);
     let title_r = reading!("title", pos2(left, y), title_job, f.t.text);
     y = title_r.bottom() + 10.0 * s;
-    p.text(pos2(left, y), Align2::LEFT_TOP, ui::date(news_local_wall_time(event.time).unwrap_or(event.time)), w::font_medium(19.0 * s), f.t.text_dim);
-    y += 38.0 * s;
+    let metadata = paint_news_metadata(&p, pos2(left, y), &event, s, f.t.text_dim, width);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    flow.text(flow_scope.with("metadata"), y - top, metadata.clone());
+    y += (metadata.size().y + 12.0 * s).max(38.0 * s);
 
     if let Some(url) = event.header.as_deref().and_then(store::html::valid_http_url)
         .or_else(|| event.capsule.as_deref().and_then(store::html::valid_http_url)) {

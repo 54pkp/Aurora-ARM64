@@ -1896,6 +1896,9 @@ struct HeldDirections {
     /// Guide button held: Guide + A emits QuickAccess, Guide + X emits ToggleOsk.
     guide_down: bool,
     guide_chorded: bool,
+    // Classify the physical release even if its sample is read before the
+    // sheet timer ticks or the background route cannot display the sheet.
+    guide_tap_until: Option<Instant>,
     /// Deadline after holding Guide for `CHORD_SHEET_HOLD_DELAY` to show the shortcut chord sheet.
     guide_sheet_deadline: Option<Instant>,
     guide_sheet_shown: bool,
@@ -2126,6 +2129,7 @@ impl HeldDirections {
             if down != 0 && down & !blocked.buttons == 0 {
                 blocked.buttons = (blocked.buttons & sample.buttons) | BTN_GUIDE;
                 self.guide_down = false;
+                self.guide_tap_until = None;
                 self.guide_sheet_deadline = None;
                 self.guide_sheet_shown = false;
             }
@@ -2138,6 +2142,7 @@ impl HeldDirections {
                 blocked.buttons |= BTN_GUIDE;
                 // Guide may have arrived a frame before its chord partner.
                 self.guide_down = false;
+                self.guide_tap_until = None;
                 self.guide_sheet_deadline = None;
                 self.guide_sheet_shown = false;
             }
@@ -2211,6 +2216,10 @@ impl HeldDirections {
     }
 
     fn update_sample_with_swap(&mut self, sample: &client::LauncherPadSample, out: &mut Vec<Press>, swap: bool) {
+        self.update_sample_with_swap_at(sample, out, swap, Instant::now());
+    }
+
+    fn update_sample_with_swap_at(&mut self, sample: &client::LauncherPadSample, out: &mut Vec<Press>, swap: bool, now: Instant) {
         let start = out.len();
         let consumed_guide = self.guide_down && (self.guide_chorded || self.guide_b_touched);
         let quick = quick_partner_mask(swap);
@@ -2220,12 +2229,12 @@ impl HeldDirections {
         {
             self.guide_b_deadline = None;
             self.guide_b_bit = None;
-            let now_ms = self.chord_now_ms(Instant::now());
+            let now_ms = self.chord_now_ms(now);
             let _ = self.chords.on_button(GamepadButton::B, false, now_ms);
         }
         // Flush an old standalone X before evaluating a newer Guide edge,
         // regardless of whether the sample or timer was serviced first.
-        if self.pending_west.is_some_and(|deadline| Instant::now() >= deadline) {
+        if self.pending_west.is_some_and(|deadline| now >= deadline) {
             self.pending_west = None;
             out.push(Press::X);
         }
@@ -2234,7 +2243,7 @@ impl HeldDirections {
         if changed != 0 {
             for bit in TRACKED_BUTTONS {
                 if changed & bit != 0 {
-                    if let Some(p) = self.update_button(bit, sample.buttons, sample.misc, swap) {
+                    if let Some(p) = self.update_button(bit, sample.buttons, sample.misc, swap, now) {
                         out.push(p);
                     }
                 }
@@ -2318,7 +2327,7 @@ impl HeldDirections {
                 self.guide_sheet_deadline = None;
                 self.guide_sheet_shown = false;
                 if self.guide_ls_dir != ls_dir {
-                    let now_ms = self.chord_now_ms(Instant::now());
+                    let now_ms = self.chord_now_ms(now);
                     self.release_guide_ls(now_ms);
                     self.guide_ls_dir = ls_dir;
                     let btn = if ls_dir > 0 { GamepadButton::DpadUp } else { GamepadButton::DpadDown };
@@ -2326,18 +2335,18 @@ impl HeldDirections {
                     out.push(Press::BrightnessStep(ls_dir));
                 }
             } else if self.guide_ls_dir != 0 {
-                let now_ms = self.chord_now_ms(Instant::now());
+                let now_ms = self.chord_now_ms(now);
                 self.release_guide_ls(now_ms);
             }
         } else if self.guide_ls_dir != 0 {
-            let now_ms = self.chord_now_ms(Instant::now());
+            let now_ms = self.chord_now_ms(now);
             self.release_guide_ls(now_ms);
         }
 
         if self.guide_chorded {
             self.guide_b_deadline = None;
             if self.guide_b_bit.take().is_some() {
-                let now_ms = self.chord_now_ms(Instant::now());
+                let now_ms = self.chord_now_ms(now);
                 let _ = self.chords.on_button(GamepadButton::B, false, now_ms);
             }
         }
@@ -2414,9 +2423,13 @@ impl HeldDirections {
         }
     }
 
-    fn update_button(&mut self, bit: u16, buttons: u16, misc: bool, swap: bool) -> Option<Press> {
+    fn hide_guide_sheet(&mut self) {
+        self.guide_sheet_deadline = None;
+        self.guide_sheet_shown = false;
+    }
+
+    fn update_button(&mut self, bit: u16, buttons: u16, misc: bool, swap: bool, now: Instant) -> Option<Press> {
         let pressed = buttons & bit != 0;
-        let now = Instant::now();
         let now_ms = self.chord_now_ms(now);
         if bit == BTN_GUIDE {
             let _ = self.chords.on_button(GamepadButton::Guide, pressed, now_ms);
@@ -2425,7 +2438,8 @@ impl HeldDirections {
                 // Only an overlapping X still in the chord window can be consumed.
                 let follows_held_x = self.prev_buttons & buttons & BTN_X != 0;
                 self.guide_chorded = follows_held_x || self.quick_latched.active();
-                self.guide_sheet_deadline = (!self.guide_chorded).then_some(now + CHORD_SHEET_HOLD_DELAY);
+                self.guide_tap_until = Some(now + CHORD_SHEET_HOLD_DELAY);
+                self.guide_sheet_deadline = self.guide_tap_until.filter(|_| !self.guide_chorded);
                 self.guide_sheet_shown = false;
                 self.guide_b_deadline = None;
                 self.guide_b_bit = None;
@@ -2433,12 +2447,12 @@ impl HeldDirections {
                 return (follows_held_x && self.pending_west.take().is_some() && !self.quick_latched.active())
                     .then_some(Press::ToggleOsk);
             }
-            let emit_guide = self.guide_down && !self.guide_chorded
+            let short = self.guide_tap_until.take().is_some_and(|deadline| now < deadline);
+            let emit_guide = self.guide_down && short && !self.guide_chorded
                 && !self.guide_b_touched && !self.guide_sheet_shown && !self.quick_latched.active();
             self.guide_down = false;
             self.guide_chorded = false;
-            self.guide_sheet_deadline = None;
-            self.guide_sheet_shown = false;
+            self.hide_guide_sheet();
             self.guide_b_deadline = None;
             self.guide_b_bit = None;
             self.guide_b_touched = false;
@@ -3270,8 +3284,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             state.guide_ls_release_fence |= std::mem::take(&mut state.guide_ls_owned);
                             let now_ms = state.chord_now_ms(Instant::now());
                             state.release_guide_ls(now_ms);
-                            state.guide_sheet_deadline = None;
-                            state.guide_sheet_shown = false;
+                            state.hide_guide_sheet();
                         }
                     }
                     // Multiple acting pads in one sample do not independently
@@ -5502,6 +5515,97 @@ mod tests {
     }
 
     #[test]
+    fn w53_guide_release_classifies_the_sample_before_the_due_tick() {
+        let sample = |buttons| client::LauncherPadSample { id: 1, buttons, ..Default::default() };
+        let down_at = Instant::now();
+        let deadline = down_at + CHORD_SHEET_HOLD_DELAY;
+        for hide_sheet in [false, true] {
+            for (release_at, short) in [
+                (down_at + Duration::from_millis(75), true),
+                (deadline - Duration::from_millis(1), true),
+                (deadline, false),
+                (deadline + Duration::from_millis(1), false),
+                (deadline + Duration::from_secs(1), false),
+            ] {
+                let mut pad = HeldDirections::default();
+                let mut out = Vec::new();
+                pad.update_sample_with_swap_at(&sample(BTN_GUIDE), &mut out, false, down_at);
+                assert!(out.is_empty());
+                if hide_sheet {
+                    pad.hide_guide_sheet(); // background reader: no visual timer
+                    assert_eq!(pad.next_deadline(), None);
+                }
+                // Match worker ordering: the release sample is consumed first.
+                pad.update_sample_with_swap_at(&sample(0), &mut out, false, release_at);
+                let expected: &[Press] = if short { &[Press::Guide] } else { &[] };
+                assert_eq!(out.as_slice(), expected);
+                if hide_sheet {
+                    assert_eq!(out.iter().copied().filter(|p| is_background_hotkey(*p)).count(), if short { 1 } else { 0 });
+                }
+                assert!(pad.due_chords(release_at).is_empty());
+                assert!(!pad.guide_sheet_shown);
+                assert_eq!(pad.guide_tap_until, None);
+                assert_eq!(pad.next_deadline(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_guide_late_release_does_not_replay_view_chord_or_poison_a_peer() {
+        let sample = |id, buttons| client::LauncherPadSample { id, buttons, ..Default::default() };
+        let at = Instant::now();
+        let deadline = at + CHORD_SHEET_HOLD_DELAY;
+        let mut old_pad = HeldDirections::default();
+        let mut peer = HeldDirections::default();
+        let mut out = Vec::new();
+        old_pad.update_sample_with_swap_at(&sample(1, BTN_GUIDE), &mut out, false, at);
+        peer.update_sample_with_swap_at(&sample(2, BTN_GUIDE), &mut out, false, deadline);
+        old_pad.update_sample_with_swap_at(&sample(1, BTN_GUIDE | BTN_BACK), &mut out, false, deadline);
+        assert_eq!(out, [Press::SaveClip]);
+        let released_at = deadline + Duration::from_millis(1);
+        old_pad.update_sample_with_swap_at(&sample(1, 0), &mut out, false, released_at);
+        assert!(old_pad.due_chords(released_at).is_empty());
+        assert!(!old_pad.guide_sheet_shown);
+        peer.update_sample_with_swap_at(&sample(2, 0), &mut out, false, released_at);
+        assert_eq!(out, [Press::SaveClip, Press::Guide]);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w53_guide_release_respects_focus_and_replacement_rebaseline() {
+        let held = client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() };
+        let neutral = client::LauncherPadSample { buttons: 0, ..held };
+        let at = Instant::now();
+        for replaced in [false, true] {
+            let mut pad = HeldDirections::default();
+            let mut out = Vec::new();
+            pad.update_sample_with_swap_at(&held, &mut out, false, at);
+            if replaced {
+                // Reader discards the old source, even if its numeric ID recurs.
+                pad = HeldDirections::baseline(held);
+            } else {
+                // Reader uses this same retirement on a focus/input epoch change.
+                pad.rebaseline(held);
+            }
+            // Even an otherwise valid short release can't revive a retired hold.
+            let end = at + Duration::from_millis(100);
+            let mut release = neutral;
+            pad.suppress_held(&mut release);
+            pad.update_sample_with_swap_at(&release, &mut out, false, end);
+            assert!(pad.due_chords(at + CHORD_SHEET_HOLD_DELAY).is_empty());
+            assert!(out.is_empty());
+            assert!(!pad.guide_sheet_shown);
+            assert_eq!(pad.guide_tap_until, None);
+            let fresh_at = at + CHORD_SHEET_HOLD_DELAY;
+            let mut fresh = held;
+            pad.suppress_held(&mut fresh);
+            pad.update_sample_with_swap_at(&fresh, &mut out, false, fresh_at);
+            pad.update_sample_with_swap_at(&neutral, &mut out, false, fresh_at + Duration::from_millis(75));
+            assert_eq!(out, [Press::Guide]);
+        }
+    }
+
+    #[test]
     fn hold_guide_chord_sheet_deadline_suppresses_tap_and_cancels_on_chord() {
         let mut held = HeldDirections::default();
         let mut out = Vec::new();
@@ -5520,10 +5624,11 @@ mod tests {
         assert!(held.due_chords(deadline - Duration::from_millis(1)).is_empty());
         assert!(!held.guide_sheet_shown);
         // Releasing before 550ms emits Press::Guide and clears deadline.
-        held.update_sample_with_swap(
+        held.update_sample_with_swap_at(
             &client::LauncherPadSample { id: 1, ..Default::default() },
             &mut out,
             false,
+            deadline - Duration::from_millis(1),
         );
         assert_eq!(out, [Press::Guide]);
         assert!(!held.guide_sheet_shown);

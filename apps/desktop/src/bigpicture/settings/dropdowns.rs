@@ -5736,6 +5736,12 @@ pub(super) fn draw_choice(
         let (id, hit, shown) = register_row(bp, &key, theme_hit);
         (id, hit, if preview.is_some() { r } else { shown })
     };
+    if steam_skin && preview.is_some_and(|button| r.contains_rect(button)) {
+        // Keep the theme dropdown and inline preview button inside one card.
+        let card_focused = hit.focused
+            || bp.focus.current == Some(osk_position_dropdown::theme_preview_focus_id());
+        steam_skin_settings::paint_settings_field_card(q, r, card_focused, control_scale);
+    }
     if steam_skin && hit.focused != predicted_focus {
         let (lc, nc, vc, fc) = choice_colors(hit.focused);
         label_col = lc;
