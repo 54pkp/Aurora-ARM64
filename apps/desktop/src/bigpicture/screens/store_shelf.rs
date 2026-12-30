@@ -319,13 +319,22 @@ struct ShelfGrid {
 }
 
 impl ShelfGrid {
+    // Matches `screens::wide()` below-capsule typography: 12*s gap + up to 6*s
+    // focus lift + 26*s title-to-sub offset + ~20*s price/identity line height.
+    const CAPTION_RESERVE: f32 = 64.0;
+
+    fn caption_height(s: f32) -> f32 {
+        Self::CAPTION_RESERVE * s
+    }
+
     fn new(width: f32, s: f32, clip: Rect) -> Self {
         let gap = 26.0 * s;
         let columns = (((width + gap) / (380.0 * s + gap)).floor() as usize).clamp(1, 4);
         let cell = ((width - gap * (columns - 1) as f32) / columns as f32).max(1.0);
-        // Preserve the capsule aspect and reserve scrolling/rounding room.
+        // Preserve the capsule aspect, reserve the title + price/identity caption
+        // band below the cover, and leave scrolling/rounding room.
         // Do not relax the contained-hit rule just to admit a clipped card.
-        let max_h = (clip.height() - 16.0 * s).max(0.0);
+        let max_h = (clip.height() - Self::caption_height(s) - 16.0 * s).max(0.0);
         let tile_w = cell.min(max_h * (460.0 / 215.0));
         let tile_h = tile_w * (215.0 / 460.0);
         Self { columns, stride: cell + gap, tile: vec2(tile_w, tile_h),
@@ -337,6 +346,12 @@ impl ShelfGrid {
             (index / self.columns) as f32 * self.row_height), self.tile)
     }
 
+    #[cfg(test)]
+    fn card_rect(&self, origin: egui::Pos2, index: usize, s: f32) -> Rect {
+        let art = self.rect(origin, index);
+        Rect::from_min_max(art.min, pos2(art.max.x, art.max.y + Self::caption_height(s)))
+    }
+
     fn hit(&self, bp: &mut BigPicture, ui: &Ui, key: Id, rect: Rect, clip: Rect) -> (Hit, bool) {
         let mut hit = bp.focus.item(ui, key, rect, clip, Place::Page);
         let opened = contained_hit(&hit, rect, clip);
@@ -345,11 +360,45 @@ impl ShelfGrid {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn clamped_button(bp: &mut BigPicture, ui: &Ui, theme: &ui::Theme, s: f32, id: Id,
+    at: egui::Pos2, icon: Option<&str>, label: &str, kind: Kind, max_width: f32) -> (Rect, Hit)
+{
+    let wdt = paint::pill_width(ui, icon.is_some(), label, s).min(max_width.max(1.0));
+    if is_steam_skin(ui.ctx()) {
+        use crate::bigpicture::steam_ui::primitives::{SpButtonKind, sp_button};
+        let slot_h = 72.0 * s;
+        let h = (50.0 * s).max(paint::MIN_HIT_TARGET_PX).min(slot_h);
+        let r = Rect::from_min_size(pos2(at.x, at.y + (slot_h - h) * 0.5), vec2(wdt, h));
+        let sp_kind = match kind {
+            Kind::Play => SpButtonKind::PlayGreen,
+            Kind::Primary => SpButtonKind::InstallBlue,
+            Kind::Danger => SpButtonKind::Danger,
+            Kind::Secondary | Kind::Muted => SpButtonKind::Neutral,
+        };
+        let hit = sp_button(ui, &mut bp.focus, id, r, ui.clip_rect(), icon, label, sp_kind, None, s);
+        return (Rect::from_min_size(at, vec2(wdt, slot_h)), hit);
+    }
+    let slot = Rect::from_min_size(at, vec2(wdt, 72.0 * s));
+    let hit = bp.focus.item(ui, id, slot, ui.clip_rect(), Place::Page);
+    let shown = paint::pill(ui, theme, slot, icon, label, kind, &hit, s, None);
+    if hit.focused {
+        bp.focus.ring_around(shown, shown.height() / 2.0);
+    }
+    (slot, hit)
+}
+
+fn shelf_text_scale(bp: &mut BigPicture, s: f32) -> f32 {
+    s * bp.settings.ensure_accessibility_loaded().ui_text_scale_factor()
+}
+
 pub(super) fn opener(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,y:&mut f32,
     kind:NativeShelf,scope:&NativeShelfScope)->bool {
     let key=Id::unique(("bp-store-shelf-see-all",kind,scope));
     let left=f.view.left()+f.pad;
-    let (rect,hit)=button(bp,ui,f,key,pos2(left,*y),0.0,Some(icons::CARET_RIGHT),t!("See all"),Kind::Secondary,None);
+    let right=f.view.right()-f.pad;
+    let (rect,hit)=clamped_button(bp,ui,&f.t,f.s,key,pos2(left,*y),
+        Some(icons::CARET_RIGHT),t!("See all"),Kind::Secondary,(right-left).max(1.0));
     *y=rect.bottom()+16.0*f.s;
     if !visible_hit(&hit,rect,ui,f) || bp.page()!=Page::Tab(Tab::Store) || !bp.active
         || bp.in_game() || bp.menu.is_some() || bp.quick_access.is_some() || bp.pin_modal_open()
@@ -390,15 +439,17 @@ fn control_id(stamp: &NativeShelfStamp, key: &str) -> Id {
 
 // No interactive registration for a missing cursor. Kind::Muted alone still
 // participates in focus navigation and emits a confirmation on pointer up.
+#[allow(clippy::too_many_arguments)]
 fn navigation_button(bp: &mut BigPicture, ui: &Ui, theme: &ui::Theme, s: f32, id: Id,
-    at: egui::Pos2, label: &str, selected: bool, enabled: bool) -> (Rect, Option<Hit>)
+    at: egui::Pos2, label: &str, selected: bool, enabled: bool, max_width: f32) -> (Rect, Option<Hit>)
 {
+    let max_w = max_width.max(1.0);
     if enabled {
-        let (r, hit) = button_with_theme(bp, ui, theme, s, id, at, 0.0, None, label,
-            if selected { Kind::Primary } else { Kind::Secondary }, None);
+        let (r, hit) = clamped_button(bp, ui, theme, s, id, at, None, label,
+            if selected { Kind::Primary } else { Kind::Secondary }, max_w);
         return (r, Some(hit));
     }
-    let slot = Rect::from_min_size(at, vec2(paint::pill_width(ui, false, label, s), 72.0*s));
+    let slot = Rect::from_min_size(at, vec2(paint::pill_width(ui, false, label, s).min(max_w), 72.0*s));
     if is_steam_skin(ui.ctx()) {
         use crate::bigpicture::steam_skin::{SpMetrics, SpPalette, SpTypography};
         let height = (50.0*s).max(paint::MIN_HIT_TARGET_PX).min(slot.height());
@@ -416,14 +467,16 @@ fn navigation_button(bp: &mut BigPicture, ui: &Ui, theme: &ui::Theme, s: f32, id
     (slot, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn control(bp:&mut BigPicture,ui:&Ui,f:&Frame,snap:&NativeShelfPage,
     x:&mut f32,y:&mut f32,key:&str,label:&str,selected:bool,enabled:bool)->bool {
     let left=f.view.left()+f.pad;
     let right=f.view.right()-f.pad;
-    let predicted=paint::pill_width(ui,false,label,f.s);
+    let max_w=(right-left).max(1.0);
+    let predicted=paint::pill_width(ui,false,label,f.s).min(max_w);
     if *x>left && *x+predicted>right { *x=left;*y+=76.0*f.s; }
     let (rect,hit)=navigation_button(bp,ui,&f.t,f.s,control_id(&snap.stamp,key),
-        pos2(*x,*y),label,selected,enabled);
+        pos2(*x,*y),label,selected,enabled,max_w);
     *x=rect.right()+16.0*f.s;
     hit.is_some_and(|hit|visible_hit(&hit,rect,ui,f))
 }
@@ -443,6 +496,7 @@ fn applied(bp:&mut BigPicture,f:&mut Frame,ui:&Ui,kind:NativeShelf,visit:u64,
 pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
     kind:NativeShelf,visit:u64)->f32 {
     let s=f.s;
+    let text_s=shelf_text_scale(bp,s);
     paint_steam_viewport_bg(ui,f,top);
     let mut y=top+16.0*s;
     let left=f.view.left()+f.pad;
@@ -504,7 +558,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
     }else{
         y+=76.0*s;
         y=paint::wrapped(ui.painter(),pos2(left,y),t!("Wallet currency is unknown."),
-            w::font(18.0*s),f.t.text_dim,width,usize::MAX).bottom()+12.0*s;
+            w::font(18.0*text_s),f.t.text_dim,width,usize::MAX).bottom()+12.0*s;
     }
     x=left;
     if control(bp,ui,f,&snap,&mut x,&mut y,"previous",t!("Previous"),false,snap.previous) {
@@ -515,7 +569,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
     }
     y+=76.0*s;
     let label=t!("Page {page}",page=snap.page.saturating_add(1));
-    y=paint::wrapped(ui.painter(),pos2(left,y),&label,w::font(18.0*s),f.t.text_dim,width,usize::MAX).bottom()+14.0*s;
+    y=paint::wrapped(ui.painter(),pos2(left,y),&label,w::font(18.0*text_s),f.t.text_dim,width,usize::MAX).bottom()+14.0*s;
     if let Some(action)=action && applied(bp,f,ui,kind,visit,&snap.stamp,action){return y-top;}
     match &snap.status {
         NativeShelfStatus::Loading=>{
@@ -524,7 +578,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
         },
         NativeShelfStatus::Failed=>{
             y=paint::wrapped(ui.painter(),pos2(left,y),t!("The store didn't load"),
-                w::font(22.0*s),f.t.text_dim,width,usize::MAX).bottom()+16.0*s;
+                w::font(22.0*text_s),f.t.text_dim,width,usize::MAX).bottom()+16.0*s;
             x=left;
             if control(bp,ui,f,&snap,&mut x,&mut y,"retry",t!("Try again"),false,true)
                 && applied(bp,f,ui,kind,visit,&snap.stamp,NativeShelfAction::Retry) {return y-top;}
@@ -537,7 +591,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
                 } else {
                     t!("No results on this page.")
                 };
-                y=paint::wrapped(ui.painter(),pos2(left,y),label,w::font(22.0*s),f.t.text_dim,width,usize::MAX).bottom()+18.0*s;
+                y=paint::wrapped(ui.painter(),pos2(left,y),label,w::font(22.0*text_s),f.t.text_dim,width,usize::MAX).bottom()+18.0*s;
                 // Next still follows the provider cursor, not this projection.
             }
             let clip=ui.clip_rect().intersect(f.view);
@@ -569,7 +623,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
                 } else {
                     i18n::tr_dyn("Some content ratings are temporarily unavailable. Those items are hidden.")
                 };
-                y=paint::wrapped(ui.painter(),pos2(left,y),&label,w::font(22.0*s),f.t.text_dim,width,usize::MAX)
+                y=paint::wrapped(ui.painter(),pos2(left,y),&label,w::font(22.0*text_s),f.t.text_dim,width,usize::MAX)
                     .bottom()+16.0*s;
                 x=left;
                 if control(bp,ui,f,&snap,&mut x,&mut y,"retry-ratings",t!("Try again"),false,*can_retry)
@@ -657,21 +711,114 @@ mod family_store_nav_tests {
         let mut bp = BigPicture::default();
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
+        let t = ui::Theme::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let old = Id::new("fixture previous"); let live = Id::new("fixture next");
-            let t = ui::Theme::default();
             bp.focus.current = Some(old);
             bp.focus.begin(ui, None, true);
-            let (slot, hit) = navigation_button(&mut bp, ui, &t, 1.0, old, pos2(8.0,8.0), "Previous", false, false);
+            let (slot, hit) = navigation_button(&mut bp, ui, &t, 1.0, old, pos2(8.0,8.0), "Previous", false, false, 600.0);
             assert!(slot.is_positive() && hit.is_none());
             assert!(bp.focus.controller_press_on(old));
             bp.focus.take_press();
-            let (next, hit) = navigation_button(&mut bp, ui, &t, 1.0, live, pos2(slot.right()+8.0,8.0), "Next", false, true);
+            let (next, hit) = navigation_button(&mut bp, ui, &t, 1.0, live, pos2(slot.right()+8.0,8.0), "Next", false, true, 600.0);
             assert!(next.is_positive() && hit.is_some());
             bp.focus.end_drawer_entry(&[old, live], Id::new("fixture rail"));
             assert_eq!(bp.focus.current, Some(live));
         });
         textures.finish(&mut out);
+
+        // Narrow widths (360/480px) at high scale (1.5/2.0) with long ru/fr/zh-CN labels
+        // must clamp within available content width so whole-control clip.contains_rect
+        // stays true and clean gamepad A / pointer presses activate, while occlusion still fences.
+        let labels = [
+            ("ru-price", "До 40,00 USD"),
+            ("ru-prev", "Назад"),
+            ("ru-retry", "Повторить попытку"),
+            ("ru-see-all", "Показать все"),
+            ("fr-price", "Moins de 40,00 USD"),
+            ("fr-prev", "Précédent"),
+            ("fr-retry", "Réessayer"),
+            ("fr-see-all", "Tout voir"),
+            ("zh-price", "低于 40.00 USD"),
+            ("zh-prev", "上一页"),
+            ("zh-retry", "重试"),
+            ("zh-see-all", "查看全部"),
+        ];
+        for width in [360.0_f32, 480.0_f32] {
+            for s in [1.5_f32, 2.0_f32] {
+                let pad = 24.0 * s;
+                let max_w = (width - 2.0 * pad).max(1.0);
+                let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 600.0));
+                for (tag, label) in labels {
+                    let id = Id::new(("narrow-shelf-ctl", width as u32, (s * 100.0) as u32, tag));
+                    let disabled_id = Id::new(("narrow-shelf-dis", width as u32, (s * 100.0) as u32, tag));
+                    let opener_id = Id::new(("narrow-shelf-open", width as u32, (s * 100.0) as u32, tag));
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                        ui.set_clip_rect(clip);
+                        bp.focus.current = Some(id);
+                        bp.focus.begin(ui, None, true);
+                        let (rect, hit) = navigation_button(&mut bp, ui, &t, s, id, pos2(pad, 20.0), label, false, true, max_w);
+                        let hit = hit.expect("enabled shelf control must register hit");
+                        assert!(rect.is_positive() && rect.width() <= max_w + 0.01);
+                        assert!(clip.contains_rect(rect), "clamped control {tag} ({width}px @ {s}x) must stay in clip");
+                        assert!(contained_hit(&hit, rect, clip), "clean A on clamped {tag} must activate");
+                        let occluded = Rect::from_min_max(clip.min, pos2(clip.max.x, rect.center().y));
+                        assert!(!contained_hit(&hit, rect, occluded), "whole-control occlusion fence must remain intact");
+
+                        let (dis_rect, dis_hit) = navigation_button(&mut bp, ui, &t, s, disabled_id, pos2(pad, rect.bottom() + 12.0), label, false, false, max_w);
+                        assert!(dis_rect.is_positive() && dis_rect.width() <= max_w + 0.01 && clip.contains_rect(dis_rect));
+                        assert!(dis_hit.is_none());
+                    });
+                    textures.finish(&mut out);
+
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                        ui.set_clip_rect(clip);
+                        bp.focus.current = Some(opener_id);
+                        bp.focus.begin(ui, None, true);
+                        let (open_rect, open_hit) = clamped_button(&mut bp, ui, &t, s, opener_id, pos2(pad, 20.0), Some(icons::CARET_RIGHT), label, Kind::Secondary, max_w);
+                        assert!(open_rect.is_positive() && open_rect.width() <= max_w + 0.01 && clip.contains_rect(open_rect));
+                        assert!(contained_hit(&open_hit, open_rect, clip), "clean A on clamped See all ({tag}) must activate");
+                        let occluded = Rect::from_min_max(clip.min, pos2(clip.max.x, open_rect.center().y));
+                        assert!(!contained_hit(&open_hit, open_rect, occluded), "See all occlusion fence must remain intact");
+                    });
+                    textures.finish(&mut out);
+                }
+            }
+        }
+
+        // Clean pointer press+release on a clamped narrow control (360px @ 2.0x).
+        bp.focus.current = None;
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 600.0));
+        let pad = 48.0;
+        let max_w = (360.0 - 2.0 * pad).max(1.0);
+        let ptr_id = Id::new("narrow-shelf-pointer-retry");
+        let click_pt = pos2(pad + 40.0, 20.0 + 72.0);
+        for (events, expect_activate) in [
+            (vec![egui::Event::PointerMoved(click_pt)], false),
+            (vec![egui::Event::PointerMoved(click_pt), egui::Event::PointerButton {
+                pos: click_pt, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }], false),
+            (vec![egui::Event::PointerMoved(click_pt), egui::Event::PointerButton {
+                pos: click_pt, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow), events, ..Default::default() }, |ui| {
+                ui.set_clip_rect(narrow);
+                bp.focus.begin(ui, None, false);
+                let (rect, hit) = navigation_button(&mut bp, ui, &t, 2.0, ptr_id, pos2(pad, 20.0), "Повторить попытку", false, true, max_w);
+                assert!(narrow.contains_rect(rect));
+                let hit = hit.expect("enabled pointer target");
+                assert_eq!(contained_hit(&hit, rect, narrow), expect_activate);
+            });
+            textures.finish(&mut out);
+        }
+
+        // Shelf status typography must scale with ui_text_scale_factor().
+        bp.settings.set_accessibility_for_test(
+            crate::bigpicture::system::accessibility::AccessibilityConfig {
+                ui_text_scale_pct: 150,
+                ..Default::default()
+            },
+        );
+        assert!((shelf_text_scale(&mut bp, 1.5) - 2.25).abs() < 1e-4);
     }
 
     #[test]
@@ -961,7 +1108,10 @@ mod tests {
         for s in [1.0,1.42,1.5,2.0] {
             let grid=ShelfGrid::new(780.,s,clip);
             let rect=grid.rect(pos2(30.,70.),0);
+            let card=grid.card_rect(pos2(30.,70.),0,s);
             assert!(rect.is_positive() && clip.contains_rect(rect));
+            assert!(card.bottom() >= rect.bottom() + 62.0 * s, "caption band must cover title + price/identity");
+            assert!(clip.contains_rect(card), "cover + title/price identity must fit inside 300px clip at s={s}");
             assert!((rect.width()/rect.height() - 460./215.).abs() < 0.001);
         }
 
@@ -1003,9 +1153,11 @@ mod tests {
         assert_eq!(bp.page(),shelf,"old contact cannot open the reordered neighbor");
         frame(&mut bp,&reordered,70.,start(2,border),false,None);
         frame(&mut bp,&reordered,70.,end(2,border),false,None);
-        frame(&mut bp,&reordered,90.,vec![],false,None);
-        frame(&mut bp,&reordered,90.,start(3,pt),false,None);
-        frame(&mut bp,&reordered,90.,end(3,pt),false,None); // bottom lies outside the clip
+        let occluded_pt = pos2(130., 220.);
+        assert!(!clip.contains_rect(ShelfGrid::new(780., 1.5, clip).rect(pos2(30., 190.), 0)));
+        frame(&mut bp,&reordered,190.,vec![],false,None);
+        frame(&mut bp,&reordered,190.,start(3,occluded_pt),false,None);
+        frame(&mut bp,&reordered,190.,end(3,occluded_pt),false,None); // bottom lies outside the clip
         assert_eq!(bp.page(),shelf,"whole-card occlusion still fences the visible intersection");
         frame(&mut bp,&reordered,70.,vec![],false,None);
         frame(&mut bp,&reordered,70.,start(4,pt),false,None);
