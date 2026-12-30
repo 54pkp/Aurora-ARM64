@@ -156,12 +156,38 @@ impl Scope {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Seen {
+    name: Option<String>,
     rect: Rect,
     clip: Rect,
     focused: bool,
     down: Option<RecordingContactDown>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Detail {
+    app: AppId,
+    name: String,
+}
+
+impl Detail {
+    fn row<'a>(&self, rows: Option<&'a [AccountHiddenRow]>) -> Option<&'a AccountHiddenRow> {
+        rows?.iter().find(|row| row.id == self.app && row.name == self.name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reveal {
+    app: AppId,
+    fallback: Node,
+}
+
+impl Reveal {
+    fn target(self, projection: &[&AccountHiddenRow], has_controls: bool) -> Node {
+        if projection.iter().any(|r| r.id == self.app) { Node::Card(self.app) }
+        else if has_controls { self.fallback }
+        else { Node::Back }
+    }
 }
 
 #[derive(Default)]
@@ -169,8 +195,8 @@ pub(super) struct View {
     scope: Option<Scope>,
     filter: Filter,
     sort: Sort,
-    detail: Option<AppId>,
-    reveal: Option<AppId>,
+    detail: Option<Detail>,
+    reveal: Option<Reveal>,
     last_frame: Option<u64>,
     input: PreviewInput,
     previous: BTreeMap<Node, Seen>,
@@ -189,13 +215,13 @@ impl View {
     #[cfg(test)]
     pub(super) fn open_fixture(&mut self, scope: Scope, app: AppId) {
         self.bind(scope);
-        self.detail = Some(app);
+        self.detail = Some(Detail { app, name: String::new() });
     }
 
     pub(super) fn close_detail(&mut self, scope: Scope) -> bool {
         if self.scope != Some(scope) { return false; }
-        let Some(app) = self.detail.take() else { return false; };
-        self.reveal = Some(app);
+        let Some(detail) = self.detail.take() else { return false; };
+        self.reveal = Some(Reveal { app: detail.app, fallback: Node::Back });
         self.rearm();
         true
     }
@@ -225,14 +251,16 @@ impl View {
         (true, self.input.begin(frame, down))
     }
 
-    fn accepts(&mut self, ui: &Ui, node: Node, rect: Rect, clip: Rect,
+    #[allow(clippy::too_many_arguments)]
+    fn accepts(&mut self, ui: &Ui, node: Node, name: Option<&str>, rect: Rect, clip: Rect,
         hit: &Hit, first: bool, ready: bool) -> bool {
         if !first || !super::super::recording_full_rect(rect, clip) { return false; }
-        let old = self.previous.get(&node).filter(|p| p.rect == rect && p.clip == clip);
+        let old = self.previous.get(&node)
+            .filter(|p| p.rect == rect && p.clip == clip && p.name.as_deref() == name);
         let (down, released) = if ready {
             ui.input(|i| recording_contact_edges(&i.events, rect, old.and_then(|p| p.down), old.is_some()))
         } else { (None, false) };
-        self.visible.insert(node, Seen { rect, clip, focused: hit.focused, down });
+        self.visible.insert(node, Seen { name: name.map(str::to_owned), rect, clip, focused: hit.focused, down });
         let pointer = hit.response.as_ref().is_some_and(|r| r.clicked());
         hit.activated && ready && if pointer { released }
             else { hit.focused && old.is_some_and(|p| p.focused) }
@@ -318,11 +346,9 @@ pub(super) fn draw(
     let frame = ui.ctx().cumulative_frame_nr();
     let (first, ready) = state.begin(frame, live, ui.input(|i| i.pointer.any_down()));
     if !clip.is_positive() || !s.is_finite() || s <= 0.0 { return (top, Outcome::Stay); }
-    let retired = state.detail.is_some_and(|id| !rows.is_some_and(|r| r.iter().any(|row| row.id == id)));
+    let detail_row = state.detail.as_ref().and_then(|detail| detail.row(rows));
+    let retired = detail_row.is_none() && state.close_detail(scope);
     if retired {
-        state.detail = None;
-        state.reveal = None;
-        state.rearm();
         // No existing modal response can act on the revealed browse view.
         if live { focus.pause_frame(); }
         ui.ctx().request_repaint();
@@ -331,15 +357,15 @@ pub(super) fn draw(
         egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. }
     )));
     let can_act = ready && !retired && !repeat_confirm;
-    let detail = state.detail;
-    let browse = live && detail.is_none();
+    let browse = live && detail_row.is_none();
     let left = view.left() + (38.0 * s).min(view.width() * 0.06);
     let width = (view.width() - 2.0 * (left - view.left())).max(1.0);
     let h = (42.0 * s).max(paint::MIN_HIT_TARGET_PX);
     let gap = 8.0 * s;
     let mut y = top;
     let mut action = None;
-    let chosen = browse && can_act && !focus.moved && (filter_edge || sort_edge) && rows.is_some_and(|r| !r.is_empty());
+    let has_controls = rows.is_some_and(|r| !r.is_empty());
+    let chosen = browse && can_act && !focus.moved && (filter_edge || sort_edge) && has_controls;
     if chosen && filter_edge != sort_edge {
         action = Some(if filter_edge { Node::Filter } else { Node::Sort });
     }
@@ -349,9 +375,9 @@ pub(super) fn draw(
     let back = browse_id(scope);
     if browse { *preferred = Some(back); }
     let projection = rows.map(|rs| rows_in_order(rs, state.filter, state.sort)).unwrap_or_default();
-    if browse {
-        if let Some(id) = state.reveal.take() {
-            let target = projection.iter().find(|r| r.id == id).map_or(back, |_| scope.id(Node::Card(id)));
+    if browse && first && !retired {
+        if let Some(reveal) = state.reveal.take() {
+            let target = scope.id(reveal.target(&projection, has_controls));
             focus.redirect_direction(target);
             *preferred = Some(target);
         }
@@ -362,7 +388,7 @@ pub(super) fn draw(
         (Node::Sort, t!("Sort"), Some(state.sort.label())),
         (Node::Back, t!("Back"), Some(t!("Collections"))),
     ];
-    let controls = if rows.is_some_and(|rs| !rs.is_empty()) { &all_controls[..] } else { &all_controls[2..] };
+    let controls = if has_controls { &all_controls[..] } else { &all_controls[2..] };
     // Three real, independently focusable controls. Stack them instead of
     // clipping labels/hit targets at high scale or narrow viewports.
     let across = width >= (controls.len() as f32) * 220.0 * s;
@@ -372,7 +398,7 @@ pub(super) fn draw(
         let rect = Rect::from_min_size(pos2(x, yy), vec2(cw, h));
         if browse {
             let hit = sp_row_action(ui, focus, scope.id(node), rect, clip, title, None, sub, false, s);
-            if state.accepts(ui, node, rect, clip, &hit, first, can_act && !other_edge)
+            if state.accepts(ui, node, None, rect, clip, &hit, first, can_act && !other_edge)
                 && !focus.moved && action.is_none() { action = Some(node); }
         } else if rect.intersects(clip) {
             sp_row_info(ui.painter(), rect, title, sub.unwrap_or_default(), s);
@@ -425,7 +451,7 @@ pub(super) fn draw(
                     && hit.focused && hit.response.as_ref().is_none_or(|r| !r.clicked()) {
                     focus.moved = true;
                 }
-                if browse && state.accepts(ui, node, card, clip, &hit, first, can_act && !other_edge)
+                if browse && state.accepts(ui, node, Some(&row.name), card, clip, &hit, first, can_act && !other_edge)
                     && !focus.moved && action.is_none() { action = Some(node); }
                 if card.intersects(clip) {
                     paint_capsule(ui, card, row, &hit, strip, s);
@@ -436,7 +462,7 @@ pub(super) fn draw(
         }
     }
 
-    if let Some(row) = detail.and_then(|id| rows?.iter().find(|r| r.id == id)) {
+    if let Some(row) = detail_row {
         // Same view, entirely local disclosure. Keep the child page and
         // its scroll; while showing it only Close has focusable geometry.
         let p = ui.painter().with_clip_rect(clip);
@@ -467,7 +493,7 @@ pub(super) fn draw(
             let node = Node::Close(row.id);
             *preferred = Some(scope.id(node));
             let hit = sp_row_action(ui, focus, scope.id(node), close, clip, t!("Back"), None, None, false, s);
-            if state.accepts(ui, node, close, clip, &hit, first, can_act && !other_edge) && !focus.moved {
+            if state.accepts(ui, node, Some(&row.name), close, clip, &hit, first, can_act && !other_edge) && !focus.moved {
                 action = Some(node);
             }
         } else if close.is_positive() {
@@ -480,10 +506,11 @@ pub(super) fn draw(
         Some(Node::Filter) | Some(Node::Sort) => {
             // Restore only a still eligible row after the new geometry is
             // actually registered; otherwise go to the named live control.
-            state.reveal = projection.iter().find(|r| focus.current == Some(scope.id(Node::Card(r.id)))).map(|r| r.id);
+            let control = action.expect("known filter/sort control");
+            state.reveal = projection.iter().find(|r| focus.current == Some(scope.id(Node::Card(r.id))))
+                .map(|r| Reveal { app: r.id, fallback: control });
             if action == Some(Node::Filter) { state.filter = state.filter.next(); }
             else { state.sort = state.sort.next(); }
-            let control = action.expect("known filter/sort control");
             if state.reveal.is_none() { focus.redirect_direction(scope.id(control)); }
             state.rearm();
             ui.ctx().request_repaint();
@@ -491,7 +518,8 @@ pub(super) fn draw(
         Some(Node::Card(app)) => {
             // Selection never calls a library command or opens an actionable
             // game or the Settings recovery page.
-            state.detail = Some(app);
+            let Some(row) = projection.iter().find(|row| row.id == app) else { return (y, Outcome::Stay); };
+            state.detail = Some(Detail { app, name: row.name.clone() });
             state.rearm();
             let _ = focus.take_press();
             focus.suppress_drawer_pointer();
@@ -565,14 +593,14 @@ mod tests {
         let other_account = scope(42, 4, 5, 16, PreviewParent::Manager);
         let mut v = View::default();
         v.bind(a);
-        v.detail = Some(7);
+        v.open_fixture(a, 7);
         v.filter = Filter::Never;
         assert_ne!(a.id(Node::Card(7)), b.id(Node::Card(7)));
         assert!(!v.close_detail(b));
         assert!(v.close_detail(a));
-        assert_eq!(v.reveal.take(), Some(7));
+        assert_eq!(v.reveal.take(), Some(Reveal { app: 7, fallback: Node::Back }));
         assert!(!v.close_detail(a)); // second Back goes to the real parent
-        v.detail = Some(7);
+        v.open_fixture(a, 7);
         v.bind(other_account);
         v.bind(same_account_reopen);
         assert_eq!(v.filter, Filter::All);
@@ -625,13 +653,64 @@ mod tests {
         assert!(!v.detail_open(), "a card absent in the preceding frame cannot receive carried A");
         frame(&ctx, &mut focus, &mut v, a, 4, Some(&rows), false, vec![], true, false);
         frame(&ctx, &mut focus, &mut v, a, 5, Some(&rows), true, vec![], true, false);
-        assert_eq!(v.detail, Some(7));
+        assert_eq!(v.detail.as_ref().map(|d| d.app), Some(7));
         let detail = frame(&ctx, &mut focus, &mut v, a, 6, Some(&rows), false, vec![], true, false).1;
         assert!(detail.iter().any(|text| text.contains(t!("Read-only"))));
         assert!(detail.iter().any(|text| text.contains("#7")));
         assert!(!detail.iter().any(|text| text.contains(t!("Unhide"))));
         frame(&ctx, &mut focus, &mut v, a, 7, None, true, vec![], true, false);
         assert!(!v.detail_open(), "provider loss retires retained title and input");
+    }
+
+
+    #[test]
+    fn w52_hidden_renamed_card_requires_fresh_confirmation_and_retires_old_detail() {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut v = View::default();
+        let a = scope(41, 2, 3, 10, PreviewParent::Manager);
+        let original = [fixture(7, "Original fixture", History::Unknown)];
+        let renamed = [fixture(7, "Renamed fixture", History::Unknown)];
+        let replaced = [fixture(7, "Replacement fixture", History::Unknown)];
+        focus.current = Some(a.id(Node::Card(7)));
+        frame(&ctx, &mut focus, &mut v, a, 1, Some(&original), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 2, Some(&original), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 3, Some(&renamed), true, vec![], true, false);
+        assert!(!v.detail_open());
+        frame(&ctx, &mut focus, &mut v, a, 4, Some(&renamed), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 5, Some(&renamed), true, vec![], true, false);
+        assert_eq!(v.detail.as_ref().map(|d| d.name.as_str()), Some("Renamed fixture"));
+        let (_, labels) = frame(&ctx, &mut focus, &mut v, a, 6, Some(&replaced), true, vec![], true, false);
+        assert!(!v.detail_open());
+        assert!(!labels.iter().any(|text| text.contains(t!("Read-only"))));
+        assert!(!labels.iter().any(|text| text.contains("Renamed fixture")));
+        frame(&ctx, &mut focus, &mut v, a, 7, Some(&replaced), false, vec![], true, false);
+        assert_eq!(focus.current, Some(a.id(Node::Card(7))));
+        frame(&ctx, &mut focus, &mut v, a, 8, Some(&replaced), true, vec![], true, false);
+        assert!(v.detail_open());
+        let remaining = [fixture(8, "Different fixture", History::Unknown)];
+        frame(&ctx, &mut focus, &mut v, a, 9, Some(&remaining), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 10, Some(&remaining), false, vec![], true, false);
+        assert!(!v.detail_open());
+        assert_eq!(focus.current, Some(a.id(Node::Back)));
+    }
+
+    #[test]
+    fn w52_hidden_empty_filter_returns_to_real_filter_not_an_unrelated_card() {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut v = View::default();
+        let a = scope(41, 2, 3, 10, PreviewParent::LibraryRoot);
+        let rows = [fixture(7, "Fixture never played", History::Never)];
+        focus.current = Some(a.id(Node::Card(7)));
+        frame(&ctx, &mut focus, &mut v, a, 1, Some(&rows), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 2, Some(&rows), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 3, Some(&rows), true, vec![], true, true);
+        let (_, labels) = frame(&ctx, &mut focus, &mut v, a, 4, Some(&rows), false, vec![], true, false);
+        assert_eq!(v.filter, Filter::Played);
+        assert!(!v.detail_open());
+        assert_eq!(focus.current, Some(a.id(Node::Filter)));
+        assert!(labels.iter().any(|s| s.contains(t!("No matching hidden games"))));
     }
 
     #[test]
@@ -658,6 +737,6 @@ mod tests {
         frame(&ctx, &mut focus, &mut v, a, 7, Some(&rows), false, vec![], true, false);
         frame(&ctx, &mut focus, &mut v, a, 8, Some(&rows), false, pointer(true), true, false);
         frame(&ctx, &mut focus, &mut v, a, 9, Some(&rows), false, pointer(false), true, false);
-        assert_eq!(v.detail, Some(7), "new contact on same fully painted card only opens local detail");
+        assert_eq!(v.detail.as_ref().map(|d| d.app), Some(7), "new contact on same fully painted card only opens local detail");
     }
 }
