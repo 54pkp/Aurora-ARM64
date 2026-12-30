@@ -6507,6 +6507,10 @@ fn show_with_geometry(
         },
         wake_after: None,
     };
+    #[cfg(target_os = "linux")]
+    let decky_update_dot=drawer.decky.update_dot(f,ui.ctx());
+    #[cfg(not(target_os = "linux"))]
+    let decky_update_dot=false;
     let (header_close, tab_clicked, steam_rail_activation) = if let Some(layout) = steam_layout {
         let rail_click = draw_steam_header_and_rail_calibrated(
             active_rail_tabs,
@@ -6518,6 +6522,7 @@ fn show_with_geometry(
             active,
             &palette,
             steam_rail_badges(&f.app.state),
+            decky_update_dot,
             decky_rail_focus,
             acc_high_contrast,
             Some(&mut rail_icon_paint),
@@ -8028,6 +8033,7 @@ fn draw_steam_header_and_rail_calibrated(
     active: bool,
     palette: &SteamSkinPalette,
     badges: (usize, usize),
+    decky_update_dot: bool,
     decky_rail_focus: Option<Id>,
     acc_high_contrast: bool,
     mut icon_paint: Option<&mut QamRailIconPaint<'_>>,
@@ -8099,6 +8105,10 @@ fn draw_steam_header_and_rail_calibrated(
             SteamRailTab::Friends => friend_messages,
             _ => 0,
         };
+        #[cfg(target_os = "linux")]
+        let orange_dot=tab==SteamRailTab::Decky&&decky_update_dot;
+        #[cfg(not(target_os = "linux"))]
+        let orange_dot={let _=decky_update_dot;false};
         if let Some(paint) = icon_paint.as_deref_mut() {
             let frame = QamRailIconFrame {
                 animate: paint.frame.animate && rect.intersect(p.clip_rect()).is_positive(),
@@ -8110,11 +8120,11 @@ fn draw_steam_header_and_rail_calibrated(
                 paint.wake_after = Some(paint.wake_after.map_or(wait, |prior| prior.min(wait)));
             }
             qam::panel_paint::paint_qam_rail_tab_scaled(
-                &p, rect, tab.panel_icon(), selected, hit.focused, false, unread, s, scale,
+                &p, rect, tab.panel_icon(), selected, hit.focused, orange_dot, unread, s, scale,
             );
         } else {
             qam::panel_paint::paint_qam_rail_tab(
-                &p, rect, tab.panel_icon(), selected, hit.focused, false, unread, s,
+                &p, rect, tab.panel_icon(), selected, hit.focused, orange_dot, unread, s,
             );
         }
     }
@@ -19650,7 +19660,7 @@ fn w05_steam_qam_live_host_selects_native_drawer_but_keeps_standard_launcher() {
                     layout,
                     true,
                     &SteamSkinPalette::steam_deck_dark(),
-                    (0, 0),
+                    (0, 0), false,
                     None,
                     false,
                     None,
@@ -19858,6 +19868,45 @@ fn w92_steam_airplane_and_wifi_ssh_guard_protects_radios_silently() {
     assert!(steam_radio_toggle_allowed(false, false));
 }
 
+#[cfg(all(test,target_os="linux"))]
+#[test]
+fn w52_decky_update_dot_reaches_both_calibrated_rail_painters_only_on_decky(){
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
+    for pct in [100,125,142,150]{
+        let (layout,s)=rail::compute_calibrated_qam_layout(screen,1.0,1.0,pct,false,1.0,true);
+        let slot=rail::compute_calibrated_rail_slots(layout.rail_rect,STEAM_RAIL_TABS,s)
+            .into_iter().find(|slot|slot.tab==SteamRailTab::Decky).unwrap().rect;
+        for scaled in [false,true]{
+            for marker in [false,true]{
+                let mut focus=Focus::default();
+                focus.current=Some(SteamRailTab::Help.tab_id());
+                let mut tweens=[None;STEAM_RAIL_TABS_WITH_VOICE.len()];
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    let mut clip=clipped_child(ui,layout.panel_rect,layout.panel_rect.intersect(layout.bounds));
+                    focus.begin(&clip,None,false);
+                    let mut paint=QamRailIconPaint{tweens:&mut tweens,
+                        frame:QamRailIconFrame{now:1.0,frame:ctx.cumulative_frame_nr(),epoch:1,animate:true},wake_after:None};
+                    let _=draw_steam_header_and_rail_calibrated(STEAM_RAIL_TABS,SteamRailTab::Help,
+                        &mut focus,&mut clip,s,layout,true,&SteamSkinPalette::steam_deck_dark(),(0,0),
+                        marker,None,false,scaled.then_some(&mut paint));
+                });
+                out.textures_delta.clear();
+                let dots:Vec<_>=out.shapes.iter().filter_map(|shape|match &shape.shape{
+                    egui::Shape::Circle(c) if c.fill==qam::panel_paint::QamPalette::PLUGIN_DOT_ORANGE=>Some(c),
+                    _=>None,
+                }).collect();
+                assert_eq!(dots.len(),if marker{1}else{0},"scaled={scaled} pct={pct}");
+                if let Some(dot)=dots.first(){
+                    assert!(slot.contains_rect(Rect::from_center_size(dot.center,vec2(2.0*dot.radius,2.0*dot.radius))));
+                    assert!(dot.center.x>slot.center().x&&dot.center.y<slot.center().y);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn w92_steam_decky_tab_hides_duplicate_outer_header_and_reclaims_top_space() {
@@ -19901,7 +19950,7 @@ fn w92_steam_decky_tab_hides_duplicate_outer_header_and_reclaims_top_space() {
                 layout,
                 true,
                 &SteamSkinPalette::steam_deck_dark(),
-                (0, 0),
+                (0, 0), false,
                 None,
                 false,
                 None,
@@ -20069,7 +20118,7 @@ fn sh2_qam_outer_backdrop_is_identical_across_all_tabs_and_decoupled_from_decky_
                     layout,
                     true,
                     &palette,
-                    (0, 0),
+                    (0, 0), false,
                     None,
                     false,
                     None,
@@ -20189,7 +20238,7 @@ fn sh2_qam_has_zero_legacy_tab_split_stock_exclusion_or_redundant_decky_header()
                 layout,
                 true,
                 &SteamSkinPalette::steam_deck_dark(),
-                (0, 0),
+                (0, 0), false,
                 None,
                 false,
                 None,

@@ -355,6 +355,65 @@ fn w52_plugin_focus_catalog() -> Catalog {
 }
 
 #[test]
+fn w52_update_dot_requires_current_successful_unique_trusted_newer_catalog(){
+    let now=Instant::now();
+    let scope=UpdateDotScope{owner:7,login:11,actor:13};
+    let fixture=|entries:Vec<staging::StorePluginEntry>|{
+        let mut page=Management::default();let mut section=SectionState::default();
+        page.open(&mut section);
+        page.sync_update_dot_scope(Some(scope));
+        page.catalog=Some(w52_plugin_focus_catalog());
+        page.notice=Notice::Ready;
+        page.dot_catalog_read=Some((scope,now));
+        page.store.updates_checked=true;
+        page.store.dot_checked=Some((scope,now));
+        page.store.entries=Some(entries);
+        page
+    };
+    let newer=w47_store_entry("Alpha","2.0","unique.zip");
+    let mut page=fixture(vec![newer.clone()]);
+    page.publish_update_dot(now);
+    let receipt=page.update_dot.expect("actual trusted newer candidate");
+    assert_eq!(receipt.remaining(scope,now),Some(UPDATE_DOT_FRESHNESS));
+    for stale in [UpdateDotScope{owner:9,..scope},UpdateDotScope{login:12,..scope},UpdateDotScope{actor:14,..scope}]{
+        assert!(receipt.remaining(stale,now).is_none());
+    }
+    assert!(receipt.remaining(scope,now+UPDATE_DOT_FRESHNESS).is_none());
+    for entries in [vec![w47_store_entry("Alpha","1.0","same.zip")],
+                    vec![newer.clone(),newer.clone()],
+                    vec![w47_store_entry("Alpha","nightly","unknown.zip")],
+                    vec![w47_store_entry("Alpha","3.0-rc","unknown.zip")],
+                    vec![w47_store_entry("Alpha","0.9","older.zip")],
+                    vec![w47_store_entry("Missing","2.0","unknown.zip")]]{
+        let mut page=fixture(entries);page.publish_update_dot(now);assert!(page.update_dot.is_none());
+    }
+    let mut page=fixture(vec![newer.clone()]);
+    page.catalog.as_mut().unwrap().local.plugins[0].version=None;
+    page.publish_update_dot(now);assert!(page.update_dot.is_none());
+    let mut page=fixture(vec![newer.clone()]);
+    let duplicate=page.catalog.as_ref().unwrap().local.plugins[0].clone();
+    page.catalog.as_mut().unwrap().local.plugins.push(duplicate);
+    page.publish_update_dot(now);assert!(page.update_dot.is_none());
+    let mut page=fixture(vec![newer.clone()]);
+    page.catalog.as_mut().unwrap().local.plugins.remove(0); // removed/uninstalled
+    page.publish_update_dot(now);assert!(page.update_dot.is_none());
+    let mut page=fixture(vec![newer.clone()]);
+    page.store.failed=true;
+    page.publish_update_dot(now);assert!(page.update_dot.is_none());
+    page.store.failed=false;page.store.updates_checked=false;
+    page.publish_update_dot(now);assert!(page.update_dot.is_none());
+    let mut page=fixture(vec![newer.clone()]);
+    page.dot_catalog_read=Some((scope,now-UPDATE_DOT_FRESHNESS));
+    page.publish_update_dot(now);assert!(page.update_dot.is_none());
+    let mut page=fixture(vec![newer]);
+    page.publish_update_dot(now);assert!(page.update_dot.is_some());
+    page.sync_update_dot_scope(Some(UpdateDotScope{actor:14,..scope}));
+    assert!(page.update_dot.is_none()&&page.store.dot_checked.is_none());
+    page.sync_update_dot_scope(Some(scope));page.publish_update_dot(now);
+    assert!(page.update_dot.is_none(),"same-value scope return cannot revive old receipt");
+}
+
+#[test]
 fn w52_plugin_focus_current_filtered_row_excludes_duplicate_or_retired_identity() {
     let mut catalog = w52_plugin_focus_catalog();
     let id = Selection::Loader(1).id(&catalog).unwrap();
