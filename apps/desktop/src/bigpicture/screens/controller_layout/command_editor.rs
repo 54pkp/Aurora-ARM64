@@ -47,6 +47,16 @@ pub(super) fn face_neutral(states: impl IntoIterator<Item=(u16,u16)>) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum InputPass { Live, Repeated, Unfocused }
 
+pub(super) fn raw_input_live(ui:&egui::Ui)->bool {
+    ui.input(|i|i.raw.focused && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
+        && !i.raw.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))))
+}
+
+// Compare the exact opaque source and endpoint, never a display caption or row index.
+pub(super) fn exact_return_scope<S:PartialEq,E:PartialEq>(expected:(&S,&E), current:(Option<&S>,Option<&E>))->bool {
+    current.0==Some(expected.0) && current.1==Some(expected.1)
+}
+
 pub(super) fn raw_neutral(ui:&egui::Ui,pad_neutral:bool)->(bool,InputPass) {
     ui.input(|i|{
         let keys=[egui::Key::Enter,egui::Key::Space,egui::Key::Escape];
@@ -126,6 +136,13 @@ impl Draft {
     }
     pub(super) fn revision(&self)->u64 {self.revision}
     pub(super) fn changed(&self)->bool {self.edit!=self.original}
+    pub(super) fn retire_input(&mut self) {
+        if !self.before_first_paint || self.armed {
+            self.revision=self.revision.saturating_add(1);
+        }
+        self.before_first_paint=true;
+        self.armed=false;
+    }
     pub(super) fn allow_pass(&mut self, real:bool, neutral:bool, pass:InputPass)->bool {
         // Root Back happens before this paint. Never re-arm a replacement
         // row merely because a second frame has passed with A/Enter held.
@@ -280,7 +297,8 @@ impl Draft {
         };
         // Stable typed row identity, not caption or old ordinal. Reopened
         // subpages restore the exact command while it exists.
-        let selected=self.focus.and_then(|row|rows.iter().position(|(r,_)|*r==row)).unwrap_or(0);
+        let selected=self.focus.map_or(0,|row|rows.iter().position(|(r,_)|*r==row)
+            .or_else(||rows.iter().position(|(r,_)|matches!(r,Back|Cancel))).unwrap_or(0));
         (title,rows,selected)
     }
 
@@ -662,6 +680,27 @@ mod tests {
         let mut committed=Draft::new(None,Some(&p)).unwrap();
         committed.choose(Main(7));committed.choose(EditTiming(7));
         assert_eq!(selected(&committed),ChooseTiming(750),"saved exact value survives reopen");
+    }
+
+    #[test]
+    fn m24s_native_command_loss_retires_input_and_missing_row_never_selects_other_command(){
+        use Row::*;
+        let starting=NativeCommandProgram{commands:vec![
+            NativeCommand{id:7,target:NativeTarget::X,activator:NativeActivator::LongPress{hold_ms:647},subcommands:vec![NativeTarget::B]},
+            NativeCommand{id:11,target:NativeTarget::X,activator:NativeActivator::DoublePress{window_ms:357},subcommands:vec![NativeTarget::Y]},
+        ]};
+        let mut d=Draft::new(None,Some(&starting)).unwrap();
+        d.choose(Main(11));d.choose(OpenSub(11,0));d.choose(EditTarget(Slot::Sub(11,0)));
+        assert!(!d.allow_pass(true,true,InputPass::Live));assert!(d.allow_pass(true,false,InputPass::Live));
+        let prior=d.revision();d.retire_input();assert_ne!(prior,d.revision());
+        assert!(!d.allow_pass(true,false,InputPass::Live));assert!(!d.allow_pass(true,true,InputPass::Live));
+        assert!(d.allow_pass(true,false,InputPass::Live));assert!(d.back());assert!(d.back());
+        assert!(d.back());assert_eq!(d.options().1[d.options().2].0,Main(11));
+        d.focus=Some(Main(999));assert_eq!(d.options().1[d.options().2].0,Cancel);
+        assert_eq!(d.choose(Cancel),Decision::Cancel);assert!(!d.changed());
+        assert!(exact_return_scope((&"drive-key",&7),(Some(&"drive-key"),Some(&7))));
+        assert!(!exact_return_scope((&"drive-key",&7),(Some(&"walk-key"),Some(&7))));
+        assert!(!exact_return_scope((&"drive-key",&7),(Some(&"drive-key"),Some(&8))));
     }
 
     #[test]

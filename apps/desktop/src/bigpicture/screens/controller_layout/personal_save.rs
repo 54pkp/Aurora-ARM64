@@ -133,6 +133,10 @@ impl Request {
             PrivateSetOperation::Rename(key)=>A::guarded_private_set_title(scope,choice,digest,Some(key),&self.draft,live),
             PrivateSetOperation::LegacyStartup=>A::guarded_private_startup(scope,choice,digest,self.startup.as_deref(),live),
             PrivateSetOperation::Author(author)=>match author{
+                action_set_editor::Operation::CopyBase{parent}=>
+                    A::guarded_private_set_copy(scope,choice,digest,parent,&self.draft,||live()
+                        && controller_config_store().try_lock().ok().is_some_and(|store|
+                            action_set_editor::copy_allowed(&self.source,&store.get(p.visit.game),parent))),
                 action_set_editor::Operation::AddLayer{parent}=>
                     A::guarded_private_layer(scope,choice,digest,parent,None,Some(&self.draft),live),
                 action_set_editor::Operation::RenameLayer{parent,key}=>
@@ -204,6 +208,19 @@ fn save_selection(request:&Request, observed:&ActionSetContext, index:usize,leas
     *store=next;true
 }
 
+// The display parser resolves group definitions in document order. Verify
+// the new named row really exposes the copied bindings, before any write and
+// again on the independent reread (including the display's global limits).
+fn copy_projection_matches(sets:&[client::ActionSetSummary],parent:&str,key:&str,title:&str)->bool{
+    let only=|name:&str|{
+        let mut all=sets.iter().filter(|row|row.name==name);
+        let row=all.next()?;
+        (!row.is_layer && all.next().is_none()).then_some(row)
+    };
+    parent!=key && only(parent).zip(only(key)).is_some_and(|(source,copy)|
+        copy.title==title && source.bindings==copy.bindings)
+}
+
 fn work(request:&Request,lease:&Lease)->Receipt{
     let scope=request.proof.visit;
     if !lease.current(){return Receipt::rejected();}
@@ -219,14 +236,25 @@ fn work(request:&Request,lease:&Lease)->Receipt{
         }else{Receipt::unconfirmed(revision)};
     }
     if !private_set_draft_valid(&current,&request.op,&request.draft){return Receipt::rejected();}
+    if let PrivateSetOperation::Author(action_set_editor::Operation::CopyBase{parent})=&request.op {
+        let Some(store)=snapshot_config() else{return Receipt::rejected();};
+        if read_controller_config_strict(&controller_config_path()).ok().as_ref()!=Some(&store)
+            || !action_set_editor::copy_allowed(&current,&store.get(scope.game),parent){return Receipt::rejected();}
+    }
     let author_before=if matches!(&request.op,PrivateSetOperation::Author(_)){
         let Some(store)=snapshot_config()else{return Receipt::rejected();};Some(store.get(scope.game))
     }else{None};
     let author_selected=author_before.as_ref().and_then(|cfg|current.selected(cfg))
         .and_then(|i|current.sets.get(i)).map(|set|set.name.clone());
+    if let PrivateSetOperation::Author(action_set_editor::Operation::CopyBase{parent})=&request.op
+        && author_selected.as_deref()!=Some(parent.as_str()){return Receipt::rejected();}
     let author_plan=if let PrivateSetOperation::Author(author)=&request.op{
         let mut draft=current.document.clone();
         let Ok(key)=author.edit(&mut draft,&request.draft)else{return Receipt::rejected();};
+        if let action_set_editor::Operation::CopyBase{parent}=author {
+            let (_,sets)=client::parse_vdf_summary(&draft.write());
+            if !copy_projection_matches(&sets,parent,&key,&request.draft){return Receipt::rejected();}
+        }
         Some((draft,key))
     }else{None};
     let rename_key=match &request.op{
@@ -264,7 +292,11 @@ fn work(request:&Request,lease:&Lease)->Receipt{
     let base_index=if let Some((draft,planned_key))=author_plan{
         if readback.document!=draft || readback.revision!=revision || readback.digest!=digest || planned_key!=key{
             return unconfirmed();
-        }None
+        }
+        if let PrivateSetOperation::Author(action_set_editor::Operation::CopyBase{parent})=&request.op
+            && (private_set_receipt_index(&readback,revision,&digest,&key,&request.draft).is_none()
+                || !copy_projection_matches(&readback.sets,parent,&key,&request.draft)){return unconfirmed();}
+        None
     }else{
         let Some(index)=private_set_receipt_index(&readback,revision,&digest,&key,&request.draft)else{return unconfirmed();};
         Some(index)
@@ -767,6 +799,26 @@ mod tests {
         assert_eq!(save_copy(|| Err::<(), _>(Unavailable), || false), CopySave::Retire);
         assert_eq!(save_copy(|| Err::<(), _>(Conflict), || panic!("stale record")), CopySave::Retire);
         assert_eq!(save_copy(|| Err::<(), _>(Invalid), || panic!("invalid payload")), CopySave::Retire);
+    }
+
+    #[test]
+    fn m24z_copy_projection_requires_visible_bindings_name_and_one_unique_key(){
+        let mut d=LayoutDocument::parse(r#""controller_mappings"{
+            "group"{"id" "8" "mode" "four_buttons" "inputs"{"button_a"{
+                "activators"{"Full_Press"{"bindings"{"binding" "xinput_button Y"}}}}}}
+            "preset"{"id" "0" "name" "Walk" "group_source_bindings"{"8" "button_diamond active"}}
+        }"#).unwrap();
+        let key=d.copy_action_set("Walk","Independent").unwrap();
+        let reopened=LayoutDocument::parse(&d.write()).unwrap();
+        let (_,mut rows)=client::parse_vdf_summary(&reopened.write());
+        assert!(!rows.iter().find(|r| r.name=="Walk").unwrap().bindings.is_empty());
+        assert!(copy_projection_matches(&rows,"Walk",&key,"Independent"));
+        assert!(!copy_projection_matches(&rows,"Walk",&key,"Wrong"));
+        let i=rows.iter().position(|r|r.name==key).unwrap();
+        let original=rows[i].clone();
+        rows[i].bindings.clear();assert!(!copy_projection_matches(&rows,"Walk",&key,"Independent"));
+        rows[i]=original.clone();rows.push(original);
+        assert!(!copy_projection_matches(&rows,"Walk",&key,"Independent"));
     }
 
     #[test]

@@ -3,6 +3,7 @@ use super::*;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(super) enum Operation {
+    CopyBase { parent:String },
     AddLayer { parent:String },
     RenameLayer { parent:String, key:String },
     DeleteLayer { parent:String, key:String },
@@ -11,6 +12,7 @@ pub(super) enum Operation {
 impl Operation {
     pub(super) fn label(&self)->&'static str{
         match self {
+            Self::CopyBase{..}=>t!("Copy"),
             Self::AddLayer{..}=>t!("Add Action Layer"),
             Self::RenameLayer{..}=>t!("Rename Action Layer"),
             Self::DeleteLayer{..}=>t!("Delete Action Layer"),
@@ -19,6 +21,7 @@ impl Operation {
     }
     pub(super) fn stable_id(&self)->String{
         match self{
+            Self::CopyBase{parent}=>format!("copy-base:{parent:?}"),
             Self::AddLayer{parent}=>format!("add:{parent:?}"),
             Self::RenameLayer{parent,key}=>format!("rename:{parent:?}:{key:?}"),
             Self::DeleteLayer{parent,key}=>format!("delete:{parent:?}:{key:?}"),
@@ -26,12 +29,12 @@ impl Operation {
         }
     }
     pub(super) fn parent_key(&self)->&str {
-        match self {Self::AddLayer{parent}|Self::RenameLayer{parent,..}
+        match self {Self::CopyBase{parent}|Self::AddLayer{parent}|Self::RenameLayer{parent,..}
             |Self::DeleteLayer{parent,..}|Self::Ordinary{parent,..}=>parent}
     }
     fn layer_key(&self)->Option<&str> {
         match self {Self::RenameLayer{key,..}|Self::DeleteLayer{key,..}=>Some(key),
-            Self::Ordinary{layer,..}=>layer.as_deref(),Self::AddLayer{..}=>None}
+            Self::Ordinary{layer,..}=>layer.as_deref(),Self::CopyBase{..}|Self::AddLayer{..}=>None}
     }
 
     // After the signed deletion, prefer the next surviving sibling; for a
@@ -59,6 +62,7 @@ impl Operation {
             matches.next().is_some_and(|(_,_,enabled)|*enabled) && matches.next().is_none()
         };
         if live(self){return Some(self.clone());}
+        if matches!(self, Self::CopyBase{..}) { return None; }
         let parent=self.parent_key().to_owned();
         if let Some(key)=self.layer_key(){
             let same=Self::RenameLayer{parent:parent.clone(),key:key.to_owned()};
@@ -67,13 +71,14 @@ impl Operation {
         let parent=Self::AddLayer{parent};
         live(&parent).then_some(parent)
     }
-    pub(super) fn starts_keyboard(&self)->bool{matches!(self,Self::AddLayer{..}|Self::RenameLayer{..})}
+    pub(super) fn starts_keyboard(&self)->bool{matches!(self,Self::CopyBase{..}|Self::AddLayer{..}|Self::RenameLayer{..})}
     pub(super) fn rename_key(&self)->Option<&str>{match self{Self::RenameLayer{key,..}=>Some(key),_=>None}}
     pub(super) fn target_label(&self, doc: &LayoutDocument) -> String {
         target_caption(self, ScopeCaptions::read(doc).as_ref())
     }
     pub(super) fn draft(&self,doc:&LayoutDocument)->Option<String>{
         match self {
+            Self::CopyBase{parent}=>doc.editable_action_sets().ok()?.iter().any(|(key,_)|key==parent).then(String::new),
             Self::AddLayer{..}=>Some(String::new()),
             Self::RenameLayer{parent,key}=>doc.editable_action_layers().ok()?.into_iter()
                 .find(|(id,_,p)|id==key&&p==parent).map(|(_,title,_)|title),
@@ -84,6 +89,7 @@ impl Operation {
     }
     pub(super) fn edit(&self,doc:&mut LayoutDocument,draft:&str)->Result<String,&'static str>{
         match self {
+            Self::CopyBase{parent}=>doc.copy_action_set(parent,draft),
             Self::AddLayer{parent}=>doc.add_authored_layer(parent,draft),
             Self::RenameLayer{parent,key}=>{doc.rename_authored_layer(parent,key,draft)?;Ok(key.clone())},
             Self::DeleteLayer{parent,key}=>{doc.remove_authored_layer(parent,key)?;Ok(key.clone())},
@@ -97,6 +103,7 @@ impl Operation {
     pub(super) fn commit(&self,ctx:&ActionSetContext,account:u32,app:AppId,draft:&str)->Result<(u64,String,String),String>{
         use client::ActionSetSummary as A;
         match self {
+            Self::CopyBase{..}=>Err("Copy requires the guarded selection worker.".to_owned()),
             Self::AddLayer{parent}=>A::add_custom_layer(account,app,ctx.revision,&ctx.choice,&ctx.digest,parent,draft),
             Self::RenameLayer{parent,key}=>A::rename_custom_layer(account,app,ctx.revision,&ctx.choice,&ctx.digest,parent,key,draft),
             Self::DeleteLayer{parent,key}=>A::remove_custom_layer(account,app,ctx.revision,&ctx.choice,&ctx.digest,parent,key),
@@ -139,6 +146,11 @@ impl ScopeCaptions {
         named_caption(key, name,
             self.layers.iter().filter(|(_, n, p)| p == parent && n == name).count() > 1)
     }
+}
+
+pub(super) fn base_set_caption(rows:&[(String,String)], key:&str, title:&str)->String {
+    let title=inline_caption(title);
+    named_caption(key,&title,rows.iter().filter(|(_,name)|inline_caption(name)==title).count()>1)
 }
 
 fn named_caption(key: &str, name: &str, duplicate: bool) -> String {
@@ -237,6 +249,31 @@ pub(super) fn rows(ctx: &ActionSetContext) -> Vec<(Operation, String, bool)> {
     document_rows(&ctx.document)
 }
 
+// Unlike rename rows, copy has one source: the currently selected, exact base.
+pub(super) fn copy_allowed(ctx:&ActionSetContext, cfg:&GameControllerConfig, parent:&str)->bool {
+    let Some(i)=ctx.selected(cfg) else{return false;};
+    let Some(identity)=ctx.identity(i) else{return false;};
+    matches!(ctx.choice, BindingChoice::Custom(_))
+        && ctx.scope.get("layout_sha256").and_then(|v|v.as_str())==Some(ctx.digest.as_str())
+        && ctx.sets[i].name==parent && !ctx.sets[i].is_layer
+        && cfg.native_bindings.is_empty() && cfg.native_axes.is_empty() && cfg.rear_program_groups.is_empty()
+        && cfg.action_set_history.len()<128
+        && !cfg.action_set_history.iter().chain(cfg.action_set_scope.iter()).any(|other|
+            other!=&identity && other.get("layout_sha256")==identity.get("layout_sha256"))
+}
+
+pub(super) fn copy_row(ctx:&ActionSetContext,cfg:&GameControllerConfig)->Option<(Operation,String,bool)>{
+    if !matches!(ctx.choice,BindingChoice::Custom(_)){return None;}
+    let index=ctx.selected(cfg)?;
+    let parent=&ctx.sets.get(index)?.name;
+    let enabled=copy_allowed(ctx,cfg,parent);
+    let mut label=format!("{}: {}", t!("Action Set"),ctx.overview_set_label(index)?);
+    if !enabled {
+        label.push_str("\nExisting scoped controller bindings or selections cannot be safely carried to a new layout revision.");
+    }
+    Some((Operation::CopyBase{parent:parent.clone()},label,enabled))
+}
+
 fn document_rows(doc: &LayoutDocument) -> Vec<(Operation, String, bool)> {
     let Some(scope) = ScopeCaptions::read(doc) else { return vec![]; };
     let mut rows = Vec::new();
@@ -304,6 +341,16 @@ mod tests{
         assert!(Operation::DeleteLayer{parent:"Drive".into(),key:key.clone()}.edit(&mut doc.clone(),"").is_err());
         assert!(op.edit(&mut doc.clone(),"key_press A").is_err());
         assert_ne!(op.stable_id(),Operation::Ordinary{parent:"Walk".into(),layer:Some(key),control:client::Control::B}.stable_id());
+    }
+    #[test]
+    fn m24s_base_set_rename_caption_retains_duplicate_keys_and_long_label() {
+        let title="\u{64cd}\u{4f5c}\u{96c6} Long mixed label ".repeat(8);
+        let rows=vec![("Walk".into(),title.clone()),("Drive".into(),format!(" {title}\n"))];
+        assert!(base_set_caption(&rows,"Walk",&title).starts_with("[Walk] "));
+        let drive=base_set_caption(&rows,"Drive",&title);
+        assert!(drive.starts_with("[Drive] ") && drive.contains("Long mixed label"));
+        assert!(!drive.contains('\n'));
+        assert_eq!(base_set_caption(&rows,"New",""),"New");
     }
     fn duplicate_title_document() -> LayoutDocument {
         let title = "\u{64cd}\u{4f5c}\u{96c6} Ansicht tr\u{e8}s longue \u{434}\u{43b}\u{438}\u{43d}\u{43d}\u{430}\u{44f} ".repeat(4);

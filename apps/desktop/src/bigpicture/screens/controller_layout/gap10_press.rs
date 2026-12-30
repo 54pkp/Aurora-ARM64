@@ -207,6 +207,21 @@ impl BackdropGesture {
     }
 }
 
+fn choice_caption(p:&egui::Painter,bounds:Rect,value:&str,size:f32)->std::sync::Arc<egui::Galley> {
+    // Preserve the normal font where it fits, then measure the exact full
+    // caption at one smaller size before eliding at the geometric boundary.
+    let layout=|size:f32,max_rows:usize| {
+        let mut job=egui::text::LayoutJob::simple(value.to_owned(),w::font_medium(size),
+            Color32::PLACEHOLDER,bounds.width().max(1.0));
+        job.wrap.break_anywhere=true;job.wrap.max_rows=max_rows;
+        p.layout_job(job)
+    };
+    let first=layout(size,2);
+    if !first.elided && first.size().y<=bounds.height(){return first;}
+    let compact=layout(size*0.82,2);
+    if compact.size().y<=bounds.height(){compact}else{layout(size*0.82,1)}
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     ui: &Ui,
@@ -253,6 +268,15 @@ pub(super) fn draw(
             color,
             (r.width() - 92.0 * u).max(1.0),
         );
+    };
+    // Choice and Back captions have their own actual decision rectangle.
+    // Two-line fit must not intrude into the selected check/icon lane.
+    let choice_text = |r: Rect, value: &str, size: f32, color: Color32| {
+        let bounds=Rect::from_min_max(pos2(r.left()+29.0*u,r.top()+8.0*u),
+            pos2(r.right()-63.0*u,r.bottom()-8.0*u));
+        let galley=choice_caption(&canvas,bounds,value,size*u);
+        canvas.with_clip_rect(clip.intersect(bounds)).galley(
+            pos2(bounds.left(),bounds.center().y-galley.size().y*0.5),galley,color);
     };
     // The left side is the currently edited branch and live local context,
     // not fabricated Steam commands. Only Back and the six real modes are targets.
@@ -317,9 +341,8 @@ pub(super) fn draw(
         focus.hide_ring();
         canvas.rect_filled(back, 0, Color32::WHITE);
     }
-    text(
+    choice_text(
         back,
-        back.center().y,
         t!("Back to R5 commands"),
         29.0,
         if back_hit.focused { dark } else { ink },
@@ -332,7 +355,7 @@ pub(super) fn draw(
             focus.hide_ring();
             canvas.rect_filled(r, 0, Color32::WHITE);
         }
-        text(r, r.center().y, r5_press_label(mode), 30.0, color);
+        choice_text(r, r5_press_label(mode), 30.0, color);
         if i == selected {
             canvas.text(
                 pos2(r.right() - 28.0 * u, r.center().y),
@@ -626,6 +649,26 @@ mod tests {
             frame(vec![button(outside, false), egui::Event::PointerGone]),
             Some(Intent::Back)
         );
+    }
+
+    #[test]
+    fn m24s_gap10_long_choice_caption_stays_inside_action_and_check_lane() {
+        for scale in [1.0,1.42,1.5] {
+            let ctx=egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0*scale,1080.0*scale));
+            let sheet=Sheet::fit(screen,screen,scale).unwrap();
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                let row=sheet.choice(2);
+                let bounds=Rect::from_min_max(pos2(row.left()+29.0*scale,row.top()+8.0*scale),
+                    pos2(row.right()-63.0*scale,row.bottom()-8.0*scale));
+                let caption="Long press \u{957f}\u{6309} \u{0414}\u{043b}\u{0438}\u{043d}\u{043d}\u{043e}\u{0435} \u{043d}\u{0430}\u{0436}\u{0430}\u{0442}\u{0438}\u{0435}";
+                let galley=choice_caption(ui.painter(),bounds,caption,30.0*scale);
+                assert_eq!(galley.job.text,caption);
+                assert!(!galley.elided && galley.size().x<=bounds.width() && galley.size().y<=bounds.height());
+                assert!(row.contains_rect(bounds) && bounds.right()<row.right()-28.0*scale);
+            });out.textures_delta.clear();
+        }
     }
 
     #[test]
