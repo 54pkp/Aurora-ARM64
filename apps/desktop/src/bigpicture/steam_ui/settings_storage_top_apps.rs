@@ -61,11 +61,12 @@ impl TopApp<'_> {
     }
 }
 
-/// The legacy byte formatter takes u64. Never wrap or print a saturated
+/// The storage capacity formatter takes u64. Never wrap or print a saturated
 /// aggregate as an exact measurement; use the localized bounded lower limit.
 pub(super) fn recorded_bytes_label(bytes: u128) -> String {
-    u64::try_from(bytes).map(ui::bytes)
-        .unwrap_or_else(|_| format!("≥ {}", ui::bytes(u64::MAX)))
+    let display = super::storage_details::capacity_amount;
+    u64::try_from(bytes).map(display)
+        .unwrap_or_else(|_| format!("≥ {}", display(u64::MAX)))
 }
 
 struct Aggregate<'a> {
