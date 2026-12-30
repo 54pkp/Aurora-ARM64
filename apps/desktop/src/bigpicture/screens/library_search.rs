@@ -355,7 +355,7 @@ pub(crate) fn copy_titles<'a>(rows: impl Iterator<Item = (u32, &'a str)>) -> std
 
 // Keep the base array allocation-free when this AppID has no additional names.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(super) fn expand_titles<'a>(base: &'a [&'a str], extra: Option<&[&'a str]>) -> Cow<'a, [&'a str]> {
+pub(super) fn expand_titles<'a, 'name>(base: &'a [&'name str], extra: Option<&[&'name str]>) -> Cow<'a, [&'name str]> {
     let mut names = Cow::Borrowed(base);
     for &name in extra.unwrap_or_default() {
         if !names.contains(&name) {
@@ -493,7 +493,15 @@ pub(crate) fn rank_filtered_entries_with_aliases<'a, T>(
                     .map(|name| if pinyin_query.terms.first().is_some_and(|t| t.matches_at_start(name)) {
                         TIER_PINYIN_PREFIX
                     } else { TIER_PINYIN_SUBSTRING })
-                    .min().unwrap_or(TIER_FALLBACK)
+                    .min()
+                    // Admission can satisfy different terms with different titles
+                    // of this same identity. That is a real match, unlike an
+                    // unscored provider row, but is not a single-title prefix.
+                    .or_else(|| (pinyin_query.terms.len() > 1
+                        && aliases.iter().any(|&name| !name.is_empty() && name != title)
+                        && pinyin_query.matches_title_or_aliases(title, aliases))
+                        .then_some(TIER_PINYIN_SUBSTRING))
+                    .unwrap_or(TIER_FALLBACK)
             }
         };
         metas.push(RankMeta { orig_idx, tier, installed, last_played, app_id });

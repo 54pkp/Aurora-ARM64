@@ -96,6 +96,25 @@ mod admitted_rank_tests {
     }
 
     #[test]
+    fn mixed_pinyin_terms_on_distinct_aliases_out_rank_unscored_rows_in_a_large_snapshot() {
+        const FIRST: &str = "\u{661f}\u{6d77}";
+        const SECOND: &str = "\u{8f68}\u{9053}";
+        const SINGLE: &str = "\u{661f}\u{6d77} \u{8f68}\u{9053}";
+        let titles: Vec<_> = (0..16_384).map(|i| format!("Fixture {i:05}")).collect();
+        let mut rows: Vec<_> = titles.iter().map(|title| (title.as_str(), vec![], false)).collect();
+        // A title alone must not borrow an alias from the next ordinal, even
+        // when both display titles and the nonmatching aliases are identical.
+        rows.extend([(FIRST, vec![], false), (FIRST, vec![SECOND, SECOND], false),
+            (SINGLE, vec![], false), ("Other", vec![SECOND], false)]);
+        let order = ranked_admitted_indices("\u{661f}\u{6d77} \u{ff27}\u{ff35}\u{ff29}dao", &rows);
+        assert_eq!(&order[..3], &[16_386, 16_385, 0]);
+        assert_eq!(&order[order.len()-2..], &[16_384, 16_387]);
+        let mut unique = order.clone();
+        unique.sort_unstable();
+        assert!(unique.into_iter().eq(0..rows.len()));
+    }
+
+    #[test]
     fn admitted_alias_rank_reuses_pinyin_and_kana_without_filtering_provider_rows() {
         let rows = vec![
             ("Plain A", vec!["\u{591c}\u{4e4b}\u{661f}\u{6d77}"], false),
