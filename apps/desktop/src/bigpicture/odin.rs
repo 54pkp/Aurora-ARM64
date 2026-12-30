@@ -4068,6 +4068,110 @@ fn passive_hud_sample(next: &mut Option<Instant>, now: Instant, active: bool, in
     (due, next.map(|at| at.saturating_duration_since(now)))
 }
 
+// Coalesced sample intent bound to one managed key/output/level/wake/frame
+// epoch. A sample that falls due while no Wayland buffer slot is free is
+// observed once when its qualified HUD paint actually runs on Ready, never
+// replaying missed cycles or measuring wall-clock wait, rebuilds, or toasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ManagedHudSampleEpoch {
+    key: ManagedHudTarget,
+    output: u64,
+    level: PerfOverlayLevel,
+    wake: u64,
+    frame_epoch: u64,
+}
+
+#[derive(Default)]
+struct ManagedHudSampleState {
+    cadence: PassiveHudCadence,
+    next: Option<Instant>,
+    pending: Option<ManagedHudSampleEpoch>,
+    frame_epoch: u64,
+}
+
+impl ManagedHudSampleState {
+    fn interval(&self) -> Duration {
+        self.cadence.interval()
+    }
+
+    fn epoch(
+        &self,
+        managed: Option<(ManagedHudTarget, PerfOverlayLevel)>,
+        output: Option<u64>,
+        wake: u64,
+    ) -> Option<ManagedHudSampleEpoch> {
+        let (key, level) = managed?;
+        let output = output.filter(|&generation| generation != 0 && generation == key.output_generation())?;
+        level.is_visible().then_some(ManagedHudSampleEpoch {
+            key,
+            output,
+            level,
+            wake,
+            frame_epoch: self.frame_epoch,
+        })
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    fn retire_epoch(&mut self) {
+        self.cadence = PassiveHudCadence::default();
+        self.next = None;
+        self.pending = None;
+        self.frame_epoch = self.frame_epoch.wrapping_add(1);
+    }
+
+    fn poll(
+        &mut self,
+        epoch: Option<ManagedHudSampleEpoch>,
+        now: Instant,
+        probing: bool,
+    ) -> (bool, Option<Duration>) {
+        if self.pending != epoch {
+            self.pending = None;
+        }
+        let active = epoch.is_some() || probing;
+        let interval = if epoch.is_some() { self.interval() } else { PASSIVE_HUD_SAMPLE };
+        let (due, delay) = passive_hud_sample(&mut self.next, now, active, interval);
+        let sample_due = due && epoch.is_some();
+        if sample_due {
+            self.pending = epoch;
+        }
+        (sample_due, delay)
+    }
+
+    fn paint_sample_armed(&self, epoch: Option<ManagedHudSampleEpoch>) -> bool {
+        epoch.is_some() && self.pending == epoch
+    }
+
+    fn consume_and_observe(
+        &mut self,
+        epoch: Option<ManagedHudSampleEpoch>,
+        now: Instant,
+        paint_cost: Duration,
+        qualified: bool,
+    ) -> bool {
+        if !qualified || !self.paint_sample_armed(epoch) {
+            return false;
+        }
+        self.pending = None;
+        let prior = self.interval();
+        self.cadence.observe(paint_cost);
+        let interval = self.interval();
+        if interval != prior {
+            self.next = now.checked_add(interval);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn delay_from(&self, now: Instant) -> Option<Duration> {
+        self.next.map(|at| at.saturating_duration_since(now))
+    }
+}
+
 #[test]
 fn w40_passive_hud_ready_wakes_do_not_drive_a_render_loop() {
     let now = Instant::now();
@@ -4084,6 +4188,46 @@ fn w40_passive_hud_ready_wakes_do_not_drive_a_render_loop() {
     assert_eq!(passive_hud_sample(&mut next, late, true, PASSIVE_HUD_SAMPLE), (false, Some(PASSIVE_HUD_SAMPLE)));
     assert_eq!(passive_hud_sample(&mut next, late, false, PASSIVE_HUD_SAMPLE), (false, None));
     assert_eq!(passive_hud_sample(&mut next, late, true, PASSIVE_HUD_SAMPLE), (true, Some(PASSIVE_HUD_SAMPLE)));
+
+    // Waiting for Ready with a coalesced sample never schedules a zero-delay
+    // wake, and repeated Ready wakes after consumption do not re-arm samples.
+    let key = ManagedHudTarget::Steam(ManagedGameHudKey {
+        app_id: 553420, launch_revision: 1, output_generation: 11,
+    });
+    let mut sample = ManagedHudSampleState::default();
+    let mut armed = None;
+    let probe_epoch = sample.epoch(Some((key, PerfOverlayLevel::FullVertical)), Some(11), 7);
+    assert_eq!(sample.poll(None, now, true), (false, Some(PASSIVE_HUD_SAMPLE)));
+    assert!(!sample.paint_sample_armed(None));
+    assert!(!sample.paint_sample_armed(probe_epoch));
+    sample.retire_epoch();
+    let epoch = sample.epoch(Some((key, PerfOverlayLevel::FullVertical)), Some(11), 7);
+    assert_eq!(sample.poll(epoch, now, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(next_layer_wake(&mut armed, now, Some(PASSIVE_HUD_SAMPLE)), Some(now + PASSIVE_HUD_SAMPLE));
+    assert!(!sample.consume_and_observe(epoch, now, Duration::from_millis(4), true));
+    assert!(!sample.paint_sample_armed(epoch));
+
+    let due = now + PASSIVE_HUD_SAMPLE;
+    assert_eq!(sample.poll(epoch, due, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(next_layer_wake(&mut armed, due, Some(PASSIVE_HUD_SAMPLE)), Some(due + PASSIVE_HUD_SAMPLE));
+    // No slot yet: intermediate ticks keep the single coalesced intent without zero-delay wakes.
+    for ms in [3, 16, 24] {
+        let tick = due + Duration::from_millis(ms);
+        let expected_delay = PASSIVE_HUD_SAMPLE - Duration::from_millis(ms);
+        assert_eq!(sample.poll(epoch, tick, false), (false, Some(expected_delay)));
+        assert_eq!(next_layer_wake(&mut armed, tick, Some(expected_delay)), None);
+        assert!(sample.paint_sample_armed(epoch));
+    }
+    let ready = due + Duration::from_millis(25);
+    assert_eq!(sample.poll(epoch, ready, false), (false, Some(Duration::from_millis(225))));
+    assert_eq!(next_layer_wake(&mut armed, ready, Some(Duration::from_millis(225))), None);
+    assert!(!sample.consume_and_observe(epoch, ready, Duration::from_millis(4), true));
+    assert!(!sample.paint_sample_armed(epoch));
+    for ms in [26, 40, 120, 249] {
+        let tick = due + Duration::from_millis(ms);
+        assert_eq!(sample.poll(epoch, tick, false), (false, Some(PASSIVE_HUD_SAMPLE - Duration::from_millis(ms))));
+        assert!(!sample.paint_sample_armed(epoch));
+    }
 }
 
 #[test]
@@ -4110,6 +4254,231 @@ fn w52_managed_hud_adaptive_deadline_ignores_old_wake_and_resets_target() {
     cadence = PassiveHudCadence::default();
     next = None;
     assert!(passive_hud_sample(&mut next, due, true, cadence.interval()).0);
+
+    // Late-buffer backoff moves the deadline from the actual paint, ignores
+    // the stale 250ms wake, arms an earlier recovery wake, and clears pending
+    // sample intent when target, level, output, Configure, or wake changes.
+    let key = ManagedHudTarget::Steam(ManagedGameHudKey {
+        app_id: 553420, launch_revision: 1, output_generation: 11,
+    });
+    let mut sample = ManagedHudSampleState::default();
+    let mut armed = None;
+    let mut wake_stamp = None;
+    assert!(!passive_hud_wake_changed(&mut wake_stamp, true, 7));
+    let epoch = sample.epoch(Some((key, PerfOverlayLevel::FullVertical)), Some(11), 7);
+    assert!(sample.poll(epoch, start, false).0);
+    assert!(!sample.consume_and_observe(epoch, start, Duration::from_millis(4), true));
+    let due250 = start + PASSIVE_HUD_SAMPLE;
+    assert_eq!(sample.poll(epoch, due250, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    let old_armed = due250 + PASSIVE_HUD_SAMPLE;
+    assert_eq!(next_layer_wake(&mut armed, due250, Some(PASSIVE_HUD_SAMPLE)), Some(old_armed));
+    let ready275 = due250 + Duration::from_millis(25);
+    assert_eq!(sample.poll(epoch, ready275, false), (false, Some(Duration::from_millis(225))));
+    assert!(sample.consume_and_observe(epoch, ready275, Duration::from_millis(20), true));
+    assert_eq!(sample.interval(), Duration::from_millis(500));
+    assert_eq!(sample.delay_from(ready275), Some(Duration::from_millis(500)));
+    assert_eq!(next_layer_wake(&mut armed, ready275, sample.delay_from(ready275)), None);
+    // Stale 500ms wake does not trigger a draw or arm a pending sample.
+    assert_eq!(sample.poll(epoch, old_armed, false), (false, Some(Duration::from_millis(275))));
+    assert!(!sample.paint_sample_armed(epoch));
+    assert_eq!(next_layer_wake(&mut armed, old_armed, Some(Duration::from_millis(275))),
+        Some(ready275 + Duration::from_millis(500)));
+
+    // Two qualified <=8ms draws recover to 250ms and immediately arm the earlier wake.
+    let rec1 = ready275 + Duration::from_millis(500);
+    assert_eq!(sample.poll(epoch, rec1, false), (true, Some(Duration::from_millis(500))));
+    assert_eq!(next_layer_wake(&mut armed, rec1, Some(Duration::from_millis(500))),
+        Some(rec1 + Duration::from_millis(500)));
+    assert!(!sample.consume_and_observe(epoch, rec1, Duration::from_millis(4), true));
+    let rec2 = rec1 + Duration::from_millis(500);
+    assert_eq!(sample.poll(epoch, rec2, false), (true, Some(Duration::from_millis(500))));
+    assert_eq!(next_layer_wake(&mut armed, rec2, Some(Duration::from_millis(500))),
+        Some(rec2 + Duration::from_millis(500)));
+    assert!(sample.consume_and_observe(epoch, rec2, Duration::from_millis(4), true));
+    assert_eq!(sample.interval(), PASSIVE_HUD_SAMPLE);
+    assert_eq!(next_layer_wake(&mut armed, rec2, sample.delay_from(rec2)),
+        Some(rec2 + PASSIVE_HUD_SAMPLE));
+
+    // Pending sample cannot survive wake/target retirement or match an old epoch.
+    let pending_due = rec2 + PASSIVE_HUD_SAMPLE;
+    assert_eq!(sample.poll(epoch, pending_due, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert!(sample.paint_sample_armed(epoch));
+    assert!(passive_hud_wake_changed(&mut wake_stamp, true, 8));
+    let mut seq = Some(33);
+    let mut ack = Some(32_u64);
+    retire_managed_frame_epoch(&mut sample, &mut seq, &mut ack);
+    assert_eq!(seq, None);
+    assert_eq!(ack, None);
+    assert!(!sample.paint_sample_armed(epoch));
+    assert!(!sample.consume_and_observe(epoch, pending_due, Duration::from_millis(20), true));
+    let next_epoch = sample.epoch(Some((key, PerfOverlayLevel::FullVertical)), Some(11), 8);
+    assert_ne!(next_epoch, epoch);
+    assert_eq!(sample.poll(next_epoch, pending_due, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(sample.interval(), PASSIVE_HUD_SAMPLE);
+}
+
+#[test]
+fn m29ye_late_buffer_consumes_one_cadence_sample() {
+    let start = Instant::now();
+    let key = ManagedHudTarget::Steam(ManagedGameHudKey {
+        app_id: 553420, launch_revision: 1, output_generation: 11,
+    });
+    let mut sample = ManagedHudSampleState::default();
+    let mut armed = None;
+    let mut wake_stamp = None;
+
+    assert!(!passive_hud_wake_changed(&mut wake_stamp, true, 7));
+    let epoch = sample.epoch(Some((key, PerfOverlayLevel::FullVertical)), Some(11), 7);
+    assert!(epoch.is_some());
+
+    // Initial L4 passive draw at t=0ms succeeds cheaply (4ms) and consumes slot.
+    assert_eq!(sample.poll(epoch, start, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(next_layer_wake(&mut armed, start, Some(PASSIVE_HUD_SAMPLE)), Some(start + PASSIVE_HUD_SAMPLE));
+    assert!(sample.paint_sample_armed(epoch));
+    assert!(!sample.consume_and_observe(epoch, start, Duration::from_millis(4), true));
+    assert!(!sample.paint_sample_armed(epoch));
+    assert_eq!(sample.interval(), PASSIVE_HUD_SAMPLE);
+
+    // t=250ms: due while no buffer slot is free -> coalesces one pending sample,
+    // advances next to 500ms without a zero-delay wake, and waits for Ready.
+    let t250 = start + Duration::from_millis(250);
+    assert_eq!(sample.poll(epoch, t250, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert_eq!(next_layer_wake(&mut armed, t250, Some(PASSIVE_HUD_SAMPLE)),
+        Some(start + Duration::from_millis(500)));
+    assert!(sample.paint_sample_armed(epoch));
+    // Short jitter before Ready keeps one pending sample and never arms a 0ms wake.
+    let t260 = start + Duration::from_millis(260);
+    assert_eq!(sample.poll(epoch, t260, false), (false, Some(Duration::from_millis(240))));
+    assert_eq!(next_layer_wake(&mut armed, t260, Some(Duration::from_millis(240))), None);
+    assert!(sample.paint_sample_armed(epoch));
+
+    // t=275ms: Ready opens the slot. sample_due is false, yet the coalesced
+    // epoch intent is consumed once at the qualified draw; synthetic 18ms CPU
+    // paint cost (not the 25ms wall-clock wait) backs off to 500ms.
+    let t275 = start + Duration::from_millis(275);
+    assert_eq!(sample.poll(epoch, t275, false), (false, Some(Duration::from_millis(225))));
+    assert_eq!(next_layer_wake(&mut armed, t275, Some(Duration::from_millis(225))), None);
+    assert!(sample.paint_sample_armed(epoch));
+    assert!(sample.consume_and_observe(epoch, t275, Duration::from_millis(18), true));
+    assert_eq!(sample.interval(), Duration::from_millis(500));
+    assert!(!sample.paint_sample_armed(epoch));
+    assert_eq!(sample.delay_from(t275), Some(Duration::from_millis(500)));
+
+    // Repeated Ready, short jitter, and notification-triggered redraws must not
+    // re-count or falsely recover the backed-off 500ms interval.
+    for ms in [276, 285, 310, 500] {
+        let tick = start + Duration::from_millis(ms);
+        let expected_delay = Duration::from_millis(775 - ms);
+        assert_eq!(sample.poll(epoch, tick, false), (false, Some(expected_delay)));
+        assert!(!sample.paint_sample_armed(epoch));
+        assert!(!sample.consume_and_observe(epoch, tick, Duration::from_millis(2), true));
+        assert_eq!(sample.interval(), Duration::from_millis(500));
+    }
+
+    // Two qualified <=8ms draws recover from 500ms back to 250ms; an empty/unqualified
+    // draw (e.g. notification-only layout) or repeated Ready in between never counts.
+    let t775 = start + Duration::from_millis(775);
+    assert_eq!(sample.poll(epoch, t775, false), (true, Some(Duration::from_millis(500))));
+    assert_eq!(next_layer_wake(&mut armed, t775, Some(Duration::from_millis(500))),
+        Some(start + Duration::from_millis(1275)));
+    let t790 = start + Duration::from_millis(790);
+    assert_eq!(sample.poll(epoch, t790, false), (false, Some(Duration::from_millis(485))));
+    // Unqualified draw (managed_draw == None) does not observe or consume.
+    assert!(!sample.consume_and_observe(epoch, t790, Duration::from_millis(1), false));
+    assert!(sample.paint_sample_armed(epoch));
+    assert_eq!(sample.interval(), Duration::from_millis(500));
+    // 1st qualified <=8ms draw at t=800ms.
+    let t800 = start + Duration::from_millis(800);
+    assert_eq!(sample.poll(epoch, t800, false), (false, Some(Duration::from_millis(475))));
+    assert!(!sample.consume_and_observe(epoch, t800, Duration::from_millis(8), true));
+    assert!(!sample.paint_sample_armed(epoch));
+    assert_eq!(sample.interval(), Duration::from_millis(500));
+    // Repeated Ready / short jitter after the 1st cheap sample cannot count as the 2nd.
+    for ms in [805, 820, 900] {
+        let tick = start + Duration::from_millis(ms);
+        assert_eq!(sample.poll(epoch, tick, false), (false, Some(Duration::from_millis(1275 - ms))));
+        assert!(!sample.consume_and_observe(epoch, tick, Duration::from_millis(2), true));
+        assert_eq!(sample.interval(), Duration::from_millis(500));
+    }
+
+    // Multiple missed cycles while !slot coalesce into one sample, never replaying.
+    let t1275 = start + Duration::from_millis(1275);
+    assert_eq!(sample.poll(epoch, t1275, false), (true, Some(Duration::from_millis(500))));
+    let t1775 = start + Duration::from_millis(1775);
+    assert_eq!(sample.poll(epoch, t1775, false), (true, Some(Duration::from_millis(500))));
+    assert_eq!(next_layer_wake(&mut armed, t1775, Some(Duration::from_millis(500))),
+        Some(start + Duration::from_millis(2275)));
+    // 2nd qualified <=8ms draw on late Ready at t=1800ms restores 250ms and arms earlier wake.
+    let t1800 = start + Duration::from_millis(1800);
+    assert_eq!(sample.poll(epoch, t1800, false), (false, Some(Duration::from_millis(475))));
+    assert!(sample.consume_and_observe(epoch, t1800, Duration::from_millis(6), true));
+    assert_eq!(sample.interval(), PASSIVE_HUD_SAMPLE);
+    assert!(!sample.paint_sample_armed(epoch));
+    assert_eq!(next_layer_wake(&mut armed, t1800, sample.delay_from(t1800)),
+        Some(t1800 + PASSIVE_HUD_SAMPLE));
+    // Subsequent Ready does not replay missed 1275ms/1775ms cycles.
+    let t1810 = start + Duration::from_millis(1810);
+    assert_eq!(sample.poll(epoch, t1810, false), (false, Some(Duration::from_millis(240))));
+    assert!(!sample.paint_sample_armed(epoch));
+
+    // Wall-clock delay waiting for Ready (40ms) is never treated as paint cost.
+    let t2050 = start + Duration::from_millis(2050);
+    assert_eq!(sample.poll(epoch, t2050, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    let t2090 = start + Duration::from_millis(2090);
+    assert_eq!(sample.poll(epoch, t2090, false), (false, Some(Duration::from_millis(210))));
+    assert!(!sample.consume_and_observe(epoch, t2090, Duration::from_millis(5), true));
+    assert_eq!(sample.interval(), PASSIVE_HUD_SAMPLE);
+
+    // Same key with new native-root resource retires pending sample and backoff.
+    let t2300 = start + Duration::from_millis(2300);
+    assert_eq!(sample.poll(epoch, t2300, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert!(sample.consume_and_observe(epoch, t2300, Duration::from_millis(18), true));
+    assert_eq!(sample.interval(), Duration::from_millis(500));
+    let t2800 = start + Duration::from_millis(2800);
+    assert_eq!(sample.poll(epoch, t2800, false), (true, Some(Duration::from_millis(500))));
+    assert!(sample.paint_sample_armed(epoch));
+    let mut pending_seq = Some(41);
+    let mut ack = Some(40_u64);
+    retire_managed_frame_epoch(&mut sample, &mut pending_seq, &mut ack);
+    assert_eq!(ack, None);
+    assert!(!take_active_managed_hud_sequence(&mut pending_seq, 41));
+    assert_eq!(sample.interval(), PASSIVE_HUD_SAMPLE);
+    assert!(!sample.paint_sample_armed(epoch));
+    assert!(!sample.consume_and_observe(epoch, t2800, Duration::from_millis(18), true));
+    let replaced_resource = sample.epoch(Some((key, PerfOverlayLevel::FullVertical)), Some(11), 7);
+    assert_ne!(replaced_resource, epoch);
+    assert_eq!(sample.poll(replaced_resource, t2800, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    assert!(sample.consume_and_observe(replaced_resource, t2800, Duration::from_millis(18), true));
+    assert_eq!(sample.interval(), Duration::from_millis(500));
+
+    // Wake change clears pending sample and resets cadence at the same instant.
+    let t3300 = start + Duration::from_millis(3300);
+    assert_eq!(sample.poll(replaced_resource, t3300, false), (true, Some(Duration::from_millis(500))));
+    assert!(sample.paint_sample_armed(replaced_resource));
+    assert!(passive_hud_wake_changed(&mut wake_stamp, true, 8));
+    pending_seq = Some(42);
+    ack = Some(41);
+    retire_managed_frame_epoch(&mut sample, &mut pending_seq, &mut ack);
+    assert_eq!(ack, None);
+    assert!(!take_active_managed_hud_sequence(&mut pending_seq, 42));
+    assert_eq!(sample.interval(), PASSIVE_HUD_SAMPLE);
+    assert!(!sample.paint_sample_armed(replaced_resource));
+    let woken = sample.epoch(Some((key, PerfOverlayLevel::FullVertical)), Some(11), 8);
+    assert_eq!(sample.poll(woken, t3300, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+
+    // Configure / Off / revocation / level replacement clear pending intent
+    // and never treat a layer rebuild (epoch == None) as a HUD sample.
+    sample.clear_pending();
+    assert!(!sample.paint_sample_armed(woken));
+    assert_eq!(sample.poll(None, t3300, false), (false, None));
+    assert!(!sample.consume_and_observe(None, t3300, Duration::from_millis(25), true));
+    assert_eq!(sample.epoch(Some((key, PerfOverlayLevel::Off)), Some(11), 8), None);
+    assert_eq!(sample.epoch(Some((key, PerfOverlayLevel::FullVertical)), Some(12), 8), None);
+    assert_eq!(sample.poll(woken, t3300, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    let level3 = sample.epoch(Some((key, PerfOverlayLevel::DetailVertical)), Some(11), 8);
+    assert!(!sample.paint_sample_armed(level3));
+    assert!(!sample.consume_and_observe(level3, t3300, Duration::from_millis(18), true));
+    assert_eq!(sample.interval(), PASSIVE_HUD_SAMPLE);
 }
 
 fn overlay_hud_theme(base: &ui::Theme, skin: super::steam_skin_switch::ActiveSkin) -> ui::Theme {
@@ -4153,8 +4522,7 @@ struct ToastOverlay {
     dirty: bool,
     configure_deadline: Instant,
     next_wake: Option<Instant>,
-    next_managed_sample: Option<Instant>,
-    managed_cadence: PassiveHudCadence,
+    managed_sample: ManagedHudSampleState,
     managed_wake: Option<u64>,
     game_series: game_scaling::HudSeriesCursor,
     last_ppp: Option<u32>,
@@ -4415,61 +4783,72 @@ fn passive_hud_wake_changed(stamp: &mut Option<u64>, active: bool, wake: u64) ->
 // A changed native-root readback has a different presentation epoch even
 // if the app/output/level key is the same. Retire only that local frame
 // witness and sampling budget, not the HUD/Hook selection.
-fn retire_managed_frame_epoch<T>(cadence:&mut PassiveHudCadence, next:&mut Option<Instant>,
-    pending:&mut Option<u64>, ack:&mut Option<T>) {
-    *cadence=PassiveHudCadence::default();
-    *next=None;
-    *pending=None;
-    *ack=None;
+fn retire_managed_frame_epoch<T>(
+    sample: &mut ManagedHudSampleState,
+    pending: &mut Option<u64>,
+    ack: &mut Option<T>,
+) {
+    sample.retire_epoch();
+    *pending = None;
+    *ack = None;
 }
 
 #[test]
 fn w52_m24i_same_output_new_resource_retires_frame_ack_and_cadence() {
-    let now=Instant::now();
-    let mut cadence=PassiveHudCadence::default();
-    cadence.observe(Duration::from_millis(20));
-    let mut next=now.checked_add(cadence.interval());
-    let mut pending=Some(21);
-    let mut ack=Some(20_u64);
-    retire_managed_frame_epoch(&mut cadence,&mut next,&mut pending,&mut ack);
-    assert_eq!(ack,None);
-    assert!(!take_active_managed_hud_sequence(&mut pending,21));
-    assert_eq!(passive_hud_sample(&mut next,now,true,cadence.interval()),(true,Some(PASSIVE_HUD_SAMPLE)));
-    pending=Some(22);
-    assert!(!take_active_managed_hud_sequence(&mut pending,21));
-    assert!(take_active_managed_hud_sequence(&mut pending,22));
+    let now = Instant::now();
+    let key = ManagedHudTarget::Steam(ManagedGameHudKey {
+        app_id: 7, launch_revision: 19, output_generation: 11,
+    });
+    let mut sample = ManagedHudSampleState::default();
+    let old_epoch = sample.epoch(Some((key, PerfOverlayLevel::FullVertical)), Some(11), 7);
+    assert!(sample.poll(old_epoch, now, false).0);
+    assert!(sample.consume_and_observe(old_epoch, now, Duration::from_millis(20), true));
+    let mut pending = Some(21);
+    let mut ack = Some(20_u64);
+    retire_managed_frame_epoch(&mut sample, &mut pending, &mut ack);
+    assert_eq!(ack, None);
+    assert!(!take_active_managed_hud_sequence(&mut pending, 21));
+    assert!(!sample.paint_sample_armed(old_epoch));
+    let new_epoch = sample.epoch(Some((key, PerfOverlayLevel::FullVertical)), Some(11), 7);
+    assert_ne!(new_epoch, old_epoch);
+    assert_eq!(sample.poll(new_epoch, now, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+    pending = Some(22);
+    assert!(!take_active_managed_hud_sequence(&mut pending, 21));
+    assert!(take_active_managed_hud_sequence(&mut pending, 22));
 }
 
 #[test]
 fn m26o_passive_hud_wake_retires_all_levels_without_replaying_history() {
     let now = Instant::now();
+    let key = ManagedHudTarget::Steam(ManagedGameHudKey {
+        app_id: 7, launch_revision: 19, output_generation: 11,
+    });
     for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
         let mut wake = None;
-        let mut cadence = PassiveHudCadence::default();
-        let mut next = None;
+        let mut sample = ManagedHudSampleState::default();
         assert!(!passive_hud_wake_changed(&mut wake, true, 7));
-        assert!(passive_hud_sample(&mut next, now, true, cadence.interval()).0);
-        cadence.observe(Duration::from_millis(16));
-        next = now.checked_add(cadence.interval());
+        let epoch7 = sample.epoch(Some((key, level)), Some(11), 7);
+        assert!(sample.poll(epoch7, now, false).0);
+        assert!(sample.consume_and_observe(epoch7, now, Duration::from_millis(16), true));
         let mut pending = Some(91);
         let mut ack = Some(90_u64);
         assert!(!passive_hud_wake_changed(&mut wake, true, 7));
         assert!(passive_hud_wake_changed(&mut wake, true, 8), "{level:?}, same monotonic instant");
-        retire_managed_frame_epoch(&mut cadence, &mut next, &mut pending, &mut ack);
+        retire_managed_frame_epoch(&mut sample, &mut pending, &mut ack);
         assert_eq!(ack, None);
         assert!(!take_active_managed_hud_sequence(&mut pending, 91));
-        assert_eq!(passive_hud_sample(&mut next, now, true, cadence.interval()),
-            (true, Some(PASSIVE_HUD_SAMPLE)));
-        assert_eq!(passive_hud_sample(&mut next, now, true, cadence.interval()),
-            (false, Some(PASSIVE_HUD_SAMPLE)));
+        assert!(!sample.paint_sample_armed(epoch7));
+        let epoch8 = sample.epoch(Some((key, level)), Some(11), 8);
+        assert_eq!(sample.poll(epoch8, now, false), (true, Some(PASSIVE_HUD_SAMPLE)));
+        assert_eq!(sample.poll(epoch8, now, false), (false, Some(PASSIVE_HUD_SAMPLE)));
         assert!(!passive_hud_wake_changed(&mut wake, false, 8));
-        assert_eq!(passive_hud_sample(&mut next, now, false, cadence.interval()), (false, None));
+        assert_eq!(sample.poll(None, now, false), (false, None));
         let old_deadline = now + Duration::from_millis(500);
         assert!(!passive_hud_wake_changed(&mut wake, false, 9));
-        assert_eq!(passive_hud_sample(&mut next, old_deadline, false, cadence.interval()), (false, None));
+        assert_eq!(sample.poll(None, old_deadline, false), (false, None));
         assert!(!passive_hud_wake_changed(&mut wake, true, 9));
-        assert_eq!(passive_hud_sample(&mut next, old_deadline, true, cadence.interval()),
-            (true, Some(PASSIVE_HUD_SAMPLE)));
+        let epoch9 = sample.epoch(Some((key, level)), Some(11), 9);
+        assert_eq!(sample.poll(epoch9, old_deadline, false), (true, Some(PASSIVE_HUD_SAMPLE)));
     }
 }
 
@@ -4555,8 +4934,7 @@ impl ToastOverlay {
             dirty: true,
             configure_deadline: opened + Duration::from_secs(4),
             next_wake: None,
-            next_managed_sample: None,
-            managed_cadence: PassiveHudCadence::default(),
+            managed_sample: ManagedHudSampleState::default(),
             managed_wake: None,
             game_series: Default::default(),
             last_ppp: None,
@@ -4582,6 +4960,7 @@ impl ToastOverlay {
             self.closing = true;
             self.dirty = false;
             if let Some(visit) = self.shortcut_visit.as_mut() { visit.revoke(); }
+            self.managed_sample.clear_pending();
             self.managed_ack = None;
             self.managed_pending_sequence = None;
             self.damage.reset();
@@ -4594,12 +4973,12 @@ impl ToastOverlay {
 
     fn retire_managed_hud(&mut self, main: &Context, app: &mut SteamApp, revoke_binding: bool) {
         if self.managed_last.take().is_some() || revoke_binding {
-            self.managed_cadence = PassiveHudCadence::default();
-            self.next_managed_sample = None;
+            self.managed_sample.retire_epoch();
             self.managed_wake = None;
             clear_steam_hud_binding(&mut app.overlay, main);
             app.overlay.sync_managed_shortcut_hud(main, None, None, false);
         }
+        self.managed_sample.clear_pending();
         self.managed_ack = None;
         self.managed_pending_sequence = None;
     }
@@ -4614,6 +4993,7 @@ impl ToastOverlay {
                 Ok(Message::Configure(size,epoch)) => {
                     *binding_reset |= self.managed_output.is_some();
                     self.input_epoch = epoch;
+                    self.managed_sample.clear_pending();
                     self.managed_ack = None;
                     self.managed_pending_sequence = None;
                     self.managed_output = None;
@@ -4623,6 +5003,7 @@ impl ToastOverlay {
                     self.dirty = true;
                 }
                 Ok(Message::Redraw) => {
+                    self.managed_sample.clear_pending();
                     self.managed_ack = None;
                     self.managed_pending_sequence = None;
                     self.damage.retry_rejected(&mut self.slot, &mut self.dirty);
@@ -4634,6 +5015,7 @@ impl ToastOverlay {
                     let next = (selected && generation != 0).then_some(generation);
                     if self.managed_output != next {
                         *binding_reset |= self.managed_output.is_some();
+                        self.managed_sample.clear_pending();
                         self.managed_ack = None;
                         self.managed_pending_sequence = None;
                         self.dirty = true;
@@ -4711,7 +5093,7 @@ impl ToastOverlay {
         let woke = passive_hud_wake_changed(&mut self.managed_wake, managed.is_some(), wake);
         if self.managed_last != managed || binding_reset || woke {
             self.game_series.clear();
-            retire_managed_frame_epoch(&mut self.managed_cadence, &mut self.next_managed_sample,
+            retire_managed_frame_epoch(&mut self.managed_sample,
                 &mut self.managed_pending_sequence, &mut self.managed_ack);
             self.managed_last = managed;
             if woke && let Some((ManagedHudTarget::Steam(key), level)) = managed {
@@ -4733,8 +5115,8 @@ impl ToastOverlay {
             // The native L4 resource/peer/wake may rotate while the visible
             // app/output/level key stays identical. Do not publish an ack
             // drained earlier in this draw from the retired foreground.
-            retire_managed_frame_epoch(&mut self.managed_cadence,&mut self.next_managed_sample,
-                &mut self.managed_pending_sequence,&mut self.managed_ack);
+            retire_managed_frame_epoch(&mut self.managed_sample,
+                &mut self.managed_pending_sequence, &mut self.managed_ack);
             if let Some((ManagedHudTarget::Steam(key),level))=managed {
                 app.overlay.retire_managed_game_hud_layer_presented(key,level);
             }
@@ -4783,12 +5165,11 @@ impl ToastOverlay {
         }
         // The launcher's ROOT can be occluded: let the already-active worker
         // wake logic at the next fade/expiry, without forcing a surface swap.
-        let (sample_due, managed_delay) = passive_hud_sample(
-            &mut self.next_managed_sample, now_instant, managed.is_some() || probing,
-            if managed.is_some() { self.managed_cadence.interval() } else { PASSIVE_HUD_SAMPLE });
+        let sample_epoch = self.managed_sample.epoch(managed, self.managed_output, wake);
+        let (sample_due, managed_delay) = self.managed_sample.poll(sample_epoch, now_instant, probing);
         // A transparent probe still wakes logic for its proof/deadline; only
         // live HUD samples need new meshes. Configure/output/retry stay dirty.
-        self.dirty |= sample_due && managed.is_some();
+        self.dirty |= sample_due;
         let delay = [
             native_notice_wait(&toasts, steam, reduced, self.slot && self.size.is_some()),
             hud_delay,
@@ -4839,7 +5220,7 @@ impl ToastOverlay {
         let t = &app.prefs.theme;
         let mut managed_draw=None;
         let mut managed_painted = false;
-        let paint_started = (sample_due && managed.is_some()).then(Instant::now);
+        let paint_started = self.managed_sample.paint_sample_armed(sample_epoch).then(Instant::now);
         let mut out = self.ctx.run_ui(raw, |ui| {
             super::level_hud::publish_native_passive_text_factor(ui.ctx(), text_factor);
             let critical_rect = critical.and_then(|secs| SteamApp::paint_critical_battery_banner(ui.ctx(), t, secs, false).1);
@@ -4894,8 +5275,8 @@ impl ToastOverlay {
             || (wake_invalidated && managed_draw.as_ref()
                 .is_some_and(|draw| matches!(draw.key, ManagedHudTarget::Steam(_))));
         if series_invalidated || wake_invalidated {
-            retire_managed_frame_epoch(&mut self.managed_cadence,&mut self.next_managed_sample,
-                &mut self.managed_pending_sequence,&mut self.managed_ack);
+            retire_managed_frame_epoch(&mut self.managed_sample,
+                &mut self.managed_pending_sequence, &mut self.managed_ack);
             if let Some((ManagedHudTarget::Steam(key),level))=managed {
                 app.overlay.retire_managed_game_hud_layer_presented(key,level);
             }
@@ -4906,25 +5287,26 @@ impl ToastOverlay {
         let ppp = out.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         let prepared = self.damage.prepare_sized(primitives, ppp, [w, h], &out.textures_delta, None, true);
-        if let Some(started) = paint_started.filter(|_| managed_draw.is_some()) {
-            let prior = self.managed_cadence.interval();
-            self.managed_cadence.observe(started.elapsed());
-            let interval = self.managed_cadence.interval();
-            if interval != prior {
-                self.next_managed_sample = now_instant.checked_add(interval);
-                // If recovering, arm the earlier deadline immediately. A
-                // previously armed early wake during backoff is harmless.
-                let after_paint = Instant::now();
-                let delay = self.next_managed_sample.map(|at| at.saturating_duration_since(after_paint));
-                if let Some(at) = next_layer_wake(&mut self.next_wake, after_paint, delay) {
-                    if !self.host.wake_at(at) {
-                        // This host is closing without consuming the generated
-                        // texture operations; do not carry them into another scope.
-                        out.textures_delta.clear();
-                        self.retire_managed_hud(main, app, managed_key.is_some());
-                        self.close();
-                        return true;
-                    }
+        if let Some(started) = paint_started
+            && self.managed_sample.consume_and_observe(
+                sample_epoch,
+                now_instant,
+                started.elapsed(),
+                managed_draw.is_some(),
+            )
+        {
+            // If recovering, arm the earlier deadline immediately. A
+            // previously armed early wake during backoff is harmless.
+            let after_paint = Instant::now();
+            let delay = self.managed_sample.delay_from(after_paint);
+            if let Some(at) = next_layer_wake(&mut self.next_wake, after_paint, delay) {
+                if !self.host.wake_at(at) {
+                    // This host is closing without consuming the generated
+                    // texture operations; do not carry them into another scope.
+                    out.textures_delta.clear();
+                    self.retire_managed_hud(main, app, managed_key.is_some());
+                    self.close();
+                    return true;
                 }
             }
         }
