@@ -43,6 +43,36 @@ pub(crate) fn move_drive_labels<'a>(paths: impl Iterator<Item = &'a std::path::P
     options.into_iter().map(|(_, caption)| caption).collect()
 }
 
+/// Current source/target captions share the complete inventory order, not
+/// the filtered list of possible destinations. A duplicate exact root never
+/// masquerades as another named library. No complete path is shown here.
+pub(crate) fn inventory_drive_caption(roots: &[PathBuf], source: &std::path::Path) -> Option<String> {
+    let mut positions = roots.iter().enumerate().filter(|(_,root)|root.as_path()==source);
+    let (index,_) = positions.next()?;
+    if positions.next().is_some() { return None; }
+    let locale = hardware_info::DisplayLocale::current();
+    let label = |path: &std::path::Path| drive_option(path,None,hardware_info::classify_storage_kind(path),locale).1;
+    let caption=label(source);
+    if caption.trim().is_empty(){return None;}
+    if roots.iter().any(|root|root.as_path()!=source && label(root)==caption) {
+        Some(format!("{}/{} · {caption}",index+1,roots.len()))
+    }else{Some(caption)}
+}
+
+/// Retained missing destinations are still visible after removal. Append
+/// those absent roots after the current inventory; never replace an ordinal
+/// with a name, choose a volume, or change any target request.
+pub(crate) fn inventory_move_drive_labels(
+    roots: &[PathBuf], source: &std::path::Path, targets: &[PathBuf],
+) -> Vec<String> {
+    let mut all=roots.to_vec();
+    for path in std::iter::once(source).chain(targets.iter().map(PathBuf::as_path)) {
+        if !all.iter().any(|p|p.as_path()==path){all.push(path.to_owned());}
+    }
+    targets.iter().map(|path|inventory_drive_caption(&all,path)
+        .unwrap_or_else(||t!("Unknown").to_owned())).collect()
+}
+
 pub(crate) fn move_row_metrics(steam: bool, s: f32) -> (f32, f32) {
     if steam {
         ((50.0 * s).max(paint::MIN_HIT_TARGET_PX), (4.0 * s).max(4.0))
@@ -55,6 +85,23 @@ pub(crate) fn move_row_metrics(steam: bool, s: f32) -> (f32, f32) {
 #[cfg(test)]
 mod w39a_installed_files {
     use super::*;
+    #[test]
+    fn w52_move_captions_keep_full_inventory_source_and_filtered_same_name_target() {
+        let a=PathBuf::from("/run/media/fixture/EG8Y7/First");
+        let b=PathBuf::from("/run/media/fixture/EG8Y7/Second");
+        let main=PathBuf::from("/fixture/internal");
+        let roots=vec![main.clone(),a.clone(),b.clone()];
+        let source=inventory_drive_caption(&roots,&a).unwrap();
+        let target=inventory_move_drive_labels(&roots,&a,std::slice::from_ref(&b));
+        assert!(source.starts_with("2/3 · ") && target[0].starts_with("3/3 · "));
+        assert_eq!(target[0],inventory_drive_caption(&roots,&b).unwrap());
+        assert!(!source.contains("/run/media/")&&!target[0].contains("/run/media/"));
+        let retained=inventory_move_drive_labels(&[main,a.clone()],&a,std::slice::from_ref(&b));
+        assert!(retained[0].starts_with("3/3 · "));
+        assert!(inventory_drive_caption(&[a.clone(),a.clone()],&a).is_none());
+        assert_ne!(source,target[0]);
+    }
+
     #[test]
     fn move_captions_use_volume_not_path_and_disambiguate_without_changing_identity() {
         let dirs = ["/var/home/armada/.local/share/Steam", "/run/media/armada/EG8Y7/SteamLibrary",

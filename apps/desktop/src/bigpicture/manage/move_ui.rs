@@ -2069,7 +2069,7 @@ fn missing_source_row(
     // Keep every previously seen or configured target row visible with a
     // truthful source-unavailable reason. No target row can open a review.
     let paths = move_targets(ctx, &scope, f, None);
-    let labels = move_drive_labels(paths.iter().map(PathBuf::as_path));
+    let labels = inventory_move_drive_labels(&f.app.local.libraries,root,&paths);
     let (h, gap) = move_row_metrics(f.is_steam_skin(), s);
     let row_clip = move_target_clip(ui.clip_rect(), f.view, ctx.content_rect());
     for (index, (path, caption)) in paths.iter().zip(labels).enumerate() {
@@ -2431,6 +2431,10 @@ fn render_d01_move_modal(
         return;
     };
     let target = r.destination.join("steamapps/common").join(folder);
+    let drive_labels = inventory_move_drive_labels(&f.app.local.libraries,&g.library,
+        &[g.library.clone(),r.destination.clone()]);
+    let source_display = format!("{} · {}",drive_labels[0],g.install_dir.display());
+    let target_display = format!("{} · {}",drive_labels[1],target.display());
     let now = std::time::Instant::now();
     let probe = r.observe_space(now, |delay| ui.ctx().request_repaint_after(delay));
     let shader = r.observe_shader_cache(g, ui.ctx(), now);
@@ -2466,8 +2470,8 @@ fn render_d01_move_modal(
     let row = |text, font, ink| move_review_row(ui, measure.width(), text, font, ink);
     let heading = row(t!("Review move").to_owned(), w::font_bold(24.0 * s), SpPalette::HIGH_EMPHASIS);
     let mut rows = vec![
-        row(t!("Move from {path}", path = g.install_dir.display()), w::font(17.5 * s), SpPalette::FIELD_LABEL),
-        row(t!("Move to {path}", path = target.display()), w::font(17.5 * s), SpPalette::HIGH_EMPHASIS),
+        row(t!("Move from {path}", path = source_display), w::font(17.5 * s), SpPalette::FIELD_LABEL),
+        row(t!("Move to {path}", path = target_display), w::font(17.5 * s), SpPalette::HIGH_EMPHASIS),
         row(move_save_protection_note().to_owned(), w::font(16.5 * s), SpPalette::GREYNEUTRAL_12),
     ];
     let required = move_review_required_line(g.size_on_disk, r.same_mount);
@@ -2845,9 +2849,11 @@ pub(super) fn show(
             return;
         };
         let target = r.destination.join("steamapps/common").join(folder);
+        let drive_labels=inventory_move_drive_labels(&f.app.local.libraries,&g.library,
+            &[g.library.clone(),r.destination.clone()]);
         for label in [
-            t!("Move from {path}", path = g.install_dir.display()),
-            t!("Move to {path}", path = target.display()),
+            t!("Move from {path}", path = format!("{} · {}",drive_labels[0],g.install_dir.display())),
+            t!("Move to {path}", path = format!("{} · {}",drive_labels[1],target.display())),
         ] {
             *y = paint::wrapped(
                 ui.painter(),
@@ -3040,7 +3046,7 @@ pub(super) fn show(
             t!("No other library drives available. Connect a drive and rescan libraries."),
             w::font(17.0 * s), color, width, usize::MAX).bottom() + 8.0 * s;
     }
-    let labels = move_drive_labels(targets.iter().map(PathBuf::as_path));
+    let labels = inventory_move_drive_labels(&f.app.local.libraries,&g.library,&targets);
     let (move_h, move_gap) = move_row_metrics(f.is_steam_skin(), s);
     let row_clip = move_target_clip(ui.clip_rect(), f.view, ui.ctx().content_rect());
     for (index, (dest, caption)) in targets.into_iter().zip(labels).enumerate() {
