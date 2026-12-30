@@ -1732,10 +1732,11 @@ mod detail_material_tests {
         let hero = Rect::from_min_size(pos2(0.0, -25.0), vec2(1920.0, 536.0));
         let requested = Rect::from_min_size(hero.min, vec2(hero.width(), 135.0));
         for (sharp, height) in [(true, 106.5_f32), (false, 135.0)] {
-            let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
                 paint_detail_hero_veil(ui.painter(), hero, requested, sharp);
             });
-            crate::test_textures::FrameTextures::default().finish(&mut output);
+            crate::test_textures::finish_frame(&ctx, &mut output);
             let mesh = output.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Mesh(m) => Some(m), _ => None,
             }).expect("one veil mesh");
