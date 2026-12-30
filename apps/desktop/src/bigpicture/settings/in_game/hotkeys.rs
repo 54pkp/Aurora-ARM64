@@ -132,12 +132,68 @@ fn capture_key_batch(ctx: &egui::Context) -> CaptureKeys {
         let mut pressed = i.events.iter().filter(|event|
             matches!(event, egui::Event::Key { pressed: true, .. }));
         match (pressed.next(), pressed.next()) {
-            (None, None) => CaptureKeys::Quiet,
+            (None, None) if !capture_modified(&i.events, i.modifiers) => CaptureKeys::Quiet,
             (Some(egui::Event::Key { key: egui::Key::Enter, repeat: false, modifiers, .. }), None)
-                if *modifiers == egui::Modifiers::NONE => CaptureKeys::Enter,
+                if *modifiers == egui::Modifiers::NONE
+                    && !capture_modified(&i.events, i.modifiers) => CaptureKeys::Enter,
             _ => CaptureKeys::Competing,
         }
     })
+}
+
+fn capture_modified(events: &[egui::Event], held: egui::Modifiers) -> bool {
+    held != egui::Modifiers::NONE || events.iter().any(|event| match event {
+        egui::Event::ModifiersChanged(modifiers)
+        | egui::Event::Key { modifiers, .. }
+        | egui::Event::PointerButton { modifiers, .. }
+        | egui::Event::MouseWheel { modifiers, .. } => *modifiers != egui::Modifiers::NONE,
+        _ => false,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CaptureRelease {
+    scope: EditScope,
+    which: Which,
+    opened: u64,
+}
+
+impl From<&Draft> for CaptureRelease {
+    fn from(draft: &Draft) -> Self {
+        Self { scope: draft.scope, which: draft.which, opened: draft.frame }
+    }
+}
+
+fn release_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w52-menu-chord-capture-release", ctx.viewport_id()))
+}
+
+// The keys held when opening the editor are not a new chord. Only a
+// committed, quiet, unmodified frame arms this exact draft. Never retain
+// the physical keys or let a blocked key become a candidate on another pass.
+fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEdge, bool, bool) {
+    let release = release_key(ctx);
+    let waiting = ctx.data(|d| d.get_temp::<CaptureRelease>(release)) == Some(CaptureRelease::from(&*draft));
+    let keys = capture_key_batch(ctx);
+    let clear = waiting && keys == CaptureKeys::Quiet;
+    if waiting && ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && ctx.cumulative_frame_nr() > draft.frame
+    {
+        // Keep fresh bare Escape, and let the existing reducer arbitrate pad
+        // Back. All other key edges belong to the retired hold.
+        ctx.input_mut(|i| i.events.retain(|e| match e {
+            egui::Event::Key { key, pressed, repeat, modifiers, .. } =>
+                *key == egui::Key::Escape && *pressed && !*repeat
+                    && *modifiers == egui::Modifiers::NONE,
+            _ => true,
+        }));
+    }
+    let edge = menu_chords::take_draft_edge(ctx, draft);
+    if waiting {
+        (CaptureKeys::Competing, if edge == DraftEdge::Cancel { edge } else { DraftEdge::None }, true, clear)
+    } else {
+        (keys, edge, false, false)
+    }
 }
 
 fn confirm_intent(edge: DraftEdge, pointer_confirm: bool, keys: CaptureKeys, pointer_batch: bool) -> bool {
@@ -168,7 +224,14 @@ fn close_capture(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, draft: &Dr
         bp.preferred = Some(id);
     }
     menu_chords::store_draft(ctx,None);
+    let key = release_key(ctx);
+    ctx.data_mut(|d| { d.remove::<CaptureRelease>(key); });
     ctx.request_repaint();
+}
+
+fn cancel_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, draft: &Draft) {
+    f.app.toast(f.now, t!("Hotkeys"), t!("Shortcut unchanged"));
+    close_capture(bp, f, ctx, draft);
 }
 
 fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current: Option<EditScope>) {
@@ -189,10 +252,9 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     }
     // Keep only the fact of a competing key batch, never the input contents.
     // Inspect before take_draft_edge consumes even rejected keys.
-    let key_batch = capture_key_batch(ctx);
-    let edge = menu_chords::take_draft_edge(ctx,&mut draft);
+    let (key_batch, edge, waiting_release, clear_release) = capture_edge(ctx, &mut draft);
     if edge == DraftEdge::Cancel {
-        close_capture(bp,f,ctx,&draft);
+        cancel_capture(bp,f,ctx,&draft);
         return;
     }
     // A confirm only consents to the replacement already presented. A
@@ -218,7 +280,9 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
             ui.set_width(width);
             ui.label(egui::RichText::new(t!("Configure shortcut")).size(24.0*scale).strong());
             ui.label(egui::RichText::new(title(draft.which)).size(16.0*scale));
-            ui.label(egui::RichText::new(t!("Press a key combination")).size(16.0*scale));
+            let instruction = if waiting_release { t!("Release the modifier keys to continue.") }
+                else { t!("Press a key combination") };
+            ui.label(egui::RichText::new(instruction).size(16.0*scale));
             let text = value(draft.value.as_ref());
             ui.add_sized(vec2(ui.available_width(), (44.0*scale).max(36.0)),
                 egui::Label::new(egui::RichText::new(text).size(20.0*scale).strong()).wrap());
@@ -228,6 +292,9 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
                 ui.colored_label(Color32::from_rgb(255,181,100), t!("Shortcut already in use"));
             } else if draft.invalid {
                 ui.colored_label(Color32::from_rgb(255,181,100), t!("Invalid shortcut"));
+            }
+            if draft.conflict {
+                ui.label(t!("Choose a different key combination."));
             }
             let edited = ui.horizontal_wrapped(|ui| {
                 let pointer_edit = admitted_pass && stable && key_batch == CaptureKeys::Quiet && edge != DraftEdge::Confirm;
@@ -243,7 +310,7 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
                 unbind || reset
             }).inner;
             ui.add_space(12.0*scale);
-            let valid = admitted_pass && stable && !edited && shown.pair.is_some();
+            let valid = admitted_pass && !waiting_release && stable && !edited && shown.pair.is_some();
             ui.horizontal_wrapped(|ui| {
                 let confirm = ui.add_enabled(valid, egui::Button::new(t!("Confirm")))
                     .clicked_by(egui::PointerButton::Primary);
@@ -258,6 +325,15 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         ctx.request_repaint();
         return;
     }
+    if clear_release {
+        let key = release_key(ctx);
+        ctx.data_mut(|d| { d.remove::<CaptureRelease>(key); });
+        ctx.request_repaint();
+    } else if waiting_release && ctx.input(|i| i.modifiers == egui::Modifiers::NONE) {
+        // A mixed batch that ends unmodified is not itself neutral. Make
+        // sure an idle launcher still paints the quiet frame that follows.
+        ctx.request_repaint();
+    }
     if edited { fence.edited(pointer); }
     ctx.data_mut(|d| d.insert_temp(witness_key, fence));
     // Paint a quiet frame after a retired release as well as after a key edit.
@@ -265,7 +341,7 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     // A fresh explicit modal action only; B/Escape never confirms or enters
     // lower settings navigation. A stale owner or visit cannot save.
     if cancel || panel.should_close() {
-        close_capture(bp,f,ctx,&draft);
+        cancel_capture(bp,f,ctx,&draft);
         return;
     }
     if let Some(replacement) = shown.confirmed(&draft, stable, edited,
@@ -294,7 +370,14 @@ fn begin_row(key: &'static str, title: &'static str, visit: Option<Visit>, frame
             || ctx.cumulative_frame_nr() != frame || ctx.current_pass_index()!=0 || ctx.will_discard()
             || f.app.prefs.menu_chord_view(Some(visit.owner))!=shown
         { return; }
-        menu_chords::store_draft(ctx,Some(Draft::new(edit_scope(visit),which,shown.pair,frame)));
+        let draft = Draft::new(edit_scope(visit),which,shown.pair,frame);
+        let held = ctx.input(|i| capture_modified(&i.events, i.modifiers));
+        let key = release_key(ctx);
+        ctx.data_mut(|d| {
+            if held { d.insert_temp(key, CaptureRelease::from(&draft)); }
+            else { d.remove::<CaptureRelease>(key); }
+        });
+        menu_chords::store_draft(ctx,Some(draft));
         ctx.request_repaint();
     }))
 }
@@ -460,6 +543,86 @@ mod tests {
                 assert!(menu_chords::modal_fenced(ctx));
             }).textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52_hotkey_inherited_modifiers_need_a_quiet_release_before_capture() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+        let key = |key, modifiers| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers,
+        };
+        let ctx = Context::default();
+        let mut draft = synthetic_draft();
+        ctx.run_ui(RawInput { events: vec![Event::ModifiersChanged(Modifiers::SHIFT)],
+            ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            draft.frame = ctx.cumulative_frame_nr();
+            let release = release_key(ctx);
+            assert!(ctx.input(|i| capture_modified(&i.events, i.modifiers)));
+            ctx.data_mut(|d| d.insert_temp(release, CaptureRelease::from(&draft)));
+            menu_chords::store_draft(ctx, Some(draft.clone()));
+        }).textures_delta.clear();
+        let initial = draft.value.clone();
+
+        // The user's modifier was already down. Neither the next key nor
+        // a queued pad A may borrow it, even after automatic repeat ages.
+        for events in [vec![key(Key::J, Modifiers::SHIFT)],
+            vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::ModifiersChanged(Modifiers::NONE)]]
+        {
+            ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                menu_chords::queue_draft_pad(ctx, DraftEdge::Confirm);
+                let mut draft = menu_chords::draft(ctx).unwrap();
+                assert_eq!(capture_edge(ctx, &mut draft),
+                    (CaptureKeys::Competing, DraftEdge::None, true, false));
+                assert_eq!(draft.value, initial);
+                menu_chords::store_draft(ctx, Some(draft));
+            }).textures_delta.clear();
+        }
+        ctx.run_ui(RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            let mut draft = menu_chords::draft(ctx).unwrap();
+            assert_eq!(capture_edge(ctx, &mut draft),
+                (CaptureKeys::Competing, DraftEdge::None, true, true));
+            let release = release_key(ctx);
+            ctx.data_mut(|d| { d.remove::<CaptureRelease>(release); });
+            menu_chords::store_draft(ctx, Some(draft));
+        }).textures_delta.clear();
+        ctx.run_ui(RawInput { events: vec![Event::ModifiersChanged(Modifiers::SHIFT),
+            key(Key::K, Modifiers::SHIFT)], ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            let mut draft = menu_chords::draft(ctx).unwrap();
+            assert_eq!(capture_edge(ctx, &mut draft),
+                (CaptureKeys::Competing, DraftEdge::None, false, false));
+            assert_eq!(draft.value.as_ref().map(menu_chords::Chord::label).as_deref(), Some("Shift+K"));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_hotkey_waiting_release_still_allows_fresh_cancel() {
+        let ctx = egui::Context::default();
+        let mut draft = synthetic_draft();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            draft.frame = ctx.cumulative_frame_nr();
+            let release = release_key(ctx);
+            ctx.data_mut(|d| d.insert_temp(release, CaptureRelease::from(&draft)));
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }], ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            assert_eq!(capture_edge(ctx, &mut draft),
+                (CaptureKeys::Competing, DraftEdge::Cancel, true, false));
+            assert_eq!(draft.value.as_ref(), draft.initial.get(draft.which));
+        }).textures_delta.clear();
     }
 
     #[test]

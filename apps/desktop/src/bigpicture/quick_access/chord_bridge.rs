@@ -216,6 +216,36 @@ mod tests {
     }
 
     #[test]
+    fn w52_replay_publication_goes_to_the_fake_dispatcher_only_once_per_capture() {
+        let mut guard = ReplayGuardHold::default();
+        let mut emitted = Vec::new();
+        let mut dispatch = |trigger, live, guard: &mut ReplayGuardHold| {
+            if trigger == ChordTrigger::SaveClip && let Some(publication) = guard.take(live) {
+                emitted.push(publication);
+            }
+        };
+
+        // No capture permission at Guide down; a later successful capture is
+        // not a reason to borrow another recording publication.
+        guard.taking(None);
+        dispatch(ChordTrigger::SaveClip, true, &mut guard);
+        guard.taking(Some(7));
+        dispatch(ChordTrigger::Guide, true, &mut guard);
+        dispatch(ChordTrigger::QuickAccess, true, &mut guard);
+        dispatch(ChordTrigger::SaveClip, true, &mut guard);
+        dispatch(ChordTrigger::SaveClip, true, &mut guard);
+
+        // A revoked hold spends its queued edge even when rejected; a late
+        // repeat cannot become eligible after capture is restored.
+        guard.taking(Some(8));
+        dispatch(ChordTrigger::SaveClip, false, &mut guard);
+        dispatch(ChordTrigger::SaveClip, true, &mut guard);
+        guard.taking(Some(9));
+        dispatch(ChordTrigger::SaveClip, true, &mut guard);
+        assert_eq!(emitted, [7, 9]);
+    }
+
+    #[test]
     fn w52_save_clip_drop_out_of_order_echo_without_retiring_new_press() {
         let mut debounce = ChordDebouncer::new();
         let older = Instant::now();
