@@ -222,6 +222,41 @@ mod tests {
     }
 
     #[test]
+    fn w53_m29d_same_game_reopen_retires_pending_confirmation_and_delayed_cancel() {
+        // The real IPC queue is process- and request-keyed; do not turn a
+        // previous field's typed callback into a new field's result.
+        use crate::ipc::protocol::GameEvent;
+        for floating in [false, true] {
+            let old = key(42, "fixture", 10, 91);
+            let current = key(42, "fixture", 10, 92);
+            let mut requests = TextRequests::default();
+            assert!(requests.begin(old.clone(), floating));
+            let callback = |request_id: u64, submitted: bool| if floating {
+                GameEvent::FloatingGamepadTextInputDismissed { request_id }
+            } else {
+                GameEvent::GamepadTextInputDismissed { request_id, app_id: 42, submitted,
+                    text: if submitted { "synthetic".into() } else { String::new() } }
+            };
+            assert!(requests.complete(&old, floating, callback(old.request_id, true)));
+            assert!(requests.begin(current.clone(), floating));
+            assert!(!requests.dismiss(&old));
+            assert!(!requests.complete(&old, floating, callback(old.request_id, false)));
+            assert!(requests.take_ready(42, "fixture", 10).is_empty());
+            // Only a fresh exact confirmation may now complete the field.
+            assert!(requests.complete(&current, floating, callback(current.request_id, true)));
+            let events = requests.take_ready(42, "fixture", 10);
+            assert_eq!(events.len(), 1);
+            assert!(match &events[0] {
+                GameEvent::FloatingGamepadTextInputDismissed { request_id } => floating && *request_id == current.request_id,
+                GameEvent::GamepadTextInputDismissed { request_id, app_id, submitted, text } =>
+                    !floating && *request_id == current.request_id && *app_id == 42 && *submitted && text == "synthetic",
+                _ => false,
+            });
+            assert!(requests.take_ready(42, "fixture", 10).is_empty());
+        }
+    }
+
+    #[test]
     fn g11_parallel_launches_and_processes_consume_only_their_current_reply() {
         let a = key(1, "sample-a", 10, 1);
         let b = key(1, "sample-b", 10, 1);

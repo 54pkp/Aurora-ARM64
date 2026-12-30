@@ -5,7 +5,7 @@ mod navigation;
 pub(crate) use navigation::Navigation;
 mod seat;
 pub(crate) mod text;
-use crate::odin_sway::text_target::{FloatingPlacement, Guard, Owner, ShortcutBatteryWindow};
+use crate::odin_sway::text_target::{self, FloatingPlacement, Guard, Owner, ShortcutBatteryWindow};
 pub(crate) use crate::odin_sway::text_target::ShortcutBatteryScope;
 
 use std::{
@@ -253,11 +253,21 @@ impl CommitLatch {
     }
 }
 
+// Worker termination before Guard construction (including unwinding) must
+// retire its reservation. The exact-ticket helper cannot touch a replacement.
+struct KeyboardWorkerTicket(u64);
+impl Drop for KeyboardWorkerTicket {
+    fn drop(&mut self) { text_target::retire_focus_ticket(self.0); }
+}
+
 pub(crate) struct Host {
     pub events: Receiver<Message>,
     frames: SyncSender<Work>,
     commit_latch: Arc<CommitLatch>,
     wake: UnixStream,
+    // The game text target is reserved by this host before its async worker
+    // can connect; 0 is a non-game keyboard/menu, not input authority.
+    keyboard_ticket: u64,
     track_pages: bool,
     drew_pages: bool,
 }
@@ -297,6 +307,7 @@ impl Host {
         let (frames, receiver) = mpsc::sync_channel(8);
         let (wake, socket) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
+        let keyboard_ticket = keyboard.as_ref().map_or(0, |target| text_target::reserve_focus_ticket(target.owner));
         // Bounded queue preserves every textures_delta (including frees) while
         // leaving headroom for Hide/Show lifecycle commands.
         let commit_latch = Arc::new(CommitLatch::default());
@@ -326,21 +337,29 @@ impl Host {
             text: None,
             clipboard: Default::default(),
         };
-        std::thread::Builder::new().name("odin-layer".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("odin-layer".into()).spawn(move || {
+            let worker_ticket = KeyboardWorkerTicket(keyboard_ticket);
             let mut state = state;
             let has_keyboard = keyboard.is_some();
-            if let Err(e) = worker(&mut state, socket, receiver, keyboard, warm, passive, allow_scanout_bypass) {
+            if let Err(e) = worker(&mut state, socket, receiver, keyboard, keyboard_ticket, warm, passive, allow_scanout_bypass) {
                 if has_keyboard {
                     eprintln!("aurora-layer: private game keyboard unavailable");
                 } else {
                     eprintln!("aurora-layer: {e}");
                 }
             }
+            // Even failure before Guard construction retires only the exact
+            // reserved ticket, never an overlapping same-game replacement.
+            drop(worker_ticket);
             state.finish_commit(false);
             state.send(Message::Closed);
-        })?;
+        });
+        if let Err(e) = spawned {
+            text_target::retire_focus_ticket(keyboard_ticket);
+            return Err(e);
+        }
         Ok(Self {
-            events, frames, wake, commit_latch,
+            events, frames, wake, commit_latch, keyboard_ticket,
             track_pages: warm && !passive && crate::odin_session::is_drm_session(),
             drew_pages: false,
         })
@@ -424,9 +443,17 @@ impl Host {
         self.enqueue_commit(Work::CommitFallback(text))
     }
 
+    pub(crate) fn keyboard_ticket(&self) -> Option<u64> {
+        (self.keyboard_ticket != 0).then_some(self.keyboard_ticket)
+    }
+
     // Keep the receiver alive until the worker has released the EGL surface,
     // flushed the destruction requests and dropped its Wayland connection.
     pub fn close(&self) {
+        // Cancel delivery before waking/closing the worker, not after its
+        // asynchronous socket teardown. A commit already enqueued under the
+        // old exact lock cannot be retroactively withdrawn.
+        text_target::revoke_focus_ticket(self.keyboard_ticket);
         let _ = self.wake.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -893,6 +920,7 @@ fn worker(
     mut wake: UnixStream,
     frames: Receiver<Work>,
     keyboard: Option<KeyboardTarget>,
+    keyboard_ticket: u64,
     warm: bool,
     passive: bool,
     allow_scanout_bypass: bool,
@@ -909,7 +937,7 @@ fn worker(
     }
     let policy = SurfaceInputPolicy::for_mode(passive, keyboard.is_some());
     let (target, conn) = if let Some(request) = &keyboard {
-        Guard::connect(request.owner)?
+        Guard::connect(request.owner, keyboard_ticket)?
     } else {
         (None, Connection::connect_to_env()?)
     };
@@ -1709,7 +1737,7 @@ mod tests {
         drop(receiver);
         let (_, events) = mpsc::channel();
         let (wake, _peer) = UnixStream::pair().unwrap();
-        let mut host = Host { frames, events, wake, commit_latch: Default::default(), track_pages: false, drew_pages: false };
+        let mut host = Host { frames, events, wake, commit_latch: Default::default(), keyboard_ticket: 0, track_pages: false, drew_pages: false };
         assert!(!host.commit_text("test".into()));
         assert!(!host.commit_fallback_text("test".into()));
         assert!(host.commit_latch.finish(false).is_none());
