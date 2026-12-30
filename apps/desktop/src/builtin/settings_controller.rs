@@ -1476,8 +1476,7 @@ impl ControllerPage {
                             if !unique {
                                 w::pill(ui, t!("Controller identity unavailable"), t.away, t.away.gamma_multiply(0.14));
                             } else {
-                                if c.has_rumble
-                                    && cfg.calibration.rumble_enabled
+                                if client::pads::haptics::diagnostic_pulse_allowed(c)
                                     && is_addressable_controller(&snapshot.controllers, c)
                                 {
                                     let btn = ui.push_id(("controller-rumble", &c.id), |ui| {
@@ -1538,7 +1537,7 @@ impl ControllerPage {
         let rumble_target = resolve_rumble_target(
             &self.selected_controller,
             &snapshot.controllers,
-            cal.rumble_enabled,
+            selected.is_some_and(|(_, pad)| client::pads::haptics::diagnostic_pulse_allowed(pad)),
         );
 
         w::card(t).show(ui, |ui| {
@@ -2594,8 +2593,12 @@ fn calibration_ui(
                 switch(ui, t, t!("Enable gyroscope & motion sensors"), note, &mut shown);
             });
         }
-        switch(ui,t,t!("Controller vibration (rumble)"),
-            t!("Allow games and input tests to trigger controller vibration motors."),&mut cal.rumble_enabled);
+        // This toggles the edited calibration scope, not diagnostic admission
+        // or the separate globally configured UI haptic strength.
+        let rumble_scope = if matches!(target, ClassicCalibrationTarget::Device { .. }) {
+            if values.device.is_some() { t!("Per-controller calibration") } else { t!("Use global calibration") }
+        } else { t!("Global settings") };
+        switch(ui,t,t!("Game rumble"), rumble_scope, &mut cal.rumble_enabled);
         switch(ui,t,t!("Use Nintendo button layout"),
             t!("Swap A/B and X/Y face buttons to match Nintendo Switch controller labels."),&mut cal.nintendo_layout);
         if cal != original {
@@ -3576,6 +3579,25 @@ mod controller_hardening_tests {
         assert!(classic_device_target(&a, &[c], |_| Some(7)).is_none());
         assert!(classic_device_target(&a, &[a.clone()], |_| None).is_none());
         assert!(classic_device_target(&a, &[a.clone()], |_| Some(0)).is_none());
+    }
+
+    #[test]
+    fn m26l_classic_rumble_override_does_not_mutate_global_or_peer() {
+        let mut cfg = ControllerSettings::default();
+        cfg.calibration.rumble_enabled = true;
+        let target = ClassicCalibrationTarget::Device { id: "a".into(), key: "model-a".into(), generation: 1 };
+        let peer = ClassicCalibrationTarget::Device { id: "b".into(), key: "model-b".into(), generation: 2 };
+        let mut draft = ClassicCalibrationValues::read(&cfg, &target);
+        let mut value = draft.effective(&target);
+        value.rumble_enabled = false;
+        draft.set(&target, value);
+        draft.apply(&target, &mut cfg);
+        assert!(cfg.calibration.rumble_enabled);
+        assert!(ClassicCalibrationValues::read(&cfg, &peer).effective(&peer).rumble_enabled);
+        assert!(!ClassicCalibrationValues::read(&cfg, &target).effective(&target).rumble_enabled);
+        draft.device = None;
+        draft.apply(&target, &mut cfg);
+        assert!(ClassicCalibrationValues::read(&cfg, &target).effective(&target).rumble_enabled);
     }
 
     #[test]
