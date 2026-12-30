@@ -17,16 +17,130 @@ const PICK_FRESH: Duration = Duration::from_secs(30);
 const PULSE_MAX_MS: u64 = 750;
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-struct Slot;
+// One global exclusive lane, with a phase owned by this particular lease.
+// An old released selection must never clear the BUSY bit of a later lease.
+struct Slot {
+    busy: &'static AtomicBool,
+    phase: AtomicU8,
+}
 
 impl Slot {
-    fn try_acquire() -> Option<Arc<Self>> {
-        BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok().map(|_| Arc::new(Self))
+    const SELECTING: u8 = 0;
+    const COPYING: u8 = 1;
+    const RELEASED: u8 = 2;
+
+    fn try_acquire() -> Option<Arc<Self>> { Self::try_acquire_in(&BUSY) }
+
+    fn try_acquire_in(busy: &'static AtomicBool) -> Option<Arc<Self>> {
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok().map(|_| Arc::new(Self { busy, phase: AtomicU8::new(Self::SELECTING) }))
+    }
+
+    fn selecting(&self) -> bool { self.phase.load(Ordering::Acquire) == Self::SELECTING }
+
+    fn claim_copy(&self) -> bool {
+        self.phase.compare_exchange(Self::SELECTING, Self::COPYING,
+            Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn release_selecting(&self) -> bool {
+        if self.phase.compare_exchange(Self::SELECTING, Self::RELEASED,
+            Ordering::AcqRel, Ordering::Acquire).is_err() { return false; }
+        self.busy.store(false, Ordering::Release);
+        true
     }
 }
 impl Drop for Slot {
-    fn drop(&mut self) { BUSY.store(false, Ordering::Release); }
+    fn drop(&mut self) {
+        if self.phase.swap(Self::RELEASED, Ordering::AcqRel) != Self::RELEASED {
+            self.busy.store(false, Ordering::Release);
+        }
+    }
+}
+
+// All selection stages, including the actual blocking worker entry, use the
+// same absolute monotonic deadline. A recently delivered result is not a new
+// selection permit following suspension or a delayed UI frame.
+#[derive(Clone, Copy)]
+struct PickWindow {
+    opened: Instant,
+    deadline: Instant,
+}
+
+impl PickWindow {
+    fn new(opened: Instant) -> Self { Self { opened, deadline: opened + PICK_TIMEOUT } }
+    fn live(self, now: Instant) -> bool { now >= self.opened && now < self.deadline }
+    fn accepts(self, at: Instant, now: Instant) -> bool {
+        self.live(at) && self.live(now)
+            && now.checked_duration_since(at).is_some_and(|age| age <= PICK_FRESH)
+    }
+}
+
+type PickReply = Result<Option<(PathBuf, Instant)>, Outcome>;
+
+struct Selection {
+    window: PickWindow,
+    slot: Arc<Slot>,
+    picker: tokio::task::JoinHandle<()>,
+    deadline_task: tokio::task::JoinHandle<()>,
+}
+
+impl Selection {
+    fn start(rt: &tokio::runtime::Runtime, slot: Arc<Slot>, window: PickWindow,
+        choose: impl std::future::Future<Output=Option<PathBuf>> + Send + 'static,
+        wake: egui::Context) -> (Self, oneshot::Receiver<PickReply>) {
+        let (tx, rx) = oneshot::channel();
+        let picker_slot = Arc::downgrade(&slot); // never the exclusive owner
+        let deadline = tokio::time::Instant::from_std(window.deadline);
+        let picker_wake = wake.clone();
+        let picker = rt.spawn(async move {
+            let result = if !window.live(Instant::now()) {
+                Err(Outcome::CopyFailed)
+            } else if !picker_slot.upgrade().is_some_and(|slot| slot.selecting()) {
+                Err(Outcome::Cancelled)
+            } else {
+                let picked = tokio::time::timeout_at(deadline, choose).await;
+                let at = Instant::now();
+                match picked {
+                    Ok(Some(path)) if window.live(at) => Ok(Some((path, at))),
+                    Ok(None) if window.live(at) => Ok(None),
+                    _ => Err(Outcome::CopyFailed),
+                }
+            };
+            let selected = matches!(&result, Ok(Some(_)));
+            let delivered = tx.send(result).is_ok();
+            if (!selected || !delivered) && let Some(slot) = picker_slot.upgrade() {
+                slot.release_selecting();
+            }
+            picker_wake.request_repaint();
+        });
+        // Independent of the picker future: a pending or already-resolved
+        // chooser cannot keep an unclaimed selection busy past its deadline,
+        // even if the UI has not drawn another frame. No strong Slot capture.
+        let deadline_slot = Arc::downgrade(&slot);
+        let abort = picker.abort_handle();
+        let deadline_task = rt.spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            abort.abort();
+            if let Some(slot) = deadline_slot.upgrade() { slot.release_selecting(); }
+            wake.request_repaint();
+        });
+        (Self { window, slot, picker, deadline_task }, rx)
+    }
+
+    fn promote(&self, at: Instant, now: Instant) -> Option<(PickWindow, Arc<Slot>)> {
+        if !self.window.accepts(at, now) || !self.slot.claim_copy() { return None; }
+        Some((self.window, Arc::clone(&self.slot)))
+    }
+}
+impl Drop for Selection {
+    fn drop(&mut self) {
+        // Stop waiting for this native chooser. RFD/its portal may not close
+        // the external window immediately; no future result has authority.
+        self.picker.abort();
+        self.deadline_task.abort();
+        self.slot.release_selecting(); // no-op after Copying has claimed it
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -367,7 +481,7 @@ fn run_copy(source: Source, path: PathBuf, permit: &Permit,
 }
 
 enum Stage {
-    Picking(oneshot::Receiver<Option<(PathBuf, Instant)>>),
+    Picking(oneshot::Receiver<PickReply>),
     Selected(PathBuf, Instant),
     Copying { outcome: oneshot::Receiver<Outcome>, allow_link: Option<std::sync::mpsc::SyncSender<()>> },
     Finished(Outcome),
@@ -384,13 +498,16 @@ pub(super) struct Modal {
     instance: u64,
     stage: Stage,
     permit: Arc<Permit>,
-    slot: Arc<Slot>,
+    selection: Option<Selection>,
     fence: MediaD01KeyFence,
     leaving: bool,
 }
 
 impl Drop for Modal {
-    fn drop(&mut self) { self.permit.cancel(); }
+    fn drop(&mut self) {
+        self.permit.cancel();
+        drop(self.selection.take()); // immediate selection-only cancellation on scope loss
+    }
 }
 
 impl Modal {
@@ -405,6 +522,7 @@ impl Modal {
         match &self.stage {
             Stage::Finished(_) => self.leaving = true,
             _ if self.permit.cancel() => {
+                drop(self.selection.take()); // never owns or aborts a Copying worker
                 self.stage = Stage::Finished(Outcome::Cancelled);
                 self.leaving = true;
             }
@@ -451,20 +569,16 @@ pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId) -> b
     };
     let filename = source.key.path.file_name().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let permit = Arc::new(Permit::new());
-    let (tx, rx) = oneshot::channel();
-    let wake = ui.ctx().clone();
-    let picker_slot = Arc::clone(&slot);
-    f.app._rt.spawn(async move {
+    let window = PickWindow::new(permit.clock);
+    let choose = async move {
         // The user explicitly chooses the path in the existing native
         // file chooser. It is not itself authority to overwrite anything.
-        let picked = rfd::AsyncFileDialog::new().set_title(t!("Save full clip copy"))
-            .set_file_name(filename).save_file().await;
-        let _ = tx.send(picked.map(|file| (file.path().to_owned(), Instant::now())));
-        drop(picker_slot);
-        wake.request_repaint();
-    });
-    let modal = Modal { source, origin, instance, stage: Stage::Picking(rx), permit, slot,
-        fence: MediaD01KeyFence::default(), leaving: false };
+        rfd::AsyncFileDialog::new().set_title(t!("Save full clip copy"))
+            .set_file_name(filename).save_file().await.map(|file| file.path().to_owned())
+    };
+    let (selection, rx) = Selection::start(&f.app._rt, slot, window, choose, ui.ctx().clone());
+    let modal = Modal { source, origin, instance, stage: Stage::Picking(rx), permit,
+        selection: Some(selection), fence: MediaD01KeyFence::default(), leaving: false };
     bp.media.pending_focus = None;
     bp.focus.take_press();
     restore_focus(&mut bp.focus, modal.button());
@@ -485,6 +599,21 @@ fn finish(bp: &mut BigPicture, ui: &Ui, origin: Id) {
     restore_focus(&mut bp.focus, origin);
     bp.focus.take_press();
     ui.ctx().request_repaint();
+}
+
+fn poll_pick(rx: &mut oneshot::Receiver<PickReply>, window: Option<PickWindow>,
+    now: Instant) -> Option<Stage> {
+    // Expiry prevails even over an already-buffered successful response.
+    let Some(window) = window.filter(|window| window.live(now)) else {
+        return Some(Stage::Finished(Outcome::CopyFailed));
+    };
+    match rx.try_recv() {
+        Ok(Ok(Some((path, at)))) if window.accepts(at, now) => Some(Stage::Selected(path, at)),
+        Ok(Ok(Some(_))) | Ok(Ok(None)) => Some(Stage::Finished(Outcome::Cancelled)),
+        Ok(Err(error)) => Some(Stage::Finished(error)),
+        Err(oneshot::error::TryRecvError::Empty) => None,
+        Err(oneshot::error::TryRecvError::Closed) => Some(Stage::Finished(Outcome::CopyFailed)),
+    }
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect) -> bool {
@@ -509,30 +638,37 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
     let has_window = window_live(ui);
     let pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
 
+    let selection_window = modal.selection.as_ref().map(|selection| selection.window);
     let new_stage = match &mut modal.stage {
-        Stage::Picking(rx) => match rx.try_recv() {
-            Ok(Some((path, at))) => Some(Stage::Selected(path, at)),
-            Ok(None) => Some(Stage::Finished(Outcome::Cancelled)),
-            Err(oneshot::error::TryRecvError::Empty) if modal.permit.clock.elapsed() <= PICK_TIMEOUT => None,
-            _ => Some(Stage::Finished(Outcome::CopyFailed)),
-        },
-        Stage::Selected(_, at) if at.elapsed() > PICK_FRESH => Some(Stage::Finished(Outcome::Cancelled)),
-        Stage::Selected(path, _) if has_window && pass && modal.permit.open() => {
-            modal.permit.pulse();
-            let source = Source { key: modal.source.key.clone(), dir: Arc::clone(&modal.source.dir) };
-            let path = path.clone();
-            let permit = Arc::clone(&modal.permit);
-            let worker_slot = Arc::clone(&modal.slot);
-            let wake = ui.ctx().clone();
-            let (tx, rx) = oneshot::channel();
-            let (grant, permission) = std::sync::mpsc::sync_channel(1);
-            f.app._rt.spawn_blocking(move || {
-                let result = run_copy(source, path, &permit, permission, &wake).err().unwrap_or(Outcome::Saved);
-                let _ = tx.send(result);
-                drop(worker_slot);
-                wake.request_repaint();
-            });
-            Some(Stage::Copying { outcome: rx, allow_link: Some(grant) })
+        Stage::Picking(rx) => poll_pick(rx, selection_window, Instant::now()),
+        Stage::Selected(_, at) if !selection_window.is_some_and(|window|
+            window.accepts(*at, Instant::now())) => Some(Stage::Finished(Outcome::Cancelled)),
+        Stage::Selected(path, at) if has_window && pass && modal.permit.open() => {
+            let selected_at = *at;
+            // Promotion races only the selecting deadline/revocation CAS, not
+            // the existing final publication CLAIMED permit.
+            if let Some((window, worker_slot)) = modal.selection.as_ref().and_then(|selection|
+                selection.promote(selected_at, Instant::now())) {
+                modal.permit.pulse();
+                let source = Source { key: modal.source.key.clone(), dir: Arc::clone(&modal.source.dir) };
+                let path = path.clone();
+                let permit = Arc::clone(&modal.permit);
+                let wake = ui.ctx().clone();
+                let (tx, rx) = oneshot::channel();
+                let (grant, permission) = std::sync::mpsc::sync_channel(1);
+                f.app._rt.spawn_blocking(move || {
+                    // A delayed blocking executor must not start IO for an
+                    // expired selecting ticket. Once started, the original
+                    // independent copy timeout and publication gates apply.
+                    let result = if window.accepts(selected_at, Instant::now()) {
+                        run_copy(source, path, &permit, permission, &wake).err().unwrap_or(Outcome::Saved)
+                    } else { Outcome::Cancelled };
+                    let _ = tx.send(result);
+                    drop(worker_slot);
+                    wake.request_repaint();
+                });
+                Some(Stage::Copying { outcome: rx, allow_link: Some(grant) })
+            } else { Some(Stage::Finished(Outcome::Cancelled)) }
         }
         Stage::Copying { outcome, .. } => {
             if has_window && pass { modal.permit.pulse(); }
@@ -550,6 +686,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
         _ => None,
     };
     if let Some(next) = new_stage {
+        if next.phase() != 0 {
+            // Cancels the picker and deadline watcher. If promoted, the
+            // worker alone retains the busy lease through its actual exit.
+            drop(modal.selection.take());
+        }
         modal.stage = next;
         restore_focus(&mut bp.focus, modal.button());
         bp.focus.take_press();
@@ -750,4 +891,125 @@ mod tests {
         assert_eq!(s["source.mp4"], [3, 5, 7]);
         assert_eq!(s["chosen.mp4"], s["source.mp4"]);
     }
+
+    #[test]
+    fn w52_clip_picker_absolute_deadline_precedes_buffered_or_fresh_late_result() {
+        let opened=Instant::now();
+        let window=PickWindow::new(opened);
+        let end=window.deadline;
+        let before=end-Duration::from_millis(1);
+        assert!(window.accepts(before,before));
+        assert!(!window.accepts(before,end));
+        assert!(!window.accepts(end,end));
+        assert!(!window.accepts(end+Duration::from_secs(1),end+Duration::from_secs(1)));
+        assert!(!window.accepts(opened-Duration::from_millis(1),opened));
+        assert!(!window.accepts(before,before-Duration::from_millis(1)));
+        assert!(window.accepts(opened,opened+PICK_FRESH));
+        assert!(!window.accepts(opened,opened+PICK_FRESH+Duration::from_millis(1)));
+
+        let synthetic=PathBuf::from("synthetic-picker-result.mp4"); // no file IO
+        let (pending_tx,mut pending_rx)=oneshot::channel();
+        assert!(poll_pick(&mut pending_rx,Some(window),before).is_none());
+        assert!(matches!(poll_pick(&mut pending_rx,Some(window),end),
+            Some(Stage::Finished(Outcome::CopyFailed)))); // pending future timeout, not just ready reply
+        drop(pending_rx);
+        assert!(pending_tx.send(Ok(Some((synthetic.clone(),end)))).is_err());
+
+        let (tx,mut rx)=oneshot::channel();
+        assert!(poll_pick(&mut rx,Some(window),before).is_none());
+        tx.send(Ok(Some((synthetic.clone(),before)))).unwrap();
+        assert!(matches!(poll_pick(&mut rx,Some(window),end),
+            Some(Stage::Finished(Outcome::CopyFailed)))); // buffered result during suspension
+        let (tx,mut rx)=oneshot::channel();
+        let late=end+Duration::from_secs(1);
+        tx.send(Ok(Some((synthetic.clone(),late)))).unwrap();
+        assert!(matches!(poll_pick(&mut rx,Some(window),late),
+            Some(Stage::Finished(Outcome::CopyFailed)))); // fresh timestamp still late
+        let (tx,mut rx)=oneshot::channel();
+        tx.send(Ok(Some((synthetic.clone(),before)))).unwrap();
+        assert!(matches!(poll_pick(&mut rx,Some(window),before),
+            Some(Stage::Selected(path,at)) if path==synthetic&&at==before));
+        assert!(matches!(poll_pick(&mut rx,Some(window),before),
+            Some(Stage::Finished(Outcome::CopyFailed)))); // single receive
+    }
+
+    #[test]
+    fn w52_clip_picker_pending_retirement_aborts_future_and_releases_only_old_lease() {
+        // Independent static lane; never the production global BUSY.
+        static TEST_BUSY: AtomicBool=AtomicBool::new(false);
+        struct Dropped(Option<oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) { if let Some(tx)=self.0.take(){let _=tx.send(());} }
+        }
+        let rt=tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let (begun_tx,begun_rx)=oneshot::channel();
+        let (drop_tx,drop_rx)=oneshot::channel();
+        let slot=Slot::try_acquire_in(&TEST_BUSY).unwrap();
+        let old=Arc::clone(&slot); // stale observer cannot clear a replacement's BUSY
+        let window=PickWindow::new(Instant::now());
+        let choose=async move {
+            let _dropped=Dropped(Some(drop_tx));
+            let _=begun_tx.send(());
+            std::future::pending::<Option<PathBuf>>().await
+        };
+        let (selection,mut rx)=Selection::start(&rt,slot,window,choose,egui::Context::default());
+        rt.block_on(begun_rx).unwrap();
+        assert!(Slot::try_acquire_in(&TEST_BUSY).is_none());
+
+        // B cancellation and Gallery's scope/cover/visit retirement both drop
+        // precisely Selection, while Modal's existing permit is cancelled.
+        let mut selection=Some(selection);
+        let permit=Permit::new();
+        assert!(permit.cancel());
+        drop(selection.take());
+        assert!(selection.is_none());
+        let next=Slot::try_acquire_in(&TEST_BUSY).expect("no pending-picker lock leak");
+        assert!(!old.claim_copy());
+        assert!(!old.release_selecting());
+        drop(old);
+        assert!(Slot::try_acquire_in(&TEST_BUSY).is_none());
+        rt.block_on(drop_rx).unwrap(); // actual pending future was dropped, no native dialog
+        assert!(matches!(rx.try_recv(),Err(oneshot::error::TryRecvError::Closed)));
+        drop(next);
+        assert!(!TEST_BUSY.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn w52_clip_picker_deadline_releases_live_selection_and_copy_claim_stays_busy() {
+        static TIMEOUT_BUSY:AtomicBool=AtomicBool::new(false);
+        static COPY_BUSY:AtomicBool=AtomicBool::new(false);
+        let rt=tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        // An already expired absolute window exercises the actual timeout and
+        // independent watchdog without sleep, disk, a dialog or a wall clock wait.
+        let boundary=Instant::now();
+        let expired=PickWindow{opened:boundary,deadline:boundary};
+        let slot=Slot::try_acquire_in(&TIMEOUT_BUSY).unwrap();
+        let (selection,rx)=Selection::start(&rt,slot,expired,
+            std::future::pending::<Option<PathBuf>>(),egui::Context::default());
+        let result=rt.block_on(rx);
+        assert!(!matches!(result,Ok(Ok(Some(_)))));
+        assert!(!TIMEOUT_BUSY.load(Ordering::Acquire)); // UI selection still held
+        let new=Slot::try_acquire_in(&TIMEOUT_BUSY).unwrap();
+        drop(selection); // retiring the old generation cannot free the new one
+        assert!(Slot::try_acquire_in(&TIMEOUT_BUSY).is_none());
+        drop(new);
+
+        let slot=Slot::try_acquire_in(&COPY_BUSY).unwrap();
+        let window=PickWindow::new(Instant::now());
+        let (selection,rx)=Selection::start(&rt,slot,window,
+            std::future::ready(Some(PathBuf::from("synthetic-selected.mp4"))),egui::Context::default());
+        let (_,at)=rt.block_on(rx).unwrap().unwrap().unwrap();
+        let (_,worker_slot)=selection.promote(at,Instant::now()).expect("normal selection transfers once");
+        assert!(selection.promote(at,Instant::now()).is_none());
+        assert!(!selection.slot.release_selecting()); // late watchdog/old cancellation cannot clear worker
+        let permit=Permit::new();
+        permit.pulse.store(1,Ordering::Release);
+        assert!(permit.claim_at(2));
+        assert!(!permit.cancel()); // actual CLAIMED publication remains irrevocable
+        drop(selection); // B/owner switch cannot release a Copying worker
+        assert!(Slot::try_acquire_in(&COPY_BUSY).is_none());
+        drop(worker_slot);
+        assert!(!COPY_BUSY.load(Ordering::Acquire));
+    }
+
 }
