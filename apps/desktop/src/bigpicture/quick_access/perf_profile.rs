@@ -9499,8 +9499,15 @@ fn w52_perf_info_reader_uses_presented_help_state_and_back_returns_focus() {
                 performance_launch_help_body(&mut rows, true);
             }
             assert_eq!(tearing_with_help(&mut rows, Step { item: None, delta: 0 }, tearing_on), None);
-            reader::select_with_scope(ctx, Some(scope), rows.focus.reader_visible_focus(ctx));
-            effect = reader::end(ctx, true);
+            // Mirror the host: a clipped *different* logical row revokes
+            // the prior owner immediately; it cannot carry a reflow pickup.
+            let selection = reader::select_public(ctx, Some(scope), rows.focus.current,
+                rows.focus.reader_visible_focus(ctx));
+            let retained = reader::end(ctx, true);
+            effect = if selection == Effect::None { retained } else {
+                assert_eq!(retained, Effect::None, "revocation must consume the frame");
+                selection
+            };
         });
         out.textures_delta.clear();
         effect
