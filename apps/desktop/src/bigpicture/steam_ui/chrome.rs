@@ -5157,7 +5157,7 @@ mod tests {
                 assert_eq!(home_keyboard_menu_chord(&bp, ui,
                     Some(if same_owner { owner } else { different })).as_deref(), expected);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
         // Not observing a new frame must not reuse the last admitted pair.
         for observe in [true, false] {
@@ -5168,7 +5168,7 @@ mod tests {
                 assert_eq!(home_keyboard_menu_chord(&bp, ui, Some(owner)).as_deref(),
                     observe.then_some("Shift+Tab"));
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 
@@ -5185,13 +5185,17 @@ mod tests {
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
             bp.settings.set_accessibility_for_test(Default::default());
             bp.stack.push(page.clone());
-            let frame = |bp: &mut BigPicture, chord: Option<&str>, events| ctx.run_ui(egui::RawInput {
-                focused: true, screen_rect: Some(screen), events, ..Default::default()
-            }, |ui| {
-                sync_footer_session(&ctx, bp, (7, 1, 1));
-                assert!(draw_gap6_keyboard_footer(bp, ui, screen, &page,
-                    (1.42, 1.0, true), None, chord));
-            });
+            let frame = |bp: &mut BigPicture, chord: Option<&str>, events| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    sync_footer_session(&ctx, bp, (7, 1, 1));
+                    assert!(draw_gap6_keyboard_footer(bp, ui, screen, &page,
+                        (1.42, 1.0, true), None, chord));
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                out
+            };
             let default = Some("Shift+Tab");
             let out = frame(&mut bp, default, vec![]);
             let caps = collect_shapes(&out.shapes);
@@ -5246,7 +5250,7 @@ mod tests {
                 sync_footer_session(&ctx, &mut bp, (7, 1, 1));
                 draw_footer_items_with_menu_cap(&mut bp, ui, 1.5, screen, pad, 1.0, &hints, binding);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert_eq!(cap_shown(&out), expected);
             if expected {
                 let scope = footer_action_scope(&bp, &ctx);
@@ -9472,7 +9476,7 @@ mod tests {
                         let _ = paint_steam_connection_reason(ui.painter(), &layout, reason).unwrap();
                         observed = Some((layout, bell, avatar));
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     let (layout, bell, avatar) = observed.unwrap();
                     assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c)
                         if c.fill == SpPalette::BLUE_8 && bell.contains(c.center))));
@@ -9542,7 +9546,7 @@ mod tests {
                 assert_eq!(bat_resp.sense, Sense::hover());
                 assert!(!wifi_resp.rect.intersect(bat_resp.rect).is_positive());
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let painted_dot = out.shapes.iter().any(|s| s.clip_rect == icon_rect
                 && matches!(&s.shape, egui::Shape::Circle(c) if Some(c.fill) == expected_ink));
             assert_eq!(painted_dot, expected_ink.is_some(), "mark mismatch for {kind:?} {percent:?}");

@@ -4457,7 +4457,7 @@ mod tests {
                 let mut shot_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     paint_media_list_row(ui.painter(), &layout, &shot_item, None, false, false, scale);
                 });
-                shot_out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut shot_out);
                 let mut shot_rects = Vec::new();
                 let mut shot_texts = Vec::new();
                 for s in &shot_out.shapes {
@@ -4481,7 +4481,7 @@ mod tests {
                 let mut clip_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     paint_media_list_row(ui.painter(), &layout, &clip_item, None, false, false, scale);
                 });
-                clip_out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut clip_out);
                 let mut clip_rects = Vec::new();
                 let mut clip_texts = Vec::new();
                 for s in &clip_out.shapes {
@@ -4533,7 +4533,7 @@ mod tests {
                         // Tile 2: clip with unknown duration -> dark scrim + localized badge without "REC".
                         paint_media_grid_tile(p, &tiles[2], MediaGridPreview::Texture(tex, [384, 216]), Some(""), false, scale);
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
 
                     let mut scrim_positions = Vec::new();
                     let mut text_positions = Vec::new();
