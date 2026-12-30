@@ -2606,6 +2606,14 @@ fn issue_family_availability(bp:&BigPicture,ui:&Ui,f:&Frame<'_>,
     paint:FamilyAvailabilityPaint,app:AppId) {
     let Some(visit)=family_availability_visit(bp,ui,f) else{return;};
     if bp.page()!=Page::Game(app) || ui.ctx().current_pass_index()!=0 || ui.ctx().will_discard(){return;}
+    // A painted Retry may have become Play, Review or a blocked non-retry
+    // face before release. Recheck the same live projection; do not forward
+    // this contact to its replacement or dispatch a stale read.
+    let (detail, _) = current_family_detail(ui, &f.app.state, app);
+    if detail.as_ref().and_then(|d| d.remedy) != Some(FamilyRemedy::NoAction) {
+        clear_family_availability(ui.ctx());
+        return;
+    }
     let Some(offer)=client::family::FamilyRecheckOffer::current_availability(&f.app.state,app) else{return;};
     let Some(cell)=family_availability_cell(ui.ctx(),false) else{return;};
     let Ok(mut state)=cell.lock() else{return;};
@@ -12726,17 +12734,44 @@ mod tests {
         let own = t!("Owned by {names}", names = t!("You"));
         assert_ne!(cold.source, own, "catalogue without the current license must not label the title owned");
 
+        // The rendered read-only row really failed to queue. A new licence
+        // turn may still render Retry on this same page, but must not inherit
+        // that obsolete failure or allow the old painted contact to act.
+        let cell = family_availability_cell(&ctx, false).expect("rendered availability attempt");
+        let failed = {
+            let mut attempt = cell.lock().unwrap();
+            attempt.start(None, Instant::now());
+            attempt.paint().unwrap()
+        };
+        assert_eq!(failed.phase, FamilyAvailabilityPhase::Failed);
+        assert!(!frame(&state).2);
+        assert_eq!(cell.lock().unwrap().paint(), Some(failed));
         state.apply(&w16_detail_catalog(7, 41, 1, None));
         assert!(!frame(&state).2);
+        let fresh = cell.lock().unwrap().paint().unwrap();
+        assert_eq!(fresh.phase, FamilyAvailabilityPhase::Idle);
+        assert_ne!(fresh.binding, failed.binding);
         state.apply(&w16_detail_catalog(7, 41, 1, Some(&[app])));
         let known = frame(&state);
         assert_eq!(known.0.as_ref().unwrap().source, own);
         assert_eq!(known.0.as_ref().unwrap().occupancy, t!("Copy availability unknown"));
         assert_eq!(known.1, None, "the existing current personal exception is unchanged");
 
+        // A later catalogue may add an explicit preferred owner to this same
+        // sole personal copy. It changes neither the licence nor occupancy.
+        // Before the fix this exact painted face regressed to Retry + Unknown.
+        state.apply(&Event::PreferredCopyChanged { request_id: 1, steam_id: 7, family_id: 1,
+            app_id: app, lender: 7, result: Ok(()) });
+        let retained = frame(&state);
+        assert!(retained.2 && retained.1.is_none());
+        assert_eq!(retained.0.as_ref().unwrap().occupancy, t!("Copy availability unknown"));
+        assert_eq!(client::family::inspect(&state, app).copy_counts(), None);
+
         // The same open detail receives a changed verified Family catalogue.
         let mut catalogue = state.family.as_ref().unwrap().as_ref().unwrap().clone();
-        catalogue.family.as_mut().unwrap().shared[0].owners = vec![8];
+        let group = catalogue.family.as_mut().unwrap();
+        group.shared[0].owners = vec![8];
+        group.preferred.clear(); // new catalogue no longer lists our withdrawn copy
         state.apply(&Event::Family { steam_id: 7, result: Ok(catalogue) });
         let pending = frame(&state);
         assert!(!pending.2 && pending.0.as_ref().unwrap().source != own);

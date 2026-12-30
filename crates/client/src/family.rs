@@ -575,9 +575,9 @@ impl IndexedCopy {
     /// A preference only selects future borrowing. With both exact owner
     /// lists unchanged, the existing report about the required personal
     /// copy remains evidence; it is not permission to borrow a relative's.
-    fn same_personal_occupancy(&self, next: &Self) -> bool {
-        self.owned_by_viewer && next.owned_by_viewer
-            && !self.excluded && !next.excluded && self.owners == next.owners
+    fn same_occupancy_basis(&self, next: &Self) -> bool {
+        self == next || (self.owned_by_viewer && next.owned_by_viewer
+            && !self.excluded && !next.excluded && self.owners == next.owners)
     }
 }
 
@@ -675,18 +675,18 @@ pub fn refresh_trusted_copies(state: &mut State) {
                     // Same authority; retain the revision but remember newly rejected rows.
                     new.revision = old.revision.clone();
                 } else {
-                    new.missing_fenced.extend(old.apps.iter().filter_map(|(&id, row)|
-                        (new.apps.get(&id) != Some(row)).then_some(id)));
+                    // Use one definition for retained evidence and missing-row provenance.
+                    // Changing only the preference of an unchanged personal pool does not
+                    // turn a never-observed row into a retired (or available) one.
+                    let same_basis = |id: &AppId| old.apps.get(id).zip(new.apps.get(id))
+                        .is_some_and(|(prior, next)| prior.same_occupancy_basis(next));
+                    new.missing_fenced.extend(old.apps.keys().filter(|id| !same_basis(id)).copied());
                     // Revoke reports only for the affected app revision.
                     if let Some(running) = state.family_running.as_mut().filter(|r| r.belongs_to(&new.scope)) {
-                        running.apps.retain(|id, _| {
-                            old.apps.get(id).zip(new.apps.get(id)).is_some_and(|(prior, next)|
-                                prior == next || prior.same_personal_occupancy(next))
-                        });
+                        running.apps.retain(|id, _| same_basis(id));
                         let apps = &running.apps;
                         running.witnesses.retain(|id, _| apps.contains_key(id));
-                        running.retired.retain(|id, _| old.apps.get(id) == new.apps.get(id)
-                            && new.apps.contains_key(id));
+                        running.retired.retain(|id, _| same_basis(id));
                     }
                 }
             } else {
@@ -1012,6 +1012,29 @@ impl FamilyRecheckKey {
     }
 }
 
+// Local read identity only: a late RPC ACK/failure for the old Detail face
+// must not survive an intervening licence publication, including an ABA
+// where the title is unresolved again before the next frame. Never sent to
+// the actor and never evidence of a free copy or a launch permission.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DetailLicenseRead {
+    turn: u64,
+    published: bool,
+    retired: bool,
+    app_current: bool,
+}
+
+impl DetailLicenseRead {
+    fn current(state: &State, app: AppId) -> Option<Self> {
+        let read = state.current_catalog_license.as_ref()?;
+        if read.owner != state.steam_id || read.epoch != state.launch_epoch
+            || read.epoch != state.catalog_license_epoch || read.turn == 0 { return None; }
+        Some(Self { turn: read.turn, published: read.apps.is_some(),
+            retired: read.turn == state.catalog_license_retired_turn,
+            app_current: state.has_current_catalog_license(app) })
+    }
+}
+
 /// UI witness additionally binds the real local connection/catalogue edition
 /// and this AppID's continuous running-report revision.
 /// The actor has its own independently-reduced copy of the same facts; the
@@ -1023,6 +1046,7 @@ pub struct FamilyRecheckOffer {
     revision: Generation,
     running_revision: u64,
     received: RunningReportStamp,
+    detail_license_read: Option<DetailLicenseRead>,
 }
 // A repeated identical live row renews the same offer, without clearing
 // the current focus/lease. Its arrival is separate from the RPC outcome.
@@ -1030,6 +1054,7 @@ impl PartialEq for FamilyRecheckOffer {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key && self.scope == other.scope && self.revision == other.revision
             && self.running_revision == other.running_revision
+            && self.detail_license_read == other.detail_license_read
     }
 }
 impl Eq for FamilyRecheckOffer {}
@@ -1057,8 +1082,12 @@ impl FamilyRecheckOffer {
             .and_then(|running| running.retired.get(&app)).copied().unwrap_or(0);
         let (running_revision, received) = witness.map_or_else(
             || (missing_revision, RunningReportStamp::now()), |w| (w.revision, w.received));
+        let detail_license_read = match kind {
+            RecheckKind::Availability => DetailLicenseRead::current(state, app),
+            RecheckKind::BorrowedBusy => None,
+        };
         Some(Self { key, scope, revision: authority_revision(state)?,
-            running_revision, received })
+            running_revision, received, detail_license_read })
     }
     pub fn matches(&self, state: &State) -> bool {
         Self::for_kind(state, self.key.app, self.key.kind).as_ref() == Some(self)
@@ -1567,6 +1596,52 @@ mod tests {
         drop(again_lease);
         ui.link=crate::Link::Offline;
         assert!(FamilyRecheckOffer::current_availability(&ui,42).is_none());
+    }
+
+    #[test]
+    fn m26u_late_detail_retry_ack_and_failure_do_not_cross_personal_license_aba() {
+        let (me, app) = (7, 42);
+        let catalogue = make_family(5, &[me, 8], vec![
+            SharedApp {app_id: app, owners: vec![me], ..Default::default()}], vec![]);
+        let license = |turn, ids: Option<&[AppId]>| Event::CurrentCatalogLicense(crate::CurrentCatalogLicense {
+            owner: me, epoch: 11, turn,
+            apps: ids.map(|ids| std::sync::Arc::new(ids.iter().copied().collect())),
+        });
+        for answer in [FamilyRecheckResult::Requested, FamilyRecheckResult::Failed] {
+            let mut s = State::default();
+            s.apply(&Event::LoggedIn { steam_id: me, account: "synthetic".into() });
+            s.apply(&Event::Link(Link::Online));
+            s.apply(&Event::LaunchEpoch { owner: me, epoch: 11 });
+            connect(&mut s, me);
+            s.apply(&Event::Family { steam_id: me, result: Ok(catalogue.clone()) });
+            s.apply(&Event::Apps(vec![model::OwnedApp { app_id: app, ..Default::default() }]));
+            s.apply(&license(1, None));
+            let old = FamilyRecheckOffer::current_availability(&s, app).unwrap();
+            let (request, lease, mut receipt) = FamilyRecheckRequest::new(old.clone());
+            let reply = request.take_reply().unwrap();
+            // Same game, family and transport, but licence arrived and was
+            // withdrawn by a newer turn before the next UI frame.
+            s.apply(&license(1, Some(&[app])));
+            assert!(s.has_current_catalog_license(app));
+            s.apply(&license(2, None));
+            assert!(!s.has_current_catalog_license(app));
+            let new = FamilyRecheckOffer::current_availability(&s, app).unwrap();
+            assert!(new.key == old.key, "the RPC contract did not change");
+            assert!(!old.matches(&s) && new.matches(&s));
+            assert!(new != old, "local pending receipt must be retired");
+            assert!(reply.send(answer).is_ok());
+            assert_eq!(receipt.try_recv(), Ok(answer));
+            assert_eq!(inspect(&s, app).availability, Availability::Unknown);
+            assert!(!s.has_current_catalog_license(app));
+            drop(lease);
+            assert!(!request.live());
+            s.apply(&license(2, Some(&[app])));
+            assert!(!new.matches(&s), "publication within the same turn retires the stale face");
+            s.apply(&Event::FamilyRunningApps { steam_id: me, family_id: 5,
+                apps: vec![FamilyRunningApp {app_id: app, playing_members: vec![]}] });
+            assert_eq!(inspect(&s, app).copy_counts(), Some((1, 1)));
+            assert!(FamilyRecheckOffer::current_availability(&s, app).is_none());
+        }
     }
 
     #[test]
