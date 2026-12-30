@@ -582,7 +582,29 @@ impl WifiRouteWitness {
         // is still required. Do not infer reachability from default4/6.
         if values[0] == Some(4) && v4 != Some(1) { values[0] = None; }
         if values[1] == Some(4) && !ipv6.has_global_address() { values[1] = None; }
-        WifiReachability::classify(values)
+        let reachability = WifiReachability::classify(values);
+        if reachability != WifiReachability::Unknown {
+            return reachability;
+        }
+
+        // The closing witness can prove that a family is not configured,
+        // rather than merely missing a connectivity reading for it. Accept
+        // explicit NONE from the one configured, usable family if the absent
+        // family has no contradictory connectivity or default route.
+        let (configured, absent, absent_is_default) = match (&self.ip4, &self.ip6) {
+            (Some(_), None) => (0, 1, self.default6),
+            (None, Some(_)) => (1, 0, self.default4),
+            _ => return reachability,
+        };
+        if usable[configured]
+            && values[configured] == Some(1)
+            && !absent_is_default
+            && matches!(self.connectivity[absent], None | Some(0 | 1))
+        {
+            WifiReachability::NoInternet
+        } else {
+            reachability
+        }
     }
 
     pub(super) fn finish(
@@ -2339,6 +2361,83 @@ IP4.DNS[2]:8.8.8.8
         assert_eq!(old.stable_reachability(&witness([Some(3),Some(0)]),&detail,&unknown6),Unknown);
         let mut replaced=old.clone();replaced.ip4=Some("replacement-ip4".into());
         assert_eq!(old.stable_reachability(&replaced,&detail,&unknown6),Unknown);
+    }
+
+    #[test]
+    fn w52_single_family_wifi_none_requires_stable_local_association() {
+        use WifiReachability::*;
+        let v6 = WifiIpv6Readback {
+            address: Some(("fe80::12".parse().unwrap(), 64)),
+            gateway: None,
+        };
+        let empty_v6 = WifiIpv6Readback::default();
+        let detail = WifiConnectionDetail::default();
+        let associated = WifiRouteWitness {
+            ap: Some("fixture-ap".into()),
+            ip4: None,
+            ip6: Some("fixture-ip6".into()),
+            default4: false,
+            default6: false,
+            connectivity: [None, None],
+        };
+        // IPv6-only can stay locally associated with either no Internet or
+        // no knowledge of Internet. Neither case borrows the old AP's state.
+        assert_eq!(
+            associated.stable_reachability(&associated, &detail, &v6),
+            Unknown
+        );
+        let confirmed = WifiRouteWitness {
+            connectivity: [None, Some(1)],
+            ..associated.clone()
+        };
+        assert_eq!(
+            confirmed.stable_reachability(&confirmed, &detail, &v6),
+            NoInternet
+        );
+        assert_eq!(
+            confirmed.stable_reachability(&confirmed, &detail, &empty_v6),
+            Unknown
+        );
+        assert_eq!(
+            associated.stable_reachability(&confirmed, &detail, &v6),
+            Unknown
+        );
+
+        for contradiction in [
+            WifiRouteWitness { default4: true, ..confirmed.clone() },
+            WifiRouteWitness { connectivity: [Some(4), Some(1)], ..confirmed.clone() },
+            WifiRouteWitness { ip4: Some("fixture-ip4".into()), ..confirmed.clone() },
+        ] {
+            assert_eq!(
+                contradiction.stable_reachability(&contradiction, &detail, &v6),
+                Unknown
+            );
+        }
+        for replacement in [
+            WifiRouteWitness { ap: Some("new-ap-same-ssid".into()), ..confirmed.clone() },
+            WifiRouteWitness { ip6: Some("replacement-ip6".into()), ..confirmed.clone() },
+            WifiRouteWitness { default6: true, ..confirmed.clone() },
+        ] {
+            assert_eq!(
+                confirmed.stable_reachability(&replacement, &detail, &v6),
+                Unknown
+            );
+        }
+
+        let only_v4 = WifiRouteWitness {
+            ip4: Some("fixture-ip4".into()),
+            ip6: None,
+            connectivity: [Some(1), Some(0)],
+            ..associated
+        };
+        let v4_detail = WifiConnectionDetail {
+            ip4_address: "192.0.2.4/24".into(),
+            ..detail
+        };
+        assert_eq!(
+            only_v4.stable_reachability(&only_v4, &v4_detail, &empty_v6),
+            NoInternet
+        );
     }
 
     #[test]
