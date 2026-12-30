@@ -73,6 +73,7 @@ impl PreviewKeys {
     fn same_surface(prior: &osk::ThemePreviewPaint, current: &osk::ThemePreviewPaint) -> bool {
         prior.layout == current.layout
             && prior.composition_revision == current.composition_revision
+            && prior.modifiers == current.modifiers
             && prior.hits == current.hits
     }
 
@@ -91,6 +92,33 @@ impl PreviewKeys {
         }
         if !down || self.held.is_some_and(|(start, _)| start != hit) { self.held = None; }
         None
+    }
+
+    fn choose_painted_key(
+        &mut self, ctx: &egui::Context, painted: &osk::ThemePreviewPaint, frame: u64,
+        exact: bool, contact: bool, back: bool,
+    ) -> Option<osk::ThemePreviewHit> {
+        let (pos, pressed, down, released) = ctx.input(|i| (i.pointer.interact_pos(),
+            i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released()));
+        let at_pointer = (exact && !back)
+            .then(|| pos.and_then(|pos| painted.hits.iter().find(|h| h.rect.contains(pos)).copied()))
+            .flatten();
+        let chosen = self.actual_touch(frame, at_pointer, pressed, down, released);
+        let edge = self.edge.take().filter(|(seen, _)|
+            *seen == frame && exact && !contact && !back && self.held.is_none());
+        match (chosen, edge.map(|(_, edge)| edge)) {
+            (Some(hit), _) => Some(hit),
+            (None, Some(PreviewEdge::Confirm)) =>
+                painted.hits.iter().find(|h| Some(h.id) == self.focus).copied(),
+            (None, Some(PreviewEdge::Direction(dir))) => {
+                if let Some(id) = painted.neighbor(self.focus, dir) && self.focus != Some(id) {
+                    self.focus = Some(id);
+                    ctx.request_repaint();
+                }
+                None
+            }
+            _ => None,
+        }
     }
 }
 
@@ -416,26 +444,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
             if !same_layout || keys.focus.is_none_or(|id| !painted.hits.iter().any(|h| h.id == id)) {
                 keys.focus = painted.hits.first().map(|h| h.id);
             }
-            let at_pointer = (exact && !back)
-                .then(|| pos.and_then(|pos| painted.hits.iter().find(|h| h.rect.contains(pos)).copied()))
-                .flatten();
-            let chosen = keys.actual_touch(frame, at_pointer, pressed, down, released);
-            let edge = keys.edge.take().filter(|(seen, _)|
-                *seen == frame && exact && !contact && !back && keys.held.is_none());
-            let chosen = match (chosen, edge.map(|(_, edge)| edge)) {
-                (Some(hit), _) => Some(hit),
-                (None, Some(PreviewEdge::Confirm)) =>
-                    painted.hits.iter().find(|h| Some(h.id) == keys.focus).copied(),
-                (None, Some(PreviewEdge::Direction(dir))) => {
-                    let rects: Vec<_> = painted.hits.iter().map(|h| (h.id, h.rect)).collect();
-                    if let Some(id) = osk::keyboard_neighbor(&rects, keys.focus, dir, keys.focus) {
-                        keys.focus = Some(id);
-                        ctx.request_repaint();
-                    }
-                    None
-                }
-                _ => None,
-            };
+            let chosen = keys.choose_painted_key(&ctx, &painted, frame, exact, contact, back);
             if let Some(focus) = painted.hits.iter().find(|h| Some(h.id) == keys.focus) {
                 p.rect_stroke(focus.rect.shrink(1.0), paint::radius(2.0*s),
                     Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
@@ -691,6 +700,10 @@ mod tests {
             next.layout = prior.layout;
             next.composition_revision = prior.composition_revision.wrapping_add(1);
             assert!(!PreviewKeys::same_surface(&prior, &next));
+            next.composition_revision = prior.composition_revision;
+            next.modifiers.1 = !prior.modifiers.1;
+            assert_eq!(next.hits, prior.hits, "same painted targets can still have an old modifier lease");
+            assert!(!PreviewKeys::same_surface(&prior, &next));
             let hit = prior.hits[0];
             let mut keys = PreviewKeys::default();
             assert!(keys.actual_touch(7, Some(hit), true, true, false).is_none());
@@ -700,6 +713,101 @@ mod tests {
             assert_eq!(keys.actual_touch(10, Some(hit), false, false, true), Some(hit));
         });
         textures.finish(&mut out);
+    }
+
+
+    #[test]
+    fn w53_m29yu_preview_witnesses_touch_and_controller_modifiers() {
+        use OskInputLanguage::{EnUsQwerty, FrFrAzerty};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let prefs = OskPreferences {
+            current_layout: Some(EnUsQwerty),
+            enabled_languages: vec![EnUsQwerty, FrFrAzerty],
+            ..Default::default()
+        };
+        let screen = Rect::from_min_size(pos2(10., 11.), vec2(920., 680.));
+        let board = screen.shrink2(vec2(46., 125.));
+        let theme = ui::Theme::default();
+        let cap = |row, col| Id::unique(("bp-osk-k", row, col));
+        let caps = cap(2usize, 0usize);
+        let letter = cap(2usize, 1usize);
+        let shift = cap(3usize, 0usize);
+        let globe = cap(4usize, 1usize);
+        let mut keyboard = osk::ThemePreviewState::new(&prefs);
+        let mut keys = PreviewKeys { focus: Some(letter), ..Default::default() };
+        let mut last = None;
+        let mut run = |keyboard: &mut osk::ThemePreviewState, keys: &mut PreviewKeys,
+                       input: Option<PreviewEdge>, events: Vec<egui::Event>, back: bool| {
+            let mut result = None;
+            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let paint = keyboard.paint(ui, &theme, board, 1.0).expect("visible preview");
+                let frame = ctx.cumulative_frame_nr();
+                let exact = last.as_ref().is_some_and(|old| PreviewKeys::same_surface(old, &paint));
+                keys.edge = input.map(|edge| (frame, edge));
+                let contact = picker_pointer_active(ui);
+                if let Some(hit) = keys.choose_painted_key(&ctx, &paint, frame, exact, contact, back) {
+                    result = Some(hit.id);
+                    assert!(!keyboard.activate(hit));
+                    keys.held = None;
+                }
+                last = Some(paint);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            result
+        };
+        run(&mut keyboard, &mut keys, None::<PreviewEdge>, vec![], false);
+        run(&mut keyboard, &mut keys, Some(PreviewEdge::Direction(Dir::Left)), vec![], false);
+        assert_eq!(keys.focus, Some(caps), "left from the first character reaches the painted Caps");
+        assert_eq!(run(&mut keyboard, &mut keys, Some(PreviewEdge::Confirm), vec![], false), Some(caps));
+        run(&mut keyboard, &mut keys, None, vec![], false);
+        run(&mut keyboard, &mut keys, Some(PreviewEdge::Direction(Dir::Right)), vec![], false);
+        assert_eq!(keys.focus, Some(letter));
+        assert_eq!(run(&mut keyboard, &mut keys, Some(PreviewEdge::Confirm), vec![], false), Some(letter));
+        assert_eq!(keyboard.sample(), "A");
+
+        // The touch fixture starts and finishes on the actual offered rect,
+        // not a separately reconstructed grid. A changed layout invalidates
+        // its release even where the Shift cap has the same ID/operation.
+        let mut shift_pos = None;
+        let mut layout = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let paint = keyboard.paint(ui, &theme, board, 1.0).unwrap();
+            shift_pos = paint.hits.iter().find(|hit| hit.id == shift).map(|hit| hit.rect.center());
+            layout = paint.hits.iter().find(|hit| hit.id == globe).copied();
+            assert_eq!(paint.layout, EnUsQwerty);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let shift_pos = shift_pos.expect("actual painted Shift");
+        let edge = |pressed| vec![
+            egui::Event::PointerMoved(shift_pos),
+            egui::Event::PointerButton {
+                pos: shift_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), pos: shift_pos, force: None,
+                phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+            },
+        ];
+        assert_eq!(run(&mut keyboard, &mut keys, None, edge(true), false), None);
+        assert!(keys.held.is_some());
+        assert_eq!(run(&mut keyboard, &mut keys, None, edge(false), false), Some(shift));
+        assert_eq!(keyboard.sample(), "A");
+        run(&mut keyboard, &mut keys, None, vec![], false);
+        assert_eq!(run(&mut keyboard, &mut keys, Some(PreviewEdge::Confirm), vec![], false), Some(letter));
+        assert_eq!(keyboard.sample(), "Aa", "one-shot Shift temporarily inverts the active Caps for letters");
+
+        run(&mut keyboard, &mut keys, None, vec![], false);
+        assert_eq!(run(&mut keyboard, &mut keys, None, edge(true), false), None);
+        assert!(keys.held.is_some());
+        assert!(!keyboard.activate(layout.expect("actual painted Globe")));
+        assert_eq!(run(&mut keyboard, &mut keys, None, edge(false), false), None);
+        assert!(keys.held.is_none());
+        assert_eq!(keyboard.sample(), "Aa");
+        run(&mut keyboard, &mut keys, None, vec![], false);
+        assert_eq!(run(&mut keyboard, &mut keys, None, edge(true), false), None);
+        assert_eq!(run(&mut keyboard, &mut keys, None, edge(false), true), None, "Back outranks release");
     }
 
     #[test]
