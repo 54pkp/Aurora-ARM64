@@ -50,7 +50,7 @@ pub(super) fn paint_detail_soundtrack_notice(
 /// Layout only after the active Detail keyboard has painted in this pass.
 /// Keep the real editable text wholly outside that panel, even when its
 /// candidate strip or floating position changes. Never use stale estimates.
-pub(in crate::bigpicture) fn activity_compose_rects(
+pub(in super::super) fn activity_compose_rects(
     screen: Rect, keyboard: Rect, scale: f32, heading: bool,
 ) -> Option<(Rect, Rect, Option<Rect>)> {
     if !screen.is_finite() || !screen.is_positive() || !keyboard.is_finite()
