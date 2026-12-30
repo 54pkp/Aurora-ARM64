@@ -350,7 +350,8 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
     let gallery_view = bound.clone();
     let mut rows = vec![
         toggle_enabled("cloud-enable", t!("Enable Steam Cloud"),
-            t!("Enable Steam Cloud for supported games on this device."),
+            if allowed { t!("Enable Steam Cloud for supported games on this device.") }
+            else { t!("Automatic Steam Cloud sync is off in Settings.") },
             allowed, enabled, act(move |bp, f, ctx| {
                 if !local_cloud_control(bp, f, ctx, cloud_policy_view.as_ref()) {
                     stale_settings(f, ctx); return;
@@ -394,7 +395,8 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
     // K's admitted receipts remain the authority for account readouts. E's
     // live busy guard also keeps a check or review from being offered mid-sync.
     let current_attempts = if online {
-        presentation.map(|(ctx, _, now)| attempts_for(ctx, &visit).into_iter()
+        let pending = receipts.pending.ready().map(|(key, _)| key);
+        presentation.map(|(ctx, _, now)| attempts_for(ctx, &visit, pending).into_iter()
             .map(|(id, attempt)| {
                 let installed = local.and_then(|local| crate::offline_ui::cloud_review_install(state, local, id));
                 let progress = match installed {
@@ -438,7 +440,8 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
         let outcome = match result {
             CloudRunResult::Checked => t!("Checked; no transfer"),
             CloudRunResult::Transferred => t!("Files transferred"),
-            CloudRunResult::Conflicts => t!("Conflicts found"),
+            CloudRunResult::Conflicts => current_low_space(state, id, turn)
+                .unwrap_or_else(|| t!("Conflicts found")),
             CloudRunResult::Failed => receipts.last_issue.map(super::super::cloud_conflict::issue_reason)
                 .unwrap_or_else(|| t!("Check or sync failed")),
             CloudRunResult::Changed => t!("Files changed; review again"),
@@ -699,6 +702,7 @@ fn game_row(online: bool, busy: bool, id: model::AppId, action: GameAction, make
 struct CheckAttempt {
     visit: Visit,
     source: client::CloudReportSource,
+    pending: CloudPendingKey,
     request: Option<u64>,
     // UI attempt identity also exists for a local refusal with no actor request.
     sequence: u64,
@@ -762,6 +766,21 @@ fn changed_copy_progress(request: u64, previous: CheckProgress) -> CheckProgress
     else { CheckProgress::NewCopy { request } }
 }
 
+// This is a point-in-time restore measurement, not a transfer, quota, or
+// permission result. Missing or stale review proof does not imply low space.
+fn low_space_label(report: &model::CloudReport) -> Option<&'static str> {
+    (!report.conflicts.is_empty() && report.errors.is_empty() && !report.review_changed
+        && report.downloaded == 0 && report.uploaded == 0
+        && report.restore_space().is_some_and(model::RestoreSpace::insufficient))
+        .then(|| t!("Not enough free space on this drive."))
+}
+
+fn current_low_space(state: &State, id: AppId, turn: u64) -> Option<&'static str> {
+    let stamp = state.cloud_readout_stamp(id)?;
+    if stamp.turn != turn { return None; }
+    low_space_label(state.cloud.get(&id).filter(|report| report.app_id == id)?)
+}
+
 fn check_progress(request: u64, since: f64, now: f64, rejected: bool,
     report: Option<&model::CloudReport>) -> CheckProgress {
     if rejected {
@@ -774,11 +793,12 @@ fn check_progress(request: u64, since: f64, now: f64, rejected: bool,
         CheckProgress::Retry { request, label: t!("Check or sync failed") }
     } else if report.review_changed {
         CheckProgress::Review { request, label: t!("Files changed; review again") }
-    } else if !report.conflicts.is_empty() {
-        CheckProgress::Review { request, label: t!("Conflicts found") }
     } else if report.downloaded != 0 || report.uploaded != 0 {
         // A read-only check must not claim a transfer or retry a different job.
         CheckProgress::Review { request, label: t!("Not yet verified") }
+    } else if !report.conflicts.is_empty() {
+        CheckProgress::Review { request, label: low_space_label(report)
+            .unwrap_or_else(|| t!("Conflicts found")) }
     } else {
         CheckProgress::Checked { request }
     }
@@ -789,7 +809,11 @@ impl CheckAttempt {
         let Some(request) = self.request else {
             return check_progress(self.sequence, self.since, now, true, None);
         };
-        let report = state.cloud_read_for_request(&self.source, request)
+        // A different request (even for the same app) or a report already
+        // admitted before this click cannot settle this attempt.
+        let report = state.cloud_readout_stamp(self.source.app_id())
+            .filter(|stamp| stamp.turn > self.prior_turn)
+            .and_then(|_| state.cloud_read_for_request(&self.source, request))
             .and_then(|read| state.cloud_report_for(&self.source, read));
         check_progress(self.sequence, self.since, now,
             state.cloud_check_rejected(&self.source, request), report)
@@ -804,17 +828,26 @@ fn same_attempt_visit(attempt: &CheckAttempt, visit: &Visit, id: AppId) -> bool 
         && attempt.source.app_id() == id
 }
 
-fn attempts_for(ctx: &egui::Context, visit: &Visit) -> BTreeMap<AppId, CheckAttempt> {
+fn same_pending_connection(old: CloudPendingKey, current: CloudPendingKey) -> bool {
+    // A paired refresh advances read on the same connection. That does not
+    // retire an in-flight check, but a new connection or login does.
+    old.owner == current.owner && old.login_epoch == current.login_epoch
+        && old.connection == current.connection
+}
+
+fn attempts_for(ctx: &egui::Context, visit: &Visit,
+    pending: Option<CloudPendingKey>) -> BTreeMap<AppId, CheckAttempt> {
     ctx.data_mut(|data| {
         let mut attempts = data.get_temp::<BTreeMap<AppId, CheckAttempt>>(attempt_mark()).unwrap_or_default();
-        attempts.retain(|id, attempt| same_attempt_visit(attempt, visit, *id));
+        attempts.retain(|id, attempt| same_attempt_visit(attempt, visit, *id)
+            && pending.is_none_or(|current| same_pending_connection(attempt.pending, current)));
         data.insert_temp(attempt_mark(), attempts.clone());
         attempts
     })
 }
 
 fn record_attempt(ctx: &egui::Context, visit: &Visit, id: AppId, attempt: CheckAttempt) {
-    let mut attempts = attempts_for(ctx, visit);
+    let mut attempts = attempts_for(ctx, visit, Some(attempt.pending));
     attempts.insert(id, attempt);
     ctx.data_mut(|data| data.insert_temp(attempt_mark(), attempts));
 }
@@ -872,7 +905,7 @@ fn waiting_check_label(now: f64, since: f64) -> &'static str {
 fn check_exact_copy(visit: &Visit, f: &mut Frame<'_>, ctx: &egui::Context,
     id: model::AppId, dir: &std::path::Path, key: CloudPendingKey, shown: CheckClick) {
     if !crate::offline_ui::owns_pending_save(&f.app.state, key, id) { unavailable(f); return; }
-    let previous = attempts_for(ctx, visit).remove(&id);
+    let previous = attempts_for(ctx, visit, Some(key)).remove(&id);
     let progress = previous.as_ref().map(|attempt| attempt.progress(&f.app.state, f.now))
         .unwrap_or(CheckProgress::Idle);
     let offered = previous.as_ref().filter(|attempt| attempt.source.install_dir() != dir)
@@ -893,7 +926,7 @@ fn check_exact_copy(visit: &Visit, f: &mut Frame<'_>, ctx: &egui::Context,
             // presentation. Record a local refusal against the new exact copy;
             // require a newly painted retry, never forward this old edge.
             let Some(sequence) = next_check_sequence(ctx) else { unavailable(f); return; };
-            record_attempt(ctx, visit, id, CheckAttempt { visit: visit.clone(), source,
+            record_attempt(ctx, visit, id, CheckAttempt { visit: visit.clone(), source, pending:key,
                 request:None, sequence, since:f.now, prior_turn: observed_app_turn(&f.app.state, id) });
             unavailable(f); ctx.request_repaint(); return;
         }
@@ -908,7 +941,7 @@ fn check_exact_copy(visit: &Visit, f: &mut Frame<'_>, ctx: &egui::Context,
     let Some(sequence) = next_check_sequence(ctx) else { unavailable(f); return; };
     let prior_turn = observed_app_turn(&f.app.state, id);
     let request = f.app.client.try_check_cloud_copy(source.clone());
-    record_attempt(ctx, visit, id, CheckAttempt { visit: visit.clone(), source,
+    record_attempt(ctx, visit, id, CheckAttempt { visit: visit.clone(), source, pending:key,
         request, sequence, since: f.now, prior_turn });
     if request.is_some() {
         f.actions.push(extensions::Action::Toast(t!("Waiting for confirmation").into()));
@@ -1452,6 +1485,97 @@ mod tests {
         let malformed=check_progress(81,10.,12.,false,Some(&model::CloudReport {uploaded:1,..Default::default()}));
         assert!(matches!(malformed,CheckProgress::Review{..}));
         assert!(malformed.expected().is_none());
+    }
+
+    #[test]
+    fn m26s_disabled_policy_does_not_relabel_the_connection() {
+        let mut state = online_state(7, 8);
+        state.apply(&Event::Link(Link::Offline));
+        for allowed in [false, true] {
+            let rows = rows_inner(&state, false, allowed, false, None, None);
+            let Row::Toggle { on, note, .. } = &rows[0] else { panic!("cloud policy row") };
+            assert_eq!(*on, allowed);
+            assert_eq!(note.as_str(), if allowed { t!("Enable Steam Cloud for supported games on this device.") }
+                else { t!("Automatic Steam Cloud sync is off in Settings.") });
+        }
+        assert_eq!(CloudConnection::from_links(Link::Offline, false).label(), t!("Offline"));
+        assert_eq!(CloudConnection::from_links(Link::Online, false).label(), t!("Not yet verified"));
+    }
+
+    #[test]
+    fn m26s_same_app_reconnect_retires_old_pending_connection_not_a_refresh() {
+        use client::cloud::{CloudPendingPublication, CloudPendingPublicationState as P};
+        let mut state = online_state(7, 8);
+        let mut page = Receipts::default();
+        let first = CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 4 };
+        let refresh = CloudPendingKey { read: 5, ..first };
+        let send = |page: &mut Receipts, state: &mut State, key| {
+            apply(page, state, Event::CloudPendingPaired(CloudPendingPublication { key, state: P::Loading }));
+            apply(page, state, Event::CloudPendingPaired(CloudPendingPublication { key, state: P::Ready {
+                pending: [41].into_iter().collect(), owned: [41].into_iter().collect(),
+            } }));
+        };
+        send(&mut page, &mut state, first);
+        send(&mut page, &mut state, refresh);
+        assert!(same_pending_connection(first, page.pending.ready().unwrap().0));
+        apply(&mut page, &mut state, Event::Link(Link::Reconnecting { attempt: 1, retry_in: 3 }));
+        apply(&mut page, &mut state, Event::Link(Link::Online));
+        assert!(page.pending.ready().is_none());
+        // State clears the admitted pending epoch on transport loss.
+        apply(&mut page, &mut state, Event::LaunchEpoch { owner: 7, epoch: 9 });
+        let reconnected = CloudPendingKey { login_epoch: 9, connection: 4, read: 1, ..first };
+        send(&mut page, &mut state, reconnected);
+        assert!(!same_pending_connection(first, page.pending.ready().unwrap().0));
+        send(&mut page, &mut state, refresh);
+        let (key, apps) = page.pending.ready().unwrap();
+        assert_eq!(key, reconnected);
+        assert!(apps.contains(&41));
+        assert!(!same_pending_connection(first, CloudPendingKey { login_epoch: 9, ..first }));
+        assert!(!same_pending_connection(first, CloudPendingKey { owner: 11, ..first }));
+    }
+
+    #[test]
+    fn m26s_only_current_review_receipt_can_show_low_space() {
+        use model::RestoreSpace::{Measured, Unknown};
+        let id = 41;
+        let mut state = online_state(7, 8);
+        let mut page = Receipts::default();
+        let mut report = model::CloudReport {
+            app_id: id, finished: 60, review: Some(Arc::new(())),
+            conflicts: vec![model::CloudConflict { name: "fixture".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let low = t!("Not enough free space on this drive.");
+        for (space, expected) in [(Measured { required: 2, available: 1 }, Some(low)),
+            (Measured { required: 2, available: 2 }, None), (Unknown, None)] {
+            report.bind_restore_space(space);
+            assert_eq!(low_space_label(&report), expected);
+        }
+        let space = Measured { required: 2, available: 1 };
+        report.bind_restore_space(space);
+        let progress = check_progress(72, 0., 1., false, Some(&report));
+        assert_eq!(progress, CheckProgress::Review { request: 72, label: low });
+        assert_eq!(progress.expected(), None, "space finding cannot submit any action");
+        let mut stale = report.clone();
+        stale.review = Some(Arc::new(()));
+        assert_eq!(low_space_label(&stale), None);
+        let malformed = model::CloudReport { uploaded: 1, ..report.clone() };
+        assert_eq!(check_progress(72, 0., 1., false, Some(&malformed)),
+            CheckProgress::Review { request: 72, label: t!("Not yet verified") });
+        assert_eq!(low_space_label(&model::CloudReport { review_changed: true, ..report.clone() }), None);
+        assert_eq!(low_space_label(&model::CloudReport { errors: vec![(String::new(), "fixture".into())],
+            ..report.clone() }), None);
+
+        apply(&mut page, &mut state, Event::CloudSyncing { app_id: id });
+        apply(&mut page, &mut state, Event::CloudReport { report, held_launch: None });
+        let turn = state.cloud_readout_stamp(id).unwrap().turn;
+        assert_eq!(current_low_space(&state, id, turn), Some(low));
+        assert_eq!(current_low_space(&state, id, turn + 1), None);
+        assert_eq!(current_low_space(&state, id + 1, turn), None);
+        apply(&mut page, &mut state, Event::CloudSyncing { app_id: id });
+        assert_eq!(current_low_space(&state, id, turn), None);
+        apply(&mut page, &mut state, Event::Link(Link::Offline));
+        assert_eq!(current_low_space(&state, id, turn), None);
     }
 
     #[test]
