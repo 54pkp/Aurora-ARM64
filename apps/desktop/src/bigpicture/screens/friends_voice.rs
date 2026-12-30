@@ -763,9 +763,14 @@ fn microphone_readiness(state: &State, selected: VoiceCallScope) -> Option<Micro
     })
 }
 
+fn direct_microphone_fault(call: &Call) -> bool {
+    matches!(call.target, CallTarget::Friend(_)) && call.mic_problem.is_some()
+}
+
 fn microphone_permission_current(state: &State, scope: VoiceCallScope) -> bool {
     call_scope(state) == Some(scope) && target_allowed(state, scope.target)
-        && state.voice.call.as_ref().is_some_and(|call| call.phase == CallPhase::InCall && !call.muted)
+        && state.voice.call.as_ref().is_some_and(|call|
+            call.phase == CallPhase::InCall && !call.muted && !direct_microphone_fault(call))
         && state.voice_settings.readback.session == Some(scope.session)
         && !call_device_change_pending(state, scope, true)
         // Zero is a valid initial capture revision; this is permission, not
@@ -3094,7 +3099,7 @@ fn participant_activity(state: &State, scope: VoiceCallScope, call: &Call,
     // Listening and emitting audio are independent. Remote playback mute
     // is a local preference; it never becomes the remote microphone state.
     if if own { call.muted } else { person.muted } { Muted }
-    else if !own && person.no_mic { NoMic }
+    else if (own && direct_microphone_fault(call)) || (!own && person.no_mic) { NoMic }
     else if person.talking
         && if own { speaking_input(state, scope, call) }
         else { person.stream_revision != 0 && !call.deaf && call.speaker_problem.is_none()
@@ -3202,8 +3207,9 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         if let Some(readiness) = microphone_readiness(state, scope) {
             let revision = readiness.revision();
             let mic_id = microphone_row_id(scope, revision);
+            let fault = direct_microphone_fault(call).then(|| t!("Microphone unavailable"));
             if panel.card_with_voice_reader(bp, ui, mic_id, t!("Microphone off"),
-                None, Some(t!("Allow microphone")), false,
+                fault, revision.map(|_| t!("Allow microphone")), false,
                 enabled && controls.requests.ptt_ready() && !controls.ptt_transition && revision.is_some(),
                 false, Some((scope, VoiceReaderControl::AllowMicrophone))) && let Some(revision) = revision {
                 controls.activate(bp, state, mic_id, Confirm::Microphone(scope, revision));
@@ -3213,6 +3219,10 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
             }
         } else if call.muted {
             panel.text(ui, t!("Microphone off"), false);
+        } else if direct_microphone_fault(call) {
+            // State, provider faults and Settings can reach the page in
+            // different passes. Never present an old grant as current.
+            panel.text(ui, t!("Microphone unavailable"), false);
         } else if microphone_permission_current(state, scope) {
             // A grant is not an open microphone (e.g. PTT released). Keep the
             // permission wording but distinguish missing current physical route.
@@ -3445,6 +3455,25 @@ fn persistence_label(state: &State, session: VoiceSessionScope, field: VoicePers
     })
 }
 
+fn direct_endpoint_scope(state: &State, view: View) -> Option<VoiceCallScope> {
+    call_in_view(state, view).map(|(_, scope)| scope)
+        .filter(|scope| matches!(scope.target, CallTarget::Friend(_))
+            && target_allowed(state, scope.target))
+}
+
+fn device_row_id(session: VoiceSessionScope, direct: Option<VoiceCallScope>, visit: u64, input: bool) -> Id {
+    if let Some(scope) = direct {
+        voice_id((scope, visit, "call-device", input))
+    } else {
+        voice_id((session, if input { "input" } else { "output" }))
+    }
+}
+
+fn direct_device_retry(feedback: &DeviceRouteFeedback<'_>, choices: bool) -> bool {
+    choices && !matches!(feedback.status, DeviceRouteStatus::Pending(_))
+        && (feedback.problem || feedback.receipt == Some(VoiceSettingsOutcome::Unavailable))
+}
+
 fn device_row(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls: &mut Controls,
     state: &State, input: bool, list: &[AudioDevice], enabled: bool) {
     let Some(session) = controls.session else { return };
@@ -3456,12 +3485,19 @@ fn device_row(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls: &mu
         DeviceRouteStatus::Confirmed(name) => format!("{}: {name}", t!("Confirmed device")),
         DeviceRouteStatus::SelectedUnverified => t!("Selected, not yet verified").to_owned(),
     };
-    let origin = voice_id((session, if input { "input" } else { "output" }));
+    let direct = direct_endpoint_scope(state, controls.view);
+    let origin = device_row_id(session, direct, controls.visit, input);
     let row_enabled = enabled && !matches!(feedback.status, DeviceRouteStatus::Pending(_))
         && !list.is_empty();
-    // Use the measured card so a long endpoint name or a pending/unavailable
-    // reason gets its own text width, including on non-actionable rows.
-    if panel.card(bp, ui, origin, title, Some(&detail), Some(feedback.selection), false, row_enabled) {
+    // Retry opens the existing scoped selector. Even reselecting the same
+    // preference is a new explicit operation, not a replay of the old request.
+    let detail = if direct.is_some() && direct_device_retry(&feedback, row_enabled) {
+        format!("{}: {detail}", t!("Try again"))
+    } else { detail };
+    // Keep only the current selector's focus through a loss/pending pass;
+    // its disabled paint never provides an activation witness.
+    if panel.card_with_readout_focus(bp, ui, origin, title, Some(&detail), Some(feedback.selection),
+        false, row_enabled, direct.is_some()) {
         controls.open_devices(ui, state, input, origin);
     }
     if feedback.problem {
@@ -3868,7 +3904,8 @@ fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, cont
         if call_in_view(state, controls.view).is_some_and(|(_, scope)| microphone_permission_current(state, scope)) {
             panel.text(ui, t!("Changing microphones revokes microphone permission for this call."), false);
         }
-        device_row(bp, ui, panel, controls, state, false, outputs, enabled && live && scope_ready);
+        let output_enabled = enabled && live && scope_ready && controls.requests.device_ready(false);
+        device_row(bp, ui, panel, controls, state, false, outputs, output_enabled);
     } else {
         panel.text(ui, t!("Device list unavailable. Select refresh to retry."), false);
         // Keep the same disabled selectors and explain their unverified
@@ -4383,6 +4420,62 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_direct_endpoint_fault_retry_and_reentry_never_reuse_grant_or_focus() {
+        use CallPlaybackReadout::*;
+        let (mut state, session, scope, view) = w40_mic_state(CallTarget::Friend(9));
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "fixture".into();
+        state.voice_settings.output = None;
+        state.voice_settings.output_volume = 1.0;
+        state.voice_settings.readback.capture = Some((scope, 7));
+        state.voice_settings.readback.output_device.verified_route = Some((scope, "out".into()));
+        state.voice.call.as_mut().unwrap().muted = false;
+        assert!(microphone_permission_current(&state, scope));
+        assert_eq!(call_playback_readout(&state, scope), Some(Ready));
+
+        state.voice.call.as_mut().unwrap().mic_problem = Some("fixture fault".into());
+        assert!(!microphone_permission_current(&state, scope));
+        assert_eq!(call_playback_readout(&state, scope), Some(Ready));
+        assert!(!voice_reader_label(&state, view, scope, VoiceReaderControl::Leave)
+            .unwrap().contains("fixture fault"));
+        state.voice.call.as_mut().unwrap().muted = true;
+        state.voice_settings.readback.capture = Some((scope, 8));
+        assert!(route_visible(&state, view, session, Intent::Confirmed(Confirm::Microphone(scope, 7)), |_| false).is_none());
+        assert_eq!(microphone_readiness(&state, scope), Some(MicrophoneReadiness::Ready(8)));
+        assert!(state.voice.call.as_ref().unwrap().muted);
+        assert!(route_visible(&state, view, session, Intent::Scoped(scope, VoiceOp::Leave), |_| false).is_some());
+
+        state.voice.call.as_mut().unwrap().speaker_problem = Some("fixture loss".into());
+        state.voice_settings.readback.output_device.verified_route = None;
+        let endpoints = [(None, "Default".into()), (Some("out".into()), "Fixture".into())];
+        let feedback = device_route_feedback(&state, session, false, &endpoints);
+        assert_eq!(call_playback_readout(&state, scope), Some(Unavailable));
+        assert!(direct_device_retry(&feedback, true));
+        assert!(!direct_device_retry(&feedback, false));
+        let ticket = VoiceSettingsTicket { session, call: Some(scope), revision: 3, request: 4 };
+        state.voice_settings.readback.output_device.pending = Some((ticket, None));
+        let feedback = device_route_feedback(&state, session, false, &endpoints);
+        assert_eq!(call_playback_readout(&state, scope), Some(Pending));
+        assert!(!direct_device_retry(&feedback, true));
+        state.voice_settings.readback.output_device.pending = None;
+        state.voice.call.as_mut().unwrap().speaker_problem = None;
+        assert_eq!(call_playback_readout(&state, scope), Some(Unverified));
+        state.voice_settings.readback.output_device.verified_route = Some((scope, "out".into()));
+        assert_eq!(call_playback_readout(&state, scope), Some(Ready));
+        assert!(state.voice.call.as_ref().unwrap().muted);
+
+        let row = device_row_id(session, direct_endpoint_scope(&state, view), 1, false);
+        assert_ne!(row, device_row_id(session, Some(scope), 2, false));
+        let next = VoiceCallScope { generation: scope.generation + 1, ..scope };
+        state.voice_call_scope = Some(next);
+        assert_eq!(direct_endpoint_scope(&state, view), Some(next));
+        assert_ne!(row, device_row_id(session, Some(next), 1, false));
+        assert_ne!(row, device_row_id(session, Some(scope), 1, true));
+        assert_eq!(call_playback_readout(&state, next), Some(Unverified));
+        assert!(route_visible(&state, view, session, Intent::Scoped(scope, VoiceOp::Leave), |_| false).is_none());
+    }
 
     #[test]
     fn w52_voice_friend_readout_exact_private_free_call_and_playback() {

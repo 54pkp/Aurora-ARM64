@@ -16,6 +16,9 @@ fn observed_at(state: &State, now: Instant, wall: SystemTime) -> Option<VoiceDup
         || call_device_change_pending(state, call, false)
         || !read.fresh_at(now, wall)
     { return None; }
+    if matches!(call.target, CallTarget::Friend(_)) && !activity_route_current(state, call, true) {
+        return None;
+    }
     Some(read)
 }
 
@@ -104,9 +107,9 @@ fn pending_feedback(ui: &Ui, controls: &Controls, state: &State, read: Option<Vo
     (Some(label), waiting)
 }
 
-fn detail(read: VoiceDuplexReadback, echo: bool) -> Option<&'static str> {
+fn detail(read: VoiceDuplexReadback, echo: bool, reference_current: bool) -> Option<&'static str> {
     if !selected(read, echo) { return None; }
-    if applied(read, echo) { return Some(t!("Active")); }
+    if applied(read, echo) && (!echo || reference_current) { return Some(t!("Active")); }
     Some(if echo { t!("Waiting for echo processing") } else { t!("Waiting for noise processing") })
 }
 
@@ -123,12 +126,25 @@ pub(super) fn rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
     let input_ready = enabled && !waiting && !controls.ptt_transition && controls.requests.device_ready(true)
         && controls.requests.device_ready(false) && !controls.block_panel && !panel.input_blocked
         && ui.is_enabled();
+    let direct = direct_endpoint_scope(state, controls.view);
+    let reference_current = direct.is_none_or(|scope|
+        call_playback_readout(state, scope) == Some(CallPlaybackReadout::Ready));
     for (echo, title) in [(false, t!("Noise suppression")), (true, t!("Echo cancellation"))] {
-        let id = voice_id((controls.session, "duplex", echo));
+        let id = if let Some(scope) = direct {
+            voice_id((scope, controls.visit, "duplex", echo))
+        } else {
+            voice_id((controls.session, "duplex", echo))
+        };
         let Some(read) = read else {
             // No recent proof: don't paint an invented Off or an enabled
             // switch that could open the microphone just to configure it.
-            panel.row(bp, ui, id, title, Some(t!("Requires active microphone")), Some(t!("Unavailable")), false, false);
+            if direct.is_some() {
+                panel.card_with_readout_focus(bp, ui, id, title,
+                    Some(t!("Requires active microphone")), Some(t!("Unavailable")), false, false, true);
+            } else {
+                panel.row(bp, ui, id, title, Some(t!("Requires active microphone")),
+                    Some(t!("Unavailable")), false, false);
+            }
             continue;
         };
         // Stable height independent of sampled Active/Waiting/Off, so
@@ -140,7 +156,7 @@ pub(super) fn rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
         let press = base.filter(|b| b.call == Some(read.scope.call))
             .map(|b| b.press(SettingsEdit::Duplex { echo, original: value, scope: read.scope }));
         let usable = input_ready && press.is_some();
-        let subtitle = detail(read, echo);
+        let subtitle = detail(read, echo, reference_current);
         if usable {
             let hit = sp_row_toggle(ui, &mut bp.focus, id, rect, panel.clip, title, subtitle, value, panel.scale);
             if let Some(press) = panel.guard_hit(bp, ui, id, VoicePaint {
@@ -149,6 +165,9 @@ pub(super) fn rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
                 controls.choose(Intent::Settings(press));
             }
         } else {
+            if direct.is_some() {
+                keep_voice_readout_focus(&mut bp.focus, ui, id, action_hit_rect(rect), panel.clip);
+            }
             let mut disabled = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             disabled.disable();
             let mut inert = Focus::default();
@@ -212,11 +231,14 @@ mod tests {
         let r = sample();
         assert!(selected(r, true) && !applied(r, true));
         assert!(applied(r, false));
-        assert_eq!(detail(r, true), Some(t!("Waiting for echo processing")));
-        assert_eq!(detail(r, false), Some(t!("Active")));
+        assert_eq!(detail(r, true, true), Some(t!("Waiting for echo processing")));
+        assert_eq!(detail(r, false, false), Some(t!("Active")));
+        let echo = VoiceDuplexReadback { echo_applied: true, ..r };
+        assert_eq!(detail(echo, true, false), Some(t!("Waiting for echo processing")));
+        assert_eq!(detail(echo, true, true), Some(t!("Active")));
         let off = VoiceDuplexReadback { noise_selected: false, echo_selected: false, ..r };
         assert!(!applied(off, true) && !applied(off, false));
-        assert!(detail(off, true).is_none() && detail(off, false).is_none());
+        assert!(detail(off, true, true).is_none() && detail(off, false, true).is_none());
         assert!(!r.fresh_at(r.sampled_at + Duration::from_millis(121), r.sampled_wall + Duration::from_millis(121)));
         assert!(change(&State::default(), true, true, r.scope).is_none());
     }

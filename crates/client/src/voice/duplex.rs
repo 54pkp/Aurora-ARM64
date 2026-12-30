@@ -45,7 +45,10 @@ impl Tracker {
 }
 
 fn output_origin(engine: &Engine) -> Option<OutputOrigin> {
-    engine.with_active_output(|request, route| (request, route.serial, route.instance))
+    engine.with_active_output(|request, route| {
+        (!route.id.is_empty() && route.serial != 0 && route.instance != 0)
+            .then_some((request, route.serial, route.instance))
+    }).flatten()
 }
 
 fn selection(change: &VoiceSettingsChange) -> Option<(VoiceDuplexScope, bool, bool)> {
@@ -66,7 +69,7 @@ fn configured(expected: DuplexConfig, actual: Option<DuplexReadback>) -> bool {
     actual.is_some_and(|read| read.selected == expected)
 }
 
-fn project(scope: VoiceDuplexScope, read: DuplexReadback,
+fn project(scope: VoiceDuplexScope, read: DuplexReadback, output: Option<OutputOrigin>,
     now: std::time::Instant, wall: std::time::SystemTime) -> VoiceDuplexReadback {
     VoiceDuplexReadback {
         scope, noise_selected: read.selected.noise_suppression,
@@ -74,7 +77,7 @@ fn project(scope: VoiceDuplexScope, read: DuplexReadback,
         // The engine only reports applied on a fresh actual captured frame;
         // a selected AEC with no presented reference stays waiting.
         noise_applied: read.selected.noise_suppression && read.noise_applied,
-        echo_applied: read.selected.echo_cancellation && read.echo_applied,
+        echo_applied: output.is_some() && read.selected.echo_cancellation && read.echo_applied,
         sampled_at: now, sampled_wall: wall,
     }
 }
@@ -145,7 +148,7 @@ impl Runner {
         };
         let Some(scope) = self.duplex.observe(call, Origin { input: proof, output }, now)
             else { return self.retire_duplex(machine); };
-        let observed = project(scope, read, std::time::Instant::now(), std::time::SystemTime::now());
+        let observed = project(scope, read, output, std::time::Instant::now(), std::time::SystemTime::now());
         let rb = &mut machine.settings.readback;
         let changed = rb.duplex != Some(observed) || rb.duplex_stream != scope.stream;
         rb.duplex_stream = scope.stream;
@@ -282,12 +285,22 @@ mod tests {
         let scope = VoiceDuplexScope { call: fixture_call(), capture: 7, stream: 8 };
         let now = std::time::Instant::now();
         let wall = std::time::SystemTime::now();
-        let observed = project(scope, read, now, wall);
+        let output = Some((Some(1), 12, 13));
+        let observed = project(scope, read, output, now, wall);
         assert!(observed.echo_selected && !observed.echo_applied && observed.noise_applied);
         assert!(observed.fresh_at(now, wall));
         assert!(!observed.fresh_at(now + Duration::from_millis(121), wall + Duration::from_millis(121)));
         assert!(!observed.fresh_at(now, wall + Duration::from_secs(60)));
-        let none = project(scope, DuplexReadback { selected: off, noise_applied: true, echo_applied: true }, now, wall);
+        let none = project(scope, DuplexReadback { selected: off, noise_applied: true, echo_applied: true }, output, now, wall);
         assert!(!none.noise_applied && !none.echo_applied);
+
+        // Real output loss can lead the next DSP sample: preserve only the
+        // independently verified capture processing, not stale echo activity.
+        let sample = DuplexReadback { echo_applied: true, ..read };
+        let lost = project(scope, sample, None, now, wall);
+        assert!(lost.noise_applied && lost.echo_selected && !lost.echo_applied);
+        let recovered = project(VoiceDuplexScope { stream: scope.stream + 1, ..scope }, sample,
+            Some((Some(2), 12, 14)), now, wall);
+        assert!(recovered.echo_applied && recovered.scope != lost.scope);
     }
 }
