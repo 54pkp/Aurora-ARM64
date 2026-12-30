@@ -31,18 +31,45 @@ impl Index {
         mut pics_music:impl FnMut(AppId)->bool)->Self {
         let mut first=HashMap::with_capacity(games.len());
         let mut music=HashSet::new();
-        for (index,game) in games.iter().enumerate() {
-            first.entry(game.app_id).or_insert(index);
-            if local::is_soundtrack(game)||pics_music(game.app_id){music.insert(game.app_id);}
+        use std::collections::hash_map::Entry;
+
+        for (index, game) in games.iter().enumerate() {
+            let first_for_app = match first.entry(game.app_id) {
+                Entry::Vacant(entry) => {
+                    entry.insert(index);
+                    true
+                }
+                Entry::Occupied(_) => false,
+            };
+            if local::is_soundtrack(game) || (first_for_app && pics_music(game.app_id)) {
+                music.insert(game.app_id);
+            }
         }
         for copy in all_copies {
-            if local::is_soundtrack(copy)||pics_music(copy.app_id){music.insert(copy.app_id);}
+            // PICS is an AppID-level snapshot, not copy-specific. A new copy
+            // can still prove music through its own local install path.
+            if !music.contains(&copy.app_id)
+                && (local::is_soundtrack(copy)
+                    || (!first.contains_key(&copy.app_id) && pics_music(copy.app_id)))
+            {
+                music.insert(copy.app_id);
+            }
         }
-        let mut counts=HashMap::with_capacity(rows.len());
-        for row in rows {
-            *counts.entry((row.app_id,row.library.as_path(),row.install_dir.as_path())).or_insert(0usize)+=1;
+
+        let mut seen = HashMap::with_capacity(rows.len());
+        let mut unique = vec![true; rows.len()];
+        for (index, row) in rows.iter().enumerate() {
+            let key = (row.app_id, row.library.as_path(), row.install_dir.as_path());
+            match seen.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(index);
+                }
+                Entry::Occupied(entry) => {
+                    unique[*entry.get()] = false;
+                    unique[index] = false;
+                }
+            }
         }
-        let unique=rows.iter().map(|row|counts.get(&(row.app_id,row.library.as_path(),row.install_dir.as_path()))==Some(&1)).collect();
         Self{first,unique,music}
     }
 
@@ -80,7 +107,7 @@ mod tests {
         for (n,row) in games.iter().enumerate() {
             assert!(index.matches_row(n,row,index.default_copy(&games,row.app_id)));
         }
-        assert_eq!(checks.get(),2000);
+        assert_eq!(checks.get(),1000);
     }
     #[test]
     fn w52_ready_frame_first_game_and_duplicate_copy_never_fall_back(){
