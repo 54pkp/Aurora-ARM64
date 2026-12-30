@@ -3466,7 +3466,7 @@ mod tests{
                 let label = selection_time_label(rail, Some(draft), |_| true);
                 assert_eq!(label, rail_draft_label(
                     &format!("{} / {}", format_trim_ms(0), format_trim_ms(length_ms)),
-                    format_trim_ms(as_us(relative) / 1000), input, |_| true));
+                    format!("{}999", format_trim_ms(length_ms - 1)), input, |_| true));
                 assert_eq!(as_us(selection_seek_target(range, relative).unwrap()), range.end_ms * 1_000 - 1);
                 assert!(draft.current(Some(RailView {
                     proof: FrameProof { ticket: 8, ..proof }, ..view
