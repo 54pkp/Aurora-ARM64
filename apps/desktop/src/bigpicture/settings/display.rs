@@ -448,15 +448,18 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     };
     #[cfg(not(target_os = "linux"))]
     let dock_summary = t!("Unknown").to_owned();
-    let live_mhz = panel_mode_mhz(ctx, request.is_none(), readback_after);
+    let (live_mhz, reviewed_panel) = panel_mode_review(ctx, request.is_none(), readback_after);
     let live_mode = live_mhz.map(|mhz| format!("{:.3} Hz", f64::from(mhz) / 1000.0));
     let cal_status_text = refresh_calibration_subtitle(
         bp.settings.panel_cal_cache.as_ref().and_then(|(_, status)| status.as_ref()),
     );
     let refresh_managed = panel_refresh_readback_managed();
-    let refresh_ready = panel_refresh_edit_ready(request, refresh_managed, live_mode.as_deref());
+    // Legacy/ambiguous samples may label Current, but do not authorize a managed write.
+    let refresh_ready = panel_refresh_edit_ready(request, refresh_managed, live_mode.as_deref())
+        && (!refresh_managed || reviewed_panel.is_some());
     let refresh_playing = f.app.state.playing.is_some();
     let same_tier_retry = refresh_ready
+        && reviewed_panel.as_ref().is_none_or(|r| saved_rate.is_some_and(|rate| r.ticket.allows(rate)))
         && panel_refresh_same_tier_retry_available(saved_rate, live_mhz, refresh_playing, refresh_managed);
     let mut refresh_note = if same_tier_retry && let Some(saved) = saved_rate {
         panel_refresh_mismatch_note(cal_status_text, saved, live_mode.as_deref())
@@ -468,8 +471,14 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         refresh_note.push_str(t!("Display update in progress; try again."));
     }
     let refresh_wake = current_wake_epoch();
-    let rates = [panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120];
-    let menu_selected = (!same_tier_retry).then_some(selected_rate).flatten();
+    let refresh_visit = refresh_gesture_visit(ctx, bp.page_focus_epoch, bp.page_since.to_bits());
+    let rates: Vec<_> = [panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120]
+        .into_iter().filter(|&rate| reviewed_panel.as_ref().is_none_or(|r| r.ticket.allows(rate))).collect();
+    let menu_selected = if same_tier_retry { None } else { rates.iter().position(|r| Some(*r) == saved_rate) };
+    let options: Vec<_> = rates.iter().map(|&rate| (
+        refresh_option_key(rate, refresh_visit, refresh_wake, readback_after, live_mhz, reviewed_panel.as_ref()),
+        panel_refresh_option_label(rate, saved_rate, same_tier_retry),
+    )).collect();
     let mut out = vec![
         Row::ColorPreview {
             params: preview_params,
@@ -487,16 +496,16 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             } else {
                 // A new wake/transaction or live readback change invalidates an
                 // open review even if the visible saved value is unchanged.
-                keyed_menu_step(rates.iter().map(|&rate| (
-                    format!("panel-refresh:{rate:?}:{refresh_wake}:{readback_after:?}:{live_mhz:?}"),
-                    panel_refresh_option_label(rate, saved_rate, same_tier_retry),
-                )), menu_selected, move |bp, f, ctx, change| {
+                keyed_menu_step(options, menu_selected, move |bp, f, ctx, change| {
+                if bp.settings.section != DISPLAY || !matches!(bp.page(), Page::Settings)
+                    || refresh_gesture_visit(ctx, bp.page_focus_epoch, bp.page_since.to_bits()) != refresh_visit
+                    || f.app.state.playing.is_some() != refresh_playing { return; }
                 let (pending, latest_after) = panel_change_snapshot();
                 let managed = panel_refresh_readback_managed();
-                let latest_mhz = panel_mode_mhz(ctx, pending.is_none(), latest_after);
+                let (latest_mhz, latest_panel) = panel_mode_review(ctx, pending.is_none(), latest_after);
                 let latest_mode = latest_mhz.map(|mhz| format!("{:.3} Hz", f64::from(mhz) / 1000.0));
                 if current_wake_epoch() != refresh_wake || latest_after != readback_after
-                    || latest_mhz != live_mhz
+                    || managed != refresh_managed || latest_panel != reviewed_panel || latest_mhz != live_mhz
                     || !panel_refresh_edit_ready(pending, managed, latest_mode.as_deref()) {
                     f.actions.push(Action::Toast(t!("Display update in progress; try again.").into()));
                     return;
@@ -509,18 +518,18 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                             .panel_refresh_rate
                             .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE)
                     });
-                let rates = [
-                    panel_refresh::OdinRefreshRate::Hz60,
-                    panel_refresh::OdinRefreshRate::Hz120,
-                ];
-                let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
-                if selected_rate != Some(idx) { return; }
-                let next = rates[change.index(rates.len(), idx)];
+                if saved_rate != Some(cur) { return; }
+                let next = match change {
+                    ChoiceChange::Pick(i) => rates.get(i).copied(),
+                    ChoiceChange::Step(_) => rates.iter().position(|&r| r == cur)
+                        .and_then(|idx| rates.get(change.index(rates.len(), idx)).copied()),
+                };
+                let Some(next) = next else { return; };
                 if f.app.demo { return; }
                 let Some(target) = panel_refresh_resolve_target(
                     cur, next, latest_mhz, f.app.state.playing.is_some(), managed, change,
                 ) else { return; };
-                spawn_panel_refresh(f, target);
+                spawn_panel_refresh(f, target, reviewed_panel, refresh_managed, refresh_wake, readback_after);
             })
             },
         ),
@@ -4379,25 +4388,65 @@ fn panel_refresh_edit_ready(request: Option<panel_refresh::OdinRefreshRate>, man
     request.is_none() && (!managed || live.is_some())
 }
 
-fn panel_mode_mhz(ctx: &egui::Context, no_request: bool, readback_after: Option<Instant>) -> Option<u32> {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PanelRateReview {
+    ticket: panel_refresh::SettingsPanelTicket,
+    guardian_generation: u64,
+    route: (Id, Instant),
+}
+
+// Continuous frames of this Display view own unconsumed input. Do not
+// carry this presentation lifetime into the already-confirmed async edit.
+type RefreshGestureVisit = (egui::ViewportId, u64, u64, u64);
+fn refresh_gesture_visit(ctx: &egui::Context, page: u64, since: u64) -> RefreshGestureVisit {
+    let frame = ctx.cumulative_frame_nr();
+    let viewport = ctx.viewport_id();
+    let key = Id::new(("settings-panel-rate-visit", viewport));
+    ctx.data_mut(|data| {
+        let (old_page, old_since, last, visit) = data.get_temp::<(u64,u64,u64,u64)>(key)
+            .unwrap_or((page, since, frame, 1));
+        let visit = if old_page == page && old_since == since && frame.saturating_sub(last) <= 1 {
+            visit
+        } else { visit.wrapping_add(1) };
+        data.insert_temp(key, (page, since, frame, visit));
+        (viewport, page, since, visit)
+    })
+}
+
+fn refresh_option_key(rate: panel_refresh::OdinRefreshRate, visit: RefreshGestureVisit, wake: u64, after: Option<Instant>,
+    live_mhz: Option<u32>, reviewed: Option<&PanelRateReview>) -> String {
+    // Equality of the full ticket is rechecked on activation and by the worker;
+    // compact menu identity is never itself a hardware grant.
+    format!("panel-refresh:{rate:?}:{visit:?}:{wake}:{after:?}:{live_mhz:?}:{:?}", reviewed.map(Id::new))
+}
+
+fn panel_mode_review(ctx: &egui::Context, no_request: bool, readback_after: Option<Instant>)
+    -> (Option<u32>, Option<PanelRateReview>) {
     #[cfg(target_os = "linux")]
     if no_request && dock_profile::live_dock_session() {
         let key = Id::unique("display-live-output-snapshot");
         let now = Instant::now();
         let wake = current_wake_epoch();
-        return ctx.data(|d| {
+        let (mhz, review) = ctx.data(|d| {
             if d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY)) == Some(true) { return None; }
             let cache = d.get_temp::<OutputCache>(key)?;
-            cache.panel_mhz(now, wake, readback_after)
-        });
+            let mhz = cache.panel_mhz(now, wake, readback_after)?;
+            let review = cache.panel_ticket.clone().filter(|ticket| ticket.mhz() == mhz)
+                .zip(cache.route).map(|(ticket, route)| PanelRateReview {
+                    ticket, route, guardian_generation: cache.guardian_generation,
+                });
+            Some((Some(mhz), review))
+        }).unwrap_or_default();
+        return (mhz, review.filter(|r| r.ticket.generation_current()));
     }
     let _ = (ctx, no_request, readback_after);
-    None
+    (None, None)
 }
 
 // Applying and then saving is a transaction. Do not change the saved baseline
 // on an IPC refusal, an unverified readback, or while a game owns the output.
-pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRate) {
+fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRate, reviewed: Option<PanelRateReview>,
+    managed: bool, wake: u64, after: Option<Instant>) {
     let mut state = PANEL_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
     if state.requested.is_some() || f.app.demo { return; }
     let playing = f.app.state.playing.is_some();
@@ -4406,17 +4455,22 @@ pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRat
     f.app._rt.spawn_blocking(move || {
         let result = (|| -> Result<(), String> {
             #[cfg(target_os = "linux")]
-            let hardware = !playing && (dock_profile::live_dock_session()
+            let hardware = !playing && (managed
                 || (std::env::var_os("SWAYSOCK").is_none() && std::env::var_os("KDE_FULL_SESSION").is_some()
                     && panel_refresh::probe_live_odin3_refresh_rate().is_some()));
             #[cfg(not(target_os = "linux"))]
             let hardware = false;
-            panel_refresh::apply_and_persist_refresh_global_checked(
+            panel_refresh::apply_and_persist_settings_refresh(
                 panel_refresh::PanelRefreshScope::Global,
                 panel_refresh::PanelRefreshRequest::Explicit(rate), hardware,
+                reviewed.as_ref().map(|r| &r.ticket),
                 || {
+                    if current_wake_epoch() != wake || panel_change_snapshot().1 != after
+                        || panel_refresh_readback_managed() != managed { return false; }
                     #[cfg(target_os = "linux")]
-                    if hardware && client::pads::active_game_app_id() != 0 { return false; }
+                    if (managed && reviewed.as_ref().is_none_or(|r| !r.ticket.generation_current()
+                        || dock_profile::mode_snapshot().generation != r.guardian_generation))
+                        || (hardware && client::pads::active_game_app_id() != 0) { return false; }
                     true
                 },
             ).map(|_| ()).map_err(|err| err.to_string())
@@ -4432,6 +4486,8 @@ pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRat
 #[derive(Clone, Default)]
 struct OutputCache {
     route: Option<(Id, Instant)>,
+    guardian_generation: u64,
+    panel_ticket: Option<panel_refresh::SettingsPanelTicket>,
     // The first confirmed scan binds the guardian generation to the actual
     // compositor identity. Missing scans revoke availability, not that binding.
     external_identity: Option<(u64, display_ergonomics::live_output::Identity)>,
@@ -4469,6 +4525,8 @@ impl OutputCache {
             mode.current.map(|m| (m.width, m.height, m.mhz)));
         if !self.route.is_some_and(|(prior, _)| prior == route) {
             self.route = Some((route, now));
+            self.guardian_generation = mode.generation;
+            self.panel_ticket = None;
             self.at = None;
             self.outputs.clear();
             self.confirmed_modes.clear();
@@ -4622,8 +4680,10 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<OutputPropertyE
             }
             live_output::apply(&edit.id,edit.old,edit.new).err().map(str::to_owned)
         });
+        let socket = panel_refresh::settings_panel_sample_start();
         let raw = dock_profile::sway_outputs().ok();
         panel_refresh::observe_panel_outputs_background(raw.as_ref());
+        let panel_ticket = raw.as_ref().and_then(|rows| panel_refresh::capture_settings_panel(rows, socket));
         let (outputs, confirmed_modes) = raw.as_ref().map(live_output::settings_outputs).unwrap_or_default();
         ctx.data_mut(|d| {
             let cache = d.get_temp_mut_or_default::<OutputCache>(key);
@@ -4634,6 +4694,7 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<OutputPropertyE
             cache.at = Some(Instant::now());
             cache.began = Some(began);
             cache.wake_epoch = wake_epoch;
+            cache.panel_ticket = panel_ticket;
             cache.outputs = outputs;
             cache.confirmed_modes = confirmed_modes;
         });
@@ -8347,6 +8408,83 @@ mod refresh_subtitle_tests {
         let unknown = panel_refresh_note("calibration", None, None);
         assert!(unknown.contains(t!("Unknown")));
         assert!(!unknown.contains(&refresh_rate_label(request)));
+    }
+
+    #[test]
+    fn w53_settings_refresh_picker_retires_old_gesture_and_reopens_on_new_owner() {
+        use super::super::dropdowns::{ListedChoiceOrigin, ListedDropdown, SettingsDropdownFrame};
+        use panel_refresh::OdinRefreshRate::{Hz60, Hz120};
+        use serde_json::json;
+
+        let panel = |id: u64, w: u32, h: u32, rotation: &str| json!([{
+            "id":id,"name":"DSI-1","active":true,"power":true,"non_desktop":false,
+            "transform":rotation, "current_mode":{"width":w,"height":h,"refresh":60000},
+            "modes":[{"width":w,"height":h,"refresh":60000},{"width":w,"height":h,"refresh":120000}]
+        }]);
+        let now = Instant::now();
+        let route = (Id::new("synthetic DSI"), now);
+        let review = |raw, epoch, op| panel_refresh::SettingsPanelTicket::fixture(&raw, epoch, op)
+            .map(|ticket| PanelRateReview { ticket, route, guardian_generation: 9 });
+        let a = review(panel(1,1080,1920,"90"), 11, 7).unwrap();
+        let b = review(panel(2,720,1280,"90"), 11, 7).unwrap();
+        let rotated = review(panel(1,1080,1920,"normal"), 11, 7).unwrap();
+        let epoch = review(panel(1,1080,1920,"90"), 12, 7).unwrap();
+        let op = review(panel(1,1080,1920,"90"), 11, 8).unwrap();
+        let hdmi = review(json!([{"id":2,"name":"HDMI-A-1","active":true}]),12,7);
+        assert!(hdmi.is_none());
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1060.0, 720.0));
+        let row = Id::unique(("bp-set-row", DISPLAY, "disp-refresh-rate"));
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            for scale in [1.0, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut sheet = ListedDropdown::default();
+                let mut frame = |origin: Option<&PanelRateReview>, visit: u64, open: bool, down: bool,
+                    confirm: bool| {
+                    let mut selection = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), focused:true,
+                        ..Default::default() }, |ui| {
+                        let visit = refresh_gesture_visit(&ctx, visit, 0);
+                        let Some(origin) = origin else {
+                            sheet.retire_row(DISPLAY, row);
+                            selection = sheet.draw(ui,screen,scale,&SettingsDropdownFrame {
+                                confirm, ..Default::default() },None).map(|(_,_,pick)| pick.map(|(_,i)| i));
+                            return;
+                        };
+                        let label = i18n::tr_for_language(lang, "Refresh rate");
+                        let step = keyed_menu_step([Hz60,Hz120].map(|rate|
+                            (refresh_option_key(rate,visit,1,None,Some(60000),Some(origin)), refresh_rate_label(rate))),
+                            Some(0), |_,_,_,_| panic!("synthetic picker must not operate hardware"));
+                        let presented = ListedChoiceOrigin { section: DISPLAY, row, title:label.to_owned(),
+                            value: refresh_rate_label(Hz60), options: step.menu.clone().unwrap() };
+                        sheet.route_row(&ctx, presented, step, open);
+                        let input = SettingsDropdownFrame { dir: down.then_some(Dir::Down),
+                            confirm, ..Default::default() };
+                        selection = sheet.draw(ui,screen,scale,&input,None)
+                            .map(|(_,_,pick)| pick.map(|(_,i)| i));
+                    });
+                    textures.finish(&mut out);
+                    selection
+                };
+                for (replaced, visit) in [(Some(&b),1),(Some(&rotated),1), (Some(&epoch),1),
+                    (Some(&op),1),(None,1), (Some(&a),2)] {
+                    assert_eq!(frame(Some(&a),1,true,false,true), None);
+                    assert_eq!(frame(Some(&a),1,false,false,false), None);
+                    assert_eq!(frame(Some(&a),1,false,true,false), None);
+                    // Stale confirmation retires, returning no StepAct (therefore
+                    // no request, writer or save), even with identical 60 Hz text.
+                    assert_eq!(frame(replaced,visit,false,false,true), Some(None));
+                }
+                assert_eq!(frame(Some(&b),3,true,false,true), None);
+                assert_eq!(frame(Some(&b),3,false,false,false), None);
+                assert_eq!(frame(Some(&b),3,false,true,false), None);
+                assert_eq!(frame(Some(&b),3,false,false,true), Some(Some(1)));
+                assert_eq!(frame(Some(&b),3,false,false,true), None);
+            }
+        }
     }
 
     #[test]

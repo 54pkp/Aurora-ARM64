@@ -929,8 +929,7 @@ fn parse_sway_get_outputs_mhz(raw: &str, output_name: &str) -> Option<u32> {
     OdinRefreshRate::from_mhz(mhz).map(|_| mhz)
 }
 
-#[cfg(any(test, target_os = "linux"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct SwayPanelTiming {
     width: u32,
     height: u32,
@@ -965,8 +964,7 @@ impl SwayPanelTiming {
 }
 
 // Only used inside the already-bound Sway socket and refresh writer lease.
-#[cfg(any(test, target_os = "linux"))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SwayPanelScope {
     id: u64,
     rotation: &'static str,
@@ -978,6 +976,110 @@ struct SwayPanelScope {
 struct SwayPanelReadback {
     current: SwayPanelTiming,
     scope: Option<SwayPanelScope>,
+    settings_owner: Option<SettingsPanelOwner>,
+}
+
+// Additional authority for an explicit Settings choice, never required by QAM,
+// legacy read-only telemetry or the automatic return worker.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct SettingsPanelOwner {
+    identity: [Option<String>; 3],
+    topology: Vec<(String, u64)>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl SettingsPanelOwner {
+    fn from_rows(rows: &[Value], panel: &Value) -> Option<Self> {
+        if rows.len() > 64 { return None; }
+        let descriptor = |key: &str| -> Option<Option<String>> {
+            match panel.get(key) {
+                None | Some(Value::Null) => Some(None),
+                Some(v) => {
+                    let s = v.as_str()?;
+                    (s.len() <= 512).then(|| Some(s.to_owned()))
+                }
+            }
+        };
+        let mut topology: Vec<(String, u64)> = Vec::new();
+        for row in rows {
+            if row.get("non_desktop").is_some_and(|v| v.as_bool() == Some(true)) { continue; }
+            if !row["active"].as_bool()? { continue; }
+            let name = row["name"].as_str()?;
+            let id = row["id"].as_u64()?;
+            if name.is_empty() || name.len() > 128 || id == 0
+                || topology.iter().any(|(n,i)| n == name || *i == id) { return None; }
+            topology.push((name.to_owned(), id));
+        }
+        topology.sort_unstable();
+        Some(Self { identity: [descriptor("make")?, descriptor("model")?, descriptor("serial")?], topology })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct SettingsPanelTicket {
+    scope: SwayPanelScope,
+    owner: SettingsPanelOwner,
+    original: SwayPanelTiming,
+    socket: (u64, u64),
+    topology_epoch: u64,
+    owner_epoch: u64,
+    operation: u64,
+}
+
+impl SwayPanelScope {
+    fn unique_rate(&self, rate: OdinRefreshRate) -> Option<SwayPanelTiming> {
+        let mut rows = self.roster.iter().copied().filter(|mode| (mode.width, mode.height) == self.geometry
+            && OdinRefreshRate::from_mhz(mode.mhz) == Some(rate));
+        let first = rows.next()?;
+        rows.next().is_none().then_some(first)
+    }
+}
+
+impl SettingsPanelTicket {
+    pub(crate) fn allows(&self, rate: OdinRefreshRate) -> bool { self.scope.unique_rate(rate).is_some() }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl SettingsPanelTicket {
+    #[cfg(test)]
+    pub(crate) fn fixture(rows: &Value, epoch: u64, operation: u64) -> Option<Self> {
+        Self::new(SwayPanelReadback::from_outputs(rows)?, (7, 17), epoch, epoch, operation)
+    }
+    fn new(sample: SwayPanelReadback, socket: (u64, u64), topology_epoch: u64, owner_epoch: u64, operation: u64) -> Option<Self> {
+        sample.transaction_rate()?;
+        Some(Self { scope: sample.scope?, owner: sample.settings_owner?, original: sample.current,
+            socket, topology_epoch, owner_epoch, operation })
+    }
+
+    pub(crate) fn mhz(&self) -> u32 { self.original.mhz }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn generation_current(&self) -> bool {
+        ACTIVE_REFRESH_QUEUE.lock().is_ok_and(|queue| queue.current_panel_ticket(self.topology_epoch)
+            && queue.panel_scope.as_ref() == Some(&self.scope) && queue.settings_epoch == self.owner_epoch
+            && queue.settings_owner.as_ref() == Some(&self.owner)
+            && ACTIVE_REFRESH_GENERATION.load(Ordering::Acquire) == self.operation)
+    }
+}
+
+// The UI's GET_OUTPUTS inherits SWAYSOCK. Stamp that exact endpoint on both
+// sides of the read; do not grant the result to a later discovered socket.
+#[cfg(target_os = "linux")]
+pub(crate) fn settings_panel_sample_start() -> Option<((u64, u64), u64)> {
+    Some((BoundRefresh::stamp(Path::new(&std::env::var_os("SWAYSOCK")?))?,
+        ACTIVE_REFRESH_GENERATION.load(Ordering::Acquire)))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_settings_panel(outputs: &Value, before: Option<((u64, u64), u64)>) -> Option<SettingsPanelTicket> {
+    let (socket, operation) = before?;
+    if settings_panel_sample_start() != before { return None; }
+    let sample = SwayPanelReadback::from_outputs(outputs)?;
+    let queue = ACTIVE_REFRESH_QUEUE.lock().ok()?;
+    if queue.panel_scope != sample.scope || queue.settings_owner != sample.settings_owner
+        || !queue.current_panel_ticket(queue.panel_ticket)
+        || ACTIVE_REFRESH_GENERATION.load(Ordering::Acquire) != operation { return None; }
+    SettingsPanelTicket::new(sample, socket, queue.panel_ticket, queue.settings_epoch, operation)
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1020,7 +1122,7 @@ impl SwayPanelReadback {
                 id, rotation, geometry: current.geometry(), roster,
             });
         if !native && scope.is_none() { return None; }
-        Some(Self { current, scope })
+        Some(Self { current, scope, settings_owner: SettingsPanelOwner::from_rows(rows, panel) })
     }
 
     // Exact presentation may be available from a legacy read-only report.
@@ -1033,17 +1135,11 @@ impl SwayPanelReadback {
 
     fn refresh_target(&self, rate: OdinRefreshRate) -> Option<SwayPanelTiming> {
         let scope = self.scope.as_ref()?;
-        let unique_at = |rate| {
-            let mut matches = scope.roster.iter().copied().filter(|mode|
-                mode.geometry() == scope.geometry && OdinRefreshRate::from_mhz(mode.mhz) == Some(rate));
-            let mode = matches.next()?;
-            matches.next().is_none().then_some(mode)
-        };
         // Both the requested timing and the exact previous timing must be
         // restorable in the same raw geometry; nominal labels are not enough.
         let previous = OdinRefreshRate::from_mhz(self.current.mhz)?;
-        if unique_at(previous)? != self.current { return None; }
-        unique_at(rate)
+        if scope.unique_rate(previous)? != self.current { return None; }
+        scope.unique_rate(rate)
     }
 
     /// Extract a verifiable internal panel scope whose current timing is
@@ -1061,6 +1157,8 @@ impl SwayPanelReadback {
 struct SwayRefreshFence {
     first: std::cell::OnceCell<Option<SwayPanelScope>>,
     retired: std::cell::Cell<bool>,
+    reviewed: Option<SettingsPanelTicket>,
+    issued: std::cell::Cell<bool>,
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1071,12 +1169,25 @@ impl SwayRefreshFence {
         // unverified or different head. Even a later identical timing cannot
         // resurrect permission through a retired observation.
         if let Some(observed) = observed
+            && self.reviewed.as_ref().is_none_or(|r| observed.scope.as_ref() == Some(&r.scope)
+                && observed.settings_owner.as_ref() == Some(&r.owner)
+                && (self.issued.get() || observed.current == r.original))
             && self.first.get_or_init(|| observed.scope.clone()) == &observed.scope
         {
             return Some(observed);
         }
         self.retired.set(true);
         None
+    }
+
+    fn issue_with(&self, live: SwayPanelReadback, rate: OdinRefreshRate, current: impl Fn() -> bool,
+        issue: impl FnOnce(&str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let target = live.refresh_target(rate).ok_or("exact same-geometry panel timing unavailable")?;
+        if self.retired.get() || !current() { return Err("refresh context superseded"); }
+        // Only this setter may change timing. Keep the exact initial mHz
+        // pinned through the final pre-command sample, not just the first.
+        self.issued.set(true);
+        issue(&target.command())
     }
 }
 
@@ -1381,6 +1492,10 @@ struct ActiveRefreshQueue {
     pending_resume: Option<PendingPanelResume>,
     panel_scope: Option<SwayPanelScope>,
     panel_ticket: u64,
+    // Settings-only observed compositor identity/topology. Do not mint an
+    // automatic undock retry merely because another connector changed.
+    settings_owner: Option<SettingsPanelOwner>,
+    settings_epoch: u64,
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1442,6 +1557,13 @@ impl ActiveRefreshQueue {
         }
         Some(self.panel_ticket)
     }
+    fn observe_settings_owner(&mut self, owner: Option<SettingsPanelOwner>) {
+        if self.settings_owner != owner {
+            self.settings_owner = owner;
+            self.settings_epoch = self.settings_epoch.wrapping_add(1);
+        }
+    }
+
     fn current_panel_ticket(&self, ticket: u64) -> bool {
         ticket != 0 && self.panel_scope.is_some() && self.panel_ticket == ticket
     }
@@ -1535,6 +1657,8 @@ static ACTIVE_REFRESH_QUEUE: Mutex<ActiveRefreshQueue> = Mutex::new(ActiveRefres
     pending_resume: None,
     panel_scope: None,
     panel_ticket: 0,
+    settings_owner: None,
+    settings_epoch: 0,
 });
 
 #[cfg(target_os = "linux")]
@@ -1797,9 +1921,19 @@ fn apply_and_persist_candidate(
     scope: PanelRefreshScope,
     request: PanelRefreshRequest,
     apply_hardware: bool,
-    mut apply_fn: impl FnMut(OdinRefreshRate) -> Result<(), &'static str>,
-    mut probe_fn: impl FnMut() -> Option<OdinRefreshRate>,
+    apply_fn: impl FnMut(OdinRefreshRate) -> Result<(), &'static str>,
+    probe_fn: impl FnMut() -> Option<OdinRefreshRate>,
     still_current: impl Fn() -> bool,
+) -> Result<(PanelRefreshConfig, PanelRefreshReceipt), PanelRefreshError> {
+    apply_and_persist_candidate_using(path, current, scope, request, apply_hardware,
+        apply_fn, probe_fn, still_current, save_config_verified)
+}
+
+fn apply_and_persist_candidate_using(
+    path: &Path, current: &PanelRefreshConfig, scope: PanelRefreshScope, request: PanelRefreshRequest,
+    apply_hardware: bool, mut apply_fn: impl FnMut(OdinRefreshRate) -> Result<(), &'static str>,
+    mut probe_fn: impl FnMut() -> Option<OdinRefreshRate>, still_current: impl Fn() -> bool,
+    save: impl FnOnce(&Path, &PanelRefreshConfig) -> std::io::Result<()>,
 ) -> Result<(PanelRefreshConfig, PanelRefreshReceipt), PanelRefreshError> {
     let (candidate, target) = plan_config_update(current, scope, request)?;
     if !still_current() { return Err(PanelRefreshError::ApplyFailed("refresh selection superseded")); }
@@ -1834,7 +1968,7 @@ fn apply_and_persist_candidate(
     } else { None };
     if !still_current() { return Err(superseded()); }
 
-    if let Err(err) = save_config_verified(path, &candidate) {
+    if let Err(err) = save(path, &candidate) {
         let mut detail = err.to_string();
         if let Some(prev) = switched_from {
             if !restore_refresh(prev, &mut apply_current, &mut probe_current) {
@@ -1948,10 +2082,9 @@ impl BoundRefresh {
             Some(path) => {
                 let live = self.sway_sample(path, still_current)
                     .ok_or("panel compositor/mode identity changed")?;
-                let target = live.refresh_target(rate).ok_or("exact same-geometry panel timing unavailable")?;
                 let current = || still_current() && self.valid();
-                if !current() { return Err("refresh context superseded"); }
-                SwayRefreshApplier::apply_command_with_socket(&target.command(), Some(path), &current)
+                self.sway_scope.issue_with(live, rate, &current, |cmd|
+                    SwayRefreshApplier::apply_command_with_socket(cmd, Some(path), &current))
             }
             None => {
                 // Preserve the nonmanaged Plasma path; never switch backend
@@ -1988,6 +2121,15 @@ pub(crate) fn apply_and_persist_refresh_global_checked(
     scope: PanelRefreshScope, request: PanelRefreshRequest, apply_hardware: bool,
     current_selection: impl Fn() -> bool,
 ) -> Result<PanelRefreshReceipt, PanelRefreshError> {
+    apply_and_persist_settings_refresh(scope, request, apply_hardware, None, current_selection)
+}
+
+pub(crate) fn apply_and_persist_settings_refresh(
+    scope: PanelRefreshScope, request: PanelRefreshRequest, apply_hardware: bool,
+    reviewed: Option<&SettingsPanelTicket>, current_selection: impl Fn() -> bool,
+) -> Result<PanelRefreshReceipt, PanelRefreshError> {
+    #[cfg(not(target_os = "linux"))]
+    if reviewed.is_some() { return Err(PanelRefreshError::ApplyFailed("reviewed panel endpoint unavailable")); }
     #[cfg(target_os="linux")]
     if apply_hardware {let _=poll_internal_resolution_lease();}
     let _writer = REFRESH_APPLY_LOCK.lock().map_err(|_| PanelRefreshError::StoreLockPoisoned)?;
@@ -2014,7 +2156,24 @@ pub(crate) fn apply_and_persist_refresh_global_checked(
         }
     };
     #[cfg(target_os = "linux")]
-    let endpoint = if apply_hardware { Some(BoundRefresh::open().ok_or(PanelRefreshError::ApplyFailed("panel endpoint unavailable"))?) } else { None };
+    let endpoint = if apply_hardware || reviewed.is_some() {
+        let mut endpoint = BoundRefresh::open().ok_or(PanelRefreshError::ApplyFailed("panel endpoint unavailable"))?;
+        if let Some(ticket) = reviewed {
+            if !matches!(request, PanelRefreshRequest::Explicit(rate) if ticket.allows(rate)) {
+                return Err(PanelRefreshError::ApplyFailed("reviewed panel timing unavailable"));
+            }
+            if endpoint.path.is_none() || endpoint.stamp != Some(ticket.socket) || !ticket.generation_current() {
+                return Err(PanelRefreshError::ApplyFailed("reviewed panel origin changed; no write"));
+            }
+            endpoint.sway_scope.reviewed = Some(ticket.clone());
+            // A settings-only save while a game is foreground still needs the
+            // same reviewed endpoint; it may never turn absence into a save.
+            if !apply_hardware && endpoint.probe_current(&still_current).is_none() {
+                return Err(PanelRefreshError::ApplyFailed("reviewed panel origin unavailable; no save"));
+            }
+        }
+        Some(endpoint)
+    } else { None };
     #[cfg(target_os = "linux")]
     let (candidate, receipt) = apply_and_persist_candidate(
         &path, &current, scope, request, apply_hardware,
@@ -2414,11 +2573,14 @@ pub(crate) fn observe_panel_outputs_background(outputs: Option<&Value>) {
     {
         return;
     }
-    let observed_scope = outputs.and_then(SwayPanelReadback::verifiable_scope);
+    let observed = outputs.and_then(SwayPanelReadback::from_outputs)
+        .filter(|sample| sample.transaction_rate().is_some());
+    let (observed_scope, settings_owner) = observed.map(|s| (s.scope, s.settings_owner)).unwrap_or_default();
     let spawn = {
         let Ok(store) = PanelRefreshStore::global().lock() else { return; };
         let active_app = Some(client::pads::active_game_app_id()).filter(|id| *id != 0);
         let mut queue = ACTIVE_REFRESH_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.observe_settings_owner(settings_owner);
         let ticket = queue.observe_panel_scope(observed_scope);
         if let Some(ticket) = ticket
             && store.last_active_app == active_app
@@ -2645,6 +2807,89 @@ mod tests {
                 expected_manual_family,
             );
         }
+    }
+
+    #[test]
+    fn w53_settings_panel_refresh_rejects_same_hz_new_origin_before_worker() {
+        use std::cell::{Cell, RefCell};
+        use serde_json::json;
+        use OdinRefreshRate::{Hz60, Hz120};
+
+        let display = |id: u64, w: u32, h: u32, rotation: &str| json!([{
+            "id": id, "name": "DSI-1", "active": true, "power": true, "non_desktop": false,
+            "serial": "fixture-1", "transform": rotation,
+            "current_mode": {"width":w,"height":h,"refresh":60000},
+            "modes": [{"width":w,"height":h,"refresh":60000},{"width":w,"height":h,"refresh":119880}]
+        }]);
+        let a = display(17, 1080, 1920, "90");
+        let b = display(19, 720, 1280, "90");
+        let original = SettingsPanelTicket::fixture(&a, 1, 2).unwrap();
+        // Freeze the submitted transaction; replace raw telemetry before allowing
+        // its first probe. Use the real fence, target command and save ordering.
+        let run = |review: &SettingsPanelTicket, initial: &Value, expected: Option<&str>| {
+            let live = RefCell::new(initial.clone());
+            let issued = RefCell::new(Vec::<String>::new());
+            let saves = Cell::new(0);
+            let fence = SwayRefreshFence { reviewed: Some(review.clone()), ..Default::default() };
+            let probe = || fence.accept(SwayPanelReadback::from_outputs(&live.borrow()));
+            let result = apply_and_persist_candidate_using(
+                Path::new("fixture-not-opened"), &PanelRefreshConfig { baseline: Hz60, ..Default::default() },
+                PanelRefreshScope::Global, PanelRefreshRequest::Explicit(Hz120), true,
+                |next| {
+                    let read = probe().ok_or("unverified fixture")?;
+                    fence.issue_with(read, next, || true, |cmd| {
+                        issued.borrow_mut().push(cmd.to_owned());
+                        let mut rows = live.borrow_mut();
+                        let target = rows[0]["modes"][1].clone();
+                        rows[0]["current_mode"] = target;
+                        Ok(())
+                    })
+                }, || probe()?.transaction_rate(), || true,
+                |_, proposed| {
+                    assert_eq!(proposed.baseline, Hz120);
+                    assert_eq!(observed_native_panel_mhz(&live.borrow()), Some(119_880));
+                    saves.set(saves.get()+1);
+                    Ok(())
+                },
+            );
+            match expected {
+                None => {
+                    assert!(result.is_err());
+                    assert!(issued.borrow().is_empty());
+                    assert_eq!(saves.get(), 0);
+                    assert_eq!(*live.borrow(), *initial);
+                }
+                Some(cmd) => {
+                    let (saved, receipt) = result.unwrap();
+                    assert_eq!(saved.baseline, Hz120);
+                    assert_eq!(receipt.observed_live, Some(Hz120));
+                    assert!(receipt.persisted);
+                    assert_eq!(&*issued.borrow(), &[cmd.to_owned()]);
+                    assert_eq!(saves.get(), 1);
+                }
+            }
+        };
+        let hdmi = json!([{"name":"HDMI-A-1","id":23,"active":true,"power":true,
+            "current_mode":{"width":1080,"height":1920,"refresh":60000}}]);
+        let mut serial = a.clone(); serial[0]["serial"] = json!("other");
+        let mut peers = a.clone(); peers.as_array_mut().unwrap().push(hdmi[0].clone());
+        let mut roster = a.clone(); roster[0]["modes"][1]["refresh"] = json!(120000);
+        let mut exact = a.clone(); exact[0]["modes"][0]["refresh"] = json!(60090);
+        exact[0]["current_mode"]["refresh"] = json!(60090);
+        for changed in [&b, &hdmi, &display(17, 1080, 1920, "normal"), &display(17,720,1280,"90"),
+            &display(19,1080,1920,"90"), &serial, &peers, &roster, &exact] {
+            run(&original, changed, None);
+        }
+        // A mismatched observation retires this transaction forever, including
+        // rollback, even if A returns well before the next UI frame.
+        let fence = SwayRefreshFence { reviewed: Some(original.clone()), ..Default::default() };
+        assert!(fence.accept(SwayPanelReadback::from_outputs(&b)).is_none());
+        assert!(fence.accept(SwayPanelReadback::from_outputs(&a)).is_none());
+        assert_eq!(observed_native_panel_mhz(&b), Some(60_000));
+        assert_eq!(observed_native_panel_mhz(&hdmi), None);
+        run(&original, &a, Some("output DSI-1 mode 1080x1920@119.880Hz"));
+        run(&SettingsPanelTicket::fixture(&b, 2, 3).unwrap(), &b,
+            Some("output DSI-1 mode 720x1280@119.880Hz"));
     }
 
     #[test]
