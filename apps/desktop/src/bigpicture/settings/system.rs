@@ -10505,7 +10505,7 @@ fn w52_m24c_network_return_reveals_reflowed_root_entry_without_reopening() {
     let mut bp = BigPicture::default();
     let entry = network_details::entry_id();
     let ctx = egui::Context::default();
-    let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 640.0));
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 640.0));
     bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
     bp.open(Page::Settings,1.0);
     bp.settings.section=INTERNET;

@@ -539,7 +539,7 @@ fn mask_row(
     rows.push(toggle_enabled(key, &label, note, on, snapshot.is_some() && !linked, action));
 }
 
-pub(super) fn append(rows: &mut Vec<Row>, bp: &BigPicture, f: &mut Frame, ctx: &egui::Context) {
+pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
     let title = t!("Account notification preferences");
     // The account email visit owns its own watch and rows. Ordinary delivery
     // loading, errors, family membership and its pending write cannot hide it.
