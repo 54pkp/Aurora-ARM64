@@ -1,7 +1,8 @@
 //! A profile's badges, reviews, groups and card collections, each as its own
 //! list (like the games list), from the profile's pages on steamcommunity.com.
 
-use super::{Profile, Section, badge_icon, card_set_of, level_badge, open_badge, panel};
+use super::{BadgeReturnPhase, Profile, ProfileBadgeReturn, Section, badge_icon, card_set_of, level_badge, open_badge, panel, profile_badge_read};
+use std::collections::HashMap;
 use client::Command;
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Ui, pos2, vec2};
 use extensions::Ctx;
@@ -115,17 +116,35 @@ fn resolve_common_groups<T, E: ToString>(
     }
 }
 
+/// Index card-route identity once per current list. A duplicate route isn't a
+/// safe opener, even if its two rows have different display text or URLs.
+fn badge_card_counts(badges: &[model::Badge]) -> HashMap<(model::AppId, bool), usize> {
+    let mut counts = HashMap::new();
+    for badge in badges {
+        if let Some(cards) = card_set_of(&badge.url).filter(|(app, _)| *app != 0) {
+            *counts.entry(cards).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 impl Profile {
     /// Badges, reviews or groups, with a way back to the profile.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn list_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, name: &str, mine: bool, section: Section) {
-        ui.horizontal(|ui| {
+        let back = ui.horizontal(|ui| {
             // A card collection is reached from the badges.
             let (label, to) = if section == Section::Cards { (t!("Back to badges"), format!("{id}/{}", Section::Badges.slug())) } else { (t!("Back to profile"), id.to_string()) };
-            if w::button(ui, t, Some(icons::ARROW_LEFT), label, w::Kind::Ghost, w::Size::Sm).clicked() {
+            let back = w::button(ui, t, Some(icons::ARROW_LEFT), label, w::Kind::Ghost, w::Size::Sm);
+            if back.clicked() {
+                if section == Section::Badges {
+                    self.badge_return = None;
+                    self.badge_return_fallback = false;
+                }
                 ctx.navigate("profile", Some(to));
             }
-        });
+            back
+        }).inner;
         ui.add_space(8.0);
         panel(ui, t, |ui| {
             ui.push_id((id, section.slug()), |ui| match section {
@@ -138,16 +157,30 @@ impl Profile {
                 Section::Profile | Section::Games | Section::Edit => {}
             });
         });
+        if section == Section::Badges && ctx.state.badges.get(&id).is_some()
+            && std::mem::take(&mut self.badge_return_fallback)
+            && back.enabled()
+        {
+            back.request_focus();
+            ui.scroll_to_rect_animation(back.rect, Some(Align::Min), egui::style::ScrollAnimation::none());
+        }
     }
 
     fn badges_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, name: &str, mine: bool) {
         self.request_social(ctx, id);
         let title = if mine { t!("Your badges").to_string() } else { t!("{name}'s badges", name = name) };
         ui.add(egui::Label::new(w::text_bold(title, 24.0, t.text)).wrap());
+        let scope = profile_badge_read(ctx.state, id);
+        if self.badge_return.as_ref().is_some_and(|saved|
+            Some(saved.scope) != scope || saved.generation != self.surface_generation)
+        {
+            self.retire_badge_return();
+        }
         let b = match ctx.state.badges.get(&id).cloned() {
             None => return skeleton_rows(ui, t, 70.0),
             Some(Err(e)) => {
-                let key = super::profile_badge_read(ctx.state, id);
+                self.retire_badge_return();
+                let key = scope;
                 if failed_collection_read(ui, t, &e, t!("These badges are hidden"),
                     t!("Couldn't load badges"), key.map(|key| self.badges_requested.contains(&key)))
                 {
@@ -179,13 +212,26 @@ impl Profile {
         if b.items.is_empty() {
             ui.label(w::text(t!("No badges yet."), 13.5, t.text_faint));
         }
+        let counts = badge_card_counts(&b.items);
+        let mut return_row = None;
         for badge in &b.items {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::click());
+            let collection = card_set_of(&badge.url);
+            let unique = collection.filter(|cards| counts.get(cards) == Some(&1));
+            let (auto_id, r) = ui.allocate_space(vec2(ui.available_width(), 72.0));
+            let row_id = unique.map(|cards| ui.make_persistent_id(("profile-card-badge", cards, &badge.url)))
+                .unwrap_or(auto_id);
+            let resp = ui.interact(r, row_id, Sense::click());
+            if self.badge_return.as_ref().is_some_and(|saved|
+                matches!(saved.phase, BadgeReturnPhase::Returning { .. })
+                    && unique == Some(saved.cards) && badge.url == saved.url)
+            {
+                return_row = Some(resp.clone());
+            }
             let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
             ui.painter().rect_filled(r, t.corner_small(), w::mix(Color32::TRANSPARENT, t.surface_hover, hover));
             let mut icon_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(60.0, 60.0))));
             let icon_clicked = badge_icon(&mut icon_ui, t, badge, 60.0);
-            let cards = card_set_of(&badge.url).is_some();
+            let cards = collection.is_some();
             let trailing_left = if cards {
                 let trailing = if badge_row_shows_cards_label(r.width(), cards) {
                     format!("{}  {}", t!("Card collection"), icons::CARET_RIGHT)
@@ -217,7 +263,50 @@ impl Profile {
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let resp = if cards || badge.url.is_empty() { resp } else { resp.on_hover_text(t!("Opens in your browser")) };
             if resp.clicked() || icon_clicked {
-                open_badge(ctx, id, badge);
+                self.open_badge_from_list(ctx, id, badge, unique);
+            }
+        }
+        self.restore_badge_row(ui, return_row);
+    }
+
+    fn open_badge_from_list(
+        &mut self, ctx: &mut Ctx, subject: SteamId, badge: &model::Badge,
+        unique: Option<(model::AppId, bool)>,
+    ) {
+        self.badge_return = profile_badge_read(ctx.state, subject).zip(unique)
+            .map(|(scope, cards)| ProfileBadgeReturn {
+                generation: self.surface_generation, scope, cards, url: badge.url.clone(),
+                phase: BadgeReturnPhase::Opening,
+            });
+        self.badge_return_fallback = false;
+        open_badge(ctx, subject, badge);
+    }
+
+    fn restore_badge_row(&mut self, ui: &Ui, return_row: Option<egui::Response>) {
+        if let Some(saved) = self.badge_return.as_mut()
+            && let BadgeReturnPhase::Returning { scroll_frames } = &mut saved.phase
+        {
+            match return_row.filter(|row| row.enabled() && row.rect.is_positive()
+                && ui.is_visible() && ui.ctx().memory(|memory| memory.allows_interaction(row.layer_id)))
+            {
+                Some(row) if row.interact_rect.is_positive() => {
+                    row.request_focus();
+                    self.badge_return = None;
+                }
+                Some(row) if *scroll_frames == 0 => {
+                    // A retained row may be below the fold after reordering.
+                    // Scroll first; only a rendered, reachable row can own focus.
+                    *scroll_frames = 1;
+                    ui.scroll_to_rect_animation(row.rect, Some(Align::Center), egui::style::ScrollAnimation::none());
+                    ui.ctx().request_repaint();
+                }
+                Some(_) if *scroll_frames == 1 => {
+                    // ScrollArea can apply the target after laying out its
+                    // next child. Allow one settling frame, not a new scroll.
+                    *scroll_frames = 2;
+                    ui.ctx().request_repaint();
+                }
+                _ => self.retire_badge_return(),
             }
         }
     }
@@ -237,6 +326,7 @@ impl Profile {
                 return skeleton_rows(ui, t, 80.0);
             }
             Some(Err(e)) => {
+                if e == "private" { self.retire_badge_return(); }
                 if failed_collection_read(ui, t, &e, t!("This card collection is hidden"),
                     t!("Couldn't load this card collection"), Some(self.cards_requested.contains(&key)))
                 {
@@ -597,6 +687,114 @@ fn card_tile(ui: &mut Ui, t: &Theme, c: &model::Card) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_card_set_return_restores_exact_visible_badge_once() {
+        use super::super::{ProfileContentAccess, ProfileSurface};
+        use extensions::{Action, Extension};
+        const VIEWER: SteamId = 76561198000000001;
+        const SUBJECT: SteamId = 76561198000000002;
+        let badges_arg = format!("{SUBJECT}/badges");
+        let normal = model::Badge { title: "Same badge".into(), url: "/gamecards/42".into(), ..Default::default() };
+        let foil = model::Badge { title: normal.title.clone(), url: "/gamecards/42?border=1".into(), ..Default::default() };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let theme = Theme::default();
+        let local = local::LocalState::default();
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: VIEWER, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: VIEWER, epoch: 1 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let scope = ProfileSurface { viewer: Some(VIEWER), epoch: 1, subject: SUBJECT,
+            access: ProfileContentAccess::Open, remote_ready: true, steam_layout: true };
+
+        for zoom in [1.0, 1.5] {
+            let egui = egui::Context::default();
+            egui.set_zoom_factor(zoom);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut profile = Profile::default();
+            let mut registry = extensions::Registry::default();
+            let mut actions = Vec::new();
+            profile.bind_surface(scope);
+
+            fn draw(
+                egui: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+                profile: &mut Profile, ctx: &mut Ctx, theme: &Theme,
+            ) -> Option<egui::Id> {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(430.0, 700.0))),
+                    ..Default::default()
+                };
+                let mut output = egui.run_ui(input, |ui| {
+                    egui::ScrollArea::vertical().id_salt(("fixture-profile", profile.section))
+                        .max_height(320.0).show(ui, |ui| {
+                            profile.list_page(ui, theme, ctx, SUBJECT, "fixture", false, profile.section);
+                        });
+                });
+                textures.finish(&mut output);
+                egui.memory(|mem| mem.focused())
+            }
+
+            let mut expected = [None; 2];
+            for (i, target) in [&normal, &foil].into_iter().enumerate() {
+                profile.on_navigate("profile", Some(&badges_arg));
+                state.badges.remove(&SUBJECT);
+                let mut ctx = Ctx::new(&state, &local, &theme, zoom, &client, &mut registry, &mut actions);
+                let items = [normal.clone(), foil.clone()];
+                let route = card_set_of(&target.url).filter(|cards| badge_card_counts(&items).get(cards) == Some(&1));
+                profile.open_badge_from_list(&mut ctx, SUBJECT, target, route);
+                let Some(Action::Navigate { page, arg: Some(cards_arg) }) = actions.pop() else { panic!("badge didn't open card set"); };
+                assert_eq!(page, "profile");
+                assert_eq!(cards_arg.ends_with("/foil"), i == 1);
+                profile.on_navigate("profile", Some(&cards_arg));
+                let mut ctx = Ctx::new(&state, &local, &theme, zoom, &client, &mut registry, &mut actions);
+                draw(&egui, &mut textures, &mut profile, &mut ctx, &theme);
+                profile.on_navigate("profile", Some(&badges_arg));
+                if let Some(old) = egui.memory(|m| m.focused()) { egui.memory_mut(|m| m.surrender_focus(old)); }
+                assert!(draw(&egui, &mut textures, &mut profile, &mut ctx, &theme).is_none(),
+                    "pending badges must not move focus");
+                assert!(profile.badge_return.is_some());
+
+                let mut items = vec![model::Badge::default(); 10];
+                // Opposite ordinal and out of view; the rendered row identity wins.
+                items.extend(if i == 0 { [foil.clone(), normal.clone()] } else { [normal.clone(), foil.clone()] });
+                state.badges.insert(SUBJECT, Ok(model::Badges { items, ..Default::default() }));
+                let mut ctx = Ctx::new(&state, &local, &theme, zoom, &client, &mut registry, &mut actions);
+                for _ in 0..5 {
+                    expected[i] = draw(&egui, &mut textures, &mut profile, &mut ctx, &theme);
+                    if profile.badge_return.is_none() { break; }
+                }
+                let restored = expected[i].expect("restored reachable badge");
+                assert!(profile.badge_return.is_none());
+                egui.memory_mut(|m| m.surrender_focus(restored));
+                assert_ne!(draw(&egui, &mut textures, &mut profile, &mut ctx, &theme), Some(restored),
+                    "the ticket was consumed and must not steal focus again");
+            }
+            assert_ne!(expected[0], expected[1], "same-name regular and foil are different rows");
+
+            for (items, revoke) in [(vec![normal.clone()], false),
+                (vec![foil.clone(), foil.clone()], false), (vec![foil.clone()], true)]
+            {
+                profile.bind_surface(scope);
+                profile.on_navigate("profile", Some(&badges_arg));
+                let mut ctx = Ctx::new(&state, &local, &theme, zoom, &client, &mut registry, &mut actions);
+                profile.open_badge_from_list(&mut ctx, SUBJECT, &foil, Some((42, true)));
+                profile.on_navigate("profile", Some(&format!("{SUBJECT}/cards/42/foil")));
+                profile.on_navigate("profile", Some(&badges_arg));
+                if revoke {
+                    profile.bind_surface(ProfileSurface { access: ProfileContentAccess::Private, ..scope });
+                    assert!(profile.badge_return.is_none(), "access change must revoke the row identity");
+                    profile.bind_surface(scope);
+                }
+                state.badges.insert(SUBJECT, Ok(model::Badges { items, ..Default::default() }));
+                let mut ctx = Ctx::new(&state, &local, &theme, zoom, &client, &mut registry, &mut actions);
+                let back = draw(&egui, &mut textures, &mut profile, &mut ctx, &theme);
+                assert!(back.is_some());
+                assert!(!expected.contains(&back), "missing/ambiguous/retired row uses the Back control");
+                assert!(profile.badge_return.is_none());
+            }
+        }
+    }
 
     #[test]
     fn capsule_header_layout_stacks_and_scales_capsule_when_constrained() {
