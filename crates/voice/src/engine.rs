@@ -781,7 +781,7 @@ struct Shared {
     retired: AtomicBool,
     // The final bounded transport step and scope-local key changes are fenced
     // here; backend open/drop and worker join never run under this lock.
-    life: Mutex<()>,
+    life: Mutex<InputLifetime>,
 }
 
 // There is one physical PTT adapter. Delayed cleanup by a superseded
@@ -859,8 +859,11 @@ impl Shared {
     }
 
     fn retire(&self) {
-        let _life = self.life.lock().unwrap_or_else(|p| p.into_inner());
+        let mut input = self.life.lock().unwrap_or_else(|p| p.into_inner());
         if self.retired.swap(true, Ordering::AcqRel) { return; }
+        // Cancel graph/open work and seal even a prepared-but-not-yet-armed
+        // stream, without waiting for the decoder, native supervisor, or Drop.
+        input.retire();
         self.reset_owned_keys(true);
         stop_output(self);
         let mut rx = self.receive.lock().unwrap_or_else(|p| p.into_inner());
@@ -929,7 +932,7 @@ impl Engine {
         mixer.set_deaf(config.deaf);
         let mut initial_gate=Gate::new(&config);
         initial_gate.duplex_call=scope;
-        let shared = Arc::new(Shared { gate: Mutex::new(initial_gate), receive: Mutex::new(ReceivePolicy { scope, version: 0, receive_epochs: HashMap::new(), members: Vec::new(), output_ready: false, mix: mixer }), output: Mutex::new(OutputGate::default()), retired: AtomicBool::new(false), life: Mutex::new(()) });
+        let shared = Arc::new(Shared { gate: Mutex::new(initial_gate), receive: Mutex::new(ReceivePolicy { scope, version: 0, receive_epochs: HashMap::new(), members: Vec::new(), output_ready: false, mix: mixer }), output: Mutex::new(OutputGate::default()), retired: AtomicBool::new(false), life: Mutex::default() });
         Shared::claim_keys(&shared);
         let (control, controls) = mpsc::channel();
         let state = Arc::clone(&shared);
@@ -1383,6 +1386,36 @@ fn next_fresh_capture(frames: &Receiver<CapturedFrame>, now: PcmTime) -> Option<
     None
 }
 
+#[derive(Default)]
+struct InputLifetime {
+    // At most one native input job and one prepared/committed stream per engine.
+    opening: Option<std::sync::Weak<AtomicBool>>,
+    stream: Option<std::sync::Weak<InputRetirement>>,
+}
+
+impl InputLifetime {
+    fn retire(&mut self) {
+        if let Some(cancelled) = self.opening.take().and_then(|weak| weak.upgrade()) {
+            cancelled.store(true, Ordering::Release);
+        }
+        if let Some(stream) = self.stream.take().and_then(|weak| weak.upgrade()) { stream.retire(); }
+    }
+}
+
+// A stop signal for the exact local stream, not a route or a grant.
+// The weak lifetime slot never keeps a released capture or backend alive.
+struct InputRetirement {
+    armed: Arc<AtomicBool>,
+    native: Option<OutputRetirement>,
+}
+
+impl InputRetirement {
+    fn retire(&self) {
+        self.armed.store(false, Ordering::Release);
+        if let Some(native) = &self.native { native.retire(); }
+    }
+}
+
 struct Capture {
     permit: Permit,
     consent_generation: u64,
@@ -1391,7 +1424,7 @@ struct Capture {
     frames: Receiver<CapturedFrame>,
     pinned_route: Option<DeviceRoute>,
     proof: Option<InputCaptureProof>,
-    armed: Arc<AtomicBool>,
+    retirement: Arc<InputRetirement>,
 }
 fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&DeviceRoute>,
     shared: &Arc<Shared>, permit: Permit, consent_generation: u64,
@@ -1399,15 +1432,15 @@ fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&Devic
     let (tx, frames) = mpsc::sync_channel(QUEUE_FRAMES);
     let armed = Arc::new(AtomicBool::new(false));
     let admit = armed.clone();
-    let shared = Arc::clone(shared);
+    let callback_owner = Arc::clone(shared);
     let stream = backend.open_input_candidate(device, expected, Box::new(move |pcm| {
         // Startup PCM never becomes a future frame, even if the eventual
         // route/permission is accepted. Only the media worker arms the latch.
         if !admit.load(Ordering::Acquire) { return; }
         // The real-time callback never waits on the network/UI or accepts old
         // generation data. Wrong frame lengths / non-finite samples are dropped.
-        let Ok(gate) = shared.gate.try_lock() else { return; };
-        if shared.retired.load(Ordering::Acquire) || gate.current() != Some(permit) || pcm.len() != FRAME { return; }
+        let Ok(gate) = callback_owner.gate.try_lock() else { return; };
+        if callback_owner.retired.load(Ordering::Acquire) || gate.current() != Some(permit) || pcm.len() != FRAME { return; }
         let captured_at = PcmTime::now();
         let mut frame = [0f32; FRAME];
         for (dst, v) in frame.iter_mut().zip(pcm) {
@@ -1425,8 +1458,19 @@ fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&Devic
         }
     }
     if let Some(error) = stream.failure() { return Err(error); }
+    let retirement = Arc::new(InputRetirement { armed, native: stream.local_input_retirement() });
+    {
+        let mut life = shared.life.lock().unwrap_or_else(|p| p.into_inner());
+        if shared.retired.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
+            retirement.retire();
+            return Err("microphone selection or permission superseded".into());
+        }
+        // The actor may Leave after native open succeeds but before the media
+        // worker receives its result. Registration does not arm the callback.
+        life.stream = Some(Arc::downgrade(&retirement));
+    }
     Ok(Capture { permit, consent_generation, stream: Arc::new(Mutex::new(stream)),
-        frames, pinned_route: expected.cloned(), proof: None, armed })
+        frames, pinned_route: expected.cloned(), proof: None, retirement })
 }
 
 fn capture_fault(gate: &Gate, c: &Capture) -> Option<String> {
@@ -1505,6 +1549,13 @@ struct OpeningInput {
 impl OpeningInput {
     fn begin(job: InputJob, backend: Arc<dyn Backend>, shared: Arc<Shared>) -> Result<Self, String> {
         let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let mut life = shared.life.lock().unwrap_or_else(|p| p.into_inner());
+            if shared.retired.load(Ordering::Acquire) {
+                return Err("microphone selection or permission superseded".into());
+            }
+            life.opening = Some(Arc::downgrade(&cancelled));
+        }
         let cancel = cancelled.clone();
         let worker_job = job.clone();
         let (tx, result) = mpsc::channel();
@@ -2265,7 +2316,7 @@ fn clear_capture(capture: &mut Option<Capture>, sender: &mut AudioSender,
     transport_epoch: &mut Option<Permit>, transport: &mut dyn Transport) -> Result<Option<InputCaptureProof>, String>
 {
     let proof = capture.as_ref().and_then(|c| c.proof.clone());
-    if let Some(c) = capture.as_ref() { c.armed.store(false, Ordering::Release); }
+    if let Some(c) = capture.as_ref() { c.retirement.retire(); }
     drop(capture.take());
     sender.clear();
     if transport_epoch.take().is_some() {
@@ -2476,7 +2527,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                                                 capture_events.push(EngineEvent::InputCaptureOpened(proof));
                                             }
                                             // No queued startup PCM can cross this boundary.
-                                            stream.armed.store(true, Ordering::Release);
+                                            stream.retirement.armed.store(true, Ordering::Release);
                                             capture = Some(stream);
                                         }
                                         Err(error) => {
@@ -2851,6 +2902,11 @@ mod tests {
             if let Some(live) = &self.live {
                 live.store(false, Ordering::Release);
             }
+        }
+        fn local_input_retirement(&self) -> Option<OutputRetirement> {
+            if !self.input { return None; }
+            let live = self.live.clone()?;
+            Some(OutputRetirement::new(move || live.store(false, Ordering::Release)))
         }
         fn output_retirement(&self)->Option<OutputRetirement>{
             if self.input{return None;}
@@ -4821,7 +4877,7 @@ mod tests {
         let shared = Arc::new(Shared {
             gate: Mutex::new(Gate::new(&EngineConfig::default())),
             receive: Mutex::new(rx), output: Mutex::new(OutputGate::default()),
-            retired: AtomicBool::new(false), life: Mutex::new(()),
+            retired: AtomicBool::new(false), life: Mutex::default(),
         });
         let (_live, handle) = fake_retirement();
         assert!(shared.output.lock().unwrap().activate(0, None, fake_output_route(), handle));
@@ -4850,7 +4906,7 @@ mod tests {
         let shared = Arc::new(Shared {
             gate: Mutex::new(Gate::new(&EngineConfig::default())),
             receive: Mutex::new(rx), output: Mutex::new(OutputGate::default()),
-            retired: AtomicBool::new(false), life: Mutex::new(()),
+            retired: AtomicBool::new(false), life: Mutex::default(),
         });
         let (_live, handle) = fake_retirement();
         {
@@ -4930,6 +4986,91 @@ mod tests {
     }
 
     #[test]
+    fn m29e_leave_cancels_native_input_result_before_actor_can_arm_it() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let friend = proof_context(1);
+        let (old, first, events) = engine_bound(EngineConfig::default(), Some(friend.call));
+        first.input_serial.store(77, Ordering::SeqCst);
+        first.block_input_open.store(true, Ordering::SeqCst);
+        authorize_proof(&old, friend);
+        wait_for(|| first.input_open_entered.load(Ordering::SeqCst));
+        let resume = pause_voice_worker(&first);
+        first.release_input_open.store(true, Ordering::Release);
+        let prepared = || old.shared.life.lock().unwrap().stream.as_ref().and_then(|w| w.upgrade());
+        wait_for(|| prepared().is_some());
+        let stream = prepared().unwrap();
+        let job = old.shared.life.lock().unwrap().opening.as_ref().unwrap().upgrade().unwrap();
+        let live = first.input_lives.lock().unwrap()[0].clone();
+        assert!(live.load(Ordering::Acquire));
+        assert!(!stream.armed.load(Ordering::Acquire));
+        assert!(!job.load(Ordering::Acquire));
+        old.retire_call();
+        assert!(job.load(Ordering::Acquire));
+        assert!(!live.load(Ordering::Acquire));
+        assert!(!stream.armed.load(Ordering::Acquire));
+        resume.send(()).unwrap();
+        drop(old);
+        assert!(!events.try_iter().any(|e| matches!(e, EngineEvent::InputCaptureOpened(_))));
+        assert_eq!(first.wire.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn m29e_friend_leave_seals_input_before_old_worker_exits_into_new_room() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let friend = proof_context(1);
+        let room = InputCaptureContext {
+            call: ptt::PadCall { target: ptt::PadTarget::Room { group: 12, room: 13 },
+                generation: friend.call.generation + 1, ..friend.call },
+            setup: friend.setup + 1, ..friend
+        };
+        let member = ReceiveMember { who: 42, revision: 1, ssrc: 7, gain: 1.0, muted: false };
+        let frame = w40_numeric_packet();
+        let (old, first, events) = engine_bound(EngineConfig::default(), Some(friend.call));
+        wait_for(|| w17_active(&old) == Some(0));
+        first.input_serial.store(77, Ordering::SeqCst);
+        authorize_proof(&old, friend);
+        let old_proof = next_opened(&events);
+        assert!(old.input_capture_is_current(&old_proof));
+        assert!(old.set_receive_members(friend.call, vec![member]));
+        let resume = pause_voice_worker(&first);
+        let push = |engine: &Engine, base: u64| {
+            let mut rx = engine.shared.receive.lock().unwrap();
+            let version = rx.version;
+            for seq in base..base + 8 { assert!(rx.receive(version, member.ssrc, seq, &frame)); }
+        };
+        push(&old, 900);
+        let input = first.input_lives.lock().unwrap()[0].clone();
+        assert!(input.load(Ordering::Acquire));
+        old.retire_call();
+        assert!(!input.load(Ordering::Acquire), "Leave must seal the native input before worker cleanup");
+        assert_eq!(first.closes.load(Ordering::SeqCst), 0, "the old worker is still paused");
+        assert!(!old.input_capture_is_current(&old_proof));
+        assert!(old.shared.receive.lock().unwrap().members.is_empty());
+        assert_eq!(w17_sample_output(&first, 0), [0.0; FRAME]);
+
+        let (fresh, second, fresh_events) = engine_bound(EngineConfig::default(), Some(room.call));
+        wait_for(|| w17_active(&fresh) == Some(0));
+        second.input_serial.store(77, Ordering::SeqCst); // deliberately reuse the same device
+        fresh.set_transmit(true);
+        fresh.set_muted(false);
+        assert!(fresh.shared.gate.lock().unwrap().current().is_none(), "a new room is not consent");
+        assert!(!fresh.input_capture_is_current(&old_proof));
+        assert!(fresh.grant_microphone_with_preference(room, None));
+        let new_proof = next_opened(&fresh_events);
+        assert_eq!(new_proof.context, room);
+        assert!(fresh.set_receive_members(room.call, vec![member]));
+        push(&fresh, 1); // same SSRC, fresh sequence interval
+        resume.send(()).unwrap();
+        drop(old);
+        assert!(first.closed.load(Ordering::Acquire));
+        assert_eq!(first.wire.load(Ordering::SeqCst), 0);
+        assert!(fresh.input_capture_is_current(&new_proof));
+        assert!(second.input_lives.lock().unwrap()[0].load(Ordering::Acquire));
+        assert_eq!(w17_active(&fresh), Some(0));
+        wait_for(|| rms(&w17_sample_output(&second, 0)) > 0.001);
+    }
+
+    #[test]
     fn w29_retired_engine_cannot_pull_accept_or_reset_replacement_key() {
         let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let call = proof_context(1).call;
@@ -4993,7 +5134,7 @@ mod tests {
             receive:Mutex::new(ReceivePolicy{scope:None,version:0,receive_epochs:HashMap::new(),
                 members:Vec::new(),output_ready:false,mix:Mixer::new(1.0)}),
             output:Mutex::new(OutputGate{media_online:true,..OutputGate::default()}),
-            retired:AtomicBool::new(false),life:Mutex::new(()),
+            retired:AtomicBool::new(false),life:Mutex::default(),
         }
     }
     #[test]
@@ -5341,7 +5482,7 @@ mod tests {
             receive: Mutex::new(ReceivePolicy { scope: None, version: 0, receive_epochs: HashMap::new(), members: Vec::new(),
                 output_ready: false, mix: Mixer::new(1.0) }),
             output: Mutex::new(OutputGate::default()),
-            retired: AtomicBool::new(false), life: Mutex::new(()),
+            retired: AtomicBool::new(false), life: Mutex::default(),
         });
         let live = Arc::new(AtomicBool::new(true));
         let observed = live.clone();
@@ -5401,7 +5542,7 @@ mod tests {
                         receive_epochs: HashMap::new(), members: Vec::new(), output_ready: false,
                         mix: Mixer::new(1.0) }),
                     output: Mutex::new(OutputGate::default()),
-                    retired: AtomicBool::new(false), life: Mutex::new(()),
+                    retired: AtomicBool::new(false), life: Mutex::default(),
                 });
                 let (live, handle) = fake_retirement();
                 {
@@ -5473,7 +5614,7 @@ mod tests {
         let shared=Arc::new(Shared{
             gate:Mutex::new(Gate::new(&config)),
             receive:Mutex::new(ReceivePolicy{scope:Some(call),version:0,receive_epochs:HashMap::new(),members:Vec::new(),output_ready:false,mix:Mixer::new(1.0)}),
-            output:Mutex::new(OutputGate::default()),retired:AtomicBool::new(false),life:Mutex::new(()),
+            output:Mutex::new(OutputGate::default()),retired:AtomicBool::new(false),life:Mutex::default(),
         });
         let (live,handle)=fake_retirement();
         assert!(shared.output.lock().unwrap().activate(0,None,fake_output_route(),handle));
