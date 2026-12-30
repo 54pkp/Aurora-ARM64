@@ -24,7 +24,7 @@ use steam_osk::wash::{
     paint_steam_osk_shell, steam_osk_single_css_scale,
 };
 use steam_osk::{
-    CANDIDATE_BAR_HEIGHT_CSS, CandidateBarFocus, CandidateBarStatus, EMOJI_CATEGORY_BAR_HEIGHT_CSS, EMOJI_CATEGORY_COUNT,
+    CANDIDATE_BAR_HEIGHT_CSS, CandidateBarFocus, EMOJI_CATEGORY_BAR_HEIGHT_CSS, EMOJI_CATEGORY_COUNT,
     EmojiPanelLayout, EMOJI_PANEL_HEIGHT_CSS, STEAM_OSK_SHIFT_LABEL_ALPHA, STEAM_SYMBOL_KEYS,
     SteamOskShiftVisual, layout_candidate_bar_measured, layout_emoji_panel, paint_candidate_bar,
     paint_emoji_panel_chrome, steam_osk_shift_style,
@@ -41,6 +41,13 @@ mod draft_integration_tests;
 mod layout_switch_ime_tests;
 
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
+
+/// Read-only status of the live candidate rail. The painter never owns
+/// or modifies the underlying Pinyin buffer or its actions.
+pub(crate) enum CandidateBarStatus<'a> {
+    Banner(&'a str),
+    Editing { spelling: &'a str, limit: Option<&'a str> },
+}
 
 fn startup_osk_prefs() -> OskPreferences {
     #[cfg(test)]

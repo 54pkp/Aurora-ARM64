@@ -4,6 +4,8 @@
 use egui::{Align2, Color32, CornerRadius, FontFamily, FontId, Galley, Painter, Pos2, Rect, pos2, vec2};
 use std::sync::Arc;
 
+use crate::bigpicture::osk::CandidateBarStatus;
+
 /// Upper shifted sublabel opacity on idle `SteamDeckDefault` caps (`#FFFFFF @ 0.45`).
 pub(crate) const STEAM_OSK_SHIFT_LABEL_ALPHA: u8 = 115;
 /// Exact `TB-1d-3` OSK shell / seam / one-shot Shift background (`#23262E`).
@@ -1066,13 +1068,6 @@ pub(crate) enum CandidateBarFocus {
     Previous,
     Word(usize),
     Next,
-}
-
-/// Status notices may occupy the whole idle strip. An active spelling keeps
-/// its own measured cell, even when there are no candidates.
-pub(crate) enum CandidateBarStatus<'a> {
-    Banner(&'a str),
-    Editing { spelling: &'a str, limit: Option<&'a str> },
 }
 
 fn paint_preedit_tail(p: &Painter, bounds: Rect, raw: &str, font: FontId, scale: f32) {
