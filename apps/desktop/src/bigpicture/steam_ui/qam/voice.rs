@@ -7,7 +7,10 @@ use i18n::t;
 use ui::icons;
 use model::{
     Relationship,
-    voice::{Call, CallPhase, CallTarget, VoiceCallScope, VoiceInviteTicket, VoiceOp},
+    voice::{
+        Call, CallPhase, CallTarget, VoiceCallScope, VoiceInviteTicket, VoiceOp,
+        VoiceSettingsChange, VoiceSettingsOutcome,
+    },
 };
 
 use super::{DrawerRows, qa_caption, steam_qam_field_rect, steam_skin_panels, SteamSkinPalette};
@@ -321,6 +324,7 @@ fn fallback_sound_caption(deaf: bool, media_visible: bool) -> Option<&'static st
 enum MicrophoneState {
     Pending,
     Unavailable,
+    DeviceChangeUnavailable,
     Unconfirmed,
     PushToTalk,
     Allowed,
@@ -332,6 +336,7 @@ impl MicrophoneState {
         match self {
             Self::Pending => t!("Pending"),
             Self::Unavailable => t!("Microphone unavailable"),
+            Self::DeviceChangeUnavailable => t!("Device or stream unavailable. Kept the previous setting."),
             Self::Unconfirmed => t!("Not confirmed"),
             Self::PushToTalk => t!("Push to talk"),
             Self::Allowed => t!("Microphone allowed for this call"),
@@ -359,14 +364,23 @@ impl MicrophoneReadout {
         let owner = rb.session == Some(scope.session);
         let pending = owner && rb.input_device.pending.as_ref().is_some_and(|(ticket, _)|
             ticket.session == scope.session && ticket.call == Some(scope));
+        let verified = owner && rb.capture.is_some_and(|(call, revision)| call == scope && revision != 0)
+            && rb.input_device.verified_route.as_ref().is_some_and(|(call, route)|
+                *call == scope && !route.is_empty() && settings.input.as_deref().is_none_or(|id| id == route.as_str()));
+        // A failed input selection settles in its own actor receipt. It keeps
+        // the prior preference but does not restore the capture revoked at the
+        // start of a switch. Do not hide that failure behind the mute badge or
+        // mistake it for a live microphone fault. New capture proof wins.
+        let change_unavailable = owner && !verified && rb.input_device.receipt.as_ref().is_some_and(|receipt|
+            receipt.ticket.session == scope.session && receipt.ticket.call == Some(scope)
+                && matches!(&receipt.change, VoiceSettingsChange::Input(_))
+                && receipt.outcome == VoiceSettingsOutcome::Unavailable);
         use MicrophoneState::*;
         readout.state = if pending { Some(Pending) }
             else if call.mic_problem.is_some() { Some(Unavailable) }
+            else if change_unavailable { Some(DeviceChangeUnavailable) }
             else if call.muted { None }
-            else if !owner || !rb.capture.is_some_and(|(call, revision)| call == scope && revision != 0)
-                || !rb.input_device.verified_route.as_ref().is_some_and(|(call, route)|
-                    *call == scope && !route.is_empty() && settings.input.as_deref().is_none_or(|id| id == route.as_str()))
-                || !settings.input_volume.is_finite() || settings.input_volume <= 0.0
+            else if !verified || !settings.input_volume.is_finite() || settings.input_volume <= 0.0
                 || !client::voice::ptt_config_valid(settings) { Some(Unconfirmed) }
             else {
                 // The scoped media projection already checked the capture and
@@ -804,6 +818,110 @@ mod tests {
         assert!(mic_readout(&s, next, true).is_none());
     }
 
+
+    #[test]
+    fn w53_qam_microphone_switch_reports_current_failure_without_replacing_the_call() {
+        use model::voice::{Participant, VoiceSettingsReceipt, VoiceSettingsTicket};
+
+        for scale in [1.0, 1.42, 1.5] {
+            let (mut state, scope) = party_fixture();
+            let peer = model::account_to_steam_id(4);
+            state.friends.insert(peer, Relationship::Friend);
+            let invite = VoiceInviteTicket { session: scope.session, peer, voice_chat: 12, generation: 5 };
+            state.voice.incoming_tickets.push(invite);
+            let call = state.voice.call.as_mut().unwrap();
+            call.people[0].talking = false;
+            call.people.push(Participant { steam_id: scope.session.account, talking: true, ..Default::default() });
+            state.voice_settings.input = Some("current-mic".into());
+            state.voice_settings.input_volume = 1.0;
+            state.voice_settings.readback.capture = Some((scope, 7));
+            state.voice_settings.readback.input_device.verified_route = Some((scope, "current-mic".into()));
+
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let bounds = Rect::from_min_size(pos2(0., 0.), vec2(500., 720.));
+            let theme = super::super::Theme::default();
+            let mut gestures = Gestures::default();
+            let mut focus = crate::bigpicture::focus::Focus::default();
+            let frame = |state: &State, visit, gestures: &mut Gestures,
+                focus: &mut crate::bigpicture::focus::Focus| {
+                assert_eq!(View::current(state), Some(View::Call(scope)));
+                assert!(Action::Review(invite).resolve(state).is_none());
+                let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true,
+                    ..Default::default() }, |ui| {
+                    focus.begin(ui, None, false);
+                    let mut rows = DrawerRows { ui, focus, theme: &theme, clip: bounds,
+                        span: egui::Rangef::new(32., 416.), y: 20., s: scale, active: true,
+                        place: crate::bigpicture::focus::Place::Page, open_style: true };
+                    assert!(paint(&mut rows, gestures, Id::new(("w53-mic-switch", visit)),
+                        &View::Call(scope), state, |session, group, room|
+                            session == scope.session && scope.target == (CallTarget::Room { group, room }),
+                        1., true, true, true).is_none());
+                });
+                output.textures_delta.clear();
+                let text = output.shapes.into_iter().filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert!(text.iter().any(|s| s.contains("Studio")), "room identity remains visible");
+                assert!(text.iter().any(|s| s.contains(t!("Leave voice chat"))), "the safety action stays available");
+                assert!(!text.iter().any(|s| s.contains(t!("Incoming voice call"))));
+                text
+            };
+            let has = |text: &[String], caption: &str| text.iter().any(|label| label == caption);
+            let initial = frame(&state, 1, &mut gestures, &mut focus);
+            assert!(has(&initial, t!("Talking")));
+
+            let request = VoiceSettingsTicket { session: scope.session, call: Some(scope), revision: 0, request: 4 };
+            state.voice.call.as_mut().unwrap().muted = true;
+            state.voice_settings.readback.input_device.pending = Some((request, Some("replacement".into())));
+            // A retained actor sample or the old route cannot light speaking
+            // through the in-flight switch, even before its Settings cleanup.
+            let waiting = frame(&state, 1, &mut gestures, &mut focus);
+            assert!(has(&waiting, t!("Muted")) && has(&waiting, t!("Pending")));
+            assert!(!has(&waiting, t!("Talking")));
+
+            state.voice_settings.readback.input_device.pending = None;
+            state.voice_settings.readback.input_device.verified_route = None;
+            state.voice_settings.readback.input_device.receipt = Some(VoiceSettingsReceipt {
+                ticket: request, change: VoiceSettingsChange::Input(Some("replacement".into())),
+                outcome: VoiceSettingsOutcome::Unavailable,
+            });
+            let failure = t!("Device or stream unavailable. Kept the previous setting.");
+            let failed = frame(&state, 1, &mut gestures, &mut focus);
+            assert!(has(&failed, t!("Muted")) && has(&failed, failure));
+            assert!(!has(&failed, t!("Talking")) && !has(&failed, t!("Pending")));
+            assert_eq!(state.voice_settings.input.as_deref(), Some("current-mic"));
+
+            // A new drawer presentation does not own the call or reset its
+            // readback. Retire the UI input witnesses, not the actor state.
+            gestures.retire();
+            focus = crate::bigpicture::focus::Focus::default();
+            let reopened = frame(&state, 2, &mut gestures, &mut focus);
+            assert!(has(&reopened, t!("Muted")) && has(&reopened, failure));
+
+            state.voice_settings.readback.input_device.receipt.as_mut().unwrap().ticket.call =
+                Some(VoiceCallScope { generation: scope.generation - 1, ..scope });
+            let stale = frame(&state, 2, &mut gestures, &mut focus);
+            assert!(has(&stale, t!("Muted")) && !has(&stale, failure));
+            state.voice_settings.readback.input_device.receipt.as_mut().unwrap().ticket = request;
+            state.voice.call.as_mut().unwrap().mic_problem = Some("synthetic device fault".into());
+            let lost = frame(&state, 2, &mut gestures, &mut focus);
+            assert!(has(&lost, t!("Muted")) && has(&lost, t!("Microphone unavailable")));
+            assert!(!has(&lost, failure) && !has(&lost, t!("Talking")));
+
+            // Feed recovered actor proof, not a local unmute or a command.
+            let call = state.voice.call.as_mut().unwrap();
+            call.mic_problem = None;
+            call.muted = false;
+            call.people.iter_mut().find(|p| p.steam_id == scope.session.account).unwrap().talking = false;
+            state.voice_settings.readback.capture = Some((scope, 8));
+            state.voice_settings.readback.input_device.verified_route = Some((scope, "current-mic".into()));
+            let recovered = frame(&state, 2, &mut gestures, &mut focus);
+            assert!(has(&recovered, t!("Microphone allowed for this call")));
+            assert!(!has(&recovered, failure) && !has(&recovered, t!("Talking")));
+        }
+    }
 
     #[test]
     fn m26c_qam_does_not_light_old_friend_press_in_new_room() {
