@@ -1379,6 +1379,7 @@ pub enum Command {
     CancelCloudChoice { ticket: CloudChoiceTicket },
     /// Continue the exact authenticated held review without selecting either save.
     PlayWithoutCloudChoice { ticket: CloudChoiceTicket, install_dir: PathBuf },
+    ContinueFailedCloudLaunch(CloudFailureTicket),
     /// Explicit Abort Game on the currently displayed local launch stage.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     AbortPendingLaunch { scope: LaunchScope, ticket: LaunchAbortTicket },
@@ -1782,6 +1783,45 @@ pub enum Command {
     LogOut,
 }
 
+/// One actor-issued offer for a failed first cloud read. A failure report
+/// or an AppID by itself cannot construct it.
+#[derive(Clone, Debug)]
+pub struct CloudFailureTicket {
+    scope: LaunchScope,
+    step: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl CloudFailureTicket {
+    fn new(scope: LaunchScope) -> Self {
+        Self { scope, step: Arc::new(std::sync::atomic::AtomicU8::new(0)) }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.scope == other.scope && Arc::ptr_eq(&self.step, &other.step)
+    }
+
+    fn advance(&self, from: u8, to: u8) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.step.compare_exchange(from, to, SeqCst, SeqCst).is_ok()
+    }
+
+    fn offered(&self) -> bool { self.step.load(std::sync::atomic::Ordering::SeqCst) == 0 }
+
+    fn queued(&self) -> bool { self.step.load(std::sync::atomic::Ordering::SeqCst) == 1 }
+
+    fn retire(&self) {
+        if !self.advance(0, 3) { let _ = self.advance(1, 3); }
+    }
+
+    /// Authenticates the successor preparation, not an actual game start.
+    pub fn admitted_for(&self, scope: &LaunchScope) -> bool {
+        self.step.load(std::sync::atomic::Ordering::SeqCst) == 2
+            && self.scope.turn.checked_add(1) == Some(scope.turn)
+            && scope.owner == self.scope.owner && scope.login_epoch == self.scope.login_epoch
+            && scope.app_id == self.scope.app_id && scope.phase == LaunchPhase::Prepare
+    }
+}
+
 /// Identity of the actual installed directory observed by a cloud read.
 /// This is neither a right to change saves nor a launch continuation ticket.
 #[derive(Clone, PartialEq, Eq)]
@@ -1949,6 +1989,7 @@ impl std::fmt::Debug for Command {
             Command::CancelHeldCloudLaunch { .. } => f.write_str("CancelHeldCloudLaunch"),
             Command::ReviewCloudChoice { ticket, .. } => f.debug_tuple("ReviewCloudChoice").field(ticket).finish(),
             Command::PlayWithoutCloudChoice { ticket, .. } => f.debug_tuple("PlayWithoutCloudChoice").field(ticket).finish(),
+            Command::ContinueFailedCloudLaunch(ticket) => f.debug_tuple("ContinueFailedCloudLaunch").field(ticket).finish(),
             Command::CancelCloudChoice { ticket } => f.debug_tuple("CancelCloudChoice").field(ticket).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::CancelLaunch { scope } => f.debug_struct("CancelLaunch").field("app_id", &scope.app_id).finish(),
@@ -4522,6 +4563,22 @@ impl Client {
         let ticket = CloudChoiceTicket::prepare(owner, epoch, Some(origin), report)?;
         self.send_with_review(Command::PlayWithoutCloudChoice { ticket: ticket.clone(), install_dir }, None)
             .then_some(ticket)
+    }
+
+    pub fn failed_cloud_launch_offer(&self, scope: LaunchScope) -> Option<CloudFailureTicket> {
+        let ClientTx::Engine(_, inbox) = &self.tx else { return None };
+        inbox.failed_launch_offer(scope).filter(CloudFailureTicket::offered)
+    }
+
+    /// A repeated activation cannot enqueue another continuation.
+    pub fn try_continue_failed_cloud_launch(&self, ticket: &CloudFailureTicket) -> bool {
+        if !self.failed_cloud_launch_offer(ticket.scope).is_some_and(|current| current.same(ticket))
+            || !ticket.advance(0, 1) { return false; }
+        if self.send_with_review(Command::ContinueFailedCloudLaunch(ticket.clone()), None) {
+            return true;
+        }
+        ticket.retire();
+        false
     }
 
     pub fn try_cancel_cloud_choice(&self, ticket: &CloudChoiceTicket) -> bool {

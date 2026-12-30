@@ -3229,7 +3229,7 @@ impl Queued {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::LaunchSelected { .. } => inbox.revision(),
             Command::ReadPropertiesQuota(_) | Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CheckHeldCloudCopy { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
-            | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } => inbox.revision(),
+            | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::ContinueFailedCloudLaunch(_) => inbox.revision(),
             _ => 0,
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3238,6 +3238,7 @@ impl Queued {
         } else if matches!(command,
             Command::LaunchSelected { .. } | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
                 | Command::ReviewCloudChoice { then_launch: Some(_), .. } | Command::PlayWithoutCloudChoice { .. }
+                | Command::ContinueFailedCloudLaunch(_)
             | Command::CancelLaunch { .. } | Command::AbortPendingLaunch { .. } | Command::StopGame { .. } | Command::StopGameReviewed { .. }
              | Command::ForceExitReviewed { .. } | Command::CancelForceExitReview { .. }
         ) { odin_stop::order() } else { 0 };
@@ -6425,6 +6426,12 @@ enum CloudWork {
     Upload,
 }
 
+struct FailedCloudLaunch {
+    ticket: crate::CloudFailureTicket,
+    source: crate::CloudReportSource,
+    args: crate::LaunchArgs,
+}
+
 enum CloudUpdate {
     Ready(crate::cloud::Target, cloud_policy::Permit, CloudGuard),
     HeldChecked {
@@ -6439,6 +6446,7 @@ enum CloudUpdate {
         login_epoch: u64,
         read: u64,
         applied_limit: Option<u64>,
+        initial_failure: bool,
         source: Option<crate::CloudReportSource>,
         request: Option<(crate::CloudReportSource, u64)>,
         permit: cloud_policy::Permit,
@@ -7496,6 +7504,8 @@ struct Online {
     cloud_runs: HashMap<AppId, crate::cloud::ownership::Run>,
     cloud_reviews: HashMap<AppId, crate::cloud::Review>,
     cloud_turn: u64,
+    failed_cloud_launch: Option<FailedCloudLaunch>,
+    cloud_conflicts_seen: HashSet<AppId>,
     cloud_pending_read: std::sync::atomic::AtomicU64,
     cloud_report_read: u64,
     /// Install folders of games we started (for the upload after they close).
@@ -10076,6 +10086,8 @@ async fn online(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         move_scope: StorageMoveScope::new(storage.clone()),
         cloud_turn: 0,
+        failed_cloud_launch: None,
+        cloud_conflicts_seen: HashSet::new(),
         cloud_pending_read: std::sync::atomic::AtomicU64::new(0),
         cloud_report_read: 0,
         launched_dirs: HashMap::new(),
@@ -11669,6 +11681,70 @@ async fn online(
                     } else {
                         sink(Event::CloudHoldCancelRejected { scope, reason: "The held launch changed or can no longer be cancelled.".into() });
                     }
+                }
+                Some(Command::ContinueFailedCloudLaunch(ticket)) => {
+                    let scope = ticket.scope;
+                    let app_id = scope.app_id;
+                    // Only the explicit client action can move an offer to queued.
+                    if !ticket.queued() { continue; }
+                    // A late/foreign/replayed request must not consume a newer offer.
+                    if !st.failed_cloud_launch.as_ref().is_some_and(|offer| offer.ticket.same(&ticket)) {
+                        ticket.retire();
+                        continue;
+                    }
+                    let offer = st.failed_cloud_launch.take().expect("matched failed cloud offer");
+                    let reject = |why: &str| {
+                        st.auto_cloud.retire_failed_launch();
+                        sink(Event::StoreError(why.into()));
+                    };
+                    let ready = || {
+                        st.link == Link::Online && scope == st.launch_scope(app_id, crate::LaunchPhase::Cloud)
+                            && st.auto_cloud.failed_launch_current(&ticket, cloud_revision)
+                            && st.pending_play.is_empty() && !st.running.contains_key(&app_id)
+                            && !st.cloud_conflicts_seen.contains(&app_id) && !st.cloud_reviews.contains_key(&app_id)
+                            && !st.cloud_review_origins.contains_key(&app_id) && !st.cloud_choices.contains_key(&app_id)
+                            && !st.cloud_active.contains_key(&app_id)
+                            && !st.cloud_target_busy(app_id, offer.source.install_dir())
+                            && !st.verifying.contains_key(&app_id)
+                            && !st.active.as_ref().is_some_and(|(id, _)| *id == app_id)
+                            && !storage_busy(storage, app_id)
+                            && !st.prefix_setups.running(app_id)
+                            && !prefix_cleanup_blocks_copy(offer.source.install_dir())
+                            && offer.source.is_owner(st.me, st.launch_epoch) && offer.source.app_id() == app_id
+                            && offer.source.still_current()
+                            && st.cloud_target(app_id, offer.source.install_dir()).is_some()
+                            && launch::safe_connect_args(&offer.args.connect).is_ok()
+                            && !store::qa_transfers_active()
+                    };
+                    let dir = offer.source.install_dir().to_path_buf();
+                    if !ready() {
+                        reject("The failed launch or its installed copy changed. Open the game again."); continue;
+                    }
+                    let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
+                        reject("Steam Cloud is already syncing this game."); continue;
+                    };
+                    if !ready() {
+                        reject("The failed launch changed before approval."); continue;
+                    }
+                    if let Some(reason) = st.family_play_block(app_id) { reject(reason); continue; }
+                    if !st.apps.get(&app_id).is_some_and(|app| st.game_launch_mode(app, &dir, &offer.args)
+                        .is_ok_and(|mode| mode.uses_aurora_sync()))
+                    {
+                        reject("The original launch options are unavailable."); continue;
+                    }
+                    let args = offer.args.without_automatic_cloud();
+                    if offline::hold_cloud_pending(st.me, app_id).is_err() {
+                        reject("Could not pause an earlier Steam Cloud upload."); continue;
+                    }
+                    if !st.auto_cloud.admit_failed_launch(&ticket, cloud_revision) {
+                        reject("Steam Cloud settings changed. Open the game again."); continue;
+                    }
+                    st.cloud_turn += 1; // the offer rejects MAX before it can be created
+                    st.launch_receipt(app_id, crate::LaunchPhase::Prepare, crate::LaunchOutcome::Begun, sink);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    preparations.begin(app_id, st.cloud_turn, issued);
+                    sink(Event::GameLaunching { app_id });
+                    launch_now!(app_id, dir, args, Some(guard));
                 }
                 Some(Command::PlayWithoutCloudChoice { ticket, install_dir }) => {
                     let app_id = ticket.app_id();
@@ -19465,6 +19541,8 @@ impl Online {
     }
 
     fn retire_cloud_choices(&mut self, sink: &Sink) {
+        self.failed_cloud_launch = None;
+        self.auto_cloud.retire_failed_launch();
         self.cloud_review_origins.clear();
         self.cloud_review_sources.clear();
         self.cloud_retry_blocked.clear();
@@ -19490,6 +19568,10 @@ impl Online {
         request: Option<(crate::CloudReportSource, u64)>, sink: &Sink,
     ) {
         let app_id = target.app_id;
+        if self.failed_cloud_launch.as_ref().is_some_and(|offer| offer.source.app_id() == app_id) {
+            self.failed_cloud_launch = None;
+            self.auto_cloud.retire_failed_launch();
+        }
         // Every new scan retires the preceding report. A queued decision
         // carries the receipt from its own dialog, not the latest by name.
         let receipt = match &work {
@@ -19519,6 +19601,9 @@ impl Online {
         self.cloud_review_origins.remove(&app_id);
         self.cloud_retry_blocked.remove(&app_id);
         let choice_source = self.cloud_review_sources.remove(&app_id).filter(|_| choice.is_some());
+        let initial_launch = then_launch.is_some() && choice.is_none() && request.is_none()
+            && matches!(&work, CloudWork::Sync(crate::cloud::Mode::Download, local, remote, None)
+                if local.is_empty() && remote.is_empty());
         let mut review = crate::cloud::Review::new(&target, self.cloud_reviews.remove(&app_id), receipt);
         self.cloud_report_read = self.cloud_report_read.wrapping_add(1).max(1);
         let (owner, login_epoch, read) = (self.me, self.launch_epoch, self.cloud_report_read);
@@ -19531,13 +19616,13 @@ impl Online {
         let (conn, tx, generation) = (self.conn.clone(), self.cloud_tx.clone(), self.generation);
         let progress_sink = sink.clone();
         tokio::spawn(async move {
-            use crate::cloud::{Mode, delete_if, sync_reviewed_with_quota};
+            use crate::cloud::{Mode, delete_if, sync_reviewed_with_initial_status, sync_reviewed_with_quota};
             let valid = || {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if files.as_ref().is_some_and(|copy| !copy.matches(&target.install_dir)) { return false; }
                 permit.valid()
             };
-            let observed = (crate::STANDALONE_ARM || request.is_some())
+            let observed = (crate::STANDALONE_ARM || request.is_some() || initial_launch)
                 .then(|| crate::CloudReportSource::capture(target.steam_id, login_epoch, app_id, &target.install_dir))
                 .flatten().filter(crate::CloudReportSource::still_current);
             let source_admitted = request.as_ref().is_none_or(|(source, _)| observed.as_ref() == Some(source))
@@ -19556,16 +19641,19 @@ impl Online {
                 }
                 Ok(())
             };
-            let (report, applied_limit) = if !started || !valid() {
-                (model::CloudReport { app_id, errors: vec![(String::new(), "Cloud operation not started or interrupted.".into())], ..Default::default() }, None)
+            let (report, applied_limit, initial_failure) = if !started || !valid() {
+                (model::CloudReport { app_id, errors: vec![(String::new(), "Cloud operation not started or interrupted.".into())], ..Default::default() }, None, false)
             } else if let Err(error) = check_copy() {
                 (model::CloudReport {
                     app_id, errors: vec![(String::new(), error)], ..Default::default()
-                }, None)
+                }, None, false)
             } else {
                 match &work {
-                    CloudWork::Sync(mode, local, remote, _) => sync_reviewed_with_quota(&conn, &target, *mode, local, remote, &valid, &mut review, &claim, false).await,
-                    CloudWork::Upload => sync_reviewed_with_quota(&conn, &target, Mode::Upload, &[], &[], &valid, &mut review, &claim, true).await,
+                    CloudWork::Sync(mode, local, remote, _) => sync_reviewed_with_initial_status(&conn, &target, *mode, local, remote, &valid, &mut review, &claim, false).await,
+                    CloudWork::Upload => {
+                        let (report, limit) = sync_reviewed_with_quota(&conn, &target, Mode::Upload, &[], &[], &valid, &mut review, &claim, true).await;
+                        (report, limit, false)
+                    }
                     CloudWork::Delete(names) => {
                         let deleted = delete_if(&conn, &target, names, &valid).await;
                         let (mut report, _) = if valid() {
@@ -19577,13 +19665,15 @@ impl Online {
                             report.errors.push((String::new(), format!("Couldn't delete from Steam Cloud: {e}")));
                         }
                         // Deletion is not a read-only capacity observation.
-                        (report, None)
+                        (report, None, false)
                     }
                 }
             };
-            let source = observed.filter(|source| started && source.still_current());
+            let source = observed.filter(|source| started && source.still_current()
+                && (crate::STANDALONE_ARM || request.is_some() || (initial_launch && initial_failure)));
             let _ = tx.send(CloudUpdate::Finished {
-                generation, owner, login_epoch, read, applied_limit, source, request, permit, guard,
+                generation, owner, login_epoch, read, applied_limit, initial_failure: initial_launch && initial_failure,
+                source, request, permit, guard,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 files,
                 dir: target.install_dir, report, claim, review, work, then_launch, choice,
@@ -19669,7 +19759,8 @@ impl Online {
             }
             other => other,
         };
-        let CloudUpdate::Finished { generation, owner, login_epoch, read, applied_limit, source, request, permit, guard,
+        let CloudUpdate::Finished { generation, owner, login_epoch, read, applied_limit, initial_failure,
+            source, request, permit, guard,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             files,
             dir, mut report, claim, review, work, then_launch, choice } = update else {
@@ -19770,6 +19861,13 @@ impl Online {
         let conflict = !report.conflicts.is_empty();
         let changed_review = report.review_changed;
         let family_block = launch.as_ref().and_then(|_| self.family_play_block(app_id));
+        // Retain evidence across failed re-reads and link transitions. Only
+        // a live, admitted continuation clears it, never a later timeout.
+        if conflict || changed_review { self.cloud_conflicts_seen.insert(app_id); }
+        let fallback = initial_failure && failed && !conflict && !changed_review
+            && report.uploaded == 0 && report.downloaded == 0 && continuation_current && exact_choice
+            && family_block.is_none() && self.pending_play.is_empty()
+            && !self.cloud_conflicts_seen.contains(&app_id);
         let origin = (conflict && !failed && launch.is_some() && family_block.is_none())
             .then(|| self.launch_scope(app_id, crate::LaunchPhase::Cloud));
         if let Some(key) = report.review.as_ref() {
@@ -19782,7 +19880,8 @@ impl Online {
         }
         let limit = if matches!(&work, CloudWork::Sync(Mode::Check, ..))
             && !failed && !changed_review && permit.valid() { applied_limit } else { None };
-        let scoped_report = source.map(|source| Event::CloudSourceRead {
+        let scoped_report = source.clone().filter(|_| crate::STANDALONE_ARM || request.is_some())
+            .map(|source| Event::CloudSourceRead {
             source, read, request: request.as_ref().map(|(_, request)| *request), report: report.clone(),
         });
         let conflict_notice = (initial_conflict_check && copy_current && !cancelled
@@ -19838,8 +19937,15 @@ impl Online {
         if let Some(reason) = family_block.filter(|_| turn == Some(self.cloud_turn)) {
             self.launch_failed(app_id, crate::LaunchPhase::Cloud, reason.into(), sink);
         } else if failed || !permit.valid() {
+            if fallback && permit.valid() && let (Some(source), Some(args)) = (source, launch.as_ref()) {
+                let scope = self.launch_scope(app_id, crate::LaunchPhase::Cloud);
+                if let Some(ticket) = self.auto_cloud.offer_failed_launch(scope) {
+                    self.failed_cloud_launch = Some(FailedCloudLaunch { ticket, source, args: args.clone() });
+                }
+            }
             self.cloud_launch_failed(app_id, turn, sink);
         }
+        if continue_launch { self.cloud_conflicts_seen.remove(&app_id); }
         if continue_launch { launch.map(|args| (app_id, dir, args)) } else { None }
     }
 
