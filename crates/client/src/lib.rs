@@ -1530,6 +1530,9 @@ pub enum Command {
     /// A game's reviews (Steam language name or "all"). `cursor`: the next
     /// page after the ones loaded (`AppReviews::cursor`); `None` for the first.
     LoadAppReviews { app_id: AppId, language: String, cursor: Option<String>, filter: model::ReviewFilter },
+    /// Public feed read consumed only by the review window that owns the request.
+    LoadAppReviewsScoped { app_id: AppId, language: String, cursor: Option<String>,
+        filter: model::ReviewFilter, request: std::sync::Weak<()> },
     /// Your store discovery queue (`rebuild` skips the current one and asks Steam for a fresh dozen).
     LoadDiscoveryQueue { country: String, rebuild: bool },
     /// Same queue request, scoped to one current logged-in presentation.
@@ -2095,6 +2098,7 @@ impl std::fmt::Debug for Command {
             Command::LoadAppReviews { app_id, language, cursor, filter } => {
                 f.debug_struct("LoadAppReviews").field("app_id", app_id).field("language", language).field("cursor", cursor).field("filter", filter).finish()
             }
+            Command::LoadAppReviewsScoped { app_id, language, filter, .. } => f.debug_struct("LoadAppReviewsScoped").field("app_id", app_id).field("language", language).field("filter", filter).finish_non_exhaustive(),
             Command::LoadDiscoveryQueue { country, rebuild } => f.debug_struct("LoadDiscoveryQueue").field("country", country).field("rebuild", rebuild).finish(),
             Command::LoadDiscoveryQueueScoped { country, rebuild, .. } => f.debug_struct("LoadDiscoveryQueueScoped").field("country", country).field("rebuild", rebuild).finish(),
             Command::DiscoveryPreferences { kind, change, .. } => f.debug_struct("DiscoveryPreferences").field("kind", kind).field("write", &change.is_some()).finish_non_exhaustive(),
@@ -2949,6 +2953,8 @@ pub enum Event {
     Reviews { steam_id: SteamId, page: u32, result: Result<model::UserReviews, String> },
     /// A page of a game's reviews (`more`: added after the loaded ones).
     AppReviews { app_id: AppId, filter: model::ReviewFilter, more: bool, result: Result<model::AppReviews, String> },
+    /// Does not update the shared, unscoped Store cache.
+    AppReviewsScoped { request: std::sync::Weak<()>, result: Result<model::AppReviews, String> },
     /// Your store discovery queue (app ids, next to see first).
     DiscoveryQueue(Result<Vec<AppId>, String>),
     /// A response never holds a strong handle that could revive a retired request.

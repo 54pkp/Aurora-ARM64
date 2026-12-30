@@ -12994,6 +12994,17 @@ async fn online(
                         sink(Event::AppReviews { app_id, filter, more, result });
                     });
                 }
+                Some(Command::LoadAppReviewsScoped { app_id, language, cursor, filter, request }) => {
+                    if request.strong_count() == 0 { continue; }
+                    let sink = sink.clone();
+                    tokio::spawn(async move {
+                        if request.strong_count() == 0 { return; }
+                        let result = crate::reviews::load_filtered(app_id, &language, cursor.as_deref().unwrap_or("*"), filter).await;
+                        if request.strong_count() != 0 {
+                            sink(Event::AppReviewsScoped { request, result });
+                        }
+                    });
+                }
                 Some(Command::LoadMyReview { app_id }) => st.review(app_id, None, sink),
                 Some(Command::PostReview { app_id, ticket, request, text, recommended, public, allow_comments, language }) => {
                     let draft = crate::reviews::Draft { text, recommended, public, allow_comments, language };
