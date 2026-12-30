@@ -1051,11 +1051,15 @@ mod tests {
         let duplicate="合成测试同名愿望单分类长标签".repeat(20);
         let first_visible=std::cell::Cell::new(None);
         let mut time=0.0;
+        // Headless frames own a renderer's texture lifetime across frames,
+        // including first-frame font atlas upload, CJK patches, and drop cleanup.
+        let mut textures=std::collections::HashMap::<egui::TextureId,std::sync::Arc<egui::ColorImage>>::new();
+        let mut frames=0usize;
         let mut pass=|version:u64, ids:&[u64], presses:&[(Press,bool)], events:Vec<egui::Event>| {
             time+=1.0/120.0;
             let (back,input)=input_batch(presses,false);
             let mut edit=None;
-            let out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
+            let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
                 time:Some(time),events,..Default::default()},|ui|{
                 crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
                 if !back {
@@ -1067,6 +1071,46 @@ mod tests {
                 }
             });
             assert!(!format!("{:?}",out.platform_output.events).contains(duplicate.as_str()));
+            let sets=std::mem::take(&mut out.textures_delta.set);
+            let frees=std::mem::take(&mut out.textures_delta.free);
+            let uploaded=sets.len();
+            for (id, patches) in sets {
+                for patch in patches {
+                    let egui::ImageData::Color(image)=patch.image;
+                    if let Some([x, y])=patch.pos {
+                        let target=std::sync::Arc::make_mut(textures.get_mut(&id).expect("patch before upload"));
+                        let [w, h]=image.size;
+                        assert!(w>0 && x+w<=target.size[0] && y+h<=target.size[1]);
+                        for (row, src) in image.pixels.chunks_exact(w).enumerate() {
+                            let offset=(y+row)*target.size[0]+x;
+                            target.pixels[offset..offset+w].copy_from_slice(src);
+                        }
+                    } else {
+                        textures.insert(id,image);
+                    }
+                }
+            }
+            let mut meshes=0usize;
+            for primitive in ctx.tessellate(out.shapes,out.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh)=primitive.primitive {
+                    assert!(textures.contains_key(&mesh.texture_id),"mesh used an unbound texture");
+                    meshes+=1;
+                }
+            }
+            if !back {
+                assert!(meshes>0,"visible checklist frame must paint resident meshes");
+            }
+            for id in frees {
+                assert!(textures.remove(&id).is_some(),"free before upload");
+            }
+            frames+=1;
+            if frames==1 {
+                assert!(uploaded>0 && textures.contains_key(&egui::TextureId::default()));
+            } else {
+                assert!(textures.contains_key(&egui::TextureId::default()));
+            }
+            assert!(out.textures_delta.is_empty());
+            drop(out);
             (edit,surface.focus.current)
         };
         let confirm=[(Press::A,false)];
@@ -1100,6 +1144,9 @@ mod tests {
             pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
         assert_eq!(pass(5,&[9],&[],edge(true)),(None,None));
         assert_eq!(pass(5,&[9],&[],edge(false)),(Some(WishlistCategoryEdit::Flip(9)),id(9)));
+        // A following idle frame keeps focus on the chosen item without re-emitting an edit.
+        assert_eq!(pass(5,&[9],&[],vec![]),(None,id(9)));
+        assert!(frames>=17);
     }
 
     #[test]
