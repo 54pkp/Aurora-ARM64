@@ -4092,28 +4092,96 @@ fn probe_charge_snapshot(with_status: bool) -> ChargeSettingsProbe {
     }
 }
 
+/// Bounded read-only settle parameters after an accepted `SetMaxChargeLevel`.
+/// Never replays the write; only re-reads the same pinned battery generation.
+#[cfg(target_os = "linux")]
+const CHARGE_READBACK_SETTLE_RETRIES: usize = 2;
+#[cfg(target_os = "linux")]
+const CHARGE_READBACK_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Request must match current hardware before dispatch. Method return alone is
 /// never success: a fresh readback on the same provider and device is required.
+/// If the write was accepted (`accepted == true`) but kernel readback has not
+/// settled yet on the same pinned generation, performs at most `extra_readbacks`
+/// read-only re-probes without ever replaying `write`.
 #[cfg(any(test,target_os="linux"))]
-fn run_charge_transaction(request:&ChargeRequest,mut probe:impl FnMut()->ChargeProbe,mut current:impl FnMut()->bool,write:impl FnOnce(&ChargeGeneration,i32)->bool)->ChargeResult {
-    if request.ticket==0||!current(){return ChargeResult::Stale;}
-    if probe()!=ChargeProbe::Writable(request.before.clone())||!current(){return ChargeResult::Stale;}
-    let level=request.policy.effective_dbus_level();
-    let expected=request.policy.expected_readback_pct();
-    let already=request.before.threshold_pct==expected;
-    let accepted=if already{true}else{write(&request.before.generation,level)};
-    let observed=match probe(){ChargeProbe::Writable(c)if c.generation==request.before.generation=>Some(c.threshold_pct),_=>None};
-    if !current(){return ChargeResult::Stale;}
-    if accepted&&observed==Some(expected){if already{ChargeResult::AlreadyObserved(expected)}else{ChargeResult::Applied(expected)}}
-    else{ChargeResult::Unconfirmed(observed)}
+fn run_charge_transaction_with_readback_settle(
+    request: &ChargeRequest,
+    mut probe: impl FnMut() -> ChargeProbe,
+    mut current: impl FnMut() -> bool,
+    write: impl FnOnce(&ChargeGeneration, i32) -> bool,
+    extra_readbacks: usize,
+    mut wait: impl FnMut(),
+) -> ChargeResult {
+    if request.ticket == 0 || !current() {
+        return ChargeResult::Stale;
+    }
+    if probe() != ChargeProbe::Writable(request.before.clone()) || !current() {
+        return ChargeResult::Stale;
+    }
+    let level = request.policy.effective_dbus_level();
+    let expected = request.policy.expected_readback_pct();
+    let already = request.before.threshold_pct == expected;
+    let accepted = if already { true } else { write(&request.before.generation, level) };
+    let mut read_same_gen = || match probe() {
+        ChargeProbe::Writable(c) if c.generation == request.before.generation => Some(c.threshold_pct),
+        _ => None,
+    };
+    let mut observed = read_same_gen();
+    if !current() {
+        return ChargeResult::Stale;
+    }
+    if accepted && !already && observed.is_some() && observed != Some(expected) {
+        for _ in 0..extra_readbacks {
+            wait();
+            if !current() {
+                return ChargeResult::Stale;
+            }
+            observed = read_same_gen();
+            if !current() {
+                return ChargeResult::Stale;
+            }
+            if observed.is_none() || observed == Some(expected) {
+                break;
+            }
+        }
+    }
+    if accepted && observed == Some(expected) {
+        if already {
+            ChargeResult::AlreadyObserved(expected)
+        } else {
+            ChargeResult::Applied(expected)
+        }
+    } else {
+        ChargeResult::Unconfirmed(observed)
+    }
+}
+
+/// Request must match current hardware before dispatch. Method return alone is
+/// never success: a fresh readback on the same provider and device is required.
+#[cfg(test)]
+fn run_charge_transaction(request:&ChargeRequest,probe:impl FnMut()->ChargeProbe,current:impl FnMut()->bool,write:impl FnOnce(&ChargeGeneration,i32)->bool)->ChargeResult {
+    run_charge_transaction_with_readback_settle(request, probe, current, write, 0, || {})
 }
 #[cfg(target_os="linux")]
 static CHARGE_DEVICE_SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
 #[cfg(target_os="linux")]
 pub(crate) fn apply_charge_request_blocking(request:&ChargeRequest,current:impl FnMut()->bool)->ChargeResult {
     let _guard=CHARGE_DEVICE_SERIAL.lock().unwrap_or_else(|p|p.into_inner());
-    run_charge_transaction(request,probe_charge_capability,current,|generation,level|
-        charge_guarded_command(generation,Some(level)).to_std_command().ok().and_then(|mut cmd|cmd.status().ok()).is_some_and(|s|s.success()))
+    run_charge_transaction_with_readback_settle(
+        request,
+        probe_charge_capability,
+        current,
+        |generation, level| {
+            charge_guarded_command(generation, Some(level))
+                .to_std_command()
+                .ok()
+                .and_then(|mut cmd| cmd.status().ok())
+                .is_some_and(|s| s.success())
+        },
+        CHARGE_READBACK_SETTLE_RETRIES,
+        || std::thread::sleep(CHARGE_READBACK_SETTLE_DELAY),
+    )
 }
 
 /// Build a validated `SetMaxChargeLevel` command for the handheld battery charge-limit UI.
@@ -5734,5 +5802,109 @@ mod w16_charge_transaction_tests{
         let cmd=charge_guarded_command(&r.before.generation,Some(0));assert!(cmd.to_std_command().is_ok());
         let forged:ArgvCommand=serde_json::from_str(&serde_json::to_string(&cmd).unwrap()).unwrap();assert!(forged.to_std_command().is_err());
         let mut wrong=cmd;wrong.args[3]=":1.99".into();assert!(wrong.to_std_command().is_err());
+    }
+
+    #[test]
+    fn w52_m27u_charge_readback_settle_handles_delay_rejection_clamp_and_stale() {
+        // 1. Accepted write with delayed kernel readback converges on 2nd settle read without replaying write.
+        let mut samples = [
+            ChargeProbe::Writable(cap(1, 70)),
+            ChargeProbe::Writable(cap(1, 70)),
+            ChargeProbe::Writable(cap(1, 70)),
+            ChargeProbe::Writable(cap(1, 80)),
+        ].into_iter();
+        let writes = Cell::new(0);
+        let waits = Cell::new(0);
+        assert_eq!(
+            run_charge_transaction_with_readback_settle(
+                &request(),
+                || samples.next().unwrap(),
+                || true,
+                |_, _| { writes.set(writes.get() + 1); true },
+                2,
+                || waits.set(waits.get() + 1),
+            ),
+            ChargeResult::Applied(80)
+        );
+        assert_eq!((writes.get(), waits.get()), (1, 2));
+
+        // 2. Vendor rejection (accepted == false) never sleeps or retries readback.
+        let mut samples = [
+            ChargeProbe::Writable(cap(1, 70)),
+            ChargeProbe::Writable(cap(1, 70)),
+        ].into_iter();
+        let waits = Cell::new(0);
+        assert_eq!(
+            run_charge_transaction_with_readback_settle(
+                &request(),
+                || samples.next().unwrap(),
+                || true,
+                |_, _| false,
+                2,
+                || waits.set(waits.get() + 1),
+            ),
+            ChargeResult::Unconfirmed(Some(70))
+        );
+        assert_eq!(waits.get(), 0);
+
+        // 3. Vendor clamping (80 requested, firmware holds 75) exhausts bounded settle and reports observed 75%.
+        let mut samples = [
+            ChargeProbe::Writable(cap(1, 70)),
+            ChargeProbe::Writable(cap(1, 75)),
+            ChargeProbe::Writable(cap(1, 75)),
+            ChargeProbe::Writable(cap(1, 75)),
+        ].into_iter();
+        let writes = Cell::new(0);
+        let waits = Cell::new(0);
+        assert_eq!(
+            run_charge_transaction_with_readback_settle(
+                &request(),
+                || samples.next().unwrap(),
+                || true,
+                |_, _| { writes.set(writes.get() + 1); true },
+                2,
+                || waits.set(waits.get() + 1),
+            ),
+            ChargeResult::Unconfirmed(Some(75))
+        );
+        assert_eq!((writes.get(), waits.get()), (1, 2));
+
+        // 4. Suspend/unplug invalidation during settle stops immediately as Stale.
+        let mut samples = [
+            ChargeProbe::Writable(cap(1, 70)),
+            ChargeProbe::Writable(cap(1, 70)),
+        ].into_iter();
+        let live = Cell::new(true);
+        assert_eq!(
+            run_charge_transaction_with_readback_settle(
+                &request(),
+                || samples.next().unwrap(),
+                || live.get(),
+                |_, _| true,
+                2,
+                || live.set(false),
+            ),
+            ChargeResult::Stale
+        );
+
+        // 5. Device/daemon generation replacement during settle stops immediately as Unconfirmed(None).
+        let mut samples = [
+            ChargeProbe::Writable(cap(1, 70)),
+            ChargeProbe::Writable(cap(1, 70)),
+            ChargeProbe::Writable(cap(2, 80)),
+        ].into_iter();
+        let waits = Cell::new(0);
+        assert_eq!(
+            run_charge_transaction_with_readback_settle(
+                &request(),
+                || samples.next().unwrap(),
+                || true,
+                |_, _| true,
+                2,
+                || waits.set(waits.get() + 1),
+            ),
+            ChargeResult::Unconfirmed(None)
+        );
+        assert_eq!(waits.get(), 1);
     }
 }
