@@ -85,6 +85,38 @@ fn m25l_notice_jitter_skips_missed_refreshes_and_never_skips_phase_end() {
     }
 }
 
+/// Ready/Redraw already wakes layer logic when a real slot returns. While
+/// blocked, no intermediate pose can be presented: use the same expiry-only
+/// deadline as a static notice, without changing the motion used to paint it.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn native_notice_slot_wait(
+    age_ms: u32, life_ms: u32, steam: bool, reduced: bool, drawable: bool,
+) -> Option<Duration> {
+    native_notice_phase_wait(age_ms, life_ms, steam, reduced || !drawable)
+}
+
+#[cfg(test)]
+#[test]
+fn m27v_notice_waits_for_ready_or_expiry_without_replaying_missed_poses() {
+    let life = 5_000;
+    for steam in [false, true] {
+        let wait = |age, drawable| native_notice_slot_wait(age, life, steam, false, drawable);
+        // A blocked surface has exactly one absolute deadline in every phase.
+        for age in 0..life {
+            assert_eq!(wait(age, false), Some(Duration::from_millis(u64::from(life - age))));
+        }
+        // A real Ready during fade-out samples the current pose, not the first
+        // missed tick. The final millisecond still belongs to the animation.
+        let resumed = wait(4_825, true).unwrap();
+        assert!(resumed > Duration::ZERO && resumed < NATIVE_120HZ_INTERVAL * 2);
+        assert_eq!(wait(4_999, true), Some(Duration::from_millis(1)));
+        for drawable in [false, true] {
+            assert_eq!(wait(life, drawable), None);
+            assert_eq!(wait(life + 500, drawable), None);
+        }
+    }
+}
+
 /// Absolute-time, visible one-shot motion. A sparse competing timer must
 /// not postpone the terminal sample; hidden/static motion supplies no wake.
 pub(super) fn visible_motion_sample(elapsed: f64, duration: f64, cadence: Duration,
