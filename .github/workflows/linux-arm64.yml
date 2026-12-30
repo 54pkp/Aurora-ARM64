@@ -166,7 +166,13 @@ jobs:
           cp "$patches/odin-present.h" "$sway/include/sway/"
           strict_patch "$sway" "$patches/sway-1.12-presentation.patch" --forward --dry-run
           strict_patch "$sway" "$patches/sway-1.12-presentation.patch" --forward
-          cc -std=c11 -Wall -Wextra -Werror -I"$patches" \
+          # Build the shared history fixture against the exact standalone live-output header.
+          # Keep the live-output backend out of this native-color compositor build.
+          mkdir -p "$scratch/history-fixture/include/sway"
+          awk '/^diff --git / { keep = ($3 == "a/include/sway/odin-live-output.h") } keep' \
+            "$patches/sway-1.12-live-output.patch" > "$scratch/live-header.patch"
+          strict_patch "$scratch/history-fixture" "$scratch/live-header.patch" --forward
+          cc -std=c11 -Wall -Wextra -Werror -I"$patches" -I"$scratch/history-fixture/include/sway" \
             "$repo/tools/test-odin3-present-history.c" -o presentation-history-test
           ./presentation-history-test
           stack_patch="$patches/sway-1.12-titleless-stack.patch"
