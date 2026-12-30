@@ -3270,6 +3270,15 @@ impl TrimGesture {
             old_frame.checked_add(1) == Some(frame) && old == view)
     }
 
+    // Only an actual relative controller step can reseal its own presentation.
+    // The buttons and value lines are painted on that same frame, with the
+    // updated value. No stale pointer claim or unrelated action gets carried.
+    fn reseal_step(&mut self, frame: u64, previous: Id, presented: Id) {
+        if self.held.is_none() && self.shown == Some((frame, previous)) {
+            self.shown = Some((frame, presented));
+        }
+    }
+
     fn observe(&mut self, frame: u64, view: Option<Id>, pressed: bool,
         down_on: bool, released_on: bool) -> bool
     {
@@ -3281,6 +3290,19 @@ impl TrimGesture {
         if down_on { self.held = Some(view); }
         down_on || released_on
     }
+}
+
+#[derive(Clone)]
+struct TrimStepPresentation {
+    control: Id,
+    geometry: Id,
+    label: String,
+    before: Id,
+}
+
+fn trim_relative_step(id: Id) -> bool {
+    [trim_control_id("point-dec"), trim_control_id("point-inc"), trim_start_dec_id(),
+        trim_start_inc_id(), trim_end_dec_id(), trim_end_inc_id()].contains(&id)
 }
 
 /// An explicit motion preview may wait for the cancelled endpoint decoder to
@@ -3394,6 +3416,22 @@ impl TrimModalState {
         if !self.can_export(){return None;}
         Some(TrimReviewKey{source:self.source_path.clone(),stamp:self.source_stamp?,
             range:self.range,total:self.total_duration_ms,header_ms:self.header_duration_ms})
+    }
+
+    fn action_view(&self, visit: (u64,u64,u64), geometry: Id, text: &str, cancel: bool) -> Id {
+        if cancel { Id::new((visit, geometry, "trim-cancel")) }
+        else { Id::new((visit, geometry, text, self.range.start_ms, self.range.end_ms,
+            self.total_duration_ms, self.cursor_ms, self.selected_recheck)) }
+    }
+
+    fn reseal_relative_step(&mut self, frame: u64, visit: (u64,u64,u64),
+        applied: Id, presentation: Option<&TrimStepPresentation>)
+    {
+        let Some(p) = presentation.filter(|p| p.control == applied && trim_relative_step(applied)) else { return; };
+        let now = self.action_view(visit, p.geometry, &p.label, false);
+        if let Some(gesture) = self.control_gestures.get_mut(&applied) {
+            gesture.reseal_step(frame, p.before, now);
+        }
     }
 
     fn step_start(&mut self, delta_ms: i64) -> bool {
@@ -8468,6 +8506,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let visit_identity = (f.app.state.steam_id, f.app.state.launch_epoch, bp.page_focus_epoch);
             let draft_instance = bp.media.trim.as_ref().unwrap().input_instance;
             let logical_nav = std::cell::RefCell::new(Vec::new());
+            // The relative controller action witness is distinct from a
+            // pointer hold or absolute endpoint/export command.
+            let relative_step = std::cell::RefCell::new(None::<TrimStepPresentation>);
             // Offscreen enabled body controls retain only logical navigation:
             // no pointer rectangle, no gesture credit and no command. Full
             // visibility remains mandatory on the next grounded presentation.
@@ -8512,9 +8553,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 let geometry = media_d01_identity(draft_instance,id,r,limit);
                 // Cancel never requires a media proof; it still needs the
                 // same visible draft instance and hit geometry for a pointer.
-                let semantic = if cancel { Id::new((visit_identity, geometry, "trim-cancel")) }
-                    else { Id::new((visit_identity, geometry, txt, trim.range.start_ms,
-                        trim.range.end_ms, trim.total_duration_ms, trim.cursor_ms, trim.selected_recheck)) };
+                let semantic = trim.action_view(visit_identity, geometry, txt, cancel);
                 let eligible = pointer_live && (cancel || source_current) && !bp.focus.moved && h.response.is_some();
                 let view=eligible.then_some(semantic);
                 let clicked=h.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
@@ -8528,6 +8567,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 let atomic=(cancel || continuous) && eligible && focused_press && h.activated
                     && !pressed && !pointer_down && !released
                     && !h.response.as_ref().is_some_and(|r|r.clicked());
+                if atomic && !pointer_ok && trim_relative_step(id) {
+                    *relative_step.borrow_mut() = Some(TrimStepPresentation {
+                        control: id, geometry, label: txt.to_owned(), before: semantic,
+                    });
+                }
                 pointer_ok || atomic
             };
 
@@ -8563,9 +8607,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 source_current && !drag.blocking && rail_usable && cursor < total, false, controls_clip) && rail_visible;
             let committed = if drag.blocking {
                 drag.committed_x.and_then(|x| trim_track_ms(rail, x, total))
-            } else if point_prev { Some(cursor.saturating_sub(1)) }
-            else if point_next { Some(cursor.saturating_add(1).min(total)) }
-            else { None };
+            } else {
+                match (point_prev, point_next) {
+                    (true, false) => Some(cursor.saturating_sub(1)),
+                    (false, true) => Some(cursor.saturating_add(1).min(total)),
+                    _ => None,
+                }
+            };
             // Drag previews do not overwrite the stored cursor. Reflow,
             // cancellation and source replacement leave both endpoints intact.
             let point = drag.preview_x.and_then(|x| trim_track_ms(rail, x, total))
@@ -8574,7 +8622,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             if let Some(committed) = committed {
                 // Even A -> B -> A or a repeated release at A is a new
                 // generation. Never retain a texture from an older request.
-                bp.media.trim.as_mut().unwrap().place_cursor(committed);
+                let trim = bp.media.trim.as_mut().unwrap();
+                if trim.place_cursor(committed) && !drag.blocking {
+                    let applied = trim_control_id(if point_prev { "point-dec" } else { "point-inc" });
+                    trim.reseal_relative_step(frame, visit_identity, applied, relative_step.borrow().as_ref());
+                }
                 bp.media.trim_scrub = None;
                 ui.ctx().request_repaint();
             }
@@ -8622,6 +8674,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let mutating = moving || adjusted;
             if adjusted && let Some(trim) = bp.media.trim.as_mut() {
                 if trim.apply_endpoint_edit(set_start, set_end, start_delta, end_delta) {
+                    // Explicit Set-start/end remains an exact one-shot action.
+                    // Only the relative control whose changed value is being
+                    // rendered may accept the next fresh controller edge.
+                    let applied = match (set_start, set_end, start_delta, end_delta) {
+                        (false, false, d, 0) if d < 0 => Some(trim_start_dec_id()),
+                        (false, false, d, 0) if d > 0 => Some(trim_start_inc_id()),
+                        (false, false, 0, d) if d < 0 => Some(trim_end_dec_id()),
+                        (false, false, 0, d) if d > 0 => Some(trim_end_inc_id()),
+                        _ => None,
+                    };
+                    if let Some(applied) = applied {
+                        trim.reseal_relative_step(frame, visit_identity, applied, relative_step.borrow().as_ref());
+                    }
                     bp.media.trim_review = None;
                 }
                 ui.ctx().request_repaint();
@@ -16516,6 +16581,100 @@ mod tests {
             assert!(!draft.previously_presented(13));
             assert!(draft.previously_presented(14));
         }
+    }
+
+    #[test]
+    fn m28g_consecutive_relative_trim_steps_reseal_only_the_applied_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("aurora_clip_42_100.mp4");
+        let bytes = synthetic_movie_ms(431);
+        std::fs::write(&source, &bytes).unwrap();
+        let meta = std::fs::symlink_metadata(&source).unwrap();
+        let visible = entry_stamp(source.file_name().unwrap(), &meta).unwrap();
+        let mut draft = TrimModalState::open_bound(source, "fixture".into(), bytes.len() as u64,
+            431, clip_trim_action_id(), visible).unwrap();
+        let visit = (7, 11, 3);
+        let plus = trim_control_id("point-inc");
+        let start = trim_start_inc_id();
+        let rail = Rect::from_min_size(pos2(12.0, 12.0), vec2(48.0, 48.0));
+        let geometry = media_d01_identity(draft.input_instance, plus, rail, rail);
+        let initial = draft.action_view(visit, geometry, "+1ms", false);
+        assert!(!draft.control_gestures.entry(plus).or_default().observe(1, Some(initial), false, false, false));
+        for frame in 2..=6 {
+            let before = draft.action_view(visit, geometry, "+1ms", false);
+            let proof = TrimStepPresentation { control: plus, geometry, label: "+1ms".into(), before };
+            let gesture = draft.control_gestures.get_mut(&plus).unwrap();
+            assert!(gesture.continues(frame, Some(before)));
+            gesture.observe(frame, Some(before), false, false, false);
+            assert!(draft.place_cursor(draft.cursor_ms + 1));
+            draft.reseal_relative_step(frame, visit, plus, Some(&proof));
+            let after = draft.action_view(visit, geometry, "+1ms", false);
+            assert!(draft.control_gestures[&plus].continues(frame+1, Some(after)));
+        }
+        assert_eq!(draft.cursor_ms, 5);
+        assert_eq!(draft.range, checked_trim_range_ms(0,431,431).unwrap());
+        let geo = media_d01_identity(draft.input_instance, start, rail, rail);
+        let before = draft.action_view(visit, geo, "+100ms", false);
+        let proof = TrimStepPresentation { control: start, geometry: geo, label: "+100ms".into(), before };
+        draft.control_gestures.entry(start).or_default().observe(7, Some(before), false, false, false);
+        for frame in 8..=12 {
+            let before = draft.action_view(visit, geo, "+100ms", false);
+            let proof = TrimStepPresentation { before, ..proof.clone() };
+            let gesture = draft.control_gestures.get_mut(&start).unwrap();
+            assert!(gesture.continues(frame, Some(before)));
+            gesture.observe(frame, Some(before), false, false, false);
+            if draft.apply_endpoint_edit(false,false,trim_coarse_step_ms(431),0) {
+                draft.reseal_relative_step(frame, visit, start, Some(&proof));
+            }
+        }
+        assert_eq!(draft.range, checked_trim_range_ms(430,431,431).unwrap());
+        assert_eq!(draft.range.duration_ms(), 1);
+        let geometry_changed=media_d01_identity(draft.input_instance,start,rail.translate(vec2(1.0,0.0)),rail);
+        let view = draft.action_view(visit, geometry_changed, "+100ms", false);
+        assert!(!draft.control_gestures[&start].continues(13, Some(view)));
+        assert!(!draft.control_gestures[&start].continues(13,Some(draft.action_view((7,12,3),geo,"+100ms",false))));
+        // B/reopen only cancels input; the original exact range and cursor survive.
+        draft.prepare_motion_preview();
+        assert!(draft.control_gestures.is_empty());
+        assert_eq!(draft.cursor_ms,5);
+        assert_eq!(draft.range.duration_ms(),1);
+        assert!(!draft.previously_presented(13));
+        // Virtual completion consumes the production selection key, never a
+        // stale whole-clip duration or the shorter playable preview window.
+        let key = draft.review_key().unwrap();
+        assert!(trim_publication_matches(&key,key.stamp,key.stamp,1));
+        assert!(!trim_publication_matches(&key,key.stamp,key.stamp,431));
+        assert!(!trim_publication_matches(&key,key.stamp,key.stamp,0));
+        assert!(draft.request_motion_preview(key.clone(),visit));
+        assert_eq!(draft.take_motion_preview(visit,true,false),Some(key.clone()));
+        assert_eq!(draft.review_key(),Some(key));
+    }
+
+    #[test]
+    fn m28g_relative_trim_witness_never_reseals_pointer_or_absolute_export() {
+        let mut draft = TrimModalState::open("synthetic/replay.mp4".into(), "fixture".into(),
+            0, 9, clip_trim_action_id()).unwrap();
+        let visit=(7,11,3);
+        let plus=trim_control_id("point-inc");
+        let geometry=Id::new("visible geometry");
+        let before=draft.action_view(visit,geometry,"+1ms",false);
+        let proof=TrimStepPresentation{control:plus,geometry,label:"+1ms".into(),before};
+        let gesture=draft.control_gestures.entry(plus).or_default();
+        gesture.observe(1,Some(before),false,false,false);
+        assert!(gesture.observe(2,Some(before),true,true,false));
+        assert!(draft.place_cursor(1));
+        draft.reseal_relative_step(2,visit,plus,Some(&proof));
+        let after=draft.action_view(visit,geometry,"+1ms",false);
+        assert!(!draft.control_gestures[&plus].continues(3,Some(after)));
+        assert!(!draft.control_gestures.get_mut(&plus).unwrap().observe(3,Some(after),false,false,true));
+        let export=trim_export_id();
+        let old=draft.action_view(visit,geometry,"Export",false);
+        draft.control_gestures.entry(export).or_default().observe(3,Some(old),false,false,false);
+        assert!(draft.apply_endpoint_edit(false,true,0,0));
+        let forged=TrimStepPresentation{control:export,geometry,label:"Export".into(),before:old};
+        draft.reseal_relative_step(3,visit,export,Some(&forged));
+        assert!(!draft.control_gestures[&export].continues(4,Some(draft.action_view(visit,geometry,"Export",false))));
+        assert_eq!(draft.range,checked_trim_range_ms(0,1,9).unwrap());
     }
 
     #[test]
