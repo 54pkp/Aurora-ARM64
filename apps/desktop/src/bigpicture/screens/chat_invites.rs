@@ -1962,6 +1962,22 @@ fn qam_group_invite_at(state: &client::State, login: GroupInviteLogin, target: C
     qam_invite_at(state, login, target, now, guard)
 }
 
+fn collect_current_qam_invites(state: &client::State, login: GroupInviteLogin, now: u64,
+    guard: &InviteGuard, availability: &mut GroupGameInviteAvailability,
+) -> Vec<QamIncomingInvite> {
+    let mut cards: Vec<_> = state.chats.iter().map(|(id, _)| ChatTarget::Friend(*id))
+        .filter_map(|target| qam_invite_at(state, login, target, now, guard)).collect();
+    cards.extend(state.group_messages.iter().filter_map(|(&(group, room), _)| {
+        let target = ChatTarget::Group(group, room);
+        qam_group_invite_at(state, login, target, now, guard, availability)
+    }));
+    // Both direct and group candidates still need this login's verified
+    // relationship; the group room/row retirement is an additional gate.
+    cards.retain(|card|
+        client::chat_delivery::current_peer_relationship(state, login.owner, card.from).is_ok());
+    cards
+}
+
 pub(in crate::bigpicture) fn qam_incoming(
     app: &crate::app::SteamApp, ctx: &egui::Context, in_game: bool,
 ) -> Vec<QamIncomingInvite> {
@@ -1969,18 +1985,8 @@ pub(in crate::bigpicture) fn qam_incoming(
     let state = &app.state;
     let now = super::now_unix();
     let guard = ctx.data(|d| d.get_temp::<InviteGuard>(guard_key(in_game))).unwrap_or_default();
-    let mut cards: Vec<_> = state.chats.iter().map(|(id, _)| ChatTarget::Friend(*id))
-        .filter_map(|target| qam_invite_at(state, login, target, now, &guard)).collect();
-    with_group_game_invites(ctx, |availability| {
-        cards.extend(state.group_messages.iter().filter_map(|(&(group, room), _)| {
-            let target = ChatTarget::Group(group, room);
-            qam_group_invite_at(state, login, target, now, &guard, availability)
-        }));
-    });
-    // Both direct and group candidates still need this login's verified
-    // relationship; the group room/row retirement is an additional gate.
-    cards.retain(|card|
-        client::chat_delivery::current_peer_relationship(state, login.owner, card.from).is_ok());
+    let mut cards = with_group_game_invites(ctx, |availability|
+        collect_current_qam_invites(state, login, now, &guard, availability));
     cards.sort_by_key(|c| (std::cmp::Reverse(c.time), c.identity.value()));
     if let Some(delay) = cards.iter().filter_map(|c| invite_expiry_delay(c.time, now)).min() {
         ctx.request_repaint_after(delay);
@@ -2875,6 +2881,30 @@ mod tests {
         state.chats.get_or_default(2)[0].text = "steam://run/42//fake".into();
         assert!(qam_invite_at(&state, login, ChatTarget::Friend(2), 9, &guard).is_none());
         assert_eq!(qam_invite_notice(&state, &n, &[]), QamInviteNotice::Uncertain);
+    }
+
+    #[test]
+    fn w52_m27f_group_invite_room_continuity_never_replaces_current_relationship() {
+        let (mut state, login, _) = group_ticket_fixture();
+        let target = ChatTarget::Group(3, 4);
+        let room = state.group_messages.get_or_default((3, 4));
+        room.truncate(1);
+        room[0].group_invite = None;
+        room[0].invite = Some(GameInvite { app_id: 42, connect: "+connect_lobby 5".into() });
+        let now = room[0].time;
+        let id = invite_id(&state, target).unwrap();
+        let mut availability = GroupGameInviteAvailability::default();
+        let guard = InviteGuard::default();
+        assert!(qam_group_invite_at(&state, login, target, now, &guard, &mut availability).is_some());
+        assert!(collect_current_qam_invites(&state, login, now, &guard, &mut availability).is_empty(),
+            "a valid current room row does not certify the sender relationship");
+        state.apply(&client::Event::Friends(vec![(2, Relationship::Friend)]));
+        assert!(!state.friend_request_roster_ready(), "raw friend rows are not an actor receipt");
+        assert!(collect_current_qam_invites(&state, login, now, &guard, &mut availability).is_empty());
+        availability.respond(login, target, id);
+        assert!(qam_group_invite_at(&state, login, target, now, &guard, &mut availability).is_none(),
+            "relationship gating cannot resurrect a locally retired row");
+        assert!(collect_current_qam_invites(&state, login, now, &guard, &mut availability).is_empty());
     }
 
     #[test]
