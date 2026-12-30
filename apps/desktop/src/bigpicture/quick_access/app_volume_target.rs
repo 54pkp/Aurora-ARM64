@@ -4444,13 +4444,28 @@ mod tests {
         selected.multi_observation=proof.read(&cohort,refreshed);
         assert!(selected.cached_launch_verified(refreshed));
         assert!(!selected.cached_launch_verified(refreshed+STEAM_LAUNCH_DISPLAY_FRESH));
+        // This cohort test requests an explicit absolute 26% on selected
+        // stream 42, rather than replaying a relative nudge against the
+        // current gain. Use its actual initial 21%, unmuted readback so the
+        // production mute fence applies and changed membership alone is
+        // still the reason for withdrawing the later expanded-cohort edit.
+        assert_eq!(tracks[1].observed_pulse_volume(), Some(21));
+        assert_eq!(tracks[1].observed_pulse_mute(), Some(false));
         let intent=Intent{binding:selected.clone(),visit:Arc::new(AtomicBool::new(true)),
-            owner_lease:None,visible_lease:None,change:TrackChange::Volume(26)};
+            owner_lease:None, gain_basis:Some(GainBasis { painted:21, mute:Some(false), relative:false }),
+            visible_lease:None,change:TrackChange::Volume(26)};
         assert_eq!(intent.authorize(latest),Some(("42",TrackChange::Volume(26))));
         let reordered=w33_observed(&format!("{other}{second}{first}"));
         let reordered=w37_live_game(&reordered);
         assert_eq!(intent.authorize(reordered),Some(("42",TrackChange::Volume(26))));
         assert_eq!(steam_multi_candidates(42,reordered).unwrap().1.as_ref(),cohort.as_ref());
+        let changed_gain=w33_observed(&format!("{first}{}{other}",w37_secure_game_track(42,75,20,73)));
+        assert_eq!(intent.authorize(w37_live_game(&changed_gain)),Some(("42",TrackChange::Volume(26))),
+            "an absolute proposal survives a gain-only change in the exact cohort");
+        let muted=second.replace("Mute: no","Mute: yes");
+        let changed_mute=w33_observed(&format!("{first}{muted}{other}"));
+        assert!(intent.authorize(w37_live_game(&changed_mute)).is_none(),
+            "a new mute observation retires the absolute proposal");
         let mut current=raw.clone();
         let mut writes=0;
         let mut probes=BTreeMap::new();
