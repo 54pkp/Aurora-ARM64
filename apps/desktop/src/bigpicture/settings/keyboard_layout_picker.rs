@@ -436,74 +436,75 @@ mod tests {
     fn w52_nordic_checklist_small_150_percent_reaches_first_last_and_restores_root() {
         use OskInputLanguage::*;
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,360.0));
-        let scale=1.5;
-        let ctx=egui::Context::default();
-        let mut bp=BigPicture::default();
-        bp.open_settings_at(KEYBOARD,0.0);
-        bp.settings.osk_prefs_loaded=true;
-        let before=OskPreferences::default();
-        bp.settings.osk_prefs=before.clone();
-        let scope=Scope {visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),owner:42,epoch:1};
-        let mut draft=LayoutDraft::new(scope,before.clone(),ctx.cumulative_frame_nr());
-        draft.root_scroll=(27.0,53.0);
-        let root=opener().with(("keyboard-checklist",draft.opened));
-        let mut time=0.0;
-        let mut pass=|draft:&mut LayoutDraft,scale:f32,presses:&[(Press,bool)],events:Vec<egui::Event>| {
-            time+=1.0/120.0;
-            let mut closed=false;
-            let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(time),events,..Default::default()},|ui|{
-                let input=capture(draft,&ctx,presses);
-                closed=draw_draft(draft,ui,screen,scale,&input);
-            });
-            out.textures_delta.clear();
-            closed
-        };
-        assert!(!pass(&mut draft,scale,&[],vec![]));
-        assert!(!pass(&mut draft,scale,&[],vec![]));
-        let first=Item::Check(ZhCnPinyin);
-        assert_eq!(draft.focus.current,Some(first.id(root)));
-        assert!(draft.visible_rows.iter().any(|(item,rect)|*item==first && screen.contains_rect(*rect)));
-        assert!(!pass(&mut draft,scale,&[(Press::A,false)],vec![]));
-        assert_eq!(draft.values.next.enabled_languages,[EnUsQwerty]);
-        assert!(!pass(&mut draft,scale,&[],vec![]));
-        assert!(!pass(&mut draft,scale,&[],vec![]));
-
-        // Each actual Focus direction follows the registry even when the
-        // next row starts below the clipped 150%-scale scroll viewport.
-        for lang in OskInputLanguage::ALL.into_iter().skip(1) {
-            assert!(!pass(&mut draft,scale,&[(Press::Move(Dir::Down),false)],vec![]));
+        for scale in [1.0,1.25,1.42,1.5] {
+            let ctx=egui::Context::default();
+            let mut bp=BigPicture::default();
+            bp.open_settings_at(KEYBOARD,0.0);
+            bp.settings.osk_prefs_loaded=true;
+            let before=OskPreferences::default();
+            bp.settings.osk_prefs=before.clone();
+            let scope=Scope {visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),owner:42,epoch:1};
+            let mut draft=LayoutDraft::new(scope,before.clone(),ctx.cumulative_frame_nr());
+            draft.root_scroll=(27.0,53.0);
+            let root=opener().with(("keyboard-checklist",draft.opened));
+            let mut time=0.0;
+            let mut pass=|draft:&mut LayoutDraft,scale:f32,presses:&[(Press,bool)],events:Vec<egui::Event>| {
+                time+=1.0/120.0;
+                let mut closed=false;
+                let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(time),events,..Default::default()},|ui|{
+                    let input=capture(draft,&ctx,presses);
+                    closed=draw_draft(draft,ui,screen,scale,&input);
+                });
+                out.textures_delta.clear();
+                closed
+            };
             assert!(!pass(&mut draft,scale,&[],vec![]));
-            assert_eq!(draft.focus.current,Some(Item::Check(lang).id(root)));
-            assert!(draft.visible_rows.iter().any(|(item,rect)|*item==Item::Check(lang) && screen.contains_rect(*rect)));
+            assert!(!pass(&mut draft,scale,&[],vec![]));
+            let first=Item::Check(ZhCnPinyin);
+            assert_eq!(draft.focus.current,Some(first.id(root)));
+            assert!(draft.visible_rows.iter().any(|(item,rect)|*item==first && screen.contains_rect(*rect)));
+            assert!(!pass(&mut draft,scale,&[(Press::A,false)],vec![]));
+            assert_eq!(draft.values.next.enabled_languages,[EnUsQwerty]);
+            assert!(!pass(&mut draft,scale,&[],vec![]));
+            assert!(!pass(&mut draft,scale,&[],vec![]));
+
+            // Each actual Focus direction follows the registry even when the
+            // next row starts below the clipped 150%-scale scroll viewport.
+            for lang in OskInputLanguage::ALL.into_iter().skip(1) {
+                assert!(!pass(&mut draft,scale,&[(Press::Move(Dir::Down),false)],vec![]));
+                assert!(!pass(&mut draft,scale,&[],vec![]));
+                assert_eq!(draft.focus.current,Some(Item::Check(lang).id(root)));
+                assert!(draft.visible_rows.iter().any(|(item,rect)|*item==Item::Check(lang) && screen.contains_rect(*rect)));
+            }
+            let last=Item::Check(ElGr);
+            assert!(draft.offset>0.0);
+            let rect=draft.visible_rows.iter().find(|(item,_)|*item==last).unwrap().1;
+            let edge=|pos,pressed|vec![
+                egui::Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(1),
+                    phase:if pressed{egui::TouchPhase::Start}else{egui::TouchPhase::End},pos,force:None},
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE},
+            ];
+            let prior=draft.values.next.clone();
+            assert!(!pass(&mut draft,scale,&[],edge(rect.center(),true)));
+            assert!(!pass(&mut draft,scale+0.1,&[],edge(rect.center(),false)));
+            assert_eq!(draft.values.next,prior); // old geometry cannot commit
+            assert!(!pass(&mut draft,scale,&[],vec![]));
+            assert!(!pass(&mut draft,scale,&[],vec![]));
+            let rect=draft.visible_rows.iter().find(|(item,_)|*item==last).unwrap().1;
+            assert!(screen.contains_rect(rect));
+            assert!(!pass(&mut draft,scale,&[],edge(rect.center(),true)));
+            assert!(!pass(&mut draft,scale,&[],edge(rect.center(),false)));
+            assert_eq!(draft.values.next.enabled_languages,[EnUsQwerty,ElGr]);
+            assert!(!pass(&mut draft,scale,&[],vec![]));
+            assert!(!pass(&mut draft,scale,&[(Press::B,true)],vec![]));
+            assert!(pass(&mut draft,scale,&[(Press::B,false)],vec![]));
+            return_to_root(&mut bp,draft.root_scroll);
+            assert_eq!(bp.focus.current,Some(opener()));
+            let scroll=bp.scroller("rows");
+            assert_eq!((scroll.pos,scroll.target),(27.0,53.0));
+            assert_eq!(bp.settings.osk_prefs,before); // no production preference I/O in this fixture
         }
-        let last=Item::Check(FiFiQwerty);
-        assert!(draft.offset>0.0);
-        let rect=draft.visible_rows.iter().find(|(item,_)|*item==last).unwrap().1;
-        let edge=|pos,pressed|vec![
-            egui::Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(1),
-                phase:if pressed{egui::TouchPhase::Start}else{egui::TouchPhase::End},pos,force:None},
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE},
-        ];
-        let prior=draft.values.next.clone();
-        assert!(!pass(&mut draft,scale,&[],edge(rect.center(),true)));
-        assert!(!pass(&mut draft,1.42,&[],edge(rect.center(),false)));
-        assert_eq!(draft.values.next,prior); // old geometry cannot commit
-        assert!(!pass(&mut draft,scale,&[],vec![]));
-        assert!(!pass(&mut draft,scale,&[],vec![]));
-        let rect=draft.visible_rows.iter().find(|(item,_)|*item==last).unwrap().1;
-        assert!(screen.contains_rect(rect));
-        assert!(!pass(&mut draft,scale,&[],edge(rect.center(),true)));
-        assert!(!pass(&mut draft,scale,&[],edge(rect.center(),false)));
-        assert_eq!(draft.values.next.enabled_languages,[EnUsQwerty,FiFiQwerty]);
-        assert!(!pass(&mut draft,scale,&[],vec![]));
-        assert!(!pass(&mut draft,scale,&[(Press::B,true)],vec![]));
-        assert!(pass(&mut draft,scale,&[(Press::B,false)],vec![]));
-        return_to_root(&mut bp,draft.root_scroll);
-        assert_eq!(bp.focus.current,Some(opener()));
-        let scroll=bp.scroller("rows");
-        assert_eq!((scroll.pos,scroll.target),(27.0,53.0));
-        assert_eq!(bp.settings.osk_prefs,before); // no production preference I/O in this fixture
     }
 
     #[test]
