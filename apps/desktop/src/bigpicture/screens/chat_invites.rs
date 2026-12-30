@@ -2014,10 +2014,25 @@ impl InviteGuard {
         if matches!(self.decision(id), InviteDecision::Declined | InviteDecision::Dismissed) {
             return false;
         }
-        // A newer online invite must not resurrect a disconnected tail if
-        // the transcript later reorders or briefly exposes older rows.
+        // Only the current tail has an actionable shortcut. Once a different
+        // eligible tail supersedes it in this conversation, a transient
+        // reorder must not loan the old invitation a new presentation.
+        if self.last_online != Some(id) {
+            self.retire_tail(self.last_online);
+            self.reset_input();
+        }
         self.last_online = Some(id);
         true
+    }
+
+    // A positively observed expiry cannot become a fresh invite after a
+    // wall-clock correction. Missing/future clocks are not evidence of age.
+    fn observe_expiry(&mut self, id: Id, time: u64, now: u64) {
+        if now.checked_sub(time).is_some_and(|age| age > INVITE_MAX_AGE_SECS) {
+            self.retire_tail(Some(id));
+            if self.last_online == Some(id) { self.last_online = None; }
+            self.reset_input();
+        }
     }
 
     // A release from the previous card must not accept a different game/lobby
@@ -2277,7 +2292,7 @@ fn invite_galley(p: &egui::Painter, text: &str, font: egui::FontId, width: f32,
 }
 
 fn measure_invite_row(p: &egui::Painter, width: f32, s: f32,
-    label: &str, action: &str) -> InviteRowText {
+    label: &str, action: &str, preview_rows: usize) -> InviteRowText {
     let inset = (49.0 * s).min(width * 0.36);
     let pad = (18.0 * s).min(width * 0.13);
     let room = (width - inset - pad).max(1.0);
@@ -2288,7 +2303,7 @@ fn measure_invite_row(p: &egui::Painter, width: f32, s: f32,
     let gap = 12.0 * s;
     let inline = has_action && action_w + gap + (88.0 * s).min(room * 0.38) <= room;
     let label_room = if inline { room - gap - action_w } else { room };
-    let label = invite_galley(p, label, label_font, label_room, if has_action { 2 } else { usize::MAX });
+    let label = invite_galley(p, label, label_font, label_room, if has_action { preview_rows } else { usize::MAX });
     let action = has_action.then(|| invite_galley(p, action, action_font,
         if inline { action_w + 1.0 } else { room }, usize::MAX));
     let (content_h, label_y, action_y) = if let Some(value) = &action {
@@ -2319,33 +2334,42 @@ fn steam_invite_layout(p: &egui::Painter, area: Rect, s: f32, preview: &str,
     let gap = 10.0 * s;
     let secondary_w = (p.layout_no_wrap(secondary_label.to_owned(), super::w::font_semibold(20.0 * s),
         egui::Color32::PLACEHOLDER).size().x + 67.0 * s).max(130.0 * s);
-    let side = width >= 360.0 * s && secondary_w <= width * 0.42
+    let side_possible = width >= 360.0 * s && secondary_w <= width * 0.42
         && width - secondary_w - gap >= 220.0 * s;
-    let main_w = if side { width - secondary_w - gap } else { width };
-    let secondary_w = if side { secondary_w } else { width };
-    let main_text = measure_invite_row(p, main_w, s, preview, action);
-    let secondary_text = measure_invite_row(p, secondary_w, s, secondary_label, "");
-    let (primary, secondary) = if side {
-        let h = main_text.height.max(secondary_text.height);
-        (Rect::from_min_size(area.left_bottom() - vec2(0.0,h), vec2(main_w,h)),
-            Rect::from_min_size(area.right_bottom() - vec2(secondary_w,h), vec2(secondary_w,h)))
-    } else {
-        let secondary = Rect::from_min_size(area.left_bottom() - vec2(0.0,secondary_text.height),
-            vec2(secondary_w,secondary_text.height));
-        let primary = Rect::from_min_size(pos2(area.left(), secondary.top() - gap - main_text.height),
-            vec2(main_w, main_text.height));
-        (primary, secondary)
+    let try_layout = |side: bool, preview_rows: usize| {
+        let main_w = if side { width - secondary_w - gap } else { width };
+        let secondary_w = if side { secondary_w } else { width };
+        let main_text = measure_invite_row(p, main_w, s, preview, action, preview_rows);
+        let secondary_text = measure_invite_row(p, secondary_w, s, secondary_label, "", usize::MAX);
+        let (primary, secondary) = if side {
+            let h = main_text.height.max(secondary_text.height);
+            (Rect::from_min_size(area.left_bottom() - vec2(0.0,h), vec2(main_w,h)),
+                Rect::from_min_size(area.right_bottom() - vec2(secondary_w,h), vec2(secondary_w,h)))
+        } else {
+            let secondary = Rect::from_min_size(area.left_bottom() - vec2(0.0,secondary_text.height),
+                vec2(secondary_w,secondary_text.height));
+            let primary = Rect::from_min_size(pos2(area.left(), secondary.top() - gap - main_text.height),
+                vec2(main_w, main_text.height));
+            (primary, secondary)
+        };
+        // Do not overlap the reading surface or authorize a partially-painted
+        // choice at the smallest viewport. Both labels must actually fit.
+        if primary.top() - 12.0 * s < area.top() + 40.0 * s { return None; }
+        let fits = |rect: Rect, text: &InviteRowText| {
+            let (label, action) = text.bounds(rect);
+            rect.contains_rect(label) && action.is_none_or(|g| rect.contains_rect(g)
+                && !label.intersect(g).is_positive())
+        };
+        if !fits(primary, &main_text) || !fits(secondary, &secondary_text) { return None; }
+        Some(SteamInviteLayout { primary, secondary, main_text, secondary_text })
     };
-    // Do not overlap the reading surface or authorize a partially-painted
-    // choice at the smallest viewport. Both labels must actually fit.
-    if primary.top() - 12.0 * s < area.top() + 40.0 * s { return None; }
-    let fits = |rect: Rect, text: &InviteRowText| {
-        let (label, action) = text.bounds(rect);
-        rect.contains_rect(label) && action.is_none_or(|g| rect.contains_rect(g)
-            && !label.intersect(g).is_positive())
-    };
-    if !fits(primary, &main_text) || !fits(secondary, &secondary_text) { return None; }
-    Some(SteamInviteLayout { primary, secondary, main_text, secondary_text })
+    // Preserve the normal two-line presentation. A localized action may
+    // need more vertical space in a narrow column; try the full-width row,
+    // then compact only the preview title. Actions never truncate.
+    side_possible.then(|| try_layout(true, 2)).flatten()
+        .or_else(|| try_layout(false, 2))
+        .or_else(|| side_possible.then(|| try_layout(true, 1)).flatten())
+        .or_else(|| try_layout(false, 1))
 }
 
 fn invite_action_layout(key: Id, main: Rect, secondary: Rect) -> Id {
@@ -2373,7 +2397,15 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         ChatTarget::Group(group, room) => state.chat_groups.get(&group)
             .is_some_and(|g| group_invite_history(g, group, room, state.steam_id)),
     };
-    let allowed = guard.allow(online && source_allowed, tail_id);
+    let now = super::now_unix();
+    if let (Some(id), Some((_, time, _, _))) = (tail_id, raw_tail(state, target)) {
+        guard.observe_expiry(id, time, now);
+    }
+    let card = latest_at(state, target, Some(now));
+    // Offline/access-loss still retires the cached raw identity; a blocked,
+    // expired or uncertain online candidate never replaces a live identity.
+    let allowed = guard.allow(online && source_allowed,
+        if online && source_allowed { tail_id.filter(|_| card.is_some()) } else { tail_id });
     let steam_skin = super::chat_history::is_steam_skin(ui.ctx());
     let url_open = steam_skin && ui.ctx().data(|d|
         d.get_temp::<Option<String>>(Id::unique(("bp-chat-pending-url", target))).flatten().is_some());
@@ -2415,8 +2447,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         return false;
     }
-    let now = super::now_unix();
-    let Some(card) = latest_at(state, target, Some(now)) else {
+    let Some(card) = card else {
         hide(bp, &mut guard);
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         return false;
@@ -3853,6 +3884,129 @@ mod tests {
             assert!(steam_invite_layout(ui.painter(), tiny, 1.5, &title, action, dismiss).is_none());
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn m24p_invite_tail_replacement_expiry_and_return_never_reuse_old_input() {
+        let account = Id::unique(1_u64);
+        let scope = Id::unique((account, ChatTarget::Friend(2)));
+        let first = Id::unique((scope, 42_u32, 100_u64, 5_u64));
+        let second = Id::unique((scope, 42_u32, 100_u64, 6_u64));
+        let third = Id::unique((scope, 42_u32, 101_u64, 7_u64));
+        let mut guard = InviteGuard::default();
+        guard.bind_session(account, scope, scope);
+        assert!(guard.allow(true, Some(first)));
+        assert!(!guard.presented_with_neutral(first, 1, true));
+        assert!(guard.presented_with_neutral(first, 2, false));
+        assert!(guard.allow(true, Some(second)));
+        assert!(!guard.presented_with_neutral(second, 3, false));
+        assert!(!guard.allow(true, Some(first)), "superseded same-second lobby is retired");
+        assert!(!guard.presented_with_neutral(second, 4, true));
+        assert!(guard.presented_with_neutral(second, 5, false));
+        guard.observe_expiry(second, 100, 100 + INVITE_MAX_AGE_SECS);
+        assert!(guard.allow(true, Some(second)), "exact existing expiry boundary remains valid");
+        guard.observe_expiry(second, 100, 101 + INVITE_MAX_AGE_SECS);
+        assert!(!guard.allow(true, Some(second)), "observed expiry survives a clock correction");
+        assert!(guard.presented.is_none());
+        assert!(guard.allow(true, Some(third)));
+        assert!(!guard.presented_with_neutral(third, 6, false));
+        assert!(!guard.presented_with_neutral(third, 7, true));
+        assert!(guard.presented_with_neutral(third, 8, false));
+        let room = Id::unique((account, ChatTarget::Group(3, 4)));
+        guard.bind_session(account, room, room);
+        guard.bind_session(account, scope, scope);
+        assert!(!guard.allow(true, Some(first)) && !guard.allow(true, Some(second)));
+        assert!(guard.allow(true, Some(third)));
+        assert!(!guard.presented_with_neutral(third, 9, true));
+    }
+
+    #[test]
+    fn m24p_same_conversation_expired_replacement_retains_history_not_new_card_focus() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 1;
+        state.link = client::Link::Online;
+        let target = ChatTarget::Friend(2);
+        state.chats.get_or_default(2).push(model::ChatMessage {
+            friend: 2, from: 2, time: 100, text: "Fixture \u{6d4b}\u{8bd5}".into(),
+            invite: Some(GameInvite { app_id: 42, connect: "+connect_lobby 5".into() }),
+            group_invite: None, media: vec![],
+        });
+        let old = invite_id(&state, target).unwrap();
+        let first = latest_at(&state, target, Some(101)).unwrap();
+        let mut guard = InviteGuard::default();
+        let scope = Id::unique((state.steam_id, target));
+        guard.bind_session(Id::unique(state.steam_id), scope, scope);
+        assert!(guard.allow(true, Some(old)));
+        let old_keys = (Id::unique(("main", first)), Id::unique(("secondary", first)));
+        guard.focus_keys = Some(old_keys);
+        let mut next = state.chats.get(&2).unwrap()[0].clone();
+        next.time = 101;
+        next.invite.as_mut().unwrap().connect = "+connect_lobby 6".into();
+        state.chats.get_or_default(2).push(next);
+        let current = invite_id(&state, target).unwrap();
+        let second = latest_at(&state, target, Some(102)).unwrap();
+        assert_ne!(first, second);
+        assert!(guard.allow(true, Some(current)));
+        let new_keys = (Id::unique(("main", second)), Id::unique(("secondary", second)));
+        let mut bp = BigPicture::default();
+        bp.chat_follow = false;
+        bp.focus.current = Some(old_keys.1);
+        assert!(guard.owns_focus(bp.focus.current));
+        assert_ne!(guard.focus_keys, Some(new_keys));
+        restore_focus_after_invite(&mut bp, true, None);
+        guard.focus_keys = Some(new_keys);
+        assert_eq!(bp.focus.current, Some(super::super::chat_history_id()));
+        assert!(bp.focus.moved && !guard.owns_focus(bp.focus.current));
+        let now = 102 + INVITE_MAX_AGE_SECS;
+        assert!(latest_at(&state, target, Some(now)).is_none());
+        guard.observe_expiry(current, second.time, now);
+        state.chats.get_or_default(2).pop();
+        assert!(latest_at(&state, target, Some(102)).is_some(), "synthetic clock rollback exposes old row again");
+        assert!(!guard.allow(true, invite_id(&state, target)));
+        assert!(!guard.allow(true, Some(current)));
+    }
+
+    #[test]
+    fn m24p_invite_mixed_text_compact_height_preserves_actions_at_three_scales() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let title = "Fixture invitation \u{6e38}\u{623f} e\u{301} \u{0418}\u{0433}\u{0440}\u{0430} ".repeat(24);
+        let action = "View game details \u{67e5}\u{770b} \u{0418}\u{0433}\u{0440}\u{0430}";
+        let decline = "Decline \u{62d2}\u{7edd}";
+        let key = Id::unique("m24p-fixture-invite");
+        let mut guard = InviteGuard::default();
+        let mut previous_layout = None;
+        for (i, scale) in [1.0, 1.42, 1.5].into_iter().enumerate() {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let width = 350.0 * scale;
+                let tall = Rect::from_min_size(pos2(10.0, 10.0), vec2(width, 600.0 * scale));
+                let normal = steam_invite_layout(ui.painter(), tall, scale, &title, action, decline).unwrap();
+                assert_eq!(normal.main_text.label.rows.len(), 2);
+                let required = tall.bottom() - normal.primary.top() + 52.0 * scale;
+                let small = Rect::from_min_size(tall.min, vec2(width, required - 3.0 * scale));
+                let fitted = steam_invite_layout(ui.painter(), small, scale, &title, action, decline)
+                    .expect("compact preview retains both explicit actions");
+                assert_eq!(fitted.main_text.label.rows.len(), 1);
+                let (preview, decision) = fitted.main_text.bounds(fitted.primary);
+                assert!(small.contains_rect(fitted.primary) && small.contains_rect(fitted.secondary));
+                assert!(!fitted.primary.intersect(fitted.secondary).is_positive());
+                assert!(!preview.intersect(decision.unwrap()).is_positive());
+                assert_eq!(fitted.main_text.action.as_ref().unwrap().job.text, action);
+                assert!(!fitted.main_text.action.as_ref().unwrap().elided);
+                assert_eq!(fitted.secondary_text.label.job.text, decline);
+                assert!(!fitted.secondary_text.label.elided);
+                assert!(fitted.primary.top() - small.top() >= 52.0 * scale - 0.01, "frame {i}");
+                let layout = invite_action_layout(key, fitted.primary, fitted.secondary);
+                assert_ne!(previous_layout, Some(layout));
+                let frame = i as u64 * 3 + 1;
+                assert!(!guard.presented_with_neutral(layout, frame, false), "old held action cannot cross reflow");
+                assert!(!guard.presented_with_neutral(layout, frame + 1, true));
+                assert!(guard.presented_with_neutral(layout, frame + 2, false));
+                previous_layout = Some(layout);
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
