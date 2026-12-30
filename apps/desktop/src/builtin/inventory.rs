@@ -925,6 +925,17 @@ impl Inventory {
         self.app.map(|location| (location, self.selected))
     }
 
+    /// Controller item controls require the exact selected tile in the same
+    /// projection as the rendered strip, not just an asset in the raw cache.
+    fn strip_selected_tile<'a>(&self, state: &'a client::State, owner: SteamId)
+        -> Option<(AppId, u64, &'a InventoryItem)> {
+        let ((app, cx), asset) = self.strip_selection(state.steam_id, owner)?;
+        let asset = asset?;
+        self.strip_tiles(state, owner, app, cx).into_iter()
+            .find(|(item, _)| item.asset_id == asset)
+            .map(|(item, _)| (app, cx, item))
+    }
+
     fn resolved_owner(&self, me: SteamId) -> SteamId {
         self.owner.filter(|o| *o != 0).unwrap_or(me)
     }
@@ -1591,6 +1602,38 @@ mod inventory_write_tests {
         assert_eq!(read(&page), vec![(41, 4)]);
         page.want_asset = Some(42);
         assert_eq!(read(&page), vec![(42, 4)]);
+    }
+
+    #[test]
+    fn controller_rejects_selected_assets_hidden_by_projection_or_account_change() {
+        let mut page = Inventory {
+            active_account: 90, rendered_owner: 90, app: Some((730, 2)), selected: Some(42),
+            ..Default::default()
+        };
+        let mut state = client::State::default();
+        state.steam_id = 90;
+        let mut other = sample_item(43);
+        other.name = "Other item".into();
+        other.market_hash_name = other.name.clone();
+        state.inventories.insert((90, 730, 2), model::Inventory {
+            steam_id: 90, app_id: 730, context_id: 2, total: 3,
+            items: vec![sample_item(41), sample_item(42), other], ..Default::default()
+        });
+        let selected = |ui: &Inventory, state: &client::State| {
+            ui.strip_selected_tile(state, 90).map(|(_, _, item)| item.asset_id)
+        };
+        assert_eq!(selected(&page, &state), Some(42));
+        page.search = "other".into();
+        assert_eq!(selected(&page, &state), None);
+        assert_eq!(page.strip_tiles(&state, 90, 730, 2)[0].0.asset_id, 43);
+        page.search.clear();
+        page.group = true;
+        assert_eq!(selected(&page, &state), None);
+        page.want_asset = Some(42);
+        assert_eq!(selected(&page, &state), Some(42));
+        // Old cached rows are still present until the next render; don't use them.
+        state.steam_id = 91;
+        assert_eq!(selected(&page, &state), None);
     }
 
     #[test]

@@ -17159,6 +17159,7 @@ impl Online {
         });
         tokio::spawn(async move {
             let mut inv = model::Inventory { steam_id, app_id, context_id, ..Default::default() };
+            let mut pages = InventoryPages::default();
             let mut start = None;
             // Steam caps a page at 2000 items; stop at a sane total.
             while inv.items.len() < 20_000 {
@@ -17180,10 +17181,13 @@ impl Online {
                             let Some(d) = descs.get(&(a.classid(), a.instanceid())) else { continue };
                             inv.items.push(econ_item(steam_id, a, d));
                         }
-                        if r.more_items() && r.last_assetid() != 0 {
-                            start = Some(r.last_assetid());
-                        } else {
-                            break;
+                        match pages.next(&r) {
+                            Ok(Some(cursor)) => start = Some(cursor),
+                            Ok(None) => break,
+                            Err(()) => {
+                                inv.error = Some("Inventory pagination did not complete.".into());
+                                break;
+                            }
                         }
                     }
                     Err(net::Error::EResult(code, _)) if code == eresult::ACCESS_DENIED => {
@@ -20663,6 +20667,68 @@ fn cart_lines(cart: Option<proto::webui::AccountCartContents>) -> Vec<model::Car
             .collect()
     })
     .unwrap_or_default()
+}
+
+#[derive(Default)]
+struct InventoryPages {
+    seen: HashSet<u64>,
+}
+
+impl InventoryPages {
+    // Bound requests independently of displayed rows: a page can have no
+    // matching descriptions. The cursor is opaque, so only repeats are rejected.
+    const MAX_REQUESTS: usize = 100;
+
+    fn next(&mut self, page: &CEconGetInventoryItemsWithDescriptionsResponse) -> Result<Option<u64>, ()> {
+        if !page.more_items() {
+            return Ok(None);
+        }
+        let cursor = page.last_assetid();
+        if cursor == 0 || self.seen.len() >= Self::MAX_REQUESTS - 1 || !self.seen.insert(cursor) {
+            return Err(());
+        }
+        Ok(Some(cursor))
+    }
+}
+
+#[cfg(test)]
+mod inventory_page_tests {
+    use super::*;
+
+    fn page(more: bool, cursor: Option<u64>) -> CEconGetInventoryItemsWithDescriptionsResponse {
+        CEconGetInventoryItemsWithDescriptionsResponse {
+            more_items: Some(more), last_assetid: cursor, ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pagination_continues_through_empty_pages_and_stops_on_the_terminal_response() {
+        let mut pages = InventoryPages::default();
+        assert_eq!(pages.next(&page(true, Some(61))), Ok(Some(61)));
+        assert_eq!(pages.next(&page(true, Some(17))), Ok(Some(17)));
+        assert_eq!(pages.next(&page(false, None)), Ok(None));
+        assert_eq!(InventoryPages::default().next(&page(false, None)), Ok(None));
+    }
+
+    #[test]
+    fn pagination_rejects_missing_repeated_and_cyclic_cursors() {
+        let mut pages = InventoryPages::default();
+        assert_eq!(pages.next(&page(true, None)), Err(()));
+        assert_eq!(pages.next(&page(true, Some(61))), Ok(Some(61)));
+        assert_eq!(pages.next(&page(true, Some(61))), Err(()));
+        assert_eq!(pages.next(&page(true, Some(17))), Ok(Some(17)));
+        assert_eq!(pages.next(&page(true, Some(61))), Err(()));
+    }
+
+    #[test]
+    fn pagination_has_a_request_limit_even_when_no_rows_can_be_displayed() {
+        let mut pages = InventoryPages::default();
+        for cursor in 1..InventoryPages::MAX_REQUESTS as u64 {
+            assert_eq!(pages.next(&page(true, Some(cursor))), Ok(Some(cursor)));
+        }
+        assert_eq!(pages.next(&page(true, Some(100))), Err(()));
+        assert_eq!(pages.next(&page(false, Some(99))), Ok(None));
+    }
 }
 
 fn econ_item(owner: SteamId, a: &CEconAsset, d: &CEconItemDescription) -> model::InventoryItem {
