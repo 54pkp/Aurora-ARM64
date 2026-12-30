@@ -3200,21 +3200,27 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx);
     visit.publish(ctx);
 
+    let native = bp.is_steam_skin() && !bp.in_game();
     let mut out = vec![osk_theme_row(&prefs, lang, visit)];
-    if bp.is_steam_skin() && !bp.in_game() {
+    if native {
         append_theme_points_rows(&mut out, ThemePointsKind::Keyboard, bp, f, ctx);
     }
     out.extend([
         osk_haptic_strength_row(&prefs, visit),
         osk_position_row(&prefs, lang),
         osk_overlay_location_row(&prefs, lang, visit),
+    ]);
+    // Scale/opacity are Aurora extensions. Keep their original callbacks and
+    // semantic IDs, but do not interleave them with the native keyboard groups.
+    let mut appearance = vec![
         keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Scale,
             t!("Keyboard scale"),t!("Resize the on-screen keyboard (75%–125%).")),
         keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Opacity,
             t!("Keyboard opacity"),t!("Adjust on-screen keyboard translucency (60%–100%).")),
-    ]);
+    ];
+    if !native { out.append(&mut appearance); }
     let recent = bp.osk.recent_settings_layout(&prefs, lang);
-    out.extend(osk_layout_rows(&prefs, lang, visit, bp.is_steam_skin() && !bp.in_game(), recent));
+    out.extend(osk_layout_rows(&prefs, lang, visit, native, recent));
     // Native order: active keyboards, then trackpad input, then quick chat.
     out.push(Row::Info { label: t!("Trackpad Input").into(), value: String::new() });
     let expected = prefs.trigger_clicks;
@@ -3234,12 +3240,18 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             }
         }),
     ));
-    let sensitivity_label=if bp.is_steam_skin()&&!bp.in_game() {
+    let sensitivity_label=if native {
         i18n::steam_loc_or("#Settings_Keyboard_TrackpadingTyping_InputScale",t!("Dual-trackpad sensitivity"))
     }else{t!("Dual-trackpad sensitivity").to_owned()};
     out.push(keyboard_rail_row(bp,f,ctx,&prefs,visit,dropdowns::keyboard_rails::Kind::Sensitivity,
         &sensitivity_label,t!("Pointer speed when typing with dual trackpads or thumbsticks (50%–200%).")));
     quick_chat::append_rows(bp, ctx, &mut out);
+    if native {
+        // Follow the complete official groups (including Quick Chat when
+        // hosted), then expose our appearance controls under a distinct heading.
+        out.push(Row::Info { label: t!("Appearance").into(), value: String::new() });
+        out.append(&mut appearance);
+    }
     if let Some(message) = ctx.data(|d| d.get_temp::<String>(Id::unique(OSK_WARNING_KEY))) {
         out.insert(0, Row::Info { label: message, value: String::new() });
     }
