@@ -31,6 +31,7 @@ use super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::home::HomeFooter;
 use super::primitives;
 use super::settings_paint;
+use super::super::system::power::{HeaderBatteryDisplay, HeaderBatteryKind};
 
 // ---------- Canonical Focus IDs (SSoT — shared by `mod.rs::is_bar_id` and `AuroraDefault`) ----------
 
@@ -2178,29 +2179,123 @@ fn collect_home_status_targets(
     }
 }
 
-/// A single already accepted host snapshot supplies both status ink and the
-/// Power link's explanation. The native detail formatter is read-only: it
-/// distinguishes Charging / Full / Stopped / Discharging / Unknown without
-/// inferring an applied charge limit or probing the system again.
-fn header_battery_reading(status: &super::super::system::SystemStatus) -> Option<String> {
-    let percent = status.battery_percent.filter(|pct| *pct <= 100)?;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        let _ = percent;
-        Some(status.battery_detail())
+/// Keep the long localized description out of the shared icon rail. The
+/// existing Power focus/hover surface exposes it; the icon contains only ink.
+fn header_battery_reading(battery: HeaderBatteryDisplay) -> Option<String> {
+    use HeaderBatteryKind::*;
+    if !battery.visible() { return None; }
+    if battery.kind == Legacy { return battery.percent.map(|pct| format!("{pct}%")); }
+    if battery.kind == Unknown && battery.percent.is_none() {
+        return Some(t!("Battery unavailable").to_owned());
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    { Some(format!("{percent}%")) }
+    let level = battery.percent.map_or_else(|| t!("Level unknown").to_owned(), |pct| format!("{pct}%"));
+    let condition = match battery.kind {
+        Unknown | External => t!("Charge status unknown"),
+        Discharging => t!("Discharging"),
+        Low => t!("Low battery"),
+        Charging => t!("Charging"),
+        Full => t!("Fully charged"),
+        Stopped => t!("Not charging"),
+        Fault => t!("Battery fault"),
+        Absent | Legacy => return None,
+    };
+    Some(if battery.external {
+        format!("{level} · {condition} · {}", t!("AC"))
+    } else {
+        format!("{level} · {condition}")
+    })
+}
+
+/// Paint the state mark inside the battery icon's own clipped subcell. Do not
+/// allocate another badge or squeeze the notification/clock hit targets.
+fn paint_header_battery_mark(p: &Painter, layout: &TopBarLayout, battery: HeaderBatteryDisplay) {
+    use HeaderBatteryKind::*;
+    let Some(cell) = layout.battery_rect.filter(|r| r.is_positive() && primitives::rect_is_finite(*r)) else {
+        return;
+    };
+    if !battery.visible() { return; }
+    let no_level = battery.percent.is_none();
+    if !no_level && !matches!(battery.kind, Unknown | External | Stopped | Fault)
+        && !(battery.kind == Full && !battery.external)
+    {
+        return; // already painted by the unchanged measured battery painter
+    }
+    let s = layout.status_unit;
+    let icon = if layout.live.is_some_and(|live| live.battery_text) {
+        Rect::from_min_size(cell.min, vec2((30.0 * s).min(cell.width() * 0.52), cell.height()))
+    } else {
+        cell
+    };
+    let Some(u) = primitives::fit_chrome_unit(icon, s, vec2(28.0, 16.5)) else { return; };
+    let p = p.with_clip_rect(icon);
+    let c = icon.center() - vec2(1.40 * u, 0.0);
+    let q = |x, y| c + vec2(x, y) * u;
+    let ink = match battery.kind {
+        Fault => SpPalette::DESTRUCTIVE_RED,
+        Low => SpPalette::BATTERY_LOW_YELLOW,
+        _ => SpPalette::HIGH_EMPHASIS,
+    };
+    let pen = Stroke::new(1.55 * u, ink);
+    if no_level {
+        // Empty shell, not a 0% reading. No fill or fabricated percentage.
+        let body = Rect::from_center_size(c, vec2(23.7, 14.8) * u);
+        p.rect_stroke(body, CornerRadius::ZERO, Stroke::new(1.85 * u, ink), StrokeKind::Inside);
+        let cap = Rect::from_center_size(q(13.1, 0.0), vec2(2.5, 5.0) * u);
+        p.rect_filled(cap, CornerRadius::ZERO, ink);
+    } else {
+        // Preserve the fill around the mark and its contrast even at 100%.
+        p.rect_filled(Rect::from_center_size(c, vec2(10.0, 9.0) * u), CornerRadius::ZERO,
+            SpPalette::FOOTER_QAM_BG);
+    }
+    let line = |a, b| p.line_segment([a, b], pen);
+    match battery.kind {
+        Unknown => {
+            line(q(-2.0, -2.0), q(-1.3, -3.2));
+            line(q(-1.3, -3.2), q(1.6, -3.2));
+            line(q(1.6, -3.2), q(2.3, -1.7));
+            line(q(2.3, -1.7), q(0.0, 0.2));
+            p.circle_filled(q(0.0, 2.9), 0.75 * u, ink);
+        }
+        Stopped => {
+            line(q(-1.6, -2.8), q(-1.6, 2.8));
+            line(q(1.6, -2.8), q(1.6, 2.8));
+        }
+        External => {
+            line(q(-1.7, -3.4), q(-1.7, -1.0));
+            line(q(1.7, -3.4), q(1.7, -1.0));
+            line(q(-2.8, -1.0), q(2.8, -1.0));
+            line(q(-1.7, -1.0), q(0.0, 1.3));
+            line(q(1.7, -1.0), q(0.0, 1.3));
+            line(q(0.0, 1.3), q(0.0, 3.2));
+        }
+        Full => {
+            line(q(-3.0, 0.0), q(-0.9, 2.2));
+            line(q(-0.9, 2.2), q(3.0, -2.7));
+        }
+        Charging => {
+            line(q(1.5, -3.6), q(-1.4, 0.2));
+            line(q(-1.4, 0.2), q(1.2, 0.2));
+            line(q(1.2, 0.2), q(-1.3, 3.6));
+        }
+        Discharging => {
+            line(q(-2.4, 0.0), q(2.4, 0.0));
+        }
+        Fault | Low => {
+            line(q(0.0, -3.4), q(0.0, 0.7));
+            p.circle_filled(q(0.0, 3.0), 0.75 * u, ink);
+        }
+        Absent | Legacy => {}
+    }
 }
 
 /// Reserve the three-digit decimal shape for a present percent reading when text
 /// is enlarged, rather than sliding adjacent controls as it changes digits.
 /// The painter still fits the exact measured current value into its own cell.
 fn header_battery_reserved_ink(
-    ctx: &egui::Context, percent: Option<u8>, enabled: bool, factor: f32, text_unit: f32,
+    ctx: &egui::Context, visible: bool, enabled: bool, factor: f32, text_unit: f32,
 ) -> Option<f32> {
     if !enabled || !factor.is_finite() || factor <= 1.0 || !text_unit.is_finite() || text_unit <= 0.0
-        || !percent.is_some_and(|pct| pct <= 100)
+        || !visible
     { return None; }
     Some(ctx.fonts_mut(|fonts| {
         let g = fonts.layout_no_wrap("100%".into(), w::font_medium(14.0 * text_unit), SpPalette::HIGH_EMPHASIS);
@@ -2218,7 +2313,7 @@ fn draw_home_status_links(
     pointer_at: Option<Pos2>,
     now: f64,
     wifi: HeaderWifi,
-    battery_reading: Option<&str>,
+    battery: HeaderBatteryDisplay,
 ) -> Option<(Id, Rect)> {
     let mut focused = None;
     for link in [HomeStatusLink::Wifi, HomeStatusLink::Battery] {
@@ -2238,7 +2333,7 @@ fn draw_home_status_links(
                 let radio = format!("{} · {reason}", t!("Wi-Fi"));
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} · {radio}")));
                 resp.clone().on_hover_text(radio);
-            } else if let Some(detail) = battery_reading {
+            } else if let Some(detail) = header_battery_reading(battery) {
                 let reading = format!("{label} · {}: {detail}", t!("Battery"));
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, reading.as_str()));
                 resp.clone().on_hover_text(reading);
@@ -2528,14 +2623,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let bluetooth = HeaderBluetooth::Hidden;
-    let battery_percent = bp.sys_status.battery_percent.filter(|pct| *pct <= 100);
-    let battery_reading = matches!(&route_page, Page::Tab(Tab::Home))
-        .then(|| header_battery_reading(&bp.sys_status)).flatten();
-    let battery_charging = battery_percent.is_some() && bp.sys_status.battery_charging;
-    #[cfg(all(target_os="linux",target_arch="aarch64"))]
-    let battery_full = bp.sys_status.header_battery_full();
-    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
-    let battery_full = false;
+    let battery = super::super::system::power::header_battery_display(&bp.sys_status);
+    let battery_percent = battery.percent;
+    let battery_charging = battery.green();
+    let battery_full = battery_charging && battery.kind == HeaderBatteryKind::Full;
     let battery_text = super::super::system::power::show_battery_percentage();
     let high_contrast = chrome_high_contrast(bp);
     let standard_chrome_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
@@ -2573,13 +2664,13 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     // Odin only has a manual updater; do not translate "not checked" or ordinary
     // game/plugin downloads into a client update. A measured critical alert is real.
     #[cfg(all(target_os="linux", target_arch="aarch64"))]
-    let settings_alert = bp.sys_status.battery_discharging() && battery_percent.is_some_and(|n| n <= 5);
+    let settings_alert = battery.critical;
     #[cfg(not(all(target_os="linux", target_arch="aarch64")))]
     let settings_alert = false;
     let flags = Re5Indicators {controller: re5_controller_alert(ui.ctx(), f.app, bp.active), download: dl_summary.is_some(),
         settings: settings_alert, support, bell: unread>0, chat:dm_sender.is_some(),
         recording: recording.is_visible(), party, bluetooth: bluetooth.is_visible(),
-        battery:battery_percent.is_some(), avatar:signed_in};
+        battery:battery.visible(), avatar:signed_in};
     if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
         quick_access::steam_offline_switch::observe_connection_receipt(f);
     }
@@ -2633,7 +2724,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         let clock_ink_width = (!clock_text.is_empty() && text_unit.is_finite() && text_unit > 0.0)
             .then(|| ink_width(clock_text.clone(), w::font_medium(16.0 * text_unit)));
         let battery_ink_width = header_battery_reserved_ink(
-            &frame_ctx, battery_percent, battery_text, text_factor, text_unit);
+            &frame_ctx, battery.visible(), battery_text, text_factor, text_unit);
         let download_ink_width = (text_factor > 1.0 && dl_summary.is_some_and(|d|
             matches!(d.phase, CapsulePhase::Network | CapsulePhase::Disk)))
             .then(|| download_amount.as_ref().map(|(_, label)| ink_width(label.clone(),
@@ -2918,7 +3009,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     if !primary_down { gate.pointer = None; }
     ui.ctx().data_mut(|data| data.insert_temp(gate_id, gate));
     let status_focus = if register_right {
-        draw_home_status_links(bp, ui, &contacts, clip, pointer_at, f.now, header_wifi, battery_reading.as_deref())
+        draw_home_status_links(bp, ui, &contacts, clip, pointer_at, f.now, header_wifi, battery)
     } else {
         None
     };
@@ -3141,6 +3232,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
 
     paint_top_bar_with_radio_and_full(&p, &paint_layout, &state, appearance, None, header_wifi, battery_full);
+    paint_header_battery_mark(&p, &paint_layout, battery);
     if launcher_root && ui.is_visible() && !suppressed {
         let mut header = paint_layout.bar_rect;
         if paint_layout.search_rect.is_positive() {
@@ -7176,9 +7268,9 @@ mod tests {
                     support:true, bell:true, chat:true, recording:true, party:true,
                     bluetooth:true, battery:true, avatar:true };
                 let reason = Some(600.0 * nominal);
-                let layout = |pct| re5_header_layout_with_text(screen,scale,Re5Left::Icon,flags,true,
+                let layout = |pct: Option<u8>| re5_header_layout_with_text(screen,scale,Re5Left::Icon,flags,true,
                     reason,Re5Activity::default(),Re5TextSizing { factor:1.5,
-                        battery_ink_width:header_battery_reserved_ink(ui.ctx(),pct,true,1.5,unit),
+                        battery_ink_width:header_battery_reserved_ink(ui.ctx(),pct.is_some_and(|v| v <= 100),true,1.5,unit),
                         download_ink_width:None });
                 let l = layout(Some(100));
                 assert!(l.battery_rect.unwrap().is_positive() && l.bell_rect.is_positive());
@@ -7191,11 +7283,9 @@ mod tests {
                     assert_eq!(other.wifi_rect,l.wifi_rect);
                     assert_eq!(other.clock_rect,l.clock_rect);
                 }
-                for percent in [None,Some(101)] {
-                    assert!(header_battery_reserved_ink(ui.ctx(),percent,true,1.5,unit).is_none());
-                }
-                assert!(header_battery_reserved_ink(ui.ctx(),Some(80),false,1.5,unit).is_none());
-                assert!(header_battery_reserved_ink(ui.ctx(),Some(80),true,1.0,nominal).is_none());
+                assert!(header_battery_reserved_ink(ui.ctx(),false,true,1.5,unit).is_none());
+                assert!(header_battery_reserved_ink(ui.ctx(),true,false,1.5,unit).is_none());
+                assert!(header_battery_reserved_ink(ui.ctx(),true,true,1.0,nominal).is_none());
                 let absent = re5_header_layout_with_text(screen,scale,Re5Left::Icon,
                     Re5Indicators { battery:false,..flags }, true,reason,Re5Activity::default(),
                     Re5TextSizing { factor:1.5,battery_ink_width:None,download_ink_width:None });
@@ -7205,10 +7295,58 @@ mod tests {
             out.textures_delta.clear();
         }
         let mut status = super::super::super::system::SystemStatus::default();
-        assert!(header_battery_reading(&status).is_none());
-        status.battery_percent=Some(101);
-        status.battery_charging=true;
-        assert!(header_battery_reading(&status).is_none(), "invalid source cannot create a percentage");
+        status.battery_percent = Some(101);
+        status.battery_charging = true;
+        let reading = super::super::super::system::power::header_battery_display(&status);
+        assert_eq!(reading.percent, None, "invalid source cannot create a percentage");
+        assert!(!reading.green(), "a legacy bool cannot color an unknown battery");
+    }
+
+    #[test]
+    fn w52_header_battery_state_ink_stays_inside_its_own_cell_at_large_text() {
+        use HeaderBatteryKind::*;
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        for width in [280.0, 420.0, 720.0, 1353.5] {
+            let screen = Rect::from_min_size(pos2(7.0, 3.0), vec2(width, 540.0));
+            for text_on in [false, true] {
+                for (kind, percent, external) in [
+                    (Unknown, None, false), (Unknown, Some(80), false),
+                    (Stopped, Some(80), true), (External, Some(65), true),
+                    (Fault, Some(4), false), (Low, None, false),
+                ] {
+                    let mut bounds = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let layout = re5_header_layout_with_text(screen, 1.5, Re5Left::Icon,
+                            Re5Indicators { controller: true, download: true, settings: true, support: true,
+                                bell: true, chat: true, recording: true, party: true, bluetooth: true,
+                                battery: true, avatar: true },
+                            text_on, Some(300.0),
+                            Re5Activity { cloud_sync: true, recording_save: true, clock_ink_width: Some(256.0) },
+                            Re5TextSizing { factor: 1.5, battery_ink_width: Some(70.0), download_ink_width: Some(84.0) },
+                        );
+                        let cell = layout.battery_rect.unwrap();
+                        assert!(cell.is_positive() && layout.bell_rect.is_positive());
+                        assert!(!cell.intersect(layout.bell_rect).is_positive());
+                        assert!(!cell.intersect(layout.clock_rect).is_positive());
+                        let battery = HeaderBatteryDisplay { kind, percent, external, critical: false };
+                        paint_header_battery_mark(ui.painter(), &layout, battery);
+                        let icon = if text_on {
+                            Rect::from_min_size(cell.min, vec2((30.0 * layout.status_unit).min(0.52 * cell.width()), cell.height()))
+                        } else { cell };
+                        bounds = Some((icon, layout.bell_rect));
+                    });
+                    out.textures_delta.clear();
+                    let (icon, bell) = bounds.unwrap();
+                    let shapes = out.shapes.iter().filter(|s| s.clip_rect == icon).collect::<Vec<_>>();
+                    assert!(!shapes.is_empty(), "{kind:?} lost its mark at width {width}");
+                    for shape in shapes {
+                        assert!(!shape.clip_rect.intersect(bell).is_positive());
+                        assert!(icon.expand(0.01).contains_rect(shape.shape.visual_bounding_rect()));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

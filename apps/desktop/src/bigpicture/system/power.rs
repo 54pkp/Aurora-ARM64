@@ -1938,6 +1938,134 @@ fn apply(state: &mut State, result: JobResult) {
     }
 }
 
+/// A value-only view of the existing host battery observation. It cannot read a
+/// device, change charge policy, or renew the producer's timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderBatteryKind {
+    Absent,
+    Legacy,
+    Unknown,
+    Discharging,
+    Low,
+    Charging,
+    Full,
+    Stopped,
+    External,
+    Fault,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderBatteryDisplay {
+    pub(crate) kind: HeaderBatteryKind,
+    pub(crate) percent: Option<u8>,
+    pub(crate) external: bool,
+    pub(crate) critical: bool,
+}
+
+impl HeaderBatteryDisplay {
+    pub(crate) fn visible(self) -> bool {
+        self.kind != HeaderBatteryKind::Absent
+    }
+
+    pub(crate) fn green(self) -> bool {
+        self.external && matches!(self.kind, HeaderBatteryKind::Charging | HeaderBatteryKind::Full | HeaderBatteryKind::Legacy)
+    }
+
+    /// Keep an observed stop separate from both Full and an applied limit.
+    /// No same-pack threshold is part of this worker publication.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn from_observation(
+        percent: Option<u8>, direction: Option<bool>, stopped: bool, full: bool,
+        ac: Option<bool>, low: bool, fault: bool,
+    ) -> Self {
+        use HeaderBatteryKind::*;
+        let percent = percent.filter(|&pct| pct <= 100);
+        let external = ac == Some(true);
+        let kind = match (direction, stopped, full, ac) {
+            _ if fault => Fault,
+            (Some(true), false, false, Some(true)) => Charging,
+            (None, false, true, _) => Full,
+            (None, true, false, _) => Stopped,
+            (Some(false), false, false, _) if low || percent.is_some_and(|pct| pct <= 20) => Low,
+            (Some(false) | None, false, false, Some(true)) => External,
+            (Some(false), false, false, _) => Discharging,
+            (None, false, false, _) if low => Low,
+            _ => Unknown,
+        };
+        let critical = kind == Low && direction == Some(false)
+            && percent.is_some_and(|pct| pct <= 5);
+        Self { kind, percent, external, critical }
+    }
+}
+
+pub(crate) fn header_battery_display(status: &super::SystemStatus) -> HeaderBatteryDisplay {
+    use HeaderBatteryKind::*;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use super::telemetry::Battery;
+        match status.health.battery {
+            Battery::Absent => return HeaderBatteryDisplay { kind: Absent, percent: None, external: false, critical: false },
+            Battery::Present { percent, .. } => {
+                // Copy the same worker publication as QAM, gated by its
+                // original age/wake epoch. Do not join an old AC reading to a
+                // fresh percent, or fall back to the legacy charging bool.
+                if let Some(pack) = super::SystemStatus::latest_qam_battery_readback()
+                    .filter(|pack| pack.percent == percent)
+                {
+                    return HeaderBatteryDisplay::from_observation(
+                        pack.percent, pack.direction, pack.stopped, pack.full,
+                        pack.ac, pack.low, pack.fault,
+                    );
+                }
+            }
+            Battery::Unknown => {}
+        }
+        HeaderBatteryDisplay { kind: Unknown, percent: None, external: false, critical: false }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let percent = status.battery_percent.filter(|&pct| pct <= 100);
+        HeaderBatteryDisplay {
+            kind: if percent.is_some() { Legacy } else { Absent },
+            percent,
+            external: percent.is_some() && status.battery_charging,
+            critical: false,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_header_battery_projection_does_not_confuse_limit_power_and_charge() {
+    use HeaderBatteryKind::*;
+    let seen = HeaderBatteryDisplay::from_observation;
+    let samples = [
+        (Some(8), Some(false), false, false, Some(false), false, false, Low, false),
+        (None, Some(false), false, false, Some(false), true, false, Low, false),
+        (Some(80), Some(true), false, false, Some(true), false, false, Charging, true),
+        (Some(80), Some(true), false, false, Some(false), false, false, Unknown, false),
+        (Some(80), Some(true), false, false, None, false, false, Unknown, false),
+        (None, None, false, false, None, false, false, Unknown, false),
+        (Some(80), None, true, false, Some(true), false, false, Stopped, false),
+        (Some(80), None, true, false, Some(false), false, false, Stopped, false),
+        (Some(80), None, false, false, Some(true), false, false, External, false),
+        (Some(80), Some(false), false, false, Some(true), false, false, External, false),
+        (Some(100), None, false, true, Some(true), false, false, Full, true),
+        (Some(100), None, false, true, Some(false), false, false, Full, false),
+        (Some(100), None, true, true, Some(true), false, false, Unknown, false),
+        (Some(55), Some(true), false, false, Some(true), false, true, Fault, false),
+        (Some(101), None, false, false, None, false, false, Unknown, false),
+    ];
+    for (pct, direction, stopped, full, ac, low, fault, kind, green) in samples {
+        let actual = seen(pct, direction, stopped, full, ac, low, fault);
+        assert_eq!(actual.kind, kind);
+        assert_eq!(actual.green(), green);
+        assert_eq!(actual.percent, pct.filter(|&v| v <= 100));
+        assert_eq!(actual.external, ac == Some(true));
+        assert_eq!(actual.critical, kind == Low && direction == Some(false) && pct.is_some_and(|v| v <= 5));
+    }
+}
+
 /// Launcher display preference, not part of the measured battery state.
 pub(crate) const BATTERY_TEXT_PREFERENCE: &str = "battery_percentage_display.json";
 static BATTERY_TEXT: std::sync::OnceLock<std::sync::Mutex<bool>> = std::sync::OnceLock::new();
