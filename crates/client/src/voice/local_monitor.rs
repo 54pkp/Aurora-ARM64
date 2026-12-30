@@ -45,21 +45,34 @@ pub struct Scope {
     login: u64,
     visit: u64,
     view: AccessView,
+    admission: u64,
 }
 
 impl Scope {
     pub fn has_output(&self) -> bool { self.witness.output.is_some() }
+
+    /// Redacted, revocation-only UI identity. A returned idle witness must not
+    /// reuse the hit ID of a gesture presented before a call or view boundary.
+    pub fn presentation_revision(&self) -> u64 { self.admission }
+}
+
+/// A cue may expire before its invitation does. Unknown/split state also
+/// stays blocked; incoming compatibility data is not a permission to start.
+pub(super) fn voice_idle(state: &model::voice::VoiceState, call: Option<model::voice::VoiceCallScope>) -> bool {
+    state.call.is_none() && call.is_none() && state.incoming.is_empty() && state.incoming_tickets.is_empty()
 }
 
 pub fn visible_scope(state: &State, visit: u64, view: AccessView) -> Option<Scope> {
     if state.phase != LoginPhase::LoggedIn || state.account == "demo"
         || !state.online() || state.steam_id == 0 || state.launch_epoch == 0 || visit == 0
-        || state.voice.call.is_some() || state.voice_call_scope.is_some() {
+        || !voice_idle(&state.voice, state.voice_call_scope) {
         return None;
     }
     let session = state.voice_session_scope.filter(|s| s.account == state.steam_id)?;
     let witness = witness(session, &state.voice_settings, state.voice_devices.as_ref()?)?;
-    Some(Scope { witness, login: state.launch_epoch, visit, view })
+    let registry = REGISTRY.lock().ok()?;
+    if registry.session != Some(session) || registry.admission == 0 { return None; }
+    Some(Scope { witness, login: state.launch_epoch, visit, view, admission: registry.admission })
 }
 
 struct Active {
@@ -74,11 +87,14 @@ struct Registry {
     active: Option<Active>,
     failed: Option<Scope>,
     last_gesture: Option<u64>,
+    admission: u64,
+    presented: Option<Scope>,
 }
 
 impl Registry {
     const fn new() -> Self {
-        Self { session: None, latest_epoch: 0, actor: None, active: None, failed: None, last_gesture: None }
+        Self { session: None, latest_epoch: 0, actor: None, active: None, failed: None,
+            last_gesture: None, admission: 1, presented: None }
     }
 
     fn retire(&mut self) {
@@ -86,9 +102,18 @@ impl Registry {
         self.failed = None;
     }
 
+    fn invalidate(&mut self) {
+        self.retire();
+        self.presented = None;
+        // Overflow is a permanent fail-closed state, not a reused permission.
+        if self.admission != 0 {
+            self.admission = self.admission.checked_add(1).unwrap_or(0);
+        }
+    }
+
     fn bind(&mut self, session: VoiceSessionScope) {
         if session.epoch > self.latest_epoch && session.account != 0 {
-            self.retire();
+            self.invalidate();
             self.latest_epoch = session.epoch;
             self.session = Some(session);
             self.actor = None;
@@ -99,14 +124,14 @@ impl Registry {
     fn publish(&mut self, session: VoiceSessionScope, witness: Option<Witness>) {
         if self.session != Some(session) { return; }
         if self.actor != witness {
-            self.retire();
+            self.invalidate();
             self.actor = witness;
         }
     }
 
     fn disconnect(&mut self, session: VoiceSessionScope) {
         if self.session == Some(session) {
-            self.retire();
+            self.invalidate();
             self.session = None;
             self.actor = None;
             self.last_gesture = None;
@@ -114,17 +139,25 @@ impl Registry {
     }
 
     fn retain(&mut self, scope: Option<&Scope>) {
-        if self.active.as_ref().is_some_and(|a| Some(&a.scope) != scope
-            || self.actor.as_ref() != Some(&a.scope.witness)) {
-            self.retire();
+        let Some(scope) = scope else { self.invalidate(); return; };
+        // A delayed observer cannot renew or retire another generation.
+        if scope.admission != self.admission { return; }
+        if self.presented.as_ref().is_some_and(|old| old != scope)
+            || self.active.as_ref().is_some_and(|a| a.scope.admission == self.admission
+                && (&a.scope != scope || self.actor.as_ref() != Some(&a.scope.witness))) {
+            self.invalidate();
+            return;
         }
-        if self.failed.as_ref().is_some_and(|failed| Some(failed) != scope) {
+        self.presented = Some(scope.clone());
+        if self.failed.as_ref().is_some_and(|failed| failed != scope) {
             self.failed = None;
         }
     }
 
     fn allows(&self, scope: &Scope, playback: bool) -> bool {
-        self.session == Some(scope.witness.session)
+        self.admission != 0 && scope.admission == self.admission
+            && self.session == Some(scope.witness.session)
+            && self.presented.as_ref() == Some(scope)
             && self.actor.as_ref() == Some(&scope.witness)
             && (!playback || scope.has_output())
             && self.release_confirmed()
@@ -181,13 +214,13 @@ pub(super) fn publish_actor(session: VoiceSessionScope, settings: &VoiceSettings
     if let Ok(mut r) = REGISTRY.lock() { r.publish(session, observed); }
 }
 
-/// Root lifecycle boundaries only revoke; this does not renew a view or start
-/// playback. A new gesture is necessary even if the same page appears again.
+/// Retain exact root view identity without refreshing the backend lease or
+/// starting playback. A new gesture is required after any boundary.
 pub fn retain_scope(scope: Option<&Scope>) {
     if let Ok(mut r) = REGISTRY.lock() { r.retain(scope); }
 }
 pub fn revoke_all() {
-    if let Ok(mut r) = REGISTRY.lock() { r.retire(); }
+    if let Ok(mut r) = REGISTRY.lock() { r.invalidate(); }
 }
 
 pub fn supported() -> bool { Monitor::supported() }
@@ -225,9 +258,10 @@ pub fn stop(scope: &Scope) {
 /// Called only from actual, uncovered voice-page rendering; the root's
 /// revoke-only hook handles other pages and no-draw boundaries separately.
 pub fn observe(scope: &Scope) -> Option<Readback> {
-    let mut r = REGISTRY.lock().ok()?;
-    r.retain(Some(scope));
-    if let Some(active) = r.active.as_ref().filter(|a| &a.scope == scope) {
+    let r = REGISTRY.lock().ok()?;
+    if let Some(active) = r.active.as_ref().filter(|a| &a.scope == scope
+        && scope.admission == r.admission && r.presented.as_ref() == Some(scope)
+        && r.actor.as_ref() == Some(&scope.witness)) {
         active.monitor.keep_visible();
     }
     read_locked(&r, scope)
@@ -235,14 +269,20 @@ pub fn observe(scope: &Scope) -> Option<Readback> {
 
 /// Readback alone never renews the narrow access lease.
 pub fn readback(scope: &Scope) -> Option<Readback> {
-    let mut r = REGISTRY.lock().ok()?;
-    r.retain(Some(scope));
+    let r = REGISTRY.lock().ok()?;
     read_locked(&r, scope)
 }
 
 fn read_locked(r: &Registry, scope: &Scope) -> Option<Readback> {
+    if scope.admission != r.admission || r.session != Some(scope.witness.session)
+        || r.presented.as_ref() != Some(scope) { return None; }
     if let Some(active) = r.active.as_ref().filter(|a| &a.scope == scope) {
         return Some(active.monitor.readback());
+    }
+    // Only the process-wide release fence can be shown from a retired test;
+    // never its old level, source, playback flag or running status.
+    if !r.release_confirmed() {
+        return Some(Readback { phase: Phase::Stopped, level: None, monitoring: false, released: false });
     }
     r.failed.as_ref().filter(|failed| *failed == scope).map(|_| Readback {
         phase: Phase::Unavailable, level: None, monitoring: false, released: true,
@@ -262,10 +302,14 @@ mod tests {
         let mut r = Registry::new();
         let session = VoiceSessionScope { account: 7, epoch: 9 };
         let w = witness_fixture(session);
-        let scope = Scope { witness: w.clone(), login: 2, visit: 1, view: AccessView::Friends(None) };
         r.bind(session);
-        assert!(!r.claim(&scope, 10, false));
+        let before = Scope { witness: w.clone(), login: 2, visit: 1,
+            view: AccessView::Friends(None), admission: r.admission };
+        assert!(!r.claim(&before, 10, false));
         r.publish(session, Some(w.clone()));
+        assert!(!r.claim(&before, 10, false));
+        let scope = Scope { admission: r.admission, ..before };
+        r.retain(Some(&scope));
         assert!(r.claim(&scope, 10, false));
         assert!(!r.claim(&scope, 10, true));
         let other_view = Scope { view: AccessView::Group(8), ..scope.clone() };
@@ -275,7 +319,8 @@ mod tests {
         changed.input = "other-mic".into();
         r.publish(session, Some(changed.clone()));
         assert!(!r.claim(&scope, 11, false));
-        let newer = Scope { witness: changed, ..scope.clone() };
+        let newer = Scope { witness: changed, admission: r.admission, ..scope.clone() };
+        r.retain(Some(&newer));
         assert!(r.claim(&newer, 11, true));
         r.publish(session, None); // actual occupied/inventory retirement
         assert!(!r.claim(&newer, 12, true));
@@ -293,18 +338,37 @@ mod tests {
         let mut r=Registry::new();
         r.bind(session);
         let w=witness_fixture(session);
-        let scope=Scope {witness:w.clone(),login:2,visit:1,view:AccessView::Friends(None)};
         r.publish(session,Some(w.clone()));
+        let scope=Scope {witness:w.clone(),login:2,visit:1,view:AccessView::Friends(None),admission:r.admission};
+        r.retain(Some(&scope));
         assert!(r.claim(&scope,10,true));
         assert!(!r.handoff_ready(VoiceSessionScope {account:7,epoch:8}));
         assert!(r.handoff_ready(session)); // no active worker in this pure registry fixture
         assert!(!r.claim(&scope,11,false));
         r.publish(session,Some(w));
         assert!(!r.claim(&scope,10,true));
-        assert!(r.claim(&scope,11,false));
-        r.retain(None);
+        assert!(!r.claim(&scope,11,false), "old rendered scope cannot reuse post-decline witness");
+        let refreshed=Scope {admission:r.admission,..scope.clone()};
+        assert_ne!(scope.presentation_revision(), refreshed.presentation_revision());
+        r.retain(Some(&refreshed));
+        assert!(!r.claim(&refreshed,10,true));
+        assert!(r.claim(&refreshed,11,false));
+        r.retain(None); // cover/view revocation even while idle
+        assert!(!r.claim(&refreshed,12,false));
+        let returned=Scope {admission:r.admission,view:AccessView::Group(8),..refreshed};
+        r.retain(Some(&scope)); // reordered stale UI observation cannot retire the new visit
+        r.retain(Some(&returned));
+        assert!(r.claim(&returned,12,false));
+        assert!(read_locked(&r,&scope).is_none());
+        let different=Scope {view:AccessView::Friends(Some(9)),..returned.clone()};
+        r.retain(Some(&different)); // route retirement even with no worker to stop
+        assert!(!r.claim(&returned,13,false));
+        assert!(!r.claim(&different,13,false));
+        let current=Scope {admission:r.admission,..different};
+        r.retain(Some(&current));
+        assert!(r.claim(&current,13,false));
         r.publish(session,None);
-        assert!(!r.claim(&scope,12,false));
+        assert!(!r.claim(&current,14,false));
     }
 
     #[test]

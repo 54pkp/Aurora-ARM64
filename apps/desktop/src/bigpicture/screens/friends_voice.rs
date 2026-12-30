@@ -3920,6 +3920,11 @@ fn processing_rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls
     else if !ready && !controls.block_panel { panel.text(ui, t!("This voice setting is unavailable."), false); }
 }
 
+fn retired_local_mic_row(previous: Option<[Id; 3]>, current: [(Id, bool); 3], focus: Option<Id>) -> bool {
+    focus.is_some_and(|id| previous.is_some_and(|rows| rows.contains(&id))
+        && !current.into_iter().any(|(row, enabled)| row == id && enabled))
+}
+
 fn local_mic_test_rows(bp: &mut BigPicture, ui: &mut Ui, f: &Frame,
     panel: &mut Panel, controls: &Controls, enabled: bool) {
     use client::voice::local_monitor as local;
@@ -3955,11 +3960,32 @@ fn local_mic_test_rows(bp: &mut BigPicture, ui: &mut Ui, f: &Frame,
     }
     let settings = &f.app.state.voice_settings;
     let row = |kind| voice_id(("local-mic-test", controls.session, controls.visit,
-        settings.readback.inventory_revision, &settings.input, &settings.output, kind));
+        settings.readback.inventory_revision, &settings.input, &settings.output,
+        scope.as_ref().map(local::Scope::presentation_revision), kind));
     // Ordinary guarded rows consume the actual touch/gamepad action and
     // require a same-visible-row witness, never an inherited focus/release.
     let start_level = !running && scope.as_ref().is_some_and(|s| local::can_start(s, false));
     let start_monitor = !running && scope.as_ref().is_some_and(|s| local::can_start(s, true));
+    if visible && !ui.ctx().will_discard() {
+        let rows = [(row("start"), start_level), (row("monitor"), start_monitor), (row("stop"), running)];
+        let key = voice_id("local-mic-test-presented-rows");
+        let previous = ui.ctx().data_mut(|data| {
+            let old = data.get_temp::<[Id; 3]>(key);
+            data.insert_temp(key, rows.map(|(id, _)| id));
+            old
+        });
+        if retired_local_mic_row(previous, rows, bp.focus.current) {
+            // A held press on a retired monitor row must not restart a test
+            // or retarget an active call's microphone. Return to a safe
+            // already-rendered settings row, navigation only.
+            bp.focus.take_press();
+            if let Some(id) = controls.session.map(|session| voice_id((session, "devices")))
+                .filter(|id| bp.focus.exists(*id))
+            {
+                restore_dismissed_origin(bp, id);
+            }
+        }
+    }
     let start = panel.row(bp, ui, row("start"), t!("Start microphone test"), None, None, false, start_level);
     let monitor = panel.row(bp, ui, row("monitor"), t!("Start test with quiet local playback"),
         Some(t!("Use headphones to avoid feedback.")), None, false, start_monitor && !start);
@@ -3977,7 +4003,18 @@ fn local_mic_test_rows(bp: &mut BigPicture, ui: &mut Ui, f: &Frame,
     if !local::supported() {
         panel.stage_text(ui, t!("Microphone test unavailable"), false);
     } else if scope.is_none() && !running {
-        panel.stage_text(ui, t!("Select a listed microphone while voice chat is idle."), false);
+        let state = &f.app.state;
+        if let Some(source) = super::super::steam_ui::voice_projection(state).label() {
+            // Only the current, public call/incoming phase; no old device or
+            // playback identity and no previous local test's level.
+            panel.stage_text(ui, &format!("{}: {source}", t!("Voice chat")), false);
+        } else if state.voice.call.is_some() || state.voice_call_scope.is_some()
+            || !state.voice.incoming.is_empty() || !state.voice.incoming_tickets.is_empty()
+        {
+            panel.stage_text(ui, t!("Pending"), false);
+        } else {
+            panel.stage_text(ui, t!("Select a listed microphone while voice chat is idle."), false);
+        }
     } else if !running && status.is_some_and(|s| !s.released) {
         panel.stage_text(ui, t!("Pending"), false);
     } else if !running && !start_level {
@@ -3995,6 +4032,21 @@ fn local_mic_test_rows(bp: &mut BigPicture, ui: &mut Ui, f: &Frame,
     } else {
         local::revoke_all();
     }
+}
+
+#[test]
+fn w52_m24e_retired_local_mic_row_never_transfers_held_focus_after_rejoin() {
+    let old = [Id::new(("synthetic-mic-start", 1)), Id::new(("synthetic-mic-monitor", 1)),
+        Id::new(("synthetic-mic-stop", 1))];
+    let new = [Id::new(("synthetic-mic-start", 2)), Id::new(("synthetic-mic-monitor", 2)),
+        Id::new(("synthetic-mic-stop", 2))];
+    let in_call = [(new[0], false), (new[1], false), (new[2], false)];
+    let idle = [(new[0], true), (new[1], true), (new[2], false)];
+    assert!(retired_local_mic_row(Some(old), in_call, Some(old[2])));
+    assert!(retired_local_mic_row(Some(old), idle, Some(old[1])));
+    assert!(!retired_local_mic_row(Some(new), idle, Some(new[0])));
+    assert!(retired_local_mic_row(Some(new), idle, Some(new[2])));
+    assert!(!retired_local_mic_row(Some(old), idle, Some(Id::new("current-call-safety"))));
 }
 
 fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, controls: &mut Controls) {
