@@ -1977,6 +1977,12 @@ impl BigPicture {
             self.game_gear_menu.is_some(), self.library_filter_drawer.is_some())
     }
 
+    pub(crate) fn retire_group_visit(&mut self) {
+        if let Some(drawer) = self.quick_access.as_mut() {
+            drawer.retire_group_visit();
+        }
+    }
+
     pub fn open_quick_access(&mut self, ctx: &egui::Context, section: quick_access::Section, now: f64) {
         self.qam_soundtrack_return = None;
         self.force_quit = None;
@@ -9404,6 +9410,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         retire_saver_shots(ui.ctx());
     }
     if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
+        app.bigpicture.retire_group_visit();
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         app.bigpicture.system.retire_ambient_session();
         client::voice::local_monitor::revoke_all();
@@ -12719,6 +12726,11 @@ impl BigPicture {
             } else {
                 menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale, chrome_body);
             }
+        }
+        // A modal or disabled root pass may skip actual QAM painting;
+        // retire just the discussion lease before that branch.
+        if modal_covers_drawers || launch_menu_input.blocks_activation() || root_drawer_fenced {
+            self.retire_group_visit();
         }
         if !modal_covers_drawers && self.quick_access.is_some() {
             let speech_qam_scope = (!speech_sensitive_at_start && !launch_menu_input.blocks_activation() && !root_drawer_fenced)

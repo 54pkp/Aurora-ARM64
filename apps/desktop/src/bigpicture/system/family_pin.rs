@@ -436,11 +436,19 @@ struct MandatoryPinRequest {
     scope: Option<PinSessionScope>,
 }
 
+/// Provenance of the existing bounded PIN load, independent of the
+/// historical fail-open presentation of an unconfigured controller. This
+/// contains no credential, path or record contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PinLoadEvidence { KnownAbsent, ValidRecord, Unknown }
+
 /// Controller managing Lock Screen / Family View lock state, exponential cooldown
 /// backoff, and surface gating.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PinLockController {
     record: PinLockRecord,
+    load_evidence: PinLoadEvidence,
+    group_access_revision: u64,
     // Runtime only: a verification grant must never move to another owner.
     session_owner: Option<model::SteamId>,
     state: PinLockState,
@@ -463,6 +471,8 @@ impl PinLockController {
             record.owners.clear();
             return Self {
                 record,
+                load_evidence: PinLoadEvidence::Unknown,
+                group_access_revision: 1,
                 session_owner: None,
                 state: PinLockState::Unlocked,
                 failed_attempts: 0,
@@ -481,6 +491,8 @@ impl PinLockController {
         };
         Self {
             record,
+            load_evidence: PinLoadEvidence::Unknown,
+            group_access_revision: 1,
             session_owner: None,
             state,
             failed_attempts,
@@ -520,8 +532,15 @@ impl PinLockController {
 
     /// Load a persisted [`PinLockController`] from `path` at `now_secs`.
     pub(crate) fn load_from_path(path: &Path, now_secs: u64) -> Self {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return Self::unconfigured();
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                let mut controller = Self::unconfigured();
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    controller.load_evidence = PinLoadEvidence::KnownAbsent;
+                }
+                return controller;
+            }
         };
         if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PIN_FILE_BYTES {
             return Self::unconfigured();
@@ -530,7 +549,11 @@ impl PinLockController {
             return Self::unconfigured();
         };
         match PinLockRecord::from_json(&raw) {
-            Ok(record) => Self::from_record_at(record, now_secs),
+            Ok(record) => {
+                let mut controller = Self::from_record_at(record, now_secs);
+                controller.load_evidence = PinLoadEvidence::ValidRecord;
+                controller
+            },
             Err(_) => Self::unconfigured(),
         }
     }
@@ -624,11 +647,23 @@ impl PinLockController {
     }
 
     pub(crate) fn set_policy(&mut self, policy: LockScreenPolicy) {
+        if self.record.policy != policy { self.retire_group_access_revision(); }
         self.record.policy = policy;
     }
 
     pub(crate) fn is_configured(&self) -> bool {
         self.record.has_pin()
+    }
+
+    /// No I/O. An absent/valid startup proof alone cannot authorize a
+    /// different login or an active lock; callers must inspect the live
+    /// controller and actual reconciled owner/session on every use.
+    pub(crate) fn load_evidence(&self) -> PinLoadEvidence { self.load_evidence }
+    pub(crate) fn group_access_revision(&self) -> u64 { self.group_access_revision }
+    fn retire_group_access_revision(&mut self) {
+        if self.group_access_revision != 0 {
+            self.group_access_revision = self.group_access_revision.checked_add(1).unwrap_or(0);
+        }
     }
 
     #[cfg(test)]
@@ -674,6 +709,7 @@ impl PinLockController {
     /// Configure or rotate the PIN, resetting failure counters.
     pub(crate) fn set_pin(&mut self, pin: &PinCode) {
         if self.mandatory_required() { return; }
+        self.retire_group_access_revision();
         self.record.set_pin(pin);
         self.failed_attempts = 0;
         if matches!(self.state, PinLockState::CooldownUntil(_)) {
@@ -684,6 +720,7 @@ impl PinLockController {
     /// Remove the configured PIN and unlock the session.
     pub(crate) fn clear_pin(&mut self) {
         if self.mandatory_required() { return; }
+        self.retire_group_access_revision();
         self.record.clear_pin();
         self.failed_attempts = 0;
         self.state = PinLockState::Unlocked;
@@ -697,6 +734,7 @@ impl PinLockController {
             return;
         }
         if matches!(self.state, PinLockState::Unlocked) {
+            self.retire_group_access_revision();
             self.state = PinLockState::Locked;
         }
     }
@@ -706,6 +744,7 @@ impl PinLockController {
     pub(crate) fn bind_session_owner(&mut self, owner: Option<model::SteamId>) {
         let owner = owner.filter(|id| *id != 0);
         if self.session_owner != owner || owner.is_none() {
+            if self.session_owner != owner { self.retire_group_access_revision(); }
             self.lock();
             let owner_until = owner.and_then(|id| self.record.owners.get(&id))
                 .and_then(|entry| entry.cooldown_until_secs);
@@ -1118,4 +1157,20 @@ mod tests {
         assert_eq!(ctrl.verify_pin(&pin, 107), PinVerifyOutcome::Unlocked);
         assert!(ctrl.can_access_surface(RestrictedSurface::Store));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_group_pin_load_evidence_never_confuses_missing_with_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.json");
+    assert_eq!(PinLockController::load_from_path(&missing, 10).load_evidence(), PinLoadEvidence::KnownAbsent);
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, b"invalid synthetic record").unwrap();
+    assert_eq!(PinLockController::load_from_path(&bad, 10).load_evidence(), PinLoadEvidence::Unknown);
+    assert_eq!(PinLockController::load_from_path(dir.path(), 10).load_evidence(), PinLoadEvidence::Unknown);
+    assert_eq!(PinLockController::unconfigured().load_evidence(), PinLoadEvidence::Unknown);
+    let valid = dir.path().join("valid.json");
+    PinLockController::unconfigured().save_to_path(&valid).unwrap();
+    assert_eq!(PinLockController::load_from_path(&valid, 10).load_evidence(), PinLoadEvidence::ValidRecord);
 }

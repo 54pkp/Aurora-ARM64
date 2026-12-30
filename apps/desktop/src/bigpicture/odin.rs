@@ -2778,6 +2778,9 @@ impl Drawer {
             if bp.surface != PictureSurface::Pages {
                 bp.sys_status = bp.system.snapshot(sound_front || bp.quick_access.is_some(), Some(ui.ctx()));
             }
+            if self.editor.is_some() || !sound_front || !drawer_focus {
+                if let Some(qa) = bp.quick_access.as_mut() { qa.retire_group_visit(); }
+            }
             if let Some(editor) = &mut self.editor {
                 let editor_owned = sound_front && self.keyboard_owner == Some(owner)
                     && editor.qa_public_keys();
@@ -3077,6 +3080,8 @@ impl Drawer {
             }
             let mut qam_footer = None;
             if let Some(qa) = &mut bp.quick_access {
+                qa.observe_group_native_authority(root, frame.app, ui.ctx(),
+                    sound_front && drawer_focus && !shielded && !self.native_decky_input.blocked());
                 qa.set_native_web_body_shield(shielded || self.native_decky_input.blocked());
                 let qa_labels = (bp.playback != Playback::Idle && qa_qam_frontmost(bp, self.keyboard_focus))
                     .then(|| qa_state::LayerLabels::begin(ui.ctx(), bp)).flatten();
