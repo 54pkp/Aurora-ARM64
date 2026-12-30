@@ -812,6 +812,8 @@ pub enum PadEvent {
     // retires events already in transit even if the old sender races ROOT.
     QuickTestStamped(u64, Box<PadEvent>),
     Press(Press),
+    /// Independent physical Guide+View on the previously presented public ROOT Accessibility page.
+    ReaderViewChord(ReaderViewTicket),
     /// Horizontal SDL navigation still becomes the ordinary Move at routing,
     /// but ROOT FPS editing gets only the proof carried by this exact event.
     QamFpsMove(Dir, QamFpsMoveReceipt),
@@ -857,6 +859,311 @@ const BTN_A: u16 = 0x1000;
 const BTN_B: u16 = 0x2000;
 const BTN_X: u16 = 0x4000;
 const BTN_Y: u16 = 0x8000;
+
+
+// Only ROOT publishes a genuinely presented public Accessibility visit.
+// No fallback derives this capability from playback or a replay queue stamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReaderViewScope {
+    pub(super) owner: u64,
+    pub(super) login: u64,
+    pub(super) login_generation: u64,
+    pub(super) visit: u64,
+    pub(super) wake: u64,
+    pub(super) focus: egui::Id,
+    pub(super) before: super::system::accessibility::ReaderSettings,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReaderViewTicket {
+    scope: ReaderViewScope,
+    serial: u64,
+}
+#[derive(Clone, Copy, Default)]
+struct ReaderViewGate {
+    serial: u64,
+    offered: Option<ReaderViewTicket>,
+    painted: Option<(u64,u64)>,
+    pending: Option<(ReaderViewTicket,u64)>,
+}
+impl ReaderViewGate {
+    fn publish(&mut self, scope: Option<ReaderViewScope>, pass: (u64,u64)) {
+        if self.offered.map(|v|v.scope)!=scope {
+            self.pending=None;
+            self.serial=self.serial.saturating_add(1);
+            self.offered=scope.filter(|_|self.serial!=u64::MAX).map(|scope|ReaderViewTicket{scope,serial:self.serial});
+        }
+        self.painted=self.offered.map(|_|pass);
+    }
+    fn retain(&mut self, scope: Option<ReaderViewScope>) {
+        if self.offered.map(|v|v.scope)!=scope || scope.is_none() {
+            self.publish(None,(0,0));
+        }
+    }
+    fn admit(&mut self, ticket:ReaderViewTicket, frame:u64)->bool{
+        if self.offered!=Some(ticket)||self.pending.is_some(){return false;}
+        self.pending=Some((ticket,frame));
+        true
+    }
+    fn take(&mut self,scope:Option<ReaderViewScope>,frame:u64)->Option<ReaderViewScope>{
+        let (ticket,received)=self.pending.take()?;
+        let permitted=self.offered==Some(ticket)&&Some(ticket.scope)==scope
+            &&frame.checked_sub(received).is_some_and(|age|age<=1);
+        // The packet's offer is single-use even when final confirmation fails.
+        self.publish(None,(frame,0));
+        permitted.then_some(ticket.scope)
+    }
+}
+fn reader_view_key()->egui::Id{egui::Id::new("w52-reader-view-root-gate")}
+fn reader_view_gate(ctx:&egui::Context, update:impl FnOnce(&mut ReaderViewGate)){
+    let id=reader_view_key();
+    ctx.data_mut(|d|{
+        let mut gate=d.get_temp::<ReaderViewGate>(id).unwrap_or_default();
+        update(&mut gate);
+        d.insert_temp(id,gate);
+    });
+}
+fn reader_view_offer(ctx:&egui::Context)->Option<ReaderViewTicket>{
+    ctx.data(|d|d.get_temp::<ReaderViewGate>(reader_view_key())).and_then(|g|g.offered)
+}
+pub(super) fn publish_reader_view(ctx:&egui::Context,scope:Option<ReaderViewScope>){
+    if ctx.viewport_id()!=egui::ViewportId::ROOT{return;}
+    let pass=(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
+    reader_view_gate(ctx,|g|g.publish(scope,pass));
+}
+pub(super) fn retain_reader_view(ctx:&egui::Context,scope:Option<ReaderViewScope>){
+    if ctx.viewport_id()==egui::ViewportId::ROOT{reader_view_gate(ctx,|g|g.retain(scope));}
+}
+pub(super) fn retire_unpainted_reader_view(ctx:&egui::Context){
+    if ctx.viewport_id()!=egui::ViewportId::ROOT{return;}
+    let pass=(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
+    reader_view_gate(ctx,|g|{
+        if g.painted!=Some(pass){g.publish(None,pass);}
+    });
+}
+pub(super) fn admit_reader_view(ctx:&egui::Context,ticket:ReaderViewTicket)->bool{
+    let frame=ctx.cumulative_frame_nr();let mut ok=false;
+    reader_view_gate(ctx,|g|ok=g.admit(ticket,frame));ok
+}
+pub(super) fn cancel_reader_view_pending(ctx:&egui::Context){
+    let pass=(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
+    reader_view_gate(ctx,|g|{if g.pending.is_some(){g.publish(None,pass);}});
+}
+pub(super) fn take_reader_view(ctx:&egui::Context,scope:Option<ReaderViewScope>)->Option<ReaderViewScope>{
+    let frame=ctx.cumulative_frame_nr();let mut result=None;
+    reader_view_gate(ctx,|g|result=g.take(scope,frame));result
+}
+
+#[derive(Clone,Copy)]
+struct ReaderPadSource { id:u32, fallback:Option<client::pads::FallbackQuickTestStamp> }
+impl ReaderPadSource {
+    fn of(sample:&client::LauncherPadSample)->Self{Self{id:sample.id,fallback:sample.fallback_quicktest}}
+    fn matches(self,sample:&client::LauncherPadSample)->bool{
+        self.id==sample.id&&match(self.fallback,sample.fallback_quicktest){
+            (Some(old),Some(new))=>new.at_or_after(old),
+            (None,None)=>true,
+            _=>false,
+        }
+    }
+}
+fn reader_pad_analog_neutral(p:&client::LauncherPadSample)->bool{
+    !p.misc&&[p.lx,p.ly,p.rx,p.ry].into_iter().all(|v|v.is_finite()&&v.abs()<=0.20)
+        &&[p.lt,p.rt].into_iter().all(|v|v.is_finite()&&(0.0..=TRIGGER_RELEASE_THRESHOLD).contains(&v))
+        &&p.touchpads.iter().all(|t|!t.down&&!t.click)
+}
+fn reader_pad_neutral(p:&client::LauncherPadSample)->bool{p.buttons==0&&reader_pad_analog_neutral(p)}
+#[derive(Clone,Copy)]
+struct ReaderReserved {source:ReaderPadSource, ticket:Option<ReaderViewTicket>, spent:bool}
+#[derive(Clone,Copy)]
+struct ReaderViewClaim {source:u32,ticket:Option<ReaderViewTicket>}
+impl ReaderViewClaim{
+    fn for_sample(claim:Option<Self>,sample:&client::LauncherPadSample,eligible_root:bool)->Option<Self>{
+        claim.filter(|claim|claim.source==sample.id).or_else(||{
+            // Ambiguous/view-first/uncorroborated pairs on a genuinely
+            // eligible ROOT page are inert, not a fallback clip. Outside
+            // that page only a previously reserved exact source can retire.
+            (eligible_root&&sample.buttons&(BTN_GUIDE|BTN_BACK)==(BTN_GUIDE|BTN_BACK))
+                .then_some(Self{source:sample.id,ticket:None})
+        })
+    }
+    fn take_save_clip(self,source:u32,before:usize,presses:&mut Vec<Press>)->Option<ReaderViewTicket>{
+        if self.source!=source{return None;}
+        let index=presses[before..].iter().position(|p|*p==Press::SaveClip)?;
+        presses.remove(before+index);
+        self.ticket
+    }
+}
+#[cfg(test)]
+impl ReaderViewTicket{
+    pub(super) fn fixture()->Self{
+        Self{scope:ReaderViewScope{owner:42,login:3,login_generation:4,visit:5,wake:6,
+            focus:egui::Id::new("synthetic-reader-toggle"),before:Default::default()},serial:1}
+    }
+}
+#[derive(Default)]
+struct ReaderViewChord{
+    previous:Option<client::LauncherPadFrame>,
+    reserved:Option<ReaderReserved>,
+}
+impl ReaderViewChord{
+    fn retire(&mut self){
+        self.previous=None;
+        if let Some(r)=&mut self.reserved{r.ticket=None;}
+    }
+    fn observe(&mut self,frame:&client::LauncherPadFrame,offer:Option<ReaderViewTicket>,active:bool)->Option<ReaderViewClaim>{
+        let old=self.previous.replace(frame.clone());
+        let complete=frame.connected==frame.pads.len()&&!frame.pads.is_empty()
+            &&frame.pads.iter().all(|p|p.id!=0&&frame.pads.iter().filter(|q|q.id==p.id).count()==1);
+        let same=complete&&old.as_ref().is_some_and(|old|old.connected==frame.connected
+            &&old.pads.len()==frame.pads.len()&&old.pads.iter().all(|p|frame.pads.iter().filter(|q|ReaderPadSource::of(p).matches(q)).count()==1));
+        let neutral=complete&&frame.pads.iter().all(reader_pad_neutral);
+        if neutral{
+            self.reserved=None;
+            return None;
+        }
+        if self.reserved.is_none()&&same&&active&&offer.is_some()
+            &&old.as_ref().is_some_and(|old|old.pads.iter().all(reader_pad_neutral)){
+            let mut guides=frame.pads.iter().filter(|p|p.buttons&BTN_GUIDE!=0);
+            if let Some(p)=guides.next().filter(|_|guides.next().is_none()){
+                self.reserved=Some(ReaderReserved{source:ReaderPadSource::of(p),ticket:offer,spent:false});
+            }
+        }
+        let r=self.reserved.as_mut()?;
+        let p=frame.pads.iter().find(|p|r.source.matches(p));
+        let valid=same&&active&&r.ticket==offer&&r.ticket.is_some()&&p.is_some_and(|p|{
+            p.buttons&BTN_GUIDE!=0&&p.buttons&!(BTN_GUIDE|BTN_BACK)==0&&reader_pad_analog_neutral(p)
+                &&frame.pads.iter().all(|q|q.id==p.id||reader_pad_neutral(q))
+        });
+        if !valid{r.ticket=None;}
+        let p=p?;
+        let view_edge=p.buttons&(BTN_GUIDE|BTN_BACK)==(BTN_GUIDE|BTN_BACK)
+            &&old.as_ref().and_then(|old|old.pads.iter().find(|q|r.source.matches(q)))
+                .is_none_or(|q|q.buttons&BTN_BACK==0);
+        if view_edge{
+            let ticket=if r.spent{None}else{r.ticket.take()};
+            r.spent=true;
+            return Some(ReaderViewClaim{source:p.id,ticket});
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod reader_view_chord_tests{
+    use super::*;
+    fn frame(pads:&[(u32,u16)])->client::LauncherPadFrame{
+        client::LauncherPadFrame{connected:pads.len(),pads:pads.iter().map(|&(id,buttons)|
+            client::LauncherPadSample{id,buttons,..Default::default()}).collect()}
+    }
+    #[test]
+    fn w52_reader_view_real_producer_replaces_only_scoped_save_clip(){
+        let offer=ReaderViewTicket::fixture();
+        for simultaneous in [false,true]{
+            let mut recognizer=ReaderViewChord::default();
+            let mut held=HeldDirections::default();
+            let mut presses=Vec::new();
+            let mut sequence=vec![0];
+            if !simultaneous{sequence.push(BTN_GUIDE);}
+            sequence.extend([BTN_GUIDE|BTN_BACK,BTN_GUIDE|BTN_BACK,BTN_GUIDE,0]);
+            let mut tickets=0;
+            for buttons in sequence{
+                let raw=frame(&[(1,buttons)]);
+                let claim=recognizer.observe(&raw,Some(offer),true);
+                let before=presses.len();
+                held.update_sample_with_swap(&raw.pads[0],&mut presses,false);
+                if let Some(claim)=claim{
+                    let actual=claim.take_save_clip(1,before,&mut presses);
+                    if actual.is_some(){assert_eq!(actual,Some(offer));tickets+=1;}
+                }
+            }
+            assert_eq!(tickets,1);
+            assert!(!presses.contains(&Press::SaveClip));
+            let raw=frame(&[(1,BTN_GUIDE|BTN_BACK)]);
+            let claim=recognizer.observe(&raw,Some(offer),true).expect("joint neutral rearms");
+            let before=presses.len();
+            held.update_sample_with_swap(&raw.pads[0],&mut presses,false);
+            assert_eq!(claim.take_save_clip(1,before,&mut presses),Some(offer));
+        }
+        // No public ROOT offer: the actual existing chord producer still
+        // emits SaveClip irrespective of recording availability.
+        let mut held=HeldDirections::default();
+        let mut recognizer=ReaderViewChord::default();
+        let mut presses=Vec::new();
+        for buttons in [0,BTN_GUIDE,BTN_GUIDE|BTN_BACK]{
+            let raw=frame(&[(1,buttons)]);
+            assert!(recognizer.observe(&raw,None,false).is_none());
+            held.update_sample_with_swap(&raw.pads[0],&mut presses,false);
+        }
+        assert_eq!(presses,[Press::SaveClip]);
+    }
+    #[test]
+    fn w52_reader_view_rejects_view_first_unbaselined_extra_mixed_and_lost_scope(){
+        let offer=ReaderViewTicket::fixture();
+        let mut reversed=ReaderViewChord::default();
+        for buttons in [0,BTN_BACK,BTN_GUIDE|BTN_BACK]{assert!(reversed.observe(&frame(&[(1,buttons)]),Some(offer),true).is_none());}
+        let mut first=ReaderViewChord::default();
+        assert!(first.observe(&frame(&[(1,BTN_GUIDE|BTN_BACK)]),Some(offer),true).is_none());
+        let raw=frame(&[(1,BTN_GUIDE|BTN_BACK),(2,BTN_GUIDE|BTN_BACK)]);
+        let mut ambiguous=ReaderViewChord::default();
+        ambiguous.observe(&frame(&[(1,0),(2,0)]),Some(offer),true);
+        assert!(ambiguous.observe(&raw,Some(offer),true).is_none());
+        for pad in &raw.pads{
+            let mut presses=vec![Press::SaveClip];
+            assert!(ReaderViewClaim::for_sample(None,pad,true).unwrap().take_save_clip(pad.id,0,&mut presses).is_none());
+            assert!(presses.is_empty());
+            assert!(ReaderViewClaim::for_sample(None,pad,false).is_none());
+        }
+        for reason in 0..7{
+            let mut c=ReaderViewChord::default();
+            assert!(c.observe(&frame(&[(1,0),(2,0)]),Some(offer),true).is_none());
+            assert!(c.observe(&frame(&[(1,BTN_GUIDE),(2,0)]),Some(offer),true).is_none());
+            let mut changed=offer; changed.scope.visit+=1;
+            match reason{
+                0=>{c.observe(&frame(&[(1,BTN_GUIDE|BTN_X),(2,0)]),Some(offer),true);},
+                1=>{c.observe(&frame(&[(1,BTN_GUIDE),(2,BTN_BACK)]),Some(offer),true);},
+                2=>{c.observe(&frame(&[(1,BTN_GUIDE),(2,0)]),Some(changed),true);},
+                3=>{c.observe(&frame(&[(1,BTN_GUIDE),(2,0)]),None,true);},
+                4=>{c.observe(&frame(&[(1,BTN_GUIDE),(2,0)]),Some(offer),false);},
+                5=>{c.retire();},
+                _=>{c.observe(&frame(&[(1,BTN_GUIDE),(3,0)]),Some(offer),true);},
+            }
+            let claim=c.observe(&frame(&[(1,BTN_GUIDE|BTN_BACK),(2,0)]),Some(offer),true).expect("retire original owned chord");
+            assert!(claim.ticket.is_none());
+            let mut old=vec![Press::SaveClip,Press::SaveClip];
+            assert!(claim.take_save_clip(1,1,&mut old).is_none());
+            assert_eq!(old,[Press::SaveClip]); // never consumes another pad's earlier edge
+            assert!(c.observe(&frame(&[(1,BTN_GUIDE|BTN_BACK),(2,0)]),Some(offer),true).is_none());
+        }
+    }
+    #[test]
+    fn w52_reader_view_root_offer_exact_generation_single_use_and_final_recheck(){
+        let scope=ReaderViewTicket::fixture().scope;
+        let mut gate=ReaderViewGate::default();
+        gate.publish(Some(scope),(2,3));
+        let first=gate.offered.unwrap();
+        gate.publish(Some(scope),(3,4));
+        assert_eq!(gate.offered,Some(first));
+        assert!(gate.admit(first,3));assert!(!gate.admit(first,3));
+        assert_eq!(gate.take(Some(scope),4),Some(scope));
+        assert!(!gate.admit(first,4));
+        gate.publish(Some(scope),(5,5));
+        assert_ne!(gate.offered,Some(first));
+        for mode in 0..7{
+            let mut current=scope;
+            match mode{0=>current.owner+=1,1=>current.login+=1,2=>current.login_generation+=1,
+                3=>current.visit+=1,4=>current.wake+=1,5=>current.focus=egui::Id::new("new-focus"),
+                _=>current.before.enabled=!current.before.enabled}
+            gate.publish(Some(scope),(6,6));
+            let old=gate.offered.unwrap();
+            assert!(gate.admit(old,6));
+            assert!(gate.take(Some(current),7).is_none());
+            gate.publish(Some(scope),(8,8));
+            assert_ne!(gate.offered,Some(old));
+        }
+        let old=gate.offered.unwrap();assert!(gate.admit(old,9));assert!(gate.take(Some(scope),11).is_none());
+        gate.publish(Some(scope),(12,12));let old=gate.offered.unwrap();
+        gate.retain(None);gate.publish(Some(scope),(13,13));assert!(!gate.admit(old,13));
+    }
+}
 
 #[derive(Default)]
 struct QuickTestReleaseState {
@@ -2511,6 +2818,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut presses = Vec::new();
     let mut force_quit = ForceQuitProof::default();
     let mut force_quit_raw = client::LauncherPadFrame::default();
+    let mut reader_view=ReaderViewChord::default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut fallback_fences = HashMap::new();
     #[allow(unused_mut)]
@@ -2539,6 +2847,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 pad_voice::arm(None);
                 revoked_force_quit = force_quit.revoke().or(revoked_force_quit);
                 force_quit_raw = client::LauncherPadFrame::default();
+                reader_view.retire();
                 stamp = current;
                 for pad in held.values_mut() {
                     pad.rebaseline(pad.last_raw);
@@ -2555,6 +2864,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             if let Ok((published, raw)) = &frame
                 && (*published != stamp || !input.accepts(stamp))
             {
+                reader_view.retire();
                 let mut previous = std::mem::take(&mut held);
                 held.extend(raw.pads.iter().map(|p| {
                     let mut state = previous.remove(&p.id).unwrap_or_default();
@@ -2575,6 +2885,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 paint_qam_fps_pad(&ctx, None);
                 revoked_force_quit = force_quit.revoke().or(revoked_force_quit);
                 force_quit_raw = client::LauncherPadFrame::default();
+                reader_view.retire();
                 seen_focus = current;
                 for state in held.values_mut() {
                     state.rebaseline(state.last_raw);
@@ -2598,6 +2909,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 client::pads::fallback_quicktest_current);
             retired.extend(pending.iter().copied());
             if !retired.is_empty() {
+                reader_view.retire();
                 if confirm.owner.is_some_and(|(id, _, _)| retired.contains(&id)) {
                     confirm = ConfirmHold::default();
                 }
@@ -2623,7 +2935,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     PadEvent::Screenshot(crate::overlay::shot_route::capture_pad_stamp()),
                 other => other,
             };
-            let is_press = matches!(e, PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
+            let is_press = matches!(e, PadEvent::Press(_) | PadEvent::ReaderViewChord(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
             let deliver = |tx: &mpsc::Sender<PadEvent>, e: PadEvent| {
                 let e = if let PadEvent::Press(Press::Move(dir @ (Dir::Left | Dir::Right))) = &e
                     && let Some(input) = &fps_pad_input
@@ -2726,6 +3038,11 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     }
                     // Observe untouched physical levels before navigation masks/remaps.
                     force_quit_raw = frame.clone();
+                    let reader_allowed=active&&!quicktest_boundary_frame(&ctx)
+                        &&quicktest_batch.as_ref().is_none_or(|(_,pending,fallback)|pending.is_empty()&&fallback.is_empty());
+                    let reader_offer=reader_view_offer(&ctx);
+                    let reader_claim=reader_view.observe(&force_quit_raw,reader_offer,reader_allowed);
+                    let mut reader_ticket=None;
                     let x_current = active.then(|| OskXHold::sole_unmodified_x(&force_quit_raw.pads)).flatten();
                     if osk_x_hold.cancel_if_lost(x_current) && !send(PadEvent::CancelOskXHold) { return; }
                     if let Some(witness) = force_quit.observe(&force_quit_raw, active) {
@@ -2777,6 +3094,13 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         navigation.update(state, sample, &mut presses);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         state.update_sample(sample, &mut presses);
+                        if let Some(claim)=ReaderViewClaim::for_sample(reader_claim,&raw_sample,
+                            reader_allowed&&reader_offer.is_some()) {
+                            // Only this exact source's existing Guide+View chord
+                            // is reserved. A failed reader receipt never becomes
+                            // a clip, but every non-reader game chord is untouched.
+                            reader_ticket=claim.take_save_clip(sample.id,before,&mut presses);
+                        }
                         if active {
                             if presses[before..].iter().any(|press| matches!(press, Press::Lt | Press::Rt)) {
                                 trigger_sources_ambiguous |= trigger_source.is_some_and(|id| id != sample.id);
@@ -2847,6 +3171,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     {
                         return;
                     }
+                    if presses.is_empty()&&let Some(ticket)=reader_ticket
+                        && !send(PadEvent::ReaderViewChord(ticket)){return;}
                     for p in presses.drain(..) {
                         if !send(osk_x_hold.envelope(p, witnessed_x, x_current)) {
                             return;

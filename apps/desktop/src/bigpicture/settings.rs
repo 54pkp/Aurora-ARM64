@@ -152,6 +152,7 @@ use system::{
     internet_account_row, draw_cached_network_details, internet_wifi_notice, aurora_default_wifi_rows,
 };
 pub(super) use display::{persist_display_color_parts, report_display_color_save};
+pub(super) use display::{apply_reader_view,reader_view_snapshot,reader_view_hint_allowed,layout_reader_view_hint,paint_reader_view_hint};
 use display::{
     display_color_labels, load_accessibility_from_disk,
     ensure_display_color_loaded, accessibility_rows,
