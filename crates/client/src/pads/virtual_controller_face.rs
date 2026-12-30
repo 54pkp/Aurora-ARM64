@@ -39,7 +39,7 @@ pub fn resolve_face_layout(explicit: Option<FaceButtonLayout>, global: FaceButto
     explicit.unwrap_or(global)
 }
 
-/// Read the saved face-button label preference without opening any game or device.
+/// Read the saved face-button label preference without opening any game or device
 /// from Aurora's `game_virtual_controllers.json` (per-game entry first, falling back to
 /// `global_face_layout`). Returns `None` when the file is absent, invalid, or unreadable.
 pub fn load_saved_face_layout_from_path(
@@ -52,7 +52,7 @@ pub fn load_saved_face_layout_from_path(
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink()
         || !meta.file_type().is_file()
-        || meta.len() as usize > MAX_BYTES
+        || meta.len() > MAX_BYTES as u64
     {
         return None;
     }
@@ -63,4 +63,61 @@ pub fn load_saved_face_layout_from_path(
     }
     let explicit = store.games.get(&app_id).and_then(|game| game.face_layout);
     Some(resolve_face_layout(explicit, store.global_face_layout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use FaceButtonLayout::{NintendoABXY, XboxABXY};
+
+    #[test]
+    fn w53_m29e_virtual_face_layout_resolves_swaps_and_fails_closed_on_invalid_store() {
+        assert_eq!(resolve_face_layout(None, XboxABXY), XboxABXY);
+        assert_eq!(resolve_face_layout(None, NintendoABXY), NintendoABXY);
+        assert_eq!(resolve_face_layout(Some(XboxABXY), NintendoABXY), XboxABXY);
+        assert_eq!(resolve_face_layout(Some(NintendoABXY), XboxABXY), NintendoABXY);
+
+        let dir = tempfile::tempdir().expect("synthetic virtual controller face dir");
+        let path = dir.path().join(FILENAME);
+        assert_eq!(load_saved_face_layout_from_path(&path, 42), None);
+        assert_eq!(load_saved_face_layout_from_path(dir.path(), 42), None);
+
+        // Global Xbox -> Nintendo swap updates target-only and unconfigured games
+        // while keeping explicit per-game overrides intact.
+        std::fs::write(
+            &path,
+            r#"{"schema_version":1,"global_face_layout":"XboxABXY","games":{"10":{"target":"xbox_series"},"42":{"face_layout":"XboxABXY"},"77":{"face_layout":null}}}"#,
+        )
+        .unwrap();
+        assert_eq!(load_saved_face_layout_from_path(&path, 10), Some(XboxABXY));
+        assert_eq!(load_saved_face_layout_from_path(&path, 42), Some(XboxABXY));
+        assert_eq!(load_saved_face_layout_from_path(&path, 77), Some(XboxABXY));
+        assert_eq!(load_saved_face_layout_from_path(&path, 99), Some(XboxABXY));
+        assert_eq!(load_saved_face_layout_from_path(&path, 0), None);
+
+        std::fs::write(
+            &path,
+            r#"{"schema_version":1,"global_face_layout":"NintendoABXY","games":{"10":{"target":"xbox_series"},"42":{"face_layout":"XboxABXY"},"77":{"face_layout":null}}}"#,
+        )
+        .unwrap();
+        assert_eq!(load_saved_face_layout_from_path(&path, 10), Some(NintendoABXY));
+        assert_eq!(load_saved_face_layout_from_path(&path, 42), Some(XboxABXY));
+        assert_eq!(load_saved_face_layout_from_path(&path, 77), Some(NintendoABXY));
+        assert_eq!(load_saved_face_layout_from_path(&path, 99), Some(NintendoABXY));
+
+        // Fail-closed on bad schema, malformed JSON, unknown enum, and oversized files.
+        for bad in [
+            "{",
+            r#"{"schema_version":0,"global_face_layout":"NintendoABXY"}"#,
+            r#"{"schema_version":2,"global_face_layout":"NintendoABXY"}"#,
+            r#"{"schema_version":1,"global_face_layout":"UnknownLayout"}"#,
+            r#"{"schema_version":1,"global_face_layout":"XboxABXY","games":{"42":{"face_layout":"UnknownLayout"}}}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(load_saved_face_layout_from_path(&path, 42), None);
+        }
+
+        std::fs::write(&path, vec![b' '; MAX_BYTES + 1]).unwrap();
+        assert_eq!(load_saved_face_layout_from_path(&path, 42), None);
+    }
 }

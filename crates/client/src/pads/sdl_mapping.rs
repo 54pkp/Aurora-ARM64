@@ -970,11 +970,12 @@ impl Eq for LocalButtonObservation {}
 
 impl LocalButtonObservation {
     pub fn belongs_to(&self, device: &str) -> bool {
-        self.device.as_ref() == device && self.generation != 0 && self.buttons().is_some()
+        !device.is_empty() && self.device.as_ref() == device && self.generation != 0 && self.buttons().is_some()
     }
 
     pub fn matches(&self, device: &str, generation: u32) -> bool {
-        self.device.as_ref() == device && self.generation == generation && self.buttons().is_some()
+        !device.is_empty() && generation != 0 && self.device.as_ref() == device
+            && self.generation == generation && self.buttons().is_some()
     }
 
     pub fn buttons(&self) -> Option<&[(&'static str, String)]> {
@@ -1442,6 +1443,110 @@ mod tests {
         let repaired = repair_sdl_mapping_line(raw);
         assert!(repaired.contains("leftx:a0,LEFTX:a0~,"));
         assert_eq!(validate_sdl_mapping_line(&repaired), Err("duplicate logical control key"));
+    }
+
+    #[test]
+    fn w53_m29e_swapped_layout_and_same_slot_reconnect_update_physical_labels_by_identity() {
+        use std::time::Instant;
+        let guid_a = "030000005e0400008e02000014010000";
+        let guid_b = "030000004c050000e60c000011810000";
+        let xbox_line = format!("{guid_a},Synthetic A,a:b0,b:b1,x:b2,y:b3,platform:Linux,");
+        let nintendo_line = format!("{guid_a},Synthetic A,south:b1,east:b0,west:b3,north:b2,platform:Linux,");
+        let swapped_dev_b_line = format!("{guid_b},Synthetic B,a:b1,b:b2,x:b0,y:b3,platform:Linux,");
+
+        let t1 = Instant::now();
+        let t0 = t1 - LOCAL_RECHECK;
+        let mut reader = LocalButtonReader::default();
+
+        // Initial Xbox physical labels on slot-0 device A (generation 1).
+        let obs_a1 = reader
+            .sample("slot-0-dev-a", 1, t0, || Some(opened_button_rows(&xbox_line, |_| true)))
+            .unwrap();
+        assert!(obs_a1.matches("slot-0-dev-a", 1));
+        assert!(!obs_a1.matches("slot-0-dev-a", 0));
+        assert!(!obs_a1.matches("", 1));
+        assert_eq!(
+            obs_a1.at(t0).unwrap(),
+            &[
+                ("a", "b0".to_owned()),
+                ("b", "b1".to_owned()),
+                ("x", "b2".to_owned()),
+                ("y", "b3".to_owned()),
+            ]
+        );
+
+        // Swapping to Nintendo layout (via SDL3 positional aliases) revokes the old receipt
+        // and updates physical labels for the same identity.
+        let obs_a1_swapped = reader
+            .sample("slot-0-dev-a", 1, t1, || Some(opened_button_rows(&nintendo_line, |_| true)))
+            .unwrap();
+        assert!(obs_a1.at(t1).is_none(), "pre-swap receipt must be revoked immediately");
+        assert_eq!(
+            obs_a1_swapped.at(t1).unwrap(),
+            &[
+                ("a", "b1".to_owned()),
+                ("b", "b0".to_owned()),
+                ("x", "b3".to_owned()),
+                ("y", "b2".to_owned()),
+            ]
+        );
+
+        // Reconnect of the same controller increments generation and revokes the previous receipt.
+        let obs_a2 = reader
+            .sample("slot-0-dev-a", 2, t1, || Some(opened_button_rows(&xbox_line, |_| true)))
+            .unwrap();
+        assert!(obs_a1_swapped.at(t1).is_none(), "prior generation receipt must not survive reconnect");
+        assert!(obs_a2.matches("slot-0-dev-a", 2));
+        assert!(!obs_a2.matches("slot-0-dev-a", 1));
+
+        // Same-slot replacement with a different device revokes device A and updates labels to B.
+        let obs_b3 = reader
+            .sample("slot-0-dev-b", 3, t1, || Some(opened_button_rows(&swapped_dev_b_line, |_| true)))
+            .unwrap();
+        assert!(obs_a2.at(t1).is_none(), "old slot occupant must be revoked on device swap");
+        assert!(obs_b3.matches("slot-0-dev-b", 3));
+        assert!(!obs_b3.belongs_to("slot-0-dev-a"));
+        assert_eq!(
+            obs_b3.at(t1).unwrap(),
+            &[
+                ("a", "b1".to_owned()),
+                ("b", "b2".to_owned()),
+                ("x", "b0".to_owned()),
+                ("y", "b3".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn w53_m29e_unknown_origin_retires_labels_and_repair_preserves_swapped_face_buttons() {
+        use std::time::Instant;
+        // Unknown transport without signed Odin source must never classify as real hardware.
+        assert_eq!(crate::pads::local_button_origin(None, None), None);
+
+        let t0 = Instant::now();
+        let mut reader = LocalButtonReader::default();
+        let live = reader
+            .sample("slot-0-physical", 5, t0, || Some(vec![("a", "b1".into()), ("b", "b0".into())]))
+            .unwrap();
+        assert!(live.at(t0).is_some());
+        if crate::pads::local_button_origin(None, None).is_none() {
+            reader.retire();
+        }
+        assert!(live.at(t0).is_none(), "unknown origin must retire prior physical label receipt");
+        assert!(!live.matches("slot-0-physical", 5));
+        assert!(!live.belongs_to("slot-0-physical"));
+
+        // Swapped Nintendo face buttons survive Linux xpad axis/D-pad repair without reverting to A:b0/B:b1.
+        let broken_swapped = "030093c45e0400008e02000001000000,Microsoft X-Box 360 pad,a:b1,b:b0,x:b3,y:b2,back:b6,dpdown:b10,dpleft:b11,dpright:b12,dpup:b9,guide:b8,leftshoulder:b4,rightshoulder:b5,start:b7,platform:Linux,";
+        let repaired = repair_sdl_mapping_line(broken_swapped);
+        assert!(validate_sdl_mapping_for_layout(&repaired, &EvdevGamepadLayout::linux_xpad_360()).is_ok());
+        let map = token_map(&repaired);
+        assert_eq!(map.get("a").map(String::as_str), Some("b1"));
+        assert_eq!(map.get("b").map(String::as_str), Some("b0"));
+        assert_eq!(map.get("x").map(String::as_str), Some("b3"));
+        assert_eq!(map.get("y").map(String::as_str), Some("b2"));
+        assert_eq!(map.get("dpup").map(String::as_str), Some("h0.1"));
+        assert_eq!(map.get("leftx").map(String::as_str), Some("a0"));
     }
 
 }
