@@ -8,7 +8,7 @@ use eframe::{
 };
 use egui::{Context, Id, PaintCallbackInfo, Painter, Rect, ViewportId};
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
@@ -341,7 +341,56 @@ struct PresetGlassSubmission {
     opacity_bits: u32,
     reserved: bool,
     slots: [egui::layers::ShapeIdx; 2],
-    ink: [(Rect, egui::Shape); 2],
+    ink: [PresetSlotInk; 2],
+}
+
+// The merged callback captures Context. Retaining its Arc in a Context
+// receipt would form a cycle. Record only the exact permitted slot shapes;
+// compare callback geometry and weak identity without retaining the callback.
+#[derive(Clone)]
+enum PresetSlotShape {
+    Plain(egui::Shape),
+    Callback { rect: Rect, marker: Weak<dyn std::any::Any + Send + Sync> },
+}
+
+#[derive(Clone)]
+struct PresetSlotInk {
+    clip: Rect,
+    shape: PresetSlotShape,
+}
+
+impl PresetSlotInk {
+    fn capture((clip, shape): &(Rect, egui::Shape)) -> Option<Self> {
+        let shape = match shape {
+            egui::Shape::Noop | egui::Shape::Rect(_) => PresetSlotShape::Plain(shape.clone()),
+            egui::Shape::Callback(mark) => PresetSlotShape::Callback {
+                rect: mark.rect, marker: Arc::downgrade(&mark.callback),
+            },
+            _ => return None,
+        };
+        Some(Self { clip: *clip, shape })
+    }
+
+    fn matches(&self, (clip, shape): &(Rect, egui::Shape)) -> bool {
+        if self.clip != *clip { return false; }
+        match (&self.shape, shape) {
+            (PresetSlotShape::Plain(prior), shape) => prior == shape,
+            (PresetSlotShape::Callback { rect, marker }, egui::Shape::Callback(mark)) => {
+                *rect == mark.rect && marker.upgrade().is_some_and(|old| Arc::ptr_eq(&old, &mark.callback))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn preset_ink_matches(p: &Painter, slots: [egui::layers::ShapeIdx; 2], ink: &[PresetSlotInk; 2]) -> bool {
+    backdrop_slot_ink(p, slots).is_some_and(|actual|
+        ink.iter().zip(actual.iter()).all(|(stored, current)| stored.matches(current)))
+}
+
+fn preset_ink_capture(p: &Painter, slots: [egui::layers::ShapeIdx; 2]) -> Option<[PresetSlotInk; 2]> {
+    let [a, b] = backdrop_slot_ink(p, slots)?;
+    Some([PresetSlotInk::capture(&a)?, PresetSlotInk::capture(&b)?])
 }
 
 fn backdrop_slot_ink(p: &Painter, slots: [egui::layers::ShapeIdx; 2])
@@ -395,7 +444,7 @@ pub(crate) fn paint_root_qam_preset_backdrop(p: &Painter, root: Rect, body: Rect
         .then(|| shared::qam_preset_glass_rect(root, body, p.clip_rect())).flatten();
     let Some(glass) = glass else {
         if let Some(old) = old {
-            if backdrop_slot_ink(p, old.slots).as_ref() == Some(&old.ink) {
+            if preset_ink_matches(p, old.slots, &old.ink) {
                 for slot in old.slots { p.set(slot, egui::Shape::Noop); }
             } else {
                 p.ctx().request_repaint();
@@ -406,7 +455,7 @@ pub(crate) fn paint_root_qam_preset_backdrop(p: &Painter, root: Rect, body: Rect
         return false;
     };
     let (slots, reserved) = if let Some(old) = old {
-        if backdrop_slot_ink(p, old.slots).as_ref() != Some(&old.ink) {
+        if !preset_ink_matches(p, old.slots, &old.ink) {
             p.ctx().request_repaint();
             return true;
         }
@@ -430,7 +479,7 @@ pub(crate) fn paint_root_qam_preset_backdrop(p: &Painter, root: Rect, body: Rect
     shared::paint_dialog_backdrop_at(p, rect, scale, 1.0, Some(slots), |blur| {
         same_frame_callback(p, Surface::Dialog, blur, false, None)
     });
-    if let Some(ink) = backdrop_slot_ink(p, slots) {
+    if let Some(ink) = preset_ink_capture(p, slots) {
         p.ctx().data_mut(|d| d.insert_temp(key, PresetGlassSubmission {
             pass, root, glass, scale_bits: scale.to_bits(), opacity_bits: p.opacity().to_bits(),
             reserved, slots, ink,
@@ -1449,6 +1498,30 @@ mod tests {
     }
 
     #[test]
+    fn m27t_preset_receipt_does_not_retain_context_callback_and_checks_ink_identity() {
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 160.0));
+        let callback: Arc<dyn std::any::Any + Send + Sync> = Arc::new(Context::default());
+        let actual = (rect, egui::Shape::Callback(egui::PaintCallback { rect, callback: callback.clone() }));
+        let weak = Arc::downgrade(&callback);
+        let receipt = PresetSlotInk::capture(&actual).unwrap();
+        assert_eq!(Arc::strong_count(&callback), 2); // actual + local, never the receipt
+        assert!(receipt.matches(&actual));
+        let other = (rect, egui::Shape::Callback(egui::PaintCallback { rect, callback: Arc::new(Context::default()) }));
+        assert!(!receipt.matches(&other));
+        let moved = (rect.translate(egui::vec2(1.0, 0.0)), actual.1.clone());
+        assert!(!receipt.matches(&moved));
+        drop(moved);
+        drop(actual);
+        drop(callback);
+        assert!(weak.upgrade().is_none()); // receipt itself survives without keeping Context alive
+        assert!(!receipt.matches(&other));
+        let veil = (rect, egui::Shape::rect_filled(rect, 0.0, egui::Color32::BLACK));
+        let stamped = PresetSlotInk::capture(&veil).unwrap();
+        assert!(stamped.matches(&veil));
+        assert!(!stamped.matches(&(rect, egui::Shape::Noop)));
+    }
+
+    #[test]
     fn m27t_modal_merge_requires_one_shot_current_root_mapping() {
         let root = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 160.0));
         assert!(RootCallbackStamp::new(7, 11, root.translate(egui::vec2(1.0, 0.0)), 1.25).is_none());
@@ -1962,7 +2035,7 @@ mod tests {
                     let next=ctx.data(|d|d.get_temp::<PresetGlassSubmission>(key)).unwrap();
                     assert_eq!(old.slots,next.slots);
                     assert_ne!(old.glass,next.glass);
-                    assert_eq!(backdrop_slot_ink(&p,next.slots),Some(next.ink.clone()));
+                    assert!(preset_ink_matches(&p,next.slots,&next.ink));
                     assert!(!paint_root_qam_preset_backdrop(&p,root,b.with_max_x(190.),1.25));
                     assert!(backdrop_slot_ink(&p,next.slots).unwrap().iter().all(|(_,s)|matches!(s,Shape::Noop)));
                     assert!(paint_root_qam_preset_backdrop(&p,root,b,1.25));
