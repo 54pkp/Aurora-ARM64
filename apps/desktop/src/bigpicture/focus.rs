@@ -971,8 +971,8 @@ impl Focus {
                 self.ring_spring_id = self.current;
                 self.ring_spring.set_target(target_rect, false);
             }
-            let dt = ui.input(|i| i.stable_dt);
-            let advanced = self.ring_spring.advance(dt, false).unwrap_or(target_rect);
+            let (stable_dt, unstable_dt) = ui.input(|i| (i.stable_dt, i.unstable_dt));
+            let advanced = self.ring_spring.advance_frame(stable_dt, unstable_dt, false).unwrap_or(target_rect);
             if self.ring_spring.is_animating() {
                 ui.ctx().request_repaint();
             }

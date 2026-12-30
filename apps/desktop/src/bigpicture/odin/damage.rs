@@ -560,6 +560,80 @@ mod tests {
     }
 
     #[test]
+    fn w52_held_navigation_reverse_short_pause_keeps_terminal_scene_and_one_retry() {
+        use crate::bigpicture::frame_pacer::{FramePacerState, RepaintPlan, RepaintReason};
+        use crate::bigpicture::ui_motion::FocusRectSpring;
+
+        let mut pacer = FramePacerState::new();
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        let dt = 1.0_f32 / 120.0;
+        let start = Rect::from_min_size(Pos2::new(8.0, 8.0), egui::vec2(32.0, 16.0));
+        let target = start.translate(egui::vec2(120.0, 0.0));
+        let make_scene = |rect| {
+            let mut scene = square();
+            let Primitive::Mesh(mesh) = &mut scene[0].primitive else { unreachable!() };
+            *mesh = Mesh::default();
+            mesh.add_colored_rect(rect, Color32::WHITE);
+            scene[0].clip_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(256.0, 128.0));
+            scene
+        };
+        let mut spring = FocusRectSpring::new();
+        spring.set_target(start, false);
+        assert!(damage.prepare(make_scene(start), 1.5, &textures, Some("guide"), true).is_some());
+
+        // Long navigation hold stays responsive even after the first glide settles.
+        spring.set_target(target, false);
+        for tick in 1..=120 {
+            let rect = spring.advance_frame(dt, dt, false).unwrap();
+            let plan = pacer.plan_repaint_for(&[RepaintReason::UserInput], tick * 8);
+            assert_eq!(plan, RepaintPlan::ImmediateNextFrame);
+            assert!(damage.prepare(make_scene(rect), 1.5, &textures, Some("guide"), false).is_some());
+        }
+        assert_eq!(spring.rect(), Some(target));
+        assert!(!spring.is_animating());
+
+        // Reversal opens a fresh timeline. A short stall on its second
+        // pass accounts for five refresh intervals, not one predicted step.
+        spring.set_target(start, false);
+        let mut samples = 0u64;
+        loop {
+            let actual_dt = if samples == 1 { dt * 5.0 } else { dt };
+            let rect = spring.advance_frame(dt, actual_dt, false).unwrap();
+            samples += 1;
+            let reasons = if spring.is_animating() { &[RepaintReason::ActiveAnimation][..] } else { &[][..] };
+            let plan = pacer.plan_repaint_for(reasons, 1000 + samples * 8);
+            let terminal = !spring.is_animating();
+            assert_eq!(plan, if terminal { RepaintPlan::WaitForEvent } else { RepaintPlan::ImmediateNextFrame });
+            // Even on the first idle plan the changed terminal scene must be
+            // offered to the worker. This is a preparation, not a Presented receipt.
+            assert!(damage.prepare(make_scene(rect), 1.5, &textures, Some("guide"), terminal).is_some());
+            if terminal {
+                assert_eq!(rect, start);
+                break;
+            }
+            assert!(samples < 17);
+        }
+        assert_eq!(samples, 13, "four predicted-only repaint steps removed at 120 Hz");
+
+        // Simulate an explicit worker rejection, not a fake Wayland present.
+        // A returned slot and dirty signal force the exact final scene once.
+        let (mut slot, mut dirty) = (false, false);
+        damage.retry_rejected(&mut slot, &mut dirty);
+        assert!(slot && dirty);
+        assert!(damage.prepare(make_scene(start), 1.5, &textures, Some("guide"), true).is_some());
+        let submitted = damage.committed_frames;
+        for tick in 0..120 {
+            assert_eq!(pacer.plan_repaint_for(&[], 1200 + tick * 8), RepaintPlan::WaitForEvent);
+            assert!(damage.prepare(make_scene(start), 1.5, &textures, Some("guide"), true).is_none());
+        }
+        assert_eq!(damage.committed_frames, submitted);
+        assert_eq!(damage.suppressed_frames, 120);
+        // An independent visible producer still changes the submitted scene.
+        assert!(damage.prepare(make_scene(target), 1.5, &textures, Some("guide"), true).is_some());
+    }
+
+    #[test]
     fn w43_oversized_mesh_is_submitted_without_becoming_the_idle_reference() {
         let mut damage = Damage::default();
         let textures = TexturesDelta::default();
