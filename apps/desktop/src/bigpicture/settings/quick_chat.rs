@@ -593,6 +593,12 @@ fn paint_draft_card(painter: &egui::Painter, theme: &Theme, now: f64, scale: f32
     // ink clip slightly for the caret. The owner's hard clip still applies.
     osk::paint_single_line_field(&painter.with_clip_rect(layout.field), layout.field, text, "",
         egui::FontId::proportional(font_px), theme, now, true, caret, selected_all);
+    // The shared painter changes the caret ink every half second, but it
+    // doesn't drive frames itself. Wake only for the next visible phase.
+    if !paint::is_reduced_motion_ctx(painter.ctx()) && now.is_finite() && now >= 0.0 {
+        let delay = (0.5 - now.rem_euclid(0.5)).max(0.001);
+        painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(delay));
+    }
     Some(layout)
 }
 
@@ -707,6 +713,14 @@ fn swap_rects(screen: Rect,s: f32) -> Option<(Rect,[Rect;10])> {
     let cells=std::array::from_fn(|i|Rect::from_min_size(
         pos2(panel.left()+(i%2) as f32*(w+gap),panel.top()+header+gap+(i/2) as f32*(h+gap)),vec2(w,h)));
     cells.iter().all(|r|panel.contains_rect(*r)).then_some((panel,cells))
+}
+
+fn schedule_pending_readback(ctx: &egui::Context, view: &Visit) {
+    // The prefs worker publishes a snapshot but cannot wake the UI itself.
+    // Poll only while a matching readback is still useful, never at frame rate.
+    if view.current.is_none() && !view.changed {
+        ctx.request_repaint_after(std::time::Duration::from_millis(240));
+    }
 }
 
 fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
@@ -826,8 +840,8 @@ fn draw_swap_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,mut view:Visit,
     }
     draft.swap=Some(edit);
     view.draft=Some(draft);
+    schedule_pending_readback(ctx, &view);
     write(ctx,view);
-    ctx.request_repaint();
 }
 /// Host calls with the exclusive OSK input, after row content paint and
 /// before dispatching any underlying row/rail/chrome input. Never send text.
@@ -901,6 +915,11 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     let mut submit = false;
     if can_input {
+        // OSK actions are applied after its paint. Give changed keyboard
+        // state a follow-up frame; an idle draw has no such receipt.
+        if !actions.is_empty() {
+            ctx.request_repaint();
+        }
         submit = apply_draft_actions(&mut state, &mut draft.text, ctx, actions);
     } else {
         draft.text = prior.clone();
@@ -961,14 +980,167 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         draft.failed = false;
     }
     view.draft = Some(draft);
+    schedule_pending_readback(ctx, &view);
     write(ctx, view);
-    ctx.request_repaint();
 }
 
 #[cfg(test)]
 mod tests {
     use crate::test_textures::FrameTextures;
     use super::*;
+
+    #[test]
+    fn w53_m29yu_quick_chat_idle_modals_settle_and_keep_fresh_input() {
+        use crate::bigpicture::{input, steam_skin_switch};
+        use egui::{Event, Key, Modifiers};
+        use std::time::Duration;
+
+        const CHILD: &str = "AURORA_W53_M29YU_QUICK_CHAT_IDLE";
+        const DONE: &str = "w53-m29yu-quick-chat-idle-done";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
+                    "--skip", "--no-auto-login"])
+                .env(CHILD, "1")
+                .output()
+                .expect("launch isolated offline quick-chat fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains(DONE),
+                "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap().expect("private preview profile");
+        store::disable_for_preview().unwrap();
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        app.demo = false;
+        app.state = client::State::default();
+        for event in [
+            client::Event::ConnectingScoped { attempt: 9 },
+            client::Event::LoggedIn { steam_id: 17, account: "quick-chat-idle-fixture".into() },
+            client::Event::LaunchEpoch { owner: 17, epoch: 3 },
+            client::Event::Link(client::Link::Online),
+        ] { app.state.apply(&event); }
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let key = |key, pressed| Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE,
+        };
+        for scale in [1.0, 1.5] {
+            for swapping in [false, true] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                ctx.set_repaint_observer({
+                    let requests = requests.clone();
+                    move |info| requests.lock().unwrap().push(info.delay)
+                });
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.open_settings_at(KEYBOARD, 1.0);
+                let scope = Scope {
+                    owner: 17, epoch: 3, visit: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
+                };
+                let before = prefs::synthetic_snapshot(scope.owner, 41, "");
+                let origin = (31.0, 47.0);
+                { let rows = bp.scroller("rows"); (rows.pos, rows.target) = origin; }
+                let mut render = |bp: &mut BigPicture, now, begin, readback, events: Vec<Event>, mut nav: osk::OskInput| {
+                    let mut first = true;
+                    let mut delays = Vec::new();
+                    let mut actions = Vec::new();
+                    let mut output = ctx.run_ui(
+                        egui::RawInput { focused: true, screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
+                        |ui| {
+                            if !std::mem::take(&mut first) { return; }
+                            let ctx = ui.ctx();
+                            assert!(surface_live(bp, ctx));
+                            let current = if readback { Some(before.clone()) } else { None };
+                            write(ctx, refresh_visit(scope, Pass::read(ctx), current, read(ctx)));
+                            let mut frame = Frame {
+                                app: &mut app, actions: &mut actions, t: ::ui::Theme::default(),
+                                s: scale, view: screen, pad: 24.0, now, x: false, y: false,
+                                lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
+                            };
+                            assert!(super::scope(bp, &frame, ctx) == Some(scope));
+                            if begin {
+                                open(bp, &mut frame, ctx, 0, swapping);
+                                let keyboard = read(ctx).unwrap().draft.unwrap().keyboard;
+                                keyboard.lock().unwrap().nav_sounds = false;
+                            }
+                            for press in input::keyboard(ctx, true) {
+                                nav.handle_press(press, true);
+                            }
+                            // Observe all requests within the actual modal draw, even when an
+                            // unrelated zero delay would hide their source in ViewportOutput.
+                            requests.lock().unwrap().clear();
+                            draw_editor(bp, ui, &mut frame, nav, false, false);
+                            delays = std::mem::take(&mut *requests.lock().unwrap());
+                        },
+                    );
+                    textures.finish(&mut output);
+                    (delays, actions, output.shapes)
+                };
+                let quiet = osk::OskInput::default();
+                render(&mut bp, 1.0, true, true, vec![], quiet);
+                for now in [1.34, 1.60, 1.90, 2.10] {
+                    render(&mut bp, now, false, true, vec![], quiet);
+                }
+                for now in [2.125, 2.625, 3.125] {
+                    let (delays, actions, _) = render(&mut bp, now, false, true, vec![], quiet);
+                    assert!(actions.is_empty());
+                    assert!(!delays.contains(&Duration::ZERO), "idle mode {swapping}, scale {scale}: {delays:?}");
+                    if !swapping {
+                        assert!(delays.contains(&Duration::from_millis(375)), "keep the real caret phase timer: {delays:?}");
+                    } else {
+                        assert!(delays.is_empty(), "stable Swap needs no timer: {delays:?}");
+                    }
+                }
+                let (delays, _, _) = render(&mut bp, 3.25, false, false, vec![], quiet);
+                assert!(delays.contains(&Duration::from_millis(240)));
+                assert!(!delays.contains(&Duration::ZERO), "pending readback uses a bounded retry");
+                render(&mut bp, 3.49, false, true, vec![], quiet);
+
+                if !swapping {
+                    // Reduced motion must not keep a hidden blink ticker alive.
+                    paint::set_reduced_motion_ctx(&ctx, true);
+                    let (delays, _, _) = render(&mut bp, 3.625, false, true, vec![], quiet);
+                    assert!(delays.is_empty(), "reduced-motion idle editor: {delays:?}");
+                    let (_, actions, shapes) = render(&mut bp, 3.75, false, true, vec![Event::Text("\u{00e9}".into())], quiet);
+                    assert!(actions.is_empty());
+                    let view = read(&ctx).unwrap();
+                    assert_eq!(view.current.as_ref().unwrap().slots[0], "");
+                    assert_eq!(view.draft.unwrap().text, "\u{00e9}");
+                    assert!(shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "\u{00e9}")
+                    }), "first fresh character paints on the same frame");
+                    let (_, actions, _) = render(&mut bp, 3.85, false, true, vec![key(Key::Enter, true)], quiet);
+                    assert!(actions.iter().any(|action| matches!(action, Action::Toast(_))),
+                        "fresh Save reaches the real offline-guarded write path");
+                    assert_eq!(read(&ctx).unwrap().draft.unwrap().text, "\u{00e9}", "denied write retains the draft");
+                } else {
+                    let nav = |dir, confirm| osk::OskInput { dir, confirm, ..Default::default() };
+                    render(&mut bp, 3.75, false, true, vec![], nav(None, true));
+                    render(&mut bp, 3.85, false, true, vec![], nav(Some(Dir::Right), false));
+                    render(&mut bp, 3.95, false, true, vec![], nav(None, true));
+                    assert_eq!(read(&ctx).unwrap().draft.unwrap().swap.unwrap().pair(), Some((0, 1)),
+                        "fresh D-pad gestures still select slots after idle");
+                }
+                let restore = if swapping { swap_id() } else { field_id(0) };
+                render(&mut bp, 4.1, false, true, vec![key(Key::Escape, true)], quiet);
+                assert!(read(&ctx).unwrap().draft.is_none());
+                assert_eq!(bp.focus.current, Some(restore));
+                assert_eq!(bp.settings.last_focus, Some(restore));
+                let rows = bp.scroller("rows");
+                assert_eq!((rows.pos, rows.target), origin);
+            }
+        }
+        println!("{DONE}");
+    }
 
     #[test]
     fn quick_chat_keys_are_exact_unique_and_public() {
