@@ -230,19 +230,6 @@ pub(super) mod tests {
         event
     }
 
-    fn finish_frame(ctx: &Context, frame: &mut egui::FullOutput) {
-        let textures = ctx.data_mut(|data| {
-            data.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<crate::test_textures::FrameTextures>>>(
-                Id::new("osk-draft-text-frame-textures"),
-            )
-            .clone()
-        });
-        textures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .finish(frame);
-    }
-
     pub(in super::super) fn run(state: &mut DraftTextInput, ctx: &Context, events: Vec<Event>, accept: bool) -> (String, bool, Vec<Event>) {
         let mut result = None;
         let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
@@ -251,7 +238,7 @@ pub(super) mod tests {
                 result = Some((text, blocked, ui.input(|i| i.events.clone())));
             }
         });
-        finish_frame(ctx, &mut frame);
+        crate::test_textures::finish_frame(ctx, &mut frame);
         result.unwrap()
     }
 
@@ -389,7 +376,7 @@ pub(super) mod tests {
         assert_eq!(run(&mut state, &ctx, vec![down.clone()], true).2, vec![down.clone()]);
         assert_eq!(run(&mut state, &ctx, vec![repeat.clone()], true).2, vec![repeat.clone()]);
         let mut frame = ctx.run_ui(egui::RawInput::default(), |_| {});
-        finish_frame(&ctx, &mut frame);
+        crate::test_textures::finish_frame(&ctx, &mut frame);
         assert!(run(&mut state, &ctx, vec![repeat.clone()], true).2.is_empty());
         let _ = run(&mut state, &ctx, vec![up.clone(), down.clone()], true);
         let _ = run(&mut state, &ctx, vec![], false);

@@ -84,7 +84,6 @@ mod w45_property_controller_layout_tests {
     #[test]
     fn compact_150_percent_keeps_long_title_note_and_value_in_same_card() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(RawInput::default(), |ui| {
             let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 800.0));
             let painter = Painter::new(ui.ctx().clone(), LayerId::background(), rect);
@@ -113,13 +112,12 @@ mod w45_property_controller_layout_tests {
                 assert!(layout.text.iter().all(|galley| !galley.elided));
             }
         });
-        textures.finish(&mut out);
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
     fn ordinary_wide_card_retains_the_existing_presentation() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(RawInput::default(), |ui| {
             let painter = Painter::new(ui.ctx().clone(), LayerId::background(), Rect::EVERYTHING);
             for odin in [false, true] {
@@ -130,7 +128,7 @@ mod w45_property_controller_layout_tests {
                 ).is_none());
             }
         });
-        textures.finish(&mut out);
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 }
 

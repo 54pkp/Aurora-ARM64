@@ -6831,7 +6831,6 @@ fn w52_m23_selector_focus_and_fixed_key_capture_do_not_cross_owners() {
     use egui::{Context, Event, Key, Modifiers, RawInput, ViewportId};
 
     let ctx = Context::default();
-    let mut textures = crate::test_textures::FrameTextures::default();
     let visit = Visit { owner: 17, game: 42, opened: 51 };
     let target = ("controller-37", 9);
     let old = device_selection_id(visit, 10, true, false, target.0, target.1);
@@ -6853,7 +6852,7 @@ fn w52_m23_selector_focus_and_fixed_key_capture_do_not_cross_owners() {
         chords::store_draft(ctx, Some(Draft::new(scope, Which::Guide,
             MenuChords::default(), ctx.cumulative_frame_nr())));
     });
-    textures.finish(&mut out);
+    crate::test_textures::finish_frame(&ctx, &mut out);
 
     let mut selection = Some(target);
     let mut out = ctx.run_ui(RawInput { events: vec![key(true, false)], ..Default::default() }, |ui| {
@@ -6872,17 +6871,17 @@ fn w52_m23_selector_focus_and_fixed_key_capture_do_not_cross_owners() {
         ctx.input_mut(|i| i.events.push(key(true, false)));
         assert!(!crate::bigpicture::exit_shortcut(ctx));
     });
-    textures.finish(&mut out);
+    crate::test_textures::finish_frame(&ctx, &mut out);
     for event in [key(true, true), key(false, false)] {
         let mut out = ctx.run_ui(RawInput { events: vec![event], ..Default::default() }, |ui| {
             assert!(!crate::bigpicture::exit_shortcut(ui.ctx()));
         });
-        textures.finish(&mut out);
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
     let mut out = ctx.run_ui(RawInput { events: vec![key(true, false)], ..Default::default() }, |ui| {
         assert!(crate::bigpicture::exit_shortcut(ui.ctx()));
     });
-    textures.finish(&mut out);
+    crate::test_textures::finish_frame(&ctx, &mut out);
 }
 
 fn commit_device_row(picker: &mut Picker, endpoint: NativeEndpoint, gyro: bool) -> bool {
@@ -16246,7 +16245,6 @@ mod tests {
         p.selection.items.pop();
 
         let ctx = egui::Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 760.0));
         let key = |index| Id::unique(("cached-community-fixture", index));
         let mut focus = Focus::default();
@@ -16259,7 +16257,7 @@ mod tests {
             assert!(bottom > column.top() && bottom < screen.bottom());
             assert!(focus.exists(key(2)));
         });
-        textures.finish(&mut output);
+        crate::test_textures::finish_frame(&ctx, &mut output);
         let painted = |label: &str| output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text().contains(label)));
         assert!(painted(&format!("{} · {full_title}", t!("Community"))));
@@ -16893,7 +16891,6 @@ mod w25_native_card_tests {
         let close = Id::new("motion-test-close");
         for s in [1.0, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
-            let mut textures = crate::test_textures::FrameTextures::default();
             let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
             let mut focus = Focus::default();
             let mut target = None;
@@ -16912,7 +16909,7 @@ mod w25_native_card_tests {
                     dismissed |= draw_odin_motion(ui, &mut focus, view, s, close, frame != 0,
                         (frame < 2).then_some([40.0, -60.0, 20.0]), None) == MotionChoice::Close;
                 });
-                textures.finish(&mut out);
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(dismissed, frame == 1 || frame == 3);
                 let rect = ctx.read_response(close).unwrap().rect;
                 assert!(view.contains_rect(rect));
@@ -16934,7 +16931,6 @@ mod w25_native_card_tests {
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         for s in [0.85, 1.0, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
-            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             let mut motion = OdinMotion::new(4, (1, 1), |_| {});
             let mut frame = |state: OdinBias, dir: Option<Dir>, press: bool,
@@ -16958,7 +16954,7 @@ mod w25_native_card_tests {
                         motion.rates, Some(state));
                     if choice != MotionChoice::Stay { result = choice; }
                 });
-                textures.finish(&mut out);
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let primary = ctx.read_response(close.with(bias_control(state).1)).unwrap().rect;
                 let end = ctx.read_response(close).unwrap().rect;
                 assert!(view.contains_rect(primary) && view.contains_rect(end) && primary.right() < end.left());
@@ -17054,7 +17050,6 @@ mod w25_native_card_tests {
         use crate::bigpicture::{focus::Focus, steam_ui::controller as c};
         use client::pads::{GyroOverview as G, OdinGyroStatus as O};
         let ctx = egui::Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1800.0));
         let opener = c::overview_gyro_id(42);
         for state in [O::Waiting, O::Reporting, O::Unavailable] {
@@ -17083,7 +17078,7 @@ mod w25_native_card_tests {
                     focus.begin(ui, None, true);
                     action = c::draw_controller_overview_mode(ui, &mut focus, view, 0.0, scale, &model, None).1;
                 });
-                textures.finish(&mut out);
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert!(action.is_none() && ctx.read_response(opener).is_none());
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                     if t.galley.text() == label && !t.galley.elided)), "{label} at {scale}");
@@ -17108,7 +17103,7 @@ mod w25_native_card_tests {
                     let intent = c::draw_controller_overview_mode(ui, &mut focus, view, 0.0, 1.0, &model, None).1;
                     if ui.ctx().current_pass_index() == 0 { action = intent; }
                 });
-                textures.finish(&mut out);
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 assert_eq!(action, expected);
                 assert!(ctx.read_response(opener).is_none());
             }
@@ -17327,7 +17322,6 @@ fn w52_stick_ring_dual_card_focus_return_and_scaled_long_text(){
     // separately; the clipped portion never constitutes a full hit target.
     for scale in [1.0,1.25,1.42,1.5] {
         let ctx=egui::Context::default();
-        let mut textures=crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,680.0));
         let card=Rect::from_min_size(pos2(20.0,100.0),vec2(440.0*scale,64.0*scale));
         let expected=cfg_paint::BindingRowControlLayout::compute(card,scale);
@@ -17343,7 +17337,7 @@ fn w52_stick_ring_dual_card_focus_return_and_scaled_long_text(){
             assert!(!editor_control_fully_visible(actual.primary_btn,clip,actual.primary_btn.intersect(clip)));
             assert!(editor_control_fully_visible(actual.primary_btn,card,actual.primary_btn));
         });
-        textures.finish(&mut out);
+        crate::test_textures::finish_frame(&ctx,&mut out);
         let text_clip=|label:&str|out.shapes.iter().find_map(|shape|match &shape.shape{
             egui::Shape::Text(t) if t.galley.job.text==label=>Some(shape.clip_rect),
             _=>None,

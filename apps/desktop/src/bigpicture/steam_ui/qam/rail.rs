@@ -664,7 +664,6 @@ mod tests {
     #[test]
     fn w52_qam_removed_actual_bar_focus_cannot_step_or_activate_old_body() {
         let ctx=egui::Context::default();
-        let mut textures=crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(900.0,500.0));
         let mut focus=Focus::default();
         let current=Id::new("current tab");
@@ -689,7 +688,7 @@ mod tests {
                 focus.mark_steppable(body);
                 focus.end(&[current],current);
             });
-            textures.finish(&mut out);
+            crate::test_textures::finish_frame(&ctx,&mut out);
             (hit,step,focus.current)
         };
         focus.current=Some(old);
@@ -702,7 +701,6 @@ mod tests {
     #[test]
     fn w52_qam_partial_slot_is_neither_touch_nor_confirm_target() {
         let ctx = egui::Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(700.0, 500.0));
         let rect = Rect::from_min_size(pos2(70.0, 350.0), vec2(60.0, 60.0));
         let short = Rect::from_min_max(screen.min, pos2(screen.right(), 400.0));
@@ -723,7 +721,7 @@ mod tests {
                 hit = (actual.activated, complete);
                 focus.end(&[id], id);
             });
-            textures.finish(&mut out);
+            crate::test_textures::finish_frame(&ctx, &mut out);
             hit
         };
         let pointer = |pressed| egui::Event::PointerButton {
@@ -793,7 +791,6 @@ mod tests {
 
     struct Harness {
         ctx: egui::Context,
-        textures: crate::test_textures::FrameTextures,
         focus: Focus,
         value: i32,
         time: f64,
@@ -803,7 +800,6 @@ mod tests {
         fn new() -> Self {
             Self {
                 ctx: egui::Context::default(),
-                textures: crate::test_textures::FrameTextures::default(),
                 focus: Focus::default(),
                 value: 5,
                 time: 1.0,
@@ -869,7 +865,7 @@ mod tests {
                     observed = Some((self.focus.current, frame.step.1, frame.previous_focus));
                 },
             );
-            self.textures.finish(&mut out);
+            crate::test_textures::finish_frame(&self.ctx, &mut out);
             observed.expect("headless QAM rendered")
         }
     }
@@ -908,10 +904,9 @@ mod tests {
             assert!(layout.viewport.contains_rect(row_rect));
 
             let ctx = egui::Context::default();
-            let mut textures = crate::test_textures::FrameTextures::default();
             let mut focus = Focus::default();
             focus.current = Some(settings);
-            let mut render = |focus: &mut Focus, time: f64, dir: Option<Dir>, events: Vec<egui::Event>| {
+            let render = |focus: &mut Focus, time: f64, dir: Option<Dir>, events: Vec<egui::Event>| {
                 let mut state = None;
                 let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(full), time: Some(time), events, focused: true, ..Default::default() },
@@ -937,7 +932,7 @@ mod tests {
                         state = Some((focus.current, focus.by_pointer, activated_tab, body_hit.activated));
                     },
                 );
-                textures.finish(&mut out);
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 state.expect("calibrated rail rendered")
             };
 
@@ -967,7 +962,6 @@ mod tests {
     #[test]
     fn w41a_rail_right_prefers_registered_page_not_the_fixed_banner_or_first_battery() {
         let ctx = egui::Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let tab = keys()[1];
         let view = Id::unique(("bp-qa-view", 553420_u32));
         let battery = Id::unique(("bp-qa", "perf-battery"));
@@ -990,7 +984,7 @@ mod tests {
                 assert_eq!(focus.current, Some(game));
                 assert!(focus.moved);
             });
-            textures.finish(&mut out);
+            crate::test_textures::finish_frame(&ctx, &mut out);
         }
     }
 

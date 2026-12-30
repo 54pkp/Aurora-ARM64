@@ -823,7 +823,6 @@ mod tests {
     #[test]
     fn w52_gap11_escape_beats_existing_focus_activation_in_actual_timeline() {
         let ctx = egui::Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut focus = Focus::default();
         let id = Id::unique("w52-gap11-cancel-sheet");
@@ -839,14 +838,13 @@ mod tests {
             assert!(matches!(timeline(ui, &mut focus, id, screen, 1., Demo::default(),
                 program, false, false).action, Some(Action::Back)));
         });
-        textures.finish(&mut out);
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
     fn w52_gap11_rail_release_requires_current_layout_and_fresh_press() {
         use egui::{Event, Modifiers, PointerButton};
         let ctx = egui::Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut focus = Focus::default();
         let id = Id::unique("w52-gap11-rail");
@@ -865,7 +863,7 @@ mod tests {
                     result = slider(ui, &mut focus, id, row, "Delay", 0, 0, 2000, 1.,
                         p, 200, first);
                 });
-            textures.finish(&mut out);
+            crate::test_textures::finish_frame(&ctx, &mut out);
             result
         };
         assert_eq!(frame(vec![], program, false), None);
@@ -879,7 +877,6 @@ mod tests {
     #[test]
     fn w196_gap11_preview_slider_and_persistent_track_emit_distinct_actions() {
         let ctx = egui::Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut focus = Focus::default();
         let id = Id::unique("gap11-timing-fixture");
@@ -913,7 +910,7 @@ mod tests {
                     .action;
                 },
             );
-            textures.finish(&mut out);
+            crate::test_textures::finish_frame(&ctx, &mut out);
             action
         };
         assert!(matches!(
@@ -933,7 +930,6 @@ mod tests {
     #[test]
     fn w196_gap11_keyboard_focus_and_selection_use_the_same_keycap() {
         let ctx = egui::Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920., 1080.));
         let mut focus = Focus::default();
@@ -956,7 +952,7 @@ mod tests {
                     }
                 },
             );
-            textures.finish(&mut frame_out);
+            crate::test_textures::finish_frame(&ctx, &mut frame_out);
             assert_eq!(focus.current, Some(id.with(key)));
         }
         assert_eq!(picked, Some((5, 1)));

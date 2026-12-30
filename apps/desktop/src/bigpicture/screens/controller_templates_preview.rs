@@ -631,7 +631,6 @@ mod tests {
     #[test]
     fn w50_template_long_name_wraps_full_card_at_150_percent_without_rebinding() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let current = origin(54321);
         let mut bp = virtual_controller(&ctx,current.game);
         let title = format!("{} last", "Fixture 界 controller name ".repeat(6));
@@ -639,7 +638,7 @@ mod tests {
         let next_id = template_id(panel_id(&current,0),ControllerTemplateId::OfficialGameDefault);
         let mut first=Rect::NOTHING;
         let mut second=Rect::NOTHING;
-        let shapes = frame(&ctx, &mut textures, |ui| {
+        let shapes = frame(&ctx, |ui| {
             bp.focus.begin(ui,None,false);
             let clip=Rect::from_min_size(pos2(24.0,0.0),vec2(320.0,720.0)).intersect(ui.clip_rect());
             let (r,activated)=template_option(&mut bp,ui,row_id,clip.left(),8.0,clip.width(),clip,&title,None,1.5);
@@ -665,14 +664,13 @@ mod tests {
     #[test]
     fn w52_community_copy_action_wraps_title_and_provenance_at_150_percent() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let owner = origin(54321);
         let mut bp = virtual_controller(&ctx, owner.game);
         let id = Id::unique("synthetic-community-copy");
         let title = "Eine vollständige lokale Kopie für diesen ausgewählten Controller speichern";
         let note = "Die derzeit aktive Belegung bleibt dabei vollständig unverändert.";
         let mut row = Rect::NOTHING;
-        let shapes = frame(&ctx, &mut textures, |ui| {
+        let shapes = frame(&ctx, |ui| {
             bp.focus.begin(ui, None, false);
             let clip = Rect::from_min_size(pos2(12.0, 0.0), vec2(264.0, 450.0)).intersect(ui.clip_rect());
             let (rect, hit) = preview_action(&mut bp, ui, id, clip.left(), 32.0, clip.width(),
@@ -717,23 +715,14 @@ mod tests {
 
     fn view() -> Rect { Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.)) }
 
-    fn frame_input(
-        ctx: &Context,
-        textures: &mut crate::test_textures::FrameTextures,
-        events: Vec<egui::Event>,
-        run: impl FnMut(&mut Ui),
-    ) -> Vec<egui::epaint::ClippedShape> {
+    fn frame_input(ctx: &Context, events: Vec<egui::Event>, run: impl FnMut(&mut Ui)) -> Vec<egui::epaint::ClippedShape> {
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(view()), events, ..Default::default() }, run);
-        textures.finish(&mut out);
+        crate::test_textures::finish_frame(ctx, &mut out);
         out.shapes
     }
 
-    fn frame(
-        ctx: &Context,
-        textures: &mut crate::test_textures::FrameTextures,
-        run: impl FnMut(&mut Ui),
-    ) -> Vec<egui::epaint::ClippedShape> {
-        frame_input(ctx, textures, Vec::new(), run)
+    fn frame(ctx: &Context, run: impl FnMut(&mut Ui)) -> Vec<egui::epaint::ClippedShape> {
+        frame_input(ctx, Vec::new(), run)
     }
 
     fn enter_edge(pressed: bool) -> egui::Event {
@@ -811,7 +800,6 @@ mod tests {
     #[test]
     fn m5_templates_readonly_real_builtin_preview_back_preserves_exact_return_focus() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp = virtual_controller(&ctx, 54321);
         let current = origin(54321);
         let rect = Rect::from_min_size(pos2(200., 100.), vec2(450., 54.));
@@ -820,7 +808,7 @@ mod tests {
         bp.focus.by_pointer = false;
         // Opening the page pauses Focus and clears its previous geometry.
         // A real A on the restoration frame must not open the panel.
-        frame_input(&ctx, &mut textures, vec![enter_edge(true)], |ui| {
+        frame_input(&ctx, vec![enter_edge(true)], |ui| {
             bp.focus.begin(ui, None, frame_confirm(ui, true));
             let clip = view().intersect(ui.clip_rect());
             assert!(rect.intersect(clip).is_positive());
@@ -829,11 +817,11 @@ mod tests {
             assert!(!open_from_hit(&mut bp, ui, current.clone(), rect, hit.activated));
         });
         assert!(!is_open(&bp));
-        frame_input(&ctx, &mut textures, vec![enter_edge(false)], |ui| {
+        frame_input(&ctx, vec![enter_edge(false)], |ui| {
             bp.focus.begin(ui, None, frame_confirm(ui, false));
             assert!(!bp.focus.item(ui, opener, rect, view().intersect(ui.clip_rect()), Place::Page).activated);
         });
-        frame_input(&ctx, &mut textures, vec![enter_edge(true)], |ui| {
+        frame_input(&ctx, vec![enter_edge(true)], |ui| {
             bp.focus.begin(ui, None, frame_confirm(ui, true));
             let hit = bp.focus.item(ui, opener, rect, view().intersect(ui.clip_rect()), Place::Page);
             assert!(hit.activated, "the visible opener must accept a new controller press");
@@ -845,12 +833,12 @@ mod tests {
         // The newly opened list needs its own visible frame; only then is
         // the real template option eligible to consume a subsequent A.
         bp.focus.current = Some(template_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, option));
-        frame_input(&ctx, &mut textures, vec![enter_edge(false)], |ui| {
+        frame_input(&ctx, vec![enter_edge(false)], |ui| {
             bp.focus.begin(ui, None, frame_confirm(ui, false));
             assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
         });
         assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
-        let shapes = frame_input(&ctx, &mut textures, vec![enter_edge(true)], |ui| {
+        let shapes = frame_input(&ctx, vec![enter_edge(true)], |ui| {
             bp.focus.begin(ui, None, frame_confirm(ui, true));
             assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
         });
@@ -858,7 +846,7 @@ mod tests {
         assert!(has_text(&shapes, t!("Read-only")) && has_text(&shapes, t!("Unavailable")));
         assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::Preview(option));
         assert_eq!(get_scroll(&mut bp), (0.0, 0.0));
-        let shapes = frame_input(&ctx, &mut textures, vec![enter_edge(false)], |ui| {
+        let shapes = frame_input(&ctx, vec![enter_edge(false)], |ui| {
             bp.focus.begin(ui, None, frame_confirm(ui, false));
             assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
         });
@@ -867,7 +855,7 @@ mod tests {
         assert!(!has_text(&shapes, "Apply template") && !has_text(&shapes, "Undo"));
         // A constrained 150% viewport must report the full wrapped content
         // extent to the existing page scroller; it is still a read-only view.
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             let compact = Rect::from_min_size(Pos2::ZERO, vec2(680., 420.));
             bp.focus.begin(ui, None, false);
             let extent = draw(&mut bp, ui, Some(&current), compact, 30., 0., 620., 1.5, egui::Color32::WHITE).unwrap();
@@ -875,7 +863,7 @@ mod tests {
             assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen,Screen::Preview(option));
         });
 
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             let mut input = vec![(Press::A, false), (Press::B, false), (Press::A, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut input, true));
             assert!(input.is_empty());
@@ -885,33 +873,32 @@ mod tests {
         assert_eq!(bp.focus.current, Some(template_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, option)));
         assert_eq!(get_scroll(&mut bp), (13., 37.));
 
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             bp.back(1.0);
             assert_eq!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE), Some(0.0));
         });
         // The overview's first paint proves it is still this exact visit.
-        frame(&ctx, &mut textures, |_| restore_opener(&mut bp, &current));
+        frame(&ctx, |_| restore_opener(&mut bp, &current));
         assert_eq!(bp.focus.current, Some(opener_id(current.game)));
         assert_eq!(get_scroll(&mut bp), (29., 51.));
-        frame(&ctx, &mut textures, |_| bp.back(2.0)); // separate deliberate gesture/frame
+        frame(&ctx, |_| bp.back(2.0)); // separate deliberate gesture/frame
         assert_eq!(bp.page(), Page::Game(current.game));
     }
 
     #[test]
     fn w52_scrolled_template_back_is_the_only_action_at_150_percent() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let current = origin(54321);
         let mut bp = virtual_controller(&ctx, current.game);
         let template = ControllerTemplateId::NintendoFaceLayout;
-        frame(&ctx, &mut textures, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
-        frame(&ctx, &mut textures, |_| {
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        frame(&ctx, |_| {
             set_scroll(&mut bp, (13., 37.));
             assert!(update(&mut bp, Intent::Preview(template)));
         });
         let small = Rect::from_min_size(pos2(10., 10.), vec2(405., 330.));
         let back = back_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, Screen::Preview(template));
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             let mut direction = vec![(Press::Move(Dir::Down), false), (Press::A, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut direction, true));
             assert_eq!(direction, [(Press::Scroll(1), false)]);
@@ -925,14 +912,14 @@ mod tests {
             assert!(!bp.focus.exists(Id::unique(("bp-controller-template-detail",
                 current.game, template.as_str(), 0usize))));
         });
-        frame_input(&ctx, &mut textures, vec![enter_edge(true)], |ui| {
+        frame_input(&ctx, vec![enter_edge(true)], |ui| {
             bp.focus.begin(ui, None, frame_confirm(ui, true));
             assert!(draw(&mut bp, ui, Some(&current), small, 30., -280., 360., 1.5,
                 egui::Color32::WHITE).is_some());
             assert!(handle_direct_back(&mut bp), "same-frame Back cannot leave this returned list");
             assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
         });
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             bp.focus.begin(ui, None, false);
             draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1.,
                 egui::Color32::WHITE).unwrap();
@@ -944,12 +931,11 @@ mod tests {
     #[test]
     fn w52_template_back_reveals_exact_card_after_reflow() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let current = origin(54321);
         let mut bp = virtual_controller(&ctx, current.game);
         let template = ControllerTemplateId::ALL[ControllerTemplateId::ALL.len() - 1];
-        frame(&ctx, &mut textures, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
-        frame(&ctx, &mut textures, |_| {
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        frame(&ctx, |_| {
             set_scroll(&mut bp, (80.0, 80.0));
             assert!(update(&mut bp, Intent::Preview(template)));
         });
@@ -957,7 +943,7 @@ mod tests {
         let compact = Rect::from_min_size(Pos2::ZERO, vec2(410.0, 220.0));
         let card = template_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, template);
         let mut previous_top = None;
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             bp.focus.begin(ui, None, false);
             let mut presses = vec![(Press::B, false), (Press::A, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut presses, true) && presses.is_empty());
@@ -971,7 +957,7 @@ mod tests {
         assert_eq!(position, 80.0);
         assert!(target > position);
         set_scroll(&mut bp, (target, target)); // the existing scroller reaches its requested target
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             bp.focus.begin(ui, None, false);
             draw(&mut bp, ui, Some(&current), compact, 30.0, -target, 350.0, 1.5, egui::Color32::WHITE).unwrap();
             assert_eq!(bp.focus.current, Some(card));
@@ -985,13 +971,12 @@ mod tests {
     #[test]
     fn w52_unavailable_default_still_has_back_offline_but_no_layout_or_apply() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let current = Origin { actor_login: 0, online: false, ..origin(54321) };
         let mut bp = virtual_controller(&ctx, current.game);
         let template = ControllerTemplateId::OfficialGameDefault;
-        frame(&ctx, &mut textures, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
-        frame(&ctx, &mut textures, |_| assert!(update(&mut bp, Intent::Preview(template))));
-        let shapes = frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        frame(&ctx, |_| assert!(update(&mut bp, Intent::Preview(template))));
+        let shapes = frame(&ctx, |ui| {
             bp.focus.begin(ui, None, false);
             assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1.,
                 egui::Color32::WHITE).is_some());
@@ -999,7 +984,7 @@ mod tests {
         });
         assert!(has_text(&shapes, t!("Unavailable")) && has_text(&shapes, t!("Back")));
         assert!(!has_text(&shapes, "Apply") && !has_text(&shapes, "Nintendo ABXY"));
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             let mut input = vec![(Press::B, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut input, true));
             assert!(input.is_empty());
@@ -1013,10 +998,9 @@ mod tests {
     #[test]
     fn w51_readonly_template_opener_requires_full_visible_geometry() {
         let ctx=Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let current=origin(54321);
         let mut bp=virtual_controller(&ctx,current.game);
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             let clip=ui.clip_rect();
             let partial=Rect::from_min_size(pos2(clip.left()+20.0,clip.bottom()-12.0),vec2(300.0,54.0));
             assert!(partial.intersect(clip).is_positive());
@@ -1024,7 +1008,7 @@ mod tests {
             assert!(!open_from_hit(&mut bp,ui,current.clone(),partial,true));
             assert!(!is_open(&bp));
         });
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             let clip=ui.clip_rect();
             let full=Rect::from_min_size(clip.min+vec2(20.0,20.0),vec2(300.0,54.0));
             assert!(clip.contains_rect(full));
@@ -1036,17 +1020,16 @@ mod tests {
     #[test]
     fn w40_readonly_template_direct_back_cannot_cascade_same_frame() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let current = origin(54321);
         let mut bp = virtual_controller(&ctx, current.game);
-        frame(&ctx, &mut textures, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
-        frame(&ctx, &mut textures, |_| assert!(update(&mut bp, Intent::Preview(ControllerTemplateId::NintendoFaceLayout))));
-        frame(&ctx, &mut textures, |_| {
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        frame(&ctx, |_| assert!(update(&mut bp, Intent::Preview(ControllerTemplateId::NintendoFaceLayout))));
+        frame(&ctx, |_| {
             assert!(handle_direct_back(&mut bp));
             assert!(handle_direct_back(&mut bp));
             assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
         });
-        frame(&ctx, &mut textures, |_| {
+        frame(&ctx, |_| {
             assert!(handle_direct_back(&mut bp));
             assert!(handle_direct_back(&mut bp));
             assert!(!is_open(&bp));
@@ -1057,11 +1040,10 @@ mod tests {
     #[test]
     fn w52_prepaint_back_cannot_restore_old_template_card_in_another_login() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let owner = origin(54321);
         let mut bp = virtual_controller(&ctx, owner.game);
-        frame(&ctx, &mut textures, |ui| assert!(open_from_hit(&mut bp, ui, owner.clone(), view(), true)));
-        frame(&ctx, &mut textures, |_| {
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, owner.clone(), view(), true)));
+        frame(&ctx, |_| {
             set_scroll(&mut bp, (58., 63.));
             assert!(update(&mut bp, Intent::Preview(ControllerTemplateId::NintendoFaceLayout)));
         });
@@ -1069,7 +1051,7 @@ mod tests {
         let new_focus = Id::unique("next-login-card");
         bp.focus.current = Some(new_focus);
         set_scroll(&mut bp, (5., 8.));
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             let mut input = vec![(Press::B, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut input, true) && input.is_empty());
             assert_eq!(bp.focus.current, Some(new_focus));
@@ -1085,11 +1067,10 @@ mod tests {
     #[test]
     fn w45_template_return_does_not_replay_into_reconnected_same_app() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let current = origin(54321);
         let mut bp = virtual_controller(&ctx, current.game);
-        frame(&ctx, &mut textures, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
-        frame(&ctx, &mut textures, |_| assert!(handle_direct_back(&mut bp)));
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        frame(&ctx, |_| assert!(handle_direct_back(&mut bp)));
         assert!(bp.settings.controller_templates.return_to.is_some());
         let other = Id::unique("synthetic-other-focus");
         bp.focus.current = Some(other);
@@ -1109,7 +1090,6 @@ mod tests {
     #[test]
     fn m5_templates_readonly_retires_wrong_owner_game_or_wake_without_opening_editor() {
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let first = origin(54321);
         let (source, wake) = Input::test_pair();
         for changed in [
@@ -1121,14 +1101,14 @@ mod tests {
             { wake(crate::odin_resume::Action::Resume); Origin { wake: Some(source.stamp()), ..first.clone() } },
         ] {
             let mut bp = virtual_controller(&ctx, first.game);
-            frame(&ctx, &mut textures, |ui| {
+            frame(&ctx, |ui| {
                 let rect = Rect::from_min_size(pos2(200., 100.), vec2(450., 54.));
                 assert!(open_from_hit(&mut bp, ui, first.clone(), rect, true));
             });
             let next_focus = Id::unique("replacement-page-focus");
             bp.focus.current = Some(next_focus);
             set_scroll(&mut bp, (11.0, 17.0));
-            frame(&ctx, &mut textures, |ui| {
+            frame(&ctx, |ui| {
                 assert_eq!(draw(&mut bp, ui, Some(&changed), view(), 40., 0., 900., 1., egui::Color32::WHITE), Some(0.0));
                 assert!(transition_frame(&bp, ui.ctx()));
             });
@@ -1141,7 +1121,7 @@ mod tests {
         let mut bp = virtual_controller(&ctx, first.game);
         bp.skin.set_skin(ActiveSkin::AuroraDefault);
         bp.sync_skin_with_ctx(&ctx);
-        frame(&ctx, &mut textures, |ui| {
+        frame(&ctx, |ui| {
             assert!(!open_from_hit(&mut bp, ui, first.clone(), view(), true));
         });
     }

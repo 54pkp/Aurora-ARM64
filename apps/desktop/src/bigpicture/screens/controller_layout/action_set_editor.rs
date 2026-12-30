@@ -453,7 +453,6 @@ mod tests{
         let label = document_rows(&doc).into_iter().find(|(row, _, enabled)| row == &op && *enabled).unwrap().1;
         assert_eq!(label.lines().count(), 3);
         let ctx = egui::Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let mut result = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(530.0, 1100.0))),
             ..Default::default() }, |ui| {
             let painter = ui.painter();
@@ -472,7 +471,7 @@ mod tests{
             assert!(next > editor_start.y + 18.0*1.5*4.0, "the original four-line cap would hide part of the scope");
             assert!(painter.clip_rect().contains_rect(row.card));
         });
-        textures.finish(&mut result);
+        crate::test_textures::finish_frame(&ctx, &mut result);
         let text = result.shapes.iter().find_map(|clipped| match &clipped.shape {
             egui::Shape::Text(text) if text.galley.job.text == label => Some((text, clipped.clip_rect)),
             _ => None,

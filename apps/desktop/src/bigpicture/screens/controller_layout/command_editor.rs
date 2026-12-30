@@ -508,7 +508,6 @@ mod tests {
         use egui::{Context,Id,Pos2,Rect,RawInput,Event,PointerButton,Modifiers,vec2};
         for scale in [1.0,1.42,1.5] {
             let ctx=Context::default();
-            let mut textures=crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             paint::set_reduced_motion_ctx(&ctx,true);
             let screen=Rect::from_min_size(Pos2::ZERO,vec2(900.0,500.0));
@@ -530,7 +529,7 @@ mod tests {
                     let hit=focus.current.and_then(|id|ui.ctx().read_response(id)).map(|r|r.interact_rect);
                     result=(outcome,allow,hit);
                 });
-                textures.finish(&mut out);
+                crate::test_textures::finish_frame(&ctx,&mut out);
                 result
             };
             let open=frame(&mut d,vec![],false);
@@ -572,7 +571,6 @@ mod tests {
     fn w52_native_command_real_keyboard_hold_drains_across_b_and_fresh_edge_rearms(){
         use egui::{Context,Event,Key,Modifiers,RawInput,Rect,Pos2,vec2};
         let ctx=Context::default();
-        let mut textures=crate::test_textures::FrameTextures::default();
         let mut draft=Draft::new(Some(NativeTarget::X),None).unwrap();
         draft.choose(Row::Main(1));
         draft.choose(Row::EditTarget(Slot::Main(1)));
@@ -585,7 +583,7 @@ mod tests {
                 let (neutral,repeat)=raw_neutral(ui,pad_neutral);
                 armed=d.allow_pass(ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard(),neutral,repeat);
             });
-            textures.finish(&mut out);armed
+            crate::test_textures::finish_frame(&ctx,&mut out);armed
         };
         let key=|pressed,repeat|Event::Key{key:Key::Enter,physical_key:None,pressed,repeat,modifiers:Modifiers::NONE};
         assert!(!frame(&mut draft,vec![key(true,false)],false));
@@ -605,7 +603,6 @@ mod tests {
         use Row::*;
 
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         let program = NativeCommandProgram { commands: vec![NativeCommand {
             id: 17, target: NativeTarget::X,
             activator: NativeActivator::LongPress { hold_ms: 1500 },
@@ -629,7 +626,7 @@ mod tests {
                     neutral, pass,
                 );
             });
-            textures.finish(&mut output);
+            crate::test_textures::finish_frame(&ctx, &mut output);
             allowed
         };
         assert!(!frame(&mut draft, true, vec![], false)); // first neutral arms

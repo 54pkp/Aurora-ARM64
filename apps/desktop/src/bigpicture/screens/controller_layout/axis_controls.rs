@@ -495,7 +495,6 @@ mod tests {
         use egui::{Context, Event, Id, Key, Modifiers, Pos2, RawInput, vec2};
 
         let ctx = Context::default();
-        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0));
@@ -521,7 +520,7 @@ mod tests {
                 let hit = focus.current.and_then(|id| ui.ctx().read_response(id)).map(|r| r.interact_rect);
                 result = (outcome, focus.current, hit);
             });
-            textures.finish(&mut output);
+            crate::test_textures::finish_frame(&ctx, &mut output);
             result
         };
         let owner = Id::unique("fixture-axis-open");
@@ -711,12 +710,11 @@ mod tests {
             // Render the actual read-only continuous axis card. No synthetic
             // dropdown face, hit target or arrow is registered by this path.
             let ctx = egui::Context::default();
-            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(2500.0,1000.0))),
                 ..Default::default()
             }, |ui| paint_trigger_axis(ui.painter(),card,s,rt.axis,true,Color32::WHITE));
-            textures.finish(&mut out);
+            crate::test_textures::finish_frame(&ctx, &mut out);
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Rect(r) if r.fill == cfg_paint::CARD_IDLE_BG && r.rect == card)));
             assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,

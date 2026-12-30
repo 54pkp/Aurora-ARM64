@@ -405,7 +405,6 @@ fn w52_device_gear_menu_row_retires_replaced_contact_and_restores_real_gear() {
     assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(80.0,100.0));
     for scale in [1.0,1.42,1.5] {
         let ctx=Context::default();
-        let mut textures=crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let view=Rect::from_min_size(pos2(0.0,0.0),vec2(640.0,360.0));
         let point=pos2(100.0,35.0);
@@ -428,7 +427,7 @@ fn w52_device_gear_menu_row_retires_replaced_contact_and_restores_real_gear() {
                 assert_eq!(accepted,expected);
                 bp.focus.end(&[id],id);
             });
-            textures.finish(&mut out);
+            crate::test_textures::finish_frame(&ctx,&mut out);
         }
     }
 }

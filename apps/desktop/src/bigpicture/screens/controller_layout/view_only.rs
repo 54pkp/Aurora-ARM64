@@ -1844,7 +1844,7 @@ pub(super) fn draw_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_textures::FrameTextures;
+    use crate::test_textures::finish_frame;
     use client::{
         Control, Output, TemplateChoice, BuiltInTemplate,
         pads::templates::{ControllerTemplateId, InputBinding, InputSource},
@@ -1908,7 +1908,6 @@ mod tests {
         sheet.set_browse_available(true);
         for (width,scale) in [(1788.0,1.38),(620.0,1.5),(304.0,2.07)] {
             let ctx=egui::Context::default();
-            let mut textures = FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(width+20.0,1600.0));
             for (state, name) in [(super::super::ReadState::Checking,None),
@@ -1930,7 +1929,7 @@ mod tests {
                         assert_eq!(focus.exists(scope.browse_id()),state!=super::super::ReadState::Checking);
                         assert!(!focus.exists(scope.key(1)),"empty overview never fabricates an actionable binding");
                     });
-                    textures.finish(&mut out);
+                    finish_frame(&ctx, &mut out);
                     let has=|wanted:&str|out.shapes.iter().any(|shape|matches!(&shape.shape,
                         egui::Shape::Text(t) if t.galley.text().contains(wanted)));
                     assert!(has(t!("Controller")));
@@ -1980,13 +1979,12 @@ mod tests {
         assert!(group.mapping_uncertain);
         for (width,s) in [(840.0,1.0),(610.0,1.25),(510.0,1.5),(275.0,1.5)] {
             let ctx=egui::Context::default();
-            let mut textures = FrameTextures::default();
             let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(900.0,2400.0));
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                 let bottom=paint_local_schematic(ui,12.0,16.0,width,s,&group);
                 assert!(bottom>16.0 && bottom<screen.bottom());
             });
-            textures.finish(&mut out);
+            finish_frame(&ctx, &mut out);
             for wanted in ["SDL b8","SDL b0","SDL h0.8",t!("Unknown")] {
                 let row=out.shapes.iter().find(|v|matches!(&v.shape,egui::Shape::Text(text)
                     if text.galley.text().contains(wanted))).unwrap_or_else(||panic!("missing {wanted} at {width}/{s}"));
@@ -2037,14 +2035,13 @@ mod tests {
             ],
         };
         let ctx = egui::Context::default();
-        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 520.0));
         let diagram = Rect::from_min_size(pos2(10.0, 10.0), vec2(833.0, 468.5));
         let mut output = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| { paint_document_diagram(ui, diagram, 1.0, SummaryDeviceKind::SteamDeck, &group); },
         );
-        textures.finish(&mut output);
+        finish_frame(&ctx, &mut output);
         // The production diagram must prefer the canonical name when known and
         // retain the document-owned input for the unmapped trackpad binding.
         for caption in ["LB · Fixture binding", "touch · Pad"] {
@@ -2080,7 +2077,6 @@ mod tests {
         assert!(document_callouts(&other, SummaryDeviceKind::Xbox)[5].is_empty());
 
         let ctx = egui::Context::default();
-        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 520.0));
         let nominal = Rect::from_min_size(pos2(10.0, 10.0), vec2(833.0, 468.5));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -2090,7 +2086,7 @@ mod tests {
             assert!(scroll_at_end > 0.0);
             assert!((bottom - scroll_at_end - screen.bottom()).abs() < 0.01);
         });
-        textures.finish(&mut out);
+        finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -2139,7 +2135,6 @@ mod tests {
             let other = snapshot.shoulder_target(selection, 1);
             assert_eq!(mapping.group(other).unwrap().bindings[0].label, "two · other_group");
             let ctx = egui::Context::default();
-            let mut textures = FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1050.0, 3600.0));
             let raw = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
@@ -2171,7 +2166,7 @@ mod tests {
                             }
                         }
                     });
-                    textures.finish(&mut output);
+                    finish_frame(&ctx, &mut output);
                     let has = |label: &str| output.shapes.iter().any(|shape| matches!(&shape.shape,
                         egui::Shape::Text(text) if !text.galley.elided && text.galley.text().contains(label)));
                     assert_eq!(has(caption.as_str()), !is_other);
@@ -2183,7 +2178,7 @@ mod tests {
                     assert_eq!(draw_selected(ui, &mut focus, 30.0, 0.0, 990.0, scale, scope,
                         &snapshot, &choice, other, true, true).1, Some(ViewLayoutIntent::Back));
                 });
-                textures.finish(&mut out);
+                finish_frame(&ctx, &mut out);
             }
             assert_eq!(doc.write(), original);
         }
@@ -2273,7 +2268,6 @@ mod tests {
 
         let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1000.0,720.0));
         let ctx=egui::Context::default();
-        let mut textures = FrameTextures::default();
         let mut focus=Focus::default();
         for (selection,want,not_want) in [
             (first,"First group","different_action"),
@@ -2285,7 +2279,7 @@ mod tests {
                 let (_,intent)=draw_selected(ui,&mut focus,16.0,0.0,960.0,1.25,visit(),&sheet,&choice,selection,false,true);
                 assert_eq!(intent,None);
             });
-            textures.finish(&mut output);
+            finish_frame(&ctx, &mut output);
             let painted=|label:&str|output.shapes.iter().any(|shape|matches!(&shape.shape,
                 egui::Shape::Text(text) if text.galley.text().contains(label)));
             assert!(painted(want));
@@ -2334,7 +2328,6 @@ mod tests {
                 vec![expected_sets[0].as_str(), expected_sets[1].as_str()]);
 
             let ctx = egui::Context::default();
-            let mut textures = FrameTextures::default();
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(660.0, 1400.0));
             let mut focus = Focus::default();
             for surface in [ViewSurface::Gamepad, ViewSurface::Desktop] {
@@ -2345,7 +2338,7 @@ mod tests {
                         &sheet, &choice, selection, false, true);
                     assert_eq!(intent, None);
                 });
-                textures.finish(&mut output);
+                finish_frame(&ctx, &mut output);
                 let painted = |label: &str| output.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(text) if text.galley.text().contains(label)));
                 let gamepad = surface == ViewSurface::Gamepad;
@@ -2368,7 +2361,7 @@ mod tests {
                     assert_eq!(intent, expected);
                 }
             });
-            textures.finish(&mut out);
+            finish_frame(&ctx, &mut out);
         }
         assert_eq!(doc.write(), original);
     }
@@ -2406,7 +2399,6 @@ mod tests {
             Some(format!("{} · {layout_title}", t!("Automatic")).as_str()));
         assert!(sheet.preview_identity.is_none() && sheet.preview_document.is_none());
         let ctx = egui::Context::default();
-        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 900.0));
         let mut focus = Focus::default();
         // The host gives a nominal wider column; the actual clip is the
@@ -2417,7 +2409,7 @@ mod tests {
                 visit(), &sheet, &choice, layer, false, true);
             assert_eq!(intent, None);
         });
-        textures.finish(&mut rendered);
+        finish_frame(&ctx, &mut rendered);
         let title = rendered.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.text().contains(&layout_title) => Some(text),
             _ => None,
@@ -2437,7 +2429,7 @@ mod tests {
                 visit(),&sheet,&choice,ViewSelection{surface:ViewSurface::Desktop,group:0},false,true);
             assert_eq!(intent,None);
         });
-        textures.finish(&mut unknown_view);
+        finish_frame(&ctx, &mut unknown_view);
         assert!(!unknown_view.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
             if text.galley.text().contains(&layout_title) || text.galley.text().contains("different_action"))));
 
@@ -2456,7 +2448,7 @@ mod tests {
             assert!(focus.exists(gamepad_pill));
             assert!(focus.focused().is_some_and(|(r,_)|ui.clip_rect().contains_rect(r)));
         });
-        textures.finish(&mut neutral);
+        finish_frame(&ctx, &mut neutral);
         let mut picked=None;
         let mut selected=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
             focus.begin(ui,None,true);
@@ -2464,7 +2456,7 @@ mod tests {
                 visit(),&sheet,&choice,desktop,false,true);
             picked=picked.or(intent);
         });
-        textures.finish(&mut selected);
+        finish_frame(&ctx, &mut selected);
         assert_eq!(picked,Some(ViewLayoutIntent::SelectSurface(ViewSurface::Gamepad)));
         assert_eq!(doc.write(), before);
     }
@@ -2536,7 +2528,6 @@ mod tests {
         let snapshot = ViewLayoutSnapshot::from_snapshot(visit(),"Diagnostic identity",&BindingChoice::Auto,
             None,None,None,"en").unwrap();
         let ctx=egui::Context::default();
-        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
         let mut focus=Focus::default();
@@ -2546,7 +2537,7 @@ mod tests {
                 &BindingChoice::Auto,ViewSelection::default(),false,true);
             assert_eq!(intent,None);
         });
-        textures.finish(&mut out);
+        finish_frame(&ctx, &mut out);
         let text_shapes=out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t)=>Some(t), _=>None
         }).collect::<Vec<_>>();
@@ -2560,7 +2551,7 @@ mod tests {
         let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
             paint_handheld_diagram(ui,Rect::from_min_size(pos2(66.0,90.0),vec2(1788.0,536.4)),1.42,None);
         });
-        textures.finish(&mut out);
+        finish_frame(&ctx, &mut out);
         let text_shapes=out.shapes.iter().filter_map(|shape| match &shape.shape {
             egui::Shape::Text(t)=>Some(t), _=>None
         }).collect::<Vec<_>>();
@@ -2572,7 +2563,6 @@ mod tests {
         assert!(!text_shapes.iter().any(|t|t.galley.text().contains("Diagnostic identity")));
         for scale in [1.0,1.5] {
             let ctx=egui::Context::default();
-            let mut textures = FrameTextures::default();
             ui::install_fonts(&ctx);
             let narrow=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,8000.0));
             let group=DocumentGroup {title:"Actual group".into(),is_layer:Some(false),mapping_uncertain: false,bindings:vec![
@@ -2584,7 +2574,7 @@ mod tests {
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(narrow),..Default::default()},|ui| {
                 end=paint_handheld_diagram(ui,Rect::from_min_size(pos2(10.0,0.0),vec2(340.0,200.0)),scale,Some(&group));
             });
-            textures.finish(&mut out);
+            finish_frame(&ctx, &mut out);
             assert!(end>600.0);
             assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.text().contains("END-OF-REAL-BINDING"))));
@@ -2617,12 +2607,11 @@ mod tests {
         empty.set_browse_available(true);
         for (width,scale) in [(1788.0,1.38),(620.0,1.5),(340.0,1.5)] {
             let ctx=egui::Context::default();
-            let mut textures = FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(width+20.0,8000.0));
             let top=91.0;
             let tab=scope.surface_id(ViewSurface::Gamepad);
-            let mut render=|snapshot:&ViewLayoutSnapshot,focused:Id|{
+            let render=|snapshot:&ViewLayoutSnapshot,focused:Id|{
                 let mut focus=Focus::default();
                 focus.current=Some(focused);
                 let mut measured=None;
@@ -2634,7 +2623,7 @@ mod tests {
                     assert!(h>56.0*scale);
                     measured=focus.focused().map(|(r,_)|r);
                 });
-                textures.finish(&mut out);
+                finish_frame(&ctx, &mut out);
                 (measured.expect("actual retained focus slot"),out.shapes)
             };
             let (tab_short,short_shapes)=render(&short,tab);
@@ -2683,7 +2672,6 @@ mod tests {
     fn w52_view_surface_tab_touch_uses_real_taller_hit_and_distinct_selection() {
         use egui::{Event,Modifiers,PointerButton};
         let ctx=egui::Context::default();
-        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let scope=visit();
         let choice=BindingChoice::Auto;
@@ -2708,7 +2696,7 @@ mod tests {
                     assert!(result.replace(intent).is_none(),"one tab action per physical release");
                 }
             });
-            textures.finish(&mut output);
+            finish_frame(&ctx, &mut output);
             (result,output.shapes)
         };
         let (none,shapes)=render(&mut focus,vec![],true);
@@ -2734,7 +2722,6 @@ mod tests {
         assert_eq!(render(&mut focus,vec![Event::PointerMoved(away)],true).0,None);
         assert_eq!(render(&mut focus,vec![Event::PointerMoved(pos)],true).0,None);
         assert_eq!(render(&mut focus,vec![edge(false)],true).0,None);
-        drop(render);
 
         let mut wrapped=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             let text="A VERY LONG LOCALIZED SURFACE LABEL";
@@ -2743,7 +2730,7 @@ mod tests {
             assert!(galley.rows.len()>1&&galley.size().x<=90.5);
             assert!(galley.job.wrap.overflow_character.is_none());
         });
-        textures.finish(&mut wrapped);
+        finish_frame(&ctx, &mut wrapped);
     }
 
     // These headless browse tests inspect paint shapes, not GPU textures. Retire the
@@ -2751,13 +2738,12 @@ mod tests {
     // assertion cannot drop a live delta and hide the original test failure.
     fn browse_test_frame<T>(
         ctx: &egui::Context,
-        textures: &mut FrameTextures,
         input: egui::RawInput,
         mut draw: impl FnMut(&mut egui::Ui) -> T,
     ) -> (T, Vec<egui::epaint::ClippedShape>) {
         let mut observed = None;
         let mut output = ctx.run_ui(input, |ui| observed = Some(draw(ui)));
-        textures.finish(&mut output);
+        finish_frame(ctx, &mut output);
         (observed.expect("browse test painted a frame"), output.shapes)
     }
 
@@ -2774,13 +2760,12 @@ mod tests {
         assert!(snapshot.can_browse(selection));
         for scale in [1.0,1.25,1.5] {
             let ctx=egui::Context::default();
-            let mut textures = FrameTextures::default();
             ui::install_fonts(&ctx);
             let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,600.0));
             let mut focus=Focus::default();
             focus.current=Some(scope.browse_id());
             let input=||egui::RawInput{screen_rect:Some(screen),..Default::default()};
-            let ((intent, has_browse, visible_focus), neutral) = browse_test_frame(&ctx, &mut textures, input(), |ui| {
+            let ((intent, has_browse, visible_focus), neutral) = browse_test_frame(&ctx, input(), |ui| {
                 focus.begin(ui,None,false);
                 let (_, intent) = draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
                     &snapshot,&choice,selection,false,true);
@@ -2793,14 +2778,14 @@ mod tests {
             assert!(neutral.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(i18n::t!("No source layout")))));
             assert!(!neutral.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==i18n::t!("Unknown"))));
             for (armed,expected) in [(false,None),(true,Some(ViewLayoutIntent::Browse))] {
-                let (intent, _) = browse_test_frame(&ctx, &mut textures, input(), |ui| {
+                let (intent, _) = browse_test_frame(&ctx, input(), |ui| {
                     focus.begin(ui,None,true);
                     draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
                         &snapshot,&choice,selection,false,armed).1
                 });
                 assert_eq!(intent, expected);
             }
-            let ((clipped, stale), _) = browse_test_frame(&ctx, &mut textures, input(), |ui| {
+            let ((clipped, stale), _) = browse_test_frame(&ctx, input(), |ui| {
                 ui.set_clip_rect(Rect::from_min_max(screen.min,pos2(screen.right(),50.0)));
                 focus.begin(ui,None,true);
                 let (_, clipped) = draw_selected(ui,&mut focus,10.0,0.0,340.0,scale,scope,
@@ -2832,7 +2817,6 @@ mod tests {
         let mut snapshot=ViewLayoutSnapshot::from_snapshot(scope,"Fixture",&choice,None,None,None,"en").unwrap();
         snapshot.set_browse_available(true);
         let ctx=egui::Context::default();
-        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d|d.insert_temp(Id::unique("aurora_active_skin"),
             crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
@@ -2847,7 +2831,7 @@ mod tests {
                 focus.current=Some(scope.browse_id());
                 let input=||egui::RawInput{screen_rect:Some(screen),..Default::default()};
                 let ((intent, [status, back, browse], has_browse, focused, clip), neutral) =
-                    browse_test_frame(&ctx, &mut textures, input(), |ui| {
+                    browse_test_frame(&ctx, input(), |ui| {
                         focus.begin(ui,None,false);
                         let (_, intent) = draw_selected(ui,&mut focus,10.0,70.0,480.0,scale,scope,
                             &snapshot,&choice,selection,false,true);
@@ -2866,7 +2850,7 @@ mod tests {
                 for clipped in [false,true] {
                     let mut focus=Focus::default();
                     focus.current=Some(scope.browse_id());
-                    let (intent, _) = browse_test_frame(&ctx, &mut textures, input(), |ui| {
+                    let (intent, _) = browse_test_frame(&ctx, input(), |ui| {
                         if clipped {
                             ui.set_clip_rect(Rect::from_min_max(screen.min,pos2(screen.right(),hit.center().y)));
                         }
@@ -2890,7 +2874,6 @@ mod tests {
         ).unwrap();
         snapshot.set_browse_available(true);
         let ctx = egui::Context::default();
-        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
             crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
@@ -2901,7 +2884,7 @@ mod tests {
             (super::super::ReadState::Missing, t!("No source layout"), true),
         ] {
             snapshot.set_source_read(Some(read));
-            let (([status, back, browse], clip), shapes) = browse_test_frame(&ctx, &mut textures, input(), |ui| {
+            let (([status, back, browse], clip), shapes) = browse_test_frame(&ctx, input(), |ui| {
                 let mut focus = Focus::default();
                 focus.begin(ui, None, false);
                 let (_, intent) = draw_selected(ui, &mut focus, 8.0, 30.0, 304.0, 2.07, scope,
@@ -2922,7 +2905,7 @@ mod tests {
             assert!(status.unwrap().expand(0.1)
                 .contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())));
         }
-        let ([status, back, browse], _) = browse_test_frame(&ctx, &mut textures, input(), |ui| {
+        let ([status, back, browse], _) = browse_test_frame(&ctx, input(), |ui| {
             ui.set_clip_rect(Rect::from_min_max(screen.min, pos2(screen.right(), 55.0)));
             let mut focus = Focus::default();
             focus.current = Some(scope.browse_id());
@@ -2961,7 +2944,6 @@ mod tests {
         for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
             for width in [1120.0, 620.0] {
                 let ctx = egui::Context::default();
-                let mut textures = FrameTextures::default();
                 ui::install_fonts(&ctx);
                 ctx.data_mut(|d| {
                     d.insert_temp(
@@ -2971,7 +2953,7 @@ mod tests {
                 });
                 let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 2400.0));
                 let diagram = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, 350.0));
-                let mut frame = |clip: Rect, show_diagram: bool, group: Option<&DocumentGroup>| {
+                let frame = |clip: Rect, show_diagram: bool, group: Option<&DocumentGroup>| {
                     let mut witness = None;
                     let mut output = ctx.run_ui(
                         egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -2983,7 +2965,7 @@ mod tests {
                             witness = crate::shell::painted_controller_notice_row(ui.ctx());
                         },
                     );
-                    textures.finish(&mut output);
+                    finish_frame(&ctx, &mut output);
                     (witness, std::mem::take(&mut output.shapes))
                 };
                 let (witness, shapes) = frame(screen, true, Some(&group));
@@ -3059,7 +3041,6 @@ mod tests {
         ).unwrap();
         for scale in [1.15, 1.5] {
             let ctx = egui::Context::default();
-            let mut textures = FrameTextures::default();
             ui::install_fonts(&ctx);
             ctx.data_mut(|d| {
                 d.insert_temp(Id::unique("aurora_active_skin"),
@@ -3078,7 +3059,7 @@ mod tests {
                 let tabs=crate::shell::painted_controller_view_tabs(ui.ctx()).expect("both actually painted selector tabs");
                 assert!(tabs.is_positive()&&ui.clip_rect().contains_rect(tabs));
             });
-            textures.finish(&mut output);
+            finish_frame(&ctx, &mut output);
             let binding = output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text().contains("W52 measured long radial binding description") =>
                     Some(text.galley.rect.translate(text.pos.to_vec2()).intersect(shape.clip_rect)),
@@ -3101,7 +3082,7 @@ mod tests {
                 clipped_witness = crate::shell::painted_controller_notice_row(ui.ctx());
                 assert!(crate::shell::painted_controller_view_tabs(ui.ctx()).is_none(),"offscreen tabs do not reserve stale pixels");
             });
-            textures.finish(&mut clipped);
+            finish_frame(&ctx, &mut clipped);
             let footprint = clipped_witness.expect("the visible description fragment is protected");
             assert!(scroll_clip.contains_rect(footprint)
                 && footprint.expand(0.5).contains_rect(binding.intersect(scroll_clip)));
@@ -3114,7 +3095,7 @@ mod tests {
                 assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
                 assert!(crate::shell::painted_controller_view_tabs(ui.ctx()).is_none(),"B leaves the tab footprint too");
             });
-            textures.finish(&mut leave);
+            finish_frame(&ctx, &mut leave);
         }
     }
 
@@ -3160,7 +3141,6 @@ mod tests {
             for snapshot in [&missing,&mapped] {
                 for two_lines in [false,true] {
                     let ctx=egui::Context::default();
-                    let mut textures = FrameTextures::default();
                     ui::install_fonts(&ctx);
                     ctx.data_mut(|d|d.insert_temp(Id::unique("aurora_active_skin"),
                         crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
@@ -3175,7 +3155,7 @@ mod tests {
                     let body=if two_lines{"Ready
 Details"}else{"Ready"};
                     let mut cards=vec![Toast::feedback_for_test(title,body,5.0)];
-                    let mut frame=|cards:&mut Vec<Toast>,now,selected:ViewSurface,focused:Id,paint_view:bool|{
+                    let frame=|cards:&mut Vec<Toast>,now,selected:ViewSurface,focused:Id,paint_view:bool|{
                         let mut focus=Focus::default();
                         focus.current=Some(focused);
                         let mut tabs=None;
@@ -3222,7 +3202,7 @@ Details"}else{"Ready"};
                             assert_eq!(ui.ctx().memory(|m|m.focused()),before);
                             if paint_view{assert_eq!(focus.current,Some(focused));}
                         });
-                        textures.finish(&mut out);
+                        finish_frame(&ctx, &mut out);
                         if paint_view {
                             let painted_tab=|surface| {
                                 let label=match surface {
@@ -3343,7 +3323,6 @@ Details"}else{"Ready"};
     #[test]
     fn w52_view_tab_only_selection_pass_keeps_both_receipts_and_never_fakes_lower_row() {
         let ctx=egui::Context::default();
-        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d|d.insert_temp(Id::unique("aurora_active_skin"),
             crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
@@ -3366,7 +3345,7 @@ Details"}else{"Ready"};
                 selection,false,true).1,None);
             full=crate::shell::painted_controller_view_tabs(ui.ctx());
         });
-        textures.finish(&mut measured);
+        finish_frame(&ctx, &mut measured);
         let full=full.expect("actual taller adaptive tab pair");
         assert!(full.height()>=56.0*2.07-0.02&&full.width()>630.0);
         let band=Rect::from_min_max(pos2(0.0,full.top()),pos2(1920.0,full.bottom()));
@@ -3381,7 +3360,7 @@ Details"}else{"Ready"};
             assert_eq!(expected,Some(full),"clipping must not alter actual tab geometry");
             assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
         });
-        textures.finish(&mut warm);
+        finish_frame(&ctx, &mut warm);
         let mut early=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             ui.set_clip_rect(ui.clip_rect().intersect(band));
             focus.begin(ui,None,true);
@@ -3392,12 +3371,12 @@ Details"}else{"Ready"};
             assert_eq!(crate::shell::painted_controller_view_tabs(ui.ctx()),expected);
             assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
         });
-        textures.finish(&mut early);
+        finish_frame(&ctx, &mut early);
         let mut off=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             assert!(crate::shell::painted_controller_view_tabs(ui.ctx()).is_none());
             assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
         });
-        textures.finish(&mut off);
+        finish_frame(&ctx, &mut off);
     }
 
     #[test]
@@ -3422,7 +3401,6 @@ Details"}else{"Ready"};
         for scale in [1.0, 1.25, 1.5] {
             for width in [340.0, 1700.0] {
                 let ctx = egui::Context::default();
-                let mut textures = FrameTextures::default();
                 ui::install_fonts(&ctx);
                 ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
                     crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
@@ -3446,15 +3424,15 @@ Details"}else{"Ready"};
                 // First paint registers the actual geometry. A D-pad move from
                 // the face heading selects the first real command in that lane.
                 let mut out = run(None, false, 6000.0, 0.0, vec![]);
-                textures.finish(&mut out);
+                finish_frame(&ctx, &mut out);
                 let mut out = run(Some(Dir::Down), true, 6000.0, 0.0, vec![]);
-                textures.finish(&mut out);
+                finish_frame(&ctx, &mut out);
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_8)));
                 // Geometry/IDs remain meaningful outside the viewport for the
                 // host's existing reveal-on-directional-move scroller.
                 let mut out = run(None, false, 120.0, 0.0, vec![]);
-                textures.finish(&mut out);
+                finish_frame(&ctx, &mut out);
                 drop(run);
                 assert_eq!(focus.current, Some(command));
                 let (rect, place) = focus.focused().expect("registered offscreen command");
@@ -3479,7 +3457,6 @@ Details"}else{"Ready"};
         let face = deck_control_rows(Some(group), &[(Control::A, DeckKey::Glyph(SteamGlyph::FaceConfirm))]);
         let target = DiagramFocus::id(visit(), selection, 6, 1, &face[0].text);
         let ctx = egui::Context::default();
-        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0,0.0), vec2(1200.0,3200.0));
         let mut focus = Focus::default();
@@ -3491,7 +3468,7 @@ Details"}else{"Ready"};
                     visit(), &snapshot, &BindingChoice::Auto, selection, back, true);
                 assert_eq!(intent, if back { Some(ViewLayoutIntent::Back) } else { None });
             });
-            textures.finish(&mut out);
+            finish_frame(&ctx, &mut out);
         };
         frame(&mut focus, vec![], false);
         let pos = focus.focused().unwrap().0.center();
@@ -3502,7 +3479,6 @@ Details"}else{"Ready"};
         frame(&mut focus, vec![edge(false)], false);
         assert_eq!(focus.current, Some(target));
         frame(&mut focus, vec![], true);
-        drop(frame);
         assert_eq!(snapshot, before);
 
         let unknown = ViewLayoutSnapshot::from_snapshot(visit(), "Fixture", &BindingChoice::Auto,
@@ -3514,7 +3490,7 @@ Details"}else{"Ready"};
             assert!(!focus.exists(target));
             assert!(!focus.exists(DiagramFocus::id(visit(), selection, 4, 0, t!("Gyro"))));
         });
-        textures.finish(&mut out);
+        finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -3534,7 +3510,6 @@ Details"}else{"Ready"};
         for scale in [1.0, 1.25, 1.5] {
             for (minimum_width, wide) in [(1600.0_f32, true), (310.0, false)] {
                 let ctx = egui::Context::default();
-                let mut textures = FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let screen = Rect::from_min_size(pos2(0.0, 0.0),
                     vec2(if wide { 4096.0 } else { minimum_width + 80.0 }, 4000.0));
@@ -3560,7 +3535,7 @@ Details"}else{"Ready"};
                     }
                     paint_handheld_diagram(ui, area, scale, Some(&group));
                 });
-                textures.finish(&mut output);
+                finish_frame(&ctx, &mut output);
                 assert!(area.right() <= screen.right(), "fixture must fit in its viewport");
                 assert_eq!(area.width() >= 760.0 * scale, wide, "fixture must hit the real layout branch");
                 if wide {
@@ -3607,14 +3582,13 @@ Details"}else{"Ready"};
         for scale in [1.0, 1.25, 1.5] {
             for (width, wide) in [(1600.0, true), (310.0, false)] {
                 let ctx=egui::Context::default();
-                let mut textures = FrameTextures::default();
                 ui::install_fonts(&ctx);
                 let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(width+80.0,4000.0));
                 let area=Rect::from_min_size(pos2(25.0,20.0),vec2(width,200.0));
                 let mut output=ctx.run_ui(egui::RawInput {
                     screen_rect:Some(screen), ..Default::default()
                 }, |ui| { paint_handheld_diagram(ui,area,scale,Some(&group)); });
-                textures.finish(&mut output);
+                finish_frame(&ctx, &mut output);
                 assert_eq!(area.width() >= 760.0*scale,wide);
                 let text_shape=|value:&str| output.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.text()==value => Some((text,shape.clip_rect)),
@@ -3654,7 +3628,6 @@ Details"}else{"Ready"};
         ).unwrap();
         let before = snapshot.clone();
         let ctx = egui::Context::default();
-        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 850.0));
         let mut focus = Focus::default();
         focus.current = Some(visit().group_button(true));
@@ -3664,7 +3637,7 @@ Details"}else{"Ready"};
                 &BindingChoice::Auto, ViewSelection::default(), false, true);
             assert_eq!(intent, Some(ViewLayoutIntent::SelectGroup(1, true)));
         });
-        textures.finish(&mut out);
+        finish_frame(&ctx, &mut out);
         assert_eq!(snapshot, before);
     }
 
@@ -3676,7 +3649,6 @@ Details"}else{"Ready"};
         ).unwrap();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
         let ctx = egui::Context::default();
-        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, true);
@@ -3684,7 +3656,7 @@ Details"}else{"Ready"};
                 &BindingChoice::Auto, ViewSelection { surface: ViewSurface::Desktop, group: 0 }, false, true);
             assert_eq!(intent, None);
         });
-        textures.finish(&mut output);
+        finish_frame(&ctx, &mut output);
         let painted = |term: &str| output.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Text(t) => t.galley.text().contains(term),
             _ => false,
@@ -3950,7 +3922,6 @@ Details"}else{"Ready"};
             (old.back_id(), true, false, Some(ViewLayoutIntent::Back)), // B can always leave
         ] {
             let ctx = egui::Context::default();
-            let mut textures = FrameTextures::default();
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 600.0));
             let mut focus = Focus::default();
             focus.current = Some(target);
@@ -3960,7 +3931,7 @@ Details"}else{"Ready"};
                 let (_, intent) = draw(ui, &mut focus, 10.0, 0.0, 340.0, 1.0, old, &sheet, &BindingChoice::Auto, explicit_back, armed);
                 result = result.or(intent);
             });
-            textures.finish(&mut output);
+            finish_frame(&ctx, &mut output);
             assert_eq!(result, expected);
         }
         assert_eq!(sheet, before);
@@ -3976,7 +3947,6 @@ Details"}else{"Ready"};
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 600.0));
         for steam_skin in [false, true] {
             let ctx = egui::Context::default();
-            let mut textures = FrameTextures::default();
             ctx.data_mut(|d| {
                 d.insert_temp(
                     Id::unique("aurora_active_skin"),
@@ -3995,7 +3965,7 @@ Details"}else{"Ready"};
                 height = draw_selected(ui,&mut focus,10.0,0.0,340.0,1.0,old,&sheet,
                     &BindingChoice::Auto,selected,false,true).0;
             });
-            textures.finish(&mut measure);
+            finish_frame(&ctx, &mut measure);
             // Scroll the actual full list into view through the same host
             // offset. The removed diagnostic identity is never a target.
             focus.current = Some(old.key(2));
@@ -4007,7 +3977,7 @@ Details"}else{"Ready"};
                         old,&sheet,&BindingChoice::Auto,selected,false,true);
                 },
             );
-            textures.finish(&mut output);
+            finish_frame(&ctx, &mut output);
             let has_focus_fill = output.shapes.iter().any(|s| {
                 matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG && r.rect.width() >= 339.0)
             });
