@@ -73,23 +73,25 @@ impl crate::bigpicture::settings::SettingsPageLayout {
         let Some(view) = recording_hotkey_view(app, viewer) else { return; };
         rows.push(hotkeys::recording_binding_row(&view));
     }
-}
 
-pub(super) fn recording_property_hotkey_info(
-    app: &crate::app::SteamApp,
-    viewer: Option<u64>,
-    mode: crate::bigpicture::system::recording::RecordingMode,
-) -> Option<(String, String)> {
-    let view = recording_hotkey_view(app, viewer)?;
-    hotkeys::recording_property_hotkey_row(&view, mode)
-}
+    // Properties shares the same authenticated read-only projection via the
+    // settings host, not the physical file path of this nested path module.
+    pub(in crate::bigpicture::settings) fn recording_property_hotkey_info(
+        app: &crate::app::SteamApp,
+        viewer: Option<u64>,
+        mode: crate::bigpicture::system::recording::RecordingMode,
+    ) -> Option<(String, String)> {
+        let view = recording_hotkey_view(app, viewer)?;
+        hotkeys::recording_property_hotkey_row(&view, mode)
+    }
 
-pub(super) fn recording_property_recent_shortcut(
-    app: &crate::app::SteamApp,
-    viewer: Option<u64>,
-) -> Option<String> {
-    let view = recording_hotkey_view(app, viewer)?;
-    hotkeys::recording_recent_shortcut_label(&view)
+    pub(in crate::bigpicture::settings) fn recording_property_recent_shortcut(
+        app: &crate::app::SteamApp,
+        viewer: Option<u64>,
+    ) -> Option<String> {
+        let view = recording_hotkey_view(app, viewer)?;
+        hotkeys::recording_recent_shortcut_label(&view)
+    }
 }
 
 pub(super) fn hotkey_card_geometry(card: Rect,scale:f32)->Option<(Rect,Rect)> {
