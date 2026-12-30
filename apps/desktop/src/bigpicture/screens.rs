@@ -27931,7 +27931,12 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         (eh, sh)
     };
     let chat_interactive = chat_interactive && !bp.drafts.quick_chat_open();
-    if first_pass && chat_interactive && (emo_hit.activated || (!bp.chat_keys && f.y)) {
+    // Do not retire an in-flight native/OSK composition just to open the tray.
+    // An already visible tray may still close using its normal Back owner.
+    let can_open_picker = bp.drafts.can_open_emoticons() && !bp.osk.composing();
+    if first_pass && chat_interactive && (bp.chat_emoticon_picker || can_open_picker)
+        && (emo_hit.activated || (!bp.chat_keys && f.y))
+    {
         use super::chat_drafts::{ChatOverlay, restore_overlay_focus};
         bp.chat_emoticon_picker = !bp.chat_emoticon_picker;
         if bp.chat_emoticon_picker {

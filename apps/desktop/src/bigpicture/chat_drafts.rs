@@ -324,6 +324,9 @@ struct ChatOverlayOpener {
 }
 
 pub(super) fn restore_overlay_focus(bp: &mut super::BigPicture, target: ChatTarget, overlay: ChatOverlay) {
+    if overlay == ChatOverlay::Emoticons {
+        bp.drafts.emoticon_variants = None;
+    }
     let focus = bp.drafts.take_overlay_opener(target, bp.page_focus_epoch, overlay)
         .unwrap_or_else(super::screens::chat_input_id);
     // Retire the input owner as well as the focus row. Back can run
@@ -622,9 +625,28 @@ impl EmoticonSearch {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct EmoticonVariants {
+    pub target: ChatTarget,
+    pub visit: u64,
+    pub scope: egui::Id,
+    pub composition: egui::Id,
+    pub frame: u64,
+    pub base: &'static str,
+    pub returning: bool,
+}
+
+impl EmoticonVariants {
+    pub(super) fn is_current(self, scope: egui::Id, composition: egui::Id, frame: u64) -> bool {
+        self.scope == scope && self.composition == composition
+            && frame.checked_sub(self.frame).is_some_and(|gap| gap <= 1)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Drafts {
     pub(super) emoticon_search: EmoticonSearch,
+    pub(super) emoticon_variants: Option<EmoticonVariants>,
     overlay_opener: Option<ChatOverlayOpener>,
     // Last visible picker pass; retain a one-frame tail to swallow the
     // release or IME batch when an overlay closes before it can repaint.
@@ -682,6 +704,19 @@ impl Drafts {
         let opener = self.overlay_opener.take()?;
         (opener.key == self.key(target) && opener.visit == visit && opener.overlay == overlay
             && self.suspended.is_none()).then_some(opener.focus)
+    }
+
+    /// B closes one picker child only, and owns that entire input edge.
+    /// The painter resolves the original cell in the exact parent visit.
+    pub(super) fn back_from_emoticon_variants(&mut self, target: ChatTarget, visit: u64) -> bool {
+        let Some(layer) = self.emoticon_variants.as_mut() else { return false; };
+        if self.target != Some(target) || layer.target != target || layer.visit != visit || layer.returning {
+            self.emoticon_variants = None;
+            return false;
+        }
+        layer.returning = true;
+        self.retire_chat_handoff();
+        true
     }
 
     /// True when an existing identity lost the view. No old scope or send confirmation is restored.
@@ -756,6 +791,7 @@ impl Drafts {
                 self.reader_needs_paint = true;
                 self.overlay_opener = None;
                 self.emoticon_search = Default::default();
+                self.emoticon_variants = None;
                 self.quick_picker = None;
                 self.quick_undo = None;
                 self.sanitized_caret = None;
@@ -1157,6 +1193,10 @@ impl Drafts {
         true
     }
 
+    pub(super) fn can_open_emoticons(&self) -> bool {
+        !self.system_preedit
+    }
+
     pub(super) fn system_preedit(&mut self, active: bool) {
         self.system_preedit = active && !self.emoticon_input_recent();
     }
@@ -1261,6 +1301,7 @@ impl Drafts {
         self.reader_needs_paint |= self.reader.take().is_some(); // A reappearing room needs a new visible reader.
         self.overlay_opener = None;
         self.emoticon_search = Default::default();
+        self.emoticon_variants = None;
         self.quick_picker = None;
         self.quick_undo = None;
         self.composer_input.retired_ime |= self.system_preedit;
@@ -1400,6 +1441,7 @@ impl Drafts {
         self.target = next;
         self.overlay_opener = None;
         self.emoticon_search = Default::default();
+        self.emoticon_variants = None;
         self.checkpoint_problem = problem;
         true
     }

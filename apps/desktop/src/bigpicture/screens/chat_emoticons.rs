@@ -53,7 +53,31 @@ pub(super) enum PickerItem {
     Emoji { glyph: &'static str, file: String },
 }
 
+// Only the three modifier bases in the shipped quick strip have a family.
+// These are standardized single-base sequences; never append a modifier to
+// an arbitrary emoji, emoticon, variation-selector or existing ZWJ sequence.
+fn emoji_family(base: &str) -> &'static [&'static str] {
+    match base {
+        "👍" => &["👍", "👍🏻", "👍🏼", "👍🏽", "👍🏾", "👍🏿"],
+        "👎" => &["👎", "👎🏻", "👎🏼", "👎🏽", "👎🏾", "👎🏿"],
+        "🙏" => &["🙏", "🙏🏻", "🙏🏼", "🙏🏽", "🙏🏾", "🙏🏿"],
+        _ => &[],
+    }
+}
+
+fn exact_emoji(glyph: &'static str) -> Option<PickerItem> {
+    let (len, file) = steam_text::emoji_at(glyph)?;
+    (len == glyph.len()).then_some(PickerItem::Emoji { glyph, file })
+}
+
 impl PickerItem {
+    fn variant_base(&self) -> Option<&'static str> {
+        match self {
+            Self::Emoji { glyph, .. } if !emoji_family(glyph).is_empty() => Some(*glyph),
+            _ => None,
+        }
+    }
+
     pub(super) fn token(&self) -> String {
         match self {
             Self::Emoticon { name } => format!(":{name}:"),
@@ -247,11 +271,7 @@ pub(super) fn collect_items_from_inventory(inv: Option<&model::Inventory>) -> Ve
         }
     }
 
-    for &glyph in QUICK_EMOJIS {
-        if let Some((_, file)) = steam_text::emoji_at(glyph) {
-            items.push(PickerItem::Emoji { glyph, file });
-        }
-    }
+    items.extend(QUICK_EMOJIS.iter().copied().filter_map(exact_emoji));
 
     items
 }
@@ -390,6 +410,7 @@ impl PickerEdit {
         { return false; }
         if !insert_token(&mut bp.osk, &mut bp.drafts.text, token) { return false; }
         bp.chat_emoticon_picker = false; // consume this visit before returning focus
+        bp.drafts.emoticon_variants = None;
         bp.drafts.finish_emoticon_pick(self.target, self.visit, bp.osk.caret);
         bp.osk.cancel_confirm();
         bp.focus.retire_drawer_pointer_for_repaint();
@@ -811,6 +832,14 @@ impl TrayHistory {
         extras
     }
 
+    fn variant_extras(&self, available: &[PickerItem]) -> Vec<PickerItem> {
+        // A Recent variant remains selectable only while its parent is in
+        // the current catalog/filter. No variants are added to the All strip.
+        available.iter().filter_map(PickerItem::variant_base)
+            .flat_map(|base| emoji_family(base).iter().copied().skip(1))
+            .filter_map(exact_emoji).filter(|item| self.recent.contains(item)).collect()
+    }
+
     fn remember(&mut self, item: &PickerItem) {
         if self.owner.is_none() { return; }
         self.recent.retain(|old| old != item);
@@ -1170,6 +1199,7 @@ pub(super) fn draw_tray(
             let editor = search.with("query");
             ui.ctx().memory_mut(|m| m.surrender_focus(editor));
             bp.drafts.emoticon_search = Default::default();
+            bp.drafts.emoticon_variants = None;
             let owned_focus = bp.focus.current == Some(first_item_id())
                 || bp.focus.current == Some(search)
                 || cached.as_ref().is_some_and(|c| c.scope == scope
@@ -1210,9 +1240,22 @@ pub(super) fn draw_tray(
             bp.drafts.emoticon_search = Default::default();
         }
     }
-    let search = active && layout.search && bp.drafts.emoticon_search.current(scope, frame);
+    let layer = bp.drafts.emoticon_variants.filter(|layer|
+        active && !reopened && layer.is_current(scope, composition, frame));
+    let returning = layer.filter(|layer| layer.returning);
+    let variants = layer.filter(|layer| !layer.returning);
+    let transitioning = bp.drafts.emoticon_variants.is_some() && variants.is_none();
+    if first_pass {
+        bp.drafts.emoticon_variants = variants.map(|layer| super::super::chat_drafts::EmoticonVariants {
+            frame, ..layer
+        });
+    }
+    let search = variants.is_none() && active && layout.search
+        && bp.drafts.emoticon_search.current(scope, frame);
     let editing = search && bp.drafts.emoticon_search.editing;
     let browse = active && !editing;
+    let cell_scope = variants.map_or(scope, |layer| scope.with(("variants", layer.base)));
+    let variant_back = scope.with("variant-back");
     let reader_current = f.app.demo || bp.drafts.accepts_picker_edge(target, frame);
     let can_input = browse && reader_current && ui.is_enabled() && !back_fenced && !back_paint_only;
     let query = if search { bp.drafts.emoticon_search.query.clone() } else { String::new() };
@@ -1246,46 +1289,61 @@ pub(super) fn draw_tray(
     } else {
         matching_items(inv, confirmed, &query)
     };
-    let history_available = if default_query {
-        let extras = history.inventory_extras(&available, inv, confirmed);
-        (!extras.is_empty()).then(|| available.iter().cloned().chain(extras).collect::<Vec<_>>())
-    } else { None };
+    let mut extras = history.variant_extras(&available);
+    if default_query { extras.extend(history.inventory_extras(&available, inv, confirmed)); }
+    let history_available = (!extras.is_empty())
+        .then(|| available.iter().cloned().chain(extras).collect::<Vec<_>>());
     let for_tab = |tab| -> &[PickerItem] {
         if tab == TrayTab::All { &available } else { history_available.as_deref().unwrap_or(&available) }
     };
-    let draft = tray_input_stamp(composition.with(history_available.as_deref()),
+    let draft = tray_input_stamp(composition.with((cell_scope, history_available.as_deref())),
         &query, editing, &available, layout.search);
     let mut tab = prior.as_ref().map_or(TrayTab::All, |c| c.tab);
+    let project = |history: &TrayHistory, tab| match variants {
+        Some(layer) => emoji_family(layer.base).iter().copied().filter_map(exact_emoji).collect(),
+        None => history.items(tab, for_tab(tab)),
+    };
     let pad_x = (14.0 * s).min((right - left).max(0.0) * 0.1);
     let pad_y = 8.0 * s;
     let gap = 6.0 * s;
     let header_h = 28.0 * s;
     let tabs_h = 34.0 * s;
     let cell_h = tray_cell_height(s);
-    let fixed_h = tray_fixed_height(s, layout.search);
+    let fixed_h = if variants.is_some() { 2.0 * pad_y + header_h + gap }
+        else { tray_fixed_height(s, layout.search) };
     let grid_w = right - left - pad_x * 2.0;
     let cols = layout.cols;
     let capacity = layout.max_rows * cols;
     let restore_id = if browse && first_pass && search {
         let exact_ids: Vec<_> = history.items(tab, for_tab(tab)).iter()
-            .map(|item| cell_id(scope, tab, item)).collect();
+            .map(|item| cell_id(cell_scope, tab, item)).collect();
         bp.drafts.emoticon_search.take_restore(scope, frame, &exact_ids, search_id)
     } else { None };
-    let restored = restore_id.is_some();
-    let neutral_pass = can_input && first_pass && !restored && !f.x && !f.y;
+    let restored = restore_id.is_some() || returning.is_some();
+    let neutral_pass = can_input && first_pass && !restored && !transitioning && !f.x && !f.y;
     let fresh = prior.as_ref().is_some_and(|p| p.frame.checked_add(1) == Some(frame) && p.draft == draft);
-    let shoulder = neutral_pass && fresh && (f.lb ^ f.rb);
+    let shoulder = variants.is_none() && neutral_pass && fresh && (f.lb ^ f.rb);
     if shoulder {
         tab = tab.step(f.lb);
         let _ = bp.focus.take_press();
         bp.focus.redirect_direction(tab_id(scope, tab));
     }
-    let mut items = history.items(tab, for_tab(tab));
-    let mut selected = prior.as_ref().and_then(|c| c.item.as_ref())
-        .filter(|item| items.contains(item)).cloned().or_else(|| items.first().cloned());
+    let mut items = project(&history, tab);
+    let returned_item = returning.and_then(|layer| exact_emoji(layer.base))
+        .filter(|item| items.contains(item));
+    let mut selected = returned_item.clone().or_else(|| prior.as_ref().and_then(|c| c.item.as_ref())
+        .filter(|item| items.contains(item)).cloned()).or_else(|| items.first().cloned());
+    // Restore the token in the original tab, or the tab if it disappeared.
+    // An invalidated composition never restores the prior token/click.
+    let variant_restore = (transitioning && active && !reopened).then(|| returned_item.as_ref()
+        .map_or_else(|| tab_id(scope, tab), |item| cell_id(scope, tab, item)));
+    if first_pass && let Some(id) = variant_restore {
+        bp.focus.redirect_direction(id);
+        bp.preferred = Some(id);
+    }
     let mut index = selected.as_ref().and_then(|item| items.iter().position(|i| i == item)).unwrap_or(0);
     if let Some(id) = restore_id {
-        if let Some(position) = items.iter().position(|item| cell_id(scope, tab, item) == id) {
+        if let Some(position) = items.iter().position(|item| cell_id(cell_scope, tab, item) == id) {
             index = position;
             selected = items.get(position).cloned();
         }
@@ -1305,20 +1363,24 @@ pub(super) fn draw_tray(
     {
         // A changed projection is reveal-only: an old direction must not
         // navigate the replacement item/index or use a newly computed column.
-        if search && (origin == search_id || origin == clear_id) {
+        if variants.is_some() && origin == variant_back {
+            if dir == Dir::Down { destination = selected.as_ref().map(|item| cell_id(cell_scope, tab, item)); }
+        } else if search && (origin == search_id || origin == clear_id) {
             destination = match dir {
                 Dir::Up => Some(tab_id(scope, tab)),
                 Dir::Down => Some(selected.as_ref().map_or_else(
-                    || tab_id(scope, tab), |item| cell_id(scope, tab, item))),
+                    || tab_id(scope, tab), |item| cell_id(cell_scope, tab, item))),
                 Dir::Left if origin == clear_id => Some(search_id),
                 Dir::Right if origin == search_id && !query.is_empty() => Some(clear_id),
                 _ => destination,
             };
-        } else if let Some(focused_tab) = TrayTab::ALL.into_iter().find(|&t| origin == tab_id(scope, t)) {
+        } else if variants.is_none()
+            && let Some(focused_tab) = TrayTab::ALL.into_iter().find(|&t| origin == tab_id(scope, t))
+        {
             match dir {
                 Dir::Left | Dir::Right => {
                     tab = focused_tab.step(dir == Dir::Left);
-                    items = history.items(tab, for_tab(tab));
+                    items = project(&history, tab);
                     selected = items.first().cloned();
                     index = 0;
                     destination = Some(tab_id(scope, tab));
@@ -1326,14 +1388,14 @@ pub(super) fn draw_tray(
                 Dir::Down => {
                     if focused_tab != tab {
                         tab = focused_tab;
-                        items = history.items(tab, for_tab(tab));
+                        items = project(&history, tab);
                         selected = items.first().cloned();
                         index = 0;
                     }
                     if search {
                         destination = Some(search_id);
                     } else if let Some(item) = &selected {
-                        destination = Some(cell_id(scope, tab, item));
+                        destination = Some(cell_id(cell_scope, tab, item));
                     }
                 }
                 Dir::Up => {
@@ -1343,13 +1405,14 @@ pub(super) fn draw_tray(
         } else if let Some(item) = &selected {
             if origin == favorite_id(scope, item) {
                 destination = Some(tab_id(scope, tab));
-            } else if origin == cell_id(scope, tab, item) {
+            } else if origin == cell_id(cell_scope, tab, item) {
                 if dir == Dir::Up && index < cols {
-                    destination = Some(if search { search_id } else { tab_id(scope, tab) });
+                    destination = Some(if variants.is_some() { variant_back }
+                        else if search { search_id } else { tab_id(scope, tab) });
                 } else if let Some(next) = tray_next(index, items.len(), cols, dir) {
                     index = next;
                     selected = items.get(index).cloned();
-                    destination = selected.as_ref().map(|item| cell_id(scope, tab, item));
+                    destination = selected.as_ref().map(|item| cell_id(cell_scope, tab, item));
                 }
             }
         }
@@ -1358,19 +1421,20 @@ pub(super) fn draw_tray(
     // an asynchronous inventory insertion cannot retarget an old input.
     if browse && first_pass && !restored && (prior.is_none() || bp.focus.current == Some(first_item_id())) {
         if let Some(item) = &selected {
-            bp.focus.current = Some(cell_id(scope, tab, item));
+            bp.focus.current = Some(cell_id(cell_scope, tab, item));
         } else {
             bp.focus.current = Some(if search { search_id } else { tab_id(scope, tab) });
         }
     } else if browse && first_pass && !restored && let Some(prev) = prior.as_ref()
         && prev.focus.is_some_and(|id| prev.item.as_ref().is_some_and(|old|
-            id == cell_id(scope, prev.tab, old) || id == favorite_id(scope, old)))
-        && !items.iter().any(|candidate| bp.focus.current == Some(cell_id(scope, tab, candidate))
+            id == cell_id(cell_scope, prev.tab, old) || id == favorite_id(scope, old)))
+        && !items.iter().any(|candidate| bp.focus.current == Some(cell_id(cell_scope, tab, candidate))
             || bp.focus.current == Some(favorite_id(scope, candidate)))
         && !TrayTab::ALL.iter().any(|&t| bp.focus.current == Some(tab_id(scope, t)))
+        && bp.focus.current != Some(variant_back)
         && !(search && bp.focus.current.is_some_and(|id| id == search_id || id == clear_id))
     {
-        bp.focus.current = selected.as_ref().map(|item| cell_id(scope, tab, item))
+        bp.focus.current = selected.as_ref().map(|item| cell_id(cell_scope, tab, item))
             .or(Some(if search { search_id } else { tab_id(scope, tab) }));
     }
     let start = index / capacity * capacity;
@@ -1389,24 +1453,25 @@ pub(super) fn draw_tray(
     let title_col = if steam_skin { SpPalette::HIGH_EMPHASIS } else { f.t.text };
     let hint_col = if steam_skin { SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim };
     let header_y = tray.top() + pad_y + header_h * 0.5;
-    let title = match read {
-        InventoryRead::Pending => t!("Loading…"),
-        InventoryRead::Unavailable => t!("Unavailable"),
-        InventoryRead::Ready => t!("Emoticons"),
+    let title = match (variants.is_some(), read) {
+        (false, InventoryRead::Pending) => t!("Loading…"),
+        (false, InventoryRead::Unavailable) => t!("Unavailable"),
+        _ => t!("Emoticons"),
     };
     paint::line(&p, pos2(left + pad_x, header_y), Align2::LEFT_CENTER, title,
         w::font_semibold(17.0 * s), title_col, (grid_w * 0.42).max(1.0));
 
     let activation_ok = neutral_pass && !shoulder && bp.focus.last_dir.is_none();
-    let favorite = selected.as_ref().map(|item| {
+    let header_action = Rect::from_min_size(pos2(right - pad_x - grid_w * 0.48, tray.top() + pad_y),
+        vec2(grid_w * 0.48, header_h));
+    let variant_back_rect = variants.is_some().then_some(header_action);
+    let favorite = selected.as_ref().filter(|_| variants.is_none()).map(|item| {
         let id = favorite_id(scope, item);
-        let rect = Rect::from_min_size(pos2(right - pad_x - grid_w * 0.48, tray.top() + pad_y),
-            vec2(grid_w * 0.48, header_h));
-        (id, rect, item.clone())
+        (id, header_action, item.clone())
     });
     let tab_w = ((grid_w - gap * 2.0) / 3.0).max(1.0);
     let tabs_y = tray.top() + pad_y + header_h + gap;
-    let tab_rects = TrayTab::ALL.into_iter().enumerate().map(|(i, t)| {
+    let tab_rects = TrayTab::ALL.into_iter().enumerate().filter(|_| variants.is_none()).map(|(i, t)| {
         let id = tab_id(scope, t);
         let rect = Rect::from_min_size(pos2(left + pad_x + i as f32 * (tab_w + gap), tabs_y),
             vec2(tab_w, tabs_h));
@@ -1414,7 +1479,7 @@ pub(super) fn draw_tray(
     }).collect::<Vec<_>>();
     let toolbar_top = tabs_y + tabs_h + gap;
     let search_h = search_header_height(s);
-    let search_rects = layout.search.then(|| {
+    let search_rects = (variants.is_none() && layout.search).then(|| {
         let clear_w = (grid_w * 0.28).max(paint::MIN_HIT_TARGET_PX).min((grid_w - gap) * 0.5);
         let field = Rect::from_min_size(pos2(left + pad_x, toolbar_top),
             vec2(grid_w - clear_w - gap, search_h));
@@ -1423,7 +1488,8 @@ pub(super) fn draw_tray(
         [(search_id, field, if query.is_empty() { t!("Search") } else { query.as_str() }, search),
          (clear_id, clear, t!("Clear"), search && !query.is_empty())]
     });
-    let grid_top = toolbar_top + if layout.search { search_h + gap } else { 0.0 };
+    let grid_top = if variants.is_some() { tabs_y }
+        else { toolbar_top + if layout.search { search_h + gap } else { 0.0 } };
     let cell_w = ((grid_w - gap * (cols - 1) as f32) / cols as f32).max(1.0);
     let cell_rad = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 10.0 * s });
     let cell_rects = (0..visible_count).map(|pos| {
@@ -1432,7 +1498,7 @@ pub(super) fn draw_tray(
             pos2(left + pad_x + (pos % cols) as f32 * (cell_w + gap),
                 grid_top + (pos / cols) as f32 * (cell_h + gap)),
             vec2(cell_w, cell_h));
-        (cell_id(scope, tab, item), cell, item)
+        (cell_id(cell_scope, tab, item), cell, item)
     }).collect::<Vec<_>>();
 
     // Current, fully visible geometry authorizes both the keyboard target and
@@ -1441,13 +1507,14 @@ pub(super) fn draw_tray(
     let mut controls = Vec::new();
     if browse {
         controls.extend(favorite.iter().filter(|_| owner_key.is_some()).map(|(id, rect, _)| (*id, *rect))
+            .chain(variant_back_rect.map(|rect| (variant_back, rect)))
             .chain(tab_rects.iter().map(|(_, id, rect)| (*id, *rect)))
             .chain(search_rects.iter().flatten().filter(|(_, _, _, enabled)| *enabled)
                 .map(|(id, rect, _, _)| (*id, *rect)))
             .chain(cell_rects.iter().map(|(id, rect, _)| (*id, *rect)))
             .filter(|(_, rect)| popup_fully_visible(*rect, clip)));
     }
-    let selected_cell = selected.as_ref().map(|item| cell_id(scope, tab, item));
+    let selected_cell = selected.as_ref().map(|item| cell_id(cell_scope, tab, item));
     let directed = direction.zip(destination).and_then(|((origin, _), intended)|
         tray_direction_target(&controls, scope, origin, intended, selected_cell, tab));
     if let Some(id) = directed {
@@ -1492,6 +1559,7 @@ pub(super) fn draw_tray(
         if exact_native { native_target = Some(id); }
         can_input && !restored && (exact_native || current_popup_activation(&hit, id, released))
     };
+    let back_control = variant_back_rect.map(|rect| (rect, register(bp, variant_back, rect)));
     let favorite = favorite.map(|(id, rect, item)| (id, rect, register(bp, id, rect), item));
     let tab_controls = tab_rects.into_iter().map(|(t, id, rect)| (t, id, rect, register(bp, id, rect)))
         .collect::<Vec<_>>();
@@ -1501,7 +1569,7 @@ pub(super) fn draw_tray(
         .collect::<Vec<_>>();
     // Seal the scoped navigation/restoration or exact native target after
     // registration; a later hover cannot replace its focus in this frame.
-    if let Some(id) = restore_id.or(directed).or(reflowed).or(native_target) {
+    if let Some(id) = variant_restore.or(restore_id).or(directed).or(reflowed).or(native_target) {
         bp.focus.redirect_direction(id);
     }
     let final_focus = browse.then_some(bp.focus.current).flatten();
@@ -1515,6 +1583,12 @@ pub(super) fn draw_tray(
         paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font(16.0 * s), fg,
             (rect.width() - 10.0 * s).max(1.0));
     };
+    let back_chosen = back_control.is_some_and(|(rect, hit)| {
+        let (focused, chosen) = chosen_cell(final_focus, variant_back, hit, allow(variant_back, rect));
+        paint_control(rect, t!("Back"), focused, false, true);
+        apply_cell_focus_ring(bp, rect, s, steam_skin, focused);
+        chosen
+    });
     let mut open_search = false;
     let mut clear_search = false;
     for (id, rect, label, enabled, hit) in search_controls {
@@ -1579,7 +1653,11 @@ pub(super) fn draw_tray(
                 }
             }
         }
-        if select && picked.is_none() && !changed_tab && !favorite_changed && !open_search && !clear_search {
+        if variants.is_none() && item.variant_base().is_some() {
+            paint::line(&p, cell.right_bottom() - vec2(4.0 * s, 1.0 * s), Align2::RIGHT_BOTTOM,
+                "▾", w::font(13.0 * s), fg, cell.width());
+        }
+        if select && picked.is_none() && !back_chosen && !changed_tab && !favorite_changed && !open_search && !clear_search {
             picked = Some(item);
         }
     }
@@ -1600,20 +1678,38 @@ pub(super) fn draw_tray(
     let current_focus = bp.focus.current;
     if first_pass && search && browse && !changed_tab && !favorite_changed
         && let Some(id) = current_focus.filter(|id| selected.as_ref()
-            .is_some_and(|item| *id == cell_id(scope, tab, item)))
+            .is_some_and(|item| *id == cell_id(cell_scope, tab, item)))
         && controls.iter().any(|(key, _)| *key == id)
     {
         bp.drafts.emoticon_search.remember_token(id);
     }
-    if picked.is_some() || !can_input || restored || changed_tab || favorite_changed || open_search || clear_search {
+    if picked.is_some() || back_chosen || !can_input || restored || changed_tab || favorite_changed || open_search || clear_search {
         controls.clear();
         tap = VisibleTap::default();
     }
-    if first_pass && !editing && !open_search && let Some(item) = picked
-        && edit.apply(bp, &f.app.state, frame, f.app.demo, &item.token())
-    {
-        history.remember(item);
+    if first_pass && back_chosen {
+        bp.drafts.back_from_emoticon_variants(target, bp.page_focus_epoch);
+        bp.focus.retire_drawer_pointer_for_repaint();
         ui.ctx().request_repaint();
+    }
+    if first_pass && !editing && !open_search && let Some(item) = picked {
+        if let Some(base) = item.variant_base().filter(|_| variants.is_none()) {
+            // The opening gesture cannot also select the default skin tone.
+            bp.drafts.emoticon_variants = Some(super::super::chat_drafts::EmoticonVariants {
+                target, visit: bp.page_focus_epoch, scope, composition, frame, base, returning: false,
+            });
+            if let Some(base_item) = exact_emoji(base) {
+                let id = cell_id(scope.with(("variants", base)), tab, &base_item);
+                let _ = bp.focus.take_press();
+                bp.focus.retire_drawer_pointer_for_repaint();
+                bp.focus.redirect_direction(id);
+                bp.preferred = Some(id);
+            }
+            ui.ctx().request_repaint();
+        } else if edit.apply(bp, &f.app.state, frame, f.app.demo, &item.token()) {
+            history.remember(item);
+            ui.ctx().request_repaint();
+        }
     }
     if first_pass {
         ui.ctx().data_mut(|d| {
@@ -1644,6 +1740,84 @@ pub(super) fn draw_tray(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_emoji_variants_back_keeps_long_draft_and_original_entry() {
+        use super::super::super::Page;
+        use super::super::super::chat_drafts::{ChatOverlay, EmoticonVariants};
+        for target in [ChatTarget::Friend(2), ChatTarget::Group(3, 4)] {
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.drafts.bind(1);
+            bp.open(Page::Chat(target), 1.0);
+            bp.drafts.select(Some(target));
+            bp.drafts.system_preedit(true);
+            assert!(!bp.drafts.can_open_emoticons());
+            bp.drafts.system_preedit(false);
+            assert!(bp.drafts.can_open_emoticons());
+            let draft = "第一行e\u{301}👨‍👩‍👧\n第二行🇧🇷🙏🏽\n".repeat(100);
+            bp.drafts.text = draft.clone();
+            bp.osk.caret = 7;
+            bp.osk.selected_all = true;
+            let opener = Id::unique(("test-group-emoji-opener", target));
+            let visit = bp.page_focus_epoch;
+            bp.drafts.remember_overlay_opener(target, visit, ChatOverlay::Emoticons, Some(opener));
+            bp.chat_emoticon_picker = true;
+            let scope = Id::unique((target, visit));
+            let composition = PickerEdit::new(&bp, &client::State::default(), target, 5, 1).composition;
+            let layer = EmoticonVariants { target, visit, scope, composition, frame: 5,
+                base: "🙏", returning: false };
+            bp.drafts.emoticon_variants = Some(layer);
+            assert!(layer.is_current(scope, composition, 6));
+            assert!(!layer.is_current(scope, composition, 7));
+            assert!(!layer.is_current(scope.with("other"), composition, 6));
+            assert!(!layer.is_current(scope, composition.with("different-selection"), 6));
+            bp.back(2.0);
+            assert!(bp.chat_emoticon_picker);
+            assert!(bp.drafts.emoticon_variants.is_some_and(|v| v.returning));
+            assert_eq!(bp.page(), Page::Chat(target));
+            bp.back(3.0);
+            assert!(!bp.chat_emoticon_picker);
+            assert!(bp.drafts.emoticon_variants.is_none());
+            assert_eq!(bp.focus.current, Some(opener));
+            assert_eq!(bp.page(), Page::Chat(target));
+            assert_eq!(bp.drafts.text, draft);
+            assert_eq!(bp.osk.caret, 7);
+            assert!(bp.osk.selected_all);
+            assert!(bp.drafts.take_send(1, target, true, false).is_none());
+            bp.drafts.emoticon_variants = Some(layer);
+            let other = ChatTarget::Group(3, 9);
+            bp.drafts.select(Some(other));
+            assert!(bp.drafts.emoticon_variants.is_none());
+            assert!(!bp.drafts.back_from_emoticon_variants(other, visit));
+            assert!(!bp.drafts.has(other));
+            assert!(bp.drafts.has(target));
+        }
+    }
+
+    #[test]
+    fn group_emoji_variants_recent_projects_exact_successful_family_and_owner() {
+        let bases = collect_items_from_inventory(None);
+        let mut history = TrayHistory::default();
+        history.bind(Some(Id::new(1)));
+        for base in ["👍", "👎", "🙏"] {
+            let family = emoji_family(base);
+            assert_eq!(family.len(), 6);
+            assert!(family.iter().all(|&glyph| exact_emoji(glyph).is_some()));
+            assert!(family[1..].iter().all(|glyph| emoji_family(glyph).is_empty()));
+        }
+        assert!(emoji_family("👨‍👩‍👧").is_empty());
+        let tone = exact_emoji("🙏🏽").unwrap();
+        let all = history.items(TrayTab::All, &bases);
+        assert!(!all.contains(&tone));
+        assert!(history.variant_extras(&bases).is_empty());
+        history.remember(&tone);
+        assert_eq!(history.variant_extras(&bases), vec![tone.clone()]);
+        assert_eq!(history.items(TrayTab::Recent, &history.variant_extras(&bases)), vec![tone.clone()]);
+        assert!(history.variant_extras(&[exact_emoji("👍").unwrap()]).is_empty());
+        history.bind(Some(Id::new(2)));
+        assert!(history.variant_extras(&bases).is_empty());
+    }
 
     #[test]
     fn w52_picker_commit_consumes_exact_visit_once_without_submitting() {
