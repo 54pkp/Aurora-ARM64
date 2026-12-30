@@ -1,0 +1,366 @@
+//! Keyboard-only inline rails. Geometry, discrete picks and the current paint
+//! receipt share the original Settings row identities, never another range.
+use super::{ChoiceChange, WideSlider, WideSliderKind, current_wake_epoch};
+use crate::bigpicture::settings::{KEYBOARD, notifications::{
+    OSK_SCALE_STEPS_PCT, OSK_OPACITY_STEPS_PCT, OSK_TRACKPAD_SENS_STEPS_PCT,
+}};
+use crate::bigpicture::{paint, steam_skin::SpPalette, steam_skin_settings};
+use crate::bigpicture::steam_ui::{primitives, settings_paint::SettingsPaintPass};
+use egui::{Align2, Color32, Context, FontId, Id, Painter, Rect, Stroke, pos2, vec2};
+#[cfg(test)]
+use ui::widgets as w;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::bigpicture::settings) enum Kind { Scale, Opacity, Sensitivity }
+
+impl Kind {
+    pub(in crate::bigpicture::settings) const ALL:[Self;3]=[Self::Scale,Self::Opacity,Self::Sensitivity];
+    pub(in crate::bigpicture::settings) fn key(self)->&'static str {
+        match self { Self::Scale=>"osk-scale",Self::Opacity=>"osk-opacity",Self::Sensitivity=>"osk-trackpad-sens" }
+    }
+    pub(in crate::bigpicture::settings) fn steps(self)->&'static [u8] {
+        match self { Self::Scale=>&OSK_SCALE_STEPS_PCT,Self::Opacity=>&OSK_OPACITY_STEPS_PCT,
+            Self::Sensitivity=>&OSK_TRACKPAD_SENS_STEPS_PCT }
+    }
+    pub(in crate::bigpicture::settings) fn fraction(self,value:u8)->Option<f32> {
+        let steps=self.steps();
+        let (min,max)=(*steps.first()?,*steps.last()?);
+        (min..=max).contains(&value).then(||f32::from(value-min)/f32::from(max-min))
+    }
+    pub(in crate::bigpicture::settings) fn value(self,pct:u8)->String {
+        if self!=Self::Sensitivity { return format!("{pct}%"); }
+        let (whole,decimal)=(pct/100,pct%100);
+        if decimal==0 { format!("{whole}x") }
+        else if decimal%10==0 {format!("{whole}.{}x",decimal/10)}
+        else {format!("{whole}.{decimal:02}x")}
+    }
+    // The native rail does not skip an adjacent rung when a saved value is
+    // off-grid, or wrap at an endpoint. Legacy non-rail steps are untouched.
+    pub(in crate::bigpicture::settings) fn target(self,current:u8,change:ChoiceChange)->Option<u8> {
+        self.fraction(current)?;
+        let steps=self.steps();
+        let target=match change {
+            ChoiceChange::Step(-1)=>steps.iter().rev().copied().find(|&v|v<current),
+            ChoiceChange::Step(1)=>steps.iter().copied().find(|&v|v>current),
+            ChoiceChange::Pick(index)=>steps.get(index).copied(),
+            _=>None,
+        }?;
+        (target!=current).then_some(target)
+    }
+}
+
+pub(in crate::bigpicture::settings) fn row_kind(section:usize,key:&str)->Option<Kind> {
+    if section!=KEYBOARD {return None;}
+    Kind::ALL.into_iter().find(|kind|kind.key()==key)
+}
+
+pub(in crate::bigpicture::settings) fn focus_kind(row:Id)->Option<Kind> {
+    Kind::ALL.into_iter().find(|kind|Id::unique(("bp-set-row",KEYBOARD,kind.key()))==row)
+}
+
+#[derive(Clone, Copy)]
+struct Columns { pad:f32, gap:f32, label:f32, value:f32, field:f32, stacked:bool }
+
+fn columns(width:f32,scale:f32)->Option<Columns> {
+    let s=primitives::sanitize_scale(scale);
+    if !width.is_finite() || width<=0.0 {return None;}
+    let pad=steam_skin_settings::settings_field_inset(width,s);
+    let inner=width-2.0*pad;
+    if inner<=0.0{return None;}
+    let gap=(10.0*s).min(inner*0.035);
+    let stacked=inner<420.0*s;
+    let value=(65.0*s).min(inner*0.20);
+    let field=(250.0*s).min(if stacked {inner-value-gap}else{inner*0.46});
+    let label=if stacked {inner}else{inner-value-field-2.0*gap};
+    if field<=24.0*s || label<=0.0 || value<=0.0 {return None;}
+    Some(Columns{pad,gap,label,value,field,stacked})
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::bigpicture::settings) struct Geometry {
+    pub(in crate::bigpicture::settings) field:Rect,
+    // The complete visual range, including its real tick strip.
+    pub(in crate::bigpicture::settings) control:Rect,
+    label:Rect,
+    value:Rect,
+}
+
+pub(in crate::bigpicture::settings) fn geometry(row:Rect,scale:f32)->Option<Geometry> {
+    if !row.is_finite() || !row.is_positive(){return None;}
+    let s=primitives::sanitize_scale(scale);
+    let c=columns(row.width(),s)?;
+    let rail_height=36.0*s;
+    let top=if c.stacked {row.bottom()-c.pad-rail_height}
+        else {row.center().y-rail_height*0.5};
+    let field=Rect::from_min_size(pos2(row.right()-c.pad-c.field,top),vec2(c.field,24.0*s));
+    let control=Rect::from_min_size(field.min,vec2(c.field,rail_height));
+    let value=Rect::from_min_size(pos2(field.left()-c.gap-c.value,top),vec2(c.value,24.0*s));
+    let label_bottom=if c.stacked {top-c.gap}else{row.bottom()-c.pad};
+    let label=Rect::from_min_max(pos2(row.left()+c.pad,row.top()+c.pad),
+        pos2(row.left()+c.pad+c.label,label_bottom));
+    if !label.is_positive() || !row.contains_rect(label) || !row.contains_rect(control)
+        || !row.contains_rect(value) || label.intersects(value) || label.intersects(control) {return None;}
+    Some(Geometry{field,control,label,value})
+}
+
+pub(in crate::bigpicture::settings) fn height(p:&Painter,width:f32,scale:f32,
+    label:&str,note:&str,label_font:&FontId,note_font:&FontId)->f32 {
+    let s=primitives::sanitize_scale(scale);
+    let Some(c)=columns(width,s)else{return 64.0*s;};
+    let title=p.layout(label.to_owned(),label_font.clone(),Color32::PLACEHOLDER,c.label);
+    let text_h=title.size().y+if note.is_empty(){0.0}else{
+        3.0*s+p.layout(note.to_owned(),note_font.clone(),Color32::PLACEHOLDER,c.label).size().y};
+    let need=if c.stacked {text_h+c.gap+36.0*s+2.0*c.pad}
+        else {text_h.max(36.0*s)+2.0*c.pad};
+    need.max(64.0*s)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture::settings) fn draw(p:&Painter,row:Rect,slider:WideSlider,
+    fraction:Option<f32>,label:&str,note:&str,value:&str,focused:bool,scale:f32,
+    label_font:&FontId,note_font:&FontId,motion:Option<primitives::SpSliderFocus>)->Rect {
+    let s=primitives::sanitize_scale(scale);
+    let Some(g)=geometry(row,s)else{
+        // Degenerate viewport: retain truthful readable labels if room
+        // exists, but never invent a draggable target.
+        if row.is_finite() && row.is_positive() {
+            let p=p.with_clip_rect(row.intersect(p.clip_rect()));
+            let caption=format!("{label} · {value}");
+            paint::line(&p,row.center(),Align2::CENTER_CENTER,&caption,label_font.clone(),
+                steam_skin_settings::COLOR_TEXT_SECONDARY,row.width());
+        }
+        return Rect::NOTHING;
+    };
+    let WideSliderKind::Keyboard(kind)=slider.kind else{return Rect::NOTHING;};
+    let p=p.with_clip_rect(row.intersect(p.clip_rect()));
+    let enabled=super::settings_wide_slider_can_edit(slider,false,fraction);
+    let ink=if enabled {steam_skin_settings::COLOR_SETTING_LABEL}else{steam_skin_settings::COLOR_TEXT_SECONDARY};
+    let title=p.layout(label.to_owned(),label_font.clone(),ink,g.label.width());
+    let subtitle=(!note.is_empty()).then(||p.layout(note.to_owned(),note_font.clone(),
+        steam_skin_settings::COLOR_SETTING_SECONDARY,g.label.width()));
+    let text_height=title.size().y+subtitle.as_ref().map_or(0.0,|galley|3.0*s+galley.size().y);
+    let origin=pos2(g.label.left(),g.label.center().y-text_height*0.5);
+    let text_p=p.with_clip_rect(g.label.intersect(p.clip_rect()));
+    text_p.galley(origin,title.clone(),ink);
+    if let Some(galley)=subtitle {
+        text_p.galley(origin+vec2(0.0,title.size().y+3.0*s),galley,steam_skin_settings::COLOR_SETTING_SECONDARY);
+    }
+    paint::line(&p.with_clip_rect(g.value.intersect(p.clip_rect())),g.value.right_center(),
+        Align2::RIGHT_CENTER,value,label_font.clone(),ink,g.value.width());
+    let known=fraction.filter(|v|(0.0..=1.0).contains(v));
+    let rail=primitives::compute_sp_slider_geometry(g.field,known.unwrap_or(0.0),s);
+    if enabled {
+        primitives::paint_sp_slider_control(&p,g.field,known.unwrap_or(0.0),None,focused,false,s,false,motion);
+    } else if rail.track.is_positive() {
+        p.rect_filled(rail.track,paint::radius(rail.track_radius),SpPalette::SLIDER_TRACK_UNFILLED);
+        if known.is_some() && rail.handle_radius>0.0 {
+            p.circle_filled(rail.handle_center,rail.handle_radius,SpPalette::GREYNEUTRAL_11);
+        }
+    }
+    // The real existing range is seven, eleven or nine steps. Official five
+    // sensitivity ticks are not a reason to delete Aurora's 0.5x/0.75x.
+    if rail.track.is_positive() {
+        let ticks=kind.steps().len();
+        for index in 0..ticks {
+            let frac=index as f32/(ticks-1) as f32;
+            let x=rail.track.left()+frac*rail.track.width();
+            let tick=if enabled && known.is_some_and(|v|frac<=v+0.0001) {
+                SpPalette::BLUE_8
+            }else{SpPalette::SLIDER_TRACK_UNFILLED};
+            p.line_segment([pos2(x,g.field.bottom()+1.0*s),pos2(x,g.control.bottom()-1.0*s)],
+                Stroke::new((3.0*s).min(rail.track.width()/(ticks-1) as f32),tick));
+        }
+    }
+    g.field
+}
+
+pub(in crate::bigpicture::settings) fn pointer_id(id:Id,kind:Kind,visit:u64,opened:u64,
+    owner:u64,login:u64,wake:u64,fraction:Option<f32>)->Id {
+    id.with(("keyboard-rail",kind,visit,opened,owner,login,wake,fraction.map(f32::to_bits)))
+}
+
+pub(super) fn pick_pointer(body:&super::W21BodyInput,ui:&egui::Ui,range:Id,row:Rect,shown:Rect,
+    field:Rect,row_clip:Rect,slider:WideSlider,fraction:Option<f32>,scale:f32)->Option<usize> {
+    let touch=field.expand2(vec2(0.0,10.0*scale)).intersect(shown).intersect(row_clip);
+    if !touch.is_positive(){return None;}
+    let reply=ui.interact(touch,range,egui::Sense::click_and_drag());
+    let clicked=reply.clicked_by(egui::PointerButton::Primary)||reply.drag_stopped();
+    let accepted=if body.native {
+        let armed=body.visible(row,Some(field));
+        body.pointer(ui,range,if armed{touch}else{Rect::NOTHING},Some(&reply),clicked)
+    }else{clicked};
+    accepted.then(||reply.interact_pointer_pos()).flatten()
+        .and_then(|pos|super::settings_wide_slider_pick(slider,fraction,field,scale,pos.x))
+}
+
+fn whole(rect:Rect,clip:Rect)->bool {
+    rect.is_finite() && clip.is_finite() && rect.is_positive() && clip.is_positive() && clip.contains_rect(rect)
+}
+pub(in crate::bigpicture::settings) fn directions(allowed:bool,kind:Kind,slider:WideSlider,
+    fraction:Option<f32>,(at_start,at_end):(bool,bool),control:Rect,clip:Rect)->(bool,bool) {
+    let Some(frac)=fraction.filter(|v|(0.0..=1.0).contains(v))else{return (false,false);};
+    if !allowed || !slider.enabled || slider.kind!=WideSliderKind::Keyboard(kind)
+        || slider.steps!=kind.steps().len() || !whole(control,clip){return (false,false);}
+    (!at_start && frac>0.0,!at_end && frac<1.0)
+}
+
+#[derive(Clone,Copy)]
+struct Footer {
+    pass:SettingsPaintPass, row:Id, visit:u64, opened:u64, wake:u64,
+    control:Rect, clip:Rect, steps:(bool,bool),
+}
+fn footer_key(ctx:&Context)->Id {Id::unique(("w52-keyboard-rail-footer",ctx.viewport_id()))}
+pub(in crate::bigpicture::settings) fn clear(ctx:&Context) {
+    let key=footer_key(ctx);
+    ctx.data_mut(|d|d.remove::<Footer>(key));
+}
+pub(in crate::bigpicture::settings) fn publish(ctx:&Context,row:Id,visit:u64,opened:u64,
+    control:Rect,clip:Rect,steps:(bool,bool)) {
+    if focus_kind(row).is_none(){return;}
+    let key=footer_key(ctx);
+    let stamp=Footer{pass:SettingsPaintPass::current(ctx),row,visit,opened,wake:current_wake_epoch(),control,clip,steps};
+    ctx.data_mut(|d|d.insert_temp(key,stamp));
+}
+pub(in crate::bigpicture::settings) fn read(ctx:&Context,row:Id,visit:u64,opened:u64)->Option<(bool,bool)> {
+    focus_kind(row)?;
+    if ctx.viewport_id()!=egui::ViewportId::ROOT || ctx.will_discard(){return Some((false,false));}
+    let key=footer_key(ctx);
+    let pass=SettingsPaintPass::current(ctx);
+    let wake=current_wake_epoch();
+    let clip=ctx.content_rect();
+    Some(ctx.data(|d|d.get_temp::<Footer>(key))
+        .filter(|p|p.pass==pass && p.row==row && p.visit==visit && p.opened==opened
+            && p.wake==wake && whole(p.control,p.clip.intersect(clip)))
+        .map_or((false,false),|p|p.steps))
+}
+
+#[test]
+fn w52_keyboard_rails_exact_steps_labels_geometry_and_adjustment() {
+    use Kind::*;
+    assert_eq!(Sensitivity.value(50),"0.5x");
+    assert_eq!(Sensitivity.value(75),"0.75x");
+    assert_eq!(Sensitivity.value(100),"1x");
+    assert_eq!(Sensitivity.value(175),"1.75x");
+    assert_eq!(Sensitivity.value(200),"2x");
+    assert_eq!(Opacity.value(92),"92%");
+    for kind in Kind::ALL {
+        let steps=kind.steps();let min=steps[0];let max=steps[steps.len()-1];
+        assert_eq!(kind.target(min,ChoiceChange::Step(-1)),None);
+        assert_eq!(kind.target(max,ChoiceChange::Step(1)),None);
+        assert_eq!(kind.target(max,ChoiceChange::Step(2)),None);
+        assert_eq!(kind.target(min,ChoiceChange::Pick(steps.len())),None);
+        for pair in steps.windows(2) {
+            assert_eq!(kind.target(pair[0],ChoiceChange::Step(1)),Some(pair[1]));
+            assert_eq!(kind.target(pair[1],ChoiceChange::Step(-1)),Some(pair[0]));
+        }
+        assert_eq!(kind.target(min,ChoiceChange::Pick(steps.len()-1)),Some(max));
+    }
+    assert_eq!(Opacity.target(92,ChoiceChange::Step(-1)),Some(90));
+    assert_eq!(Opacity.target(92,ChoiceChange::Step(1)),Some(95));
+    let ctx=Context::default();ui::install_fonts(&ctx);
+    ctx.options_mut(|options|options.max_passes=1.try_into().unwrap());
+    for scale in [1.0,1.42,1.5] {
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1800.0,1100.0));
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let p=ui.painter();
+            for width in [1007.0*scale,310.0*scale] {
+                for kind in Kind::ALL {
+                    let label="Very long keyboard control label for a translated and larger layout";
+                    let note="Long descriptive keyboard-only setting text wraps into its measured row rather than crossing the numeric value or rail.";
+                    let lf=w::font(16.0*scale);let nf=w::font(12.0*scale);
+                    let h=height(p,width,scale,label,note,&lf,&nf);
+                    let row=Rect::from_min_size(pos2(2.0,2.0),vec2(width,h));
+                    let g=geometry(row,scale).unwrap();
+                    assert!(row.contains_rect(g.control) && !g.label.intersects(g.control));
+                    let slider=WideSlider{kind:WideSliderKind::Keyboard(kind),steps:kind.steps().len(),enabled:true};
+                    let frac=kind.fraction(kind.steps()[1]).unwrap();
+                    let painted=draw(p,row,slider,Some(frac),label,note,&kind.value(kind.steps()[1]),true,scale,&lf,&nf,None);
+                    assert_eq!(painted,g.field);
+                    assert_eq!(super::settings_wide_slider_pick(slider,Some(frac),painted,scale,painted.left()),Some(0));
+                    assert_eq!(super::settings_wide_slider_pick(slider,Some(frac),painted,scale,painted.right()),Some(kind.steps().len()-1));
+                    assert_eq!(directions(true,kind,slider,Some(frac),(false,false),g.control,row),(true,true));
+                    assert_eq!(directions(true,kind,slider,None,(false,false),g.control,row),(false,false));
+                    assert_eq!(directions(true,kind,WideSlider{enabled:false,..slider},Some(frac),(false,false),g.control,row),(false,false));
+                    assert_eq!(directions(true,kind,slider,Some(frac),(false,false),g.control,g.field),(false,false));
+                }
+            }
+        });out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+            if text.galley.job.text=="Very long keyboard control label for a translated and larger layout"
+                && !text.galley.elided)));
+        assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+            if text.galley.job.text=="Long descriptive keyboard-only setting text wraps into its measured row rather than crossing the numeric value or rail."
+                && !text.galley.elided)));
+    }
+}
+
+#[test]
+fn w52_keyboard_rails_actual_pointer_click_drag_and_return_reject_old_scope() {
+    use egui::{Event,Modifiers,PointerButton};
+    let kind=Kind::Sensitivity;
+    for scale in [1.0,1.42,1.5] {
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1200.0,700.0));
+        let row=Rect::from_min_size(pos2(20.0,30.0),vec2(700.0,64.0*scale));
+        let g=geometry(row,scale).unwrap();
+        let fraction=kind.fraction(100).unwrap();
+        let rail=primitives::compute_sp_slider_geometry(g.field,fraction,scale);
+        let end=pos2(rail.track.right(),g.field.center().y);
+        let slider=WideSlider{kind:WideSliderKind::Keyboard(kind),steps:kind.steps().len(),enabled:true};
+        let id=Id::unique(("bp-set-row",KEYBOARD,kind.key()));
+        for case in 0..6 {
+            let ctx=Context::default();
+            ctx.options_mut(|options|options.max_passes=1.try_into().unwrap());
+            let start=if case==0 {end}else{rail.handle_center};
+            let button=|pos,pressed|Event::PointerButton{pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE};
+            let mut picks=Vec::new();
+            for (phase,events) in [vec![Event::PointerMoved(start)],vec![button(start,true)],
+                vec![Event::PointerMoved(end)],vec![button(end,false)]].into_iter().enumerate() {
+                let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),events,
+                    ..Default::default()},|ui|{
+                    let retiring=phase>=2;
+                    let visit=if retiring&&case==2{8}else{7};
+                    let value=if retiring&&case==3{Some(0.6)}else{Some(fraction)};
+                    let clip=if retiring&&case==4{Rect::from_min_max(screen.min,pos2(g.field.center().x,screen.bottom()))}
+                        else{screen};
+                    let body=super::W21BodyInput{native:true,active:!(retiring&&case==5),
+                        scrolling:false,direction:None,clip,reveal:std::cell::Cell::new(None)};
+                    let range=pointer_id(id,kind,visit,1,3,4,5,value);
+                    picks.push(pick_pointer(&body,ui,range,row,row,g.field,clip,slider,value,scale));
+                });out.textures_delta.clear();
+            }
+            assert_eq!(picks,[None,None,None,(case<2).then_some(kind.steps().len()-1)],
+                "stable actual click/drag once; old visit/value/clip/owner never acts, case {case}");
+        }
+    }
+}
+
+#[test]
+fn w52_keyboard_rail_footer_and_pointer_retire_exact_visit_value_and_frame() {
+    let ctx=Context::default();
+    ctx.options_mut(|options|options.max_passes=1.try_into().unwrap());
+    let row=Id::unique(("bp-set-row",KEYBOARD,Kind::Sensitivity.key()));
+    let other=Id::unique(("bp-set-row",KEYBOARD,Kind::Opacity.key()));
+    let f=|visit,opened,owner,login,wake,value|pointer_id(row,Kind::Sensitivity,visit,opened,owner,login,wake,Some(value));
+    let original=f(7,1,3,4,5,0.2);
+    for next in [f(8,1,3,4,5,0.2),f(7,2,3,4,5,0.2),f(7,1,6,4,5,0.2),
+        f(7,1,3,9,5,0.2),f(7,1,3,4,6,0.2),f(7,1,3,4,5,0.4)] {assert_ne!(original,next);}
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1000.0,500.0));
+    let rect=Rect::from_min_size(pos2(50.0,50.0),vec2(240.0,36.0));
+    for frame in 0..2 {
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            assert_eq!(read(ui.ctx(),row,7,1),Some((false,false)));
+            if frame==0 {
+                publish(ui.ctx(),row,7,1,rect,screen,(true,false));
+                assert_eq!(read(ui.ctx(),row,7,1),Some((true,false)));
+                assert_eq!(read(ui.ctx(),row,8,1),Some((false,false)));
+                assert_eq!(read(ui.ctx(),row,7,2),Some((false,false)));
+                assert_eq!(read(ui.ctx(),other,7,1),Some((false,false)));
+                assert_eq!(read(ui.ctx(),Id::unique("unrelated"),7,1),None);
+            }else{
+                publish(ui.ctx(),row,7,1,rect,screen,(true,true));
+                clear(ui.ctx());
+                assert_eq!(read(ui.ctx(),row,7,1),Some((false,false)));
+            }
+        });out.textures_delta.clear();
+    }
+}

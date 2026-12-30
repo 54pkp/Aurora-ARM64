@@ -6319,6 +6319,12 @@ mod row_renderer {
                             && super::scale_footer_row(section, &key, slider.kind));
                         let reader_slider=wide_slider.filter(|slider|steam_skin && steam_launcher
                             && super::reader_footer_row(section,&key,slider.kind));
+                        let keyboard_slider=wide_slider.and_then(|slider|{
+                            let kind=dropdowns::keyboard_rails::row_kind(section,&key)?;
+                            (steam_skin && steam_launcher && slider.kind==WideSliderKind::Keyboard(kind))
+                                .then_some((kind,slider))
+                        });
+                        let mut keyboard_footer=None;
                         let mut reader_footer=None;
                         let mut scale_footer = None;
                         let entry = dropdowns::ChoiceEntry {
@@ -6335,6 +6341,20 @@ mod row_renderer {
                                     {
                                         reveal = Some((row.0, a, b));
                                     }
+                                }
+                                if let Some((kind,slider))=keyboard_slider && row.1.focused
+                                    && let Some(g)=dropdowns::keyboard_rails::geometry(row.2,control_scale)
+                                {
+                                    let clip=row_clip.intersect(body_input.clip).intersect(child.clip_rect())
+                                        .intersect(child.ctx().content_rect());
+                                    let pointer_edge=child.input(|i|i.pointer.primary_pressed()
+                                        || i.pointer.primary_down() || i.pointer.primary_released());
+                                    let ready=body_input.active && !body_input.scrolling && child.is_enabled()
+                                        && child.is_visible() && child.is_rect_visible(g.control)
+                                        && !pointer_edge && body_input.visible(rect,Some(g.field))
+                                        && dropdowns::settings_wide_slider_can_edit(slider,skin_overlay,slider_fraction);
+                                    keyboard_footer=Some((row.0,g.control,clip,dropdowns::keyboard_rails::directions(
+                                        ready,kind,slider,slider_fraction,(at_start,at_end),g.control,clip)));
                                 }
                                 if let Some(slider)=reader_slider && row.1.focused {
                                     // Identical geometry to the actual wide
@@ -6365,6 +6385,12 @@ mod row_renderer {
                                 }
                                 row
                             });
+                        if let Some((id,control,clip,steps))=keyboard_footer {
+                            // No stale endpoint prompt after a directed edit
+                            // that still owes the exact save/readback.
+                            dropdowns::keyboard_rails::publish(child.ctx(),id,bp.page_focus_epoch,
+                                bp.page_since.to_bits(),control,clip,if next_step.is_none(){steps}else{(false,false)});
+                        }
                         if let Some((id,track,clip,steps))=reader_footer {
                             // This frame may already owe an edit/readback;
                             // don't advertise last frame's boundary after it.
@@ -8497,6 +8523,7 @@ mod columns {
             super::clear_audio_footer(ctx); // even early return/another same-pass layout retires old rows
             super::clear_scale_footer(ctx);
             super::clear_reader_footer(ctx);
+            dropdowns::keyboard_rails::clear(ctx);
             let screen = ctx.content_rect();
             let ppp = ctx.pixels_per_point();
             let section = bp.settings.section;
@@ -9419,6 +9446,18 @@ mod page_session {
             if !self.w21_settings_body_confirm_scope(){return None;}
             if !crate::bigpicture::handoff::focused(ctx){return Some((false,false));}
             super::read_reader_footer(ctx,row,self.page_focus_epoch,self.page_since.to_bits())
+        }
+
+        /// Only a real focused native keyboard range owns the adjustment
+        /// footer. A clipped/disabled/stale range has no generic Select.
+        pub(in crate::bigpicture) fn settings_keyboard_footer_adjust(&self,ctx:&egui::Context)->Option<(bool,bool)> {
+            if self.in_game() || !self.is_steam_skin() || self.page()!=Page::Settings
+                || self.settings.section!=KEYBOARD {return None;}
+            let row=self.focus.current?;
+            dropdowns::keyboard_rails::focus_kind(row)?;
+            if !self.w21_settings_body_confirm_scope(){return None;}
+            if !crate::bigpicture::handoff::focused(ctx){return Some((false,false));}
+            dropdowns::keyboard_rails::read(ctx,row,self.page_focus_epoch,self.page_since.to_bits())
         }
 
         /// Current-pass focused Display/TextScale range: no Select, plus the
