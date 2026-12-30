@@ -1244,22 +1244,168 @@ fn paint_contain_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture,
 
 // ---------- animated pictures (avatars, avatar frames) ----------
 
-/// Decoded APNG frames: Steam's animated avatar frames are APNGs, which
-/// egui's loaders show as a still picture.
+/// Context-local decoded pixels; workers never own GPU textures.
 enum Apng {
     Decoding,
     Failed,
     Decoded(Vec<egui::ColorImage>, Vec<u32>, bool),
-    Ready(std::sync::Arc<Vec<egui::TextureHandle>>, std::sync::Arc<Vec<u32>>, bool),
 }
 
-struct AnimationEntry { generation: std::sync::Arc<()>, body: Apng }
-static APNGS: std::sync::Mutex<Option<std::collections::HashMap<String, AnimationEntry>>> = std::sync::Mutex::new(None);
-/// Animations kept decoded at once.
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Weak};
+
+type AnimationKey = (egui::ViewportId, String);
+type AnimationMailbox = Mutex<Option<Apng>>;
+
+struct AnimationFrame {
+    index: usize,
+    used_frame: u64,
+    texture: egui::TextureHandle,
+}
+
+struct AnimationEntry {
+    // A retired consumer or clear destroys the authoritative mailbox. An
+    // already upgraded worker ticket can only publish to that orphan.
+    mailbox: Arc<AnimationMailbox>,
+    body: Apng,
+    frames: Vec<AnimationFrame>,
+    seen_pass: Option<u64>,
+    sampled_frame: Option<u64>,
+    previous: Option<f64>,
+    elapsed: f64,
+}
+
+impl Default for AnimationEntry {
+    fn default() -> Self {
+        Self {
+            mailbox: Arc::new(Mutex::new(None)), body: Apng::Decoding,
+            frames: Vec::new(), seen_pass: None, sampled_frame: None,
+            previous: None, elapsed: 0.0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct AnimationUploadBudget {
+    frame: u64,
+    bytes: usize,
+    count: usize,
+}
+
+#[derive(Default)]
+struct AnimationState {
+    entries: HashMap<AnimationKey, AnimationEntry>,
+    waiting: VecDeque<AnimationKey>,
+    uploads: HashMap<egui::ViewportId, AnimationUploadBudget>,
+}
+
+#[derive(Default)]
+struct AnimationCache(Mutex<AnimationState>);
+
 const APNG_CACHE: usize = 24;
-/// Frames kept per animation (longer ones skip frames) and their largest side.
 const APNG_MAX_FRAMES: usize = 300;
 const APNG_MAX_SIDE: u32 = 256;
+const ANIMATION_FRAME_BYTES: usize = APNG_MAX_SIDE as usize * APNG_MAX_SIDE as usize * 4;
+const ANIMATION_DECODED_BYTES: usize = (8 << 20) - 2 * ANIMATION_FRAME_BYTES;
+// Includes the first preview in the body or mailbox while the worker
+// publishes the final compacted timeline; worker scratch is separately bounded.
+const ANIMATION_RESIDENT_CPU_BYTES: usize = APNG_CACHE * (ANIMATION_DECODED_BYTES + 2 * ANIMATION_FRAME_BYTES);
+const ANIMATION_TEXTURES_PER_ENTRY: usize = 2;
+const ANIMATION_RESIDENT_GPU_BYTES: usize = APNG_CACHE * ANIMATION_TEXTURES_PER_ENTRY * ANIMATION_FRAME_BYTES;
+const ANIMATION_UPLOAD_BYTES: usize = 1 << 20;
+const ANIMATION_UPLOAD_COUNT: usize = 4;
+
+fn animation_image_bytes(image: &egui::ColorImage) -> usize {
+    image.pixels.len() * std::mem::size_of::<Color32>()
+}
+
+fn animation_body_bytes(body: &Apng) -> usize {
+    match body {
+        Apng::Decoded(images, _, _) => images.iter().map(animation_image_bytes).sum(),
+        _ => 0,
+    }
+}
+
+impl AnimationState {
+    fn trim_viewport(&mut self, viewport: egui::ViewportId, pass: u64, live: &[egui::ViewportId]) {
+        self.entries.retain(|(id, _), entry| {
+            if *id == viewport { entry.seen_pass == Some(pass) } else { live.contains(id) }
+        });
+        self.waiting.retain(|key| self.entries.contains_key(key));
+        self.uploads.retain(|id, _| self.entries.keys().any(|(owner, _)| owner == id));
+    }
+
+    fn cpu_bytes(&self) -> usize {
+        self.entries.values().map(|entry| {
+            animation_body_bytes(&entry.body)
+                + lock_unpoisoned(&entry.mailbox).as_ref().map_or(0, animation_body_bytes)
+        }).sum()
+    }
+
+    fn gpu_bytes(&self) -> usize {
+        self.entries.values().flat_map(|entry| &entry.frames)
+            .map(|frame| frame.texture.byte_size()).sum()
+    }
+}
+
+// Lifecycle-only TextureLoader. Recognized animation consumers call this
+// cache explicitly, while unrelated image requests fall through unchanged.
+// All existing forget_image/forget_all_images calls now revoke these tickets.
+impl egui::load::TextureLoader for AnimationCache {
+    fn id(&self) -> &str { "aurora-ui-animation-lifecycle" }
+    fn load(&self, _: &egui::Context, _: &str, _: egui::TextureOptions, _: egui::SizeHint) -> TextureLoadResult {
+        Err(LoadError::NotSupported)
+    }
+    fn forget(&self, uri: &str) {
+        let mut state = lock_unpoisoned(&self.0);
+        let original = parse_sized(uri).map_or(uri, |(url, ..)| url);
+        state.entries.retain(|(_, url), _| url != original && url != uri);
+        state.waiting.retain(|(_, url)| url != original && url != uri);
+    }
+    fn forget_all(&self) {
+        let mut state = lock_unpoisoned(&self.0);
+        state.entries.clear();
+        state.waiting.clear();
+        // A clear in mid-frame must not reset its upload allowance.
+    }
+    fn byte_size(&self) -> usize {
+        let state = lock_unpoisoned(&self.0);
+        state.cpu_bytes() + state.gpu_bytes()
+    }
+}
+
+fn animation_cache(ctx: &egui::Context) -> Arc<AnimationCache> {
+    let key = egui::Id::new("aurora-ui-animation-cache");
+    let (cache, install) = ctx.data_mut(|data| {
+        if let Some(cache) = data.get_temp::<Arc<AnimationCache>>(key) {
+            (cache, false)
+        } else {
+            let cache = Arc::new(AnimationCache::default());
+            data.insert_temp(key, Arc::clone(&cache));
+            (cache, true)
+        }
+    });
+    if install {
+        ctx.add_texture_loader(cache.clone());
+        let weak = Arc::downgrade(&cache);
+        ctx.on_end_pass("aurora-ui-animation-retire", Arc::new(move |ui| {
+            let ctx = ui.ctx();
+            if !ctx.will_discard() && let Some(cache) = weak.upgrade() {
+                let viewport = ctx.viewport_id();
+                let pass = ctx.cumulative_pass_nr();
+                let live: Vec<_> = ctx.input(|input| input.raw.viewports.keys().copied().collect());
+                lock_unpoisoned(&cache.0).trim_viewport(viewport, pass, &live);
+            }
+        }));
+    }
+    cache
+}
+
+fn publish_animation(ticket: &Weak<AnimationMailbox>, body: Apng) -> bool {
+    let Some(mailbox) = ticket.upgrade() else { return false };
+    *lock_unpoisoned(&mailbox) = Some(body);
+    true
+}
 
 const MAX_ANIMATION_DIMENSION: u32 = 4096;
 const MAX_ANIMATION_ALLOC: u64 = 64 << 20;
@@ -1409,24 +1555,29 @@ fn decode_animation_live(bytes: &[u8], live: impl Fn() -> bool, mut preview: imp
             continue;
         }
         seen += 1;
-        if images.len() == APNG_MAX_FRAMES {
-            let mut compact_images = Vec::with_capacity(APNG_MAX_FRAMES / 2);
-            let mut compact_delays: Vec<u32> = Vec::with_capacity(APNG_MAX_FRAMES / 2);
-            for (i, (image, delay)) in images.drain(..).zip(delays.drain(..)).enumerate() {
-                if i % 2 == 0 { compact_images.push(image); compact_delays.push(delay); }
-                else if let Some(last) = compact_delays.last_mut() { *last = last.saturating_add(delay); }
-            }
-            images = compact_images;
-            delays = compact_delays;
-            stride *= 2;
-        }
         let mut buf = frame.into_buffer();
         let (w, h) = buf.dimensions();
         if w.max(h) > APNG_MAX_SIDE {
             let k = APNG_MAX_SIDE as f32 / w.max(h) as f32;
             buf = image::imageops::resize(&buf, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1), image::imageops::FilterType::Triangle);
         }
-        images.push(egui::ColorImage::from_rgba_unmultiplied([buf.width() as usize, buf.height() as usize], buf.as_raw()));
+        let image = egui::ColorImage::from_rgba_unmultiplied([buf.width() as usize, buf.height() as usize], buf.as_raw());
+        // Count bytes, not just frames. Preserve the full timeline when
+        // compaction drops a sample by merging its delay into its neighbor.
+        while images.len() >= APNG_MAX_FRAMES
+            || images.iter().map(animation_image_bytes).sum::<usize>() + animation_image_bytes(&image) > ANIMATION_DECODED_BYTES
+        {
+            let mut compact_images = Vec::with_capacity(images.len() / 2 + 1);
+            let mut compact_delays: Vec<u32> = Vec::with_capacity(images.len() / 2 + 1);
+            for (i, (image, delay)) in images.drain(..).zip(delays.drain(..)).enumerate() {
+                if i % 2 == 0 { compact_images.push(image); compact_delays.push(delay); }
+                else if let Some(last) = compact_delays.last_mut() { *last = last.saturating_add(delay); }
+            }
+            images = compact_images;
+            delays = compact_delays;
+            stride = stride.saturating_mul(2);
+        }
+        images.push(image);
         delays.push(delay);
         // Start playing while the rest of a long animation is decoded.
         if seen % 24 == 0 { preview(&images, &delays); }
@@ -1448,86 +1599,160 @@ fn frame_at(delays: &[u32], time: f64) -> (usize, u64) {
     (0, delays.first().copied().unwrap_or(100) as u64)
 }
 
-/// The current frame of an animation, decoding it in the background.
+/// The current frame of an animation, decoding it in the background. Workers
+/// never hold an egui Context, upload, or wake a retired view.
 fn animation_texture(ctx: &egui::Context, url: &str, bytes: Bytes, animate: bool, max_fps: f32) -> TextureLoadResult {
-    let mut guard = lock_unpoisoned(&APNGS);
-    let map = guard.get_or_insert_with(Default::default);
-    if !map.contains_key(url) {
+    let cache = animation_cache(ctx);
+    let viewport = ctx.viewport_id();
+    let pass = ctx.cumulative_pass_nr();
+    let frame = ctx.cumulative_frame_nr();
+    let now = ctx.input(|i| i.time);
+    let key = (viewport, url.to_owned());
+    let pending = || Ok(TexturePoll::Pending { size: None });
+    let retry = || ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    // Invisible widgets do not maintain an effective consumer generation.
+    if !animate {
+        let state = lock_unpoisoned(&cache.0);
+        return match state.entries.get(&key).map(|entry| &entry.body) {
+            Some(Apng::Decoded(images, _, _)) => Ok(TexturePoll::Pending {
+                size: images.first().map(|image| vec2(image.size[0] as f32, image.size[1] as f32)),
+            }),
+            Some(Apng::Failed) => Err(LoadError::Loading("Could not decode animation".into())),
+            _ => pending(),
+        };
+    }
+    let mut state = lock_unpoisoned(&cache.0);
+    if !state.entries.contains_key(&key) {
         if bytes.len() > MAX_ANIMATION_SOURCE {
             return Err(LoadError::Loading("animation source exceeds byte limit".into()));
         }
-        let Some(slot) = AnimationDecodeSlot::acquire(bytes.len()) else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-            return Ok(TexturePoll::Pending { size: None });
-        };
-        if map.len() >= APNG_CACHE {
-            // Active decoders also own their preview entries until they finish.
-            map.retain(|_, entry| matches!(&entry.body, Apng::Decoding | Apng::Decoded(_, _, false) | Apng::Ready(_, _, false)));
+        if state.entries.len() >= APNG_CACHE {
+            drop(state);
+            retry();
+            return pending();
         }
-        let worker_ctx = ctx.clone();
-        let worker_url = url.to_string();
-        let generation = std::sync::Arc::new(());
-        let ticket = std::sync::Arc::downgrade(&generation);
+        let Some(slot) = AnimationDecodeSlot::acquire(bytes.len()) else {
+            drop(state);
+            retry();
+            return pending();
+        };
+        let entry = AnimationEntry { seen_pass: Some(pass), ..Default::default() };
+        let ticket = Arc::downgrade(&entry.mailbox);
         std::thread::Builder::new().spawn(move || {
-            let live = || ticket.strong_count() != 0;
-            let publish = |body: Apng| {
-                let mut guard = lock_unpoisoned(&APNGS);
-                if let Some(entry) = guard.as_mut().and_then(|m| m.get_mut(&worker_url))
-                    && std::sync::Weak::ptr_eq(&ticket, &std::sync::Arc::downgrade(&entry.generation)) {
-                    entry.body = body;
-                }
-            };
-            let result = decode_animation_live(&bytes, live, |images, delays| {
-                if live() {
-                    publish(Apng::Decoded(images.to_vec(), delays.to_vec(), false));
-                    worker_ctx.request_repaint();
+            let mut previewed = false;
+            let result = decode_animation_live(&bytes, || ticket.strong_count() != 0, |images, delays| {
+                // Publish one small initial frame before completing the rest.
+                if !previewed && !images.is_empty() {
+                    previewed = publish_animation(&ticket, Apng::Decoded(vec![images[0].clone()], vec![delays[0]], false));
                 }
             });
-            publish(match result {
+            publish_animation(&ticket, match result {
                 Some((images, delays)) => Apng::Decoded(images, delays, true),
                 None => Apng::Failed,
             });
             drop(slot);
-            worker_ctx.request_repaint();
         }).map_err(|err| LoadError::Loading(err.to_string()))?;
-        map.insert(url.to_string(), AnimationEntry { generation, body: Apng::Decoding });
-        return Ok(TexturePoll::Pending { size: None });
+        state.entries.insert(key, entry);
+        drop(state);
+        retry();
+        return pending();
     }
-    let Some(AnimationEntry { body: entry, .. }) = map.get_mut(url) else {
-        return Ok(TexturePoll::Pending { size: None });
+    let AnimationState { entries, waiting, uploads } = &mut *state;
+    let entry = entries.get_mut(&key).expect("admitted animation");
+    entry.seen_pass = Some(pass);
+    // Never destroy handles already referenced by meshes in this same frame
+    // when the final decode arrives between two consumers of the same URL.
+    if entry.sampled_frame != Some(frame) {
+        let publication = lock_unpoisoned(&entry.mailbox).take();
+        if let Some(body) = publication {
+            if matches!(&entry.body, Apng::Decoding) {
+                // Time spent waiting for a decoder is not playback time.
+                entry.previous = None;
+                entry.elapsed = 0.0;
+            }
+            entry.frames.clear();
+            entry.body = body;
+        }
+        if matches!(&entry.body, Apng::Decoded(..)) {
+            let previous = entry.previous.replace(now).unwrap_or(now);
+            entry.elapsed += (now - previous).clamp(0.0, 0.25);
+        }
+        entry.sampled_frame = Some(frame);
+    }
+    let Apng::Decoded(images, delays, complete) = &entry.body else {
+        if matches!(&entry.body, Apng::Failed) {
+            waiting.retain(|queued| queued != &key);
+            return Err(LoadError::Loading("Could not decode animation".into()));
+        }
+        drop(state);
+        retry();
+        return pending();
     };
-    if matches!(entry, Apng::Failed) {
-        return Err(LoadError::Loading("Could not decode animation".into()));
+    let total = delays.iter().map(|d| *d as f64).sum::<f64>() / 1000.0;
+    if !*complete {
+        entry.elapsed = entry.elapsed.min((total - 0.001).max(0.0));
     }
-    if let Apng::Decoded(images, delays, complete) = entry {
-        let textures: Vec<_> = images.drain(..).enumerate().map(|(i, img)| ctx.load_texture(format!("{url}#apng{i}"), img, egui::TextureOptions::LINEAR)).collect();
-        *entry = Apng::Ready(std::sync::Arc::new(textures), std::sync::Arc::new(std::mem::take(delays)), *complete);
-    }
-    let Apng::Ready(textures, delays, complete) = entry else { return Ok(TexturePoll::Pending { size: None }) };
-    let index = if animate {
-        let now = ctx.input(|i| i.time);
-        let clock_id = egui::Id::unique(("animation-clock", url));
-        let total = delays.iter().map(|d| *d as f64).sum::<f64>() / 1000.0;
-        let elapsed = ctx.data_mut(|data| {
-            let (previous, elapsed) = data.get_temp::<(f64, f64)>(clock_id).unwrap_or((now, 0.0));
-            let mut elapsed = elapsed + (now - previous).clamp(0.0, 0.25);
-            if !*complete { elapsed = elapsed.min((total - 0.001).max(0.0)); }
-            data.insert_temp(clock_id, (now, elapsed));
-            elapsed
-        });
-        let (i, wait) = frame_at(delays, elapsed);
-        let floor = (1000.0 / max_fps.max(1.0)) as u64;
-        ctx.request_repaint_after(std::time::Duration::from_millis(wait.max(floor)));
-        i
+    let (index, wait) = frame_at(delays, entry.elapsed);
+    let floor = (1000.0 / max_fps.max(1.0)) as u64;
+    let mut next = if *complete { wait.max(floor) } else { 16 };
+    let result = if let Some(found) = entry.frames.iter_mut().find(|texture| texture.index == index) {
+        waiting.retain(|queued| queued != &key);
+        found.used_frame = frame;
+        Ok(TexturePoll::Ready { texture: egui::load::SizedTexture::from_handle(&found.texture) })
     } else {
-        0
+        let budget = uploads.entry(viewport).or_default();
+        if budget.frame != frame { *budget = AnimationUploadBudget { frame, ..Default::default() }; }
+        if !waiting.contains(&key) { waiting.push_back(key.clone()); }
+        let bytes = animation_image_bytes(&images[index]);
+        let replace = (entry.frames.len() >= ANIMATION_TEXTURES_PER_ENTRY).then(|| {
+            entry.frames.iter().enumerate().filter(|(_, texture)| texture.used_frame != frame)
+                .min_by_key(|(_, texture)| texture.used_frame).map(|(i, _)| i)
+        }).flatten();
+        let has_room = entry.frames.len() < ANIMATION_TEXTURES_PER_ENTRY || replace.is_some();
+        // FIFO misses prevent continuously animating early widgets from
+        // monopolizing the allowance of later visible avatars.
+        let is_turn = waiting.iter().find(|(id, _)| *id == viewport) == Some(&key);
+        if is_turn && has_room && budget.count < ANIMATION_UPLOAD_COUNT
+            && bytes <= ANIMATION_UPLOAD_BYTES.saturating_sub(budget.bytes)
+        {
+            waiting.retain(|queued| queued != &key);
+            budget.bytes += bytes;
+            budget.count += 1;
+            let texture = if let Some(i) = replace {
+                // Reuse a previous-frame allocation, never one referenced by
+                // a mesh in the current frame. The upload remains budgeted.
+                let old = &mut entry.frames[i];
+                old.texture.set(images[index].clone(), egui::TextureOptions::LINEAR);
+                old.index = index;
+                old.used_frame = frame;
+                egui::load::SizedTexture::from_handle(&old.texture)
+            } else {
+                let texture = ctx.load_texture(format!("{url}#apng{index}"), images[index].clone(), egui::TextureOptions::LINEAR);
+                let sized = egui::load::SizedTexture::from_handle(&texture);
+                entry.frames.push(AnimationFrame { index, used_frame: frame, texture });
+                sized
+            };
+            Ok(TexturePoll::Ready { texture })
+        } else {
+            next = 16;
+            if let Some(last) = entry.frames.iter_mut().max_by_key(|texture| texture.used_frame) {
+                last.used_frame = frame;
+                Ok(TexturePoll::Ready { texture: egui::load::SizedTexture::from_handle(&last.texture) })
+            } else { pending() }
+        }
     };
-    Ok(TexturePoll::Ready { texture: egui::load::SizedTexture::from_handle(&textures[index]) })
+    debug_assert!(state.cpu_bytes() <= ANIMATION_RESIDENT_CPU_BYTES);
+    debug_assert!(state.gpu_bytes() <= ANIMATION_RESIDENT_GPU_BYTES);
+    drop(state);
+    ctx.request_repaint_after(std::time::Duration::from_millis(next));
+    result
 }
 
 /// Like [`paint_cover`], but animated GIFs, WebPs and APNGs play, at most
 /// `max_fps` frames a second and only while `rect` is on screen.
 pub fn paint_cover_animated(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius, max_fps: f32) -> bool {
+    // Fully clipped art is handled without a fetch or static fallback.
+    if !ui.is_rect_visible(rect) { return true; }
     let ctx = ui.ctx();
     match ctx.try_load_bytes(url) {
         Ok(BytesPoll::Ready { bytes, .. }) if is_animation(&bytes) => {
@@ -1544,6 +1769,8 @@ pub fn paint_cover_animated(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius
 
 /// Like [`paint_contain`], with animated GIF/WebP/APNG playback while visible.
 pub fn paint_contain_animated(ui: &Ui, rect: Rect, url: &str, align: Align2, max_fps: f32) -> bool {
+    // Fully clipped art is handled without a fetch or static fallback.
+    if !ui.is_rect_visible(rect) { return true; }
     let ctx = ui.ctx();
     match ctx.try_load_bytes(url) {
         Ok(BytesPoll::Ready { bytes, .. }) if is_animation(&bytes) => {
@@ -1587,6 +1814,12 @@ pub fn picture_fit_width(ui: &mut Ui, t: &Theme, url: &str, width: f32, max_heig
         Err(_) => {
             let (rect, resp) = ui.allocate_exact_size(vec2(width, width * 9.0 / 16.0), Sense::click());
             placeholder(ui, t, rect, "", CornerRadius::ZERO);
+            resp
+        }
+        Ok(TexturePoll::Pending { size: Some(size) }) if size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 => {
+            let height = (width * size.y / size.x).min(max_height);
+            let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+            if ui.is_rect_visible(rect) { skeleton(ui, t, rect, CornerRadius::ZERO); }
             resp
         }
         _ => {
@@ -2539,16 +2772,35 @@ mod markup_tests {
         }
         assert!(super::decode_apng(&bytes).is_none());
     }
+    /// Deterministic stand-in for a worker's publish boundary: use decoded
+    /// images and the exact generation mailbox, never fabricated texture IDs.
+    fn seed_animation(ctx: &egui::Context, url: &str, body: super::Apng) -> std::sync::Weak<super::AnimationMailbox> {
+        let cache = super::animation_cache(ctx);
+        let entry = super::AnimationEntry::default();
+        let ticket = std::sync::Arc::downgrade(&entry.mailbox);
+        assert!(super::publish_animation(&ticket, body));
+        cache.0.lock().unwrap().entries.insert((ctx.viewport_id(), url.into()), entry);
+        ticket
+    }
+
     #[test]
     fn animation_state_repaints_and_loops_after_completion() {
-        use std::sync::Arc;
         let ctx = egui::Context::default();
         let url = "test-animation-loop-state";
-        let textures: Vec<_> = [egui::Color32::RED, egui::Color32::BLUE].into_iter().map(|color| {
-            ctx.load_texture("loop-frame", egui::ColorImage::filled([2, 2], color), egui::TextureOptions::LINEAR)
+        let images: Vec<_> = [egui::Color32::RED, egui::Color32::BLUE].into_iter()
+            .map(|color| egui::ColorImage::filled([2, 2], color)).collect();
+        let textures: Vec<_> = images.iter().map(|image| {
+            ctx.load_texture("loop-frame", image.clone(), egui::TextureOptions::LINEAR)
         }).collect();
         let ids: Vec<_> = textures.iter().map(|t| t.id()).collect();
-        super::APNGS.lock().unwrap().get_or_insert_with(Default::default).insert(url.into(), super::AnimationEntry { generation: Arc::new(()), body: super::Apng::Ready(Arc::new(textures), Arc::new(vec![100, 100]), true) });
+        let cache = super::animation_cache(&ctx);
+        let frames = textures.into_iter().enumerate().map(|(index, texture)| super::AnimationFrame {
+            index, texture, used_frame: 0,
+        }).collect();
+        cache.0.lock().unwrap().entries.insert((ctx.viewport_id(), url.into()), super::AnimationEntry {
+            body: super::Apng::Decoded(images, vec![100, 100], true),
+            frames, ..Default::default()
+        });
         let mut seen = Vec::new();
         for time in [0.0, 0.1, 0.2, 0.3] {
             let input = egui::RawInput { time: Some(time), ..Default::default() };
@@ -2558,10 +2810,198 @@ mod markup_tests {
                 };
                 seen.push(texture.id);
             });
+            assert!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= std::time::Duration::from_millis(100));
             output.textures_delta.clear();
         }
         assert_eq!(seen, [ids[0], ids[1], ids[0], ids[1]]);
-        super::APNGS.lock().unwrap().as_mut().unwrap().remove(url);
+        ctx.forget_image(url);
+        assert!(cache.0.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn avatar_animation_context_trim_and_frame_budget() {
+        use egui::{Color32, TextureId, load::{Bytes, TexturePoll}};
+        let a = egui::Context::default();
+        let b = egui::Context::default();
+        let url = "bytes://avatar-same-url.gif";
+        // Decoder exercises a long timeline of full-size animated frames;
+        // these synthetic colors do not use any account's cached bytes.
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            for i in 0..80 {
+                let image = image::RgbaImage::from_pixel(256, 256, image::Rgba([i as u8 * 3, 20, 50, 255]));
+                encoder.encode_frame(image::Frame::from_parts(image, 0, 0, image::Delay::from_numer_denom_ms(30, 1))).unwrap();
+            }
+        }
+        let (images, delays) = super::decode_apng(&gif).expect("valid long GIF");
+        assert_eq!(delays.iter().sum::<u32>(), 2400);
+        assert!(images.len() < 80 && images.len() > 1);
+        assert!(images.iter().map(super::animation_image_bytes).sum::<usize>() <= super::ANIMATION_DECODED_BYTES);
+        let other = seed_animation(&b, url, super::Apng::Decoded(images.clone(), delays.clone(), true));
+        let old = seed_animation(&a, url, super::Apng::Decoded(images, delays, true));
+        a.include_bytes(url, gif.clone());
+        b.include_bytes(url, gif.clone());
+        let ca = super::animation_cache(&a);
+        let cb = super::animation_cache(&b);
+        assert!(!std::sync::Arc::ptr_eq(&ca, &cb));
+        // Shift B's manager numbering, so confusing the two contexts cannot
+        // accidentally pass on a coincidentally equal managed TextureId.
+        let _sentinel = b.load_texture("other-manager-sentinel",
+            egui::ColorImage::filled([1, 1], Color32::GREEN), egui::TextureOptions::LINEAR);
+
+        let mut saved = Vec::new();
+        for (ctx, cache) in [(&a, &ca), (&b, &cb)] {
+            let output = ctx.run_ui(egui::RawInput { time: Some(0.0), ..Default::default() }, |ui| {
+                let rect = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(32.0, 32.0));
+                assert!(super::paint_cover_animated(ui, rect, url, egui::CornerRadius::ZERO, 24.0));
+                let state = cache.0.lock().unwrap();
+                let entry = &state.entries[&(egui::ViewportId::ROOT, url.into())];
+                assert_eq!(entry.frames.len(), 1, "never upload the entire decoded animation");
+                saved.push(entry.frames[0].texture.id());
+                assert!(state.gpu_bytes() <= super::ANIMATION_FRAME_BYTES);
+            });
+            assert!(output.textures_delta.set.iter().any(|(id, _)| *id == *saved.last().unwrap()));
+        }
+        assert_ne!(saved[0], saved[1]);
+        assert!(a.tex_manager().read().meta(saved[0]).is_some());
+        assert!(b.tex_manager().read().meta(saved[1]).is_some());
+
+        for time in [0.1, 0.2, 0.4, 0.6, 0.8, 1.0] {
+            let output = a.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                let rect = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(32.0, 32.0));
+                assert!(super::paint_cover_animated(ui, rect, url, egui::CornerRadius::ZERO, 24.0));
+                let state = ca.0.lock().unwrap();
+                assert!(state.gpu_bytes() <= 2 * super::ANIMATION_FRAME_BYTES);
+                assert!(state.uploads[&egui::ViewportId::ROOT].count <= 1);
+            });
+            let animation_updates = output.textures_delta.set.iter()
+                .filter(|(id, _)| ca.0.lock().unwrap().entries.values().any(|entry| entry.frames.iter().any(|f| f.texture.id() == *id)))
+                .count();
+            assert!(animation_updates <= 1);
+        }
+
+        // Retire A while a worker has already upgraded its old weak ticket.
+        // The delayed publication can write only the orphan; B remains live.
+        let orphan = old.upgrade().unwrap();
+        a.forget_all_images();
+        assert!(ca.0.lock().unwrap().entries.is_empty());
+        assert!(super::publish_animation(&old, super::Apng::Decoded(
+            vec![egui::ColorImage::filled([1, 1], Color32::RED)], vec![100], true,
+        )));
+        let fresh = seed_animation(&a, url, super::Apng::Decoded(
+            vec![egui::ColorImage::filled([256, 256], Color32::GREEN)], vec![100], true,
+        ));
+        assert!(!std::sync::Weak::ptr_eq(&old, &fresh));
+        drop(orphan);
+        assert!(old.upgrade().is_none());
+        assert!(other.upgrade().is_some());
+        assert!(a.tex_manager().read().meta(saved[0]).is_none());
+
+        // Simultaneously request six maximum-size synthetic frames during
+        // each real run_ui frame, including repeated polls in the same frame.
+        let urls = ["bytes://budget1", "bytes://budget2", "bytes://budget3",
+                    "bytes://budget4", "bytes://budget5", url];
+        for u in urls.iter().copied().filter(|u| *u != url) {
+            seed_animation(&a, u, super::Apng::Decoded(
+                vec![egui::ColorImage::filled([256, 256], Color32::YELLOW)], vec![100], true,
+            ));
+        }
+        let mut uploaded: std::collections::HashSet<TextureId> = Default::default();
+        for time in [1.1, 1.2, 1.3] {
+            let output = a.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |_ui| {
+                for _ in 0..2 {
+                    for u in urls {
+                        if let Ok(TexturePoll::Ready { texture }) = super::animation_texture(&a, u, Bytes::Static(&[]), true, 24.0) {
+                            uploaded.insert(texture.id);
+                        }
+                    }
+                    let state = ca.0.lock().unwrap();
+                    let budget = &state.uploads[&egui::ViewportId::ROOT];
+                    assert!(budget.count <= super::ANIMATION_UPLOAD_COUNT);
+                    assert!(budget.bytes <= super::ANIMATION_UPLOAD_BYTES);
+                    assert!(state.cpu_bytes() <= super::ANIMATION_RESIDENT_CPU_BYTES);
+                    assert!(state.gpu_bytes() <= super::ANIMATION_RESIDENT_GPU_BYTES);
+                }
+            });
+            if time == 1.1 {
+                assert_eq!(uploaded.len(), super::ANIMATION_UPLOAD_COUNT);
+                assert!(output.textures_delta.free.contains(&saved[0]));
+            }
+        }
+        assert_eq!(uploaded.len(), urls.len(), "FIFO must eventually serve the later consumers");
+        // Offscreen/replaced view, no paint of the old consumer: end-pass
+        // removes tickets and textures immediately (without a further load).
+        let output = a.run_ui(Default::default(), |_ui| {});
+        assert!(ca.0.lock().unwrap().entries.is_empty());
+        assert!(fresh.upgrade().is_none());
+        assert!(uploaded.iter().all(|id| output.textures_delta.free.contains(id)));
+        assert!(other.upgrade().is_some());
+        b.forget_image(url);
+        assert!(cb.0.lock().unwrap().entries.is_empty());
+        assert!(other.upgrade().is_none());
+        assert!(b.tex_manager().read().meta(saved[1]).is_none());
+    }
+
+    #[test]
+    fn avatar_animation_worker_generation_cancel_and_reenter() {
+        fn gif(color: [u8; 4]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+                for _ in 0..2 {
+                    encoder.encode_frame(image::Frame::from_parts(
+                        image::RgbaImage::from_pixel(4, 4, image::Rgba(color)), 0, 0,
+                        image::Delay::from_numer_denom_ms(100, 1),
+                    )).unwrap();
+                }
+            }
+            bytes
+        }
+        let ctx = egui::Context::default();
+        let cache = super::animation_cache(&ctx);
+        let url = "bytes://avatar-worker-generation.gif";
+        let key = (egui::ViewportId::ROOT, url.to_owned());
+        ctx.include_bytes(url, gif([255, 0, 0, 255]));
+        let start = std::time::Instant::now();
+        let ticket = loop {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let rect = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(32.0, 32.0));
+                super::paint_cover_animated(ui, rect, url, egui::CornerRadius::ZERO, 24.0);
+            });
+            let state = cache.0.lock().unwrap();
+            if let Some(entry) = state.entries.get(&key) {
+                break std::sync::Arc::downgrade(&entry.mailbox);
+            }
+            drop(state);
+            assert!(start.elapsed() < std::time::Duration::from_secs(3), "worker admission timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let _ = ctx.run_ui(Default::default(), |_ui| {});
+        assert!(cache.0.lock().unwrap().entries.is_empty(), "unmount retires in-flight generations");
+        ctx.forget_image(url);
+        ctx.include_bytes(url, gif([0, 0, 255, 255]));
+        let start = std::time::Instant::now();
+        loop {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let rect = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(32.0, 32.0));
+                super::paint_cover_animated(ui, rect, url, egui::CornerRadius::ZERO, 24.0);
+            });
+            let state = cache.0.lock().unwrap();
+            if let Some(entry) = state.entries.get(&key) {
+                assert!(!std::sync::Weak::ptr_eq(&ticket, &std::sync::Arc::downgrade(&entry.mailbox)));
+                if let super::Apng::Decoded(images, _, true) = &entry.body {
+                    assert!(images.iter().all(|image| image.pixels[0] == egui::Color32::BLUE));
+                    assert!(!entry.frames.is_empty());
+                    break;
+                }
+            }
+            drop(state);
+            assert!(start.elapsed() < std::time::Duration::from_secs(3), "fresh local worker did not publish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        ctx.forget_all_images();
+        assert!(cache.0.lock().unwrap().entries.is_empty());
     }
 
     #[test]

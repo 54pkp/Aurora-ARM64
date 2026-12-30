@@ -513,6 +513,8 @@ fn ordinary_replay(root: io::Result<Option<PathBuf>>) -> io::Result<()> {
 }
 
 /// Optional choices are explicit. An error is never evidence of no shader work.
+/// This read-only probe may recursively traverse a slow library. Odin calls it
+/// from a blocking preparation worker, not from its cancellable session actor.
 pub fn pending_checked(install_dir: &Path, app_id: model::AppId) -> io::Result<PendingState> {
     if !precompile() { return Ok(PendingState::Disabled); }
     if play_root(app_id)?.is_some() { return Ok(PendingState::PrivateScope); }
@@ -717,14 +719,34 @@ impl crate::LaunchCopyTicket {
     pub fn read_shader_preparation(
         &self, state: &crate::State, scope: &crate::LaunchScope,
     ) -> Option<crate::LaunchPreparationStage> {
-        let accepted = state.launch_copy_receipt.as_ref()?;
-        if !self.matches_context(state.steam_id, state.launch_epoch) || self.app_id() != scope.app_id
-            || !state.matches_launch_receipt(scope) || !accepted.ticket.same_attempt(self)
-            || !matches!(accepted.status, crate::LaunchCopyStatus::Accepted(turn) if turn.same_turn(scope))
+        if !self.shader_admission_is_current(state, scope) { return None; }
+        selected_shader_stage(state, scope, &self.game.install_dir, &self.canonical)
+    }
+
+    /// Copy the actor-published skip capability; never synthesize it from UI
+    /// progress, an offline display copy, or another selected path alias.
+    pub fn read_shader_skip_ticket(
+        &self, state: &crate::State, scope: &crate::LaunchScope,
+    ) -> Option<crate::ShaderPreparationTicket> {
+        if !self.shader_admission_is_current(state, scope) { return None; }
+        let receipt = state.launch_preparation_for(scope.app_id, &self.game.install_dir)?;
+        if !matches!(receipt.stage, crate::LaunchPreparationStage::ShaderCompiling { .. })
+            || !receipt.ticket.scope.same_turn(scope)
+            || receipt.selected_dir != self.game.install_dir
+            || receipt.ticket.canonical_copy != self.canonical
         {
             return None;
         }
-        selected_shader_stage(state, scope, &self.game.install_dir, &self.canonical)
+        receipt.skip.as_ref().filter(|ticket| *ticket == &receipt.ticket).cloned()
+    }
+
+    fn shader_admission_is_current(&self, state: &crate::State, scope: &crate::LaunchScope) -> bool {
+        self.matches_context(state.steam_id, state.launch_epoch) && self.app_id() == scope.app_id
+            && state.matches_launch_receipt(scope)
+            && state.launch_copy_receipt.as_ref().is_some_and(|accepted| {
+                accepted.ticket.same_attempt(self)
+                    && matches!(accepted.status, crate::LaunchCopyStatus::Accepted(turn) if turn.same_turn(scope))
+            })
     }
 }
 
@@ -1054,6 +1076,23 @@ mod tests {
             assert_eq!(p.dbs.as_slice(), &[dbs.join("inner/pipelines.foz")]);
             assert_eq!(std::fs::read_to_string(&done).unwrap(), prior);
         }
+    }
+
+    #[test]
+    fn m29h_shader_probe_normal_absence_and_already_compiled_are_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let done = cache.join("42.done");
+        assert!(matches!(fixture(cache, &done, false), Ok(PendingState::NoDatabase)));
+        assert!(!done.exists());
+        let dbs = cache.join("fozpipelinesv6");
+        std::fs::create_dir(&dbs).unwrap();
+        let db = dbs.join("fixture.foz");
+        std::fs::write(&db, b"synthetic").unwrap();
+        std::fs::write(&done, "current").unwrap();
+        assert!(matches!(fixture(cache, &done, true), Ok(PendingState::AlreadyCompiled)));
+        assert_eq!(std::fs::read(&db).unwrap().as_slice(), b"synthetic");
+        assert_eq!(std::fs::read_to_string(&done).unwrap(), "current");
     }
 
     #[test]

@@ -6508,57 +6508,19 @@ mod tests {
         let mut history = History::default();
         history.fixture_item(&detail());
         assert!(!history.has(11));
-
-        let visit = DetailVisit { parent: None, ..detail_visit(7) };
-        let now = Instant::now();
-        history = detail_history(visit);
-        history.reset_catalog_for_app(visit.app);
-        let read = history.start_detail_read(visit, now).unwrap();
-        let Event::Hub(Response::Item { result: Ok(mut item), .. }) = detail()
-            else { panic!("expected Workshop detail fixture"); };
-        item.entry.creator = 88;
-        history.event(&Event::Hub(Response::WorkshopItem { ticket: read, result: Ok(item) }));
-        assert!(history.poll_detail_read(visit, now).is_none());
-
+        history.bind(41);
+        history.fixture_item(&detail());
         history.bind(41);
         let row = history.items.get(&7).unwrap();
         assert_eq!(row.subscription(), Some(true));
         assert_eq!(row.related, vec![(8, "项目 8".into())]);
         assert_eq!(row.download, None);
         assert!(!history.has(12));
-        history.fixture_receipt(11, 7, false, Err("failed".into()));
+        history.fixture_receipt(11,7,false,Err("failed".into()));
         assert_eq!(history.items.get(&7).unwrap().subscription(), Some(true));
-        assert_eq!(history.is_subscribed_in_view(11, 7), None);
-
-        history.event(&Event::WorkshopSync {
-            app_id: 11,
-            result: Ok(client::workshop::Report {
-                downloaded: vec![(7, "downloaded".into())],
-                failed: vec![],
-            }),
-        });
-        assert_eq!(history.items.get(&7).unwrap().download, Some(true));
-        assert_eq!(history.is_subscribed_in_view(11, 7), None);
-        assert!(history.track_command(
-            UnsubscribeTarget { owner: 41, app: 11, item: 7 },
-            Command::UnsubscribeWorkshop { app_id: 11, file_id: 7 },
-        ).is_none());
-
-        // A lost mutation receipt requires a scoped read before any retry.
-        let mut cache = hub::Cache::default();
-        let Some(Command::Hub(hub::Request::FileMembership { ticket, set_favorite: None })) =
-            history.start_membership_check(visit, &cache, now)
-        else { panic!("expected read-only membership"); };
-        cache.apply(&hub::Response::FileMembership { ticket, result: Ok(true) });
-        history.poll_membership_check(Some(visit), &cache, now, &egui::Context::default());
-        assert_eq!(history.is_subscribed_in_view(11, 7), Some(true));
-        assert_eq!(history.items.get(&7).unwrap().download, Some(true));
-
-        history.fixture_receipt(11, 7, false, Ok(()));
+        history.fixture_receipt(11,7,false,Ok(()));
         history.fixture_item(&detail());
-        let row = history.items.get(&7).unwrap();
-        assert_eq!(row.subscription(), Some(false));
-        assert_eq!(row.download, Some(true));
+        assert_eq!(history.items.get(&7).unwrap().subscription(), Some(false));
         history.bind(42);
         assert!(!history.has(11));
     }

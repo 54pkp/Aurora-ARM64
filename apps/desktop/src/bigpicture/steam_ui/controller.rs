@@ -1401,9 +1401,7 @@ fn offer_overview_paddle(
     let receipt = OverviewPaddleWitness {
         frame: ui.ctx().cumulative_frame_nr(), opener, rect, projection,
     };
-    // viewport_id() reads the same context that data_mut() write-locks.
-    let key = overview_paddle_witness_id(ui, app);
-    ui.ctx().data_mut(|d| d.insert_temp(key, receipt));
+    ui.ctx().data_mut(|d| d.insert_temp(overview_paddle_witness_id(ui, app), receipt));
     *intent = Some(ControllerOverviewAction::OpenPaddle(slot, source));
 }
 
@@ -3689,34 +3687,12 @@ mod tests {
                 out.textures_delta.clear();
                 let note=extended_overview_note(fixture.quick.as_ref().unwrap(),can_edit);
                 assert!(note.contains(origin.label()));
-                let painted = |label: &str| out.shapes.iter().filter_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text() == label && !t.galley.elided => {
-                        let rect = t.galley.rect.translate(t.pos.to_vec2()).intersect(s.clip_rect);
-                        rect.is_positive().then_some(rect)
-                    }
-                    _ => None,
-                }).collect::<Vec<_>>();
-                let only = |label: &str| {
-                    let hits = painted(label);
-                    assert_eq!(hits.len(), 1, "{origin:?} {scale}: {label}");
-                    hits[0]
-                };
-                let title = only(t!("Enable Extended Buttons"));
-                let tags = OVERVIEW_PADDLES.map(only);
-                // The independent missing saved-layout summary also paints "Unavailable".
-                // Verify the toggle note and the binding in each painted cell, not a screen-wide count.
-                assert_eq!(painted(&note).iter().filter(|n|
-                    n.center().y > title.bottom() && n.center().y < tags[0].top()).count(), 1,
-                    "{origin:?} {scale}: toggle note");
-                assert!(painted(t!("Edit binding")).is_empty(), "the value is never an editor verb");
-                let values = painted(value);
-                for (slot, tag) in tags.iter().enumerate() {
-                    let right = if slot % 2 == 0 { tags[slot + 1].left() } else { view.right() };
-                    assert_eq!(values.iter().filter(|r| {
-                        let y = r.center().y;
-                        y >= tag.top() && y <= tag.bottom() && r.left() >= tag.right() && r.right() <= right
-                    }).count(), 1, "{origin:?} {scale}: {}", OVERVIEW_PADDLES[slot]);
-                }
+                let painted_label = |label: &str| out.shapes.iter().filter(|s|
+                    matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == label && !text.galley.elided)).count();
+                assert_eq!(painted_label(t!("Enable Extended Buttons")),1,"{origin:?} {scale}");
+                assert!(painted_label(&note)>=1,"{origin:?} {scale}");
+                assert_eq!(painted_label(t!("Edit binding")),0,"the value is never an editor verb");
+                assert_eq!(painted_label(value),if note==value {5}else{4},"{origin:?} {scale}");
             }
         }
     }

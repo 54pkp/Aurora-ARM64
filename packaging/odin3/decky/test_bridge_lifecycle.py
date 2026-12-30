@@ -11,13 +11,15 @@ here = Path(__file__).resolve().parent
 path = here / "bridge.py"
 source = path.read_text(encoding="utf-8-sig")
 main = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "main")
-names = {"message", "receive", "snapshot_done", "schedule", "stop", "settle", "terminated", "policy"}
+names = {"message", "receive", "snapshot_done", "capture", "schedule", "stop", "settle", "terminated", "policy"}
 callbacks = [n for n in main.body if isinstance(n, ast.FunctionDef) and n.name in names]
 if not names.issubset({n.name for n in callbacks}):
     raise RuntimeError("bridge callbacks have changed")
 snippet = """def synthetic(buf, boot):
     started = stopping = changed = drawing = scheduled = False
     visible = True
+    visibility_epoch = 0
+    snapshot_epoch = 0
     terminal = None
     last = 0.0
     prev_frame = None
@@ -27,14 +29,42 @@ snippet = """def synthetic(buf, boot):
     document_sealed = False
     source_token = "test-token"
     def begin_snapshot():
-        nonlocal drawing
+        nonlocal drawing, snapshot_epoch
         drawing = True
+        snapshot_epoch = visibility_epoch
 """
 for callback in callbacks:
     snippet += textwrap.indent(ast.get_source_segment(source, callback), "    ") + "\n"
-snippet += "    return message, receive, snapshot_done, begin_snapshot, lambda: drawing, terminated, lambda: terminal, policy\n"
+snippet += "    return message, receive, snapshot_done, begin_snapshot, lambda: drawing, terminated, lambda: terminal, policy, capture\n"
 compiled = compile(snippet, "isolated-bridge-callbacks", "exec")
 dispose_line = b'{"action":"dispose"}\n'
+
+
+class FakeWeb:
+    def __init__(self, trace):
+        self.trace = trace
+        self.pending = []
+        self.finished = 0
+
+    def get_snapshot(self, region, options, cancellable, callback):
+        self.trace.append(("get_snapshot",))
+        self.pending.append(callback)
+
+    def complete_snapshot(self, payload=b"png"):
+        callback = self.pending.pop(0)
+        web = self
+
+        def finish(result):
+            web.finished += 1
+            web.trace.append(("finish",))
+
+            def encode():
+                web.trace.append(("encode",))
+                return NS(get_data=lambda: payload)
+
+            return NS(get_width=lambda: 320, get_height=lambda: 240, save_to_png_bytes=encode)
+
+        callback(NS(get_snapshot_finish=finish), object())
 
 
 class Bridge(unittest.TestCase):
@@ -61,7 +91,10 @@ class Bridge(unittest.TestCase):
         )
         fake_webkit = NS(
             PolicyDecisionType=NS(NEW_WINDOW_ACTION=1, NAVIGATION_ACTION=2, RESPONSE=3),
+            SnapshotRegion=NS(VISIBLE=0),
+            SnapshotOptions=NS(NONE=0),
         )
+        self.web = FakeWeb(trace)
         env = dict(
             GLib=fake_glib, loop=NS(quit=lambda: record("quit")),
             os=NS(read=lambda fd, size: dispose_line), time=NS(monotonic=lambda: 10.0),
@@ -69,7 +102,7 @@ class Bridge(unittest.TestCase):
             MAX_PNG=6 * 1024 * 1024, width=320, height=240, require=require,
             evaluate=lambda action, data: record(action), allowed={"dispose", "emit", "bridge", "visible"},
             send=lambda item, payload=b"": record("send", item, payload),
-            capture=lambda: record("capture"),
+            web=self.web,
             _raw_frame=lambda *_: None,
             _png_rgba=lambda *_: b"",
             Gdk=None,
@@ -78,7 +111,7 @@ class Bridge(unittest.TestCase):
         self.env = env
         exec(compiled, env)
         (self.message, self.receive, self.finish, self.begin, self.drawing,
-         self.terminated, self.status, self.policy) = env["synthetic"](
+         self.terminated, self.status, self.policy, self.capture) = env["synthetic"](
             bytearray(buffered), {"name": "Fixture"}
         )
 
@@ -351,6 +384,92 @@ class Bridge(unittest.TestCase):
         self.assertEqual(self.trace[-2][0], "visible")
         self.assertEqual(self.trace[-1], ("timeout", 8))
         self.assertEqual(len(self.timers), 1)
+
+    def test_inflight_snapshot_cannot_cross_visibility_epoch(self):
+        self.start()
+        self.post("ready")
+
+        # Start an in-flight snapshot in the initial visible epoch.
+        self.post("dirty")
+        self.assertEqual(len(self.timers), 1)
+        self.assertFalse(self.timers.pop(0)())
+        self.assertTrue(self.drawing())
+        self.assertEqual(len(self.web.pending), 1)
+
+        # Hide and immediately re-show while the old snapshot is still in flight.
+        self.env["os"].read = lambda *_: b'{"action":"visible","data":false}\n'
+        self.assertTrue(self.receive(None, 1))
+        self.env["os"].read = lambda *_: b'{"action":"visible","data":true}\n'
+        self.assertTrue(self.receive(None, 1))
+        # Single-frame in-flight holds: no second capture starts before finish.
+        self.assertEqual(len(self.web.pending), 1)
+        self.assertEqual(self.timers, [])
+
+        # Old callback must still call finish, emit 0 frames, not write prev_frame,
+        # and schedule exactly one catch-up capture for the new visibility epoch.
+        self.web.complete_snapshot(b"stale-png")
+        self.assertEqual(self.web.finished, 1)
+        self.assertFalse(self.drawing())
+        self.assertEqual([row for row in self.trace if row[0] == "send"], [])
+        self.assertNotIn(("encode",), self.trace)
+        self.assertEqual(len(self.timers), 1)
+
+        # Run the single catch-up capture; re-entrant capture() while drawing is a no-op.
+        self.assertFalse(self.timers.pop(0)())
+        self.assertTrue(self.drawing())
+        self.assertEqual(len(self.web.pending), 1)
+        self.assertFalse(self.capture())
+        self.assertEqual(len(self.web.pending), 1)
+
+        # Completing the new-epoch snapshot with the same bytes emits once (proving
+        # the stale snapshot did not pollute prev_frame) and does not reschedule.
+        self.web.complete_snapshot(b"stale-png")
+        self.assertEqual(self.web.finished, 2)
+        self.assertFalse(self.drawing())
+        self.assertEqual(self.timers, [])
+        self.assertEqual(
+            [row for row in self.trace if row[0] == "send"],
+            [("send", {"type": "frame", "bytes": 9}, b"stale-png")],
+        )
+
+        # Deduplication in the same epoch still suppresses identical frames,
+        # while a changed frame reaches the wire normally.
+        self.post("dirty")
+        self.assertFalse(self.timers.pop(0)())
+        self.web.complete_snapshot(b"stale-png")
+        self.assertEqual(self.web.finished, 3)
+        self.assertEqual(len([row for row in self.trace if row[0] == "send"]), 1)
+
+        self.post("dirty")
+        self.assertFalse(self.timers.pop(0)())
+        self.web.complete_snapshot(b"fresh-png")
+        self.assertEqual(self.web.finished, 4)
+        self.assertEqual(
+            [row for row in self.trace if row[0] == "send"][-1],
+            ("send", {"type": "frame", "bytes": 9}, b"fresh-png"),
+        )
+
+        # Shutdown while an in-flight snapshot crosses visibility epochs: callback
+        # still finishes, emits nothing, schedules no catch-up capture, and disposes cleanly.
+        self.post("dirty")
+        self.assertFalse(self.timers.pop(0)())
+        self.assertEqual(len(self.web.pending), 1)
+        self.env["os"].read = lambda *_: b'{"action":"visible","data":false}\n'
+        self.assertTrue(self.receive(None, 1))
+        self.env["os"].read = lambda *_: b'{"action":"visible","data":true}\n'
+        self.assertTrue(self.receive(None, 1))
+        self.env["os"].read = lambda *_: dispose_line
+        self.assertFalse(self.receive(None, 1))
+        timers_at_dispose = len(self.timers)
+        sends_at_dispose = len([row for row in self.trace if row[0] == "send"])
+        self.web.complete_snapshot(b"closing-png")
+        self.assertEqual(self.web.finished, 5)
+        self.assertFalse(self.drawing())
+        self.assertEqual(len(self.timers), timers_at_dispose)
+        self.assertEqual(len([row for row in self.trace if row[0] == "send"]), sends_at_dispose)
+        self.post("disposed", dismounted=True, revoked=None)
+        self.assertEqual(self.status(), 0)
+        self.assertEqual(self.trace[-1], ("quit",))
 
     def test_storage_sync_forwarded_while_live_and_dropped_when_stopping(self):
         self.start()

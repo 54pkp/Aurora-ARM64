@@ -140,6 +140,7 @@ enum BridgeMode {
 
 pub(in super::super) struct ManagerConfig {
     mode: BridgeMode,
+    owner: Option<u64>,
     plugin_dir: PathBuf,
     backend_path: PathBuf,
     backend_sha256: Option<String>,
@@ -267,6 +268,7 @@ fn prepare_for(
             mode: BridgeMode::GeneralizedLoopback {
                 plugin_name: plugin.name.clone(),
             },
+            owner: grant.map(|(owner, _)| owner).filter(|&owner| owner != 0),
             plugin_dir: bundle.plugin_dir(),
             backend_path: PathBuf::new(),
             backend_sha256: None,
@@ -347,6 +349,7 @@ fn prepare_for(
         declaration = declaration.id, "declared local bridge prepared");
     Prepared::Ready(ManagerConfig {
         mode: BridgeMode::Declared(declaration),
+        owner: grant.as_ref().map(|g| g.owner),
         plugin_dir,
         backend_path,
         backend_sha256: backend,
@@ -418,7 +421,7 @@ pub(in super::super) fn prepare(
     };
     let env = std::env::var_os("AURORA_DECKY_LOCAL_BRIDGE");
     let strict_consent = grants::ConsentMode::native().strict_consent();
-    prepare_for(
+    let mut prepared = prepare_for(
         gate,
         env.as_deref(),
         strict_consent,
@@ -427,7 +430,11 @@ pub(in super::super) fn prepare(
         bundle,
         info,
         owner.zip(grant),
-    )
+    );
+    if let Prepared::Ready(config) = &mut prepared {
+        config.owner = owner.filter(|&id| id != 0);
+    }
+    prepared
 }
 
 #[derive(Clone)]
@@ -571,8 +578,33 @@ impl InstallCatalogEpoch {
     fn retire_handle(&mut self,id:u64) { self.delivered.remove(&id); }
 }
 
+struct SelectionVisitGuard {
+    visit: wine_cellar::SelectionVisit,
+}
+
+impl SelectionVisitGuard {
+    fn for_config(config: &ManagerConfig) -> Option<Self> {
+        matches!(
+            &config.mode,
+            BridgeMode::Declared(declaration)
+                if declaration.protocol == declaration::Protocol::WineCellarV1
+        )
+        .then(|| Self {
+            visit: wine_cellar::begin_selection_visit(config.owner),
+        })
+    }
+}
+
+impl Drop for SelectionVisitGuard {
+    fn drop(&mut self) {
+        wine_cellar::close_selection_visit(self.visit);
+    }
+}
+
 struct Manager {
     config: ManagerConfig,
+    selection_visit: Option<SelectionVisitGuard>,
+    selection_attempt: u64,
     handles: BTreeMap<u64, Handle>,
     senders: BTreeMap<u64, mpsc::Sender<ConnCommand>>,
     // Closing a single socket must not wait for its command queue, handshake,
@@ -606,8 +638,11 @@ pub(in super::super) fn start(
 ) -> tokio::task::JoinHandle<()> {
     let (conn_tx, conn_rx) = mpsc::channel(128);
     let revocations = grants::watch_revocations();
+    let selection_visit = SelectionVisitGuard::for_config(&config);
     let manager = Manager {
         config,
+        selection_visit,
+        selection_attempt: 0,
         handles: BTreeMap::new(),
         senders: BTreeMap::new(),
         by_handle: BTreeMap::new(),
@@ -760,6 +795,9 @@ impl Manager {
                 }
             }
             ConnEvent::Closed(id) => {
+                if let Some(visit) = self.selection_visit() {
+                    wine_cellar::retire_selection_handle(visit, id);
+                }
                 self.install_catalog.retire_handle(id);
                 self.by_handle.remove(&id);
                 self.senders.remove(&id);
@@ -1121,7 +1159,7 @@ impl Manager {
         };
         match frame {
             ClientFrame::Task => {
-                wine_cellar::clear_selection_before_task(&data);
+                let _ = self.begin_selection_attempt_before_task(&data);
                 if self.config.write_policy == WritePolicy::ReadOnly {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
                 } else if self.config.default_write_consent {
@@ -1476,8 +1514,55 @@ impl Manager {
         }
     }
 
+    fn selection_visit(&self) -> Option<wine_cellar::SelectionVisit> {
+        self.selection_visit.as_ref().map(|guard| guard.visit)
+    }
+
+    fn begin_selection_attempt_before_task(&mut self, data: &str) -> Option<u64> {
+        let visit = self.selection_visit()?;
+        let attempt = wine_cellar::begin_selection_attempt_before_task(visit, data)?;
+        self.selection_attempt = attempt;
+        Some(attempt)
+    }
+
+    fn selection_still_current(
+        &self,
+        id: u64,
+        reviewed: &ReviewedWrite,
+        visit: wine_cellar::SelectionVisit,
+        attempt: u64,
+    ) -> bool {
+        self.config.write_policy != WritePolicy::ReadOnly
+            && matches!(self.auth, Auth::Once | Auth::Saved)
+            && !self.events.is_closed()
+            && self.selection_visit() == Some(visit)
+            && visit.owner == self.config.owner.filter(|&owner| owner != 0)
+            && attempt != 0
+            && self.selection_attempt == attempt
+            && matches!(
+                self.handles.get(&id).map(|handle| &handle.state),
+                Some(HandleState::Open { .. })
+            )
+            && reviewed.matches_subject(id, self.last_identity.as_ref())
+    }
+
+    fn publish_selection_outcome(
+        &self,
+        id: u64,
+        reviewed: &ReviewedWrite,
+        ticket: &wine_cellar::SelectionTicket,
+        action: &CompatWriteAction,
+        succeeded: bool,
+    ) -> bool {
+        if !succeeded || !self.selection_still_current(id, reviewed, ticket.visit, ticket.attempt) {
+            wine_cellar::clear_selection_for_visit(ticket.visit);
+            return false;
+        }
+        wine_cellar::remember_applied_selection(ticket, action)
+    }
+
     async fn handle_write_task(&mut self, id: u64, data: String, reviewed: Option<ReviewedWrite>) {
-        wine_cellar::clear_selection_before_task(&data);
+        let selection_attempt = self.begin_selection_attempt_before_task(&data);
         // A receipt may narrow a write-enabled connection, never elevate a
         // read-only declaration. Keep this gate here as well as in send(Task):
         // a future native approval callback must not be able to skip it.
@@ -1590,6 +1675,27 @@ impl Manager {
         }
         match &plan.action {
             CompatWriteAction::SelectAppTool { .. } | CompatWriteAction::SetGlobalDefault { .. } => {
+                let Some(visit) = self.selection_visit() else {
+                    self.last_write_rejected = true;
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+                    return;
+                };
+                let Some(attempt) = selection_attempt else {
+                    self.last_write_rejected = true;
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+                    return;
+                };
+                let Some(identity) = self.last_identity.clone().filter(|current| *current == reviewed.identity) else {
+                    self.last_write_rejected = true;
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+                    return;
+                };
+                let backend = wine_cellar::SelectionBackend { handle_id: id, identity };
+                let Some(ticket) = wine_cellar::arm_selection_ticket(visit, backend, attempt) else {
+                    self.last_write_rejected = true;
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+                    return;
+                };
                 let active = reviewed.fresh.active.clone();
                 let plan_copy = plan.clone();
                 let result = tokio::task::spawn_blocking(move || {
@@ -1601,8 +1707,13 @@ impl Manager {
                     Ok(()) => {
                         // This is only a local execution result, not durable
                         // persistence. Never publish a selection diagnostic
-                        // merely because a page request was validated.
-                        wine_cellar::remember_applied_selection(&plan.action);
+                        // merely because a page request was validated, or after
+                        // the handle/view/backend/attempt stopped being current.
+                        if !self.selection_still_current(id, &reviewed, visit, attempt) {
+                            wine_cellar::clear_selection_for_visit(visit);
+                            return;
+                        }
+                        let _ = self.publish_selection_outcome(id, &reviewed, &ticket, &plan.action, true);
                         if let Some(ctx) = self.config.write_context.as_mut() {
                             let app_id = match &plan.action {
                                 CompatWriteAction::SelectAppTool { app_id, .. } => Some(*app_id),
@@ -1614,7 +1725,10 @@ impl Manager {
                         self.send_page_notice(id, &plan.disclosure()).await;
                     }
                     Err(err) => {
-                        wine_cellar::clear_applied_selection();
+                        wine_cellar::clear_selection_for_visit(visit);
+                        if !self.selection_still_current(id, &reviewed, visit, attempt) {
+                            return;
+                        }
                         self.last_write_rejected = true;
                         self.send_page_notice(id, &err.to_string()).await;
                         let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
@@ -2094,6 +2208,9 @@ impl Manager {
     }
 
     async fn close_handle(&mut self, id: u64, notify_page: bool) {
+        if let Some(visit) = self.selection_visit() {
+            wine_cellar::retire_selection_handle(visit, id);
+        }
         self.install_catalog.retire_handle(id);
         self.pending_open.remove(&id);
         let state = self.handles.remove(&id).map(|handle| handle.state);
@@ -2125,6 +2242,9 @@ impl Manager {
     }
 
     async fn abort_view(&mut self, status: BridgeStatus, auth: Auth) {
+        if let Some(visit) = self.selection_visit() {
+            wine_cellar::retire_selection_visit(visit);
+        }
         self.auth = auth;
         // Revoke live IO before yielding to a potentially full page output queue.
         self.tasks.abort_all();
@@ -2420,37 +2540,233 @@ mod tests {
         }
         let previous = client::compat::CompatWriteAction::SelectAppTool { app_id: 42, choice: client::compat::ToolChoice::Default };
         let (mut manager, mut out) = test_manager(WritePolicy::ReadOnly, None);
-        wine_cellar::remember_applied_selection(&previous);
-        assert!(wine_cellar::test_has_selection_readback());
+        let first_ticket = test_seed_selection(&mut manager, 1, &previous);
+        assert!(wine_cellar::test_has_selection_readback_for(None));
         // A known unrelated task does not clear the last selection.
         let install = json!({"type":"Task","task":{"type":"InstallCompatibilityTool"}}).to_string();
         manager.send(1, install).await;
         assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
-        assert!(wine_cellar::test_has_selection_readback());
+        assert!(wine_cellar::test_has_selection_readback_for(None));
         // A new selection with invalid arguments still supersedes the hint,
         // even when the connection rejects it before planning or applying.
         let failed = json!({"type":"Task","task":{"type":"SelectAppCompatibilityTool","appid":0}}).to_string();
         manager.send(1, failed).await;
         assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
-        assert!(!wine_cellar::test_has_selection_readback());
+        assert!(!wine_cellar::test_has_selection_readback_for(None));
+        // A delayed completion from before the rejected attempt cannot repopulate.
+        assert!(!wine_cellar::remember_applied_selection(&first_ticket, &previous));
+        assert!(!wine_cellar::test_has_selection_readback_for(None));
         // The reviewed-handler entry point cannot leave the old hint either.
-        wine_cellar::remember_applied_selection(&previous);
+        let second_ticket = test_seed_selection(&mut manager, 1, &previous);
+        assert!(wine_cellar::test_has_selection_readback_for(None));
         let global = json!({"type":"Task","task":{"type":"SetGlobalDefaultCompatibilityTool","tool":null}}).to_string();
         manager.handle_write_task(1, global, None).await;
         assert!(matches!(out.try_recv(), Ok(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))));
-        assert!(!wine_cellar::test_has_selection_readback());
+        assert!(!wine_cellar::test_has_selection_readback_for(None));
+        assert!(!wine_cellar::remember_applied_selection(&second_ticket, &previous));
         println!("W124_SELECTION_HINT_OK");
     }
 
-    fn test_manager(
+    #[tokio::test]
+    async fn m29c_wine_readback_visit_blocks_delayed_result_after_rejected_attempt_close_reopen_and_owner_change() {
+        const CHILD: &str = "AURORA_TEST_M29C_WINE_READBACK_VISIT";
+        const FILTER: &str =
+            "m29c_wine_readback_visit_blocks_delayed_result_after_rejected_attempt_close_reopen_and_owner_change";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([FILTER, "--test-threads=1", "--nocapture"])
+                .env_clear()
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("M29C_WINE_READBACK_VISIT_OK"));
+            return;
+        }
+
+        let wine_plugin = Plugin {
+            name: "Wine Cellar".into(),
+            version: Some("0.1.7".into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("0.1.7".into()),
+        };
+        let action_42 = client::compat::CompatWriteAction::SelectAppTool {
+            app_id: 42,
+            choice: client::compat::ToolChoice::Default,
+        };
+        let action_99 = client::compat::CompatWriteAction::SelectAppTool {
+            app_id: 99,
+            choice: client::compat::ToolChoice::Default,
+        };
+        let identity_a = super::procfs::BackendIdentity::fixture(3100, 9100);
+        let identity_b = super::procfs::BackendIdentity::fixture(3101, 9101);
+
+        let reviewed_for = |handle_id: u64, identity: super::procfs::BackendIdentity, until: Instant| super::ReviewedWrite {
+            handle_id,
+            install_catalog_epoch: None,
+            identity,
+            until,
+            key: ("wine_cellar.local.write.select_app_tool", vec![]),
+            fresh: CompatWriteContext {
+                policy: WritePolicy::PermissionGated,
+                steam_root: None,
+                installed: Vec::new(),
+                global_default: None,
+                per_app: BTreeMap::new(),
+                active: ActiveSession::idle(),
+            },
+            plan_bound: true,
+        };
+
+        let arm_for = |mgr: &mut Manager, handle_id: u64, identity: &super::procfs::BackendIdentity| {
+            let visit = mgr.selection_visit().expect("wine cellar visit");
+            let task = json!({"type":"Task","task":{"type":"SelectAppCompatibilityTool","appid":42,"tool":null}}).to_string();
+            let attempt = mgr.begin_selection_attempt_before_task(&task).expect("attempt");
+            wine_cellar::arm_selection_ticket(
+                visit,
+                wine_cellar::SelectionBackend {
+                    handle_id,
+                    identity: identity.clone(),
+                },
+                attempt,
+            )
+            .expect("armed ticket")
+        };
+
+        // 1. Valid reviewed owner/view/backend+attempt publishes and keeps explicit not-saved wording;
+        //    foreign owner never sees it.
+        let (mut v1, mut out1, events_rx1) =
+            test_manager_with_owner(Some(101), WritePolicy::PermissionGated, None);
+        v1.last_identity = Some(identity_a.clone());
+        let r1 = reviewed_for(1, identity_a.clone(), Instant::now() + std::time::Duration::from_secs(30));
+        let t1 = arm_for(&mut v1, 1, &identity_a);
+        assert!(v1.publish_selection_outcome(1, &r1, &t1, &action_42, true));
+        let own_hint = wine_plugin.wine_cellar_retry_hint_for(Some(101)).unwrap();
+        assert!(own_hint.contains("App 42"), "{own_hint}");
+        assert!(
+            own_hint.contains("This does not verify a new save.")
+                || own_hint.contains("Session selection differs from the request."),
+            "must preserve explicit not-saved diagnostic wording: {own_hint}"
+        );
+        let foreign_hint = wine_plugin.wine_cellar_retry_hint_for(Some(202)).unwrap();
+        assert!(!foreign_hint.contains("App 42"), "foreign owner must not see v1 readback: {foreign_hint}");
+        let anon_hint = wine_plugin.wine_cellar_retry_hint_for(None).unwrap();
+        assert!(!anon_hint.contains("App 42"), "unowned caller must not see owned readback: {anon_hint}");
+
+        // 2. Synthetic old delayed result after a new rejected attempt cannot repopulate.
+        let t_old = arm_for(&mut v1, 1, &identity_a);
+        let rejected = json!({"type":"Task","task":{"type":"SelectAppCompatibilityTool","appid":0}}).to_string();
+        v1.send(1, rejected).await;
+        let _ = out1.try_recv();
+        assert!(!v1.publish_selection_outcome(1, &r1, &t_old, &action_42, true));
+        assert!(!wine_cellar::test_has_selection_readback_for(Some(101)));
+
+        // 3. Post-await handle close / backend change / view close refuse publication.
+        let t_handle = arm_for(&mut v1, 1, &identity_a);
+        v1.close_handle(1, false).await;
+        assert!(!v1.publish_selection_outcome(1, &r1, &t_handle, &action_42, true));
+        assert!(!wine_cellar::test_has_selection_readback_for(Some(101)));
+
+        v1.handles.insert(
+            1,
+            Handle {
+                state: HandleState::Open {
+                    role: Role::Manager,
+                    gate: protocol::RateGate::new(Instant::now(), 32, 1024 * 1024),
+                    notify: protocol::RateGate::new(Instant::now(), 10, 16 * 1024),
+                    requests: protocol::RequestGate::default(),
+                    invalid: 0,
+                    pending_state: None,
+                },
+            },
+        );
+        v1.last_identity = Some(identity_a.clone());
+        let t_backend = arm_for(&mut v1, 1, &identity_a);
+        v1.last_identity = Some(identity_b.clone());
+        assert!(!v1.publish_selection_outcome(1, &r1, &t_backend, &action_42, true));
+        assert!(!wine_cellar::test_has_selection_readback_for(Some(101)));
+
+        v1.last_identity = Some(identity_a.clone());
+        let t_closed_view = arm_for(&mut v1, 1, &identity_a);
+        drop(events_rx1);
+        assert!(v1.events.is_closed());
+        assert!(!v1.publish_selection_outcome(1, &r1, &t_closed_view, &action_42, true));
+        assert!(!wine_cellar::test_has_selection_readback_for(Some(101)));
+
+        // 4. Close-reopen clears old visit readback, blocks old delayed completion,
+        //    and retiring exact old visit preserves the newer visit's readback.
+        let (mut v1_open, _out1b, _rx1b) =
+            test_manager_with_owner(Some(101), WritePolicy::PermissionGated, None);
+        v1_open.last_identity = Some(identity_a.clone());
+        let v1_visit = v1_open.selection_visit().unwrap();
+        let t_v1 = arm_for(&mut v1_open, 1, &identity_a);
+        assert!(v1_open.publish_selection_outcome(1, &r1, &t_v1, &action_42, true));
+        assert!(wine_cellar::test_has_selection_readback_for(Some(101)));
+        drop(v1_open);
+        // Reopen Wine Cellar (v2) for same owner: v1 diagnostic is cleared and t_v1 cannot repopulate.
+        let (mut v2, _out2, _rx2) =
+            test_manager_with_owner(Some(101), WritePolicy::PermissionGated, None);
+        v2.last_identity = Some(identity_b.clone());
+        assert!(!wine_cellar::test_has_selection_readback_for(Some(101)));
+        assert!(!wine_cellar::remember_applied_selection(&t_v1, &action_42));
+        assert!(!wine_cellar::test_has_selection_readback_for(Some(101)));
+
+        let r2 = reviewed_for(1, identity_b.clone(), Instant::now() + std::time::Duration::from_secs(30));
+        let t_v2 = arm_for(&mut v2, 1, &identity_b);
+        assert!(v2.publish_selection_outcome(1, &r2, &t_v2, &action_99, true));
+        // Late clear/retire of exact retired v1 must NOT wipe v2's valid readback.
+        wine_cellar::clear_selection_for_visit(v1_visit);
+        wine_cellar::retire_selection_visit(v1_visit);
+        let v2_hint = wine_plugin.wine_cellar_retry_hint_for(Some(101)).unwrap();
+        assert!(v2_hint.contains("App 99"), "retiring v1 must preserve v2 diagnostic: {v2_hint}");
+
+        // 5. Owner change clears old owner's diagnostic and rejects delayed completion.
+        Plugin::sync_wine_cellar_selection_owner(Some(202));
+        assert!(!wine_cellar::test_has_selection_readback_for(Some(202)));
+        assert!(!wine_cellar::test_has_selection_readback_for(Some(101)));
+        assert!(!v2.publish_selection_outcome(1, &r2, &t_v2, &action_99, true));
+        assert!(!wine_cellar::test_has_selection_readback_for(Some(101)));
+
+        println!("M29C_WINE_READBACK_VISIT_OK");
+    }
+
+    fn test_seed_selection(
+        manager: &mut Manager,
+        handle_id: u64,
+        action: &client::compat::CompatWriteAction,
+    ) -> wine_cellar::SelectionTicket {
+        let visit = manager.selection_visit().expect("wine cellar visit");
+        let seed_task = json!({"type":"Task","task":{"type":"SelectAppCompatibilityTool","appid":42,"tool":null}}).to_string();
+        let attempt = manager
+            .begin_selection_attempt_before_task(&seed_task)
+            .expect("selection attempt");
+        let identity = manager
+            .last_identity
+            .clone()
+            .unwrap_or_else(|| super::procfs::BackendIdentity::fixture(4242, 9001));
+        let ticket = wine_cellar::arm_selection_ticket(
+            visit,
+            wine_cellar::SelectionBackend { handle_id, identity },
+            attempt,
+        )
+        .expect("selection ticket");
+        assert!(wine_cellar::remember_applied_selection(&ticket, action));
+        ticket
+    }
+
+    fn test_manager_with_owner(
+        owner: Option<u64>,
         write_policy: WritePolicy,
         write_context: Option<CompatWriteContext>,
-    ) -> (Manager, mpsc::Receiver<BridgeOutput>) {
+    ) -> (Manager, mpsc::Receiver<BridgeOutput>, mpsc::Receiver<super::super::super::host::Notice>) {
         let (conn_tx, _conn_rx) = mpsc::channel(8);
         let (out_tx, out_rx) = mpsc::channel(16);
-        let (events_tx, _events_rx) = mpsc::channel(8);
+        let (events_tx, events_rx) = mpsc::channel(8);
         let config = ManagerConfig {
             mode: super::BridgeMode::Declared(declaration::wine_cellar()),
+            owner: owner.filter(|&id| id != 0),
             plugin_dir: PathBuf::from("/tmp/wine-cellar-test"),
             backend_path: PathBuf::from("/tmp/wine-cellar-test/bin/backend"),
             backend_sha256: None,
@@ -2480,8 +2796,11 @@ mod tests {
                 },
             },
         );
+        let selection_visit = super::SelectionVisitGuard::for_config(&config);
         let manager = Manager {
             config,
+            selection_visit,
+            selection_attempt: 0,
             handles,
             senders: BTreeMap::new(),
             by_handle: BTreeMap::new(),
@@ -2491,10 +2810,11 @@ mod tests {
             last_identity: None,
             readonly_verifier_fixture: None,
             health: wine_cellar::BackendHealthTracker::new(),
-        known_releases: BTreeMap::new(),
-        install_catalog: InstallCatalogEpoch::default(),
-        known_installed_tools: Vec::new(),
-        pending_open:BTreeMap::new(), view_id_high_water:0,
+            known_releases: BTreeMap::new(),
+            install_catalog: InstallCatalogEpoch::default(),
+            known_installed_tools: Vec::new(),
+            pending_open: BTreeMap::new(),
+            view_id_high_water: 0,
             conn_tx,
             output: out_tx,
             events: events_tx,
@@ -2502,6 +2822,14 @@ mod tests {
             opens: 0,
             last_write_rejected: false,
         };
+        (manager, out_rx, events_rx)
+    }
+
+    fn test_manager(
+        write_policy: WritePolicy,
+        write_context: Option<CompatWriteContext>,
+    ) -> (Manager, mpsc::Receiver<BridgeOutput>) {
+        let (manager, out_rx, _events_rx) = test_manager_with_owner(None, write_policy, write_context);
         (manager, out_rx)
     }
 

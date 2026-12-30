@@ -1,6 +1,6 @@
 //! Observe the original wire, preserving every byte and line boundary.
 //! Exit successfully only on an actual command + JS onDismount + clean exit.
-use crate::{CALL, CANCEL, CLOSED, NORMAL, SERVICE};
+use crate::{CALL, CANCEL, CLOSED, INPUT_PROBE, INPUT_REOPEN, INPUT_RETIRE, NORMAL, SERVICE, input_phase};
 use crate::{H, NAME, PROBE, Result, W};
 use serde_json::{Value, json};
 use std::{
@@ -78,6 +78,27 @@ fn sink(output: &mut impl Write, data: &[u8]) -> Result<()> {
 
 // Each trace is deliberately limited to the actions that the test promises.
 fn expect(case: &str) -> Result<(Vec<Value>, Vec<Value>)> {
+    if input_phase(case) {
+        // No RPC, services, storage, free-form events, or arbitrary keyboard
+        // payloads. These are the *entire* non-frame traces for the fixed ESM.
+        let mut requests = vec![
+            json!({"type":"mounted","routeCount":0,"alwaysRender":true}),
+            json!({"type":"keyboard","id":1,"secret":false,"value":"",
+                   "selectionStart":0,"selectionEnd":0,"maxLength":12,
+                   "inputType":"text","domAckVersion":1}),
+        ];
+        let mut commands = vec![json!({"action":"key","data":"accept"})];
+        if case == INPUT_REOPEN {
+            commands.extend([
+                json!({"action":"emit","data":{"name":"inspect_input","args":["pristine"]}}),
+                json!({"action":"input","data":{"id":1,"value":"fresh","caret":5,"submit":false}}),
+                json!({"action":"input","data":{"id":1,"value":"repeat","caret":6,"submit":false}}),
+                json!({"action":"emit","data":{"name":"inspect_input","args":["finished"]}}),
+            ]);
+            requests.push(json!({"type":"back"}));
+        }
+        return Ok((requests, commands));
+    }
     let mut requests = vec![json!({"type":"call","id":1,"method":"apply_probe","args":["拒绝",7]})];
     let mut commands = Vec::new();
     match case {
@@ -170,13 +191,21 @@ fn frames(
     stdout: std::process::ChildStdout,
     seen: &AtomicBool,
     requests: Vec<Value>,
+    case: &str,
 ) -> Result<()> {
     let mut remaining = requests.into_iter();
     let mut reader = BufReader::new(stdout);
     let mut output = io::stdout().lock();
     let (mut unmounted, mut mounted) = (0, 0);
     while let Some((line, pkt)) = packet(&mut reader, 192 * 1024 * 12 + 1)? {
-        if matches!(pkt["type"].as_str(), Some("call" | "service" | "cancel"))
+        let kind = pkt["type"].as_str();
+        if input_phase(case) {
+            if !matches!(kind, Some("frame" | "disposed"))
+                && remaining.next().as_ref() != Some(&pkt)
+            {
+                return Err("unexpected input fixture message");
+            }
+        } else if matches!(kind, Some("call" | "service" | "cancel" | "keyboard"))
             && remaining.next().as_ref() != Some(&pkt)
         {
             return Err("unexpected web call");
@@ -188,7 +217,10 @@ fn frames(
             return Err("message after teardown");
         }
         if pkt["type"] == "disposed" {
-            if pkt != json!({"type":"disposed","dismounted":true,"revoked":null}) {
+            // bridge.py suppresses other messages once closing starts. The
+            // id in this receipt is the actual production cancelWebKeyboard result.
+            let revoked = (case == INPUT_RETIRE).then_some(1_u64);
+            if pkt != json!({"type":"disposed","dismounted":true,"revoked":revoked}) {
                 return Err("incomplete teardown");
             }
             if !seen.load(Ordering::SeqCst) {
@@ -219,15 +251,17 @@ pub fn run() -> Result<()> {
     // Reject arbitrary sources even if the observer is invoked manually.
     let mut parent = BufReader::new(io::stdin());
     let (line, boot) = packet(&mut parent, 8 * 1024 * 1024)?.ok_or("boot missing")?;
+    let case = boot["data"]["check_case"].as_str().ok_or("case")?;
+    let ordered_input = input_phase(case);
     if boot["action"] != "boot"
         || boot["width"] != W
         || boot["height"] != H
-        || boot["data"]["source"] != PROBE
+        || boot["data"]["source"] != (if ordered_input { INPUT_PROBE } else { PROBE })
         || boot["data"]["name"] != NAME
     {
         return Err("boot mismatch");
     }
-    let (requests, mut allowed) = expect(boot["data"]["check_case"].as_str().ok_or("case")?)?;
+    let (requests, mut allowed) = expect(case)?;
     let mut child = Command::new("/bin/sh")
         .arg(script)
         .current_dir("/")
@@ -247,15 +281,19 @@ pub fn run() -> Result<()> {
         sink(&mut input, &line)?;
         while let Some((bytes, cmd)) = packet(&mut parent, 8 * 1024 * 1024)? {
             match cmd["action"].as_str() {
-                Some("reply" | "emit" | "key") => {
+                Some("reply" | "emit" | "key" | "input") => {
                     let index = allowed
                         .iter()
                         .position(|v| v == &cmd)
                         .ok_or("unexpected native command")?;
-                    allowed.swap_remove(index);
+                    if ordered_input && index != 0 {
+                        return Err("unexpected input command order");
+                    }
+                    allowed.remove(index);
                     sink(&mut input, &bytes)?;
                 }
-                Some("dispose") if allowed.is_empty() => {
+                Some("dispose") if allowed.is_empty()
+                    && (!ordered_input || cmd == json!({"action":"dispose"})) => {
                     marked.store(true, Ordering::SeqCst);
                     sink(&mut input, &bytes)?;
                     return Ok(());
@@ -265,7 +303,7 @@ pub fn run() -> Result<()> {
         }
         Err("dispose missing")
     });
-    let received = frames(output, &seen, requests);
+    let received = frames(output, &seen, requests, case);
     if needs_kill(received) {
         let _ = child.kill();
     }

@@ -39,6 +39,7 @@ pub(super) enum Intent {
     Uninstall,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct UpdateCheckView<'a> {
     pub checking: bool,
     pub failed: bool,
@@ -481,11 +482,21 @@ pub(super) fn list(
     ) {
         return Some(Intent::InstallStore);
     }
+    let Some(catalog) = catalog else {
+        if notice != Notice::Expired {
+            rows.note(t!("Refresh to check the plugin list again."));
+        }
+        return None;
+    };
     let update_badge = if updates.checking {
         t!("Checking…").to_owned()
     } else if let Some(list) = updates.candidates {
         if list.is_empty() {
-            t!("No results").to_owned()
+            if catalog.complete() {
+                t!("Up to date").to_owned()
+            } else {
+                t!("Unknown").to_owned()
+            }
         } else {
             format!("{}", list.len())
         }
@@ -508,7 +519,11 @@ pub(super) fn list(
         rows.note(t!("Could not check Decky Store for updates."));
     } else if let Some(candidates) = updates.candidates {
         if candidates.is_empty() {
-            rows.note(t!("No results"));
+            rows.note(if catalog.complete() {
+                t!("All installed plugins are up to date.")
+            } else {
+                t!("Refresh to check the plugin list again.")
+            });
         } else {
             for (idx, candidate) in candidates.iter().enumerate() {
                 let transition = format!(
@@ -533,7 +548,6 @@ pub(super) fn list(
             }
         }
     }
-    let catalog = catalog?;
     if let Some(record) = catalog.local.version.as_deref().filter(|v| displayable(v)) {
         rows.note(&t!("Local Loader record {version}", version = record));
     }
@@ -1419,6 +1433,13 @@ impl Catalog {
         &self, rows: &mut DrawerRows<'_>, selected: Selection,
         diagnostic: Option<WineCellarDefaultView<'_>>,
     ) -> Option<Intent> {
+        self.details_for(rows, selected, diagnostic, None)
+    }
+
+    pub(super) fn details_for(
+        &self, rows: &mut DrawerRows<'_>, selected: Selection,
+        diagnostic: Option<WineCellarDefaultView<'_>>, owner: Option<u64>,
+    ) -> Option<Intent> {
         rows.note(t!("Details reflect the last refresh. Refresh to check for changes."));
         if action_button(
             rows,
@@ -1507,7 +1528,7 @@ impl Catalog {
             rows.note(t!("The plugin or its settings could not be verified. Refresh the list."));
             return None;
         };
-        if let Some(hint) = plugin.wine_cellar_retry_hint() {
+        if let Some(hint) = plugin.wine_cellar_retry_hint_for(owner) {
             rows.note(&hint);
             let id = selected_id(entry).with("wine-cellar-default-diagnostic");
             if action_button(rows, id, icons::REFRESH, t!("Default Proton"), t!("Refresh"), false)
@@ -2332,5 +2353,208 @@ mod tests {
             validate_plugin_action("v3.3.1", false, &disabled_entries, &local, 1, Action::Enable),
             Err(Failure::Version)
         );
+    }
+
+    #[test]
+    fn m29c_controls_list_gates_check_updates_when_catalog_none_and_uses_up_to_date_copy_for_zero_updates() {
+        use crate::bigpicture::{
+            focus::{Focus, Place},
+            steam_skin_switch::ActiveSkin,
+        };
+
+        let make_catalog = |truncated: bool| {
+            let plugin = Plugin {
+                name: "Sample Plugin".into(),
+                version: Some("1.0.0".into()),
+                api_version: Some(2),
+                root: false,
+                status: super::super::Status::Loaded,
+                loaded_version: Some("1.0.0".into()),
+            };
+            let entry = Entry {
+                name: plugin.name.clone(),
+                version: plugin.version.clone(),
+                hidden: false,
+                disabled: false,
+            };
+            Catalog::new(
+                Inventory {
+                    plugins: vec![plugin],
+                    version: Some("v3.3.1".into()),
+                    truncated,
+                    ..Default::default()
+                },
+                manage::Snapshot::test_snapshot("v3.3.1", vec![entry], false),
+                None,
+                &[],
+            )
+        };
+
+        let run_list = |skin: ActiveSkin,
+                        notice: Notice,
+                        catalog: Option<&Catalog>,
+                        updates: UpdateCheckView<'_>,
+                        focus_target: Id,
+                        press: bool| {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::unique("aurora_active_skin"), skin);
+            });
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(440.0, 960.0));
+            let theme = ui::Theme::default();
+            let mut focus = Focus::default();
+            focus.current = Some(focus_target);
+            let mut search = PluginSearch::default();
+            let mut intent = None;
+            let mut check_exists = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    focus.begin_drawer(ui, None, press, |_| false, press);
+                    let mut rows = DrawerRows {
+                        ui,
+                        theme: &theme,
+                        focus: &mut focus,
+                        clip: screen,
+                        span: screen.x_range().shrink(16.0),
+                        y: 20.0,
+                        s: 1.0,
+                        active: true,
+                        place: Place::Page,
+                        open_style: true,
+                    };
+                    intent = list(
+                        &mut rows,
+                        notice,
+                        None,
+                        catalog,
+                        true,
+                        updates,
+                        OverlapContext::default(),
+                        &mut search,
+                    );
+                    check_exists = rows.focus.exists(qa_id("decky-manage-check-updates"));
+                },
+            );
+            let texts: Vec<String> = out
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            out.textures_delta.clear();
+            (intent, check_exists, texts)
+        };
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+                    // 1. catalog == None: Check updates is gated/disabled, never emits Intent::CheckUpdates or "No results", and shows refresh hint.
+                    let (intent, check_exists, texts) = run_list(
+                        skin,
+                        Notice::Failed(Failure::Unreachable),
+                        None,
+                        UpdateCheckView {
+                            checking: false,
+                            failed: false,
+                            candidates: Some(&[]),
+                        },
+                        qa_id("decky-manage-check-updates"),
+                        true,
+                    );
+                    assert!(intent.is_none(), "catalog=None must not emit CheckUpdates intent");
+                    assert!(!check_exists, "catalog=None must gate Check updates button");
+                    assert!(
+                        texts.iter().any(|s| s == t!("Refresh to check the plugin list again.")),
+                        "catalog=None must render refresh hint ({lang:?}/{skin:?}): {texts:?}"
+                    );
+                    assert!(
+                        !texts.iter().any(|s| s == t!("No results")),
+                        "catalog=None must never show false 'No results' ({lang:?}/{skin:?}): {texts:?}"
+                    );
+                    assert!(
+                        !texts.iter().any(|s| s == t!("All installed plugins are up to date.")),
+                        "catalog=None must never claim plugins are up to date ({lang:?}/{skin:?}): {texts:?}"
+                    );
+
+                    // Notice::Expired + catalog == None renders refresh hint once without duplication.
+                    let (_, expired_check_exists, expired_texts) = run_list(
+                        skin,
+                        Notice::Expired,
+                        None,
+                        UpdateCheckView {
+                            checking: false,
+                            failed: false,
+                            candidates: None,
+                        },
+                        list_refresh_id(),
+                        false,
+                    );
+                    assert!(!expired_check_exists);
+                    assert_eq!(
+                        expired_texts
+                            .iter()
+                            .filter(|s| s.as_str() == t!("Refresh to check the plugin list again."))
+                            .count(),
+                        1,
+                        "Expired notice must not duplicate refresh hint"
+                    );
+
+                    // 2. Valid complete catalog with 0 updates shows explicit up-to-date badge & note, not "No results".
+                    let complete = make_catalog(false);
+                    let (_, has_check, zero_texts) = run_list(
+                        skin,
+                        Notice::Ready,
+                        Some(&complete),
+                        UpdateCheckView {
+                            checking: false,
+                            failed: false,
+                            candidates: Some(&[]),
+                        },
+                        qa_id("decky-manage-check-updates"),
+                        false,
+                    );
+                    assert!(has_check, "valid catalog must expose Check updates");
+                    assert!(
+                        zero_texts.iter().any(|s| s == t!("Up to date")),
+                        "0 updates must show Up to date badge ({lang:?}/{skin:?}): {zero_texts:?}"
+                    );
+                    assert!(
+                        zero_texts.iter().any(|s| s == t!("All installed plugins are up to date.")),
+                        "0 updates must show explicit up-to-date note ({lang:?}/{skin:?}): {zero_texts:?}"
+                    );
+                    assert!(
+                        !zero_texts.iter().any(|s| s == t!("No results")),
+                        "0 updates must not reuse search empty copy 'No results' ({lang:?}/{skin:?}): {zero_texts:?}"
+                    );
+
+                    // 3. Incomplete local catalog with 0 updates refuses to claim up-to-date or "No results".
+                    let incomplete = make_catalog(true);
+                    let (_, incomplete_has_check, incomplete_texts) = run_list(
+                        skin,
+                        Notice::Ready,
+                        Some(&incomplete),
+                        UpdateCheckView {
+                            checking: false,
+                            failed: false,
+                            candidates: Some(&[]),
+                        },
+                        qa_id("decky-manage-check-updates"),
+                        false,
+                    );
+                    assert!(incomplete_has_check);
+                    assert!(incomplete_texts.iter().any(|s| s == t!("Unknown")));
+                    assert!(incomplete_texts.iter().any(|s| s == t!("Refresh to check the plugin list again.")));
+                    assert!(!incomplete_texts.iter().any(|s| s == t!("All installed plugins are up to date.")));
+                    assert!(!incomplete_texts.iter().any(|s| s == t!("No results")));
+                }
+            });
+        }
     }
 }

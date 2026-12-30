@@ -62,11 +62,129 @@ pub(super) struct EditState {
     /// "See all" toggled on animated avatars and avatar frames.
     see_all: [bool; 2],
     badge_request: BadgeRequest,
+    /// Non-blocking native avatar image picker bound to owner/session/page.
+    avatar_picker: AvatarPicker,
+    picker_epoch: u64,
 }
 
 impl EditState {
     fn saving(&self) -> bool {
         self.batch.active() || self.reloading || self.privacy.pending()
+    }
+
+    fn cancel_avatar_picker(&mut self) {
+        if self.avatar_picker.pending() {
+            self.avatar_picker.cancel();
+            self.picker_epoch = self.picker_epoch.wrapping_add(1);
+        }
+    }
+}
+
+/// Binding ticket for an asynchronous native avatar file picker.
+/// A late portal reply is accepted only for the exact owner, login epoch,
+/// page instance, and avatar-editor visit that launched it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AvatarPickerScope {
+    pub owner: model::SteamId,
+    pub epoch: u64,
+    pub page_epoch: u64,
+    pub edit_epoch: u64,
+}
+
+impl AvatarPickerScope {
+    pub(crate) fn current(state: &client::State, page_epoch: u64, edit_epoch: u64) -> Option<Self> {
+        (state.online() && state.phase == client::state::Phase::LoggedIn && state.steam_id != 0)
+            .then_some(Self { owner: state.steam_id, epoch: state.launch_epoch, page_epoch, edit_epoch })
+    }
+}
+
+/// Non-blocking avatar file picker shared by desktop and Big Picture editors.
+#[derive(Default)]
+pub(crate) struct AvatarPicker {
+    scope: Option<AvatarPickerScope>,
+    rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    last_frame: Option<u64>,
+}
+
+impl AvatarPicker {
+    pub(crate) fn pending(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.scope = None;
+        self.rx = None;
+        self.last_frame = None;
+    }
+
+    pub(crate) fn start_with(
+        &mut self,
+        scope: AvatarPickerScope,
+        frame_nr: u64,
+        rx: std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
+    ) -> bool {
+        if self.rx.is_some() {
+            return false;
+        }
+        self.scope = Some(scope);
+        self.rx = Some(rx);
+        self.last_frame = Some(frame_nr);
+        true
+    }
+
+    pub(crate) fn open_native(
+        &mut self,
+        scope: AvatarPickerScope,
+        frame_nr: u64,
+        filter_label: String,
+        egui_ctx: egui::Context,
+    ) -> bool {
+        if self.rx.is_some() {
+            return false;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if std::thread::Builder::new()
+            .name("avatar-picker".into())
+            .spawn(move || {
+                let path = rfd::FileDialog::new()
+                    .add_filter(filter_label, &["jpg", "jpeg", "png"])
+                    .pick_file();
+                let _ = tx.send(path);
+                egui_ctx.request_repaint();
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.start_with(scope, frame_nr, rx)
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        current_scope: Option<AvatarPickerScope>,
+        frame_nr: u64,
+    ) -> Option<std::path::PathBuf> {
+        let expected = self.scope?;
+        let continuous = self
+            .last_frame
+            .is_some_and(|prev| frame_nr.checked_sub(prev).is_some_and(|gap| gap <= 1));
+        if !continuous || current_scope != Some(expected) {
+            self.cancel();
+            return None;
+        }
+        self.last_frame = Some(frame_nr);
+        let rx = self.rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(Some(path)) => {
+                self.cancel();
+                Some(path)
+            }
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.cancel();
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        }
     }
 }
 
@@ -396,6 +514,7 @@ impl Profile {
         }
         ui.horizontal(|ui| {
             if w::button(ui, t, Some(icons::ARROW_LEFT), t!("Back to profile"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                self.edit.cancel_avatar_picker();
                 ctx.navigate("profile", None);
             }
             ui.add_space(6.0);
@@ -445,6 +564,7 @@ impl Profile {
                         let on = self.edit.section == s;
                         if w::menu_item_tinted(ui, t, icon, label, on.then_some(t.accent)).clicked() {
                             if self.edit.section != s {
+                                self.edit.cancel_avatar_picker();
                                 self.edit.filter.clear();
                             }
                             self.edit.section = s;
@@ -453,6 +573,9 @@ impl Profile {
                     w::menu_separator(ui, t);
                     let priv_on = self.edit.section == Section::Privacy;
                     if w::menu_item_tinted(ui, t, icons::EYE_SLASH, t!("Privacy settings"), priv_on.then_some(t.accent)).clicked() {
+                        if self.edit.section != Section::Privacy {
+                            self.edit.cancel_avatar_picker();
+                        }
                         self.edit.section = Section::Privacy;
                     }
                     if w::menu_item(ui, t, icons::STOREFRONT, t!("Points Shop")).clicked() {
@@ -470,6 +593,9 @@ impl Profile {
                             w::skeleton(ui, t, r.shrink2(vec2(0.0, 5.0)), t.corner_small());
                         }
                         return;
+                    }
+                    if self.edit.section != Section::Avatar {
+                        self.edit.cancel_avatar_picker();
                     }
                     match self.edit.section {
                         Section::General => self.edit_general(ui, t, ctx),
@@ -599,8 +725,14 @@ impl Profile {
     }
 
     fn edit_avatar(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, me_id: model::SteamId) {
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        let picker_scope = AvatarPickerScope::current(ctx.state, self.surface_generation, self.edit.picker_epoch);
+        if let Some(path) = self.edit.avatar_picker.poll(picker_scope, frame_nr) {
+            self.send_saves(ctx, vec![Command::UploadAvatar { path }], vec![]);
+        }
         let me = ctx.state.persona(me_id);
         let saving = self.edit.saving();
+        let picking = self.edit.avatar_picker.pending();
         let still = art::avatar_full(me.avatar_hash.as_deref());
         let Some(d) = self.edit.draft.as_mut() else { return };
         let animated = d.animated_avatars.iter().find(|i| i.id == d.equipped[3]).map(|i| i.image.clone());
@@ -608,7 +740,7 @@ impl Profile {
         let shown = animated.unwrap_or_else(|| still.clone());
 
         section_title(ui, t, t!("Avatar"), t!("Choose a picture for your profile. It's shown at 184×184."));
-        let mut upload = None;
+        let mut start_picker = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             for size in [128.0, 64.0, 32.0] {
@@ -619,21 +751,20 @@ impl Profile {
                 });
             }
             ui.vertical(|ui| {
-                if saving {
+                if saving || picking {
                     ui.add(egui::Spinner::new().size(18.0));
                 } else if w::button(ui, t, Some(icons::IMAGE), t!("Upload your avatar"), w::Kind::Primary, w::Size::Md).clicked() {
-                    upload = rfd::FileDialog::new().add_filter(t!("Images").to_string(), &["jpg", "jpeg", "png"]).pick_file();
+                    start_picker = true;
                 }
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(w::text(t!("JPEG or PNG. Steam crops it to a square. An upload is saved right away."), 12.0, t.text_faint)).wrap());
             });
         });
-        if let Some(path) = upload {
-            let upload = Command::UploadAvatar { path };
-            if let Err(reason) = self.edit.batch.begin(ctx.state, std::slice::from_ref(&upload), vec![]) {
-                ctx.toast(i18n::tr(reason));
+        if start_picker {
+            if let Some(scope) = picker_scope {
+                self.edit.avatar_picker.open_native(scope, frame_nr, t!("Images").to_string(), ui.ctx().clone());
             } else {
-                ctx.send(upload);
+                ctx.toast(i18n::tr("Reconnect before saving your profile."));
             }
         }
 
@@ -686,8 +817,7 @@ impl Profile {
         }
 
         ui.add_space(14.0);
-        let orig = self.edit.base.clone();
-        let o = orig.as_ref().map(|o| o.equipped).unwrap_or_default();
+        let o = self.edit.base.as_ref().map(|o| o.equipped).unwrap_or_default();
         let changed = o[2] != d.equipped[2] || o[3] != d.equipped[3];
         let (save, cancel) = save_bar(ui, t, changed, saving, true);
         let now: Vec<Command> = [3usize, 2].into_iter().filter(|k| o[*k] != d.equipped[*k]).map(|k| Command::EquipProfileItem { kind: k as u8, id: d.equipped[k] }).collect();
@@ -1033,6 +1163,19 @@ impl Profile {
     pub(super) fn edit_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         self.bind_privacy(ctx);
         self.edit.badge_request.observe(event);
+        if matches!(
+            event,
+            client::Event::Connecting
+                | client::Event::LoggedIn { .. }
+                | client::Event::LoggedOut { .. }
+                | client::Event::LoginFailed(_)
+                | client::Event::LoginCancelled
+                | client::Event::ConnectionError { .. }
+                | client::Event::LaunchEpoch { .. }
+                | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })
+        ) {
+            self.edit.cancel_avatar_picker();
+        }
         if matches!(event, client::Event::LoggedIn { .. } | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })) {
             self.edit.asked = false;
             self.edit.reloading = false;
@@ -1266,40 +1409,96 @@ fn item_grid(
         return None;
     }
     let f = filter.trim().to_lowercase();
-    let shown: Vec<&ProfileItemChoice> = items
-        .iter()
-        .filter(|i| f.is_empty() || i.name.to_lowercase().contains(&f) || i.app_name.to_lowercase().contains(&f))
-        .collect();
     let gap = 10.0;
     let cols = (((ui.available_width() + gap) / (tile.x + gap)).floor() as usize).max(1);
-    let mut cells: Vec<Option<&ProfileItemChoice>> = if f.is_empty() { vec![None] } else { Vec::new() };
-    cells.extend(shown.iter().copied().map(Some));
-    if !all {
-        cells.truncate(cols);
+    let mut picked = None;
+    if f.is_empty() {
+        let total = if all { items.len() + 1 } else { (items.len() + 1).min(cols) };
+        let total_rows = total.div_ceil(cols);
+        if !with_game {
+            let row_h = tile.y + 22.0;
+            let row_step = row_h + 6.0 + ui.spacing().item_spacing.y;
+            let clip = ui.clip_rect();
+            let top_y = ui.next_widget_position().y;
+            let (first_row, end_row) = if clip.is_positive() && top_y.is_finite() && row_step > 0.0 {
+                let first = (((clip.top() - clip.height() - top_y) / row_step).floor().max(0.0) as usize).min(total_rows);
+                let end = (((clip.bottom() + clip.height() - top_y) / row_step).ceil().max(0.0) as usize).min(total_rows);
+                (first, end.max(first))
+            } else {
+                (0, total_rows)
+            };
+            if first_row > 0 {
+                ui.allocate_space(vec2(ui.available_width(), first_row as f32 * row_step));
+            }
+            for row_i in first_row..end_row {
+                let start = row_i * cols;
+                let end = (start + cols).min(total);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for idx in start..end {
+                        let cell = idx.checked_sub(1).and_then(|i| items.get(i));
+                        let clicked = match cell {
+                            None => tile_button(ui, t, tile, t!("None"), "", chosen == 0, |ui, r| none_pic(ui, r)),
+                            Some(it) => tile_button(ui, t, tile, &it.name, "", it.id == chosen, |ui, r| pic(ui, r, it)),
+                        };
+                        if clicked {
+                            picked = Some(cell.map(|i| i.id).unwrap_or(0));
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+            if end_row < total_rows {
+                ui.allocate_space(vec2(ui.available_width(), (total_rows - end_row) as f32 * row_step));
+            }
+            return picked;
+        }
+        for row_i in 0..total_rows {
+            let start = row_i * cols;
+            let end = (start + cols).min(total);
+            let subtitle = (start..end).any(|idx| idx.checked_sub(1).and_then(|i| items.get(i)).is_some_and(|item| !item.app_name.is_empty()));
+            if w::skip_offscreen_row(ui, tile.y + 22.0 + if subtitle { 15.0 } else { 0.0 }) {
+                ui.add_space(6.0);
+                continue;
+            }
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for idx in start..end {
+                    let cell = idx.checked_sub(1).and_then(|i| items.get(i));
+                    let clicked = match cell {
+                        None => tile_button(ui, t, tile, t!("None"), "", chosen == 0, |ui, r| none_pic(ui, r)),
+                        Some(it) => tile_button(ui, t, tile, &it.name, it.app_name.as_str(), it.id == chosen, |ui, r| pic(ui, r, it)),
+                    };
+                    if clicked {
+                        picked = Some(cell.map(|i| i.id).unwrap_or(0));
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+        return picked;
     }
-    if cells.is_empty() {
+    let shown: Vec<&ProfileItemChoice> = items
+        .iter()
+        .filter(|i| i.name.to_lowercase().contains(&f) || i.app_name.to_lowercase().contains(&f))
+        .collect();
+    if shown.is_empty() {
         ui.label(w::text(t!("Nothing matches the filter."), 13.0, t.text_faint));
         return None;
     }
-    let mut picked = None;
-    for row in cells.chunks(cols) {
-        let subtitle = with_game && row.iter().any(|cell| cell.is_some_and(|item| !item.app_name.is_empty()));
+    let limit = if all { shown.len() } else { shown.len().min(cols) };
+    for row in shown[..limit].chunks(cols) {
+        let subtitle = with_game && row.iter().any(|item| !item.app_name.is_empty());
         if w::skip_offscreen_row(ui, tile.y + 22.0 + if subtitle { 15.0 } else { 0.0 }) {
             ui.add_space(6.0);
             continue;
         }
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for cell in row {
-                let clicked = match cell {
-                    None => tile_button(ui, t, tile, t!("None"), "", chosen == 0, |ui, r| none_pic(ui, r)),
-                    Some(it) => {
-                        let game = if with_game { it.app_name.as_str() } else { "" };
-                        tile_button(ui, t, tile, &it.name, game, it.id == chosen, |ui, r| pic(ui, r, it))
-                    }
-                };
-                if clicked {
-                    picked = Some(cell.map(|i| i.id).unwrap_or(0));
+            for it in row {
+                let game = if with_game { it.app_name.as_str() } else { "" };
+                if tile_button(ui, t, tile, &it.name, game, it.id == chosen, |ui, r| pic(ui, r, it)) {
+                    picked = Some(it.id);
                 }
             }
         });
@@ -1759,5 +1958,98 @@ mod tests {
         assert_eq!(community_badge_id("https://steamcommunity.com/profiles/76561197960265729/badges/2"), Some(2));
         assert_eq!(community_badge_id("https://steamcommunity.com/id/x/badges/13/"), Some(13));
         assert_eq!(community_badge_id("https://steamcommunity.com/profiles/1/gamecards/413150/"), None);
+    }
+
+    #[test]
+    fn avatar_editor_large_inventory_and_late_picker_desktop() {
+        use std::cell::Cell;
+        use std::path::PathBuf;
+        use std::sync::mpsc;
+
+        let items: Vec<ProfileItemChoice> = (1..=5_000)
+            .map(|i| ProfileItemChoice {
+                id: i as u64,
+                name: format!("Frame #{i}"),
+                image: format!("fixture://frame/{i}.png"),
+                app_id: 0,
+                large: String::new(),
+                movie: String::new(),
+                app_name: String::new(),
+            })
+            .collect();
+        let theme = Theme::default();
+        let tile = vec2(88.0, 88.0);
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
+
+        // Collapsed grid visits only the first row, never the full 5,000-item catalog.
+        let collapsed_draws = Cell::new(0usize);
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            item_grid(
+                ui,
+                &theme,
+                &items,
+                0,
+                "",
+                tile,
+                false,
+                false,
+                &|_ui, _r, _it| {
+                    collapsed_draws.set(collapsed_draws.get() + 1);
+                },
+                &|_ui, _r| {},
+            );
+        });
+        assert!(collapsed_draws.get() <= 10, "collapsed item_grid drew {} items", collapsed_draws.get());
+
+        // Expanded grid virtualizes to visible + prefetch rows only.
+        let expanded_draws = Cell::new(0usize);
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            item_grid(
+                ui,
+                &theme,
+                &items,
+                0,
+                "",
+                tile,
+                false,
+                true,
+                &|_ui, _r, _it| {
+                    expanded_draws.set(expanded_draws.get() + 1);
+                },
+                &|_ui, _r| {},
+            );
+        });
+        assert!(expanded_draws.get() > 0 && expanded_draws.get() < 200, "expanded item_grid drew {} of 5000 items", expanded_draws.get());
+
+        // Delayed picker: leaving page (frame gap > 1) or account switch drops late reply; same scope confirms once.
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 77, account: "desktop-one".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 77, epoch: 3 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let scope = AvatarPickerScope::current(&state, 1, 0).unwrap();
+
+        let mut picker = AvatarPicker::default();
+        let (tx_gap, rx_gap) = mpsc::sync_channel(1);
+        assert!(picker.start_with(scope, 10, rx_gap));
+        tx_gap.send(Some(PathBuf::from("synthetic/left-page.png"))).unwrap();
+        assert_eq!(picker.poll(Some(scope), 12), None, "frame gap (left edit page) must drop late reply");
+        assert!(!picker.pending());
+
+        let (tx_acct, rx_acct) = mpsc::sync_channel(1);
+        assert!(picker.start_with(scope, 20, rx_acct));
+        tx_acct.send(Some(PathBuf::from("synthetic/old-account.png"))).unwrap();
+        state.apply(&client::Event::LoggedIn { steam_id: 88, account: "desktop-two".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 88, epoch: 4 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let scope_two = AvatarPickerScope::current(&state, 1, 0).unwrap();
+        assert_eq!(picker.poll(Some(scope_two), 21), None, "account switch must drop late reply");
+
+        let (tx_ok, rx_ok) = mpsc::sync_channel(1);
+        assert!(picker.start_with(scope_two, 30, rx_ok));
+        assert_eq!(picker.poll(Some(scope_two), 31), None);
+        tx_ok.send(Some(PathBuf::from("synthetic/ok.png"))).unwrap();
+        assert_eq!(picker.poll(Some(scope_two), 32), Some(PathBuf::from("synthetic/ok.png")));
+        assert_eq!(picker.poll(Some(scope_two), 33), None);
     }
 }

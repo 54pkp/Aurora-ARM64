@@ -2008,6 +2008,12 @@ impl OutputSwitch {
     }
 
     fn retire(&mut self, shared: &Shared) {
+        drop(self.take_retired(shared));
+    }
+
+    // Seal and unpublish the exact live route before handing ownership of the
+    // native stream to the caller. Its destructor may block.
+    fn take_retired(&mut self, shared: &Shared) -> Option<Speakers> {
         let mut output = shared.output.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(active) = &self.active {
             // A stale worker may only retire its own exact handle; never clear
@@ -2021,7 +2027,7 @@ impl OutputSwitch {
         drop(output);
         let old = self.active.take();
         if old.is_some() && let Some(changed) = &self.changed { changed(); }
-        drop(old);
+        old
     }
 
     fn transport_lost(&mut self, shared:&Shared) {
@@ -2758,30 +2764,37 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         }
     }
 
-    // Stop pending native startup before retiring any committed stream.
+    // Signal *all* pending native work before any destructor can wait on one
+    // of them. A late, uncommitted result has never owned media.
     if let Some(opening) = &opening_input {
         opening.cancelled.store(true, Ordering::Release);
     }
-    // Complete committed physical/transport teardown before releasing queued
-    // barriers. An uncommitted result has never owned media and is reaped below.
+    if let Some(opening) = &speakers.opening {
+        opening.cancelled.store(true, Ordering::Release);
+    }
+    if let Some(watch) = &speakers.route_watch {
+        watch.cancelled.store(true, Ordering::Release);
+    }
     {
         let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         gate.revoke(); gate.connected = false; gate.stop = true;
     }
     shared.retire();
-    speakers.retire(&shared);
     let retired_proof = capture.as_ref().and_then(|c| c.proof.clone());
-    drop(capture.take()); sender.clear(); transport.close();
-    drop(speakers);
+    sender.clear(); transport.close();
+    // Control barriers promise teardown of *committed capture* and queued
+    // egress. Neither requires waiting for a speaker, probe or input candidate.
+    drop(capture.take());
     for ack in barriers { let _ = ack.send(()); }
-    // Drop the receiver before invoking external code so any waiting control
-    // whose barrier was queued at shutdown cannot deadlock.
-    drop(controls);
-    drop(opening_input); // cancelled native work is joined; no detached opener
+    drop(controls); // disconnect racing requests before any external callback
+    let retired_output = speakers.take_retired(&shared);
     if let Some(proof) = retired_proof { on_event(EngineEvent::InputCaptureClosed(proof)); }
-    // A retired generation cannot publish activity, even a late empty
-    // snapshot. The scoped failure/leave paths clear the actor's call state.
+    // The original scoped callback observes this transport's terminal state,
+    // not proof of native cleanup. No callbacks are posted after this point.
     if let Some(e) = failure { on_event(EngineEvent::Failed(e)); }
+    drop(retired_output);
+    drop(speakers);
+    drop(opening_input); // keep ownership; synchronous reap, no detached opener
 }
 
 /// Maps stream numbers to account ids (Steam supplies the authenticated mapping).
@@ -2872,6 +2885,9 @@ mod tests {
         recover_output: bool,
         injection: Mutex<Option<(usize, ControlSender<()>)>>,
         step_boundary: Mutex<Option<(ControlSender<()>, Receiver<()>)>>,
+        // An invalid synthetic output candidate can remain inside its real
+        // destructor until the test releases it. The committed route is separate.
+        candidate_drop: Mutex<Option<(ControlSender<()>, Receiver<()>)>>,
     }
     struct FakeRing {
         peer: std::sync::Weak<FakeState>,
@@ -2917,7 +2933,16 @@ mod tests {
         }
     }
     impl Drop for FakeStream {
-        fn drop(&mut self) { if self.input { self.state.closes.fetch_add(1, Ordering::SeqCst); } }
+        fn drop(&mut self) {
+            if self.input { self.state.closes.fetch_add(1, Ordering::SeqCst); }
+            if !self.input && self.route.as_ref().is_some_and(|r| r.id == "blocked-candidate") {
+                let gate = self.state.candidate_drop.lock().unwrap().take();
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv(); // sender drop also unblocks on a failing assertion
+                }
+            }
+        }
     }
     impl Backend for FakeAudio {
         fn can_recover_output(&self) -> bool { self.0.recover_output }
@@ -2985,7 +3010,10 @@ mod tests {
                 }
                 if id == Some("denied-output") { return Err("fake service refused B".into()); }
             }
-            let route=Some(DeviceRoute{id:id.unwrap_or("fake-default-output").to_owned(),serial,instance:7});
+            // Zero instance rejects just this synthetic candidate at the
+            // production route validation, entering Drop on its opener thread.
+            let instance = if id == Some("blocked-candidate") { 0 } else { 7 };
+            let route=Some(DeviceRoute{id:id.unwrap_or("fake-default-output").to_owned(),serial,instance});
             Ok(Box::new(FakeStream { state:self.0.clone(),input:false,route,live:Some(live) }))
         }
     }
@@ -3471,6 +3499,77 @@ mod tests {
             assert_eq!(f.writes.load(Ordering::SeqCst), 0);
             assert_eq!(f.queue.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn failed_engine_reports_before_blocked_candidate_reap() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let context = proof_context(531);
+        let call = context.call;
+        let (old, f, events) = engine_bound(EngineConfig::default(), Some(call));
+        let old = Arc::new(old);
+        wait_for(|| w17_active(&old) == Some(0));
+        let member = ReceiveMember { who: 42, revision: 1, ssrc: 7, gain: 1.0, muted: false };
+        assert!(old.set_receive_members(call, vec![member]));
+        f.input_serial.store(77, Ordering::SeqCst);
+        authorize_proof(&old, context);
+        let proof = next_opened(&events);
+        pending_frame(&f, 0); // actual encoder -> fake transport's staged queue
+        let (entered, dropping) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        *f.candidate_drop.lock().unwrap() = Some((entered, held));
+        old.set_output_device_scoped(531, Some("blocked-candidate".into()));
+        dropping.recv_timeout(Duration::from_secs(5)).expect("candidate is blocked in Drop");
+
+        // A public mute purges the held media; that transport failure is final.
+        // Do not let a broken barrier hang the test or release the candidate early.
+        f.refuse_purge.store(true, Ordering::SeqCst);
+        let (done, muted) = mpsc::channel();
+        let muter = {
+            let old = Arc::clone(&old);
+            std::thread::spawn(move || { old.set_muted(true); let _ = done.send(()); })
+        };
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).expect("Failed before candidate reap") {
+                EngineEvent::Failed(reason) => { assert_eq!(reason, "fake purge failure"); break; }
+                EngineEvent::OutputDeviceApplied { request: 531, .. } => panic!("uncommitted result escaped"),
+                _ => {}
+            }
+        }
+        muted.recv_timeout(Duration::from_secs(5)).expect("committed capture/transport barrier");
+        muter.join().unwrap();
+        assert!(!old.thread.as_ref().unwrap().is_finished(), "physical reap is still pending");
+        assert!(f.closed.load(Ordering::SeqCst));
+        assert_eq!((f.queue.load(Ordering::SeqCst), f.wire.load(Ordering::SeqCst)), (0, 0));
+        assert!(!old.input_capture_is_current(&proof));
+        assert!(!old.grant_microphone_with_preference(context, None));
+        assert!(!old.set_receive_members(call, vec![member]));
+        assert!(old.with_active_output(|_, _| ()).is_none());
+        assert!(!f.output_lives.lock().unwrap()[0].load(Ordering::Acquire));
+        assert_eq!(w17_sample_output(&f, 0), [0.0; FRAME]);
+        assert_eq!(w17_sample_output(&f, 1), [0.0; FRAME]);
+        // Exercise a genuinely live replacement while the old handle is still joining.
+        let next = ptt::PadCall { generation: call.generation + 1, ..call };
+        let (new, fresh, fresh_events) = engine_bound(EngineConfig::default(), Some(next));
+        fresh.input_serial.store(88, Ordering::SeqCst);
+        authorize_proof(&new, InputCaptureContext { call: next, ..context });
+        let new_proof = next_opened(&fresh_events);
+        assert!(new.input_capture_is_current(&new_proof));
+        assert!(new.set_receive_members(next, vec![member]));
+        let key_epoch = ptt::pad_generation();
+        assert!(ptt::publish_pad(key_epoch, next, "PadL3", true));
+        pending_frame(&fresh, 0); // new media progresses before releasing old Drop
+
+        release.send(()).unwrap();
+        drop(old); // joins the original worker; all its events are now observable
+        assert!(!events.try_iter().any(|e| matches!(e, EngineEvent::Failed(_) |
+            EngineEvent::OutputDeviceApplied { request: 531, .. })));
+        assert!(new.input_capture_is_current(&new_proof));
+        assert!(ptt::is_down("PadL3"));
+        assert_eq!(ptt::pad_generation(), key_epoch);
+        fresh.hold.store(false, Ordering::SeqCst);
+        wait_for(|| fresh.wire.load(Ordering::SeqCst) > 0);
+        assert!(!fresh.closed.load(Ordering::SeqCst));
     }
 
     #[test]

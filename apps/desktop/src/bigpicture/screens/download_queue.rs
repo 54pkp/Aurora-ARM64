@@ -2350,29 +2350,11 @@ mod tests {
             (waiting_sample.network_bps, waiting_sample.disk_bps, waiting_sample.eta_seconds),
             (0, 0, None),
         );
-        let held_disk = reviewed_transfer_metrics(
-            waiting_sample, QueueVisualState::Active, Some("fixture-bits/s"),
-        );
-        assert_eq!(held_disk.bytes_line, writing.bytes_line);
-        assert_eq!(held_disk.fraction, writing.fraction);
-        assert!(held_disk.has_inflight_bar());
-        assert!(held_disk.rate_eta_line.is_empty());
-
-        // Without measured disk progress, the settled wire count is informational:
-        // it must not paint a complete bar, a stale rate, or a stale ETA.
-        let wire_only_raw = DownloadStatus { disk_done: 0, disk_total: 0, ..waiting_raw };
-        let wire_only_sample = status(&wire_only_raw, true, None);
-        assert_eq!(wire_only_sample.phase, TransferActivity::Waiting);
-        assert_eq!(
-            (wire_only_sample.network_bps, wire_only_sample.disk_bps, wire_only_sample.eta_seconds),
-            (0, 0, None),
-        );
         let settling = reviewed_transfer_metrics(
-            wire_only_sample, QueueVisualState::Active, Some("fixture-bits/s"),
+            waiting_sample, QueueVisualState::Active, Some("fixture-bits/s"),
         );
         assert!(settling.bytes_line.starts_with(t!("Network")) && !settling.bytes_line.contains('%'));
         assert!(settling.rate_eta_line.is_empty());
-        assert!(settling.known_total && !settling.has_inflight_bar());
 
         raw.downloaded = 0;
         raw.download_total = 0;

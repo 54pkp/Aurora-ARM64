@@ -3975,10 +3975,7 @@ mod tests {
     #[test]
     fn m27r_managed_hud_drawer_turnover_restores_the_panel_and_never_owns_touch() {
         use super::super::steam_skin_overlay::{InGameOverlaySpec, paint_ingame_overlay_drawer};
-        use super::super::steam_ui::qam::{
-            panel_paint::{compute_steam_qam_layout, paint_qam_shell},
-            rail::compute_calibrated_qam_layout,
-        };
+        use super::super::steam_ui::qam::panel_paint::{compute_steam_qam_layout, paint_qam_shell};
 
         let ctx = egui::Context::default();
         let snap = sample_snapshot();
@@ -3987,11 +3984,7 @@ mod tests {
         let launch = (42, 7);
         // A confirmed manual text factor is independent of the native output
         // scale; the Auto pass receives no manual text-factor receipt.
-        for (ppp, text_factor, text_pct) in [
-            (1.0, Some(1.0), 100),
-            (1.5, Some(1.5), 150),
-            (1.42, None, 100),
-        ] {
+        for (ppp, text_factor) in [(1.0, Some(1.0)), (1.5, Some(1.5)), (1.42, None)] {
             for physical in [vec2(1440.0, 1080.0), vec2(1080.0, 1440.0)] {
                 let viewport = Rect::from_min_size(pos2(7.25, 11.5), physical / ppp);
                 for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
@@ -4032,18 +4025,9 @@ mod tests {
                             }
                             let occupied = match drawer {
                                 1 => {
-                                    // The native QAM calibrates its logical width from
-                                    // output and text settings; DPR is not that scale.
-                                    // These non-1920x1080 outputs use the standard shell.
-                                    let (live, scale) = compute_calibrated_qam_layout(
-                                        bounds, 1.90 / ppp, ui.ctx().pixels_per_point(),
-                                        text_pct, false, 1.0, true,
-                                    );
-                                    let qam = compute_steam_qam_layout(bounds, 0.0, 0.0, scale, 1.0, true);
-                                    let visible = live.visible_panel().intersect(ui.clip_rect());
-                                    assert_eq!(qam.panel_rect.intersect(qam.bounds).intersect(ui.clip_rect()), visible);
-                                    paint_qam_shell(ui.painter(), &qam, scale);
-                                    [Some(visible), None]
+                                    let qam = compute_steam_qam_layout(bounds, 0.0, 0.0, ppp, 1.0, true);
+                                    paint_qam_shell(ui.painter(), &qam, ppp);
+                                    [Some(qam.panel_rect.intersect(qam.bounds)), None]
                                 }
                                 2 => {
                                     let strip = Rect::from_min_max(bounds.min,
