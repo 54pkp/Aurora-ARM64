@@ -12888,18 +12888,28 @@ impl BigPicture {
         let reading = matches!(self.stack.last(), Some(Page::Review(..) | Page::News(..)));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let reading = if let Some(Page::CommunityNews(owner, view @ screens::community_news::View::Article { .. })) = self.stack.last_mut() {
-            // A belongs to this reader, never to the tab behind it.
-            if press && dir.is_none() && ctx.current_pass_index() == 0
+            let input_live = ctx.current_pass_index() == 0
                 && self.menu.is_none() && self.quick_access.is_none() && !self.launch_dialog
-                && !app.demo && !app.exiting && app.state.playing.is_none()
-                && identity::viewer(&app.state) == Some(*owner) && handoff::focused(&ctx)
-                && view.is_current_article(app.qam_identity_epochs().0, app.state.hub.news_scope(),
-                    i18n::language().steam_name())
+                && handoff::focused(&ctx);
+            if let Some(retry) = (input_live && !ctx.will_discard()).then(||
+                view.locale_retry_target(app, *owner, self.page_focus_epoch, ctx.viewport_id())).flatten()
             {
-                view.toggle();
+                // Only the exact Retry focus may receive A. The page still
+                // proves a current visible geometry and consumes one edge.
+                press &= dir.is_none() && self.focus.current == Some(retry);
+                false
+            } else {
+                // A belongs to this reader, never to the tab behind it.
+                if press && dir.is_none() && input_live && !app.demo && !app.exiting
+                    && app.state.playing.is_none() && identity::viewer(&app.state) == Some(*owner)
+                    && view.is_current_article(app.qam_identity_epochs().0, app.state.hub.news_scope(),
+                        i18n::language().steam_name())
+                {
+                    view.toggle();
+                }
+                press = false;
+                true
             }
-            press = false;
-            true
         } else {
             reading
         };
@@ -14775,8 +14785,12 @@ impl BigPicture {
             if matches!(self.page(), Page::Broadcasts(_, Some(_))) {
                 hints[0].1 = t!("Play / pause").into();
                 hints.push((Press::X, t!("Mute / unmute").into()));
-            } else if let Some(Page::CommunityNews(_, screens::community_news::View::Article { alternate, revealed, .. })) = self.stack.last() {
-                if alternate.is_some() && !self.news_body_unavailable {
+            } else if let Some(Page::CommunityNews(owner, view @ screens::community_news::View::Article { alternate, revealed, .. })) = self.stack.last() {
+                if view.locale_retry_target(&*f.app, *owner, self.page_focus_epoch, ui.ctx().viewport_id())
+                    .is_some_and(|retry| self.focus.current == Some(retry))
+                {
+                    hints[0].1 = t!("Retry").into();
+                } else if alternate.is_some() && !self.news_body_unavailable {
                     hints[0].1 = if *revealed { t!("Hide spoilers") } else { t!("Show spoilers") }.into();
                 } else {
                     hints.remove(0);
