@@ -303,7 +303,7 @@ impl Cache {
 
     pub fn wakeup(&self, now: Instant) -> Option<Duration> {
         let refresh = self.pending.is_none().then_some(self.next).flatten()
-            .map(|time| time.saturating_duration_since(now));
+            .and_then(|time| time.checked_duration_since(now).filter(|wait| !wait.is_zero()));
         let expiry = self.last.and_then(|(_, sample)| (sample.sampled_at + VALID)
             .checked_duration_since(now).filter(|wait| !wait.is_zero()));
         [refresh, expiry].into_iter().flatten().min()
@@ -321,7 +321,12 @@ impl Cache {
         }
         self.pending = None;
         let timely = completed.checked_duration_since(at).is_some_and(|age| age < PROBE_BUDGET);
-        match if timely { sample } else { Err(AmbientIssue::Stale) } {
+        let validated = match sample {
+            Ok(s) if s.lux.is_finite() && s.lux >= 0.0 => Ok(s),
+            Ok(_) => Err(AmbientIssue::ReadFailed),
+            Err(issue) => Err(issue),
+        };
+        match if timely { validated } else { Err(AmbientIssue::Stale) } {
             Ok(sample) => {
                 let continuous = self.last.is_some_and(|(source, previous)| {
                     sample.source == source
@@ -626,5 +631,38 @@ mod tests {
         c.complete(fresh, t, t, Ok(Sample { source: B, lux: 0.0 }));
         assert!(matches!(c.view(t), AmbientLightView::Observed(v)
             if v.source_generation > replaced.source_generation && v.suggested_percent.is_none()));
+    }
+
+    #[test]
+    fn m28c_ambient_wakeup_avoids_zero_spin_and_invalid_lux_fails_closed_before_recovery() {
+        let mut c = Cache::default();
+        let t = Instant::now();
+        let first = c.request(t).unwrap();
+        c.complete(first, t, t, Ok(Sample { source: A, lux: 120.0 }));
+        // Once the next poll deadline has passed without a new request, wakeup
+        // must not return Duration::ZERO (which would spin-repaint at 0ms).
+        assert_eq!(c.wakeup(t + PERIOD), Some(VALID - PERIOD));
+        assert_eq!(c.wakeup(t + VALID), None);
+
+        // Non-finite or negative lux fails closed without manufacturing a 100%
+        // brightness suggestion, enters backoff, and recovers cleanly afterward.
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            let mut invalid = Cache::default();
+            let id = invalid.request(t).unwrap();
+            invalid.complete(id, t, t, Ok(Sample { source: A, lux: bad }));
+            assert_eq!(invalid.view(t), AmbientLightView::Unavailable(AmbientIssue::ReadFailed));
+            assert!(invalid.adaptive_sample(t).is_none());
+            assert_eq!(invalid.wakeup(t), Some(BACKOFF));
+            assert_eq!(invalid.wakeup(t + BACKOFF), None);
+
+            let recover_at = t + BACKOFF;
+            let rec1 = invalid.request(recover_at).unwrap();
+            invalid.complete(rec1, recover_at, recover_at, Ok(Sample { source: A, lux: 30.0 }));
+            assert!(matches!(invalid.adaptive_sample(recover_at), Some((A, snap, false)) if snap.suggested_percent.is_none()));
+            let rec2_at = recover_at + PERIOD;
+            let rec2 = invalid.request(rec2_at).unwrap();
+            invalid.complete(rec2, rec2_at, rec2_at, Ok(Sample { source: A, lux: 30.0 }));
+            assert!(matches!(invalid.adaptive_sample(rec2_at), Some((A, snap, true)) if snap.suggested_percent == Some(30)));
+        }
     }
 }

@@ -884,4 +884,37 @@ mod tests {
         drop(s);
         assert!(!permit.live());
     }
+
+    #[test]
+    fn m28c_adaptive_preference_stays_distinct_from_measured_backlight_across_sensor_recovery() {
+        let (shared, t0, panel) = fixture();
+        let (old_ticket, now) = stable_ticket(&shared, t0, &panel);
+        let mut s = shared.0.lock().unwrap();
+        // Auto suggestion is 12%, but measured backlight remains the actual
+        // hardware readback (50%) until a confirmed write lands.
+        assert_eq!(old_ticket.percent, 12);
+        assert_eq!(s.cached_at(now).brightness_percent, Some(50));
+        assert!(s.adaptive.view(&s, OWNER, Some(OUTPUT), now).on);
+
+        // Sensor drops out: session revokes, measured backlight does not jump.
+        let drop_at = now + Duration::from_secs(2);
+        renew(&mut s, now, drop_at);
+        let drop_id = s.ambient.request(drop_at).unwrap();
+        s.ambient.complete(drop_id, drop_at, drop_at, Err(AmbientIssue::ServiceNotReady));
+        s.revoke_adaptive();
+        assert!(!s.adaptive.view(&s, OWNER, Some(OUTPUT), drop_at).on);
+        assert_eq!(s.cached_at(drop_at).brightness_percent, Some(50));
+
+        // Sensor recovers after backoff: first sample is observed but unstable,
+        // measured backlight remains 50%, and old ticket stays dead.
+        let recover_at = drop_at + Duration::from_secs(30);
+        renew(&mut s, drop_at, recover_at);
+        sample(&mut s, recover_at, SOURCE, 500.0, &panel);
+        let view = s.adaptive.view(&s, OWNER, Some(OUTPUT), recover_at + Duration::from_millis(2));
+        assert!(!view.on && view.enabled);
+        assert_eq!(s.cached_at(recover_at).brightness_percent, Some(50));
+        assert!(ticket(&mut s, &shared, recover_at + Duration::from_millis(2), Some(OUTPUT)).is_none());
+        drop(s);
+        assert!(!old_ticket.live_with(recover_at, || Some(OUTPUT)));
+    }
 }
