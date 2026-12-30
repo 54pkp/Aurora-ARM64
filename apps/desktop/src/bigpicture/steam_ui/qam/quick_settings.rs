@@ -1065,6 +1065,12 @@ fn radio_reason_for_display(reason: Option<&str>) -> Option<&str> {
     })
 }
 
+fn wireless_guard_reason(reason: &str) -> bool {
+    reason == t!("Wi-Fi changes blocked while SSH is active")
+        || reason == t!("Airplane mode")
+        || reason == t!("Permission denied")
+}
+
 fn quick_level_reasons(
     model: &QuickSettingsSectionsModel,
     availability: QuickSettingsAvailability,
@@ -1082,6 +1088,23 @@ fn quick_level_reasons(
     ]
 }
 
+// Equal wireless guards are stated once beneath the adjacent pair; when the
+// reasons differ, each stays with its row. These are scroll-body text only.
+fn quick_radio_reason_notes(
+    airplane: Option<&str>, wifi: Option<&str>,
+) -> [Option<String>; 2] {
+    let air_label = t!("Airplane mode");
+    let wifi_label = t!("Wi-Fi");
+    let (airplane, wifi) = (radio_reason_for_display(airplane), radio_reason_for_display(wifi));
+    if let Some(reason) = airplane.filter(|reason| Some(*reason) == wifi) {
+        return [None, Some(format!("{air_label} / {wifi_label}: {reason}"))];
+    }
+    [
+        airplane.map(|reason| format!("{air_label}: {reason}")),
+        wifi.map(|reason| format!("{wifi_label}: {reason}")),
+    ]
+}
+
 fn quick_reason_notes(
     model: &QuickSettingsSectionsModel,
     availability: QuickSettingsAvailability,
@@ -1091,10 +1114,10 @@ fn quick_reason_notes(
         grouped_toggle_reasons([(t!("Brightness"), brightness)]),
         grouped_toggle_reasons([(t!("Volume"), volume), (t!("Microphone"), microphone)]),
         grouped_toggle_reasons([
-            (t!("Airplane mode"), radio_reason_for_display(toggle_reason(
-                model.airplane_mode, availability.airplane_disabled))),
-            (t!("Wi-Fi"), radio_reason_for_display(toggle_reason(
-                model.wifi_enabled, availability.wifi_disabled))),
+            (t!("Airplane mode"), toggle_reason(model.airplane_mode, availability.airplane_disabled)
+                .filter(|reason| !wireless_guard_reason(reason))),
+            (t!("Wi-Fi"), toggle_reason(model.wifi_enabled, availability.wifi_disabled)
+                .filter(|reason| !wireless_guard_reason(reason))),
             (t!("Bluetooth"), toggle_reason(model.bluetooth_enabled, availability.bluetooth_disabled)),
             (t!("Night mode"), toggle_reason(model.night_mode, availability.night_mode_disabled)),
         ]),
@@ -1115,24 +1138,52 @@ fn quick_reason_galley(p: &egui::Painter, span: egui::Rangef, s: f32, text: &str
     p.layout_job(job)
 }
 
+type QuickReasonGalley = std::sync::Arc<egui::Galley>;
+
+fn place_quick_reason(
+    notes: &mut Vec<(Rect, QuickReasonGalley)>, y: &mut f32,
+    span: egui::Rangef, s: f32, galley: QuickReasonGalley,
+) {
+    let rect = Rect::from_min_size(egui::pos2(span.min, *y),
+        egui::vec2(span.span().max(1.0), galley.size().y.max(s)));
+    notes.push((rect, galley));
+    *y = rect.bottom() + 3.0 * s;
+}
+
 struct QuickRowsLayout {
     headers: [Rect; 4],
     rows: [Option<QuickRow>; 10],
-    notes: Vec<(Rect, std::sync::Arc<egui::Galley>)>,
+    notes: Vec<(Rect, QuickReasonGalley)>,
     end: f32,
 }
 
 impl QuickRowsLayout {
+    fn measured(
+        p: &egui::Painter, pane: Rect, span: egui::Rangef, y: f32, s: f32,
+        model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability,
+        levels: [Option<&'static str>; 3],
+    ) -> Self {
+        let reason_notes = quick_reason_notes(model, availability, levels).map(|group|
+            group.iter().map(|text| quick_reason_galley(p, span, s, text)).collect());
+        let radio_notes = quick_radio_reason_notes(
+            availability.airplane_disabled.filter(|reason| wireless_guard_reason(reason)),
+            availability.wifi_disabled.filter(|reason| wireless_guard_reason(reason)),
+        ).map(|note| note.as_deref().map(|text| quick_reason_galley(p, span, s, text)));
+        Self::with_notes(pane, span, y, s, model, availability, reason_notes, radio_notes)
+    }
+
     #[cfg(test)]
     fn new(pane: Rect, span: egui::Rangef, y: f32, s: f32,
         model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability) -> Self {
-        Self::with_notes(pane, span, y, s, model, availability, std::array::from_fn(|_| Vec::new()))
+        Self::with_notes(pane, span, y, s, model, availability,
+            std::array::from_fn(|_| Vec::new()), [None, None])
     }
 
     fn with_notes(
         pane: Rect, span: egui::Rangef, mut y: f32, s: f32,
         model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability,
-        reason_notes: [Vec<std::sync::Arc<egui::Galley>>; 4],
+        reason_notes: [Vec<QuickReasonGalley>; 4],
+        mut radio_notes: [Option<QuickReasonGalley>; 2],
     ) -> Self {
         let enabled = [
             model.brightness_pct.is_some(),
@@ -1170,6 +1221,14 @@ impl QuickRowsLayout {
                 );
                 rows[index] = Some(QuickRow { id: row_id(QUICK_ROWS[index]), rect, enabled: enabled[index] });
                 y = rect.bottom();
+                if let Some(note) = match index {
+                    3 => radio_notes[0].take(),
+                    4 => radio_notes[1].take(),
+                    _ => None,
+                } {
+                    y += 3.0 * s;
+                    place_quick_reason(&mut notes, &mut y, span, s, note);
+                }
             }
             let next_stock_section = y + panel_paint::SECTION_GAP_CSS * s;
             if !group.is_empty() {
@@ -1178,10 +1237,7 @@ impl QuickRowsLayout {
                 // text, without hiding it or overlapping the next header.
                 y += 3.0 * s;
                 for galley in group {
-                    let rect = Rect::from_min_size(egui::pos2(span.min, y),
-                        egui::vec2(span.span().max(1.0), galley.size().y.max(s)));
-                    notes.push((rect, galley));
-                    y = rect.bottom() + 3.0 * s;
+                    place_quick_reason(&mut notes, &mut y, span, s, galley);
                 }
             }
             if section != 3 {
@@ -1492,9 +1548,9 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     };
     let ui_clip = ui.clip_rect();
     let level_reasons = quick_level_reasons(model, availability);
-    let reason_notes = quick_reason_notes(model, availability, level_reasons).map(|group|
-        group.iter().map(|text| quick_reason_galley(ui.painter(), span, s, text)).collect());
-    let layout = QuickRowsLayout::with_notes(content_pane, span, start_y, s, model, availability, reason_notes);
+    let layout = QuickRowsLayout::measured(
+        ui.painter(), content_pane, span, start_y, s, model, availability, level_reasons,
+    );
     let drag_scope = drag.scope.filter(|_| active && !ui.ctx().will_discard());
     let manual_scroll = current_row_reveal_pass(ui.ctx()).is_some_and(|pass| pass.manual);
     let nav = prepare_row_reveal(ui, focus, &layout, drag_scope, place, content_pane, viewport, clip, s);
@@ -2626,14 +2682,15 @@ mod tests {
                     assert!(galley.size().x <= span.span() + 1.0);
                     let default = QuickRowsLayout::new(pane, span, 0.0, s, &model, availability);
                     let layout = QuickRowsLayout::with_notes(pane, span, 0.0, s, &model, availability,
-                        [vec![], vec![], vec![galley.clone()], vec![]]);
+                        [vec![], vec![], vec![], vec![]], [None, Some(galley.clone())]);
                     assert_eq!(layout.notes.len(), 1);
                     assert!((layout.notes[0].0.height() - galley.size().y.max(s)).abs() < 0.01);
-                    for i in 3..7 {
+                    for i in 0..5 {
                         assert_eq!(layout.rows[i].unwrap().rect, default.rows[i].unwrap().rect);
                     }
-                    assert!(layout.notes[0].0.top() >= layout.rows[6].unwrap().rect.bottom());
-                    assert!(layout.notes[0].0.bottom() <= layout.headers[3].top());
+                    assert!(layout.notes[0].0.top() >= layout.rows[4].unwrap().rect.bottom());
+                    assert!(layout.notes[0].0.bottom() <= layout.rows[5].unwrap().rect.top());
+                    assert!(layout.notes[0].0.bottom() < layout.rows[6].unwrap().rect.top());
                     assert!(layout.end >= layout.notes[0].0.bottom());
 
                     let mut focus = Focus::default();
@@ -3129,8 +3186,15 @@ mod tests {
         h.availability.bluetooth_disabled = None;
         h.availability.auto_scale_disabled = None;
         let [_, _, radio_notes, scale_notes] = quick_reason_notes(&h.model, h.availability, [None; 3]);
-        assert_eq!(radio_notes, vec![format!("{} / {}: {short}", t!("Airplane mode"), t!("Wi-Fi"))]);
-        assert!(scale_notes.is_empty());
+        assert!(radio_notes.is_empty() && scale_notes.is_empty());
+        let [airplane_note, wifi_note] = quick_radio_reason_notes(Some(long), Some(long));
+        assert!(airplane_note.is_none());
+        let shared = wifi_note.unwrap();
+        assert_eq!(shared, format!("{} / {}: {short}", t!("Airplane mode"), t!("Wi-Fi")));
+        assert_eq!(quick_radio_reason_notes(Some("Busy"), Some("Read-only")), [
+            Some(format!("{}: Busy", t!("Airplane mode"))),
+            Some(format!("{}: Read-only", t!("Wi-Fi"))),
+        ]);
 
         let ctx = h.ctx.clone();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
@@ -3140,22 +3204,89 @@ mod tests {
                 let pane = Rect::from_min_size(egui::pos2(300.0, 100.0),
                     vec2((width_css + 32.0) * scale, 590.0 * scale));
                 let span = panel_paint::qam_content_span(pane, scale);
-                let galley = quick_reason_galley(ui.painter(), span, scale, &radio_notes[0]);
                 let stock = QuickRowsLayout::new(pane, span, pane.top(), scale, &h.model, h.availability);
-                let warned = QuickRowsLayout::with_notes(pane, span, pane.top(), scale,
-                    &h.model, h.availability, [vec![], vec![], vec![galley.clone()], vec![]]);
-                assert_eq!(galley.text(), radio_notes[0]);
+                let warned = QuickRowsLayout::measured(ui.painter(), pane, span, pane.top(), scale,
+                    &h.model, h.availability, [None; 3]);
+                assert_eq!(warned.notes.len(), 1);
+                assert_eq!(warned.notes[0].1.text(), shared);
                 assert!(!warned.rows[3].unwrap().enabled && !warned.rows[4].unwrap().enabled);
                 assert_eq!(warned.rows[4].unwrap().rect, stock.rows[4].unwrap().rect);
-                assert!(warned.notes[0].0.bottom() <= warned.headers[3].top());
-                if galley.size().y + 6.0 * scale <= panel_paint::SECTION_GAP_CSS * scale {
-                    assert_eq!(warned.headers[3], stock.headers[3]);
-                }
+                assert!(warned.notes[0].0.bottom() <= warned.rows[5].unwrap().rect.top());
+                assert!(warned.headers[3].top() > stock.headers[3].top());
             }).textures_delta.clear();
         }
         h.focus.current = Some(row_id("system-wifi"));
         assert_eq!(h.frame(0.0, None, true, false).2, None);
         assert!(!h.focus.exists(row_id("system-wifi")));
+    }
+
+    #[test]
+    fn w52_qam_guard_reflow_keeps_readonly_notes_out_of_navigation_at_150_percent() {
+        let mut h = RevealHarness::new(true, 210.0, 220.0);
+        h.scale = 1.5;
+        h.viewport.max.y = h.viewport.top() + 210.0 * h.scale;
+        let guard = t!("Wi-Fi changes blocked while SSH is active");
+        let ctx = h.ctx.clone();
+        ui::install_fonts(&ctx);
+        h.availability.airplane_disabled = Some(guard);
+        h.availability.wifi_disabled = Some(t!("Airplane mode"));
+        h.availability.bluetooth_disabled = None;
+        h.availability.auto_scale_disabled = None;
+        let pane = h.viewport;
+        let s = h.scale;
+        let measure = |availability| {
+            let mut measured = None;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let span = panel_paint::qam_content_span(pane, s);
+                measured = Some(QuickRowsLayout::measured(
+                    ui.painter(), pane, span, pane.top(), s, &h.model, availability,
+                    quick_level_reasons(&h.model, availability),
+                ));
+            }).textures_delta.clear();
+            measured.unwrap()
+        };
+        let guarded = measure(h.availability);
+        assert_eq!(guarded.notes.len(), 2);
+        for (index, (rect, galley)) in guarded.notes.iter().enumerate() {
+            assert!(rect.top() >= guarded.rows[index + 3].unwrap().rect.bottom());
+            assert!(rect.bottom() <= guarded.rows[index + 4].unwrap().rect.top());
+            assert!(!galley.elided && galley.size().x <= rect.width() + 1.0);
+        }
+        let night = row_id("night-mode");
+        let auto = row_id("auto-scale-ui");
+        let wifi = row_id("system-wifi");
+        assert_eq!(guarded.neighbor(row_id("system-bluetooth"), Dir::Up, pane).unwrap().id,
+            row_id("microphone"));
+        let y_for = |row: Rect| (row.top() - pane.top()) / s - 15.0;
+        let radio_scroll = y_for(guarded.rows[4].unwrap().rect);
+        h.focus.current = Some(wifi);
+        assert_eq!(h.frame(radio_scroll, None, true, false).2, None);
+        assert!(!h.focus.exists(wifi));
+
+        let night_scroll = y_for(guarded.rows[6].unwrap().rect);
+        // Align near the end of the night row, so Auto must be revealed.
+        let night_scroll = night_scroll - 143.0;
+        h.focus.current = Some(night);
+        assert_eq!(h.frame(night_scroll, None, false, false).2, None);
+        assert!(h.focus.exists(night));
+        assert!(!h.focus.exists(auto));
+        let (offer, settled, intent) = h.frame(night_scroll, Some(Dir::Down), true, false);
+        let (id, target) = offer.expect("last row is a real scroll target past the notes");
+        assert_eq!((id, settled, intent), (auto, false, None));
+        let bottom_scroll = (target.bottom() - pane.height()) / s + 2.0;
+        assert_eq!(h.frame(bottom_scroll, None, true, false), (None, true, None));
+        assert_eq!(h.focus.current, Some(auto));
+        assert_eq!(h.frame(bottom_scroll, None, true, false).2,
+            Some(QuickSettingsSectionIntent::ToggleAutoScaleUi));
+
+        // Existing focused-row registration comes back only after a live readback.
+        h.availability.wifi_disabled = None;
+        h.model.wifi_enabled = Some(true);
+        h.focus.current = Some(wifi);
+        assert_eq!(h.frame(radio_scroll, None, false, false).2, None);
+        assert!(h.focus.exists(wifi));
+        assert_eq!(h.frame(radio_scroll, None, true, false).2,
+            Some(QuickSettingsSectionIntent::ToggleWifi(false)));
     }
 
     #[test]
@@ -3334,6 +3465,7 @@ mod tests {
                     pane, span, pane.top(), s, &model, avail,
                     quick_reason_notes(&model, avail, reasons).map(|notes| notes.iter()
                         .map(|note| quick_reason_galley(ui.painter(), span, s, note)).collect()),
+                    [None, None],
                 );
                 let (light_rect, light) = &layout.notes[0];
                 let (audio_rect, audio_reason) = &layout.notes[1];
