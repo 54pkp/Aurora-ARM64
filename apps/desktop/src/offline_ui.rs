@@ -2439,7 +2439,11 @@ mod offline_hygiene_tests {
         state.apply(&login_alice);
         state.apply(&Event::LaunchEpoch { owner: 7, epoch: 2 });
         state.apply(&Event::Link(Link::Online));
-        state.launching = Some(440);
+        let online_turn = client::LaunchScope {
+            owner: 7, login_epoch: 2, app_id: 440, turn: 1, phase: client::LaunchPhase::Prepare,
+        };
+        state.apply(&Event::LaunchScoped { scope: online_turn, outcome: client::LaunchOutcome::Begun });
+        state.apply(&Event::GameLaunching { app_id: 440 });
 
         let delayed_conn_err = Event::ConnectionError {
             account: "alice".into(), message: "old offline error".into(), offline_ready: true,
@@ -2451,11 +2455,25 @@ mod offline_hygiene_tests {
         assert_eq!(sign_in_notice_after(&state, &form, &delayed_offline_fail), None);
         assert!(!should_toast_cloud_skipped(&state, 440));
 
-        // When genuinely offline, CloudSkipped matches only the launching app.
+        // Disconnect retires the online launch. A late skip for that same
+        // AppID must not revive it or announce a launch the user didn't start.
         state.apply(&Event::Link(Link::Offline));
+        assert!(!should_toast_cloud_skipped(&state, 440));
+
+        // The offline actor publishes LoggedIn then a new LaunchEpoch. Real
+        // Play sends Begun and GameLaunching before the optional CloudSkipped.
+        state.apply(&login_alice);
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 3 });
+        state.apply(&Event::LaunchScoped { scope: online_turn, outcome: client::LaunchOutcome::Begun });
+        assert!(!should_toast_cloud_skipped(&state, 440));
+        let offline_turn = client::LaunchScope { login_epoch: 3, turn: 2, ..online_turn };
+        state.apply(&Event::LaunchScoped { scope: offline_turn, outcome: client::LaunchOutcome::Begun });
+        state.apply(&Event::GameLaunching { app_id: 440 });
         assert!(should_toast_cloud_skipped(&state, 440));
         assert!(!should_toast_cloud_skipped(&state, 570));
         assert!(!should_toast_cloud_skipped(&state, 0));
+        state.apply(&Event::LaunchScoped { scope: offline_turn, outcome: client::LaunchOutcome::Cancelled });
+        assert!(!should_toast_cloud_skipped(&state, 440));
 
         // Cancelling a sign-in also ignores delayed ConnectionError.
         let logged_out = client::State::default();
@@ -2474,8 +2492,10 @@ mod offline_hygiene_tests {
         assert_eq!(link_ui_scope_for(&state, &form, 1, false, true), None);
 
         state.apply(&Event::LoggedIn { steam_id: 8, account: "bob".into() });
-        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 3 });
+        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 4 });
         state.apply(&Event::Link(Link::Offline));
+        state.apply(&Event::LaunchScoped { scope: offline_turn, outcome: client::LaunchOutcome::Begun });
+        assert!(!should_toast_cloud_skipped(&state, 440));
         let bob_scope = link_ui_scope_for(&state, &form, 2, false, false).expect("bob offline scope");
         assert_ne!(bob_scope, alice_scope);
 
