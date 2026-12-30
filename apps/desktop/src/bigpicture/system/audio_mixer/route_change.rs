@@ -15,6 +15,7 @@ pub(in crate::bigpicture) fn lost_proven_track(prior: &[AppAudioStream], current
         let Some(row) = rows.next() else { return true; };
         rows.next().is_some()
             || current.iter().filter(|s| s.pulse_receipt.is_some_and(|r| r.serial == receipt.serial)).count() != 1
+            || row.app_identity != old.app_identity
             || row.app_id != old.app_id || row.app_name != old.app_name || row.binary_name != old.binary_name
             || !row.pulse_receipt.is_some_and(|now| {
                 // Loss of a previously readable control is a gap, even if
@@ -34,6 +35,7 @@ mod tests {
 
     fn track(id: &str, serial: u64, sink: u32, sink_serial: u64) -> AppAudioStream {
         AppAudioStream {
+            app_identity: Default::default(),
             stream_id: id.into(), app_name: "Fixture".into(), binary_name: "fixture".into(),
             app_id: Some(42), secure_pid: Some(19), volume_pct: 38, muted: false,
             pulse_receipt: Some(PulseStreamReceipt {

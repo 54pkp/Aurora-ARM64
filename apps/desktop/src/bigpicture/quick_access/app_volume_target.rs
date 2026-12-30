@@ -11,7 +11,7 @@ use egui::Id;
 use model::AppId;
 
 use super::super::system::audio_mixer::{
-    AppAudioStream, PulseStreamReceipt, PulseStreamSample, PulseTrackOwner, PulseTrackFocus,
+    AppAudioStream, PulseAppIdentity, PulseStreamReceipt, PulseStreamSample, PulseTrackOwner, PulseTrackFocus,
     parse_pulse_stream_sample, set_stream_mute,
 };
 #[cfg(test)]
@@ -136,6 +136,7 @@ struct Binding {
     app_id: Option<AppId>,
     app_name: String,
     binary_name: String,
+    app_identity: PulseAppIdentity,
     launch_observation: Option<LaunchObservation>,
     // Only the independent multi-process entry can attach a complete typed
     // inventory and its separately observed managed-launch proof.
@@ -152,6 +153,7 @@ impl PartialEq for Binding {
             && self.app_id == rhs.app_id
             && self.app_name == rhs.app_name
             && self.binary_name == rhs.binary_name
+            && self.app_identity == rhs.app_identity
             && self.multi_cohort==rhs.multi_cohort
     }
 }
@@ -253,10 +255,12 @@ const MAX_MULTI_PROCESSES:usize=16; // the existing Pulse process-proof budget
 struct CohortMember {
     numeric_id:u32,
     receipt:PulseStreamReceipt,
+    app_identity: PulseAppIdentity,
 }
 impl PartialEq for CohortMember {
     fn eq(&self,other:&Self)->bool {
         self.numeric_id==other.numeric_id && self.receipt.same_track(other.receipt)
+            && self.app_identity == other.app_identity
     }
 }
 
@@ -306,7 +310,7 @@ fn steam_multi_candidates(game:AppId, latest:Publication<'_>)->Option<(Vec<&AppA
             return None;
         }
         if processes.len()>MAX_MULTI_PROCESSES{return None;}
-        members.push(CohortMember{numeric_id:id,receipt});
+        members.push(CohortMember{numeric_id:id,receipt,app_identity:stream.app_identity.clone()});
     }
     if processes.len()<2{return None;} // existing one-process cohort owns this
     members.sort_by_key(|member|member.numeric_id);
@@ -360,6 +364,11 @@ impl Binding {
     }
 
     fn row_key(&self) -> String {
+        let key = self.native_row_key();
+        if self.app_identity.is_empty() { key } else { format!("{key}:app:{:?}", self.app_identity) }
+    }
+
+    fn native_row_key(&self) -> String {
         // Preserve navigation only for a current positively observed same
         // track that moves to another sink. Binding::eq and every write/readback
         // still use the exact old route, including sink serial and generation.
@@ -413,6 +422,7 @@ impl Binding {
             || stream.app_id != self.app_id
             || stream.app_name != self.app_name
             || stream.binary_name != self.binary_name
+            || stream.app_identity != self.app_identity
             || !has_label(stream)
             || transient_source(stream)
             || self.kind.steam_game().is_some_and(|game| {
@@ -516,6 +526,7 @@ fn select_bound_cohort(
         app_id: stream.app_id,
         app_name: stream.app_name.clone(),
         binary_name: stream.binary_name.clone(),
+        app_identity: stream.app_identity.clone(),
         launch_observation: None,
         multi_cohort,
         multi_observation:None,
@@ -905,6 +916,7 @@ fn retain_unchanged_track_owners(earlier: &[AppAudioStream], latest: &mut [AppAu
                 || prior.app_id != row.app_id
                 || prior.app_name != row.app_name
                 || prior.binary_name != row.binary_name
+                || prior.app_identity != row.app_identity
                 || !identity.same_track(observed)
             {
                 return None;
@@ -1422,6 +1434,7 @@ const MISSING_TRACK_FOCUS_MAX:Duration=Duration::from_secs(8);
 struct MissingTrackFocus {
     id:Id,
     track:PulseTrackFocus,
+    app_identity: PulseAppIdentity,
     receipt:PulseStreamReceipt,
     numeric_id:u32,
     owner:AudioScope,
@@ -1441,7 +1454,7 @@ impl MissingTrackFocus {
         // fields can disprove its logical anchor before full proof returns.
         // Missing evidence itself is still a temporary unavailable sample.
         let old = self.receipt;
-        if differs(old.game, stream.app_id)
+        if self.app_identity != stream.app_identity || differs(old.game, stream.app_id)
             || differs(old.process_pid, stream.secure_pid.filter(|pid| *pid > 1))
         {
             return true;
@@ -1474,7 +1487,7 @@ impl TrackFocusHold {
         if id!=row && (!matches!(&binding.kind,BindingKind::Mixer)
             || id!=qa_id(&format!("{}:mute",binding.row_key()))){return;}
         let Some(deadline)=now.checked_add(MISSING_TRACK_FOCUS_MAX)else{return;};
-        self.0=Some(MissingTrackFocus{id,track,receipt:binding.receipt,numeric_id:binding.numeric_id,owner,kind:binding.kind.clone(),deadline});
+        self.0=Some(MissingTrackFocus{id,track,app_identity:binding.app_identity.clone(),receipt:binding.receipt,numeric_id:binding.numeric_id,owner,kind:binding.kind.clone(),deadline});
     }
     fn remember_gate(&mut self,gate:&Gate,current:Option<Id>,now:Instant){
         let Some(b)=gate.displayed.as_ref()else{return;};
@@ -2629,6 +2642,7 @@ mod tests {
     pub(super) fn stream(id: &str, name: &str, app_id: Option<AppId>, volume: u8) -> AppAudioStream {
         AppAudioStream {
             stream_id: id.to_owned(),
+            app_identity: Default::default(),
             app_name: name.to_owned(),
             binary_name: format!("{name}-bin"),
             app_id,
@@ -3621,6 +3635,81 @@ mod tests {
         Intent { binding: select_stream(None, latest, &streams[0]).unwrap(),
             visit: Arc::new(AtomicBool::new(true)), gain_basis: None, owner_lease: None,
             visible_lease: None, change }
+    }
+
+    #[test]
+    fn m28w_container_handoff_cannot_inherit_an_observed_mixer_intent_or_focus() {
+        let row = w15_stream(41, 74, 19, Some(40), "no");
+        let sibling = w15_stream(42, 75, 20, Some(25), "no");
+        let with = |tags: &str| format!("{row}{tags}{sibling}");
+        let a = "\t\tapplication.id = \"player.A\"\n\t\tpipewire.access.portal.app_id = \"portal.A\"\n";
+        let prior = with(a);
+        let old = w15_intent(&prior, TrackChange::Mute { was: false, set: true });
+        let previous = w33_observed(&prior);
+        assert!(serde_json::to_value(&previous[0]).unwrap().get("app_identity").is_none());
+        fn live(streams: &[AppAudioStream]) -> Publication<'_> {
+            Publication { owner: Some(w15_owner()), backend: StreamBackend::ObservedPulseSinkInput, streams }
+        }
+        assert!(old.authorize(live(&previous)).is_some());
+        let since = Instant::now();
+        for tags in [
+            a.replace("player.A", "player.B"), a.replace("portal.A", "portal.B"),
+            "\t\tapplication.id = \"player.A\"\n".into(), String::new(),
+            format!("{a}\t\tapplication.id = \"player.B\"\n"),
+            format!("{a}\t\tpipewire.access.portal.app_id = \"portal.B\"\n"),
+        ] {
+            let raw = with(&tags);
+            let current = w33_observed(&raw);
+            assert_eq!(current[0].app_name, current[1].app_name);
+            assert_eq!(current[1].observed_pulse_volume(), Some(25));
+            assert!(old.authorize(live(&current)).is_none());
+            assert!(super::super::super::system::audio_mixer::route_change::lost_proven_track(
+                &previous, &current));
+            let mut hold = TrackFocusHold::default();
+            let id = Some(old.binding.row_id());
+            hold.remember(&old.binding, id, since);
+            assert!(hold.valid_missing(id, Some(live(&current)), since).is_none());
+            if tags.starts_with(a) {
+                assert!(current[0].observed_pulse_volume().is_none());
+                assert!(current[0].observed_pulse_mute().is_none());
+            } else {
+                // A fresh independently witnessed row can be selected, but not
+                // with the old focused ID. No name/default fallback for ID 41.
+                let fresh = select_stream(None, live(&current), &current[0]).unwrap();
+                assert_ne!(fresh.row_id(), old.binding.row_id());
+            }
+            assert!(select_stream(None, live(&current), &current[1]).is_some());
+            assert!(!execute_pulse(&old, 100, || true, |tool,args| match (tool,args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sink-inputs"]) => Some(raw.clone()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+                _ => panic!("stale mixer action attempted {tool} {args:?}"),
+            }));
+        }
+        // A repeated identical property is not an owner switch.
+        let same = w33_observed(&with(&format!("{a}{a}")));
+        assert!(old.authorize(live(&same)).is_some());
+        assert!(!super::super::super::system::audio_mixer::route_change::lost_proven_track(
+            &previous, &same));
+    }
+
+    #[test]
+    fn m28w_container_change_between_pulse_inventories_does_not_lend_process_proof() {
+        let base = w15_stream(41, 74, 19, Some(40), "no");
+        let mut lists = 0;
+        let streams = observe_pulse_tracks(&mut |tool,args| match (tool,args) {
+            ("pactl", ["info"]) => Some(W15_INFO.into()),
+            ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+            ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+            ("pactl", ["list", "sink-inputs"]) => {
+                lists += 1;
+                Some(format!("{base}\t\tpipewire.access.portal.app_id = \"org.fixture.App{lists}\"\n"))
+            }
+            _ => panic!("unexpected synthetic command {tool} {args:?}"),
+        }, None).unwrap();
+        assert_eq!(lists, 2);
+        assert!(streams[0].pulse_receipt.unwrap().track_owner.is_none());
     }
 
     #[test]

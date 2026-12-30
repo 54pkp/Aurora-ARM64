@@ -515,18 +515,19 @@ type ObservedMixerLevels = (Option<u8>, Option<bool>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum QamMixerEndpoint {
-    Track { id: String, original: PulseStreamReceipt },
+    Track { id: String, original: PulseStreamReceipt, app_identity: audio_mixer::PulseAppIdentity },
     Microphone { target: Target, source_id: String },
 }
 
 impl QamMixerEndpoint {
     fn observe(&self, snap: &MixerSnapshot) -> Option<ObservedMixerLevels> {
         match self {
-            Self::Track { id, original } if snap.stream_backend == Some(StreamBackend::ObservedPulseSinkInput) => {
+            Self::Track { id, original, app_identity } if snap.stream_backend == Some(StreamBackend::ObservedPulseSinkInput) => {
                 let mut matches = snap.streams.iter().filter(|stream| stream.stream_id == *id);
                 let stream = matches.next()?;
                 if matches.next().is_some()
                     || original.track_owner.is_none()
+                    || &stream.app_identity != app_identity
                     || !stream.pulse_receipt.is_some_and(|now| original.same_track(now))
                     || snap.streams.iter().filter(|s| s.pulse_receipt.is_some_and(
                         |r| r.serial == original.serial
@@ -1556,7 +1557,7 @@ impl Job {
 
     fn mixer_priority(&self) -> Option<PulsePriority> {
         if let Some(ticket) = &self.qam_mixer_ticket {
-            let QamMixerEndpoint::Track { id, original } = &ticket.receipt.endpoint else { return None };
+            let QamMixerEndpoint::Track { id, original, .. } = &ticket.receipt.endpoint else { return None };
             return (ticket.lease.load(Ordering::Acquire) && self.track_route_live(ticket)).then_some(PulsePriority::Confirm {
                 index: id.parse().ok()?, original: *original,
             });
@@ -5782,10 +5783,11 @@ impl SystemMonitor {
             let Some((id, change)) = intent.authorize(Publication {
                 backend, owner: Some(*owner), streams: &mixer.streams,
             }) else { return };
-            let Some(original) = mixer.streams.iter().find(|stream| stream.stream_id == id)
-                .and_then(|stream| stream.pulse_receipt)
-                else { return };
-            let endpoint = QamMixerEndpoint::Track { id: id.to_owned(), original };
+            let Some(stream) = mixer.streams.iter().find(|stream| stream.stream_id == id) else { return };
+            let Some(original) = stream.pulse_receipt else { return };
+            let endpoint = QamMixerEndpoint::Track {
+                id: id.to_owned(), original, app_identity: stream.app_identity.clone(),
+            };
             let Some(before) = endpoint.observe(mixer) else { return };
             intent.bind_owner_lease(Arc::clone(lease));
             let max_safe_volume_pct = s.live_audio_prefs().max_safe_volume_pct;
@@ -7311,7 +7313,7 @@ mod w52_mixer_sampling_tests {
                 let now = Instant::now();
                 assert!(state.admit_qam_mixer(
                     MixerRequest::QamStreamVolume { intent, max_safe_volume_pct: 100 },
-                    QamMixerEndpoint::Track { id: "41".into(), original },
+                    QamMixerEndpoint::Track { id: "41".into(), original, app_identity: Default::default() },
                     change, (Some(25), Some(false)), now, now,
                 ).accepted_request_id().is_some());
                 let job = state.next_fast();
@@ -7376,6 +7378,7 @@ mod w52_m24f_track_route_tests {
 
     fn mixer() -> MixerSnapshot {
         let stream = |id: &str, serial, pid, app, gain, muted| AppAudioStream {
+            app_identity: Default::default(),
             stream_id: id.into(), app_name: "Same-name synthetic".into(),
             binary_name: "fixture-player".into(), app_id: Some(app), secure_pid: Some(pid),
             volume_pct: gain, muted, pulse_receipt: Some(PulseStreamReceipt {
@@ -7425,7 +7428,7 @@ mod w52_m24f_track_route_tests {
             let intent = Intent::mixer_probe_fixture(Publication {
                 owner: Some(scope), backend: snapshot.stream_backend.unwrap(), streams: &snapshot.streams,
             }, change);
-            let endpoint = QamMixerEndpoint::Track { id: "41".into(), original };
+            let endpoint = QamMixerEndpoint::Track { id: "41".into(), original, app_identity: Default::default() };
             assert!(state.admit_qam_mixer(
                 MixerRequest::QamStreamVolume { intent, max_safe_volume_pct: 100 },
                 endpoint.clone(), change, (Some(25), Some(false)), now, now,
@@ -7565,7 +7568,7 @@ mod w52_m24f_track_route_tests {
         }, change);
         assert!(state.admit_qam_mixer(
             MixerRequest::QamStreamVolume { intent, max_safe_volume_pct: 100 },
-            QamMixerEndpoint::Track { id: "41".into(), original },
+            QamMixerEndpoint::Track { id: "41".into(), original, app_identity: Default::default() },
             change, (Some(25), Some(false)), now, now,
         ).accepted_request_id().is_some());
         let job = state.next_fast();

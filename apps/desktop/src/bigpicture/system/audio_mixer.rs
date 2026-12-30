@@ -264,6 +264,20 @@ impl PulseStreamReceipt {
     }
 }
 
+/// Optional host/container app claims. They can revoke continuity but never
+/// establish a live process, an account, or permission to write a stream.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PulseAppIdentity {
+    portal: Option<String>,
+    application: Option<String>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl PulseAppIdentity {
+    pub(crate) fn is_empty(&self) -> bool { self.portal.is_none() && self.application.is_none() }
+}
+
 /// Per-application playback stream (`pactl list sink-inputs`).
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +286,9 @@ pub struct AppAudioStream {
     pub app_name: String,
     pub binary_name: String,
     pub app_id: Option<u32>,
+    // This is evidence from the live sample, not a cache/import/export field.
+    #[serde(skip)]
+    pub(crate) app_identity: PulseAppIdentity,
     /// Independent of receipt validity: a malformed/duplicate serial is still a
     /// competing track. None is absent, Some(0) is an explicit invalid/conflicting
     /// security PID, and Some(nonzero) is the observed security property.
@@ -809,6 +826,7 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
         let mut sink = None;
         let mut serial = None;
         let mut explicit_game = None;
+        let (mut portal, mut application) = (None, None);
         let mut in_properties = false;
         let (mut node_name, mut node_group) = (None, None);
 
@@ -860,9 +878,14 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
                                 app_id = game;
                             }
                         }
-                        "pipewire.access.portal.app_id"
-                        | "application.id"
-                        | "application.process.arg0" => {
+                        "pipewire.access.portal.app_id" | "application.id" => {
+                            // Keep the exact, independent namespaces, even when neither
+                            // is a Steam number. A blank value denotes no advertised ID.
+                            let field = if k == "application.id" { &mut application } else { &mut portal };
+                            observe(field, (!v.chars().any(char::is_control)).then_some(v));
+                            if app_id.is_none() { app_id = extract_steam_app_id_hint(v); }
+                        }
+                        "application.process.arg0" => {
                             if app_id.is_none() {
                                 app_id = extract_steam_app_id_hint(v);
                             }
@@ -907,6 +930,7 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
             // A conflicting or malformed game claim is not an untagged track.
             // Keep its label and competition evidence, but no gain/mute proof.
             && explicit_game != Some(None)
+            && portal != Some(None) && application != Some(None)
             && secure_pid != Some(None)
             && (secure_pid.is_some() || client_pid != Some(None));
         let observed_mute = level_identity_ok.then_some(muted.flatten()).flatten();
@@ -943,6 +967,10 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
             stream_id: stream_id.to_string(),
             app_name: resolved_name.to_string(),
             binary_name,
+            app_identity: PulseAppIdentity {
+                portal: portal.flatten().filter(|v| !v.is_empty()).map(str::to_owned),
+                application: application.flatten().filter(|v| !v.is_empty()).map(str::to_owned),
+            },
             app_id,
             secure_pid: trusted_pid,
             pulse_receipt: sink.flatten().zip(serial.flatten())
