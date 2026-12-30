@@ -149,6 +149,20 @@ fn expected_value(value: &str) -> Option<Option<&str>> {
     normalized(value).map(|value| (!value.is_empty()).then_some(value))
 }
 
+// Mutate the actual Prefs snapshot and re-read it; an absent alias is
+// the default-title state, not an empty saved override.
+fn write_name_snapshot(
+    prefs: &mut crate::app::Prefs, scope: Binding, base: &Baseline, value: &str,
+) -> Option<bool> {
+    let expected=expected_value(value)?;
+    if Baseline::read(prefs,scope)!=*base {return None;}
+    if base.name.as_deref()==expected {return Some(false);}
+    if !prefs.set_bp_library_sort_as(scope.0,scope.2,value) {return None;}
+    let saved=Baseline::read(prefs,scope);
+    (saved.name.as_deref()==expected && saved.revision==base.revision.wrapping_add(1))
+        .then_some(true)
+}
+
 fn commit_name(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -159,29 +173,19 @@ fn commit_name(
     base: &Baseline,
     value: &str,
 ) -> bool {
-    let Some(expected) = expected_value(value) else {
-        return false;
-    };
     if ui.ctx().current_pass_index() != 0
         || ui.ctx().will_discard()
         || visible_binding(bp, ui, f, scope.2, owner, inline_confirm) != Some(scope)
-        || Baseline::read(&f.app.prefs, scope) != *base
     {
         return false;
     }
-    if base.name.as_deref() == expected {
-        return true;
-    }
-    let changed = f.app.prefs.set_bp_library_sort_as(scope.0, scope.2, value);
-    let saved = f.app.prefs.bp_library_sort_as(scope.0, scope.2);
-    if changed && saved == expected {
+    let Some(changed)=write_name_snapshot(&mut f.app.prefs,scope,base,value) else{return false;};
+    if changed {
         // Only invalidate after a real preference mutation/readback, never
         // rename the app or update a search/display label.
         bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
-        true
-    } else {
-        false
     }
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,6 +378,16 @@ impl Editor {
 
     // Preserve the draft across a resize or reconnect, but never forward
     // an old confirm or a held touch into the newly positioned keyboard.
+    fn overlay_id(&self)->Id {
+        // Reopening the same game and field is still a new editor: egui must
+        // not reuse an OSK cap's retained touch/confirm from its predecessor.
+        field_id(self.scope).with(("sort-name-osk",self.opened))
+    }
+
+    fn caret_id(&self)->Id {
+        field_id(self.scope).with(("sort-name-caret",self.opened))
+    }
+
     fn keyboard_ready(&mut self, geometry: Id, frame: u64, pointer: bool) -> bool {
         let shown = PropertiesInputShown::observe(self.keyboard_shown, geometry, frame, pointer);
         self.keyboard_shown = Some(shown);
@@ -705,6 +719,8 @@ pub(super) fn draw(
                 bp.focus.take_press();
             }
         }
+        bp.focus.retire_drawer_pointer_for_repaint();
+        let _=take_enter(&ctx);
         ctx.request_repaint();
     }
     let field = scope.map(field_id);
@@ -843,7 +859,7 @@ pub(super) fn draw(
             if !apply {
                 let mut overlay = ui.new_child(
                     egui::UiBuilder::new()
-                        .id_salt(field_id(ed.scope).with("sort-name-osk"))
+                        .id_salt(ed.overlay_id())
                         .max_rect(bounds),
                 );
                 overlay.set_clip_rect(bounds);
@@ -935,7 +951,7 @@ pub(super) fn draw(
                 ed.keyboard.field_rect = Some(l.field);
                 let mut overlay = ui.new_child(
                     egui::UiBuilder::new()
-                        .id_salt(field_id(ed.scope).with("sort-name-osk"))
+                        .id_salt(ed.overlay_id())
                         .max_rect(bounds),
                 );
                 overlay.set_clip_rect(bounds);
@@ -952,7 +968,7 @@ pub(super) fn draw(
                 ed.keyboard.discard_presses();
             }
         }
-        let tap = field_id(ed.scope).with("sort-name-caret");
+        let tap = ed.caret_id();
         let keyboard = osk::painted_keyboard_rect(&ctx);
         let field_visible = editor_caret_area(inner, painter.clip_rect(), keyboard);
         let caret_scope = (armed && caret_idle && !close && !apply && field_visible)
@@ -1041,22 +1057,11 @@ pub(super) fn draw(
     if close {
         if let Some(ed) = slot.take() {
             finish_private_beta_editor_back(bp, &ctx, field_id(ed.scope));
+            bp.focus.retire_drawer_pointer_for_repaint();
             bp.preferred = Some(field_id(ed.scope));
         }
     }
-    if slot.is_none() {
-        let actual = scope.map(|scope| Baseline::read(&f.app.prefs, scope));
-        let value = if let Some(base) = actual.as_ref() {
-            base.name.as_deref().unwrap_or("")
-        } else {
-            t!("Unavailable")
-        };
-        paint::line(
-            &painter, inner.left_center(), Align2::LEFT_CENTER, value, w::font(16.0 * s),
-            SpPalette::FIELD_LABEL, inner.width().max(1.0),
-        );
-    }
-    let blocks_art = opened || was_editing || slot.is_some() || private_beta_input_fenced(&ctx);
+    let mut blocks_art = opened || was_editing || slot.is_some() || private_beta_input_fenced(&ctx);
     if let (Some(scope), Some(base)) = (scope, base.as_ref().filter(|base| base.name.is_some())) {
         let reset = field_id(scope).with("reset");
         let rect = Rect::from_min_size(
@@ -1118,13 +1123,28 @@ pub(super) fn draw(
             if !commit_name(bp, ui, f, scope, owner, inline_confirm, base, "") {
                 failure(f);
             }
-            bp.focus.take_press();
-            bp.focus.current = Some(field_id(scope));
-            bp.focus.set_first_page_entry(false);
-            bp.preferred = Some(field_id(scope));
-            ctx.request_repaint();
+            // Consume this whole reset gesture. The same press must not open
+            // a new editor for a different baseline or be replayed as Apply.
+            finish_private_beta_editor_back(bp,&ctx,field_id(scope));
+            blocks_art=true;
+            bp.focus.retire_drawer_pointer_for_repaint();
+            let _=take_enter(&ctx);
         }
         y = rect.bottom() + card_gap;
+    }
+    // Reset is handled above, so even its accepting frame shows the
+    // confirmed stored state, not a stale old sort name under the new focus.
+    if slot.is_none() {
+        let actual = scope.map(|scope| Baseline::read(&f.app.prefs, scope));
+        let value = if let Some(base) = actual.as_ref() {
+            base.name.as_deref().unwrap_or("")
+        } else {
+            t!("Unavailable")
+        };
+        paint::line(
+            &painter, inner.left_center(), Align2::LEFT_CENTER, value, w::font(16.0 * s),
+            SpPalette::FIELD_LABEL, inner.width().max(1.0),
+        );
     }
     Painted {
         y,
@@ -1511,6 +1531,108 @@ mod tests {
             assert_eq!(ed.draft, full + "e\u{301}");
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_sort_name_reset_readback_reorders_real_title_keys_and_reopens_empty() {
+        use crate::bigpicture::screens::library_search::{LibrarySortKey,LibrarySortMode};
+        use std::cmp::Ordering;
+        let mut prefs=crate::app::Prefs::default();
+        let scope=(7,3,42,1,0);
+        let other_owner=(8,3,42,1,0);
+        let empty=Baseline::read(&prefs,scope);
+        assert!(empty.name.is_none());
+        let mixed=format!("Z{}", "\u{4e2d}A".repeat(63));
+        assert_eq!(mixed.chars().count(),127);
+        let original=LibrarySortKey{app_id:42,title:"Alpha \u{6d4b}\u{8bd5}",..Default::default()};
+        let peer=LibrarySortKey{app_id:43,title:"Beta \u{6d4b}\u{8bd5}",..Default::default()};
+        let title_order=|prefs:&crate::app::Prefs| LibrarySortMode::Title.cmp_entries_with_sort_names(
+            &original,&peer,prefs.bp_library_sort_names(scope.0));
+        assert_eq!(title_order(&prefs),Ordering::Less);
+        assert_eq!(write_name_snapshot(&mut prefs,scope,&empty,&mixed),Some(true));
+        let named=Baseline::read(&prefs,scope);
+        assert_eq!(named.name.as_deref(),Some(mixed.as_str()));
+        assert_eq!(title_order(&prefs),Ordering::Greater);
+        let other_base=Baseline::read(&prefs,other_owner);
+        assert_eq!(write_name_snapshot(&mut prefs,other_owner,&other_base,"Separate"),Some(true));
+        // Old empty baseline cannot overwrite a new committed name.
+        assert_eq!(write_name_snapshot(&mut prefs,scope,&empty,""),None);
+        let first=Editor::new(scope,named.clone(),10,egui::ViewportId::ROOT);
+        let mut cancelled=first;
+        let old_id=cancelled.overlay_id();
+        let old_caret=cancelled.caret_id();
+        cancelled.draft.clear();
+        let action=osk::apply_overlay_action(&mut cancelled.keyboard,&mut cancelled.draft,
+            osk::OverlayAction::Hide,Some(MAX_CHARS),false);
+        assert!(action.hide&&!action.submitted);
+        drop(cancelled);
+        assert_eq!(Baseline::read(&prefs,scope),named,"touch cancel never submits the cleared draft");
+        assert_eq!(title_order(&prefs),Ordering::Greater);
+        assert_eq!(write_name_snapshot(&mut prefs,scope,&named,"  "),Some(true));
+        let reset=Baseline::read(&prefs,scope);
+        assert!(reset.name.is_none());
+        assert_eq!(reset.revision,named.revision.wrapping_add(1));
+        assert_eq!(title_order(&prefs),Ordering::Less);
+        assert_eq!(prefs.bp_library_sort_as(other_owner.0,other_owner.2),Some("Separate"));
+        assert_eq!(write_name_snapshot(&mut prefs,scope,&named,"Stale confirm"),None);
+        let reopened=Editor::new(scope,reset.clone(),20,egui::ViewportId::ROOT);
+        assert!(reopened.draft.is_empty());
+        assert_ne!(reopened.overlay_id(),old_id);
+        assert_ne!(reopened.caret_id(),old_caret);
+        assert_eq!(write_name_snapshot(&mut prefs,scope,&reset,""),Some(false));
+        assert_eq!(Baseline::read(&prefs,scope),reset);
+        assert_eq!(original.title,"Alpha \u{6d4b}\u{8bd5}");
+    }
+
+    #[test]
+    fn w52_sort_name_pad_back_and_touch_escape_restore_original_input_visit() {
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        bp.open(Page::GameManage(42),1.0);
+        bp.manage.property_tab=GamePropertiesTab::Customization;
+        let scope=binding(&bp,Some(7),3).unwrap();
+        let base=Baseline{name:None,revision:4};
+        let mut ed=Editor::new(scope,base.clone(),1,egui::ViewportId::ROOT);
+        ed.native_commit_draft("\u{4e2d}English");
+        let old_id=ed.overlay_id();
+        let h:Handle=Arc::new(Mutex::new(Some(ed)));
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            let frame=ui.ctx().cumulative_frame_nr();
+            {
+                let mut slot=h.lock().unwrap();
+                let ed=slot.as_mut().unwrap();
+                ed.last_frame=frame;
+                publish(ui.ctx(),ed,&h,frame);
+            }
+            assert!(consume_private_beta_editor_back(&mut bp,ui.ctx(),Some(7),3));
+            assert_eq!(bp.focus.current,Some(field_id(scope)));
+            assert!(private_beta_input_fenced(ui.ctx()));
+        });
+        out.textures_delta.clear();
+        assert!(h.lock().unwrap().is_none());
+        let mut next=Editor::new(scope,base,20,egui::ViewportId::ROOT);
+        assert!(next.draft.is_empty());
+        assert_ne!(next.overlay_id(),old_id);
+        let geometry=Id::new("same-field-geometry");
+        assert!(!next.keyboard_ready(geometry,20,true));
+        assert!(!next.keyboard_ready(geometry,21,true));
+        let _=next.keyboard_ready(geometry,22,false);
+        assert!(next.keyboard_ready(geometry,23,false));
+        next.native_commit_draft("Pending \u{4e2d}");
+        let action=osk::apply_overlay_action(&mut next.keyboard,&mut next.draft,
+            osk::OverlayAction::Escape,Some(MAX_CHARS),false);
+        assert!(action.hide&&!action.submitted);
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            finish_private_beta_editor_back(&mut bp,ui.ctx(),field_id(scope));
+            assert_eq!(bp.focus.current,Some(field_id(scope)));
+            assert!(private_beta_input_fenced(ui.ctx()));
+        });
+        out.textures_delta.clear();
+        bp.open(Page::GameManage(43),2.0);
+        bp.manage.property_tab=GamePropertiesTab::Customization;
+        let successor=binding(&bp,Some(7),3).unwrap();
+        assert!(!next.current(successor,egui::ViewportId::ROOT,21));
+        assert_ne!(field_id(scope),field_id(successor));
     }
 
     #[test]
