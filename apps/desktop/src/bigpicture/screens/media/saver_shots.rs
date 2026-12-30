@@ -75,11 +75,15 @@ impl ShotAuthorization {
         let owner=crate::offline_ui::session_owner(state)?;
         if choice.owner!=owner || choice.revision==0 || choice.mode==ShotMode::None
             || !context.normal || context.qa || context.locked || !state.online()
+            || state.phase!=client::state::Phase::LoggedIn
             || state.connection_attempt.is_some() || state.launch_epoch==0
             || state.catalog_license_epoch!=state.launch_epoch
             || state.playing.is_some() || state.launching.is_some()
             || !personal_owner(owner) || !valid_root(steam_root)
             || visible.len()>MAX_APPS {return None;}
+        let family_status=state.family.as_ref()?.as_ref().ok()?;
+        if !client::family::status_matches_viewer(owner,family_status)
+            ||(family_status.family.is_some()&&family_status.role!=model::FamilyRole::Adult){return None;}
         let catalog=state.current_catalog_license.as_ref()?;
         if catalog.owner!=owner || catalog.epoch!=state.launch_epoch || catalog.turn==0
             || catalog.turn==state.catalog_license_retired_turn || catalog.apps.is_none(){return None;}
@@ -830,5 +834,55 @@ mod tests{
         huge[29..33].copy_from_slice(&(!crc).to_be_bytes());
         assert!(decode_bytes(&huge,&Work::new(&lease)).is_err());
 
+    }
+
+    #[test]
+    fn m27y_saver_shots_denies_child_family_unknown_family_and_non_loggedin_phase(){
+        let path=Path::new("/synthetic-fixture");
+        let visible=BTreeSet::from([42]);
+        let valid=choice(A,ShotMode::All);
+
+        // Unknown / missing family status fails closed.
+        let mut unknown=state(A);
+        unknown.family=None;
+        assert!(ShotAuthorization::current(&unknown,path,Some(valid),context(),&visible,None).is_none());
+
+        // Errored family status fails closed.
+        let mut errored=state(A);
+        errored.apply(&client::Event::Family{steam_id:A,result:Err("offline".into())});
+        assert!(ShotAuthorization::current(&errored,path,Some(valid),context(),&visible,None).is_none());
+
+        // Child account in a Steam Family fails closed even for personally owned games.
+        let child_group=model::Family{
+            id:99,
+            name:"Fixture".into(),
+            members:vec![model::FamilyMember{steam_id:A,role:model::FamilyRole::Child,joined:1,cooldown:0}],
+            shared:vec![model::SharedApp{app_id:42,name:"Game".into(),owners:vec![A],excluded:false}],
+            shared_available:true,
+            ..Default::default()
+        };
+        let mut child=state(A);
+        child.apply(&client::Event::Family{
+            steam_id:A,
+            result:Ok(model::FamilyStatus{family:Some(child_group.clone()),role:model::FamilyRole::Child,..Default::default()}),
+        });
+        assert!(ShotAuthorization::current(&child,path,Some(valid),context(),&visible,None).is_none());
+
+        // Adult member in the same verified family is permitted for owned visible games.
+        let adult_group=model::Family{
+            members:vec![model::FamilyMember{steam_id:A,role:model::FamilyRole::Adult,joined:1,cooldown:0}],
+            ..child_group
+        };
+        let mut adult=state(A);
+        adult.apply(&client::Event::Family{
+            steam_id:A,
+            result:Ok(model::FamilyStatus{family:Some(adult_group),role:model::FamilyRole::Adult,..Default::default()}),
+        });
+        let allowed=ShotAuthorization::current(&adult,path,Some(valid),context(),&visible,None).unwrap();
+        assert_eq!(allowed.apps.keys().copied().collect::<Vec<_>>(),[42]);
+
+        // Non-LoggedIn phase fails closed.
+        adult.phase=client::state::Phase::Connecting;
+        assert!(ShotAuthorization::current(&adult,path,Some(valid),context(),&visible,None).is_none());
     }
 }

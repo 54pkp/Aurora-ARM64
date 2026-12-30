@@ -5932,7 +5932,7 @@ impl Gallery {
     }
 
     fn page_paint(&mut self, same: bool, id: AppId, name: &str, window: PageWindow, count: usize) -> Arc<MediaPagePaint> {
-        let album = self.album.as_ref().filter(|a| same && a.at < a.names.len());
+        let album = self.album.as_ref().filter(|a| same && !a.names.is_empty());
         let valid = album.is_some();
         let shared = same && self.shared;
         let open = self.filter_dropdown_open;
@@ -10109,9 +10109,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         .unwrap_or_else(|| format!("App #{app_id}"));
     let game_title = resolve_game_name(id);
     let total_shots = bp.media.album.as_ref().filter(|_| same).map_or(0, |a| a.names.len());
-    // Do not clamp the explicit no-selection marker to an unrelated last row.
-    let active_idx = bp.media.album.as_ref().map_or(usize::MAX, |a| {
-        if a.at == usize::MAX { usize::MAX } else { a.at.min(a.names.len().saturating_sub(1)) }
+    // Do not clamp the explicit no-selection marker or an empty album to row 0.
+    let active_idx = bp.media.album.as_ref().filter(|_| same).map_or(usize::MAX, |a| {
+        if a.at == usize::MAX || a.names.is_empty() { usize::MAX } else { a.at.min(a.names.len() - 1) }
     });
     let page = bp.media.page_paint(same, id, &game_title, steam_album_window(total_shots), total_shots);
     let cloud_query = bp.media.cloud_query(f.app, id, same);
@@ -17542,5 +17542,91 @@ mod tests {
             assert_eq!(format_media_date_group(MediaTime::modified(Some(three_days)), now, utc), "3 days ago");
             assert!(format_media_date_group(MediaTime::modified(Some(older)), now, utc).contains('-'));
         });
+    }
+
+    #[test]
+    fn m27y_media_grid_list_mixed_rescan_pending_thumb_and_empty_selection_stay_consistent() {
+        let shot_stamp = FileStamp(1, 101, 4096, 1_700_000_100, 0, (1_700_000_100, 0));
+        let clip_stamp = FileStamp(1, 202, 8192, 1_700_000_200, 0, (1_700_000_200, 0));
+        let t_shot = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        let t_clip = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_200);
+        let mixed = Album {
+            dir: None,
+            path: PathBuf::from("/synthetic/shots"),
+            game_shots: Vec::new(),
+            recordings_dir: None,
+            recordings_path: Some(PathBuf::from("/synthetic/recordings")),
+            names: vec![
+                std::ffi::OsString::from("clip_70_1700000200.mp4"),
+                std::ffi::OsString::from("shot_a.png"),
+            ],
+            // First thumbnail not yet arrived (None) while second has a stamp.
+            thumb_stamps: vec![None, Some(shot_stamp)],
+            modified: vec![t_clip, t_shot],
+            display_times: vec![MediaTime::Recorded(1_700_000_200), MediaTime::modified(Some(t_shot))],
+            sizes: vec![8192, 4096],
+            durations: vec![Some(179_000), None],
+            sources: vec![EntrySource::Recordings, EntrySource::Primary],
+            at: 0,
+            label: "clip_70_1700000200.mp4".into(),
+            inspected: None,
+            selected_id: None,
+        };
+        let mut gallery = Gallery { album: Some(mixed.clone()), ..Default::default() };
+        // Pending first thumbnail keeps both mixed rows visible without fabricating a thumb key.
+        let painted = gallery.page_paint(true, 70, "VVVVVV", steam_album_window(2), 2);
+        assert!(painted.valid_album);
+        assert_eq!(painted.rows.len(), 2);
+        assert!(painted.rows[0].thumb.is_none());
+        assert_eq!(painted.rows[0].recording_duration.as_deref(), Some("02:59"));
+        assert!(painted.rows[1].thumb.is_some());
+        assert!(painted.rows[1].recording_duration.is_none());
+
+        // Neutral no-selection marker (usize::MAX) must still project non-empty shelf rows.
+        gallery.page_paint = None;
+        gallery.album.as_mut().unwrap().clear_trim_selection();
+        assert_eq!(gallery.album.as_ref().unwrap().at, usize::MAX);
+        let neutral = gallery.page_paint(true, 70, "VVVVVV", steam_album_window(2), 2);
+        assert!(neutral.valid_album);
+        assert_eq!(neutral.rows.len(), 2);
+        assert_eq!(neutral.filter.total_matching, 2);
+
+        // Rescan reorder (Oldest): selected screenshot identity tracks from index 1 -> 0,
+        // and stale row timestamp lookups refuse a mismatched index.
+        let origin = MediaD01Origin::capture(&mixed, 1).unwrap();
+        let mut reordered = mixed.clone();
+        reordered.names.reverse();
+        reordered.thumb_stamps = vec![Some(shot_stamp), Some(clip_stamp)];
+        reordered.modified.reverse();
+        reordered.display_times.reverse();
+        reordered.sizes.reverse();
+        reordered.durations.reverse();
+        reordered.sources.reverse();
+        assert_eq!(origin.for_passive_preview(&reordered, 1, false).as_ref().and_then(|o| o.find(&reordered)), Some(0));
+        assert_eq!(selection_indices(2, Some(0), 1, 0, Some(1)), 0);
+        assert_eq!(media_row_time(&painted.rows[1], Some(&reordered)), MediaTime::Unknown);
+        assert_eq!(media_row_time(&painted.rows[1], Some(&mixed)), MediaTime::modified(Some(t_shot)));
+
+        // Empty album yields empty rows and zero-count grid across scales without panicking.
+        let mut empty = mixed;
+        empty.names.clear();
+        empty.thumb_stamps.clear();
+        empty.modified.clear();
+        empty.display_times.clear();
+        empty.sizes.clear();
+        empty.durations.clear();
+        empty.sources.clear();
+        gallery.page_paint = None;
+        gallery.album = Some(empty);
+        let empty_paint = gallery.page_paint(true, 70, "VVVVVV", steam_album_window(0), 0);
+        assert!(!empty_paint.valid_album);
+        assert!(empty_paint.rows.is_empty());
+        assert!(!player::can_offer(gallery.album.as_ref(), false));
+        for scale in [1.0f32, 1.42, 1.5] {
+            let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0 * scale, 761.0 * scale));
+            let grid = SteamGridWindow::new(area, 0, scale);
+            assert_eq!(grid.count, 0);
+            assert!(grid.tile(0, 0.0).is_none());
+        }
     }
 }
