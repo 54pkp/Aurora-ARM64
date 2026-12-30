@@ -376,6 +376,7 @@ mod tests {
     fn local_support_reflow_keeps_tail_and_return_target_reachable() {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 240.0));
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for scale in [1.0_f32, 1.22, 1.5] {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let (x, y, width) = (16.0, 30.0, 250.0);
@@ -388,7 +389,7 @@ mod tests {
                 let reveal = (target.bottom() - screen.bottom()).max(0.0);
                 assert!(row_reachable(target.translate(vec2(0.0, -reveal)), screen, true, false, false));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 

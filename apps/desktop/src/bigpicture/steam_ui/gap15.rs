@@ -1329,6 +1329,7 @@ mod tests {
         let scene=Reference{grid,steam_root:temp.path(),installed:&[],runtime:rt.handle()};
         let index=AlbumInstallIndex::for_grid(scene,[44]);
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let mut output=ctx.run_ui(Default::default(),|ui|{
             let rect=ui.clip_rect();
             let missing=album_cover_lookup(ui,scene,Some(&index),45,rect);
@@ -1341,7 +1342,7 @@ mod tests {
             assert!(ui.data(|d|d.get_temp::<Arc<LocalGameArtBytes>>(Id::new("steam-local-game-art-loader"))).is_none(),
                 "no loader, permit, clone or worker before valid current visible lookup");
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -1362,10 +1363,11 @@ mod tests {
         let raw_uri = file_url(path).unwrap();
         let other_raw_uri = file_url(other_path).unwrap();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         egui_extras::install_image_loaders(&ctx);
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let grid = Gallery::fit(1920.,1.,true).unwrap();
-        let frame_lookup = ||{
+        let frame_lookup = |textures: &mut crate::test_textures::FrameTextures|{
             let (mut lookup,mut loader) = (None,None);
             let mut output = ctx.run_ui(Default::default(),|ui|{
                 let rect=Rect::from_min_size(ui.clip_rect().min,egui::vec2(200.,200.));
@@ -1374,13 +1376,13 @@ mod tests {
                 lookup=Some(album_cover_lookup(ui,scene,Some(&index),44,rect));
                 loader=Some(local_game_art_loader(ui));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             (lookup.unwrap(),loader.unwrap())
         };
-        let resolve = || {
+        let resolve = |textures: &mut crate::test_textures::FrameTextures| {
             let deadline=Instant::now()+Duration::from_secs(15);
             loop {
-                let (lookup,loader)=frame_lookup();
+                let (lookup,loader)=frame_lookup(textures);
                 if !lookup.pending.is_pending() {
                     assert_eq!(lookup.urls.len(),1);
                     break (lookup.urls[0].clone(),loader);
@@ -1390,12 +1392,12 @@ mod tests {
             }
         };
         assert!(ctx.try_load_bytes(&raw_uri).is_err());
-        let (uri,loader)=resolve();
+        let (uri,loader)=resolve(&mut textures);
         assert!(uri.starts_with("file:///aurora-album-art/"));
         assert!(!uri.contains("album_cover") && !uri.contains(&raw_uri));
         assert!(ctx.try_load_bytes(&raw_uri).is_err() && ctx.try_load_bytes(&other_raw_uri).is_err());
         assert!(matches!(ctx.try_load_bytes(&uri),Ok(BytesPoll::Ready{size:Some(size),..}) if size==egui::vec2(768.,768.)));
-        let texture_ready = |uri:&str| {
+        let texture_ready = |textures: &mut crate::test_textures::FrameTextures, uri:&str| {
             let deadline=Instant::now()+Duration::from_secs(8);
             loop {
                 let mut ready=false;
@@ -1408,28 +1410,28 @@ mod tests {
                         egui::load::TexturePoll::Pending{..}=>{}
                     }
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 if ready{break;}
                 assert!(Instant::now()<deadline,"album texture did not decode");
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        texture_ready(&uri);
+        texture_ready(&mut textures, &uri);
         let admitted=loader.3.0.lock().next;
         for _ in 0..8{
-            let (hit,again)=frame_lookup();
+            let (hit,again)=frame_lookup(&mut textures);
             assert_eq!(hit.urls,vec![uri.clone()]);
             assert!(!hit.pending.is_pending());
             assert_eq!(again.3.0.lock().next,admitted,"hot exact album never starts another worker");
         }
         loader.0.lock().clear(); // Evict compressed bytes only.
-        assert_eq!(frame_lookup().0.urls,vec![uri.clone()],"resident texture remains valid");
+        assert_eq!(frame_lookup(&mut textures).0.urls,vec![uri.clone()],"resident texture remains valid");
         ctx.forget_image(&uri); // Then evict the actual texture/decoder state.
         assert!(ctx.try_load_bytes(&uri).is_err());
-        let (next,_)=resolve();
+        let (next,_)=resolve(&mut textures);
         assert_ne!(next,uri,"fresh ticket must not reuse stale decoder result");
         assert!(matches!(ctx.try_load_bytes(&next),Ok(BytesPoll::Ready{size:Some(size),..}) if size==egui::vec2(768.,768.)));
-        texture_ready(&next);
+        texture_ready(&mut textures, &next);
         assert!(ctx.try_load_bytes(&uri).is_err());
     }
 
@@ -1533,6 +1535,7 @@ mod tests {
         let a = std::env::temp_dir().join("w112-steam-a");
         let b = std::env::temp_dir().join("w112-steam-b");
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
         let off = screen.translate(egui::vec2(500.0, 0.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -1557,7 +1560,7 @@ mod tests {
             assert_ne!(portrait_a.pending.source(), localized_a.pending.source());
             assert_ne!(portrait_a.pending.source(), remote.pending.source());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -1662,26 +1665,27 @@ mod tests {
         let other = file_url(unrelated).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         egui_extras::install_image_loaders(&ctx);
-        let frame_urls = || {
+        let frame_urls = |textures: &mut crate::test_textures::FrameTextures| {
             let mut urls = Vec::new();
             let mut frame = ctx.run_ui(Default::default(), |ui| {
                 urls = hero_urls(ui, Some((root, rt.handle())), app);
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             urls
         };
-        let resolve = || {
+        let resolve = |textures: &mut crate::test_textures::FrameTextures| {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let urls = frame_urls();
+                let urls = frame_urls(textures);
                 if !urls.is_empty() { break urls; }
                 assert!(Instant::now() < deadline, "Hero source lookup timed out");
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
         assert!(ctx.try_load_bytes(&uri).is_err());
-        let first = resolve();
+        let first = resolve(&mut textures);
         assert_eq!(first.len(), 2);
         assert_eq!(first[0], uri);
         assert!(matches!(ctx.try_load_bytes(&uri), Ok(BytesPoll::Ready { size: Some(size), .. })
@@ -1702,7 +1706,7 @@ mod tests {
         }
         ctx.forget_all_images();
         assert!(ctx.try_load_bytes(&uri).is_err());
-        assert_eq!(resolve(), first);
+        assert_eq!(resolve(&mut textures), first);
         assert!(matches!(ctx.try_load_bytes(&uri), Ok(BytesPoll::Ready { size: Some(size), .. })
             if size == egui::vec2(192.0, 62.0)));
         assert!(ctx.try_load_bytes(&other).is_err());
@@ -1742,30 +1746,31 @@ mod tests {
         let unrelated_uri = file_url(unrelated).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         egui_extras::install_image_loaders(&ctx); // production flags, no general file loader
         assert!(ctx.try_load_bytes(&local_uri).is_err());
 
-        let frame_urls = |account| {
+        let frame_urls = |textures: &mut crate::test_textures::FrameTextures, account| {
             let mut urls = Vec::new();
             let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
             let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let rect = Rect::from_min_size(ui.clip_rect().min, egui::vec2(60.0, 90.0));
                 urls = portrait_urls(ui, Some((root, rt.handle(), account)), app, rect);
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             urls
         };
-        let resolve = |account| {
+        let resolve = |textures: &mut crate::test_textures::FrameTextures, account| {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let urls = frame_urls(account);
+                let urls = frame_urls(textures, account);
                 if !urls.is_empty() { break urls; }
                 assert!(Instant::now() < deadline, "portrait source lookup timed out");
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
 
-        let owned = resolve(7);
+        let owned = resolve(&mut textures, 7);
         assert_eq!(owned.len(), 2);
         assert_eq!(owned[0], local_uri);
         assert!(matches!(ctx.try_load_bytes(&local_uri), Ok(BytesPoll::Ready { .. })));
@@ -1785,12 +1790,12 @@ mod tests {
         let loader = ctx.data(|d| d.get_temp::<Arc<LocalGameArtBytes>>(Id::new("steam-local-game-art-loader"))).unwrap();
         loader.0.lock().clear(); // Source evicted, but the renderer still owns the uploaded texture.
         assert!(ctx.try_load_bytes(&local_uri).is_err());
-        assert_eq!(frame_urls(7), owned, "a resident same-owner texture must not flash blank");
+        assert_eq!(frame_urls(&mut textures, 7), owned, "a resident same-owner texture must not flash blank");
         assert!(ctx.try_load_bytes(&local_uri).is_err(), "no file re-probe was needed");
         assert!(ctx.try_load_bytes(&unrelated_uri).is_err());
-        assert_eq!(resolve(8), owned[1..]);
+        assert_eq!(resolve(&mut textures, 8), owned[1..]);
         ctx.forget_all_images();
-        assert_eq!(resolve(7), owned, "a texture reset must permit the approved source to reload");
+        assert_eq!(resolve(&mut textures, 7), owned, "a texture reset must permit the approved source to reload");
 
         let cdn = model::art::candidate_urls(&owned[1]).unwrap();
         assert_eq!(cdn.last().unwrap().split('/').next_back(), Some("portrait.png?v=2"));
@@ -1818,6 +1823,7 @@ mod tests {
         let bad = file_url(bad).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         egui_extras::install_image_loaders(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1835,7 +1841,7 @@ mod tests {
                     assert!(urls.is_empty() || urls.first() == Some(&bad), "do not fall to CDN ahead of viable local art");
                 }
             });
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             if ready { break; }
             assert!(Instant::now() < deadline, "no fallback portrait reached the texture");
             std::thread::sleep(Duration::from_millis(5));
@@ -1873,11 +1879,12 @@ mod tests {
             .map(|p| file_url(p).unwrap());
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         egui_extras::install_image_loaders(&ctx);
         assert!(ctx.try_load_bytes(&custom).is_err());
         assert!(ctx.try_load_bytes(&unrelated).is_err());
 
-        let resolve = |account, expected: &String| {
+        let resolve = |textures: &mut crate::test_textures::FrameTextures, account, expected: &String| {
             let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut saw_bad = false;
@@ -1899,18 +1906,18 @@ mod tests {
                             "do not fall to CDN ahead of same-slot local art");
                     }
                 });
-                frame.textures_delta.clear();
+                textures.finish(&mut frame);
                 if ready { break saw_bad; }
                 assert!(Instant::now() < deadline, "verified header did not reach the production decoder");
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        assert!(!resolve(7, &custom), "current owner override takes priority");
+        assert!(!resolve(&mut textures, 7, &custom), "current owner override takes priority");
         assert!(ctx.try_load_bytes(&good).is_err());
-        assert!(resolve(8, &good), "exercise corrupt file then valid localized hash");
+        assert!(resolve(&mut textures, 8, &good), "exercise corrupt file then valid localized hash");
         assert!(ctx.try_load_bytes(&unrelated).is_err(), "no general file access");
         ctx.forget_all_images();
-        assert!(!resolve(7, &custom), "approved source reloads after texture reset");
+        assert!(!resolve(&mut textures, 7, &custom), "approved source reloads after texture reset");
     }
 
     #[test]
@@ -2571,6 +2578,7 @@ mod tests {
         );
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
         let mut featured_urls = Vec::new();
         let mut small_header_urls = Vec::new();
@@ -2593,7 +2601,7 @@ mod tests {
             [(header_app, &[][..]), (portrait_app, &[][..])].into_iter(),
             || "english",
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(featured_urls.len(), 1);
         assert_eq!(small_header_urls.len(), 1);
         assert_eq!(portrait_207_urls.len(), 1);
@@ -2647,6 +2655,7 @@ mod tests {
         //    prefer_2x MUST stay locked to true across unfocused 281px -> focused 310px!
         for ppp in [1.0_f32, 1.42] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.set_pixels_per_point(ppp);
             ctx.data_mut(|d| {
                 d.insert_temp(
@@ -2663,7 +2672,7 @@ mod tests {
                     zoomed_lookup = portrait_art(ui, None, app, zoomed);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(!unfocused_lookup.pending.is_pending() && !zoomed_lookup.pending.is_pending());
             assert_eq!(unfocused_lookup.urls, zoomed_lookup.urls, "ppp={ppp} must keep identical URL across 281px->310px");
             let chain = model::art::candidate_urls(&unfocused_lookup.urls[0]).unwrap();
@@ -2684,6 +2693,7 @@ mod tests {
 
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.set_pixels_per_point(1.42);
         ctx.data_mut(|d| {
             d.insert_temp(
@@ -2704,7 +2714,7 @@ mod tests {
                     res = portrait_art(ui, Some((tmp.path(), rt.handle(), 7)), app, resting);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             if res.pending.is_pending() {
                 saw_pending = true;
                 assert!(res.urls.is_empty(), "Lookup::Pending must report empty urls + pending=true");
@@ -2726,7 +2736,7 @@ mod tests {
                 zoomed_res = portrait_art(ui, Some((tmp.path(), rt.handle(), 7)), app, zoomed);
             },
         );
-        out2.textures_delta.clear();
+        textures.finish(&mut out2);
         assert!(!zoomed_res.pending.is_pending(), "281px -> 310px zoom must NEVER re-enter Lookup::Pending");
         assert_eq!(zoomed_res.urls, settled.urls);
 
