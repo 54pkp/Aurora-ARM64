@@ -10930,7 +10930,11 @@ async fn online(
                         } else {
                             st.apply_checked_download_reorder(&request, sink)
                         };
+                        let applied = matches!(&result, crate::DownloadReorderOutcome::Applied);
                         let _ = reply.send(result);
+                        if applied {
+                            st.retry_idle_admitted_queue(sink, &dl_tx);
+                        }
                     }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -13687,7 +13691,7 @@ async fn online(
                         _ = tokio::time::sleep(delay) => false,
                     }
                 } else { reconnect_tick.tick().await; true }
-            }, if st.reconnect_wake_enabled() || st.has_deferred_automatic() => {
+            }, if st.reconnect_wake_enabled() || st.has_deferred_automatic() || st.admitted_queue_wake_enabled() => {
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let _ = regular_tick;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -13697,6 +13701,9 @@ async fn online(
                         if st.held.has_reconnect_wake() { st.publish_held(sink); }
                     }
                     st.retry_deferred_automatic(storage, sink, &dl_tx);
+                    if regular_tick {
+                        st.retry_idle_admitted_queue(sink, &dl_tx);
+                    }
                 }
             }
             _ = friend_request_tick.tick(), if st.friend_requests.waiting() => {
@@ -16007,32 +16014,75 @@ impl Online {
         }
     }
 
+    // A deferred offer's clock stops owning the job when it is admitted. If
+    // pump found the exact copy temporarily busy, the already-admitted queue
+    // still owns a wake, independently of held reconnect tickets and timers.
+    fn admitted_queue_wake_enabled(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            crate::download::schedule::idle_admitted_wake(
+                self.automatic_owner_live(),
+                self.active.is_none() && self.active_req.is_none() && self.held.worker().is_none(),
+                self.auto_downloads && self.apps_fresh && self.held.catalog_ready
+                    && !self.held.unreadable && !self.held.damaged && !self.held.unsaved,
+                !self.queue.is_empty(),
+            )
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { false }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn retry_idle_admitted_queue(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<DownloadTerminal>) {
+        // The ordinary selector still checks copy use and free-tool claims.
+        // No event or disk write while nothing can run; never unpause a worker.
+        if self.admitted_queue_wake_enabled() && self.native_download_index(true, false, true).is_some() {
+            self.pump_queue(sink, done, true);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn native_download_index(&self, fresh: bool, current: bool, resident_wake: bool) -> Option<usize> {
+        self.queue.iter().position(|req| {
+            let app = if fresh { self.apps.get(&req.app_id) }
+                else { self.manual_catalog.ready(req).map(|(app, _)| app) };
+            if resident_wake && (app.is_none() || self.held.has(req.app_id)) {
+                return false; // an existing hold/review or unknown app is not a wake candidate
+            }
+            !self.free_tools.active.contains_key(&req.app_id)
+                && download_candidate_ready(false, Link::Online, fresh, self.manual_requests.contains(&req.app_id),
+                    current && self.manual_catalog.ready(req).is_some(), false)
+                && app.is_none_or(|app| !cloud_policy::CopyUse::busy(&Self::download_copy(req, app)))
+        })
+    }
+
     /// Start the next queued download if nothing is running.
     fn pump(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<DownloadTerminal>) {
+        self.pump_queue(sink, done, false);
+    }
+
+    fn pump_queue(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<DownloadTerminal>, resident_wake: bool) {
         // The queue is reported after the next game leaves it, so the one
         // that's downloading isn't also listed as "queued".
         if self.active.is_some() || self.link != Link::Online {
             sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
             return;
         }
-        self.prepare_free_tools();
+        if !resident_wake {
+            self.prepare_free_tools();
+        }
         let fresh=self.apps_fresh;
         let current=self.manual_catalog.current(self.me,self.generation,self.link)
             && self.conn.steam_id()==self.me && self.conn.is_logged_on() && !self.conn.is_closed();
-        self.retire_unowned_manual_requests(sink);
-        if !fresh && current {
-            self.request_manual_appinfo();
+        if !resident_wake {
+            self.retire_unowned_manual_requests(sink);
+            if !fresh && current {
+                self.request_manual_appinfo();
+            }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (req,app,owned)=loop {
-            let index = self.queue.iter().position(|req| {
-                let app = if fresh { self.apps.get(&req.app_id) }
-                    else { self.manual_catalog.ready(req).map(|(app, _)| app) };
-                !self.free_tools.active.contains_key(&req.app_id)
-                    && download_candidate_ready(false,Link::Online,fresh,self.manual_requests.contains(&req.app_id),
-                        current && self.manual_catalog.ready(req).is_some(),false)
-                    && app.is_none_or(|app| !cloud_policy::CopyUse::busy(&Self::download_copy(req, app)))
-            });
+            let index = self.native_download_index(fresh, current, resident_wake);
             let Some(mut req) = index.and_then(|i| self.queue.remove(i)) else {
                 sink(Event::DownloadQueue(self.queue.iter().map(|q|q.app_id).collect()));
                 return;
