@@ -276,6 +276,7 @@ struct Active {
     #[cfg(any(target_os = "linux", test))]
     closed_generation: Option<u64>,
     pending: Option<PendingTransport>,
+    rejected_toggle: Option<PendingTransport>,
     // A rejected IPC request or an unchanged short-track position must
     // not release the wait early. This evidence belongs to one exact ticket.
     seek_basis: Option<(PendingTransport, u64)>,
@@ -298,6 +299,7 @@ impl Active {
             #[cfg(any(target_os = "linux", test))]
             closed_generation: None,
             pending: None,
+            rejected_toggle: None,
             seek_basis: None,
             #[cfg(any(target_os = "linux", test))]
             rejected_skip: None,
@@ -394,7 +396,7 @@ impl Active {
             return None;
         }
         if let Some(pending) = self.pending {
-            if !pending.is_confirmed(view, *seen)
+            if (self.rejected_toggle == Some(pending) || !pending.is_confirmed(view, *seen))
                 && !pending.has_post_deadline_toggle_readback(view, *seen)
                 && !self.clock.as_ref().is_some_and(|clock| {
                     let origin = self.seek_basis
@@ -406,6 +408,7 @@ impl Active {
                 return None;
             }
             self.pending = None;
+            self.rejected_toggle = None;
             self.seek_basis = None;
         }
         Some(view)
@@ -471,7 +474,23 @@ impl Active {
             return false;
         }
         pending.started_at = Some(now);
+        self.rejected_toggle = None;
         self.seek_basis = None;
+        true
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn reject_toggle(&mut self, token: u64, grant: &Grant, ticket: PendingTransport, now: Instant) -> bool {
+        if self.token != token || &self.grant != grant || self.pending != Some(ticket)
+            || !matches!(ticket.action, Transport::Pause | Transport::Resume)
+            || self.latest_generation != Some(ticket.generation)
+            || self.closed_generation == Some(ticket.generation)
+            || !ticket.started_at.is_some_and(|started| now >= started)
+            || !now.checked_duration_since(self.grant_seen_at).is_some_and(|age| age <= FRESH)
+        {
+            return false;
+        }
+        self.rejected_toggle = Some(ticket);
         true
     }
 
@@ -572,7 +591,8 @@ impl Active {
         self.clock=None;
         self.view = view.map(|view| (view, seen));
         if self.pending.is_some_and(|pending| {
-            self.view.as_ref().is_some_and(|(view, at)| pending.is_confirmed(view, *at))
+            self.rejected_toggle != Some(pending)
+                && self.view.as_ref().is_some_and(|(view, at)| pending.is_confirmed(view, *at))
         }) {
             self.pending = None;
         }
@@ -738,6 +758,52 @@ pub(crate) fn snapshot(app: &SteamApp) -> Option<Snapshot> {
     let mut v = s.state.lock().ok()?;
     retain_grant(&mut v, |old| grant(app, old.app_id, &old.root));
     v.as_mut()?.published_view_at(ClockStamp::now()).cloned()
+}
+
+/// This projection carries no metadata or action authority. A pending ticket
+/// can preserve a drawer's focus, but only Ready is transport readback.
+pub(crate) enum QamReadback {
+    Ready { token: u64, snapshot: Snapshot },
+    Pending { token: u64, app_id: u32, generation: u64, may_switch: bool },
+}
+
+impl Active {
+    fn qam_readback(&mut self, now: ClockStamp) -> Option<QamReadback> {
+        let token = self.token;
+        if let Some(snapshot) = self.published_view_at(now).cloned() {
+            return Some(QamReadback::Ready { token, snapshot });
+        }
+        let pending = self.pending?;
+        let may_switch = matches!(pending.action, Transport::Next | Transport::Previous);
+        let generation = pending.generation;
+        // One original admission, not a renewed request. Allow the already
+        // started manual skip its bounded cold-start/readback period.
+        let (from, budget) = match pending.started_at {
+            None => (pending.queued_at, FRESH),
+            Some(start) if may_switch => (start, Duration::from_secs(4)),
+            Some(start) => (start, FRESH * 2),
+        };
+        if generation == 0 || self.latest_generation != Some(generation)
+            || !now.mono.checked_duration_since(from).is_some_and(|age| age <= budget)
+            || self.clock.as_ref().is_some_and(|clock| !now.fresh_since(clock.seen))
+        {
+            return None;
+        }
+        #[cfg(any(target_os = "linux", test))]
+        if self.closed_generation == Some(generation)
+            && !(may_switch && pending.started_at.is_some())
+        {
+            return None;
+        }
+        Some(QamReadback::Pending { token, app_id: self.grant.app_id, generation, may_switch })
+    }
+}
+
+pub(crate) fn qam_readback(app: &SteamApp) -> Option<QamReadback> {
+    let s = SERVICE.get()?.as_ref()?;
+    let mut active = s.state.lock().ok()?;
+    retain_grant(&mut active, |old| grant(app, old.app_id, &old.root));
+    active.as_mut()?.qam_readback(ClockStamp::now())
 }
 
 // No player/session is created by observing the drawer. Absence is not output failure.
@@ -1515,6 +1581,43 @@ mod tests {
             active.view = Some((view.clone(), deadline));
             assert_eq!(active.published_view(deadline), Some(&view)); // Still unpaused/paused, respectively.
             assert!(active.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn m29j_refused_toggle_waits_for_a_fresh_same_track_receipt() {
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None),
+        };
+        for (action, paused) in [(Transport::Pause, false), (Transport::Resume, true)] {
+            let mut active = Active::new(grant.clone(), 17);
+            let start = active.grant_seen_at;
+            let original = Snapshot { app_id: 4, title: "fixture".into(), paused,
+                can_previous: true, can_next: true, generation: 6 };
+            assert!(active.worker_readback(17, &grant, Some(original.clone()), start));
+            active.pending = Some(PendingTransport {
+                generation: 6, action, queued_at: start, started_at: None,
+            });
+            assert!(matches!(active.qam_readback(start.into()), Some(QamReadback::Pending {
+                token: 17, app_id: 4, generation: 6, may_switch: false,
+            })));
+            assert!(active.begin_pending(6, action, start));
+            let ticket = active.pending.unwrap();
+            assert!(!active.reject_toggle(99, &grant, ticket, start));
+            assert!(active.reject_toggle(17, &grant, ticket, start));
+            assert!(!active.album_end_is_current(17, &grant, start));
+            let early = start + Duration::from_millis(20);
+            let opposite = Snapshot { paused: !paused, ..original.clone() };
+            assert!(active.worker_readback(17, &grant, Some(opposite), early));
+            assert!(active.published_view(early).is_none(), "refusal is not command success");
+            let deadline = start + FRESH;
+            assert!(active.published_view(deadline).is_none(), "must independently read at/after deadline");
+            assert!(active.worker_readback(17, &grant, None, deadline));
+            assert!(active.published_view(deadline).is_none());
+            assert!(active.worker_readback(17, &grant, Some(original.clone()), deadline));
+            assert_eq!(active.published_view(deadline), Some(&original));
+            assert!(active.pending.is_none() && active.rejected_toggle.is_none());
         }
     }
 
