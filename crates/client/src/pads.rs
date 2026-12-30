@@ -87,12 +87,32 @@ pub fn native_touch_capabilities(endpoint:&NativeEndpoint)->Option<NativeTouchCa
 }
 // A zero SDL axis sample is not capability evidence. Publish each actual
 // side from the same physical connection roster; do not infer from model/name.
-type NativeTriggerSnapshot=(ActionDeviceInstant,Vec<(NativeEndpoint,[bool;2])>);
+/// Two floats encoded losslessly to make an immutable Eq review witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeTriggerRange { floor:u32, ceiling:u32 }
+impl NativeTriggerRange {
+    pub fn from_readback(floor:f32, full:f32)->Option<Self>{
+        if !floor.is_finite() || !full.is_finite(){return None;}
+        let floor=floor.clamp(0.0,0.5);
+        Some(Self{floor:floor.to_bits(),ceiling:full.max(floor+0.05).to_bits()})
+    }
+    pub fn effective(self,options:NativeTriggerOptions)->Option<(f32,f32)>{
+        if !options.valid(){return None;}
+        let floor=f32::from_bits(self.floor);
+        let start=options.start_pct.map_or(floor,|p|f32::from(p)/100.0).max(floor);
+        let end=options.end_pct.map_or(f32::from_bits(self.ceiling),|p|f32::from(p)/100.0);
+        (start<end).then_some((start,end))
+    }
+    pub fn valid_start(self,pct:u8)->bool{f32::from(pct)/100.0>=f32::from_bits(self.floor)}
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeTriggerProof { pub caps:[bool;2], pub ranges:[Option<NativeTriggerRange>;2] }
+type NativeTriggerSnapshot=(ActionDeviceInstant,Vec<(NativeEndpoint,NativeTriggerProof)>);
 static NATIVE_TRIGGER_ENDPOINTS:OnceLock<Mutex<NativeTriggerSnapshot>>=OnceLock::new();
-fn publish_native_trigger_endpoints(now:ActionDeviceInstant,devices:Vec<(NativeEndpoint,[bool;2])>){
+fn publish_native_trigger_endpoints(now:ActionDeviceInstant,devices:Vec<(NativeEndpoint,NativeTriggerProof)>){
     *NATIVE_TRIGGER_ENDPOINTS.get_or_init(||Mutex::new((now,vec![]))).lock().unwrap_or_else(|e|e.into_inner())=(now,devices);
 }
-pub fn native_trigger_capabilities(endpoint:&NativeEndpoint)->Option<[bool;2]>{
+pub fn native_trigger_proof(endpoint:&NativeEndpoint)->Option<NativeTriggerProof>{
     let roster=NATIVE_ENDPOINTS.get()?.try_lock().ok()?;
     if roster.0.elapsed()>ActionDeviceDuration::from_millis(250)
         || unique_native_endpoint(&roster.1,endpoint.id(),Some(endpoint.generation()))!=Some(endpoint){return None;}
@@ -101,6 +121,9 @@ pub fn native_trigger_capabilities(endpoint:&NativeEndpoint)->Option<[bool;2]>{
     let mut matches=proof.1.iter().filter(|(e,_)|e.id()==endpoint.id() || e.generation()==endpoint.generation());
     let (one,caps)=matches.next()?;
     (one==endpoint && matches.next().is_none()).then_some(*caps)
+}
+pub fn native_trigger_capabilities(endpoint:&NativeEndpoint)->Option<[bool;2]>{
+    native_trigger_proof(endpoint).map(|p|p.caps)
 }
 // Capability facts are parallel to the existing exact IMU roster, not
 // additional identity fields. A capability change cannot invalidate W29's
@@ -2121,7 +2144,7 @@ fn apply_trigger_ergonomics(
     }
     let t = ((raw - floor) / (ceiling - floor)).clamp(0.0, 1.0);
     let shaped = match game_curve.unwrap_or(crate::input_config::TriggerCurvePreset::Linear) {
-        crate::input_config::TriggerCurvePreset::Linear => t,
+        crate::input_config::TriggerCurvePreset::Inherit | crate::input_config::TriggerCurvePreset::Linear => t,
         crate::input_config::TriggerCurvePreset::Relaxed => t.powf(1.5),
         crate::input_config::TriggerCurvePreset::Aggressive => t.powf(0.65),
         crate::input_config::TriggerCurvePreset::HairTrigger => {
@@ -2140,18 +2163,16 @@ fn scoped_trigger_analog(raw: i16, legacy: u8, cal_floor: f32,
     options: NativeTriggerOptions) -> u8 {
     if !options.valid() || !cal_floor.is_finite() { return 0; }
     if options.start_pct.is_none() && options.end_pct.is_none() { return legacy; }
-    let floor=cal_floor.clamp(0.0,0.5);
     let cfg=config.clamped();
-    let start=options.start_pct.map_or(floor,|pct| f32::from(pct)/100.0).max(floor);
-    let end=options.end_pct.map_or(cfg.full_pull_threshold.max(floor+0.05),|pct| f32::from(pct)/100.0);
-    if end<=start { return 0; }
+    let Some((start,end))=NativeTriggerRange::from_readback(cal_floor,cfg.full_pull_threshold)
+        .and_then(|range|range.effective(options)) else{return 0;};
     let value=f32::from(raw.max(0))/32767.0;
     if value<=start {return 0;}
     if value>=end {return 255;}
     let t=(value-start)/(end-start);
     use crate::input_config::TriggerCurvePreset::*;
     let shaped=match curve.unwrap_or(Linear) {
-        Linear=>t, Relaxed=>t.powf(1.5), Aggressive=>t.powf(0.65),
+        Inherit|Linear=>t, Relaxed=>t.powf(1.5), Aggressive=>t.powf(0.65),
         HairTrigger=>if value>=cfg.soft_pull_threshold {1.0}else{t},
     };
     (shaped.clamp(0.0,1.0)*255.0).round() as u8
@@ -2269,7 +2290,7 @@ fn build_live_input_runtime(
 ) -> LiveInput {
     build_live_input_runtime_with_deadzone(buttons, misc, touchpad, paddles,
         raw_lx, raw_ly, raw_rx, raw_ry, raw_lt, raw_rt, accel, gyro, has_motion,
-        cal, ergo, bias, game_cfg, game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32),
+        cal, ergo, bias, game_cfg, (game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32),game_cfg.and_then(|g|g.effective_trigger_curve(false))),
         paddle_mapping)
 }
 
@@ -2292,7 +2313,7 @@ fn build_live_input_runtime_with_deadzone(
     ergo: &haptics::ControllerErgonomicsProfile,
     bias: gyro::GyroBias,
     game_cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
-    game_dz: Option<f32>,
+    (game_dz,game_trig): (Option<f32>,Option<crate::input_config::TriggerCurvePreset>),
     paddle_mapping: Option<reorder::PaddleMapping>,
 ) -> LiveInput {
     let c = cal.clamped();
@@ -2304,7 +2325,6 @@ fn build_live_input_runtime_with_deadzone(
     let mapped_buttons =
         (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
     let mapped_buttons = runtime_configured_paddles(game_cfg, paddle_mapping, mapped_buttons, effective);
-    let game_trig = game_cfg.map(|g| g.trigger_curve);
     let (lx, ly) = apply_stick_ergonomics(raw_lx, raw_ly, c.left_deadzone, ergo.left_stick, game_dz);
     let (rx, ry) = apply_stick_ergonomics(raw_rx, raw_ry, c.right_deadzone, ergo.right_stick, game_dz);
     let lt = apply_trigger_ergonomics(raw_lt, c.trigger_threshold, ergo.left_trigger, game_trig);
@@ -2990,11 +3010,10 @@ fn gyro_trigger(
     paddles: PaddleSample,
     cal: &PadCalibration,
     ergo: &haptics::ControllerErgonomicsProfile,
-    game: Option<&crate::input_config::GameControllerRuntimeConfig>,
+    curve: Option<crate::input_config::TriggerCurvePreset>,
     touch: bool,
 ) -> gyro::GyroTriggerState {
     let cal = cal.clamped();
-    let curve = game.map(|g| g.trigger_curve);
     let [lt, rt] = triggers.map(|v| (v.max(0) as f32 / 32767.0).clamp(0.0, 1.0));
     gyro::GyroTriggerState::from_live_input(&LiveInput {
         raw_buttons: physical_buttons,
@@ -3986,7 +4005,7 @@ fn build_virtual_pad_state(
     paddle_mapping: Option<reorder::PaddleMapping>, gyro_output: Option<gyro::GyroOutput>,
 ) -> crate::vpad::VirtualPadState {
     build_virtual_pad_state_with_deadzone(buttons, paddles, sticks, triggers, cal, ergo,
-        game_cfg, game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32),
+        game_cfg, (game_cfg.map(crate::input_config::GameControllerRuntimeConfig::stick_deadzone_f32),game_cfg.and_then(|g|g.effective_trigger_curve(false))),
         paddle_mapping, gyro_output)
 }
 
@@ -3999,7 +4018,7 @@ fn build_virtual_pad_state_with_deadzone(
     cal: &PadCalibration,
     ergo: &haptics::ControllerErgonomicsProfile,
     game_cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
-    game_dz: Option<f32>,
+    (game_dz,game_trig): (Option<f32>,Option<crate::input_config::TriggerCurvePreset>),
     paddle_mapping: Option<reorder::PaddleMapping>,
     gyro_output: Option<gyro::GyroOutput>,
 ) -> crate::vpad::VirtualPadState {
@@ -4009,7 +4028,6 @@ fn build_virtual_pad_state_with_deadzone(
     let mapped_buttons =
         (if c.nintendo_layout { shm::swap_nintendo_buttons(buttons) } else { buttons }) | paddle_mask;
     let mapped_buttons = runtime_configured_paddles(game_cfg, paddle_mapping, mapped_buttons, effective);
-    let game_trig = game_cfg.map(|g| g.trigger_curve);
     let raw_lx = (sticks[0] as f32 / 32767.0).clamp(-1.0, 1.0);
     let raw_ly = (sticks[1] as f32 / 32767.0).clamp(-1.0, 1.0);
     let raw_rx = (sticks[2] as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -4042,9 +4060,9 @@ fn w52_sparse_stick_deadzone_reaches_both_builders_without_other_overrides() {
     let ergo = haptics::ControllerErgonomicsProfile::default();
     let live = |dz| build_live_input_runtime_with_deadzone(
         0, false, false, [false; 4], 0.15, 0.0, 0.15, 0.0, 0.43, 0.72,
-        [0.0; 3], [0.0; 3], false, &cal, &ergo, Default::default(), None, dz, None);
+        [0.0; 3], [0.0; 3], false, &cal, &ergo, Default::default(), None, (dz,None), None);
     let pad = |dz| build_virtual_pad_state_with_deadzone(
-        0, [false; 4], [4915, 0, 4915, 0], [14090, 23592], &cal, &ergo, None, dz, None, None);
+        0, [false; 4], [4915, 0, 4915, 0], [14090, 23592], &cal, &ergo, None, (dz,None), None, None);
     let inherited = live(None);
     let explicit = live(Some(0.10));
     assert_eq!((inherited.lx, inherited.rx), (0.0, 0.0));
@@ -6165,7 +6183,7 @@ mod platform {
             let ergo = super::ergonomics();
             let gyro_config = super::gyro_config();
             let game_id = crate::input_config::active_game_app_id();
-            let (game_cfg, game_deadzone) = crate::input_config::game_controller_config_with_deadzone(game_id);
+            let (game_cfg, game_deadzone, game_trigger_curve) = crate::input_config::game_controller_config_with_deadzone(game_id);
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
             let preferred_slots = super::slot_order();
             if !preferred_slots.is_empty() && pads.len() > 1 {
@@ -6267,7 +6285,7 @@ mod platform {
                 let touch = touchpads.iter().any(|t| t.down);
                 let effective = super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref());
                 let hold_mask = effective.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
-                let mut trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(), touch);
+                let mut trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_trigger_curve, touch);
                 o.reverse_button.apply(&mut trigger, effective,
                     |mask| sdl_dyn::reverse_button_value(sdl, o.gp, o.id, mask));
                 let mode_changed = o.aim.configure(game_id, effective, gyro_bias);
@@ -6288,7 +6306,7 @@ mod platform {
                     &pad_cal,
                     &ergo,
                     game_cfg.as_ref(),
-                    game_deadzone,
+                    (game_deadzone,game_trigger_curve),
                     paddle_mapping,
                     gyro_output,
                 );
@@ -6441,7 +6459,7 @@ mod platform {
                         &ergo,
                         gyro_bias,
                         game_cfg.as_ref(),
-                        game_deadzone,
+                        (game_deadzone,game_trigger_curve),
                         paddle_mapping,
                     );
                     super::apply_gyro_to_pad(gyro_output, &mut live);
@@ -6564,7 +6582,7 @@ mod platform {
             }
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
-            let (game_cfg, game_deadzone) = crate::input_config::game_controller_config_with_deadzone(crate::input_config::active_game_app_id());
+            let (game_cfg, game_deadzone, game_trigger_curve) = crate::input_config::game_controller_config_with_deadzone(crate::input_config::active_game_app_id());
             let mut rumble_targets = take_test_rumble();
             let ui_on = ui_active();
             let mut list = Vec::new();
@@ -6619,7 +6637,7 @@ mod platform {
                                 &ergo,
                                 super::gyro::GyroBias::default(),
                                 game_cfg.as_ref(),
-                                game_deadzone,
+                                (game_deadzone,game_trigger_curve),
                                 None,
                             );
                             list.push(DetectedController {
@@ -8727,7 +8745,7 @@ mod platform {
             let gyro_config = super::gyro_config();
             let game_id = crate::input_config::active_game_app_id();
             let native_settings_before = crate::input_config::native_gyro_read_revision(game_id);
-            let (game_cfg, game_deadzone) = crate::input_config::game_controller_config_with_deadzone(game_id);
+            let (game_cfg, game_deadzone, game_trigger_curve) = crate::input_config::game_controller_config_with_deadzone(game_id);
             let sole_input = pads.iter().filter(|pad| unsafe { (sdl.connected)(pad.gp) }
                 && !pair.defer_input(pad.kernel_input.as_deref())).count() == 1;
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
@@ -8957,7 +8975,9 @@ mod platform {
                 if let Some(endpoint)=native_endpoint{
                     native_devices.push(endpoint.clone());
                     native_touch_devices.push((endpoint.clone(),native_touch_caps));
-                    native_trigger_devices.push((endpoint.clone(),native_trigger_caps));
+                    let ranges=[ergo.left_trigger,ergo.right_trigger].map(|c|
+                        super::NativeTriggerRange::from_readback(pad_cal.trigger_threshold,c.clamped().full_pull_threshold));
+                    native_trigger_devices.push((endpoint.clone(),super::NativeTriggerProof{caps:native_trigger_caps,ranges}));
                 }
                 let device = sole_input.then(|| serde_json::json!({
                     "id": &device_id,
@@ -9127,7 +9147,7 @@ mod platform {
                     scoped_tuning.and_then(|t|t.gyro_gate),gyro_activation_caps,gyro_output_cap,
                 ),scoped_tuning);
                 let hold_mask = gyro_config.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
-                let mut trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(),
+                let mut trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_trigger_curve,
                     touchpads.iter().any(|t| t.down));
                 o.reverse_button.apply(&mut trigger, gyro_config,
                     |mask| sdl_dyn::reverse_button_value(sdl, o.gp, o.id, mask));
@@ -9278,11 +9298,11 @@ mod platform {
                             ..paddles
                         };
                         let untuned_physical_base=build_virtual_pad_state_with_deadzone(buttons,paddles,sticks,triggers,&pad_cal,&ergo,
-                            game_cfg.as_ref(),game_deadzone,paddle_mapping,None);
+                            game_cfg.as_ref(),(game_deadzone,game_trigger_curve),paddle_mapping,None);
                         let physical_buttons=o.native_dpad_gate.project(dpad_route.and_then(|r|r.tuning.map(|t|(r.generation,t.dpad_mode))),buttons);
                         let mut physical_base=if physical_buttons==buttons{untuned_physical_base}else{
                             build_virtual_pad_state_with_deadzone(physical_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
-                                game_cfg.as_ref(),game_deadzone,paddle_mapping,None)
+                                game_cfg.as_ref(),(game_deadzone,game_trigger_curve),paddle_mapping,None)
                         };
                         // Missing contact evidence is not a physical lift for a
                         // retained menu. Keep that trigger held but never pressed.
@@ -9299,7 +9319,7 @@ mod platform {
                         let source_now=Instant::now();
                         let legacy_analog=[physical_base.lt,physical_base.rt];
                         let trigger_configs=[ergo.left_trigger,ergo.right_trigger];
-                        let curve=game_cfg.as_ref().map(|g|g.trigger_curve);
+                        let curve=game_trigger_curve;
                         let analog=o.native_axis_gate.triggers.sample(
                             trigger_route.and_then(|r|r.tuning.map(|t|(r.generation,r.command_scopes().0,t.triggers()))),
                             triggers,pad_cal.trigger_threshold,native_trigger_caps,source_now, |side,options|
@@ -9347,7 +9367,7 @@ mod platform {
                         native.consumed_buttons|=menu.consumed;
                         let mut base=if native.consumed_buttons!=0 {
                             build_virtual_pad_state_with_deadzone(physical_buttons & !native.consumed_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
-                                game_cfg.as_ref(),game_deadzone,paddle_mapping,None)
+                                game_cfg.as_ref(),(game_deadzone,game_trigger_curve),paddle_mapping,None)
                         }else{physical_base};
                         base.lx=physical_base.lx;base.ly=physical_base.ly;
                         base.rx=physical_base.rx;base.ry=physical_base.ry;
@@ -9415,7 +9435,7 @@ mod platform {
                             o.native_dpad_gate.revoke();
                             vstate=if !unsafe{(sdl.connected)(o.gp)}{Default::default()}else if neutral_dpad{
                                 build_virtual_pad_state_with_deadzone(buttons & !super::NATIVE_DPAD_MASK,paddles,sticks,triggers,&pad_cal,&ergo,
-                                    game_cfg.as_ref(),game_deadzone,paddle_mapping,None)
+                                    game_cfg.as_ref(),(game_deadzone,game_trigger_curve),paddle_mapping,None)
                             }else{untuned_physical_base};
                             if tuned || dual{vstate.rx=0;vstate.ry=0;}
                             if dual{vstate.lx=0;vstate.ly=0;}
@@ -9699,7 +9719,7 @@ mod platform {
                         &ergo,
                         gyro_bias,
                         game_cfg.as_ref(),
-                        game_deadzone,
+                        (game_deadzone,game_trigger_curve),
                         paddle_mapping,
                     );
                     super::apply_gyro_to_pad(gyro_output, &mut live);
@@ -10675,7 +10695,7 @@ mod platform {
             let ergo = super::ergonomics();
             let gyro_config = super::gyro_config();
             let game_id = crate::input_config::active_game_app_id();
-            let (game_cfg, game_deadzone) = crate::input_config::game_controller_config_with_deadzone(game_id);
+            let (game_cfg, game_deadzone, game_trigger_curve) = crate::input_config::game_controller_config_with_deadzone(game_id);
             let paddle_mapping = super::runtime_paddles().effective_mapping(game_id);
             extended_gates.retain(|id, _| nodes.iter().any(|(pad, _)| pad.launcher_id == *id));
             native_aim.retain(|id, _| nodes.iter().any(|(pad, _)| pad.launcher_id == *id));
@@ -10787,7 +10807,7 @@ mod platform {
                             &ergo,
                             gyro_bias,
                             game_cfg.as_ref(),
-                            game_deadzone,
+                            (game_deadzone,game_trigger_curve),
                             paddle_mapping,
                         ),
                         OpenNode::MetadataOnly => LiveInput::default(),
@@ -12808,6 +12828,7 @@ mod tests {
             stick_deadzone_pct: 15,
             stick_deadzone_override_pct: None,
             trigger_curve: crate::input_config::TriggerCurvePreset::HairTrigger,
+            trigger_curve_override:None,
             back_paddles: crate::input_config::BackPaddleBindings {
                 l4: "A".to_owned(),
                 r4: "B".to_owned(),
