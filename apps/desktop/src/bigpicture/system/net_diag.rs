@@ -797,7 +797,7 @@ pub(super) fn is_nm_bus_owner(value: &str) -> bool {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(super) fn nm_http_proxy_mode(raw: &str) -> HttpProxyState {
+pub(crate) fn nm_http_proxy_mode(raw: &str) -> HttpProxyState {
     match raw.trim() {
         "0" | "none" | "0 (none)" => HttpProxyState::NotConfigured,
         "1" | "auto" | "1 (auto)" => HttpProxyState::Automatic,
@@ -1002,6 +1002,19 @@ pub(crate) enum EthernetStatus {
     Unknown,
 }
 
+/// Selected-port, same-generation Ethernet Internet reachability readback.
+/// Separate from the physical link status (`EthernetStatus`) and never
+/// inferred from Wi-Fi, Steam login, or another port's lease.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum EthernetReachability {
+    #[default]
+    Unknown,
+    NoInternet,
+    Portal,
+    Limited,
+    Full,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct EthernetRoutes {
     /// The interface of the selected, witnessed Ethernet route group.
@@ -1013,6 +1026,8 @@ pub(crate) struct EthernetRoutes {
     pub(crate) dns: Vec<String>,
     /// Negotiated wired speed in decimal kbit/s; travels with this port's routes.
     pub(crate) link_rate_kbps: Option<u64>,
+    /// Same-port, same-generation Internet reachability; travels with this port's routes.
+    pub(crate) reachability: EthernetReachability,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1023,27 +1038,27 @@ pub(crate) struct EthernetReadback {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct EthernetSample {
-    pub(super) device: String,
-    pub(super) device_path: String,
-    pub(super) activation: Option<String>,
-    pub(super) state: u32,
-    pub(super) routes: EthernetRoutes,
+pub(in crate::bigpicture) struct EthernetSample {
+    pub(in crate::bigpicture) device: String,
+    pub(in crate::bigpicture) device_path: String,
+    pub(in crate::bigpicture) activation: Option<String>,
+    pub(in crate::bigpicture) state: u32,
+    pub(in crate::bigpicture) routes: EthernetRoutes,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct EthernetWitness {
-    pub(super) carrier: bool,
-    pub(super) ip4: Option<String>,
-    pub(super) ip6: Option<String>,
-    pub(super) default4: bool,
-    pub(super) default6: bool,
-    pub(super) connectivity: [u32; 2],
+pub(in crate::bigpicture) struct EthernetWitness {
+    pub(in crate::bigpicture) carrier: bool,
+    pub(in crate::bigpicture) ip4: Option<String>,
+    pub(in crate::bigpicture) ip6: Option<String>,
+    pub(in crate::bigpicture) default4: bool,
+    pub(in crate::bigpicture) default6: bool,
+    pub(in crate::bigpicture) connectivity: [u32; 2],
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(super) fn ethernet_samples(raw: &str) -> Option<Vec<EthernetSample>> {
+pub(in crate::bigpicture) fn ethernet_samples(raw: &str) -> Option<Vec<EthernetSample>> {
     let mut wired = Vec::new();
     let mut paths = std::collections::BTreeSet::new();
     for sample in nmcli_device_samples(raw).into_values().filter(|row| row.is_ethernet()) {
@@ -1074,6 +1089,7 @@ pub(super) fn ethernet_samples(raw: &str) -> Option<Vec<EthernetSample>> {
                 gateway6: sample.ipv6.gateway,
                 dns: sample.detail.dns,
                 link_rate_kbps: None,
+                reachability: EthernetReachability::Unknown,
             },
         });
     }
@@ -1081,7 +1097,44 @@ pub(super) fn ethernet_samples(raw: &str) -> Option<Vec<EthernetSample>> {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(super) fn project_ethernet(
+fn classify_ethernet_reachability(
+    witness: &EthernetWitness,
+    v4: Option<u8>,
+    v6: Option<u8>,
+    single_family_no_internet: bool,
+) -> EthernetReachability {
+    let usable = [witness.ip4.is_some() && v4.is_some(), witness.ip6.is_some() && v6.is_some()];
+    let mut values = witness.connectivity.map(|code| (1..=4).contains(&code).then_some(code as u8));
+    // Require a usable address on the same address family before accepting
+    // Portal/Limited/Full. Never borrow the other family's address.
+    for (value, present) in values.iter_mut().zip(usable) {
+        if !present && matches!(*value, Some(2..=4)) {
+            *value = None;
+        }
+    }
+    // Link-local IPv4 or link-local/ULA-only IPv6 are valid local addresses,
+    // not independent proof of Full Internet reachability.
+    if values[0] == Some(4) && v4 != Some(1) {
+        values[0] = None;
+    }
+    if values[1] == Some(4) && v6 != Some(2) {
+        values[1] = None;
+    }
+    if values.contains(&Some(4)) {
+        EthernetReachability::Full
+    } else if values == [Some(1), Some(1)] || single_family_no_internet {
+        EthernetReachability::NoInternet
+    } else if values.contains(&Some(2)) {
+        EthernetReachability::Portal
+    } else if values.contains(&Some(3)) {
+        EthernetReachability::Limited
+    } else {
+        EthernetReachability::Unknown
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) fn project_ethernet(
     samples: Vec<EthernetSample>, witnesses: Vec<EthernetWitness>,
 ) -> Option<EthernetReadback> {
     use EthernetStatus::*;
@@ -1118,9 +1171,12 @@ pub(super) fn project_ethernet(
                 let claims_default = witness.default4 || witness.default6;
                 let has_default_config = (witness.default4 && witness.ip4.is_some())
                     || (witness.default6 && witness.ip6.is_some());
-                let has_usable_v4 = witness.ip4.is_some() && ipv4_host_rank(&scoped.ipv4).is_some();
-                let has_usable_v6 = witness.ip6.is_some()
-                    && scoped.ipv6.is_some_and(|(ip, bits)| bits <= 128 && ipv6_scope_rank(ip).is_some());
+                let v4 = ipv4_host_rank(&scoped.ipv4);
+                let v6 = scoped.ipv6
+                    .filter(|&(_, bits)| bits <= 128)
+                    .and_then(|(ip, _)| ipv6_scope_rank(ip));
+                let has_usable_v4 = witness.ip4.is_some() && v4.is_some();
+                let has_usable_v6 = witness.ip6.is_some() && v6.is_some();
                 let single_family_no_internet = match (&witness.ip4, &witness.ip6) {
                     (Some(_), None) => has_usable_v4
                         && witness.connectivity[0] == 1
@@ -1132,6 +1188,9 @@ pub(super) fn project_ethernet(
                         && matches!(witness.connectivity[0], 0 | 1),
                     _ => false,
                 };
+                scoped.reachability = classify_ethernet_reachability(
+                    &witness, v4, v6, single_family_no_internet,
+                );
                 routes.push((scoped, claims_default, has_default_config));
                 if witness.connectivity == [1, 1] || single_family_no_internet {
                     NoInternet
