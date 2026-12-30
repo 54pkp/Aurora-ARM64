@@ -28380,8 +28380,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let sc = bp.scroller(&key);
         (sc.target - sc.pos).abs() > 0.5
     };
+    let explicit_scroll = wheel != 0.0 || nudge != 0.0;
     let prepend = chat_history::restore_prepend(bp, ui, f, target, area,
-        follow || wheel != 0.0 || nudge != 0.0 || motion);
+        follow || explicit_scroll || motion, explicit_scroll);
     let sc = bp.scroller(&key);
     if let Some(offset) = prepend {
         sc.pos = offset;
@@ -28416,7 +28417,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     chat_history::record_prepend(bp, ui, f, target, area, pos, follow, max > 1.0);
     // The scroll target may reach the bottom before the animated viewport does.
     let visible = connected && !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
-        && f.app.state.phase == client::state::Phase::LoggedIn;
+        && f.app.state.phase == client::state::Phase::LoggedIn
+        && !chat_history::reader_bookmark_pending(bp, ui.ctx(), f, target);
     let tail = messages.last().map(|m| m.1);
     // Match the exact laid tail (not another same-second row or merely the
     // scroll target). A private hidden invite is not evidence of its body read.
