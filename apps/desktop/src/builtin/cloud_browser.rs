@@ -28,6 +28,28 @@ pub(super) fn file_size_label(file: &model::CloudFile) -> String {
     file.size_for_display().map_or_else(|| "\u{2014}".to_string(), ui::bytes)
 }
 
+/// Sort the view, not the admitted report. A zero or future timestamp
+/// has no display date; exact path casing breaks ties without folding keys.
+pub(super) fn date_order(files: &[model::CloudFile], now: u64) -> Vec<usize> {
+    let date = |time| (time != 0 && time <= now).then_some(time);
+    let mut order: Vec<_> = (0..files.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let a = &files[a];
+        let b = &files[b];
+        date(b.time)
+            .cmp(&date(a.time))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.raw.cmp(&b.raw))
+    });
+    order
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RefreshScroll {
+    Start,
+    ReportRow(usize),
+}
+
 #[derive(Default)]
 pub(crate) struct Browser {
     scope: Option<(u64, u32, PathBuf)>,
@@ -43,7 +65,7 @@ pub(crate) struct Browser {
     return_focus: Option<(egui::Id, egui::Id, u64)>,
     visible_row: Option<ListedFile>,
     refresh_view: Option<RefreshView>,
-    restore_row: Option<usize>,
+    restore_scroll: Option<RefreshScroll>,
     reviewed_row: Option<ListedFile>,
     readback: Option<(String, Readback)>,
     frame: Option<u64>,
@@ -277,7 +299,7 @@ impl Browser {
     fn clear_view(&mut self) {
         self.visible_row = None;
         self.refresh_view = None;
-        self.restore_row = None;
+        self.restore_scroll = None;
         self.reviewed_row = None;
         self.readback = None;
     }
@@ -311,8 +333,17 @@ impl Browser {
         self.refresh_view = view;
     }
 
-    pub(super) fn take_refresh_row(&mut self) -> Option<usize> {
-        self.restore_row.take()
+    pub(super) fn take_refresh_scroll(&mut self) -> Option<RefreshScroll> {
+        self.restore_scroll.take()
+    }
+
+    /// The UI request can precede the actor's CloudSyncing event. Don't
+    /// paint old aggregate values under a new, unresolved browser check.
+    pub(super) fn blocks_capacity(&self, owner: u64, epoch: u64, app: u32, dir: &Path, frame: u64) -> bool {
+        self.bound_epoch == Some(epoch)
+            && self.scope.as_ref().is_some_and(|(o, a, d)| (*o, *a, d.as_path()) == (owner, app, dir))
+            && self.frame.is_some_and(|last| frame >= last && frame - last <= 1)
+            && (self.submitted || matches!(self.phase, Phase::Sent(_) | Phase::Checking | Phase::Failed))
     }
 
     pub(super) fn readback(&self) -> Option<(&str, Readback)> {
@@ -393,8 +424,9 @@ impl Browser {
                 self.listed_stamp=Some(stamp);
                 if let Some(view) = self.refresh_view.take().filter(|view| stamp.turn > view.after_turn) {
                     self.open = true;
-                    self.restore_row = view.reviewed.as_ref().and_then(|row| row.exact_index(report))
+                    let row = view.reviewed.as_ref().and_then(|row| row.exact_index(report))
                         .or_else(|| view.anchor.as_ref().and_then(|row| row.exact_index(report)));
+                    self.restore_scroll = Some(row.map_or(RefreshScroll::Start, RefreshScroll::ReportRow));
                     self.readback = view.reviewed.map(|row| {
                         let result = Readback::from_report(&row, report);
                         (row.name, result)
@@ -412,7 +444,7 @@ impl Browser {
         self.selection = None;
         self.selection_origin = None;
         self.return_focus = None;
-        self.restore_row = None;
+        self.restore_scroll = None;
         self.readback = None;
         self.checking_stamp=None;self.listed_stamp=None;
         // Delete is followed by a Check. Surface a failed, conflicting, or changed
@@ -933,7 +965,7 @@ mod tests {
         browser.remember_visible_row(&report.files[643]);
         let origin = browser.list_identity().unwrap();
         browser.refresh(now);
-        assert!(!browser.open && browser.selection.is_none() && browser.take_refresh_row().is_none());
+        assert!(!browser.open && browser.selection.is_none() && browser.take_refresh_scroll().is_none());
 
         // Cached prior completion cannot reopen this view. The fresh check
         // moves the exact row, without carrying its old control identity.
@@ -948,8 +980,8 @@ mod tests {
         browser.bind_current(&state, 10, dir, 2, true);
         assert!(browser.open && browser.listed_current(&state, &report));
         assert_ne!(browser.list_identity(), Some(origin));
-        assert_eq!(browser.take_refresh_row(), Some(143));
-        assert_eq!(browser.take_refresh_row(), None);
+        assert_eq!(browser.take_refresh_scroll(), Some(RefreshScroll::ReportRow(143)));
+        assert_eq!(browser.take_refresh_scroll(), None);
         assert!(browser.selection.is_none() && browser.readback().is_none());
         assert!(browser.confirm(&report, 3).is_none());
     }
@@ -987,7 +1019,7 @@ mod tests {
             browser.finish_with_stamp(stamp(1, 2, true), &fresh);
             assert!(browser.open && browser.listed(&fresh));
             assert_eq!(browser.readback(), Some(("prefix/one", expected)));
-            assert_eq!(browser.take_refresh_row(), restore);
+            assert_eq!(browser.take_refresh_scroll(), restore.map(RefreshScroll::ReportRow));
             assert!(browser.selection.is_none() && !browser.submitted);
             assert!(browser.confirm(&fresh, 5).is_none(), "readback is not a command ticket");
         }
@@ -999,7 +1031,96 @@ mod tests {
         browser.bind(1, 10, Path::new("/a"), 5, false);
         browser.start_with_stamp(stamp(1, 2, false), now);
         browser.finish_with_stamp(stamp(1, 2, true), &report);
-        assert!(!browser.open && browser.take_refresh_row().is_none());
+        assert!(!browser.open && browser.take_refresh_scroll().is_none());
+    }
+
+    #[test]
+    fn w52_date_order_retains_exact_paths_and_quota_metadata() {
+        let make = |raw: &str, name: &str, time, size, size_reported| model::CloudFile {
+            raw: raw.into(), name: name.into(), time, size, size_reported,
+        };
+        let mut report = sample();
+        report.files = vec![
+            make("dir/a.sav", "a.sav", 22, 0, false),
+            make("dir/A.sav", "A.sav", 22, 0, true),
+            make("old/item", "older", 10, 15, true),
+            make("dir//new", "middle", 50, 4, true),
+            make("dir/no-time", "before", 0, 17, true),
+            make("dir/future", "future", 101, 21, true),
+        ];
+        report.cloud_files = 6;
+        let copy = report.clone();
+        assert_eq!(date_order(&report.files, 100), [3, 1, 0, 2, 4, 5]);
+        assert_eq!(date_order(&report.files, 101), [5, 3, 1, 0, 2, 4]);
+        assert!(same_report(&report, &copy), "view ordering did not change exact report fields");
+        assert!(single_selectable(&report, "dir/A.sav"));
+        assert!(single_selectable(&report, "dir/a.sav"));
+        assert_eq!(report.files[1].reported_size(), Some(0));
+        assert_eq!(report.files[0].reported_size(), None);
+        assert!(date_order(&[], 100).is_empty());
+    }
+
+    #[test]
+    fn w52_sorted_refresh_tracks_the_exact_report_row_then_resets_after_empty() {
+        let now = Instant::now();
+        let mut b = selected();
+        b.selection = None;
+        let mut report = sample();
+        let mut fresh = report.clone();
+        // Only the exact first file keeps its metadata; its report index and
+        // visual position are distinct.
+        fresh.files[1].time = 200;
+        b.remember_visible_row(&report.files[0]);
+        b.refresh(now);
+        b.start_with_stamp(stamp(1, 2, false), now);
+        fresh.finished += 1;
+        b.finish_with_stamp(stamp(1, 2, true), &fresh);
+        assert!(b.open && b.listed(&fresh));
+        assert_eq!(date_order(&fresh.files, 200), [1, 0]);
+        assert_eq!(b.take_refresh_scroll(), Some(RefreshScroll::ReportRow(0)));
+        assert!(b.selection.is_none() && b.confirm(&fresh, 5).is_none());
+
+        b.remember_visible_row(&fresh.files[0]);
+        b.refresh(now);
+        b.start_with_stamp(stamp(1, 3, false), now);
+        fresh.files.clear();
+        fresh.cloud_files = 0;
+        fresh.finished += 1;
+        b.finish_with_stamp(stamp(1, 3, true), &fresh);
+        assert!(b.open && b.listed(&fresh));
+        assert_eq!(b.take_refresh_scroll(), Some(RefreshScroll::Start));
+        assert!(b.take_refresh_scroll().is_none());
+
+        b.refresh(now);
+        b.start_with_stamp(stamp(1, 4, false), now);
+        report.finished = fresh.finished + 1;
+        b.finish_with_stamp(stamp(1, 4, true), &report);
+        assert_eq!(b.take_refresh_scroll(), Some(RefreshScroll::Start));
+        assert!(b.selection.is_none() && b.confirm(&report, 5).is_none());
+    }
+
+    #[test]
+    fn w52_local_readout_wait_and_error_withhold_only_current_capacity() {
+        let now = Instant::now();
+        let dir = Path::new("/a");
+        let mut b = selected();
+        assert!(!b.blocks_capacity(1, 1, 10, dir, 4));
+        b.refresh(now);
+        for (o, e, a, d, f) in [
+            (2, 1, 10, "/a", 4), (1, 2, 10, "/a", 4), (1, 1, 11, "/a", 4),
+            (1, 1, 10, "/b", 4), (1, 1, 10, "/a", 3), (1, 1, 10, "/a", 6),
+        ] {
+            assert!(!b.blocks_capacity(o, e, a, Path::new(d), f));
+        }
+        assert!(b.blocks_capacity(1, 1, 10, dir, 5), "before CloudSyncing");
+        assert!(b.waiting(now + Duration::from_secs(13)).is_none());
+        assert!(b.failed() && b.blocks_capacity(1, 1, 10, dir, 5));
+        b.request(now);
+        b.start_with_stamp(stamp(1, 2, false), now);
+        assert!(b.blocks_capacity(1, 1, 10, dir, 5), "during a current check");
+        let fresh = sample();
+        b.finish_with_stamp(stamp(1, 2, true), &fresh);
+        assert!(b.listed(&fresh) && !b.blocks_capacity(1, 1, 10, dir, 5));
     }
 
     #[test]
