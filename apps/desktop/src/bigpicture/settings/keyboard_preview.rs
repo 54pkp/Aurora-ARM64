@@ -639,7 +639,7 @@ mod tests {
         let scope=Scope {visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),
             owner:42,epoch:1,wake:current_wake_epoch()};
         let mut visit=Visit {scope,prefs:bp.settings.osk_prefs.clone(),scroll:(37.,51.),
-            opened:0,painted:Some(1),back:true,touch:None,geometry:Default::default()};
+            opened:0,painted:Some(1),back:true,touch:None,geometry:Default::default(),keys:Default::default()};
         let box_rect=Rect::from_min_size(pos2(20.,20.),vec2(70.,60.));
         assert!(!visit.touch_close(2,box_rect,Some(box_rect.center()),true,true,false,true));
 
