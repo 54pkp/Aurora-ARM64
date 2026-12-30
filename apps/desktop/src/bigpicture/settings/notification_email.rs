@@ -594,6 +594,26 @@ mod tests {
     }
 
     #[test]
+    fn w52_matrix_touch_at_150_requires_the_original_category_control_and_bounds() {
+        let s=stamp();
+        let slot=egui::vec2(60.0,44.0)*1.5;
+        let rect=egui::Rect::from_min_size(egui::pos2(400.0,110.0),slot);
+        let hit=HitProof{key:option_key(EmailOption::WishlistSales).unwrap(),
+            face:Face::Toggle{value:Some(true),enabled:true},rect};
+        let prior=Painted{stamp:s,visible:true,visible_keys:vec![hit.key],hits:vec![hit]};
+        let next=Stamp{frame:s.frame+1,pass:s.pass+1,..s};
+        assert!(stable_hit(Some(&prior),next,hit));
+        // Same position but a new subsection's cell; same option but a
+        // changed row/column; or a newly masked/disabled option.
+        assert!(!stable_hit(Some(&prior),next,HitProof{key:option_key(EmailOption::SeasonalPromo).unwrap(),..hit}));
+        for shift in [egui::vec2(slot.x,0.0),egui::vec2(0.0,slot.y)] {
+            assert!(!stable_hit(Some(&prior),next,HitProof{rect:rect.translate(shift),..hit}));
+        }
+        assert!(!stable_hit(Some(&prior),next,HitProof{face:Face::Toggle{value:None,enabled:false},..hit}));
+        assert_eq!(geometry(rect,rect.translate(egui::vec2(0.0,1.0))),(true,false));
+    }
+
+    #[test]
     fn w52_email_ui_painted_confirmation_requires_second_frame_same_scope_and_geometry() {
         let s=stamp();
         let rect=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(300.0,50.0));
