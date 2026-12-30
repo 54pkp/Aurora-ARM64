@@ -385,7 +385,7 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
             ui.painter().rect_filled(screen,0.0,Color32::BLACK);
         });
-        output.textures_delta.clear();
+        crate::test_textures::finish_frame(&ctx, &mut output);
         output.shapes.push(ClippedShape::new(screen, Shape::Callback(egui::PaintCallback {
             rect:screen, callback:std::sync::Arc::new(()),
         })));

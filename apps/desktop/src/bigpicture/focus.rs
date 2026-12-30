@@ -3684,7 +3684,7 @@ mod tests {
                 focus.item(ui, b, rb, screen, Place::Page);
                 focus.paint_ring(ui, &Theme::default(), 1.42, 4.0, clip);
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
         };
         // Consume egui's independent startup repaint before counting the ring's.

@@ -626,7 +626,7 @@ mod tests {
                 draft.refresh_snapshot(ctx.cumulative_frame_nr(),Some(actual));
                 close=draw_draft(draft,ui,screen,scale,&input);
             });
-            output.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut output);
             close
         };
         assert!(!paint(&mut draft,&actual,1.5,&[]));
