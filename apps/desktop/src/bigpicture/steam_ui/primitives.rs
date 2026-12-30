@@ -1816,6 +1816,27 @@ pub(super) fn sp_button_with_hit_floor(
     scale: f32,
     min_hit_points: f32,
 ) -> Hit {
+    sp_button_paint(ui, focus, id, rect, clip, icon, label, kind, progress, scale,
+        min_hit_points, 1.0)
+}
+
+/// Keep the existing native button and action icon geometry with independent
+/// text sizing for surfaces whose text percentage does not change UI scale.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sp_button_with_text_scale(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    icon: Option<&str>, label: &str, kind: SpButtonKind, scale: f32, text_factor: f32,
+) -> Hit {
+    sp_button_paint(ui, focus, id, rect, clip, icon, label, kind, None, scale,
+        paint::MIN_HIT_TARGET_PX, text_factor)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sp_button_paint(
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, icon: Option<&str>,
+    label: &str, kind: SpButtonKind, progress: Option<f32>, scale: f32,
+    min_hit_points: f32, text_factor: f32,
+) -> Hit {
     if !rect_is_finite(rect) {
         return empty_hit();
     }
@@ -1985,7 +2006,7 @@ pub(super) fn sp_button_with_hit_floor(
         } else if let Some(lg) = layout_single_line(
             p,
             label,
-            w::font_bold(SpTypography::FIELD_LABEL * s),
+            w::font_bold(SpTypography::FIELD_LABEL * s * text_factor),
             ink,
             (rect.width() - 8.0 * s).max(1.0),
         ) {
@@ -2017,7 +2038,7 @@ pub(super) fn sp_button_with_hit_floor(
             &upper,
             0.0,
             TextFormat {
-                font_id: w::font_bold(SpTypography::PLAY_BUTTON * s),
+                font_id: w::font_bold(SpTypography::PLAY_BUTTON * s * text_factor),
                 extra_letter_spacing: 1.0 * s,
                 color: ink,
                 ..Default::default()
@@ -2032,7 +2053,7 @@ pub(super) fn sp_button_with_hit_floor(
         layout_single_line(
             p,
             label,
-            w::font_bold(SpTypography::FIELD_LABEL * s),
+            w::font_bold(SpTypography::FIELD_LABEL * s * text_factor),
             ink,
             max_label_w,
         )
