@@ -2524,10 +2524,11 @@ fn played_receipt_current(
 
 // The *same map* determines ranked order and dates shown on both types of
 // cards; nothing is cached or emitted under another owner or copy.
-fn storage_played_dates(bp: &BigPicture, f: &Frame, ctx: &egui::Context, entry: &StorageEntry,
+fn storage_played_dates(bp: &BigPicture, f: &Frame, ctx: &egui::Context, projection: &storage_details::CopyProjection<'_>,
     volume: Option<&storage_details::VolumeKey>, phase: PlayedPhase) -> storage_top_apps::PlayedDates
 {
     if !bp.is_steam_skin() || f.app.demo { return Default::default(); }
+    let entry = projection.entry;
     let Some(volume) = volume.filter(|v| v.root == entry.path) else { return Default::default(); };
     let current = StorageCardScope::current(bp, f, ctx);
     let witnessed = storage_probe_state(ctx).is_some_and(|state| {
@@ -2551,8 +2552,16 @@ fn storage_played_dates(bp: &BigPicture, f: &Frame, ctx: &egui::Context, entry: 
             current_games.entry(g.app_id).or_default().push(g);
         }
     }
-    current_games.into_iter().filter_map(|(app_id, games)| {
-        let cached = storage_top_apps::unambiguous_copy(entry, app_id)?;
+    project_copy_dates(projection, current_games, matching_owner, now)
+}
+
+pub(super) fn project_copy_dates(projection: &storage_details::CopyProjection<'_>,
+    installed_index: std::collections::BTreeMap<model::AppId,Vec<&model::InstalledGame>>,
+    matching_owner: bool, now: Option<u64>) -> storage_top_apps::PlayedDates
+{
+    let entry = projection.entry;
+    installed_index.into_iter().filter_map(|(app_id, games)| {
+        let cached = projection.get(app_id)?;
         let date = copy_played_date(cached, &entry.path, &games, matching_owner, now)?;
         Some((app_id, date))
     }).collect()
@@ -2572,22 +2581,30 @@ fn publish_storage_first_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
 }
 
 fn publish_storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
-    entry: &StorageEntry, selected: &storage_details::ReadOnlyLibrarySelection, rows: &[Row],
+    projection: &storage_details::CopyProjection<'_>, selected: &storage_details::ReadOnlyLibrarySelection, rows: &[Row],
     titles: storage_top_apps::VolumeTitles<'_>, dates: &storage_top_apps::PlayedDates)
 {
     if !bp.is_steam_skin() || f.app.demo || selected.volume().is_none() { return; }
     // Still the same Ready scan; first-screen readouts use a separate cache.
     let current = StorageCardScope::current(bp, f, ctx);
+    let cards = project_storage_copy_cards(projection, selected, rows, titles, dates);
+    store_storage_cards(ctx, current, cards);
+}
+
+pub(super) fn project_storage_copy_cards(projection: &storage_details::CopyProjection<'_>,
+    selected: &storage_details::ReadOnlyLibrarySelection, rows: &[Row],
+    titles: storage_top_apps::VolumeTitles<'_>, dates: &storage_top_apps::PlayedDates) -> StorageCards
+{
     let mut cards = std::collections::HashMap::new();
     for row in rows {
         let Row::Button { act: Act::InspectStorageCopy(copy), .. } = row else { continue };
         if &copy.volume != selected { continue; }
-        if let Some(mut card) = storage_details::storage_copy_card(entry, copy, dates.get(&copy.app_id).copied()) {
+        if let Some(mut card) = storage_details::indexed_storage_card(projection, copy, dates.get(&copy.app_id).copied()) {
             titles.apply(copy.app_id, &mut card.title);
             cards.insert(copy.row_id(), card);
         }
     }
-    store_storage_cards(ctx, current, std::sync::Arc::new(cards));
+    std::sync::Arc::new(cards)
 }
 
 pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
@@ -3071,7 +3088,8 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
         return;
     }
     let titles = storage_top_apps::VolumeTitles::current(&f.app.state, bp.is_steam_skin() && !f.app.demo);
-    let played = storage_played_dates(bp, f, ctx, &entries[*index], Some(selected), PlayedPhase::First);
+    let projection = storage_details::CopyProjection::new(&entries[*index]);
+    let played = storage_played_dates(bp, f, ctx, &projection, Some(selected), PlayedPhase::First);
     let cards = storage_details::append_first_observed_rows(out, ctx, selected, &entries[*index], bp.is_steam_skin(), titles, &played);
     publish_storage_first_cards(bp, f, ctx, cards, &played);
 }
@@ -3239,15 +3257,12 @@ fn append_storage_volume(
         storage_media_rows(bp, f, ctx, &selected)
     } else { Vec::new() };
     let titles = storage_top_apps::VolumeTitles::current(&f.app.state, bp.is_steam_skin() && !f.app.demo);
-    let played = storage_played_dates(bp, f, ctx, entry, key.as_ref(),
+    let projection = storage_details::CopyProjection::new(entry);
+    let played = storage_played_dates(bp, f, ctx, &projection, key.as_ref(),
         if retained.is_some() { PlayedPhase::Retained } else { PlayedPhase::Ready });
-    let valid = if retained.is_some() {
-        storage_details::append_retained_rows(out, ctx, &selected, snapshot,
-            |copy| Act::InspectStorageCopy(copy.clone()), titles, &played)
-    } else {
-        storage_details::append_measured_rows(out, ctx, &selected, snapshot, &media,
-            |copy| Act::InspectStorageCopy(copy.clone()), titles, &played)
-    };
+    let valid = storage_details::append_observed_rows_phase(out, ctx, &selected, snapshot,
+        |copy| Act::InspectStorageCopy(copy.clone()), titles, retained.is_some(), &media, &played,
+        Some(&projection), |row| storage_media_display_row(row, &selected, storage_media_owner(f)));
     if !valid {
         if retained.is_some() { out.push(unavailable_install_drive(t!("Scanning…"), t!("Scanning…").into())); }
         else { append_default_install_drive(out, bp, f, ctx, receipt, entries, &options); }
@@ -3255,13 +3270,11 @@ fn append_storage_volume(
     }
     let drive_label = entry.mount_summary.kind.label(locale);
     if bp.is_steam_skin() {
-        publish_storage_copy_cards(bp, f, ctx, entry, &selected, out, titles, &played);
+        publish_storage_copy_cards(bp, f, ctx, &projection, &selected, out, titles, &played);
         if retained.is_some() {
             for action in StorageMediaAction::BROWSE {
                 out.push(Row::Info { label: action.label().into(), value: t!("Scanning…").into() });
             }
-        } else {
-            append_storage_media_rows(out, f, &selected, media);
         }
     }
     if bp.is_steam_skin() {
@@ -3395,28 +3408,24 @@ fn storage_media_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     rows
 }
 
-fn append_storage_media_rows(out: &mut Vec<Row>, f: &Frame,
-    selected: &storage_details::ReadOnlyLibrarySelection, media: Vec<StorageMediaRow>)
+pub(super) fn storage_media_display_row(row: &StorageMediaRow,
+    selected: &storage_details::ReadOnlyLibrarySelection, origin: Option<(u64, u64)>) -> Row
 {
-    for row in media {
-        if row.enabled {
-            let action = row.action;
-            let selection = selected.clone();
-            let origin = storage_media_owner(f);
-            let value = row.value();
-            let label = if value.is_empty() { action.label().to_owned() }
-                else { format!("{} · {value}", action.label()) };
-            out.push(Row::Button {
-                key: action.row_key(selected), icon: icons::CAMERA, label, danger: false, checked: false,
-                act: act(move |bp, f, ctx| {
-                    if origin.is_some() && storage_media_owner(f) == origin {
-                        activate_storage_media(bp, f, ctx, &selection, action, false);
-                    }
-                }),
-            });
-        } else {
-            out.push(Row::Info { label: row.action.label().into(), value: row.value() });
-        }
+    if !row.enabled {
+        return Row::Info { label: row.action.label().into(), value: row.value() };
+    }
+    let action = row.action;
+    let selection = selected.clone();
+    let value = row.value();
+    let label = if value.is_empty() { action.label().to_owned() }
+        else { format!("{} · {value}", action.label()) };
+    Row::Button {
+        key: action.row_key(selected), icon: icons::CAMERA, label, danger: false, checked: false,
+        act: act(move |bp, f, ctx| {
+            if origin.is_some() && storage_media_owner(f) == origin {
+                activate_storage_media(bp, f, ctx, &selection, action, false);
+            }
+        }),
     }
 }
 
