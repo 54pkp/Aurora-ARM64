@@ -263,13 +263,27 @@ pub struct Inventory {
     last_listings_refresh: Option<Instant>,
 }
 
-fn inventory_location(arg: Option<&str>) -> (Option<SteamId>, Option<AppId>, Option<u64>) {
+pub(crate) fn inventory_location(
+    arg: Option<&str>,
+) -> (Option<SteamId>, Option<AppId>, Option<u64>, Option<u64>) {
+    let nonzero = |s: &str| s.parse::<u64>().ok().filter(|&v| v != 0);
     let mut parts = arg.unwrap_or_default().split('/');
-    let owner = parts.next().and_then(|s| s.parse::<SteamId>().ok()).filter(|&v| v != 0);
+    let owner = parts.next().and_then(nonzero);
     let app = parts.next().and_then(|s| s.parse::<AppId>().ok()).filter(|&v| v != 0);
-    let asset = parts.next().and_then(|s| s.parse::<u64>().ok()).filter(|&v| v != 0);
-    let asset = asset.filter(|_| owner.is_some() && app.is_some() && parts.next().is_none());
-    (owner, app, asset)
+    if owner.is_none() || app.is_none() {
+        return (owner, app, None, None);
+    }
+    let next = parts.next();
+    if let Some(context) = next.and_then(|s| s.strip_prefix('@')) {
+        let context = nonzero(context);
+        let asset = parts.next().and_then(nonzero);
+        if parts.next().is_none() && context.is_some() {
+            return (owner, app, context, asset);
+        }
+        return (owner, None, None, None);
+    }
+    let asset = next.and_then(nonzero).filter(|_| parts.next().is_none());
+    (owner, app, None, asset)
 }
 
 fn inventory_price(state: &client::State, app: AppId, item: &InventoryItem, currency: Option<i32>) -> Option<u64> {
@@ -295,6 +309,18 @@ fn linked_inventory_item(
         return None;
     }
     inv.items.iter().find(|i| i.asset_id == asset && i.context_id == cx)
+}
+
+fn has_inventory_rows(inv: &model::Inventory, cx: u64) -> bool {
+    inv.items.iter().any(|i| i.asset_id != 0 && i.context_id == cx)
+}
+
+/// Similar class IDs are not evidence of equal per-asset trade or market holds.
+type StackKey<'a> = (u64, &'a str, &'a str, bool, bool, bool, u32, u32, &'a [String]);
+
+fn stack_key(item: &InventoryItem) -> StackKey<'_> {
+    (item.class_id, &item.name, &item.market_hash_name, item.tradable, item.marketable,
+        item.commodity, item.trade_hold_days, item.market_hold_days, &item.owner_notes)
 }
 
 impl Extension for Inventory {
@@ -326,7 +352,7 @@ impl Extension for Inventory {
             self.view = View::Listings;
             return;
         }
-        let (owner, app, asset) = inventory_location(arg);
+        let (owner, app, context, asset) = inventory_location(arg);
         let same_owner = self.owner == owner || (self.active_account != 0
             && self.resolved_owner(self.active_account) == owner.unwrap_or(self.active_account));
         self.owner = owner;
@@ -345,10 +371,17 @@ impl Extension for Inventory {
         }
         if let Some(app) = app {
             self.view = View::Items;
-            self.want_asset = asset;
-            if same_owner && self.app.is_some_and(|(current, _)| current == app) {
-                // Keep the chosen context, filters and outstanding quote queue.
-                if let Some(asset) = asset { self.select_item(Some(asset)); }
+            if let Some(cx) = context {
+                if self.app != Some((app, cx)) {
+                    self.select_tab(app, cx);
+                } else {
+                    self.want_app = None;
+                }
+                if asset.is_some() { self.select_item(None); }
+            } else if same_owner && self.app.is_some_and(|(current, _)| current == app) {
+                // A legacy route keeps its chosen context, but the asset ID
+                // does not become selected until the exact snapshot proves it.
+                if asset.is_some() { self.select_item(None); }
                 self.want_app = None;
             } else {
                 self.tags.clear();
@@ -357,6 +390,7 @@ impl Extension for Inventory {
                 self.app = None;
                 self.select_item(None);
             }
+            self.want_asset = asset;
         }
     }
 
@@ -562,9 +596,15 @@ impl Extension for Inventory {
                 }
                 return;
             }
-            if inv.items.is_empty() {
+            if !has_inventory_rows(&inv, cx) {
                 self.select_item(None);
-                w::empty(ui, &t, icons::BACKPACK, t!("No items here"), t!("Items from this game will show up here."));
+                if inv.total == 0 && inv.items.is_empty() {
+                    w::empty(ui, &t, icons::BACKPACK, t!("No items here"), t!("Items from this game will show up here."));
+                } else {
+                    // A positive count or out-of-scope rows do not prove an
+                    // empty category. Keep exact-item intent for late data.
+                    w::empty(ui, &t, icons::WARNING, t!("Couldn't load this inventory"), "");
+                }
                 return;
             }
 
@@ -822,12 +862,13 @@ impl Inventory {
         let linked_visible = self.want_asset.is_some_and(|asset| filtered.iter().any(|i| i.asset_id == asset));
         let mut items: Vec<(&InventoryItem, u64)> = Vec::new();
         if self.group {
-            let mut index: std::collections::HashMap<(u64, &str, &str, bool, bool), usize> = Default::default();
+            let mut index: std::collections::HashMap<StackKey<'_>, usize> = Default::default();
             for i in filtered {
-                match index.get(&(i.class_id, i.name.as_str(), i.market_hash_name.as_str(), i.tradable, i.marketable)) {
+                let key = stack_key(i);
+                match index.get(&key) {
                     Some(&k) => items[k].1 = items[k].1.saturating_add(i.amount),
                     None => {
-                        index.insert((i.class_id, i.name.as_str(), i.market_hash_name.as_str(), i.tradable, i.marketable), items.len());
+                        index.insert(key, items.len());
                         items.push((i, i.amount));
                     }
                 }
@@ -845,11 +886,7 @@ impl Inventory {
         // Grouping may show a sibling with the same name/class. Point
         // the stack at the exact requested asset, never its lookalike.
         if self.group && linked_visible && let Some(exact) = linked
-            && let Some((representative, _)) = items.iter_mut().find(|(i, _)| {
-                i.class_id == exact.class_id && i.name == exact.name &&
-                i.market_hash_name == exact.market_hash_name && i.tradable == exact.tradable &&
-                i.marketable == exact.marketable
-            })
+            && let Some((representative, _)) = items.iter_mut().find(|(i, _)| stack_key(i) == stack_key(exact))
         {
             *representative = exact;
         }
@@ -859,6 +896,11 @@ impl Inventory {
     pub(crate) fn strip_tiles<'a>(&self, state: &'a client::State, owner: SteamId,
         app: AppId, cx: u64) -> Vec<(&'a InventoryItem, u64)> {
         let Some(inv) = scoped_inventory(state, owner, app, cx).filter(|i| i.error.is_none()) else { return Vec::new(); };
+        if self.want_asset.is_some() && self.app != Some((app, cx)) {
+            // Do not emit a page of items from the strip's guessed category
+            // while the requested category is unresolved.
+            return Vec::new();
+        }
         let currency = state.market_currency();
         self.visible_tiles(inv, cx, |item| inventory_price(state, app, item, currency))
     }
@@ -1042,7 +1084,9 @@ impl Inventory {
     /// Detect an owner change and clear drafts, filters, selections, and queued price lookups.
     fn sync_owner(&mut self, owner: SteamId, mine: bool) {
         if self.rendered_owner != 0 && self.rendered_owner != owner {
-            self.app = None;
+            // An explicit navigation already retires old scope in
+            // on_navigate. Keep the exact destination it just installed.
+            if self.owner != Some(owner) { self.app = None; }
             self.selected = None;
             self.search.clear();
             self.tags.clear();
@@ -1451,15 +1495,15 @@ mod inventory_write_tests {
 
     #[test]
     fn w38_asset_route_preserves_tab_filters_and_quotes() {
-        assert_eq!(inventory_location(Some("90/730/15")), (Some(90), Some(730), Some(15)));
+        assert_eq!(inventory_location(Some("90/730/15")), (Some(90), Some(730), None, Some(15)));
         for arg in ["90/730/0", "90/730/-4", "0/730/7", "90/0/7", "90/730/7/junk"] {
-            assert_eq!(inventory_location(Some(arg)).2, None);
+            assert_eq!(inventory_location(Some(arg)).3, None);
         }
         let mut ui = Inventory { active_account: 90, rendered_owner: 90, app: Some((730, 4)), ..Default::default() };
         ui.tags.entry("kind".into()).or_default().insert("a".into());
         ui.price_queue.push_back((730, "Existing quote".into()));
         ui.on_navigate("inventory", Some("90/730/15"));
-        assert_eq!(ui.strip_selection(90, 90), Some(((730, 4), Some(15))));
+        assert_eq!(ui.strip_selection(90, 90), Some(((730, 4), None)));
         assert_eq!(ui.want_asset, Some(15));
         assert_eq!((ui.tags.len(), ui.price_queue.len()), (1, 1));
         assert!(ui.strip_selection(91, 90).is_none());
@@ -1566,6 +1610,66 @@ mod inventory_write_tests {
         assert!(scoped_inventory(&state, 90, 730, 2).is_none());
         state.inventories.get_mut(&(90, 730, 2)).unwrap().context_id = 2;
         assert!(scoped_inventory(&state, 90, 730, 2).is_some_and(|snapshot| snapshot.items.is_empty()));
+    }
+
+    #[test]
+    fn exact_route_keeps_category_and_rejects_collision_before_the_right_snapshot() {
+        let mut page = Inventory {
+            active_account: 90, rendered_owner: 90, app: Some((730, 2)), selected: Some(42),
+            ..Default::default()
+        };
+        let mut state = client::State::default();
+        let mut old_item = sample_item(42);
+        old_item.owner_notes.push("restriction from old category".into());
+        state.inventories.insert((90, 730, 2), model::Inventory {
+            steam_id: 90, app_id: 730, context_id: 2, items: vec![old_item], total: 1,
+            ..Default::default()
+        });
+        page.on_navigate("inventory", Some("91/730/@4/42"));
+        page.sync_owner(91, false);
+        assert_eq!(page.strip_selection(90, 91), Some(((730, 4), None)));
+        assert_eq!(page.want_asset, Some(42));
+        assert!(page.strip_tiles(&state, 90, 730, 2).is_empty());
+        let mut current = sample_item(42);
+        current.context_id = 4;
+        current.owner_notes.push("restriction from current category".into());
+        let mut snapshot = model::Inventory {
+            steam_id: 91, app_id: 730, context_id: 4, total: 8, ..Default::default()
+        };
+        assert!(!has_inventory_rows(&snapshot, 4));
+        assert!(linked_inventory_item(&snapshot, 91, 730, 4, 42).is_none());
+        snapshot.items.push(current);
+        assert!(has_inventory_rows(&snapshot, 4));
+        assert_eq!(linked_inventory_item(&snapshot, 91, 730, 4, 42).unwrap().owner_notes[0],
+            "restriction from current category");
+        assert_eq!(inventory_location(Some("91/730/@4")), (Some(91), Some(730), Some(4), None));
+        assert_eq!(inventory_location(Some("91/730/@0/42")), (Some(91), None, None, None));
+    }
+
+    #[test]
+    fn grouping_never_shares_a_siblings_hold_hint_or_multiplies_a_repeat_page() {
+        let mut short = sample_item(41);
+        short.tradable = false;
+        short.trade_hold_days = 3;
+        short.owner_notes.push("short hold".into());
+        let mut long = short.clone();
+        long.asset_id = 42;
+        long.trade_hold_days = 7;
+        long.owner_notes[0] = "long hold".into();
+        let mut repeat = long.clone();
+        repeat.amount = 100;
+        repeat.owner_notes[0] = "late repeat".into();
+        let mut equivalent = short.clone();
+        equivalent.asset_id = 43;
+        let snapshot = model::Inventory {
+            steam_id: 90, app_id: 730, context_id: 2,
+            items: vec![short, long, repeat, equivalent], ..Default::default()
+        };
+        let page = Inventory { group: true, want_asset: Some(42), ..Default::default() };
+        let projected = page.visible_tiles(&snapshot, 2, |_| None);
+        assert_eq!(projected.iter().map(|(i, n)| (i.asset_id, *n)).collect::<Vec<_>>(),
+            vec![(41, 4), (42, 2)]);
+        assert_eq!(projected[1].0.owner_notes[0], "long hold");
     }
 
     fn sample_rules() -> model::fees::Rules {
