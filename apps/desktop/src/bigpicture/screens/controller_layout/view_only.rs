@@ -1287,13 +1287,22 @@ pub(super) fn draw_selected(
         }
     }
     let armed = armed && !drag_owned;
+    let mut surface_intent=None;
     for (i,(surface,label)) in [(ViewSurface::Desktop,t!("Desktop")),(ViewSurface::Gamepad,t!("Gamepad"))].into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(center_left+i as f32*(pill_w+gap),y),vec2(pill_w,pill_h));
-        if pill(ui,focus,scope.surface_id(surface),r,label,selection.surface==surface,armed,s)
-            && selection.surface!=surface {
-            return (r.bottom()-top,Some(ViewLayoutIntent::SelectSurface(surface)));
+        let hit=pill(ui,focus,scope.surface_id(surface),r,label,selection.surface==surface,armed&&surface_intent.is_none(),s);
+        // Both actual tab footprints are visible controls even if inactive
+        // or not currently armed. Only this small union is protected.
+        if steam_skin&&ui.is_visible()&&ui.opacity()>0.0 {
+            crate::shell::protect_visible_controller_view_tabs(ui.ctx(),r.intersect(clip));
+        }
+        if hit&&selection.surface!=surface&&surface_intent.is_none() {
+            surface_intent=Some(ViewLayoutIntent::SelectSurface(surface));
         }
     }
+    // Finish the real two-tab paint before returning any selection. A
+    // left-tab click must not erase the other receipt on its retiring pass.
+    if let Some(intent)=surface_intent {return (y+pill_h-top,Some(intent));}
     y += pill_h+gap;
     let doc = snapshot.displayed_document(selection);
     let source_group = doc.and_then(|doc| doc.group(selection));
@@ -1339,17 +1348,26 @@ pub(super) fn draw_selected(
         let title_w=(width-2.0*side-2.0*gap).max(1.0);
         let title=cfg_paint::summary_text(p,&progress,title_w,15.0*s,SpPalette::HIGH_EMPHASIS);
         let h=(38.0*s).max(44.0).max(title.size().y+4.0*s);
+        let mut group_intent=None;
         for (next,x) in [(false,left),(true,left+width-side)] {
             let label = if snapshot.pad_input { if next { "RB" } else { "LB" } }
                 else if next { "›" } else { "‹" };
             let r=Rect::from_min_size(pos2(x,y),vec2(side,h));
             let target=snapshot.shoulder_target(selection,if next {1}else{-1});
-            if pill(ui,focus,scope.group_button(next),r,label,false,armed,s) && selection!=target {
-                return (r.bottom()-top,Some(ViewLayoutIntent::SelectGroup(target.group,next)));
+            let hit=pill(ui,focus,scope.group_button(next),r,label,false,armed&&group_intent.is_none(),s);
+            // In pad group mode the actual LB/RB controls are these two
+            // buttons instead of the hidden top hints. Keep each separate.
+            if snapshot.pad_input&&steam_skin&&ui.is_visible()&&ui.opacity()>0.0 {
+                let control=if next{crate::shell::ControllerNoticeTop::RightShoulder}else{crate::shell::ControllerNoticeTop::LeftShoulder};
+                crate::shell::protect_visible_controller_top(ui.ctx(),control,r.intersect(clip));
+            }
+            if hit&&selection!=target&&group_intent.is_none() {
+                group_intent=Some(ViewLayoutIntent::SelectGroup(target.group,next));
             }
         }
         paint::line_galley(p,pos2(left+width*0.5,y+h*0.5),egui::Align2::CENTER_CENTER,
             &progress,title,SpPalette::HIGH_EMPHASIS);
+        if let Some(intent)=group_intent{return (y+h-top,Some(intent));}
         y += h+gap;
     }
     let diagram=Rect::from_min_size(pos2(left,y+gap),vec2(width,(width*0.30).max(1.0)));
@@ -2163,6 +2181,8 @@ mod tests {
                 assert_eq!(draw_selected(ui, &mut focus, 20.0, 0.0, 860.0, scale,
                     scope, &snapshot, &choice, ViewSelection::default(), false, true).1, None);
                 witness = crate::shell::painted_controller_notice_row(ui.ctx());
+                let tabs=crate::shell::painted_controller_view_tabs(ui.ctx()).expect("both actually painted selector tabs");
+                assert!(tabs.is_positive()&&ui.clip_rect().contains_rect(tabs));
             });
             output.textures_delta.clear();
             let binding = output.shapes.iter().find_map(|shape| match &shape.shape {
@@ -2185,6 +2205,7 @@ mod tests {
                 assert_eq!(draw_selected(ui, &mut focus, 20.0, 0.0, 860.0, scale,
                     scope, &snapshot, &choice, ViewSelection::default(), false, true).1, None);
                 clipped_witness = crate::shell::painted_controller_notice_row(ui.ctx());
+                assert!(crate::shell::painted_controller_view_tabs(ui.ctx()).is_none(),"offscreen tabs do not reserve stale pixels");
             });
             clipped.textures_delta.clear();
             let footprint = clipped_witness.expect("the visible description fragment is protected");
@@ -2197,9 +2218,191 @@ mod tests {
                     scope, &snapshot, &choice, ViewSelection::default(), true, true).1,
                     Some(ViewLayoutIntent::Back));
                 assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
+                assert!(crate::shell::painted_controller_view_tabs(ui.ctx()).is_none(),"B leaves the tab footprint too");
             });
             leave.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52_view_both_real_tabs_avoid_complete_toast_without_focus_jump_at_150() {
+        use crate::app::Toast;
+        let doc=LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_neptune"
+            "actions" { "Desktop" { "title" "Desktop" } "Gamepad" { "title" "Gamepad" } }
+            "group" { "id" "11" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" { "press" { "bindings" { "binding" "key_press VK_20" } } } }
+            } }
+            "group" { "id" "12" "mode" "four_buttons" "inputs" {
+                "button_b" { "activators" { "press" { "bindings" { "binding" "key_press VK_21" } } } }
+            } }
+            "preset" { "id" "0" "name" "Desktop" "group_source_bindings" { "11" "button_diamond active" } }
+            "preset" { "id" "1" "name" "Gamepad" "group_source_bindings" { "12" "button_diamond active" } }
+        }"#).unwrap();
+        let original=doc.write();
+        let scope=visit();
+        let choice=BindingChoice::Auto;
+        let mut mapped=ViewLayoutSnapshot::from_resolved_snapshot(scope,"Fixture",&choice,Some(&doc),None,None,None,"en").unwrap();
+        mapped.set_source_read(Some(super::super::ReadState::Ready));
+        mapped.set_pad_input(true);
+        let mut missing=ViewLayoutSnapshot::from_snapshot(scope,"Fixture",&choice,None,None,None,"en").unwrap();
+        missing.set_source_read(Some(super::super::ReadState::Missing));
+        missing.set_pad_input(true);
+        // Match the actual UIW82 150% page s=2.07; its two physical
+        // selector slots were x641..952/968..1279 and y151..238.
+        fn frame_card(shape:&egui::Shape,ink:Rect)->Option<Rect>{
+            match shape{
+                egui::Shape::Vec(items)=>items.iter().find_map(|item|frame_card(item,ink)),
+                egui::Shape::Rect(r) if r.stroke.width>0.0&&r.fill.a()>0
+                    && r.rect.expand(0.01).contains_rect(ink)&&r.rect.width()<1200.0 =>Some(r.rect),
+                _=>None,
+            }
+        }
+        for scale in [1.0,1.38,2.07] {
+            for snapshot in [&missing,&mapped] {
+                for two_lines in [false,true] {
+                    let ctx=egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    ctx.data_mut(|d|d.insert_temp(Id::unique("aurora_active_skin"),
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
+                    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
+                    let header=Rect::from_min_max(screen.min,pos2(screen.right(),60.0*scale));
+                    let footer=Rect::from_min_max(pos2(0.0,screen.bottom()-42.0*scale),screen.max);
+                    let clip=Rect::from_min_max(pos2(screen.left(),header.bottom()),pos2(screen.right(),footer.top()));
+                    let left=46.0*scale;
+                    let width=screen.width()-2.0*left;
+                    let top=65.0*scale;
+                    let title="View notice";
+                    let body=if two_lines{"Ready
+Details"}else{"Ready"};
+                    let mut cards=vec![Toast::feedback_for_test(title,body,5.0)];
+                    let frame=|cards:&mut Vec<Toast>,now,selected:ViewSurface,focused:ViewSurface,paint_view:bool|{
+                        let mut focus=Focus::default();
+                        focus.current=Some(scope.surface_id(focused));
+                        let mut tabs=None;
+                        let mut shoulders=[None;5];
+                        let mut selected_focus=None;
+                        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),..Default::default()},|ui|{
+                            let ctx=ui.ctx();
+                            assert!(crate::shell::painted_controller_view_tabs(ctx).is_none());
+                            crate::shell::set_launcher_notice_header(ctx,header);
+                            if paint_view{
+                                ui.set_clip_rect(ui.clip_rect().intersect(clip));
+                                focus.begin(ui,None,false);
+                                let(_,intent)=draw_selected(ui,&mut focus,left,top,width,scale,scope,
+                                    snapshot,&choice,ViewSelection{surface:selected,group:0},false,true);
+                                assert_eq!(intent,None);
+                                tabs=crate::shell::painted_controller_view_tabs(ui.ctx());
+                                shoulders=crate::shell::painted_controller_notice_top(ui.ctx());
+                                selected_focus=focus.focused().map(|(r,_)|r);
+                                assert!(tabs.unwrap().contains_rect(selected_focus.unwrap()));
+                                assert!(shoulders[1].is_some()&&shoulders[2].is_some());
+                            }
+                            crate::shell::set_steam_chrome_footprint(ui.ctx(),footer,1.0,selected_focus,false);
+                            let before=ui.ctx().memory(|m|m.focused());
+                            crate::shell::render_controller_view_toasts_for_test(cards,ui.ctx(),scale,true,now);
+                            assert_eq!(ui.ctx().memory(|m|m.focused()),before);
+                            if paint_view{assert_eq!(focus.current,Some(scope.surface_id(focused)));}
+                        });
+                        out.textures_delta.clear();
+                        let text=|wanted:&str|out.shapes.iter().find_map(|shape|match &shape.shape{
+                            egui::Shape::Text(t) if t.galley.job.text==wanted=>{
+                                assert!(!t.galley.elided);
+                                if wanted==body&&two_lines{assert!(t.galley.rows.len()>=2);}
+                                let ink=t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                                assert!(shape.clip_rect.expand(0.01).contains_rect(ink));
+                                Some(ink)
+                            },_=>None
+                        });
+                        let card=match(text(title),text(body)){
+                            (Some(a),Some(b))=>{
+                                let ink=a.union(b);
+                                let(card,card_clip)=out.shapes.iter().find_map(|shape|
+                                    frame_card(&shape.shape,ink).map(|rect|(rect,shape.clip_rect)))
+                                    .expect("actual complete framed toast");
+                                assert!(card_clip.expand(0.01).contains_rect(card));
+                                if let Some(r)=tabs{
+                                    assert!(!card.shrink(0.01).intersects(r));
+                                    if card_clip.width()<screen.width()-1.0||card_clip.height()<screen.height()-1.0{
+                                        assert!(!card_clip.shrink(0.01).intersects(r),"scoped paint and shadow cannot cover either tab");
+                                    }
+                                }
+                                for r in shoulders.into_iter().flatten(){assert!(!card.shrink(0.01).intersects(r));}
+                                assert!(!card.shrink(0.01).intersects(header)&&!card.shrink(0.01).intersects(footer));
+                                Some(card)
+                            },
+                            (None,None)=>None,
+                            _=>panic!("a real feedback card cannot lose either title or body"),
+                        };
+                        (tabs,card)
+                    };
+                    let _=frame(&mut cards,0.5,ViewSurface::Gamepad,ViewSurface::Gamepad,true);
+                    let(a,first)=frame(&mut cards,1.0,ViewSurface::Gamepad,ViewSurface::Gamepad,true);
+                    let(b,other_focus)=frame(&mut cards,2.0,ViewSurface::Gamepad,ViewSurface::Desktop,true);
+                    assert_eq!(a,b,"both real tab slots are independent of focus");
+                    assert_eq!(first.expect("complete real toast at requested scale"),
+                        other_focus.expect("complete real toast with opposite tab focus"));
+                    if scale==2.07{
+                        let r=a.unwrap();
+                        assert!((r.left()-641.0).abs()<2.0&&(r.right()-1279.0).abs()<2.0);
+                        assert!((r.top()-151.0).abs()<2.0&&(r.height()-87.0).abs()<2.0);
+                    }
+                    let(c,switched)=frame(&mut cards,3.0,ViewSurface::Desktop,ViewSurface::Desktop,true);
+                    assert_eq!(a,c,"neither selection may hide the opposite tab");
+                    assert!(switched.is_some());
+                    let(retired,_)=frame(&mut cards,4.0,ViewSurface::Desktop,ViewSurface::Desktop,false);
+                    assert!(retired.is_none());
+                    assert!(frame(&mut cards,5.0,ViewSurface::Desktop,ViewSurface::Desktop,false).1.is_none());
+                    assert!(cards.is_empty(),"no extension of original expiry");
+                }
+            }
+        }
+        assert_eq!(doc.write(),original);
+    }
+
+    #[test]
+    fn w52_view_tab_only_selection_pass_keeps_both_receipts_and_never_fakes_lower_row() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d|d.insert_temp(Id::unique("aurora_active_skin"),
+            crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
+        let scope=visit();
+        let choice=BindingChoice::Auto;
+        let selection=ViewSelection::default();
+        let mut missing=ViewLayoutSnapshot::from_snapshot(scope,"Fixture",&choice,None,None,None,"en").unwrap();
+        missing.set_source_read(Some(super::super::ReadState::Missing));
+        missing.set_pad_input(true);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
+        let band=Rect::from_min_max(pos2(0.0,124.0),pos2(1920.0,240.0));
+        let mut focus=Focus::default();
+        focus.current=Some(scope.surface_id(ViewSurface::Desktop));
+        let mut expected=None;
+        let mut warm=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            ui.set_clip_rect(ui.clip_rect().intersect(band));
+            focus.begin(ui,None,false);
+            assert_eq!(draw_selected(ui,&mut focus,95.0,134.55,1730.0,2.07,scope,&missing,&choice,
+                selection,false,true).1,None);
+            expected=crate::shell::painted_controller_view_tabs(ui.ctx());
+            assert!(expected.is_some_and(|r|r.width()>630.0&&band.contains_rect(r)));
+            assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
+        });
+        warm.textures_delta.clear();
+        let mut early=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            ui.set_clip_rect(ui.clip_rect().intersect(band));
+            focus.begin(ui,None,true);
+            assert_eq!(draw_selected(ui,&mut focus,95.0,134.55,1730.0,2.07,scope,&missing,&choice,
+                selection,false,true).1,Some(ViewLayoutIntent::SelectSurface(ViewSurface::Desktop)));
+            // A retiring first-tab action still paints/protects the other
+            // slot. There is no artificial lower-row receipt to route shell.
+            assert_eq!(crate::shell::painted_controller_view_tabs(ui.ctx()),expected);
+            assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
+        });
+        early.textures_delta.clear();
+        let mut off=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            assert!(crate::shell::painted_controller_view_tabs(ui.ctx()).is_none());
+            assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
+        });
+        off.textures_delta.clear();
     }
 
     #[test]
