@@ -7825,3 +7825,14 @@
 "Sale ended" = "Продажа завершена"
 "Not yet available" = "Ещё недоступно"
 "Check result before retrying: capture cancelled after dispatch." = "Проверьте результат перед повтором: запрос снимка отменён после отправки."
+
+# Compact OSK labels for combined emoji when no exact glyph is available.
+"Heart" = "Сердце"
+"China flag" = "Китай"
+"Pride flag" = "Прайд"
+"Dev" = "Разр."
+"Wave" = "Привет"
+"Thumb up" = "Палец +"
+"Thumb down" = "Палец −"
+"Clap" = "Хлопок"
+"Thanks" = "Спасибо"
