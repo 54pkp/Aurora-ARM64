@@ -3718,6 +3718,7 @@ enum EmptyClearSelection {
 impl EmptyClearSelection {
     fn from_model(model: &LibraryModel) -> Option<Self> {
         model.filter_scope.filter(|scope| scope.owner != 0)?;
+        if loading_local_collection(model) { return None; }
         if model.active_tab == LibraryTab::NonSteam {
             (model.shortcut_view.active_count() > 0)
                 .then_some(Self::Shortcut(model.shortcut_view, model.shortcut_revision))
@@ -4032,6 +4033,22 @@ impl LibraryGridFocusObservation {
     }
 }
 
+fn loading_local_collection(model: &LibraryModel) -> bool {
+    model.loading_library && !model.offline_library_empty && model.active_tab==LibraryTab::Collections
+        && matches!(model.drilled_collection.as_ref(), Some((CollectionKey::LocalGroup {..}, _)))
+}
+
+// A verified surviving LocalGroup can have a temporarily unavailable current
+// catalog. Preserve only the old identity position, not any row or action.
+fn retain_loading_local_identity(model: &LibraryModel, scope: Option<LibraryGridFocusScope>,
+    old: &LibraryGridFocusObservation, current: Option<Id>) -> bool {
+    let Some((key,_))=model.drilled_collection.as_ref() else { return false; };
+    loading_local_collection(model)
+        && scope.is_some_and(|s|s.parent.owner==key.owner() && s.login!=0)
+        && (old.matches(scope,model.active_tab,Some(key))
+            || old.is_detail_return(scope,model.active_tab,Some(key),current))
+}
+
 /// Preserve a real, scoped row across an empty projection. Transfer its
 /// outstanding input only on the boundary, never on later empty frames:
 /// Clear and Back must accept a fresh press once their paint is settled.
@@ -4040,7 +4057,8 @@ fn observe_empty_grid(
     observation_key: Id, old: Option<LibraryGridFocusObservation>,
 ) {
     let Some(mut old) = old.filter(|old| scope.is_some() && old.focused.is_some()
-        && !model.loading_library && !model.offline_library_empty) else {
+        && !model.offline_library_empty
+        && (!model.loading_library || retain_loading_local_identity(model,scope,old,bp.focus.current))) else {
         ui.data_mut(|d| d.remove::<LibraryGridFocusObservation>(observation_key));
         return;
     };
@@ -11402,6 +11420,31 @@ mod tests {
             Some(LibraryAction::OpenCollectionMember {collection:collection.clone(),member:member.clone()}));
         model.typed_members.insert(route,Member::Shortcut {owner:7,app_id:0x80000001,source:ShortcutSource::UserImport,entity:"fixture-two".into()});
         assert_ne!(collection_member_action(&model,route,fallback),Some(LibraryAction::OpenCollectionMember {collection,member}));
+    }
+
+    #[test]
+    fn w52_loading_local_collection_retains_only_exact_identity_order() {
+        let mut model=sample_model(LibraryTab::Collections);
+        let key=CollectionKey::LocalGroup {owner:7,id:42};
+        let scope=LibraryGridFocusScope{parent:model.filter_scope.unwrap(),login:9};
+        let id=Id::unique("old member");
+        model.drilled_collection=Some((key.clone(),"old name".into()));
+        model.loading_library=true;
+        model.active_filter_count=1;
+        let old=LibraryGridFocusObservation {scope:Some(scope),tab:LibraryTab::Collections,
+            collection:Some(key.clone()),focused:Some((id,0.0)),geometry:None,anchor:None,
+            revealing:None,opened_detail:false,manual_owner:None,empty:false};
+        assert!(retain_loading_local_identity(&model,Some(scope),&old,Some(id)));
+        assert!(EmptyClearSelection::from_model(&model).is_none(),"loading cannot dispatch stale clear");
+        model.drilled_collection=Some((key.clone(),"renamed".into()));
+        assert!(retain_loading_local_identity(&model,Some(scope),&old,Some(id)));
+        assert!(!retain_loading_local_identity(&model,Some(LibraryGridFocusScope{login:10,..scope}),&old,Some(id)));
+        assert!(!retain_loading_local_identity(&model,None,&old,Some(id)));
+        model.offline_library_empty=true;
+        assert!(!retain_loading_local_identity(&model,Some(scope),&old,Some(id)));
+        model.offline_library_empty=false;
+        model.drilled_collection=Some((CollectionKey::LocalGroup {owner:7,id:43},"renamed".into()));
+        assert!(!retain_loading_local_identity(&model,Some(scope),&old,Some(id)));
     }
 
     #[test]

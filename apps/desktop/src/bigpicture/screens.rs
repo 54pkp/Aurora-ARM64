@@ -8498,9 +8498,9 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         can_manage_local_collections,
         remote_play_notice: (active_tab == LibraryTab::RemotePlay)
             .then(super::remote_play::filter_notice_text),
-        offline_library_empty: !f.app.state.online() && f.app.state.apps.is_none()
+        offline_library_empty: !f.app.state.online() && (local_drill_pending || f.app.state.apps.is_none())
             && active_tab != LibraryTab::Installed && active_tab != LibraryTab::NonSteam,
-        loading_library: local_drill_pending || (f.app.state.online() && f.app.state.apps.is_none()
+        loading_library: (local_drill_pending && f.app.state.online()) || (f.app.state.online() && f.app.state.apps.is_none()
             && active_tab != LibraryTab::Installed
             && active_tab != LibraryTab::NonSteam),
     }

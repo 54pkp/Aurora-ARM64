@@ -287,14 +287,21 @@ mod native {
             d.remove::<MenuPaint>(menu_key);
             contact
         });
-        let Some((collection,_))=model.drilled_collection.as_ref() else{return (top,None)};
-        let Some(scope)=library_grid_focus_scope(input,model).filter(|scope|scope.parent.owner==collection.owner()) else{return (top,None)};
-        let plan=&model.typed_members.plan;
-        let body=clip.intersect(input.view).intersect(ui.clip_rect());
         let observation_key=Id::unique(("bp-steam-library-repacked-focus",bp.in_game()));
         let viewport=ui.ctx().viewport_id();
         let order_key=Id::unique(("bp-mixed-collection-focus-order",viewport,bp.in_game()));
         let return_key=Id::unique(("bp-mixed-collection-return",viewport,bp.in_game()));
+        let Some((collection,_))=model.drilled_collection.as_ref() else{return (top,None)};
+        let Some(scope)=library_grid_focus_scope(input,model).filter(|scope|scope.parent.owner==collection.owner()) else{
+            ui.data_mut(|d| {
+                d.remove::<FocusOrder>(order_key);
+                d.remove::<ReturnRoute>(return_key);
+                d.remove::<LibraryGridFocusObservation>(observation_key);
+            });
+            return (top,None)
+        };
+        let plan=&model.typed_members.plan;
+        let body=clip.intersect(input.view).intersect(ui.clip_rect());
         let interactive=bp.library_filter_drawer.is_none()&&grid_focus_interactive(ui,model,body);
         let old_return=ui.data(|d|d.get_temp::<ReturnRoute>(return_key));
         let mut restored=false;
@@ -335,10 +342,13 @@ mod native {
         if plan.rows.is_empty() {
             if !body.is_finite() || !body.is_positive() { return (top,None); }
             if interactive {
-                // Keep the last genuine identity-only order through an actual
-                // empty filter result, not loading/offline/another visit.
+                // Keep only the exact prior identity order through an
+                // empty filter result or a verified same-drill catalog wait.
+                // Never retain across offline/another login or collection.
+                let waiting=old.as_ref().is_some_and(|old|
+                    retain_loading_local_identity(model,Some(scope),old,bp.focus.current));
                 if let Some(mut order)=previous_order.as_ref().filter(|_|
-                    !model.loading_library&&!model.offline_library_empty).cloned() {
+                    (!model.loading_library || waiting)&&!model.offline_library_empty).cloned() {
                     order.scope=scope;
                     ui.data_mut(|d|d.insert_temp(order_key,order));
                 } else {
