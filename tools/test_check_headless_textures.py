@@ -28,6 +28,116 @@ def codes(body: str):
 
 
 class TextureLintTests(unittest.TestCase):
+    def test_context_writers_frozen_receipts_and_source_lines(self):
+        # Frozen framegen_status, chat_render and Odin gates. Do not confuse
+        # the nested eager Option filter with a deferred Iterator/closure.
+        source = """use egui::{Context, Pos2, Rect};
+fn publish_pipeline_preference(ctx: &egui::Context, scope: Option<PipelinePreferenceScope>) {
+    let key = egui::Id::unique(PIPELINE_PREFERENCE_KEY);
+    ctx.data_mut(|d| {
+        if let Some(scope) = scope.filter(|s| s.viewport == ctx.viewport_id()) {
+            d.insert_temp(key, scope);
+        }
+    });
+}
+fn remove(ctx: &egui::Context) { egui::Popup::close_all(ctx);
+    ctx.data_mut(|data| { for viewport in [ctx.viewport_id(), egui::ViewportId::ROOT] {
+        data.remove::<egui::Id>(image_review_error_id(viewport));
+    }});
+}
+fn publish_native_replay_gate(ctx: &Context) {
+    if ctx.will_discard() { return; }
+    ctx.data_mut(|data| data.insert_temp(native_replay_gate_id(), NativeReplayGate {
+        frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
+        viewport: ctx.viewport_id(),
+    }));
+}"""
+        fs = findings(source)
+        self.assertEqual([f.line for f in fs], [5, 11, 18, 18, 19])
+        self.assertEqual({f.code for f in fs}, {"context-write-reentry"})
+        self.assertIn("before entering", lint.REASONS[fs[0].code])
+
+    def test_context_write_scope_and_non_context_controls(self):
+        # Independent functions: a conservative shadow rejection in one must
+        # not accidentally make all subsequent negative controls pass.
+        for body in (
+            "let id = ctx.viewport_id(); ctx.data_mut(|d| d.insert_temp(id, 1));",
+            "ctx.data_mut(|d| d.insert_temp(other.viewport_id(), 1));",
+            "ctx.data_mut(|d| ctx.clone().viewport_id());",
+            "let copied = ctx.clone(); ctx.data_mut(|d| copied.viewport_id());",
+            "ctx.data_mut(|ctx| ctx.viewport_id());",
+            "ctx.data_mut(|d| { let ctx = other; ctx.viewport_id() });",
+            "ctx.data_mut(|d| { let Some(ctx) = other() else { return }; ctx.viewport_id() });",
+            "ctx.data_mut(|d| { match other { Some(ctx) => ctx.viewport_id(), None => 0 } });",
+            "ctx.data_mut(|d| later(|| ctx.viewport_id()));",
+            "ctx.data_mut(|d| values.iter().filter(|item| item.viewport == ctx.viewport_id()));",
+            "ctx.data_mut(|d| other.ctx.viewport_id());",
+            "other.ctx.data_mut(|d| ctx.viewport_id());",
+            "ctx.data_mut(|d| quote!(ctx.viewport_id()));",
+            "quote! { ctx.data_mut(|d| ctx.viewport_id()); }",
+            'ctx.data_mut(|d| r#"ctx.viewport_id()"#);  /* ctx.data_mut(|d| ctx.viewport_id()); */',
+            # The frozen detail.rs getter is under data()/self.read, not a writer.
+            "ctx.data(|d| d.get_temp::<T>(id).is_some_and(|receipt| receipt.frame == ctx.cumulative_frame_nr()));",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(codes("fn f(ctx: &egui::Context, other: &egui::Context) {" + body + "}"), [])
+        for prefix, ty in (("", "foreign::Context"), ("", "Context"),
+                           ("use foreign::Context;", "Context"),
+                           ("use foreign as egui;", "egui::Context"),
+                           ("mod egui { pub struct Context; }", "egui::Context")):
+            with self.subTest(prefix=prefix, ty=ty):
+                self.assertEqual(codes(prefix + "fn f(ctx: &" + ty
+                                       + ") { ctx.data_mut(|d| ctx.viewport_id()); }"), [])
+
+    def test_context_cli_counts_extra_lock_and_keeps_original_texture_debt(self):
+        old = ("fn test(ctx: &egui::Context) {\n"
+               "    ctx.end_pass();\n"
+               "    ctx.data_mut(|d| ctx.viewport_id());\n}\n")
+        with tempfile.TemporaryDirectory(prefix="lock-delta-") as tmp:
+            root = Path(tmp)
+            f = root / FILE
+            f.parent.mkdir(parents=True)
+            f.write_text(old, encoding="utf-8")
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], env=env).decode().strip()
+            git("init", "-q")
+            git("add", FILE)
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+            args = ["--root", str(root), "--base", git("rev-parse", "HEAD"), "--changed-only"]
+            line = "ctx.data_mut(|d| ctx.viewport_id());"
+            for body, added in (("// shifted\n" + old, 0),
+                                (old.replace(line, line + "\n" + line), 1),
+                                (old.replace(line, "let id = ctx.viewport_id(); ctx.data_mut(|d| d.put(id));"), 0)):
+                f.write_text(body, encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(lint.main(args), int(bool(added)))
+                self.assertIn(f"{added} new violations", out.getvalue())
+                if added:
+                    self.assertIn("ctx.data_mut(...) -> ctx.viewport_id()", out.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root)]), 1)
+            self.assertIn("discarded-call", out.getvalue())
+
+    def test_context_other_writers_default_constructor_and_debt(self):
+        source = """fn f() { let local = egui::Context::default();
+            local.memory_mut(|m| local.viewport_id());
+            local.output_mut(move |o| local.cumulative_pass_nr());
+            local.input_mut(|i| local.cumulative_frame_nr());
+            local.graphics_mut(|g| local.viewport_id());
+            local.input(|i| local.viewport_id());
+            local.graphics(|g| local.cumulative_pass_nr());
+            local.output(|o| local.cumulative_frame_nr());
+            local.data(|d| local.cumulative_pass_nr());
+            out.textures_delta.clear();
+        }"""
+        fs = findings(source)
+        self.assertEqual([f.code for f in fs], ["context-write-reentry"]*7 + ["bare-clear"])
+        self.assertEqual(fs[0].key(), findings("// line shift\n" + source)[0].key())
+        twice = source.replace("local.memory_mut(|m| local.viewport_id());",
+                               "local.memory_mut(|m| local.viewport_id());"*2)
+        self.assertEqual([f.key() for f in findings(twice)].count(fs[0].key()), 2)
+
     def test_extracted_helper_uses_caller_cache(self):
         # Frozen library_search_entry regression: refactoring the frame loop
         # into a sibling fn left the cache declaration in its original caller.
