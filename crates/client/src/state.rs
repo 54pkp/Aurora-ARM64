@@ -8052,7 +8052,14 @@ mod m27b_direct_history_tests {
 #[cfg(test)]
 mod m29b_review_cache_tests {
     use crate::{Event, State};
+    use std::collections::HashMap;
     use std::sync::Arc;
+
+    fn review_cache_entries(
+        state: &State,
+    ) -> HashMap<(model::AppId, model::ReviewFilter), Result<model::AppReviews, String>> {
+        state.app_reviews.iter().map(|(&key, value)| (key, value.clone())).collect()
+    }
 
     #[test]
     fn scoped_review_receipts_do_not_publish_or_replace_store_pages() {
@@ -8072,18 +8079,55 @@ mod m29b_review_cache_tests {
 
         let filter = model::ReviewFilter::default();
         let store_page = model::AppReviews { label: "store".into(), ..Default::default() };
+        let expected_store: Result<model::AppReviews, String> = Ok(store_page.clone());
         state.apply(&Event::AppReviews {
             app_id: 41,
             filter,
             more: false,
             result: Ok(store_page),
         });
-        let before = state.app_reviews.clone();
-        assert!(matches!(before.get(&(41, filter)), Some(Ok(page)) if page.label == "store"));
-        state.apply(&Event::AppReviewsScoped { request: request.clone(), result: Ok(scoped_page) });
-        assert_eq!(state.app_reviews, before);
+        let before = review_cache_entries(&state);
+        assert_eq!(state.app_reviews.len(), 1);
+        assert_eq!(state.app_reviews.get(&(41, filter)), Some(&expected_store));
+        assert_eq!(before.get(&(41, filter)), Some(&expected_store));
+
+        state.apply(&Event::AppReviewsScoped {
+            request: request.clone(),
+            result: Ok(scoped_page.clone()),
+        });
+        assert_eq!(state.app_reviews.len(), 1);
+        assert_eq!(state.app_reviews.get(&(41, filter)), Some(&expected_store));
+        assert_eq!(review_cache_entries(&state), before);
+
         drop(owner);
-        state.apply(&Event::AppReviewsScoped { request, result: Err("late window".into()) });
-        assert_eq!(state.app_reviews, before);
+        state.apply(&Event::AppReviewsScoped {
+            request: request.clone(),
+            result: Err("late window".into()),
+        });
+        assert_eq!(state.app_reviews.len(), 1);
+        assert_eq!(state.app_reviews.get(&(41, filter)), Some(&expected_store));
+        assert_eq!(review_cache_entries(&state), before);
+
+        let positive_filter = model::ReviewFilter {
+            kind: model::ReviewKind::Positive,
+            ..filter
+        };
+        let positive_page = model::AppReviews { label: "positive".into(), ..Default::default() };
+        let expected_positive: Result<model::AppReviews, String> = Ok(positive_page.clone());
+        state.apply(&Event::AppReviews {
+            app_id: 41,
+            filter: positive_filter,
+            more: false,
+            result: Ok(positive_page),
+        });
+        let after_switch = review_cache_entries(&state);
+        assert_eq!(state.app_reviews.len(), 2);
+        assert_eq!(state.app_reviews.get(&(41, filter)), Some(&expected_store));
+        assert_eq!(state.app_reviews.get(&(41, positive_filter)), Some(&expected_positive));
+        assert_ne!(after_switch, before);
+
+        state.apply(&Event::AppReviewsScoped { request, result: Ok(scoped_page) });
+        assert_eq!(state.app_reviews.len(), 2);
+        assert_eq!(review_cache_entries(&state), after_switch);
     }
 }
