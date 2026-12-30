@@ -126,17 +126,47 @@ impl Packed {
             jump.map_or(0..0,|i|i..i+1)]
     }
     pub(super) fn jump(self,current:Option<usize>,forward:bool,page_rows:usize)->Option<usize> {
-        if self.count==0{return None;}
-        let Some(i)=current else{return forward.then_some(0)};
-        let r=self.row_of(i);
-        let r=if forward {r.saturating_add(page_rows).min(self.rows()-1)} else {r.saturating_sub(page_rows)};
-        Some((self.start(r)+self.col(i)).min(self.end(r)-1))
+        if self.count==0||page_rows==0{return None;}
+        let Some(i)=current.filter(|&i|i<self.count) else{return forward.then_some(0)};
+        let from=self.row_of(i);
+        let row=if forward {from.saturating_add(page_rows).min(self.rows()-1)} else {from.saturating_sub(page_rows)};
+        (row!=from).then(||(self.start(row)+self.col(i)).min(self.end(row)-1))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MenuCard {
+    focus: Id,
+    app: u32,
+    hit: egui::Rect,
+    body: egui::Rect,
+}
+
+impl MenuCard {
+    fn presented(focus: Id, app: u32, hit: egui::Rect, body: egui::Rect, previous: Option<egui::Rect>) -> Option<Self> {
+        (app != 0 && hit.is_finite() && hit.is_positive() && body.is_finite()
+            && body.contains_rect(hit) && previous == Some(hit))
+            .then_some(Self { focus, app, hit, body })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MenuPaint {
+    stamp: (u64, u64),
+    card: MenuCard,
+    secondary: bool,
+}
+
+impl MenuPaint {
+    fn admit(self, stamp: (u64, u64), focus: Option<Id>, exact_app: Option<u32>, requested: bool) -> Option<u32> {
+        (self.stamp == stamp && focus == Some(self.card.focus) && exact_app == Some(self.card.app)
+            && (requested || self.secondary)).then_some(self.card.app)
     }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod native {
-    use super::{Candidate, Plan, Packed, Source, Rank};
+    use super::{Candidate, MenuCard, MenuPaint, Packed, Plan, Rank, Source};
     use super::super::*;
     use std::collections::HashMap;
     use client::collections::local::Member;
@@ -164,6 +194,56 @@ mod native {
         }
     }
 
+    fn menu_keys(bp: &BigPicture, ui: &Ui) -> (Id, Id) {
+        let owner = (ui.ctx().viewport_id(), bp.in_game());
+        (Id::unique(("bp-mixed-menu-paint", owner)), Id::unique(("bp-mixed-menu-contact", owner)))
+    }
+
+    pub(in crate::bigpicture::steam_ui::library) fn painted_options_card(
+        bp: &BigPicture, ui: &Ui, model: &LibraryModel, requested: bool,
+    ) -> Option<AppId> {
+        if ui.ctx().will_discard() { return None; }
+        let proof = ui.data(|d| d.get_temp::<MenuPaint>(menu_keys(bp, ui).0))?;
+        let focus = bp.focus.current?;
+        let exact_app = model.typed_members.steam_target(focus, &model.games);
+        proof.admit((ui.ctx().cumulative_frame_nr(), ui.ctx().cumulative_pass_nr()), Some(focus), exact_app, requested)
+    }
+
+    #[derive(Clone, Copy)]
+    struct MenuContact {
+        frame: u64,
+        scope: Id,
+        card: MenuCard,
+    }
+
+    #[derive(Default)]
+    struct Secondary {
+        press: Option<Pos2>,
+        release: Option<Pos2>,
+        down: bool,
+        invalid: bool,
+    }
+
+    impl Secondary {
+        fn read(ui: &Ui) -> Self {
+            ui.input(|input| {
+                let mut out = Self { down: input.pointer.button_down(egui::PointerButton::Secondary), ..Default::default() };
+                for event in &input.raw.events {
+                    if let egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, .. } = event {
+                        if *pressed {
+                            out.invalid |= out.press.replace(*pos).is_some() || out.release.is_some();
+                        } else {
+                            out.invalid |= out.release.replace(*pos).is_some();
+                        }
+                    }
+                }
+                out
+            })
+        }
+
+        fn busy(&self) -> bool { self.down || self.press.is_some() || self.release.is_some() }
+    }
+
     #[derive(Clone)]
     struct FocusOrder {
         scope: LibraryGridFocusScope,
@@ -181,13 +261,20 @@ mod native {
         raw:Id,
     }
 
-    pub(crate) fn draw(bp:&mut BigPicture,ui:&Ui,left:f32,top:f32,width:f32,clip:Rect,input:&LibraryDrawInput<'_>,
+    pub(crate) fn draw(bp:&mut BigPicture,ui:&mut Ui,left:f32,top:f32,width:f32,clip:Rect,input:&LibraryDrawInput<'_>,
         metrics:&LibraryGridMetrics,model:&LibraryModel,s:f32)->(f32,Option<LibraryAction>)
     {
+        let (menu_key, contact_key) = menu_keys(bp, ui);
+        let before_contact = ui.data_mut(|d| {
+            let contact = d.get_temp::<MenuContact>(contact_key);
+            d.remove::<MenuContact>(contact_key);
+            d.remove::<MenuPaint>(menu_key);
+            contact
+        });
         let Some((collection,_))=model.drilled_collection.as_ref() else{return (top,None)};
         let Some(scope)=library_grid_focus_scope(input,model).filter(|scope|scope.parent.owner==collection.owner()) else{return (top,None)};
         let plan=&model.typed_members.plan;
-        let body=clip.intersect(input.view);
+        let body=clip.intersect(input.view).intersect(ui.clip_rect());
         let observation_key=Id::unique(("bp-steam-library-repacked-focus",bp.in_game()));
         let viewport=ui.ctx().viewport_id();
         let order_key=Id::unique(("bp-mixed-collection-focus-order",viewport,bp.in_game()));
@@ -230,6 +317,7 @@ mod native {
                 && old.focused.is_some_and(|(id,_)|id==order.selected)));
         if returning {bp.focus.take_press();bp.focus.suppress_drawer_pointer();}
         if plan.rows.is_empty() {
+            if !body.is_finite() || !body.is_positive() { return (top,None); }
             if interactive {
                 // Keep the last genuine identity-only order through an actual
                 // empty filter result, not loading/offline/another visit.
@@ -253,6 +341,14 @@ mod native {
         let packed=Packed::new(plan.rows.len(),plan.ranked,metrics.cols,stride,head);
         let rect=|i|Rect::from_min_size(pos2(left+packed.col(i) as f32*(size.x+metrics.gap),top+packed.top(i)),size);
         let tile=|i|{let r=rect(i);Rect::from_min_max(r.min,pos2(r.right(),r.bottom()+caption))};
+        let bottom = tile(plan.rows.len()-1).bottom();
+        if !body.is_finite() || !body.is_positive() { return (bottom,None); }
+        let mut viewport_body;
+        let ui: &Ui = if body != ui.clip_rect() {
+            viewport_body = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+            viewport_body.set_clip_rect(body);
+            &viewport_body
+        } else { ui };
         if let Some(y)=packed.heading() {
             let r=Rect::from_min_size(pos2(left,top+y),vec2(width,head));
             if r.intersects(body) {
@@ -292,14 +388,27 @@ mod native {
             bp.focus.by_pointer=false;bp.focus.moved=false;
             focused=bp.focus.current.and_then(|id|plan.index(id).map(|i|(id,i)));
         }
-        let jump=if !model.search_open&&input.lt!=input.rt&&!restored&&!returning&&empty_return.is_none()&&!old_removed {
+        let paging=interactive&&input.lt!=input.rt&&!restored&&!returning&&empty_return.is_none()&&!old_removed;
+        let jump=if paging {
             packed.jump(focused.map(|(_,i)|i),input.rt,(body.height()/stride).floor().max(1.0) as usize)
         }else{None};
         let (recovering,manual_owner)=if interactive {
             recover_repacked_game_focus(bp,ui,old.as_ref(),focused,tile,top,body,manual,jump.is_some(),returning||restored||empty_return.is_some()||old_removed)
         }else{(None,None)};
         if !model.search_open&&bp.focus.current.is_none(){bp.preferred=Some(plan.rows[0].focus);}
-        let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-collection-mixed",jump.is_some());
+        let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-collection-mixed",paging);
+        activation.active &= !ui.ctx().will_discard();
+        let secondary = Secondary::read(ui);
+        let menu_allowed = interactive && activation.active && activation.resting && !manual
+            && !activation.pointer_busy && !secondary.invalid && !restored && !returning
+            && empty_return.is_none() && !old_removed && recovering.is_none();
+        let stamp = (ui.ctx().cumulative_frame_nr(), ui.ctx().cumulative_pass_nr());
+        let menu_scope = activation.paint.current.epoch.map(|(_, scope)| scope);
+        let before_contact = before_contact.filter(|c| menu_allowed && secondary.press.is_none()
+            && Some(c.scope) == menu_scope
+            && (c.frame == stamp.0 || c.frame.checked_add(1) == Some(stamp.0)));
+        let mut next_contact = None;
+        let mut clicked_menu = None;
         let mut action=None;let mut visible=Vec::new();
         for i in sparse_library_indices(packed.registration(top,body,focused.map(|(_,i)|i),jump)) {
             let r=&plan.rows[i];let hit_rect=tile(i);
@@ -309,17 +418,43 @@ mod native {
             let qa=hit_rect.intersect(body);
             if qa.is_positive(){crate::bigpicture::qa_state::record_focus_label(r.focus,qa,name);}
             if recovering==Some(r.focus)&&manual&&hit.focused{bp.focus.moved=false;}
-            let allowed=activation.allow(bp,ui,r.focus.with((&r.key,r.return_route)),hit_rect,body,&hit);
-            if allowed&&!restored&&!returning&&empty_return.is_none()&&!old_removed&&recovering!=Some(r.focus)&&action.is_none()&&r.key.valid(collection.owner()){
+            let identity = r.focus.with((&r.key,r.return_route));
+            let allowed=activation.allow(bp,ui,identity,hit_rect,body,&hit);
+            if allowed&&!secondary.busy()&&!restored&&!returning&&empty_return.is_none()&&!old_removed&&recovering!=Some(r.focus)&&action.is_none()&&r.key.valid(collection.owner()){
                 action=Some(LibraryAction::OpenCollectionMember{collection:collection.clone(),member:r.key.clone()});
                 if let Some(raw)=r.return_route {
                     ui.data_mut(|d|d.insert_temp(return_key,ReturnRoute{scope,collection:collection.clone(),typed:r.focus,member:r.key.clone(),raw}));
                 }
             }
-            if hit_rect.intersects(body){visible.push((i,rect(i),hit));}
+            let menu_card = if menu_allowed && r.key.valid(collection.owner()) {
+                model.typed_members.steam_target(r.focus, &model.games).and_then(|app|
+                    MenuCard::presented(r.focus, app, hit_rect, body, activation.paint.previous.complete.get(&identity).copied()))
+            } else { None };
+            if let (Some(card), Some(scope), Some(response)) = (menu_card, menu_scope, hit.response.as_ref()) {
+                let fresh = response.enabled() && secondary.press.is_some_and(|pos| card.hit.contains(pos));
+                let continuous = before_contact.is_some_and(|contact| contact.card == card);
+                if (fresh || continuous) && response.enabled() {
+                    if secondary.release.is_some_and(|pos| card.hit.contains(pos)) && response.secondary_clicked() {
+                        clicked_menu = Some(card);
+                    } else if secondary.down {
+                        next_contact = Some(MenuContact { frame: stamp.0, scope, card });
+                    }
+                }
+            }
+            if qa.is_positive(){visible.push((i,rect(i),hit,menu_card));}
         }
         if action.is_none()&&let Some(i)=jump&&bp.focus.exists(plan.rows[i].focus){
             bp.focus.current=Some(plan.rows[i].focus);bp.focus.by_pointer=false;bp.focus.moved=true;
+        }
+        if action.is_none() && jump.is_none() && !bp.focus.moved
+            && let Some(card)=clicked_menu {
+            bp.focus.current=Some(card.focus);
+            bp.focus.by_pointer=true;
+        } else {
+            clicked_menu=None;
+        }
+        if let Some(contact)=next_contact {
+            ui.data_mut(|d|d.insert_temp(contact_key, contact));
         }
         let focus=bp.focus.current;
         if interactive {
@@ -340,9 +475,13 @@ mod native {
             });
         }
         activation.finish(ui);
-        visible.sort_by_key(|(i,_,_)|Some(plan.rows[*i].focus)==focus);
+        if let Some(i)=focus.and_then(|id|plan.index(id))
+            && !tile(i).intersect(body).is_positive() {
+            bp.focus.hide_ring();
+        }
+        visible.sort_by_key(|(i,_,_,_)|Some(plan.rows[*i].focus)==focus);
         let today=input.wall_unix.and_then(local_recent_context).map(|(day,_)|day);
-        for(i,cover,mut hit)in visible{
+        for(i,cover,mut hit,menu_card)in visible{
             let r=&plan.rows[i];hit.focused=focus==Some(r.focus);
             if paint::is_reduced_motion_ctx(ui.ctx()) {hit.glow=if hit.focused{1.0}else{0.0};}
             let paint=ui.painter().with_clip_rect(body);
@@ -375,15 +514,21 @@ mod native {
                 let label=match r.rank{Rank::Recent(unix)=>format_recent_card_date(unix,today),_=>t!("Unknown").into()};
                 paint::line(&paint,pos2(cover.left(),label_y+21.0*s),Align2::LEFT_TOP,label.as_ref(),w::font(SpTypography::ACTIVITY_META*s),SpPalette::LABEL_SUBTEXT,cover.width());
             }
-            if hit.focused {bp.focus.ring_around(shown,SpMetrics::RADIUS_SM*s);}
+            if hit.focused {
+                bp.focus.ring_around_clipped(shown,SpMetrics::RADIUS_SM*s,body);
+                if let Some(card)=menu_card.filter(|card| action.is_none() && shown.intersect(body).is_positive()
+                    && !bp.focus.moved && (!secondary.busy() || clicked_menu==Some(*card))) {
+                    ui.data_mut(|d| d.insert_temp(menu_key, MenuPaint { stamp, card, secondary: clicked_menu==Some(card) }));
+                }
+            }
         }
-        (tile(plan.rows.len()-1).bottom(),action)
+        (bottom,action)
     }
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) use native::MixedMembers;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(super) use native::draw;
+pub(super) use native::{draw, painted_options_card};
 
 #[cfg(test)]
 mod tests{
@@ -392,6 +537,60 @@ mod tests{
         let key=(u8::from(matches!(source,Source::Shortcut(_))),id);
         Candidate{key,source,focus:Id::unique(key),return_route:None,sort_name:title.into(),rank}
     }
+    #[test]
+    fn w52_mixed_menu_requires_current_typed_focus_and_complete_stable_paint() {
+        use egui::{Rect, pos2};
+        let steam = Id::new(("Steam",42));
+        let emulator = Id::new(("Emulator",42));
+        let hit = Rect::from_min_max(pos2(60.0,200.0),pos2(160.0,350.0));
+        let body = Rect::from_min_max(pos2(30.0,40.0),pos2(320.0,380.0));
+        let card = MenuCard::presented(steam,42,hit,body,Some(hit)).unwrap();
+        assert!(MenuCard::presented(steam,42,hit,body,None).is_none());
+        assert!(MenuCard::presented(steam,42,hit,body,Some(hit.translate(egui::vec2(0.0,-20.0)))).is_none());
+        let clipped = Rect::from_min_max(body.min,pos2(body.right(),330.0));
+        assert!(hit.intersect(clipped).is_positive());
+        assert!(MenuCard::presented(steam,42,hit,clipped,Some(hit)).is_none());
+        let mut proof=MenuPaint { stamp:(12, 19), card, secondary:false };
+        assert_eq!(proof.admit((12,19),Some(steam),Some(42),true),Some(42));
+        assert_eq!(proof.admit((12,19),Some(steam),Some(42),false),None);
+        assert_eq!(proof.admit((12,20),Some(steam),Some(42),true),None);
+        assert_eq!(proof.admit((12,19),Some(emulator),Some(42),true),None);
+        assert_eq!(proof.admit((12,19),Some(steam),Some(14),true),None);
+        proof.secondary=true;
+        assert_eq!(proof.admit((12,19),Some(steam),Some(42),false),Some(42));
+        assert_eq!(proof.admit((13,20),Some(steam),Some(42),false),None);
+    }
+
+    #[test]
+    fn w52_mixed_refresh_reorders_four_same_title_same_numeric_id_sources() {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+        enum Kind { Steam, Shortcut, Emulator, Lepton }
+        let kinds = [Kind::Steam,Kind::Shortcut,Kind::Emulator,Kind::Lepton];
+        let rows = |refresh:bool| kinds.into_iter().enumerate().map(|(i, kind)| {
+            let key=(kind,42u32);
+            let slot=if refresh{8-i}else{i};
+            Candidate { key, focus:Id::new(key), sort_name:"Same title".into(),
+                source:if kind==Kind::Steam{Source::Steam(slot)}else{Source::Shortcut(slot)},
+                return_route:(kind!=Kind::Steam).then(||Id::new(("raw",key))),
+                rank:if refresh{Rank::Recent(i as u64)}else{Rank::Title} }
+        }).collect::<Vec<_>>();
+        let before=Plan::build(rows(false));
+        let after=Plan::build(rows(true));
+        assert_eq!(after.rows.iter().map(|row|row.key.0).collect::<Vec<_>>(),
+            [Kind::Lepton,Kind::Emulator,Kind::Shortcut,Kind::Steam]);
+        for (i, old) in before.rows.iter().enumerate() {
+            let new=after.by_focus(old.focus).unwrap();
+            assert_eq!((new.key,new.return_route),(old.key,old.return_route));
+            assert_ne!(new.source,old.source);
+            assert_eq!(after.index(new.focus),Some(3-i));
+        }
+        let packed=Packed::new(7,3,3,240.0,42.0);
+        assert_eq!(packed.jump(Some(2),true,4),Some(6));
+        assert_eq!(packed.jump(Some(6),true,1),None);
+        assert_eq!(packed.jump(Some(6),false,1),Some(3));
+        assert_eq!(packed.jump(Some(0),false,1),None);
+    }
+
     #[test]
     fn w52_mixed_plan_common_sort_and_unranked_are_typed(){
         let p=Plan::build(vec![row(Source::Steam(0),1,"Z",Rank::Title),row(Source::Shortcut(0),1,"A",Rank::Title),row(Source::Steam(1),2,"B",Rank::Title)]);
