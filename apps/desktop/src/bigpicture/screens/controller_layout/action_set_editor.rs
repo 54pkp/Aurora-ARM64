@@ -100,19 +100,38 @@ impl Operation {
             }
         }
     }
-    pub(super) fn commit(&self,ctx:&ActionSetContext,account:u32,app:AppId,draft:&str)->Result<(u64,String,String),String>{
-        use client::ActionSetSummary as A;
-        match self {
-            Self::CopyBase{..}=>Err("Copy requires the guarded selection worker.".to_owned()),
-            Self::AddLayer{parent}=>A::add_custom_layer(account,app,ctx.revision,&ctx.choice,&ctx.digest,parent,draft),
-            Self::RenameLayer{parent,key}=>A::rename_custom_layer(account,app,ctx.revision,&ctx.choice,&ctx.digest,parent,key,draft),
-            Self::DeleteLayer{parent,key}=>A::remove_custom_layer(account,app,ctx.revision,&ctx.choice,&ctx.digest,parent,key),
-            Self::Ordinary{parent,layer,control}=>{
-                let output=chosen_output(draft).ok_or("unsupported ordinary choice")?;
-                A::set_custom_ordinary_binding(account,app,ctx.revision,&ctx.choice,&ctx.digest,parent,layer.as_deref(),*control,output.as_ref())
-            }
-        }
-    }
+    // Persistence is intentionally owned exclusively by `personal_save::Pending`
+    // through `ActionSetSummary::guarded_private_*`; no unguarded direct commit
+    // helper is exposed here.
+}
+
+pub(super) fn edit_can_confirm(ui: &Ui, ready: bool, confirm_after: u64) -> bool {
+    ready
+        && ui.ctx().cumulative_frame_nr() > confirm_after
+        && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard()
+}
+
+/// Escape cancels `PrivateActionSetEdit` only on an armed, non-discarded first
+/// pass with a fresh (non-repeating) Escape press event.
+pub(super) fn escape_cancel_pressed(ui: &Ui, can_confirm: bool) -> bool {
+    can_confirm
+        && ui.is_enabled()
+        && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard()
+        && ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        })
 }
 fn inline_caption(value: &str) -> String {
     summary_caption(value).split_whitespace().collect::<Vec<_>>().join(" ")
@@ -262,14 +281,23 @@ pub(super) fn copy_allowed(ctx:&ActionSetContext, cfg:&GameControllerConfig, par
             other!=&identity && other.get("layout_sha256")==identity.get("layout_sha256"))
 }
 
+fn copy_disabled_reason(lang: i18n::Lang) -> &'static str {
+    t!("Existing scoped controller bindings or selections cannot be safely carried to a new layout revision.", @lang lang)
+}
+
 pub(super) fn copy_row(ctx:&ActionSetContext,cfg:&GameControllerConfig)->Option<(Operation,String,bool)>{
+    copy_row_for_language(ctx, cfg, i18n::language())
+}
+
+fn copy_row_for_language(ctx: &ActionSetContext, cfg: &GameControllerConfig, lang: i18n::Lang) -> Option<(Operation, String, bool)> {
     if !matches!(ctx.choice,BindingChoice::Custom(_)){return None;}
     let index=ctx.selected(cfg)?;
     let parent=&ctx.sets.get(index)?.name;
     let enabled=copy_allowed(ctx,cfg,parent);
-    let mut label=format!("{}: {}", t!("Action Set"),ctx.overview_set_label(index)?);
+    let mut label=format!("{}: {}", t!("Action Set", @lang lang),ctx.overview_set_label(index)?);
     if !enabled {
-        label.push_str("\nExisting scoped controller bindings or selections cannot be safely carried to a new layout revision.");
+        label.push('\n');
+        label.push_str(copy_disabled_reason(lang));
     }
     Some((Operation::CopyBase{parent:parent.clone()},label,enabled))
 }
@@ -477,6 +505,204 @@ mod tests{
             _ => None,
         }).unwrap();
         assert!(text.1.contains_rect(text.0.galley.rect.translate(text.0.pos.to_vec2())));
+    }
+
+    // Temporary local FrameTextures consumer for M29R headless tests on base
+    // 1a3c3db9f (pre-M28LM). Replace with `crate::test_textures::FrameTextures`
+    // once M28LM merges into this branch.
+    #[derive(Default)]
+    struct LocalFrameTextures {
+        images: std::collections::HashMap<egui::TextureId, egui::ColorImage>,
+    }
+
+    impl LocalFrameTextures {
+        fn image(&self, id: egui::TextureId) -> Option<&egui::ColorImage> {
+            self.images.get(&id)
+        }
+
+        fn finish(&mut self, out: &mut egui::FullOutput) {
+            self.with_frame(out, |_, _| ());
+        }
+
+        fn with_frame<R>(
+            &mut self,
+            out: &mut egui::FullOutput,
+            inspect: impl FnOnce(&Self, &egui::FullOutput) -> R,
+        ) -> R {
+            let sets = std::mem::take(&mut out.textures_delta.set);
+            let frees = std::mem::take(&mut out.textures_delta.free);
+            for (id, deltas) in sets {
+                for delta in deltas {
+                    let egui::ImageData::Color(image) = delta.image;
+                    if let Some([ox, oy]) = delta.pos {
+                        let dst = self.images.get_mut(&id).expect("partial update target texture");
+                        let [dw, dh] = dst.size;
+                        let [sw, sh] = image.size;
+                        assert!(ox + sw <= dw && oy + sh <= dh, "partial texture delta within bounds");
+                        for y in 0..sh {
+                            for x in 0..sw {
+                                dst.pixels[(oy + y) * dw + (ox + x)] = image.pixels[y * sw + x];
+                            }
+                        }
+                    } else {
+                        self.images.insert(id, image.as_ref().clone());
+                    }
+                }
+            }
+            let result = inspect(self, out);
+            for id in frees {
+                self.images.remove(&id);
+            }
+            result
+        }
+    }
+
+    #[test]
+    fn m29r_private_set_edit_escape_rejects_first_frame_repeat_and_discarded_pass() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+
+        let ctx = Context::default();
+        let mut textures = LocalFrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+        let esc = |pressed, repeat| Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers: Modifiers::NONE,
+        };
+
+        let mut run = |events: Vec<Event>, ready: bool, same_frame_entry: bool, discard: bool, disabled: bool| {
+            let mut passes = Vec::new();
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events,
+                ..Default::default()
+            }, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                let confirm_after = if same_frame_entry { frame } else { frame.saturating_sub(1) };
+                if discard && ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("synthetic discard");
+                }
+                if disabled {
+                    ui.disable();
+                }
+                let can = edit_can_confirm(ui, ready, confirm_after);
+                let cancelled = escape_cancel_pressed(ui, can);
+                passes.push((ui.ctx().current_pass_index(), can, cancelled));
+            });
+            textures.finish(&mut out);
+            passes
+        };
+
+        // Warmup frame advances cumulative_frame_nr past 0.
+        let _ = run(vec![], false, true, false, false);
+        // Entry/first frame (confirm_after == frame): fresh Escape must not cancel.
+        assert_eq!(run(vec![esc(true, false)], true, true, false, false), vec![(0, false, false)]);
+        // Unready frame: fresh Escape must not cancel.
+        assert_eq!(run(vec![esc(true, false)], false, false, false, false), vec![(0, false, false)]);
+        // Armed frame with held/repeating Escape (repeat: true): must not cancel.
+        assert_eq!(run(vec![esc(true, true)], true, false, false, false), vec![(0, true, false)]);
+        // Armed frame with Escape release only: must not cancel.
+        assert_eq!(run(vec![esc(false, false)], true, false, false, false), vec![(0, true, false)]);
+        // Discarded pass 0 and follow-up pass 1: neither pass may cancel.
+        let discarded = run(vec![esc(true, false)], true, false, true, false);
+        assert!(discarded.len() >= 2 && discarded.iter().all(|&(_, can, cancelled)| !can && !cancelled));
+        // Disabled UI with fresh Escape: must not cancel.
+        assert_eq!(run(vec![esc(true, false)], true, false, false, true), vec![(0, true, false)]);
+        // Armed, enabled, non-discarded first pass with fresh Escape (repeat: false): cancels.
+        assert_eq!(run(vec![esc(true, false)], true, false, false, false), vec![(0, true, true)]);
+    }
+
+    #[test]
+    fn m29r_copy_row_and_author_row_render_unclipped_across_scales_and_locales() {
+        let document = LayoutDocument::parse(r#""controller_mappings" {
+            "preset" {"id" "0" "name" "Walk"} "preset" {"id" "1" "name" "Drive"}
+        }"#).unwrap();
+        let (_, sets) = client::parse_vdf_summary(&document.write());
+        let choice = BindingChoice::Custom(
+            client::LayoutId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap(),
+        );
+        let scope = serde_json::json!({"game": 42, "device": {"generation": 2}, "layout_sha256": "fixture"});
+        let ctx_data = ActionSetContext {
+            document,
+            digest: "fixture".into(),
+            device: None,
+            endpoint: None,
+            sets,
+            choice,
+            revision: 8,
+            scope,
+            install: None,
+            root: PathBuf::from("synthetic-only"),
+            preferences: 3,
+            actor_login: 4,
+            ui_login: 5,
+        };
+        let mut cfg = GameControllerConfig::default();
+        cfg.action_set_scope = ctx_data.identity(1);
+        let (_, enabled_caption, is_enabled) = copy_row(&ctx_data, &cfg).unwrap();
+        assert!(is_enabled && enabled_caption.contains("Drive"));
+
+        // Adding a conflicting history scope disables CopyBase and surfaces the reason.
+        cfg.action_set_history.push(ctx_data.identity(0).unwrap());
+        let (op, disabled_caption, is_enabled) = copy_row(&ctx_data, &cfg).unwrap();
+        assert!(!is_enabled && op == Operation::CopyBase { parent: "Drive".into() });
+        assert!(disabled_caption.contains(copy_disabled_reason(i18n::language())));
+
+        let egui_ctx = egui::Context::default();
+        ui::install_fonts(&egui_ctx);
+        let mut textures = LocalFrameTextures::default();
+        for scale in [1.0_f32, 1.25, 1.5] {
+            for lang in i18n::Lang::ALL {
+                // Render the production row, not a reconstructed English caption.
+                let (op, caption, enabled) = copy_row_for_language(&ctx_data, &cfg, lang).unwrap();
+                assert!(!enabled && op == Operation::CopyBase { parent: "Drive".into() });
+                let reason = copy_disabled_reason(lang);
+                assert_eq!(caption.lines().last(), Some(reason));
+                if lang != i18n::Lang::English {
+                    assert_ne!(reason, copy_disabled_reason(i18n::Lang::English));
+                }
+                let button = i18n::tr_for_language(lang, "Copy");
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 960.0));
+                let mut out = egui_ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                }, |ui| {
+                    let painter = ui.painter();
+                    let base = Rect::from_min_size(
+                        pos2(12.0, 12.0),
+                        vec2(560.0, cfg_paint::EDITOR_CARD_H_CSS * scale),
+                    );
+                    let row = AuthorRow::measure(painter, base, scale, &caption);
+                    assert!(!row.galley.elided, "elided at scale={scale}, lang={lang:?}");
+                    let controls = cfg_paint::BindingRowControlLayout::compute(row.card, scale);
+                    assert!(row.right < controls.inline_action_btn.left());
+                    assert!(row.card.contains_rect(controls.inline_action_btn));
+                    assert!(row.galley.size().y + 8.0 * scale <= row.card.height());
+                    row.paint(
+                        painter,
+                        scale,
+                        false,
+                        button,
+                        cfg_paint::ControlVisualState::Disabled,
+                        egui::Color32::LIGHT_GRAY,
+                    );
+                });
+                textures.with_frame(&mut out, |frame, output| {
+                    assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                    let text = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == caption => {
+                            Some((text, clipped.clip_rect))
+                        }
+                        _ => None,
+                    }).expect("painted disabled copy_row caption");
+                    assert!(text.1.contains_rect(text.0.galley.rect.translate(text.0.pos.to_vec2())));
+                });
+            }
+        }
     }
 
 }

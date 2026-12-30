@@ -1826,59 +1826,244 @@ pub(crate) fn friends_drawer(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions
     friend_list(app, ui, t, actions, &list, None);
 }
 
-/// Grouped friend list, shared by the drawer and the Community page.
-/// Returns the friend that was clicked.
-pub fn friend_list(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, list: &[Persona], selected: Option<u64>) -> Option<u64> {
-    let filter = app.friend_filter.trim().to_lowercase();
-    let mut favorites = Vec::new();
-    let mut in_game = Vec::new();
-    let mut online = Vec::new();
-    let mut offline = Vec::new();
+/// Shared presentation rules for the authenticated custom friend roster.
+pub(crate) mod friend_category_projection {
+    use std::collections::{BTreeMap, BTreeSet};
+    use crate::app::FriendCategoryPrefs;
+
+    pub(crate) type Revision = (u64,u64,u64,u64);
+
+    // The authenticated actor's first transport uses generation 0. Unknown is
+    // represented by no snapshot, not by the transport's first generation.
+    pub(crate) fn valid_revision((owner, login, _, revision): Revision) -> bool {
+        owner != 0 && login != 0 && revision != 0
+    }
+
+    #[derive(Clone,PartialEq,Eq)]
+    pub(crate) struct Group {
+        pub id:i32,
+        pub name:String,
+        pub members:Vec<u64>,
+    }
+
+    #[derive(Clone,Copy)]
+    pub(crate) struct Member {
+        pub sid:u64,
+        /// Only a real current persona can prove Offline/Invisible.
+        pub offline:Option<bool>,
+        /// Current actual named game group bypasses the ordinary-list exclusion.
+        pub game_block:bool,
+    }
+
+    #[derive(Clone,Default)]
+    pub(crate) struct Projection {
+        pub groups:Vec<Group>,
+        pub ordinary:BTreeSet<u64>,
+    }
+
+    pub(crate) fn project(
+        revision:Option<Revision>, groups:&[Group], members:&[Member],
+        prefs:FriendCategoryPrefs, sort_status:bool, searching:bool,
+    )->Projection {
+        let roster:BTreeMap<_,_>=members.iter().filter(|m|m.sid!=0).map(|m|(m.sid,*m)).collect();
+        let fallback=||Projection {groups:Vec::new(),ordinary:roster.keys().copied().collect()};
+        if searching || !revision.is_some_and(valid_revision) {return fallback();}
+        let mut group_ids=BTreeSet::new();
+        if groups.iter().any(|group|!group_ids.insert(group.id)) {return fallback();}
+        let mut classified=BTreeSet::new();
+        let mut visible=Vec::new();
+        for group in groups {
+            let found:BTreeSet<_>=group.members.iter().copied().filter(|id|roster.contains_key(id)).collect();
+            classified.extend(found.iter().copied());
+            let mut ids:Vec<_>=found.into_iter().filter(|id|
+                !(prefs.hide_offline_in_categories&&roster[id].offline==Some(true))).collect();
+            if !ids.is_empty(){visible.push(Group{id:group.id,name:group.name.clone(),members:std::mem::take(&mut ids)});}
+        }
+        let ordinary=roster.values().filter(|member|{
+            if !classified.contains(&member.sid)||member.offline.is_none()||!sort_status||member.game_block
+                ||!prefs.hide_categorized_in_main {return true;}
+            prefs.hide_offline_in_categories && member.offline==Some(true)
+        }).map(|m|m.sid).collect();
+        Projection{groups:visible,ordinary}
+    }
+
+}
+
+#[derive(Clone, Copy)]
+enum FriendRowStyle {
+    Standard,
+    CompactFavorite,
+    Category(friend_category_projection::Revision, i32),
+}
+
+impl FriendRowStyle {
+    fn compact(self) -> bool {
+        matches!(self, Self::CompactFavorite)
+    }
+
+    fn row_id(self, parent: egui::Id, state: &client::State, peer: model::SteamId) -> egui::Id {
+        let id = friend_row_id(parent, state, peer);
+        match self {
+            Self::Standard => id,
+            Self::CompactFavorite => id.with("compact-favorite"),
+            Self::Category(revision, group) => id.with(("friend-category", revision, group)),
+        }
+    }
+}
+
+struct FriendSection<'a> {
+    title: std::borrow::Cow<'static, str>,
+    style: FriendRowStyle,
+    rows: Vec<&'a Persona>,
+}
+
+fn desktop_friend_owner(state: &client::State, demo: bool) -> Option<model::SteamId> {
+    (!demo && state.launch_epoch != 0).then(|| crate::offline_ui::session_owner(state)).flatten()
+}
+
+type DesktopFriendCategories = (friend_category_projection::Revision, Vec<friend_category_projection::Group>);
+
+fn desktop_friend_categories(state: &client::State) -> Option<DesktopFriendCategories> {
+    let snapshot = state.friend_groups_snapshot()?;
+    Some((snapshot.revision_key(), snapshot.groups().iter().map(|group| friend_category_projection::Group {
+        id: group.id(), name: group.name().to_owned(), members: group.members().to_vec(),
+    }).collect()))
+}
+
+fn friend_sections<'a>(
+    state: &client::State,
+    prefs: &crate::app::Prefs,
+    list: &'a [Persona],
+    filter: &str,
+    desktop_owner: Option<model::SteamId>,
+    categories: Option<&DesktopFriendCategories>,
+) -> Vec<FriendSection<'a>> {
+    use friend_category_projection as category;
+    let mut groups = [
+        FriendSection { title: t!("Favorites").into(),
+            style: if prefs.favorite_friends_compact(desktop_owner) {
+                FriendRowStyle::CompactFavorite
+            } else {
+                FriendRowStyle::Standard
+            },
+            rows: Vec::new() },
+        FriendSection { title: t!("In game").into(), style: FriendRowStyle::Standard, rows: Vec::new() },
+        FriendSection { title: t!("Online").into(), style: FriendRowStyle::Standard, rows: Vec::new() },
+        FriendSection { title: t!("Offline").into(), style: FriendRowStyle::Standard, rows: Vec::new() },
+    ];
+    // Search is a flat match against the original roster, never a view of
+    // filtered custom categories. The pins remain a separately styled section.
+    let plan = categories.filter(|(revision, _)| filter.is_empty() && state.online()
+        && Some(revision.0) == desktop_owner && revision.1 == state.launch_epoch
+    ).map(|(revision, groups)| {
+        let members: Vec<_> = list.iter().map(|p| {
+            let real = state.personas.get(&p.steam_id).filter(|q| q.steam_id == p.steam_id);
+            let offline = real.and_then(|q| match q.state {
+                PersonaState::Offline | PersonaState::Invisible => Some(true),
+                _ if (1..=6).contains(&q.state.as_u32()) => Some(false),
+                _ => None,
+            });
+            category::Member { sid: p.steam_id, offline,
+                game_block: real.is_some_and(|q| remote_friend_presence(state, q).playing()) }
+        }).collect();
+        (*revision, category::project(Some(*revision), groups, &members,
+            prefs.friend_category_prefs(desktop_owner), true, false))
+    });
     for p in list {
         if !filter.is_empty()
-            && !model::contains_ignore_case(&p.name, &filter)
-            && !p.nickname.as_ref().is_some_and(|n| model::contains_ignore_case(n, &filter))
+            && !model::contains_ignore_case(&p.name, filter)
+            && !p.nickname.as_ref().is_some_and(|n| model::contains_ignore_case(n, filter))
         {
             continue;
         }
-        if app.prefs.is_favorite_friend(app.state.steam_id, p.steam_id) {
-            favorites.push(p);
-            continue;
-        }
-        let presence = remote_friend_presence(&app.state, p);
-        if presence.playing() {
-            in_game.push(p);
-        } else if presence.online() {
-            online.push(p);
+        // A pinned friend is not part of the ordinary online/offline section.
+        let section = if prefs.is_favorite_friend(state.steam_id, p.steam_id) {
+            0
         } else {
-            offline.push(p);
-        }
-    }
-    let mut clicked = None;
-
-    egui::ScrollArea::vertical().id_salt("friend-list").auto_shrink([false, false]).show(ui, |ui| {
-        if list.is_empty() {
-            ui.label(w::text(t!("Loading friends…"), 13.0, t.text_faint));
-        }
-        for (title, group) in [(t!("Favorites"), &favorites), (t!("In game"), &in_game), (t!("Online"), &online), (t!("Offline"), &offline)] {
-            if group.is_empty() {
+            if plan.as_ref().is_some_and(|(_, plan)| !plan.ordinary.contains(&p.steam_id)) {
                 continue;
             }
+            let presence = remote_friend_presence(state, p);
+            if presence.playing() { 1 } else if presence.online() { 2 } else { 3 }
+        };
+        groups[section].rows.push(p);
+    }
+    let [favorites, in_game, online, offline] = groups;
+    let mut sections = vec![favorites];
+    if let Some((revision, plan)) = plan {
+        let order: std::collections::BTreeMap<_, _> = list.iter().enumerate()
+            .map(|(idx, p)| (p.steam_id, idx)).collect();
+        for mut group in plan.groups {
+            group.members.sort_unstable_by_key(|id| order[id]);
+            sections.push(FriendSection { title: group.name.into(),
+                style: FriendRowStyle::Category(revision, group.id),
+                rows: group.members.into_iter().map(|id| &list[order[&id]]).collect() });
+        }
+    }
+    sections.extend([in_game, online, offline]);
+    sections.retain(|section| !section.rows.is_empty());
+    sections
+}
+
+fn paint_friend_sections(
+    ui: &mut Ui,
+    t: &Theme,
+    empty: bool,
+    sections: &[FriendSection<'_>],
+    mut row: impl FnMut(&mut Ui, &Persona, FriendRowStyle) -> bool,
+) -> Option<model::SteamId> {
+    let mut clicked = None;
+    egui::ScrollArea::vertical().id_salt("friend-list").auto_shrink([false, false]).show(ui, |ui| {
+        if empty {
+            ui.label(w::text(t!("Loading friends…"), 13.0, t.text_faint));
+        }
+        for section in sections {
             ui.add_space(4.0);
-            w::caption(ui, t, &format!("{title} — {}", group.len()));
+            if matches!(section.style, FriendRowStyle::Category(..)) {
+                // Reserve the count before allocating the truncating name. Two
+                // groups with identical names still use their full wire IDs.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(w::text(section.rows.len().to_string(), 12.0, t.text_dim));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(w::text_medium(section.title.as_ref(), 12.0, t.text_dim)).truncate())
+                            .on_hover_text(section.title.as_ref());
+                    });
+                });
+            } else {
+                w::caption(ui, t, &format!("{} · {}", section.title, section.rows.len()));
+            }
             ui.add_space(2.0);
-            for p in group.iter() {
-                if friend_row(app, ui, t, p, actions, selected == Some(p.steam_id)) {
+            for p in &section.rows {
+                if row(ui, p, section.style) && clicked.is_none() {
                     clicked = Some(p.steam_id);
                 }
             }
             ui.add_space(8.0);
         }
     });
-    if let Some(id) = clicked {
-        if selected.is_none() {
-            actions.push(Action::OpenChat(id));
-        }
+    clicked
+}
+
+/// Grouped friend list, shared by the drawer and the Community page.
+/// Returns the friend that was clicked.
+pub fn friend_list(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, list: &[Persona], selected: Option<u64>) -> Option<u64> {
+    friend_list_inner(app, ui, t, actions, list, selected, false)
+}
+
+pub(crate) fn desktop_friend_list(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, list: &[Persona], selected: u64) -> Option<u64> {
+    friend_list_inner(app, ui, t, actions, list, Some(selected), true)
+}
+
+fn friend_list_inner(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, list: &[Persona], selected: Option<u64>, desktop: bool) -> Option<u64> {
+    let filter = app.friend_filter.trim().to_lowercase();
+    let owner = if desktop { desktop_friend_owner(&app.state, app.demo) } else { None };
+    let categories = if owner.is_some() && filter.is_empty() { desktop_friend_categories(&app.state) } else { None };
+    let sections = friend_sections(&app.state, &app.prefs, list, &filter, owner, categories.as_ref());
+    let clicked = paint_friend_sections(ui, t, list.is_empty(), &sections, |ui, p, style| {
+        friend_row(app, ui, t, p, actions, selected == Some(p.steam_id), style)
+    });
+    if let Some(id) = clicked && selected.is_none() {
+        actions.push(Action::OpenChat(id));
     }
     clicked
 }
@@ -1893,22 +2078,26 @@ fn current_friend_row_game(state: &client::State, p: &Persona, presence: RemoteF
         && state.friends.get(&p.steam_id) == Some(&model::Relationship::Friend))
 }
 
-fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: &mut Vec<Action>, selected: bool) -> bool {
+fn paint_friend_row(
+    ui: &mut Ui, t: &Theme, state: &client::State, p: &Persona,
+    actions: &mut Vec<Action>, selected: bool, style: FriendRowStyle,
+) -> Option<(egui::Response, String, Option<model::AppId>)> {
     // A rename, sort/filter or presence-bucket transition cannot hand a
     // pressed row (or its nested game link/context menu) to a different peer.
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 48.0));
-    let row_id = friend_row_id(ui.id(), &app.state, p.steam_id);
+    let compact = style.compact();
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), if compact { 32.0 } else { 48.0 }));
+    let row_id = style.row_id(ui.id(), state, p.steam_id);
     let resp = ui.interact(rect, row_id, Sense::click());
     if !ui.is_rect_visible(rect) && !resp.context_menu_opened() {
-        return false;
+        return None;
     }
-    let presence = remote_friend_presence(&app.state, p);
+    let presence = remote_friend_presence(state, p);
     let offline = !presence.online();
     let color = presence.color(t);
-    let game = current_friend_row_game(&app.state, p, presence);
+    let game = current_friend_row_game(state, p, presence);
     let name = p.display_name();
-    let status = if presence.online() && app.state.is_typing(p.steam_id) { t!("typing…").to_string() } else { presence.text(&app.state, p) };
-    let unread = app.state.unread.get(&p.steam_id).copied().unwrap_or(0);
+    let status = if presence.online() && state.is_typing(p.steam_id) { t!("typing…").to_string() } else { presence.text(state, p) };
+    let unread = state.unread.get(&p.steam_id).copied().unwrap_or(0);
 
     // The whole row lights up wherever the pointer is in it (also over the
     // game link inside it), and clearly enough to see on the dark list.
@@ -1920,18 +2109,21 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
         ui.painter().rect_filled(rect, t.corner_small(), w::mix(egui::Color32::TRANSPARENT, t.surface_hover, hover));
     }
     // Leave room on the right for the unread badge, so text never runs under it.
-    let inner = rect.shrink2(vec2(6.0, 6.0));
+    let inner = rect.shrink2(vec2(6.0, if compact { 2.0 } else { 6.0 }));
     let inner = if unread > 0 { Rect::from_min_max(inner.min, egui::pos2(inner.right() - 26.0, inner.bottom())) } else { inner };
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-    w::avatar(&mut child, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(color));
+    if !matches!(style, FriendRowStyle::Standard) {
+        child.set_clip_rect(inner.intersect(ui.clip_rect()));
+    }
+    w::avatar(&mut child, t, &art::avatar(p.avatar_hash.as_deref()), if compact { 24.0 } else { 36.0 }, Some(color));
     child.add_space(4.0);
     child.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.add_space(1.0);
         let nc = if offline { t.text_faint } else if presence.playing() { t.in_game } else { t.text };
-        ui.add(egui::Label::new(w::text_medium(&name, 14.0, nc)).truncate());
+        ui.add(egui::Label::new(w::text_medium(&name, if compact { 12.0 } else { 14.0 }, nc)).truncate());
         // The game is a link to its page.
-        let label = ui.add(egui::Label::new(w::text(&status, 12.0, if offline { t.text_faint } else if presence.playing() { t.in_game } else { t.text_dim })).truncate());
+        let label = ui.add(egui::Label::new(w::text(&status, if compact { 10.0 } else { 12.0 }, if offline { t.text_faint } else if presence.playing() { t.in_game } else { t.text_dim })).truncate());
         if let Some(target) = game {
             let r = ui.interact(label.rect, row_id.with(("game-link", target)), Sense::click());
             // The game is a link of its own: underlined while the pointer is
@@ -1941,7 +2133,7 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
             }
             let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Open the game's page"));
             if r.clicked() {
-                actions.push(game_page(&app.state, target));
+                actions.push(game_page(state, target));
             }
         }
     });
@@ -1951,6 +2143,13 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
         ui.painter().text(c, Align2::CENTER_CENTER, unread.min(99).to_string(), w::font_bold(10.0), t.on_accent);
     }
 
+    Some((resp, name, game))
+}
+
+fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: &mut Vec<Action>, selected: bool, style: FriendRowStyle) -> bool {
+    let Some((resp, name, game)) = paint_friend_row(ui, t, &app.state, p, actions, selected, style) else {
+        return false;
+    };
     let persona = p;
     let vp = ui.ctx().viewport_id();
     resp.context_menu(|ui| {
@@ -2644,6 +2843,10 @@ fn qam_panel_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w50-painted-qam-panel", viewport))
 }
 
+fn left_drawer_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("m29l-painted-left-drawer", viewport))
+}
+
 fn controller_notice_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w50-protected-controller-row", viewport))
 }
@@ -2715,6 +2918,7 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
         let keyboard_regions = KeyboardNoticeRegion::ALL.map(|region| region.key(input.viewport_id));
         ctx.data_mut(|data| {
             data.remove::<ToastPaintFootprint>(qam);
+            data.remove::<ToastPaintFootprint>(left_drawer_key(input.viewport_id));
             data.remove::<ToastPaintFootprint>(controller);
             data.remove::<ToastPaintFootprint>(controller_view_tabs);
             for key in controller_view_empty { data.remove::<ToastPaintFootprint>(key); }
@@ -2837,6 +3041,15 @@ pub(crate) fn reserve_qam_panel_rect(ctx: &egui::Context, rect: Rect) {
 
 pub(crate) fn painted_qam_panel_rect(ctx: &egui::Context) -> Option<Rect> {
     current_toast_paint_rect(ctx, qam_panel_key(ctx.viewport_id()))
+}
+
+/// Geometry only, from the drawer's actual clipped paint in this pass.
+pub(crate) fn reserve_left_drawer_rect(ctx: &egui::Context, rect: Rect) {
+    reserve_toast_paint_rect(ctx, left_drawer_key(ctx.viewport_id()), rect);
+}
+
+pub(crate) fn painted_left_drawer_rect(ctx: &egui::Context) -> Option<Rect> {
+    current_toast_paint_rect(ctx, left_drawer_key(ctx.viewport_id()))
 }
 
 /// Called by the actual visible controller row painter, including unavailable
@@ -3181,6 +3394,7 @@ fn render_toasts(
     let notice = notice_rect.filter(|rect| rect.is_finite()).map(|rect| rect.intersect(viewport))
         .filter(|rect| rect.is_finite() && rect.is_positive());
     let qam = steam_skin.then(|| painted_qam_panel_rect(ctx)).flatten();
+    let left_drawer = steam_skin.then(|| painted_left_drawer_rect(ctx)).flatten();
     let controller = steam_skin.then(|| painted_controller_notice_row(ctx)).flatten();
     let controller_view_tabs=steam_skin.then(||painted_controller_view_tabs(ctx)).flatten();
     let controller_view_empty = if steam_skin { painted_controller_view_empty(ctx) } else { [None; 3] };
@@ -3249,7 +3463,14 @@ fn render_toasts(
         .chain(controller_top.iter().copied().flatten()).chain(controller_view_tabs).chain(clock)
         .chain(form_first).chain(focused).chain(switches.iter().copied()).any(|row| motion.intersects(row)));
     let storage_collision = motion.is_some_and(|motion| storage.iter().any(|rect| motion.intersects(*rect)));
-    let scoped_slot = base_scoped || row_collision || storage_collision || desktop_collision;
+    // A clear configured corner keeps its ordinary stack and motion. Use
+    // the whole entry sweep to avoid crossing the drawer at another tick.
+    let left_collision = !base_scoped && left_drawer.is_some_and(|drawer| {
+        let placed = hud_fit.map(|(_, slot)| slot).unwrap_or_else(|| preferred_stack(&v, 4));
+        let dx = crate::bigpicture::steam_skin_overlay::SteamToastPose::entry_dx(anchor, reduced);
+        placed.union(placed.translate(vec2(dx, 0.0))).expand(v.card_gap).intersects(drawer)
+    });
+    let scoped_slot = base_scoped || row_collision || storage_collision || desktop_collision || left_collision;
     let mut count = if scoped_slot { 1 } else { 4 };
     // Solve the animated position once for all visible paint constraints.
     let scoped_motion = scoped_slot && steam_skin;
@@ -3260,7 +3481,7 @@ fn render_toasts(
     if scoped_slot {
         let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
         let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(settings_popup).chain(keyboard)
-            .chain(qam).chain(controller).chain(controller_top.iter().copied().flatten())
+            .chain(qam).chain(left_drawer).chain(controller).chain(controller_top.iter().copied().flatten())
             .chain(keyboard_regions.iter().copied().flatten()).chain(controller_view_tabs).chain(controller_view_empty.iter().copied().flatten())
             .chain(clock).chain(form_first)
             .chain(switches.iter().copied()).chain(storage.iter().copied()).collect();
@@ -3279,7 +3500,7 @@ fn render_toasts(
             // A nearer opposite-half slot must not prevent a same-half full
             // card, including a genuinely remeasured narrower version.
             let mut fallback = moved.is_none().then(|| fit(&v, None).map(|slot| (v, slot))).flatten();
-            if moved.is_none() && (!storage.is_empty() || protected || keyboard_modal || settings_popup.is_some() || settings_target.is_some_and(|r| r.is_positive())
+            if moved.is_none() && (!storage.is_empty() || protected || left_drawer.is_some() || keyboard_modal || settings_popup.is_some() || settings_target.is_some_and(|r| r.is_positive())
                 || controller_top.iter().any(Option::is_some)||controller_view_tabs.is_some()
                 || controller_view_empty.iter().any(Option::is_some)) {
                 // Preserve the complete label/body and font sizes: try a
@@ -3894,6 +4115,122 @@ fn w50_toast_paint_receipts_retire_across_actual_multipass_but_union_within_pass
 }
 
 #[cfg(test)]
+#[test]
+fn m29l_left_drawer_toasts_replay_real_paint_and_keep_deadline() {
+    use crate::app::Toast;
+    use crate::bigpicture::focus::{Focus, Scroller};
+    use crate::bigpicture::steam_ui::main_menu::{
+        MainMenuModel, MainMenuRoute, MainMenuScope, MainMenuSelection,
+        build_idle_menu_rows, draw_with_shortcut,
+    };
+    use crate::bigpicture::system::notif_rules::ToastCorner::{BottomLeft, TopLeft, TopRight};
+
+    let title = "Fixture notice";
+    let body = "Original deadline";
+    let theme = Theme::default();
+    let model = MainMenuModel {
+        active_route: MainMenuRoute::Home,
+        running_game: None,
+        settings_update_pending: false,
+    };
+    let rows = build_idle_menu_rows(&model);
+    for (width, scale, corner, expect_room) in [
+        (1280.0, 1.0, TopLeft, true),
+        (1280.0, 1.0, BottomLeft, true),
+        (640.0, 1.42, BottomLeft, true),
+        (340.0, 1.42, TopLeft, false),
+        (1280.0, 1.0, TopRight, true),
+    ] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 720.0));
+        let aperture = Rect::from_min_max(egui::pos2(0.0, 24.0), screen.max - vec2(0.0, 36.0));
+        let mut cards = vec![Toast::feedback_for_test(title, body, 5.0)];
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut selection = MainMenuSelection::default();
+        let mut frame = |now, extent: Option<f32>, reduced| {
+            let mut drawer = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                ..Default::default()
+            }, |ui| {
+                assert!(painted_left_drawer_rect(ui.ctx()).is_none());
+                if let Some(extent) = extent {
+                    focus.begin_drawer(ui, None, false, |_| false, true);
+                    let (action, _) = draw_with_shortcut(
+                        &mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
+                        ui, screen, scale, extent, 0.0, false, true, false, false,
+                        &model, None, None, Some(aperture), true,
+                    );
+                    assert!(action.is_none());
+                }
+                drawer = painted_left_drawer_rect(ui.ctx());
+                render_toasts(&mut cards, ui.ctx(), &theme, 48.0, scale, true,
+                    reduced, true, corner, now, None);
+            });
+            let painted = |label: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    Some((text.pos.x, shape.clip_rect, ink))
+                }
+                _ => None,
+            });
+            if extent == Some(1.0) && width >= 640.0 {
+                assert!(painted(&rows[0].label).is_some(), "actual Home row");
+                assert!(painted(&rows[7].label).is_some(), "actual Power row");
+            }
+            let toast = painted(title);
+            let details = painted(body);
+            assert_eq!(toast.is_some(), details.is_some(), "complete notice or no notice");
+            for (_, clip, ink) in [toast, details].into_iter().flatten() {
+                assert!(ink.is_positive() && clip.expand(0.01).contains_rect(ink), "complete text ink");
+            }
+            out.textures_delta.clear();
+            (drawer, toast)
+        };
+        let _ = frame(0.1, None, true); // Let the toast Area measure once.
+        let (_, baseline) = frame(0.2, None, true);
+        let (baseline_x, _, _) = baseline.expect("unobstructed configured corner");
+        let mut last_right = 0.0;
+        for (now, extent) in [(0.28, 0.3), (0.40, 0.7), (0.65, 1.0)] {
+            let (drawer, toast) = frame(now, Some(extent), false);
+            let drawer = drawer.expect("real drawer geometry during the sweep");
+            assert!(aperture.contains_rect(drawer));
+            assert!(drawer.right() > last_right);
+            last_right = drawer.right();
+            if corner == TopRight {
+                let (x, _, ink) = toast.expect("clear custom corner");
+                assert!(!ink.intersects(drawer));
+                if now >= 0.40 {
+                    assert!((x - baseline_x).abs() < 4.0, "clear corner unchanged after entry");
+                }
+            } else if let Some((_, clip, ink)) = toast {
+                assert!(!ink.intersects(drawer));
+                assert!(clip.left() >= drawer.right(), "card clip must clear the drawer");
+            } else if expect_room {
+                panic!("available complete notice slot");
+            }
+            if extent == 1.0 && !expect_room {
+                assert!(toast.is_none(), "no room must suppress paint");
+            }
+        }
+        let (closing, toast) = frame(1.0, Some(0.45), false);
+        let closing = closing.expect("visible closing strip");
+        assert!(closing.right() < last_right);
+        if let Some((_, _, ink)) = toast {
+            assert!(!ink.intersects(closing));
+        }
+        assert!(frame(1.1, Some(0.0), true).0.is_none());
+        let (drawer, restored) = frame(3.0, None, true);
+        assert!(drawer.is_none());
+        assert!((restored.expect("unexpired notice restored").0 - baseline_x).abs() < 4.0);
+        assert!(frame(5.0, None, true).1.is_none());
+        assert!(cards.is_empty(), "neither occlusion nor closing renews the deadline");
+    }
+}
+
 #[test]
 fn w50_qam_toast_actual_slot_avoids_panel_motion_and_restores_corner_without_new_ttl() {
     use crate::app::Toast;
@@ -4867,6 +5204,162 @@ mod tests {
         let text = notification_text(&guest, &notice).1;
         assert!(!text.contains(name) && !text.contains(alias));
         assert!(matches!(active_notification_target(&guest, &notice), NotificationTarget::None));
+    }
+
+    #[test]
+    fn w53_desktop_friends_uses_current_category_and_pin_prefs() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "synthetic".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.launch_epoch = 9;
+        let mut prefs = crate::app::Prefs::default();
+        assert!(prefs.toggle_favorite_friend(7, 8));
+        assert!(prefs.set_favorite_friends_compact(7, false, true));
+        let mut list = Vec::new();
+        for (sid, name, presence, game) in [
+            (8, "Pinned", Some(PersonaState::Online), None),
+            (9, "Online", Some(PersonaState::Online), None),
+            (10, "Offline", Some(PersonaState::Offline), None),
+            (11, "Awaiting persona", None, None),
+            (12, "Playing", Some(PersonaState::Online), Some(123)),
+            (13, "Uncategorized", Some(PersonaState::Online), None),
+        ] {
+            let p = Persona { steam_id: sid, name: name.into(),
+                nickname: (sid == 9).then(|| "nickname match".into()),
+                state: presence.unwrap_or(PersonaState::Offline), game_app_id: game, ..Default::default() };
+            if presence.is_some() { state.personas.insert(sid, p.clone()); }
+            state.friends.insert(sid, model::Relationship::Friend);
+            list.push(p);
+        }
+        let groups = ((7, 9, 0, 1), vec![
+            friend_category_projection::Group {
+                id: 258, name: "同名分类 Very long desktop heading to truncate safely".into(),
+                members: vec![8, 9, 9, 10, 11, 12, 99],
+            },
+            friend_category_projection::Group {
+                id: 2, name: "同名分类 Very long desktop heading to truncate safely".into(),
+                members: vec![9, 10],
+            },
+        ]);
+        let owner = desktop_friend_owner(&state, false);
+        assert_eq!(owner, Some(7));
+        assert_eq!(desktop_friend_owner(&state, true), None);
+        assert!(desktop_friend_categories(&state).is_none(), "test fixture cannot forge a client receipt");
+
+        for (hide_offline, hide_categorized) in [(false, false), (true, false), (true, true), (false, true)] {
+            let old = prefs.friend_category_prefs(owner);
+            let _ = prefs.set_friend_category_pref(7, true, old.hide_offline_in_categories, hide_offline);
+            let _ = prefs.set_friend_category_pref(7, false, old.hide_categorized_in_main, hide_categorized);
+            let sections = friend_sections(&state, &prefs, &list, "", owner, Some(&groups));
+            assert!(sections[0].style.compact());
+            assert_eq!(sections[0].rows.iter().map(|p| p.steam_id).collect::<Vec<_>>(), [8]);
+            let category = |id| sections.iter().find(|s|
+                matches!(s.style, FriendRowStyle::Category(_, group) if id == group)).unwrap();
+            let first: Vec<_> = category(258).rows.iter().map(|p| p.steam_id).collect();
+            let second: Vec<_> = category(2).rows.iter().map(|p| p.steam_id).collect();
+            assert_eq!(first, if hide_offline { vec![8, 9, 11, 12] } else { vec![8, 9, 10, 11, 12] });
+            assert_eq!(second, if hide_offline { vec![9] } else { vec![9, 10] });
+            let ordinary: std::collections::BTreeSet<_> = sections.iter().skip(1)
+                .filter(|s| matches!(s.style, FriendRowStyle::Standard))
+                .flat_map(|s| s.rows.iter().map(|p| p.steam_id)).collect();
+            assert!(ordinary.contains(&11) && ordinary.contains(&12) && ordinary.contains(&13));
+            assert_eq!(ordinary.contains(&9), !hide_categorized);
+            assert_eq!(ordinary.contains(&10), hide_offline || !hide_categorized);
+        }
+        let search = friend_sections(&state, &prefs, &list, "nickname match", owner, Some(&groups));
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0].rows[0].steam_id, 9);
+
+        for scale in [1.0, 1.5] {
+            // Real narrow-window layout and pointer input through the same
+            // section and row painter; no auth client or external image loader.
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(276.0, 560.0));
+            let theme = Theme::default();
+            let mut textures = std::collections::HashMap::new();
+            let mut time = 0.0;
+            let mut frame = |state: &client::State, fixture: &DesktopFriendCategories, events| {
+                let owner = desktop_friend_owner(state, false);
+                let sections = friend_sections(state, &prefs, &list, "", owner, Some(fixture));
+                let mut rows = Vec::new();
+                let mut clicked = None;
+                let mut actions = Vec::new();
+                time += 0.02;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), focused: true, events,
+                    ..Default::default()
+                }, |ui| {
+                    rows.clear();
+                    clicked = paint_friend_sections(ui, &theme, false, &sections, |ui, p, style| {
+                        let Some((response, _, _)) = paint_friend_row(ui, &theme, state, p, &mut actions, false, style)
+                        else { return false; };
+                        assert!(screen.x_range().contains(response.rect.left())
+                            && screen.x_range().contains(response.rect.right()));
+                        rows.push((p.steam_id, style, response.id, response.rect));
+                        response.clicked()
+                    });
+                });
+                // This base predates M28LM. Apply the ordered texture deltas
+                // to a CPU texture ledger, then check real tessellated draw
+                // references before retiring frees; coalesce with FrameTextures.
+                for (id, updates) in std::mem::take(&mut out.textures_delta.set) {
+                    for update in updates {
+                        let size = update.image.size();
+                        if let Some(pos) = update.pos {
+                            let prev: &[usize; 2] = textures.get(&id).expect("patch on unallocated texture");
+                            for axis in 0..2 {
+                                assert!(pos[axis].checked_add(size[axis]).is_some_and(|end| end <= prev[axis]));
+                            }
+                        } else {
+                            textures.insert(id, size);
+                        }
+                    }
+                }
+                let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+                assert!(meshes.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                    if !m.indices.is_empty())));
+                for p in meshes {
+                    if let egui::epaint::Primitive::Mesh(m) = p.primitive {
+                        assert!(textures.contains_key(&m.texture_id), "draw needs uploaded texture");
+                    }
+                }
+                for id in std::mem::take(&mut out.textures_delta.free) { textures.remove(&id); }
+                assert!(actions.is_empty(), "friend row click must not send or navigate to a game");
+                (rows, clicked)
+            };
+            let (rows, _) = frame(&state, &groups, vec![]);
+            let (favorite_height, a, b) = (
+                rows.iter().find(|row| row.1.compact()).unwrap().3.height(),
+                rows.iter().find(|row| row.0 == 9 && matches!(row.1, FriendRowStyle::Category(_, 258))).unwrap(),
+                rows.iter().find(|row| row.0 == 9 && matches!(row.1, FriendRowStyle::Category(_, 2))).unwrap(),
+            );
+            assert!(favorite_height < a.3.height());
+            assert_ne!(a.2, b.2, "same name, same person, different full category IDs");
+            let at = b.3.left_center() + vec2(10.0, 0.0);
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(frame(&state, &groups, vec![egui::Event::PointerMoved(at), pointer(true)]).1, None);
+            assert_eq!(frame(&state, &groups, vec![pointer(false)]).1, Some(9));
+            assert_eq!(frame(&state, &groups, vec![]).1, None);
+            assert_eq!(frame(&state, &groups, vec![pointer(true)]).1, None);
+            state.link = client::Link::Offline;
+            let (offline, clicked) = frame(&state, &groups, vec![pointer(false)]);
+            assert!(offline.iter().all(|row| !matches!(row.1, FriendRowStyle::Category(..))));
+            assert_eq!(clicked, None, "stale category release must not click an ordinary fallback row");
+            state.link = client::Link::Online;
+            let reconnected = ((7, 9, 1, 1), groups.1.clone());
+            let (recovered, _) = frame(&state, &reconnected, vec![]);
+            assert!(recovered.iter().any(|row| row.0 == 9
+                && matches!(row.1, FriendRowStyle::Category(_, 2)) && row.2 != b.2));
+        }
+        state.steam_id = 15;
+        let guest = friend_sections(&state, &prefs, &list, "",
+            desktop_friend_owner(&state, false), Some(&groups));
+        assert!(guest.iter().all(|s| matches!(s.style, FriendRowStyle::Standard)));
     }
 
     #[test]

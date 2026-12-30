@@ -207,33 +207,35 @@ use std::time::Duration;
 
 const MAX_META_BYTES: usize = 64 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHE_BYTES: usize = MAX_ARCHIVE_BYTES + 1024;
 
 /// Item definition digests from Steam are hex hashes (e.g. SHA-1 / MD5).
 pub fn is_valid_digest(d: &str) -> bool {
     !d.is_empty() && d.len() <= 128 && d.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Item definitions: (id, properties), parsed from Steam's item-def archive.
-pub fn defs(json: &str) -> Vec<(i32, Vec<(String, String)>)> {
+type DefinitionRows = Vec<(i32, Vec<(String, String)>)>;
+
+/// Only a recognized, fully parsed archive is an authoritative snapshot.
+/// An empty array is valid; a missing array or a malformed row isn't one.
+fn defs(app_id: AppId, json: &str) -> Option<DefinitionRows> {
     let json = json.trim_end_matches(|c: char| c == '\0' || c.is_whitespace()).trim_start().trim_start_matches('\u{feff}');
-    let val: serde_json::Value = match serde_json::from_str(json) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let same_app = |v: &serde_json::Value| {
+        v.get("appid").is_none_or(|id| text(id).parse::<AppId>().ok() == Some(app_id))
     };
-    let list = match &val {
-        serde_json::Value::Array(a) => a.as_slice(),
-        serde_json::Value::Object(o) => o
-            .get("items")
-            .and_then(|v| v.as_array())
-            .or_else(|| o.get("response").and_then(|r| r.get("items")).and_then(|v| v.as_array()))
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]),
-        _ => &[],
-    };
-    list.iter()
-        .filter_map(|v| v.as_object())
-        .filter_map(|o| Some((o.get("itemdefid").map(text)?.parse().ok()?, o.iter().map(|(k, v)| (k.clone(), text(v))).collect())))
-        .collect()
+    if !same_app(&val) { return None; }
+    let list = val.as_array().or_else(|| val.get("items")?.as_array()).or_else(|| {
+        let response = val.get("response")?;
+        if !same_app(response) { return None; }
+        response.get("items")?.as_array()
+    })?;
+    list.iter().map(|row| {
+        let o = row.as_object()?;
+        if !same_app(row) { return None; }
+        let id = text(o.get("itemdefid")?).parse::<i32>().ok()?;
+        Some((id, o.iter().map(|(k, v)| (k.clone(), text(v))).collect()))
+    }).collect()
 }
 
 /// Parse `digest` from `IInventoryService/GetItemDefMeta/v1` JSON response.
@@ -245,12 +247,12 @@ fn parse_web_digest(body: &str) -> Option<String> {
 
 async fn read_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Option<String> {
     if let Some(len) = resp.content_length()
-        && len as usize > max_bytes
+        && len > max_bytes as u64
     {
         return None;
     }
     let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
+    while let Some(chunk) = resp.chunk().await.ok()? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return None;
         }
@@ -318,12 +320,12 @@ fn cache_path(cache_dir: &Path, app_id: AppId) -> PathBuf {
 fn load_cached_defs(cache_dir: &Path, app_id: AppId) -> Option<CachedDefs> {
     let path = cache_path(cache_dir, app_id);
     let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() as usize > MAX_ARCHIVE_BYTES + 1024 {
+    if !meta.is_file() || meta.len() > MAX_CACHE_BYTES as u64 {
         return None;
     }
     let raw = std::fs::read_to_string(&path).ok()?;
     let cached: CachedDefs = serde_json::from_str(&raw).ok()?;
-    is_valid_digest(&cached.digest).then_some(cached)
+    (cached.body.len() <= MAX_ARCHIVE_BYTES && is_valid_digest(&cached.digest)).then_some(cached)
 }
 
 fn save_cached_defs(cache_dir: &Path, app_id: AppId, digest: &str, body: &str) {
@@ -332,50 +334,58 @@ fn save_cached_defs(cache_dir: &Path, app_id: AppId, digest: &str, body: &str) {
     }
     let _ = std::fs::create_dir_all(cache_dir);
     let path = cache_path(cache_dir, app_id);
-    let tmp = cache_dir.join(format!("itemdefs_{app_id}.json.tmp"));
-    if let Ok(json) = serde_json::to_string(&CachedDefs { digest: digest.to_string(), body: body.to_string() })
-        && std::fs::write(&tmp, json).is_ok()
+    // Each concurrent fetch writes its own temp file before atomically replacing
+    // this app's cache; an interrupted write leaves the previous archive intact.
+    if let Ok(json) = serde_json::to_vec(&CachedDefs { digest: digest.into(), body: body.into() })
+        && json.len() <= MAX_CACHE_BYTES
+        && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(cache_dir)
+        && std::io::Write::write_all(tmp.as_file_mut(), &json).is_ok()
     {
-        let _ = std::fs::rename(&tmp, &path);
+        let _ = tmp.persist(path);
     }
 }
 
 /// The game's item definitions (the archive is public, keyed by its digest,
 /// cached on disk by `(app_id, digest)` so repeated launches and offline mode work).
 pub async fn item_defs(conn: &Connection, app_id: AppId, me: u64, refresh_token: &str, cache_dir: &Path) -> Reply {
-    let empty = Reply::ItemDefs { defs: Vec::new() };
-    let cached = load_cached_defs(cache_dir, app_id);
-    let Some(digest) = digest(conn, app_id, me, refresh_token).await else {
-        return match cached {
-            Some(c) => Reply::ItemDefs { defs: defs(&c.body) },
-            None => empty,
-        };
-    };
-    if let Some(c) = &cached
-        && c.digest == digest
-    {
-        return Reply::ItemDefs { defs: defs(&c.body) };
-    }
+    let current = digest(conn, app_id, me, refresh_token).await;
+    item_defs_with(cache_dir, app_id, current.as_deref(), fetch_archive).await
+}
+
+async fn fetch_archive(app_id: AppId, digest: String) -> Option<(reqwest::StatusCode, Option<String>)> {
     let url = format!("https://api.steampowered.com/IGameInventory/GetItemDefArchive/v0001?appid={app_id}&digest={digest}");
-    match crate::http().get(&url).timeout(Duration::from_secs(15)).send().await {
-        Ok(r) if r.status().is_success() => match read_bounded(r, MAX_ARCHIVE_BYTES).await {
-            Some(body) => {
-                let parsed = defs(&body);
-                if !parsed.is_empty() {
-                    save_cached_defs(cache_dir, app_id, &digest, &body);
-                }
-                Reply::ItemDefs { defs: parsed }
-            }
-            None => cached.map(|c| Reply::ItemDefs { defs: defs(&c.body) }).unwrap_or(empty),
-        },
-        Ok(r) => {
-            tracing::info!("item definitions of {app_id}: HTTP {}", r.status());
-            cached.map(|c| Reply::ItemDefs { defs: defs(&c.body) }).unwrap_or(empty)
+    let resp = match crate::http().get(url).timeout(Duration::from_secs(15)).send().await {
+        Ok(r) => r,
+        Err(e) => { tracing::info!("item definitions of {app_id}: {e}"); return None; }
+    };
+    let status = resp.status();
+    let body = if status.is_success() { read_bounded(resp, MAX_ARCHIVE_BYTES).await } else { None };
+    Some((status, body))
+}
+
+// The injected boundary is only the public HTTP transport. Tests exercise the
+// real cache, status/size checks, parsing, persistence and wire reply.
+async fn item_defs_with<F: std::future::Future<Output = Option<(reqwest::StatusCode, Option<String>)>>>(
+    cache_dir: &Path, app_id: AppId, current: Option<&str>, fetch: impl FnOnce(AppId, String) -> F,
+) -> Reply {
+    let mut cached = load_cached_defs(cache_dir, app_id)
+        .and_then(|c| Some((c.digest, defs(app_id, &c.body)?)));
+    if let Some(digest) = current.filter(|d| is_valid_digest(d)) {
+        if let Some((_, rows)) = cached.take_if(|(d, _)| d.as_str() == digest) {
+            return Reply::ItemDefs { app_id: Some(app_id), stale: false, defs: rows };
         }
-        Err(e) => {
-            tracing::info!("item definitions of {app_id}: {e}");
-            cached.map(|c| Reply::ItemDefs { defs: defs(&c.body) }).unwrap_or(empty)
+        if let Some((status, Some(body))) = fetch(app_id, digest.into()).await
+            && status.is_success() && body.len() <= MAX_ARCHIVE_BYTES
+            && let Some(rows) = defs(app_id, &body)
+        {
+            // Preserve legitimate empty archives and never tag old data with a new digest.
+            save_cached_defs(cache_dir, app_id, digest, &body);
+            return Reply::ItemDefs { app_id: Some(app_id), stale: false, defs: rows };
         }
+    }
+    match cached {
+        Some((_, rows)) => Reply::ItemDefs { app_id: Some(app_id), stale: true, defs: rows },
+        None => Reply::Err { message: "item definitions unavailable".into() },
     }
 }
 
@@ -403,10 +413,17 @@ mod tests {
     #[test]
     fn definition_framing_preserves_utf8_properties() {
         let raw = r#"{"items":null,"response":{"items":[{"itemdefid":20,"name":"披风"}]}}"#;
-        let d = defs(&format!("\u{feff}{raw}\0 \n"));
+        let d = defs(480, &format!("\u{feff}{raw}\0 \n")).unwrap();
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].0, 20);
         assert!(d[0].1.contains(&("name".into(), "披风".into())));
+        for empty in ["[]", r#"{"items":[]}"#, r#"{"response":{"items":[]}}"#] {
+            assert_eq!(defs(480, empty), Some(vec![]));
+        }
+        for invalid in ["{", "null", "{}", r#"{"response":{"items":null}}"#,
+            r#"[{"itemdefid":1},{}]"#, r#"[{"appid":481,"itemdefid":20}]"#] {
+            assert!(defs(480, invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]
@@ -416,11 +433,11 @@ mod tests {
         assert_eq!((it[0].id, it[0].def, it[0].quantity, it[0].flags), (1001, 10, 3, 0));
         assert!(it[0].props.contains(&("origin".to_string(), "playtime".to_string())));
         assert_eq!((it[1].id, it[1].flags), (77, 0x100));
-        let d = defs("[{\"itemdefid\":10,\"name\":\"Hat\",\"tradable\":true}]\0");
+        let d = defs(480, "[{\"itemdefid\":10,\"name\":\"Hat\",\"tradable\":true}]\0").unwrap();
         assert_eq!(d[0].0, 10);
         assert!(d[0].1.contains(&("tradable".to_string(), "true".to_string())));
         // Also parses wrapped response form.
-        let wrapped = defs(r#"{"response":{"items":[{"itemdefid":"20","name":"Cape"}]}}"#);
+        let wrapped = defs(480, r#"{"response":{"items":[{"itemdefid":"20","name":"Cape"}]}}"#).unwrap();
         assert_eq!(wrapped.len(), 1);
         assert_eq!(wrapped[0].0, 20);
     }
@@ -434,15 +451,58 @@ mod tests {
         assert_eq!(parse_web_digest(r#"{"response":{"modified":1,"digest":"deadbeef"}}"#).as_deref(), Some("deadbeef"));
         assert_eq!(parse_web_digest(r#"{"response":{"digest":"../bad"}}"#), None);
 
-        let dir = std::env::temp_dir().join(format!("aurora-test-itemdefs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let body = r#"[{"itemdefid":42,"name":"Sword"}]"#;
-        save_cached_defs(&dir, 480, "deadbeef", body);
-        let loaded = load_cached_defs(&dir, 480).unwrap();
+        save_cached_defs(dir, 480, "deadbeef", body);
+        let loaded = load_cached_defs(dir, 480).unwrap();
         assert_eq!(loaded.digest, "deadbeef");
-        let parsed = defs(&loaded.body);
+        let parsed = defs(480, &loaded.body).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, 42);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_cached_defs(dir, 481).is_none());
+        save_cached_defs(dir, 480, "c0ffee", "[]");
+        let loaded = load_cached_defs(dir, 480).unwrap();
+        assert_eq!(loaded.digest, "c0ffee");
+        assert_eq!(defs(480, &loaded.body), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn itemdef_archive_failures_keep_prior_known_properties() {
+        use reqwest::StatusCode;
+        use std::future::ready;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let app = 149_480;
+        let known = r#"[{"itemdefid":20,"name":"披风","tags":"rare"}]"#;
+        let expected = defs(app, known).unwrap();
+        let fetch = |status, body: &'static str| move |_: AppId, _: String| ready(Some((status, Some(body.to_owned()))));
+        let verify = |reply, game, stale_expected, expected: &DefinitionRows| match reply {
+            Reply::ItemDefs { app_id, stale, defs } => {
+                assert_eq!(app_id, Some(game));
+                assert_eq!(stale, stale_expected);
+                assert_eq!(&defs, expected);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        verify(item_defs_with(dir, app, Some("aa"), fetch(StatusCode::OK, known)).await, app, false, &expected);
+        verify(item_defs_with(dir, app, Some("bb"), |requested, digest| {
+            assert_eq!(requested, app);
+            assert_eq!(digest, "bb");
+            ready(Some((StatusCode::OK, Some("{".into()))))
+        }).await, app, true, &expected);
+        assert_eq!(load_cached_defs(dir, app).unwrap().digest, "aa");
+        verify(item_defs_with(dir, app, Some("bb"), fetch(StatusCode::BAD_GATEWAY, "[]")).await, app, true, &expected);
+        assert!(matches!(item_defs_with(dir, app + 1, Some("aa"), fetch(StatusCode::OK, "{")).await, Reply::Err { .. }));
+        // Same announced digest as the failed fetch: the explicit retry gets an
+        // authoritative empty archive, which persists across offline launches.
+        verify(item_defs_with(dir, app, Some("bb"), fetch(StatusCode::OK, r#"{"items":[]}"#)).await, app, false, &vec![]);
+        assert_eq!(load_cached_defs(dir, app).unwrap().digest, "bb");
+        let no_fetch = |_: AppId, _: String| async { panic!("valid cache hit must not issue HTTP") };
+        verify(item_defs_with(dir, app, Some("bb"), no_fetch).await, app, false, &vec![]);
+        verify(item_defs_with(dir, app, None, no_fetch).await, app, true, &vec![]);
+        // Corrupt cache with a matching key must not mask a valid remote archive.
+        save_cached_defs(dir, app, "bb", "{");
+        verify(item_defs_with(dir, app, Some("bb"), fetch(StatusCode::OK, known)).await, app, false, &expected);
     }
 }

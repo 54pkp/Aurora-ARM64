@@ -191,6 +191,32 @@ impl Draft {
             NativeCommandEdit::Program(_)=>t!("Edit binding commands"),
         }
     }
+    pub(super) fn status_label(&self, live: bool) -> String {
+        let status = if self.changed() {
+            t!("Not saved")
+        } else if live {
+            t!("Virtual pad write observed; game consumption unverified.")
+        } else {
+            t!("Saved layout does not confirm output. No current virtual pad write observed.")
+        };
+        format!("{} · {}", self.mode_label(), status)
+    }
+    #[cfg(test)]
+    fn status_label_for(&self, live: bool, lang: i18n::Lang) -> String {
+        let mode = match &self.edit {
+            NativeCommandEdit::Inherit => "Use layout default",
+            NativeCommandEdit::Unbound => "Unbound",
+            NativeCommandEdit::Program(_) => "Edit binding commands",
+        };
+        let status = if self.changed() {
+            "Not saved"
+        } else if live {
+            "Virtual pad write observed; game consumption unverified."
+        } else {
+            "Saved layout does not confirm output. No current virtual pad write observed."
+        };
+        format!("{} · {}", i18n::tr_for_language(lang, mode), i18n::tr_for_language(lang, status))
+    }
     fn commands(&self)->&[NativeCommand] {
         match &self.edit {NativeCommandEdit::Program(p)=>&p.commands,_=>&[]}
     }
@@ -477,6 +503,73 @@ impl Draft {
         }
         Decision::Continue
     }
+}
+
+pub(super) struct BannerLayout {
+    pub(super) banner_band: egui::Rect,
+    pub(super) text_rect: egui::Rect,
+    pub(super) overlay_screen: egui::Rect,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+/// Partition `view` into a top safe band for the command-draft status banner
+/// and a disjoint lower region for `sp_dropdown_overlay_owned` so neither the
+/// modal scrim nor a tall dropdown card (e.g. 17-item `Page::Target` at 150%)
+/// obscures the status text.
+pub(super) fn layout_status_banner(
+    painter: &egui::Painter,
+    view: egui::Rect,
+    pad: f32,
+    scale: f32,
+    label: &str,
+    color: egui::Color32,
+) -> BannerLayout {
+    use crate::bigpicture::{paint, steam_skin::SpMetrics};
+
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let pad_x = pad.max(0.0).min(view.width().max(0.0) * 0.25);
+    let pad_y = 10.0 * s;
+    let max_width = (view.width() - 2.0 * pad_x).max(1.0);
+    // Preserve enough vertical room for the dropdown header, vertical padding,
+    // and at least one selectable row so `sp_dropdown_overlay_owned` stays open.
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
+    let min_overlay_h = ((64.0 * s + row_h) / 0.85).ceil().min(view.height().max(0.0));
+    let max_band_h = (view.height() - min_overlay_h).max(0.0);
+    let mut job = egui::text::LayoutJob::simple(
+        label.to_owned(),
+        ui::widgets::font(16.0 * s),
+        color,
+        max_width,
+    );
+    job.wrap.max_rows = 4;
+    job.wrap.overflow_character = Some('…');
+    let galley = painter.layout_job(job);
+    let band_h = (galley.size().y + pad_y * 2.0).min(max_band_h);
+    let split_y = (view.top() + band_h).clamp(view.top(), view.bottom());
+    let banner_band = egui::Rect::from_min_max(view.min, egui::pos2(view.right(), split_y));
+    let text_top = banner_band.top() + ((banner_band.height() - galley.size().y) * 0.5).max(0.0);
+    let text_rect = egui::Rect::from_min_size(
+        egui::pos2(view.left() + pad_x, text_top),
+        galley.size(),
+    );
+    let overlay_screen = egui::Rect::from_min_max(egui::pos2(view.left(), split_y), view.max);
+    BannerLayout { banner_band, text_rect, overlay_screen, galley }
+}
+
+/// Paint the top safe-band scrim behind the banner and render the status text
+/// above it, after `sp_dropdown_overlay_owned` has painted `overlay_screen`.
+pub(super) fn paint_status_banner(ui: &egui::Ui, banner: &BannerLayout, color: egui::Color32) {
+    let clip = banner.banner_band.intersect(ui.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let p = ui.painter().with_clip_rect(clip);
+    p.rect_filled(
+        banner.banner_band,
+        egui::CornerRadius::ZERO,
+        crate::bigpicture::steam_skin::SpPalette::MODAL_SCRIM_40,
+    );
+    p.galley(banner.text_rect.min, banner.galley.clone(), color);
 }
 
 #[cfg(test)]
@@ -1102,5 +1195,213 @@ mod tests {
         assert!(draft.back());
         assert_eq!(selected(&draft), Save);
         assert!(draft.awaiting_paint());
+    }
+
+    // Temporary local FrameTextures consumer for M29R headless tests on base
+    // 1a3c3db9f (pre-M28LM). Replace with `crate::test_textures::FrameTextures`
+    // once M28LM merges into this branch.
+    #[derive(Default)]
+    struct LocalFrameTextures {
+        images: std::collections::HashMap<egui::TextureId, egui::ColorImage>,
+    }
+
+    impl LocalFrameTextures {
+        fn image(&self, id: egui::TextureId) -> Option<&egui::ColorImage> {
+            self.images.get(&id)
+        }
+
+        fn with_frame<R>(
+            &mut self,
+            out: &mut egui::FullOutput,
+            inspect: impl FnOnce(&Self, &egui::FullOutput) -> R,
+        ) -> R {
+            let sets = std::mem::take(&mut out.textures_delta.set);
+            let frees = std::mem::take(&mut out.textures_delta.free);
+            for (id, deltas) in sets {
+                for delta in deltas {
+                    let egui::ImageData::Color(image) = delta.image;
+                    if let Some([ox, oy]) = delta.pos {
+                        let dst = self.images.get_mut(&id).expect("partial update target texture");
+                        let [dw, dh] = dst.size;
+                        let [sw, sh] = image.size;
+                        assert!(ox + sw <= dw && oy + sh <= dh, "partial texture delta within bounds");
+                        for y in 0..sh {
+                            for x in 0..sw {
+                                dst.pixels[(oy + y) * dw + (ox + x)] = image.pixels[y * sw + x];
+                            }
+                        }
+                    } else {
+                        self.images.insert(id, image.as_ref().clone());
+                    }
+                }
+            }
+            let result = inspect(self, out);
+            for id in frees {
+                self.images.remove(&id);
+            }
+            result
+        }
+    }
+
+    #[test]
+    fn m29r_command_draft_banner_sits_above_scrim_and_disjoint_from_dropdown_card() {
+        use crate::bigpicture::{
+            focus::Focus,
+            paint,
+            steam_skin::SpPalette,
+            steam_ui::primitives::{sp_dropdown_overlay_owned, SpDropdownOutcome},
+        };
+        use egui::{Color32, Context, Id, Pos2, RawInput, Rect, Shape, vec2};
+
+        let mut target_draft = Draft::new(Some(NativeTarget::X), None).unwrap();
+        assert_eq!(target_draft.choose(Row::AddMain), Decision::Continue);
+        let (target_title, target_rows, target_sel) = target_draft.options();
+        assert_eq!(target_rows.len(), 17, "Page::Target has 16 targets + Cancel");
+        let target_labels: Vec<_> = target_rows.iter().map(|(_, s)| s.as_str()).collect();
+
+        let inherit_draft = Draft::new(None, None).unwrap();
+        assert!(!inherit_draft.changed());
+
+        let mut dirty_draft = Draft::new(Some(NativeTarget::X), None).unwrap();
+        assert_eq!(dirty_draft.choose(Row::Inherit), Decision::Continue);
+        assert!(dirty_draft.changed());
+        let (list_title, list_rows, list_sel) = dirty_draft.options();
+        let list_labels: Vec<_> = list_rows.iter().map(|(_, s)| s.as_str()).collect();
+
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut textures = LocalFrameTextures::default();
+        let mut now = 1.0;
+
+        for (view_w, view_h) in [(1280.0_f32, 720.0_f32), (900.0_f32, 500.0_f32)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(view_w, view_h));
+            for scale in [1.0_f32, 1.25, 1.5] {
+                for lang in i18n::Lang::ALL {
+                    for (case_idx, (draft, live, title, labels, selected)) in [
+                        (&target_draft, false, target_title, target_labels.as_slice(), target_sel),
+                        (&target_draft, true, target_title, target_labels.as_slice(), target_sel),
+                        (&inherit_draft, false, target_title, target_labels.as_slice(), target_sel),
+                        (&dirty_draft, false, list_title, list_labels.as_slice(), list_sel),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        now += 0.05;
+                        let label = draft.status_label_for(live, lang);
+                        let mut focus = Focus::default();
+                        let mut outcome = SpDropdownOutcome::Cancelled;
+                        let mut banner_band = Rect::NOTHING;
+                        let mut overlay_screen = Rect::NOTHING;
+                        let mut hit_rect = None;
+                        let owner = Id::new(("m29r-banner-scrim", view_w as u32, (scale * 100.0) as u32, lang as u8, case_idx));
+                        let mut out = ctx.run_ui(RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(now),
+                            focused: true,
+                            ..Default::default()
+                        }, |ui| {
+                            focus.begin(ui, None, false);
+                            let banner = layout_status_banner(
+                                ui.painter(), screen, 24.0 * scale, scale, &label, Color32::WHITE,
+                            );
+                            banner_band = banner.banner_band;
+                            overlay_screen = banner.overlay_screen;
+                            outcome = sp_dropdown_overlay_owned(
+                                ui, &mut focus, banner.overlay_screen, title, labels,
+                                selected, scale, owner, Id::new("native-row"), false,
+                            );
+                            hit_rect = focus.current
+                                .and_then(|id| ui.ctx().read_response(id))
+                                .map(|r| r.interact_rect);
+                            paint_status_banner(ui, &banner, Color32::WHITE);
+                        });
+                        textures.with_frame(&mut out, |frame, output| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                            assert_eq!(outcome, SpDropdownOutcome::Open, "{view_w}x{view_h} @{scale} {lang:?}");
+                            assert!(banner_band.is_positive() && overlay_screen.is_positive());
+                            assert!(banner_band.bottom() <= overlay_screen.top());
+                            let hit = hit_rect.expect("focused dropdown option rect");
+                            assert!(overlay_screen.contains_rect(hit));
+                            assert!(!hit.intersects(banner_band));
+
+                            let (banner_idx, banner_text, banner_clip) = output.shapes.iter().enumerate()
+                                .find_map(|(i, clipped)| match &clipped.shape {
+                                    Shape::Text(t) if t.galley.job.text == label => {
+                                        Some((i, t, clipped.clip_rect))
+                                    }
+                                    _ => None,
+                                })
+                                .expect("status banner text shape");
+                            assert!(!banner_text.galley.elided, "banner elided: {label} ({view_w}x{view_h} @{scale})");
+                            let banner_bounds = banner_text.galley.rect.translate(banner_text.pos.to_vec2());
+                            assert!(banner_clip.contains_rect(banner_bounds), "banner clipped at {view_w}x{view_h} @{scale} {lang:?}");
+                            assert!(banner_band.contains_rect(banner_bounds));
+
+                            let (card_idx, card_rect) = output.shapes.iter().enumerate()
+                                .find_map(|(i, clipped)| match &clipped.shape {
+                                    Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6 => Some((i, r.rect)),
+                                    _ => None,
+                                })
+                                .expect("dropdown modal card shape");
+                            assert!(card_idx < banner_idx);
+                            assert!(card_rect.top() >= banner_band.bottom(), "card overlaps banner band: {card_rect:?} vs {banner_band:?}");
+                            assert!(!card_rect.intersects(banner_band));
+                            assert!(!card_rect.intersects(banner_bounds));
+
+                            let mut scrim_count = 0usize;
+                            for (i, clipped) in output.shapes.iter().enumerate() {
+                                if let Shape::Rect(r) = &clipped.shape && r.fill == SpPalette::MODAL_SCRIM_40 {
+                                    scrim_count += 1;
+                                    assert!(i < banner_idx, "scrim painted after status banner text");
+                                    assert!(
+                                        r.rect == banner_band || r.rect == overlay_screen,
+                                        "scrim rect must stay partitioned: {:?}",
+                                        r.rect,
+                                    );
+                                }
+                                if let Shape::Text(t) = &clipped.shape && i != banner_idx {
+                                    let visible = t.galley.rect.translate(t.pos.to_vec2()).intersect(clipped.clip_rect);
+                                    assert!(clipped.clip_rect.top() >= banner_band.bottom() - 0.5);
+                                    assert!(!visible.intersects(banner_band));
+                                    assert!(!visible.intersects(banner_bounds));
+                                }
+                            }
+                            assert_eq!(scrim_count, 2, "disjoint overlay and banner scrims");
+                        });
+                    }
+                }
+            }
+        }
+
+        // Compact micro-viewport floor: overlay stays open and disjoint from banner.
+        now += 0.05;
+        let tiny = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 260.0));
+        let label = target_draft.status_label_for(false, i18n::Lang::Spanish);
+        let mut focus = Focus::default();
+        let mut outcome = SpDropdownOutcome::Cancelled;
+        let mut tiny_band = Rect::NOTHING;
+        let mut tiny_overlay = Rect::NOTHING;
+        let mut out = ctx.run_ui(RawInput {
+            screen_rect: Some(tiny),
+            time: Some(now),
+            focused: true,
+            ..Default::default()
+        }, |ui| {
+            focus.begin(ui, None, false);
+            let banner = layout_status_banner(ui.painter(), tiny, 12.0, 1.5, &label, Color32::WHITE);
+            tiny_band = banner.banner_band;
+            tiny_overlay = banner.overlay_screen;
+            outcome = sp_dropdown_overlay_owned(
+                ui, &mut focus, banner.overlay_screen, target_title, &target_labels,
+                target_sel, 1.5, Id::new("m29r-banner-tiny"), Id::new("native-row"), false,
+            );
+            paint_status_banner(ui, &banner, Color32::WHITE);
+        });
+        textures.with_frame(&mut out, |frame, _| {
+            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+            assert_eq!(outcome, SpDropdownOutcome::Open);
+            assert!(tiny_band.bottom() <= tiny_overlay.top());
+        });
     }
 }

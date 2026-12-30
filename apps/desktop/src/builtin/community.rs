@@ -90,6 +90,7 @@ pub struct Community {
     remove_confirm: Option<SteamId>,
     players_loaded: bool,
     friend_request_receipts: std::collections::BTreeMap<SteamId, FriendRequestUiReceipt>,
+    friend_request_repaint: Option<egui::Context>,
 }
 
 struct FriendRequestUiReceipt {
@@ -119,10 +120,12 @@ fn friend_request_action_text(action: client::FriendRequestDecision) -> &'static
 }
 
 fn friend_request_button_allowed(witness: Option<client::FriendRequestWitness>,
-    previous: Option<&client::FriendRequestReceipt>, action: client::FriendRequestDecision) -> bool
+    previous: Option<&FriendRequestUiReceipt>, action: client::FriendRequestDecision) -> bool
 {
+    // A fresh witness still needs an explicit press. Do not let that press
+    // replace a terminal receipt before the frame's global tick reports it.
     witness.is_some_and(|w| w.permits(action)
-        && previous.is_none_or(|r| !r.status().pending() && r.witness() != w))
+        && previous.is_none_or(|r| r.reported.is_some() && r.receipt.witness() != w))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -180,6 +183,41 @@ impl Extension for Community {
         }
     }
 
+    fn tick(&mut self, ctx: &mut Ctx) {
+        // Runs even when no Community widgets were built this frame.
+        let state = ctx.state;
+        let mut waiting = false;
+        self.friend_request_receipts.retain(|&target, entry| {
+            let witness = entry.receipt.witness();
+            if !state.friend_request_login_current(witness) {
+                return false;
+            }
+            if entry.reported.is_none() {
+                let status = entry.receipt.status();
+                if status.pending() {
+                    waiting = true;
+                    return true;
+                }
+                let persona = state.persona(target);
+                let peer = if persona.name.is_empty() { target.to_string() } else { persona.name };
+                ctx.toast(format!("{}: {} · {}", friend_request_action_text(entry.receipt.decision()),
+                    friend_request_status_text(status), peer));
+                entry.reported = Some(status);
+            }
+            state.friend_request_witness(target) == Some(witness)
+        });
+        if waiting {
+            // The actor wakes the app for roster events, but a shared receipt
+            // can also fail or time out with no event to wake an idle page.
+            if let Some(egui) = &self.friend_request_repaint {
+                egui.request_repaint_after_for(std::time::Duration::from_millis(250),
+                    egui::ViewportId::ROOT);
+            }
+        } else {
+            self.friend_request_repaint = None;
+        }
+    }
+
     fn on_event(&mut self, event: &Event, _ctx: &mut Ctx) {
         if matches!(event, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. }
@@ -192,6 +230,7 @@ impl Extension for Community {
             || matches!(event, Event::Link(link) if *link != client::Link::Online)
         {
             self.friend_request_receipts.clear();
+            self.friend_request_repaint = None;
         }
         if let Event::LaunchEpoch { owner, epoch } = event {
             self.friend_request_receipts.retain(|_, entry| entry.receipt.witness().matches_login(*owner, *epoch));
@@ -1345,23 +1384,6 @@ impl Community {
 
     fn invites(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         use client::FriendRequestDecision as Decision;
-        // Clear even same-account receipts at the authenticated login boundary.
-        self.friend_request_receipts.retain(|_, entry|
-            ctx.state.friend_request_login_current(entry.receipt.witness()));
-        for entry in self.friend_request_receipts.values_mut() {
-            let status = entry.receipt.status();
-            if status.pending() {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-            } else if entry.reported != Some(status) {
-                // A real terminal receipt remains observable even when the
-                // request disappeared from the live list. No guessed success.
-                ctx.toast(format!("{}: {}", friend_request_action_text(entry.receipt.decision()),
-                    friend_request_status_text(status)));
-                entry.reported = Some(status);
-            }
-        }
-        self.friend_request_receipts.retain(|target, entry| entry.receipt.status().pending()
-            || ctx.state.friend_request_witness(*target) == Some(entry.receipt.witness()));
         let pick = |rel: model::Relationship| -> Vec<model::Persona> { ctx.state.friends.iter().filter(|(_, r)| **r == rel).map(|(id, _)| ctx.state.persona(*id)).collect() };
         let received = pick(model::Relationship::RequestRecipient);
         let sent = pick(model::Relationship::RequestInitiator);
@@ -1380,7 +1402,8 @@ impl Community {
             ui.add_space(6.0);
             for p in &list {
                 let witness = ctx.state.friend_request_witness(p.steam_id);
-                let previous = self.friend_request_receipts.get(&p.steam_id).map(|entry| &entry.receipt);
+                let previous = self.friend_request_receipts.get(&p.steam_id).filter(|entry|
+                    ctx.state.friend_request_login_current(entry.receipt.witness()));
                 // Exact stable row scope and revision-bound action IDs prevent
                 // a press on an old row/relationship from becoming a new action.
                 let row_scope = ("friend-request", ctx.state.steam_id, ctx.state.launch_epoch, p.steam_id, incoming);
@@ -1415,7 +1438,8 @@ impl Community {
                             });
                         });
                         if let Some(previous) = previous {
-                            ui.label(w::text(friend_request_status_text(previous.status()), 12.0, t.text_dim));
+                            let status = previous.reported.unwrap_or_else(|| previous.receipt.status());
+                            ui.label(w::text(friend_request_status_text(status), 12.0, t.text_dim));
                         } else if witness.is_none() {
                             ui.label(w::text(t!("Not confirmed"), 12.0, t.text_faint));
                         }
@@ -1428,6 +1452,7 @@ impl Community {
                         ctx.toast(t!("Request rejected"));
                     } else if let Some(receipt) = ctx.try_friend_request_decision(witness, decision) {
                         self.friend_request_receipts.insert(p.steam_id, FriendRequestUiReceipt { receipt, reported: None });
+                        self.friend_request_repaint = Some(ui.ctx().clone());
                         ui.ctx().request_repaint();
                     } else {
                         ctx.toast(t!("Request rejected"));
@@ -1578,6 +1603,88 @@ fn parse_friend(input: &str) -> Option<SteamId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_invite_cancel_terminal_receipt_survives_tab_exit() {
+        use client::FriendRequestStatus::{Confirmed, TransportFailed, Unconfirmed};
+
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        let mut registry = extensions::Registry::default();
+        let mut community = Community::default();
+        let mut toasts = Vec::new();
+
+        client::session::desktop_chat_restore_fixture::replay_invite_cancel(|stage, state, receipts, event| {
+            let mut actions = Vec::new();
+            {
+                let mut ctx = Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                if let Some(event) = event {
+                    community.on_event(event, &mut ctx);
+                }
+                match stage {
+                    "pending" => {
+                        community.on_navigate("community", Some("invites"));
+                        for receipt in receipts {
+                            let target = receipt.witness().target();
+                            assert!(receipt.status().pending());
+                            community.friend_request_receipts.insert(target,
+                                FriendRequestUiReceipt { receipt: receipt.clone(), reported: None });
+                        }
+                        community.tab = FriendsTab::Friends;
+                        community.friend_request_repaint = Some(egui::Context::default());
+                    }
+                    "terminal-away" => {
+                        assert!(community.tab == FriendsTab::Friends);
+                        assert!(state.friend_request_witness(receipts[0].witness().target()).is_none());
+                        community.tab = FriendsTab::Blocked;
+                    }
+                    "reopen" => community.on_navigate("community", Some("invites")),
+                    "relogin" if matches!(event, Some(Event::Link(client::Link::Online))) => {
+                        // Simulate a stale shared ticket arriving after the same account reauthenticates.
+                        let old = &receipts[3];
+                        assert!(!state.friend_request_login_current(old.witness()));
+                        community.friend_request_receipts.insert(old.witness().target(),
+                            FriendRequestUiReceipt { receipt: old.clone(), reported: None });
+                    }
+                    "other-account" => {
+                        let old = &receipts[0];
+                        assert!(!state.friend_request_login_current(old.witness()));
+                        community.friend_request_receipts.insert(old.witness().target(),
+                            FriendRequestUiReceipt { receipt: old.clone(), reported: None });
+                    }
+                    _ => {}
+                }
+                // The same hook the app calls, with no Community UI frame.
+                community.tick(&mut ctx);
+            }
+            if stage == "terminal-away" {
+                let expected = [Confirmed, TransportFailed, Unconfirmed];
+                assert_eq!(actions.len(), expected.len());
+                for ((action, receipt), status) in actions.into_iter().zip(receipts).zip(expected) {
+                    assert_eq!(receipt.status(), status);
+                    let Action::Toast(text) = action else { panic!("unexpected non-toast action") };
+                    assert!(text.contains(&receipt.witness().target().to_string()));
+                    assert!(text.contains(&format!(": {} · ", friend_request_status_text(status))));
+                    toasts.push(text);
+                }
+            } else {
+                assert!(actions.is_empty(), "a pending, replayed or foreign ticket reported at {stage}");
+            }
+            match stage {
+                "pending" | "terminal-away" | "reopen" => {
+                    assert!(community.friend_request_repaint.is_some());
+                }
+                _ => {
+                    assert!(community.friend_request_receipts.is_empty());
+                    assert!(community.friend_request_repaint.is_none());
+                }
+            }
+        });
+        assert_eq!(toasts.len(), 3);
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
 
     struct NoSend;
     impl Sender for NoSend {

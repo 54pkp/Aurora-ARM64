@@ -1916,6 +1916,8 @@
 "Use" = "Применить"
 "That isn't a trade URL. Find yours on Steam under Inventory › Trade Offers › Who can send me Trade Offers." = "Это не ссылка для обмена. Её можно найти в Steam: Инвентарь › Предложения обмена › Кто может отправлять мне предложения обмена."
 "Loading items…" = "Загружаем предметы…"
+"The linked item is not in this inventory." = "Предмета по ссылке нет в этом инвентаре."
+"The loaded inventory does not yet confirm the linked item." = "Загруженные данные пока не позволяют подтвердить наличие предмета по ссылке."
 "This inventory is private." = "Этот инвентарь скрыт."
 "No tradable items in this game." = "В этой игре нет предметов для обмена."
 
@@ -7800,3 +7802,6 @@
 "and {n} more files|few" = "и ещё {n} файла"
 "{n} conflicting file · Review before syncing" = "{n} файл с конфликтом · Проверьте перед синхронизацией"
 "{n} conflicting files · Review before syncing|few" = "{n} файла с конфликтом · Проверьте перед синхронизацией"
+"Rename not confirmed. Review the current collection to try again." = "Переименование не подтверждено. Проверьте текущую коллекцию перед новой попыткой."
+"Rename not confirmed. The original collection was removed." = "Переименование не подтверждено. Исходная коллекция удалена."
+"Existing scoped controller bindings or selections cannot be safely carried to a new layout revision." = "Привязки контроллера или выбранные для этой области параметры нельзя безопасно перенести в новую версию раскладки."

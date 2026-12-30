@@ -1452,6 +1452,14 @@ pub mod local {
         expected: Shelf,
     }
 
+    /// A read-only observation. A newer shelf is not proof of the original rename.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RenameReadback {
+        Confirmed,
+        Undetermined,
+        Superseded { removed: bool },
+    }
+
     #[derive(Debug)]
     pub enum RenameError {
         BeforeWrite(Error),
@@ -1936,23 +1944,32 @@ pub mod local {
             }
         }
 
-        /// Reconcile only by reading the original owner's exact stable key
-        /// and full predicted generation. No write, name lookup, or replay.
-        pub fn recheck_rename(&mut self, owner: u64, receipt: &RenameReceipt) -> Result<(), Error> {
+        /// Reconcile with one validated owner snapshot. Only an exact receipt
+        /// confirms the write. A strictly later generation can retire the
+        /// ticket and show current state, never confirm or replay the rename.
+        pub fn recheck_rename(&mut self, owner: u64, receipt: &RenameReceipt)
+            -> Result<RenameReadback, Error> {
             self.recheck_rename_at(owner, receipt, &Self::path(owner))
         }
 
         fn recheck_rename_at(&mut self, owner: u64, receipt: &RenameReceipt,
-            path: &std::path::Path) -> Result<(), Error> {
+            path: &std::path::Path) -> Result<RenameReadback, Error> {
             let target = receipt.target;
             if owner != target.owner { return Err(Error::Account); }
             if self.rename_target(owner, target.key)? != target { return Err(Error::Stale); }
             let fresh = Self::decode(owner, std::fs::read(path))?;
-            fresh.index(target.key)?;
-            if fresh != receipt.expected { return Err(Error::Stale); }
+            let observation = if fresh == receipt.expected {
+                RenameReadback::Confirmed
+            } else if fresh.generation > receipt.expected.generation {
+                RenameReadback::Superseded { removed: fresh.index(target.key).is_err() }
+            } else {
+                // Equal-but-different, regressed or missing snapshots do not
+                // establish an authoritative successor (not even a deletion).
+                return Ok(RenameReadback::Undetermined);
+            };
             *self = fresh;
             REVISION.fetch_add(1, Ordering::Release);
-            Ok(())
+            Ok(observation)
         }
 
         pub fn apply(&mut self, owner: u64, edit: Edit<'_>) -> Result<(), Error> {
@@ -2351,7 +2368,7 @@ pub mod local {
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(shelf.recheck_rename_at(42, &receipt, &path), Err(Error::Account));
             assert_eq!(shelf, before);
-            shelf.recheck_rename_at(41, &receipt, &path).unwrap();
+            assert_eq!(shelf.recheck_rename_at(41, &receipt, &path), Ok(RenameReadback::Confirmed));
             assert_eq!(shelf.id(0), target.key);
             assert_eq!(shelf.generation(), target.generation + 1);
             assert_eq!(shelf.groups()[0].name, "Changed");
@@ -2377,9 +2394,72 @@ pub mod local {
             fresh.apply_at(41, Edit::Create("Changed", 7), &path, crate::store::write_private).unwrap();
             assert_ne!(fresh.id(0), target.key);
             let bytes = std::fs::read(&path).unwrap();
-            assert_eq!(shelf.recheck_rename_at(41, &receipt, &path), Err(Error::Stale));
-            assert_eq!(shelf.groups()[0].name, "A");
+            assert_eq!(shelf.recheck_rename_at(41, &receipt, &path),
+                Ok(RenameReadback::Superseded { removed: true }));
+            assert!(shelf.rename_target(41, target.key).is_err());
+            assert_eq!(shelf, fresh);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+
+        #[test]
+        fn m29p_rename_receipt_superseded_is_not_success_or_rollback() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("shelf.json");
+            let mut shelf = empty(41);
+            shelf.apply_at(41, Edit::Create("A", 7), &path, crate::store::write_private).unwrap();
+            shelf.apply_at(41, Edit::Create("B", 8), &path, crate::store::write_private).unwrap();
+            let original = shelf.clone();
+            let target = shelf.rename_target(41, shelf.id(0)).unwrap();
+            let other_key = shelf.id(1);
+            let mut rename_writes = 0;
+            let receipt = match shelf.rename_at(41, target, "Changed", &path,
+                |path, data| {
+                    rename_writes += 1;
+                    crate::store::write_private(path, data)
+                },
+                |_| Err(io::Error::from(io::ErrorKind::PermissionDenied))) {
+                Err(RenameError::WrittenUnconfirmed(receipt)) => receipt,
+                other => panic!("expected unconfirmed receipt: {other:?}"),
+            };
+            assert_eq!(shelf, original);
+            assert_eq!(shelf.recheck_rename_at(41, &receipt, &path.with_extension("missing")),
+                Ok(RenameReadback::Undetermined));
+            assert_eq!(shelf, original);
+
+            let mut fresh = Shelf::decode(41, std::fs::read(&path)).unwrap();
+            // At the original generation, even a valid same-owner snapshot
+            // with the expected name is not evidence unless the whole shelf matches.
+            let other_path = tmp.path().join("other.json");
+            let mut divergent = fresh.clone();
+            divergent.groups[1].name = "Divergent".into();
+            crate::store::write_private(&other_path, &serde_json::to_vec(&divergent).unwrap()).unwrap();
+            assert_eq!(shelf.recheck_rename_at(41, &receipt, &other_path), Ok(RenameReadback::Undetermined));
+            assert_eq!(shelf, original);
+
+            // The original desired name survives, but an independent edit
+            // has raised generation. This cannot masquerade as confirmation.
+            fresh.apply_at(41, Edit::Rename(other_key, "Edited B"), &path, crate::store::write_private).unwrap();
+            assert_eq!(fresh.generation(), receipt.expected.generation() + 1);
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(shelf.recheck_rename_at(42, &receipt, &path), Err(Error::Account));
+            assert_eq!(shelf, original);
+            assert_eq!(shelf.recheck_rename_at(41, &receipt, &path),
+                Ok(RenameReadback::Superseded { removed: false }));
+            assert_eq!(shelf.groups()[0].name, "Changed");
+            assert_eq!(shelf, fresh);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+            // Another edit renamed the exact original key. Show the later
+            // name unchanged and never write/replay the original draft.
+            fresh.apply_at(41, Edit::Rename(target.key, "Later"), &path, crate::store::write_private).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let mut original_view = original;
+            assert_eq!(original_view.recheck_rename_at(41, &receipt, &path),
+                Ok(RenameReadback::Superseded { removed: false }));
+            assert_eq!(original_view.groups()[0].name, "Later");
+            assert_eq!(original_view.recheck_rename_at(41, &receipt, &path), Err(Error::Stale));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(rename_writes, 1);
         }
 
         #[test]

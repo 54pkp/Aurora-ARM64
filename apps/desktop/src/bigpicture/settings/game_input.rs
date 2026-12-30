@@ -1311,8 +1311,37 @@ impl Selection {
         label
     }
 
+    /// Clear a stale undo target that already matches the currently saved
+    /// binding or is an external source `commit` cannot restore.
+    pub(in crate::bigpicture) fn prune_stale_undo(&mut self, saved: &BindingChoice) -> bool {
+        let stale = self.undo.as_ref().is_some_and(|undo| {
+            undo == saved
+                || undo == &self.saved
+                || matches!(undo, BindingChoice::LocalFile(_) | BindingChoice::Workshop(_))
+        });
+        if stale {
+            self.undo = None;
+        }
+        stale
+    }
+
+    /// True when `item` is an active undo restore target permitted by `commit`
+    /// whose choice is absent from the current catalog `items`.
+    pub(in crate::bigpicture) fn restoring_uncataloged_preview(&self, item: &Item) -> bool {
+        self.undo.as_ref() == Some(&item.choice)
+            && item.choice != self.saved
+            && !matches!(item.choice, BindingChoice::LocalFile(_) | BindingChoice::Workshop(_))
+            && !self.items.iter().any(|row| row.choice == item.choice)
+    }
+
     pub(in crate::bigpicture) fn select_previous(&mut self) -> bool {
         let Some(choice) = self.undo.clone() else { return false };
+        if choice == self.saved
+            || matches!(choice, BindingChoice::LocalFile(_) | BindingChoice::Workshop(_))
+        {
+            self.undo = None;
+            return false;
+        }
         self.preview = Some(self.items.iter().find(|e| e.choice == choice).cloned().unwrap_or(Item {
             choice, title: String::new(), kind: String::new(),
         }));
@@ -2127,5 +2156,50 @@ mod tests {
         assert_eq!(after_clear.resolved_target(42, DeckUhid), XboxSeries);
         assert_eq!(after_clear.get(42).face_layout, Some(NintendoABXY));
         assert_eq!(after_clear.effective_face_layout(42), NintendoABXY);
+    }
+
+    #[test]
+    fn m29r_stale_undo_matching_saved_is_pruned_and_refused_by_select_previous() {
+        let visit = Visit { owner: 1, game: 7, opened: 42 };
+        let other = BindingChoice::Template(TemplateChoice::Installed(
+            "previous.vdf".to_owned().try_into().unwrap(),
+        ));
+        let mut state = Selection::default();
+        state.bind(visit, &BindingChoice::Auto);
+        state.items = catalog(Vec::new());
+
+        // Stale undo identical to saved is pruned and refused.
+        state.undo = Some(BindingChoice::Auto);
+        assert!(state.prune_stale_undo(&BindingChoice::Auto));
+        assert!(state.undo.is_none());
+
+        state.undo = Some(BindingChoice::Auto);
+        assert!(!state.select_previous());
+        assert!(state.undo.is_none() && state.preview.is_none());
+
+        // External LocalFile/Workshop undo targets are never restorable.
+        for external in [
+            BindingChoice::LocalFile("external.vdf".into()),
+            BindingChoice::Workshop(99),
+        ] {
+            state.undo = Some(external);
+            assert!(state.prune_stale_undo(&BindingChoice::Auto));
+            assert!(state.undo.is_none());
+        }
+
+        // Legitimate uncataloged undo survives pruning and exposes restoring_uncataloged_preview.
+        state.undo = Some(other.clone());
+        assert!(!state.prune_stale_undo(&BindingChoice::Auto));
+        assert!(state.select_previous());
+        let item = state.preview.as_ref().unwrap().clone();
+        assert!(state.restoring_uncataloged_preview(&item));
+        assert!(!state.restoring_uncataloged_preview(&Item {
+            choice: BindingChoice::Auto,
+            title: String::new(),
+            kind: String::new(),
+        }));
+        // Once the choice appears in items, catalog identity owns it again.
+        state.items.push(Item { choice: other, title: "Listed".into(), kind: "Xbox".into() });
+        assert!(!state.restoring_uncataloged_preview(&item));
     }
 }
