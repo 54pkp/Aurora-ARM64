@@ -181,6 +181,20 @@
             layout.wrap.break_anywhere = true;
             p.layout_job(layout)
         }
+        // The install-size text and secondary Manage option share a band.
+        // Reserve its trailing gap once after the actual taller member;
+        // do not let the button's bottom collapse the first card's spacing.
+        fn installed_size_band_layout(
+            top: f32, text_bottom: f32, manage: Option<(f32, bool)>, s: f32,
+        ) -> (Option<f32>, f32) {
+            let gap = 18.0 * s;
+            let Some((height, alongside)) = manage else {
+                return (None, text_bottom + gap);
+            };
+            let manage_top = if alongside { top } else { text_bottom + 8.0 * s };
+            (Some(manage_top), text_bottom.max(manage_top + height) + gap)
+        }
+
         fn installed_action_needs_reveal(target: Rect, viewport: Rect) -> bool {
             target.is_finite() && target.is_positive() && viewport.is_finite()
                 && target.height() <= viewport.height()
@@ -404,6 +418,56 @@
                 let warning = "Confirmer le nettoyage · Keine gespeicherten Spiele entfernen · ".repeat(8);
                 let long = "Confirmer le nettoyage des fichiers de compatibilité";
                 for scale in [1.0, 1.42, 1.5] {
+                    // Real text and button galley measurements at both
+                    // inline and stacked widths (including long volume path).
+                    for band_width in [180.0 * scale, 800.0 * scale] {
+                        let button_font = w::font(SpTypography::FIELD_LABEL * scale);
+                        let manage_label = t!("Manage");
+                        let (button_w, inline) = installed_manage_option_width(band_width,
+                            paint::text_width(p, manage_label, button_font.clone()), scale,
+                            paint::MIN_HIT_TARGET_PX);
+                        let mut job = egui::text::LayoutJob::simple(manage_label.to_owned(), button_font,
+                            Color32::PLACEHOLDER, (button_w - 16.0 * scale).max(1.0));
+                        job.wrap.break_anywhere = true;
+                        let button_h = (p.layout_job(job).size().y + 12.0 * scale)
+                            .max(40.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+                        let size_width = if inline { band_width - button_w - 12.0 * scale }
+                            else { band_width };
+                        let value = format!("48.2 GiB on {}", "very-long-volume-path-without-spaces".repeat(12));
+                        let size_font = w::font_medium(SpTypography::ACTIVITY_META * scale);
+                        let mut value_job = egui::text::LayoutJob::simple(value, size_font,
+                            Color32::PLACEHOLDER, size_width.max(1.0));
+                        value_job.wrap.break_anywhere = true;
+                        let value_galley = p.layout_job(value_job);
+                        assert!(value_galley.rows.len() > 1 && !value_galley.elided);
+                        let label_galley = p.layout(format!("{}: ", t!("Size of installation")),
+                            w::font(SpTypography::ACTIVITY_META * scale), Color32::PLACEHOLDER, size_width.max(1.0));
+                        let top = 30.0;
+                        let text_bottom = top + label_galley.size().y + 2.0 * scale + value_galley.size().y;
+                        let (manage_top, next) = installed_size_band_layout(top, text_bottom,
+                            Some((button_h, inline)), scale);
+                        let manage_top = manage_top.unwrap();
+                        let button = Rect::from_min_size(pos2(band_width - button_w, manage_top),
+                            vec2(button_w, button_h));
+                        assert!(button.right() <= band_width + 0.01);
+                        if inline {
+                            assert_eq!(manage_top, top);
+                            assert!(button.left() >= size_width + 12.0 * scale - 0.01);
+                        } else {
+                            assert!(button.top() >= text_bottom + 8.0 * scale - 0.01);
+                        }
+                        let move_top = next;
+                        let verify_top = move_top + 64.0 * scale + 6.0 * scale;
+                        assert!(move_top >= text_bottom.max(button.bottom()) + 18.0 * scale - 0.02);
+                        assert!(verify_top > move_top + 64.0 * scale);
+                    }
+                    let (inline, next) = installed_size_band_layout(0.0, 24.0 * scale,
+                        Some((40.0 * scale, true)), scale);
+                    assert_eq!(inline, Some(0.0));
+                    assert!((next - 58.0 * scale).abs() < 0.01);
+                    let (without_manage, next) = installed_size_band_layout(0.0, 24.0 * scale, None, scale);
+                    assert!(without_manage.is_none());
+                    assert!((next - 42.0 * scale).abs() < 0.01);
                     let width = 160.0 * scale;
                     let status = format!("/fixture/{} · 120.4 MiB / 210.9 MiB",
                         "оченьдлинноеназвание".repeat(8));
@@ -1034,7 +1098,7 @@
                         &lbl, font, SpPalette::GREYNEUTRAL_11, size_width * 0.45);
                     paint::line(&p, pos2(left + lbl_w + 5.0 * s, y + h * 0.5), Align2::LEFT_CENTER,
                         &storage, value_font, SpPalette::BLUE_8, value_w);
-                    y += h + 18.0 * s;
+                    y += h;
                 } else {
                     y = paint::wrapped(&p, pos2(left, y), &lbl, font,
                         SpPalette::GREYNEUTRAL_11, size_width, usize::MAX).bottom() + 2.0 * s;
@@ -1043,15 +1107,17 @@
                     job.wrap.break_anywhere = true;
                     let galley = p.layout_job(job);
                     y = paint::line_galley(&p, pos2(left, y), Align2::LEFT_TOP,
-                        &storage, galley, SpPalette::BLUE_8).bottom() + 18.0 * s;
+                        &storage, galley, SpPalette::BLUE_8).bottom();
                 }
-                if let Some((option_width, option_height, alongside, galley)) = option {
+                let (manage_top, next_y) = installed_size_band_layout(band_top, y,
+                    option.as_ref().map(|(_, height, alongside, _)| (*height, *alongside)), s);
+                if let (Some((option_width, option_height, _, galley)), Some(top)) = (option, manage_top) {
                     let rect = Rect::from_min_size(
-                        pos2(left + width - option_width, if alongside { band_top } else { y }),
+                        pos2(left + width - option_width, top),
                         vec2(option_width, option_height));
-                    y = y.max(rect.bottom() + if alongside { 2.0 * s } else { 8.0 * s });
                     manage_option = Some((rect, galley));
                 }
+                y = next_y;
             } else {
                 primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
                     t!("Size of installation"), &storage, s);
