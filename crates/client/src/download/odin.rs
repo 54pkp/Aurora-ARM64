@@ -337,9 +337,77 @@ pub(super) fn publish(req: &InstallRequest, text: &str) -> io::Result<()> {
     Ok(())
 }
 
+// Only the exact reviewed Lepton install calls this mandatory cache path.
+// It uses the existing scanned Steam root, never the game volume fallback;
+// keep the cache directory pinned and verify the caller's exact bytes both
+// through that pin and through the current named directory before ACF publish.
+pub(super) fn cache_required_manifest(
+    req: &InstallRequest, manifest: &depot::Manifest,
+    verify: impl Fn(&File) -> depot::Result<()>,
+) -> depot::Result<()> {
+    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
+    let storage = |e: StorageError| depot::Error::Io(io::Error::other(e));
+    let id = odin_storage::scanned_library(&req.steam_root).map_err(storage)?;
+    let root = odin_storage::recheck(&req.steam_root, Some(&id)).map_err(storage)?;
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let open_root = |checked: &CheckedLibrary| -> depot::Result<File> {
+        let base = File::from(openat2(CWD, id.canonical_root(), flags, Mode::empty(),
+            ResolveFlags::NO_SYMLINKS).map_err(io::Error::from)?);
+        // Confirm this parent contains precisely the pinned discovered steamapps.
+        let apps = File::from(openat2(&base, "steamapps", flags, Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS).map_err(io::Error::from)?);
+        let a = apps.metadata()?;
+        let b = checked.steamapps().metadata()?;
+        if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+            return Err(depot::Error::Format("Lepton cache root identity changed".into()));
+        }
+        Ok(base)
+    };
+    let base = open_root(&root)?;
+    let cache = fd(&base).join("depotcache");
+    depot::install::ensure_real_dir(&cache)?;
+    if !cache.exists() {
+        fs::create_dir(&cache)?;
+    }
+    let open_cache = |root: &File| -> depot::Result<File> {
+        // Match repair's no-symlink, no-cross-mount source gate.
+        let directory = File::from(openat2(root, "depotcache", flags, Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV)
+            .map_err(io::Error::from)?);
+        let meta = directory.metadata()?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o002 != 0 {
+            return Err(depot::Error::Format("Lepton cache directory identity changed".into()));
+        }
+        Ok(directory)
+    };
+    let pinned = open_cache(&base)?;
+    // A retry may already have the exact evidence. Do not rewrite it or
+    // charge another allocation. If a replacement is needed, reject foreign
+    // non-regular/symlink/hardlink entries before the existing atomic writer.
+    if verify(&pinned).is_err() {
+        let path = fd(&pinned).join(format!("{}_{}.manifest", manifest.depot, manifest.gid));
+        if regular(&path).map_err(storage)? {
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_file() || meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() } {
+                return Err(depot::Error::Format("Lepton cache file identity changed".into()));
+            }
+        }
+        replace(&path, &manifest.to_bytes())?;
+    }
+    verify(&pinned)?;
+    let current = odin_storage::recheck(&req.steam_root, Some(&id)).map_err(storage)?;
+    let live = open_cache(&open_root(&current)?)?;
+    let a = pinned.metadata()?;
+    let b = live.metadata()?;
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        return Err(depot::Error::Format("Lepton cache directory was replaced".into()));
+    }
+    verify(&live)
+}
+
 // Cache is optional and may be on another drive. Never recreate a missing
 // root or direct cache writes into the game's library as a fallback.
-pub(super) fn cache_manifests(req: &InstallRequest, manifests: &[depot::Manifest]) {
+pub(super) fn cache_manifests(req: &InstallRequest, manifests: &[depot::Manifest], required: Option<(u32, u64)>) {
     let Ok(id) = odin_storage::scanned_library(&req.steam_root) else { return };
     let Ok(root) = odin_storage::recheck(&req.steam_root, Some(&id)) else { return };
     let cache = fd(root.steamapps()).join("../depotcache");
@@ -347,6 +415,9 @@ pub(super) fn cache_manifests(req: &InstallRequest, manifests: &[depot::Manifest
         return;
     }
     for m in manifests {
+        // The required Lepton evidence has already been checked before ACF;
+        // do not replace it again with an optional post-publication write.
+        if required == Some((m.depot, m.gid)) { continue; }
         if let Err(e) = replace(&cache.join(format!("{}_{}.manifest", m.depot, m.gid)), &m.to_bytes()) {
             tracing::warn!("could not save depot manifest: {e}");
             break;

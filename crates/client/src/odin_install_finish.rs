@@ -146,6 +146,48 @@ mod tests {
     }
 
     #[test]
+    fn w53_m28w_lepton_cancel_then_cache_failure_and_fresh_retry_are_distinct_receipts() {
+        use std::sync::atomic::Ordering;
+        const LEPTON: u32 = 3029110;
+        let mut state = State::default();
+        let mut tick = sample(DownloadPhase::Downloading);
+        tick.app_id = LEPTON;
+        tick.downloaded = 3;
+        tick.paused = true;
+        let download = depot::Progress::default();
+        download.set_phase(depot::Phase::Downloading);
+        assert!(cancel_transfer(&download));
+        assert!(download.cancel.load(Ordering::Acquire));
+        state.apply(&Event::Download(last(tick, 0)));
+        state.apply(&Event::DownloadFinished { app_id: LEPTON, result: Err("cancelled".into()) });
+        assert_eq!(state.downloads[&LEPTON].phase, DownloadPhase::Failed);
+        assert_eq!(state.downloads[&LEPTON].downloaded, 3);
+
+        // New worker identity starts independently; a late cancel must not
+        // interrupt the real cache/ACF publication or mark it installed.
+        let retry = depot::Progress::default();
+        retry.set_phase(depot::Phase::Finishing);
+        assert!(!cancel_transfer(&retry));
+        assert!(!retry.cancel.load(Ordering::Acquire));
+        let mut finished_depot = sample(DownloadPhase::Done);
+        finished_depot.app_id = LEPTON;
+        state.apply(&Event::Download(last(finished_depot.clone(), 23)));
+        assert_eq!(state.downloads[&LEPTON].phase, DownloadPhase::Finishing);
+        state.apply(&Event::DownloadFinished { app_id: LEPTON, result: Err("Lepton cache not verified".into()) });
+        assert_eq!(state.downloads[&LEPTON].phase, DownloadPhase::Failed);
+        assert_eq!(state.downloads[&LEPTON].error.as_deref(), Some("Lepton cache not verified"));
+        finished_depot.downloaded = 0;
+        finished_depot.download_total = 0;
+        state.apply(&Event::Download(last(finished_depot, 23)));
+        assert_eq!(state.downloads[&LEPTON].phase, DownloadPhase::Finishing);
+        state.apply(&Event::DownloadFinished { app_id: LEPTON, result: Ok(String::new()) });
+        let published = &state.downloads[&LEPTON];
+        assert_eq!(published.phase, DownloadPhase::Done);
+        assert_eq!((published.downloaded, published.reused), (0, 23));
+        assert!(published.error.is_none());
+    }
+
+    #[test]
     fn cancelled_transfer_never_invents_missing_bytes() {
         let mut state = State::default();
         let mut tick = sample(DownloadPhase::Downloading);

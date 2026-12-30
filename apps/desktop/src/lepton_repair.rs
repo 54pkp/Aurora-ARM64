@@ -672,6 +672,10 @@ mod process {
             b"runc",
             b"containerd-shim",
             b"rootlessport",
+            // Rootless Podman uses pasta; its surviving network helper also
+            // prevents a maintenance-idle claim after the launcher exits.
+            b"pasta",
+            b"passt",
         ]
         .iter()
         .any(|p| {
@@ -883,6 +887,20 @@ mod process {
                 b"helper\0",
                 b"0::/system.slice/aurora.service\n"
             ));
+        }
+
+        #[test]
+        fn w53_m28w_rootless_network_helper_is_not_an_idle_runtime() {
+            // These are synthetic process records, not live /proc or commands.
+            for name in [b"pasta".as_slice(), b"pasta.avx2", b"passt", b"passt-helper"] {
+                assert!(super::active_command(name, b"", b""));
+                let mut args = name.to_vec();
+                args.push(0);
+                assert!(super::active_command(b"helper", &args, b""));
+                assert!(!host_service(1000, IDS, b"helper\n", &args, SYSTEM));
+            }
+            assert!(!super::active_command(b"pastafile", b"helper\0", b""));
+            assert!(!super::active_command(b"helper", b"helper\0unrelated pasta notes\0", b""));
         }
 
         #[test]
