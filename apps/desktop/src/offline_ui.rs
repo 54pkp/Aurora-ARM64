@@ -1399,6 +1399,10 @@ fn recovery_desktop_contents(
         p.galley(egui::pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, ink);
         #[cfg(test)]
         out.rows.push(rect);
+        // ScrollArea rounds its translated content origin separately from its
+        // viewport. Keep the final hitbox inside the clip at maximum scroll,
+        // rather than relying on the last edge landing on the same pixel.
+        ui.add_space(4.0);
     } else {
         ui.add(egui::Label::new(w::text(unavailable, 12.5 * factor, t.text_dim)).wrap());
     }
@@ -1452,40 +1456,54 @@ fn m29h_desktop_offline_modal_scale_scroll_hit() {
     for factor in [1.0, 1.25, 1.5] {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
-        let mut point = None;
-        let mut initial_top = None;
+        let mut time = 0.0;
         let mut content = |events: Vec<Event>, requested_offset: Option<f32>, expected_auto: bool| {
-            let mut out = ctx.run_ui(RawInput { screen_rect: Some(viewport), events, ..Default::default() }, |ui| {
+            time += 0.025;
+            let mut frame = None;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(viewport), time: Some(time), focused: true, events,
+                ..Default::default()
+            }, |ui| {
                 let mut scroll = egui::ScrollArea::vertical().id_salt("m29h-recovery-viewport").auto_shrink([false, false]);
                 if let Some(offset) = requested_offset { scroll = scroll.vertical_scroll_offset(offset); }
                 let rendered = scroll.show(ui, |ui| {
-                    let x = recovery_desktop_contents(ui, &Theme::default(), factor, true, true, false,
-                        "Verbindungsfehler", long[0], None, long, long[1]);
-                    assert_eq!(x.rows.len(), 4);
-                    assert!(x.rows.iter().all(|r| r.height() >= 44.0 && r.width() <= viewport.width()));
-                    assert!(x.actions.is_empty());
-                    assert_eq!(x.auto, expected_auto);
-                    let last = x.rows[3];
-                    if let Some(y) = initial_top {
-                        assert!(last.top() < y, "second paint must use the real scrolled geometry");
-                    } else {
-                        initial_top = Some(last.top());
-                    }
-                    point = ui.clip_rect().contains_rect(last).then(|| last.center());
+                    ui.vertical_centered(|ui| {
+                        let clip = ui.clip_rect();
+                        let x = recovery_desktop_contents(ui, &Theme::default(), factor, true, true, false,
+                            "Verbindungsfehler", long[0], None, long, long[1]);
+                        (x, clip)
+                    }).inner
                 });
-                assert!(rendered.content_size.y > viewport.height());
+                let tail = rendered.content_size.y - rendered.inner_rect.height();
+                frame = Some((rendered.inner, tail));
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
-            point
+            let ((controls, clip), tail) = frame.expect("scroll area painted");
+            assert!(tail > 0.0);
+            assert_eq!(controls.rows.len(), 4);
+            assert!(controls.rows.iter().all(|r| r.height() >= 44.0 && r.width() <= viewport.width()));
+            assert!(controls.actions.is_empty());
+            assert_eq!(controls.auto, expected_auto);
+            (controls.rows[3], clip, tail)
         };
-        assert!(content(Vec::new(), None, false).is_none());
-        // ScrollArea clamps an explicit jump to its content bounds after
-        // measuring this pass. Assert the following paint, not the jump pass.
-        content(Vec::new(), Some(1000.0), false);
-        let p = content(Vec::new(), None, false).expect("auto row visible after scroll");
+        // Warm the same viewport so the scrollbar allocation is measured.
+        content(Vec::new(), None, false);
+        let (initial, clip, tail) = content(Vec::new(), None, false);
+        assert!(!clip.contains_rect(initial));
+        // Move the real ScrollArea to its measured end; use the next paint as
+        // the bounds are recomputed after any change in scrollbar allocation.
+        content(Vec::new(), Some(tail), false);
+        let (last, clip, _) = content(Vec::new(), None, false);
+        assert!(last.top() < initial.top(), "scroll must move the real row");
+        assert!(clip.contains_rect(last),
+            "auto row must be fully visible at {factor}: row={last:?}, clip={clip:?}");
+        assert!(last.bottom() < clip.bottom(), "auto row needs clearance at the tail");
+        let p = last.center();
         let edge = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-        assert_eq!(content(vec![Event::PointerMoved(p), edge(true)], None, false), Some(p));
-        assert_eq!(content(vec![edge(false)], None, true), Some(p));
+        let (pressed, press_clip, _) = content(vec![Event::PointerMoved(p), edge(true)], None, false);
+        assert!(press_clip.contains_rect(pressed) && pressed.contains(p));
+        let (released, release_clip, _) = content(vec![edge(false)], None, true);
+        assert!(release_clip.contains_rect(released) && released.contains(p));
     }
 }
 

@@ -2020,9 +2020,11 @@ fn paint_friend_sections(
         for section in sections {
             ui.add_space(4.0);
             if matches!(section.style, FriendRowStyle::Category(..)) {
-                // Reserve the count before allocating the truncating name. Two
-                // groups with identical names still use their full wire IDs.
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Reserve the count before allocating the truncating name. An
+                // unbounded, centered horizontal layout can claim the whole
+                // remaining viewport and push its own rows outside the clip.
+                let header_size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(header_size, Layout::right_to_left(Align::Center), |ui| {
                     ui.label(w::text(section.rows.len().to_string(), 12.0, t.text_dim));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(w::text_medium(section.title.as_ref(), 12.0, t.text_dim)).truncate())
@@ -5435,7 +5437,7 @@ mod tests {
             ctx.set_pixels_per_point(scale);
             let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(276.0, 560.0));
             let theme = Theme::default();
-            let mut textures = std::collections::HashMap::new();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut time = 0.0;
             let mut frame = |state: &client::State, fixture: &DesktopFriendCategories, events| {
                 let owner = desktop_friend_owner(state, false);
@@ -5454,45 +5456,35 @@ mod tests {
                         else { return false; };
                         assert!(screen.x_range().contains(response.rect.left())
                             && screen.x_range().contains(response.rect.right()));
-                        rows.push((p.steam_id, style, response.id, response.rect));
+                        rows.push((p.steam_id, style, response.id, response.rect, ui.clip_rect()));
                         response.clicked()
                     });
                 });
-                // This base predates M28LM. Apply the ordered texture deltas
-                // to a CPU texture ledger, then check real tessellated draw
-                // references before retiring frees; coalesce with FrameTextures.
-                for (id, updates) in std::mem::take(&mut out.textures_delta.set) {
-                    for update in updates {
-                        let size = update.image.size();
-                        if let Some(pos) = update.pos {
-                            let prev: &[usize; 2] = textures.get(&id).expect("patch on unallocated texture");
-                            for axis in 0..2 {
-                                assert!(pos[axis].checked_add(size[axis]).is_some_and(|end| end <= prev[axis]));
-                            }
-                        } else {
-                            textures.insert(id, size);
+                textures.with_frame(&mut out, |frame, out| {
+                    let meshes = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                    assert!(meshes.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                        if !m.indices.is_empty())));
+                    for p in meshes {
+                        if let egui::epaint::Primitive::Mesh(m) = p.primitive {
+                            assert!(frame.image(m.texture_id).is_some(), "draw needs uploaded texture");
                         }
                     }
-                }
-                let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
-                assert!(meshes.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
-                    if !m.indices.is_empty())));
-                for p in meshes {
-                    if let egui::epaint::Primitive::Mesh(m) = p.primitive {
-                        assert!(textures.contains_key(&m.texture_id), "draw needs uploaded texture");
-                    }
-                }
-                for id in std::mem::take(&mut out.textures_delta.free) { textures.remove(&id); }
+                });
                 assert!(actions.is_empty(), "friend row click must not send or navigate to a game");
                 (rows, clicked)
             };
             let (rows, _) = frame(&state, &groups, vec![]);
             let (favorite_height, a, b) = (
                 rows.iter().find(|row| row.1.compact()).unwrap().3.height(),
-                rows.iter().find(|row| row.0 == 9 && matches!(row.1, FriendRowStyle::Category(_, 258))).unwrap(),
-                rows.iter().find(|row| row.0 == 9 && matches!(row.1, FriendRowStyle::Category(_, 2))).unwrap(),
+                rows.iter().find(|row| row.0 == 9 && matches!(row.1, FriendRowStyle::Category(_, 258)))
+                    .expect("first category header must leave its friend row in view"),
+                rows.iter().find(|row| row.0 == 9 && matches!(row.1, FriendRowStyle::Category(_, 2)))
+                    .expect("second category header must leave its friend row in view"),
             );
             assert!(favorite_height < a.3.height());
+            assert!(a.4.contains_rect(a.3) && b.4.contains_rect(b.3),
+                "both category rows must be fully in the real viewport at {scale}");
+            assert!(a.3.bottom() < b.3.top());
             assert_ne!(a.2, b.2, "same name, same person, different full category IDs");
             let at = b.3.left_center() + vec2(10.0, 0.0);
             let pointer = |pressed| egui::Event::PointerButton {
