@@ -224,9 +224,34 @@ impl Permit {
     fn claim(&self) -> bool { self.claim_at(self.now()) }
 }
 
+// This ticket authorizes a local copy, not a Steam transfer. Transport
+// changes never replace the authenticated visit, file or publication permit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyScope {
+    owner: u64,
+    login: u64,
+    visit: u64,
+    game: AppId,
+}
+
+impl CopyScope {
+    fn live(self, gallery: &Gallery, app: &SteamApp) -> bool {
+        self.owner != 0 && self.login != 0 && self.visit != 0 && !gallery.shared
+            && gallery.same_scope(app, self.game) && self.owner == app.state.steam_id
+            && self.login == app.state.launch_epoch && !app.exiting
+            && !app.login.cancelling && app.login.signing_in.is_none()
+    }
+}
+
+impl From<MediaD01Scope> for CopyScope {
+    fn from(scope: MediaD01Scope) -> Self {
+        Self { owner: scope.owner, login: scope.login, visit: scope.visit, game: scope.game }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
-    scope: MediaD01Scope,
+    scope: CopyScope,
     steam_root: PathBuf,
     media_root: PathBuf,
     path: PathBuf,
@@ -240,12 +265,8 @@ struct Source {
 }
 
 impl Source {
-    fn project(gallery: &Gallery, app: &SteamApp, scope: MediaD01Scope) -> Option<Self> {
-        if scope.owner == 0 || scope.login == 0 || scope.visit == 0 || gallery.shared
-            || !gallery.same_scope(app, scope.game)
-            || scope.owner != app.state.steam_id || scope.login != app.state.launch_epoch
-            || scope.online != app.state.online() || app.exiting || app.login.cancelling
-            || app.login.signing_in.is_some() { return None; }
+    fn project(gallery: &Gallery, app: &SteamApp, scope: CopyScope) -> Option<Self> {
+        if !scope.live(gallery, app) { return None; }
         let album = gallery.album.as_ref()?;
         if album.sources.get(album.at) != Some(&EntrySource::Recordings)
             || album.current_kind() != Some(MediaKind::Clip) { return None; }
@@ -535,6 +556,17 @@ fn status_offset(visible_height: f32, text_height: f32, previous: f32, delta: f3
     ((previous + delta).clamp(0.0, overflow), overflow)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Exit { Close, Cancelled }
+
+impl Stage {
+    fn back_exit(&self, permit: &Permit) -> Option<Exit> {
+        if matches!(self, Self::Finished(_)) { Some(Exit::Close) }
+        else if permit.cancel() { Some(Exit::Cancelled) }
+        else { None } // Already publishing: await the worker's real receipt.
+    }
+}
+
 pub(super) struct Modal {
     source: Source,
     origin: Id,
@@ -543,7 +575,7 @@ pub(super) struct Modal {
     permit: Arc<Permit>,
     selection: Option<Selection>,
     fence: MediaD01KeyFence,
-    leaving: bool,
+    leaving: Option<Exit>,
     status_scroll: Option<(Id, f32)>,
 }
 
@@ -556,30 +588,24 @@ impl Drop for Modal {
 
 impl Modal {
     fn current(&self, gallery: &Gallery, app: &SteamApp, id: AppId, visit: u64) -> bool {
-        Source::project(gallery, app, scope(app, id, visit))
+        Source::project(gallery, app, scope(&app.state, id, visit))
             .is_some_and(|live| live.key == self.source.key)
     }
 
     fn button(&self) -> Id { Id::new(("media-full-clip-copy", self.instance, self.stage.phase())) }
 
     fn request_back(&mut self) {
-        match &self.stage {
-            Stage::Finished(_) => self.leaving = true,
-            _ if self.permit.cancel() => {
-                drop(self.selection.take()); // never owns or aborts a Copying worker
-                self.stage = Stage::Finished(Outcome::Cancelled);
-                self.leaving = true;
-            }
-            // The external name is already being published; do not claim
-            // Cancel or reap the real terminal receipt prematurely.
-            _ => {}
+        if self.leaving.is_some() { return; }
+        self.leaving = self.stage.back_exit(&self.permit);
+        if self.leaving == Some(Exit::Cancelled) {
+            drop(self.selection.take()); // never owns or aborts a Copying worker
+            self.stage = Stage::Finished(Outcome::Cancelled);
         }
     }
 }
 
-fn scope(app: &SteamApp, id: AppId, visit: u64) -> MediaD01Scope {
-    MediaD01Scope { owner: app.state.steam_id, login: app.state.launch_epoch,
-        visit, online: app.state.online(), game: id }
+fn scope(state: &client::State, id: AppId, visit: u64) -> CopyScope {
+    CopyScope { owner: state.steam_id, login: state.launch_epoch, visit, game: id }
 }
 
 fn window_live(ui: &Ui) -> bool {
@@ -589,14 +615,14 @@ fn window_live(ui: &Ui) -> bool {
 }
 
 pub(super) fn offer(gallery: &Gallery, app: &SteamApp, scope: MediaD01Scope) -> Option<bool> {
-    Some(Source::project(gallery, app, scope)?.key.stamp.2 <= MAX_BYTES)
+    Some(Source::project(gallery, app, scope.into())?.key.stamp.2 <= MAX_BYTES)
 }
 
 pub(super) fn size_limit_reason() -> &'static str { Outcome::TooLarge.message() }
 
 pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId) -> bool {
     if !window_live(ui) || bp.media.clip_export.is_some() { return false; }
-    let Some(source) = Source::project(&bp.media, f.app, scope(f.app, id, bp.page_focus_epoch)) else {
+    let Some(source) = Source::project(&bp.media, f.app, scope(&f.app.state, id, bp.page_focus_epoch)) else {
         return false;
     };
     if source.key.stamp.2 > MAX_BYTES {
@@ -622,7 +648,7 @@ pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId) -> b
     };
     let (selection, rx) = Selection::start(&f.app._rt, slot, window, choose, ui.ctx().clone());
     let modal = Modal { source, origin, instance, stage: Stage::Picking(rx), permit,
-        selection: Some(selection), fence: MediaD01KeyFence::default(), leaving: false,
+        selection: Some(selection), fence: MediaD01KeyFence::default(), leaving: None,
         status_scroll: None };
     bp.media.pending_focus = None;
     bp.focus.take_press();
@@ -666,8 +692,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
     if !modal.current(&bp.media, f.app, id, bp.page_focus_epoch) {
         // A same-clip replacement can report failure to the original visit.
         // A different selection must not inherit the old toast or focus.
-        let same_scope = window_live(ui) && bp.media.same_scope(f.app, id)
-            && modal.source.key.scope == scope(f.app, id, bp.page_focus_epoch)
+        let same_scope = window_live(ui) && modal.source.key.scope.live(&bp.media, f.app)
+            && modal.source.key.scope == scope(&f.app.state, id, bp.page_focus_epoch)
             && modal.source.key.steam_root == f.app.local.steam_root;
         let same_selected_clip = bp.media.album.as_ref()
             .and_then(|album| album.entry_path(album.at)).as_deref() == Some(modal.source.key.path.as_path());
@@ -719,8 +745,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
         restore_focus(&mut bp.focus, modal.button());
         bp.focus.take_press();
     }
-    if modal.leaving {
-        if matches!(&modal.stage, Stage::Finished(Outcome::Cancelled)) {
+    if let Some(exit) = modal.leaving {
+        if exit == Exit::Cancelled {
             f.app.toast(f.now, Outcome::Cancelled.message(), "");
         }
         finish(bp, ui, modal.origin);
@@ -880,8 +906,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
         && let Some(grant) = allow_link.take() {
         let _ = grant.try_send(());
     }
-    if modal.leaving {
-        if matches!(&modal.stage, Stage::Finished(Outcome::Cancelled)) {
+    if let Some(exit) = modal.leaving {
+        if exit == Exit::Cancelled {
             f.app.toast(f.now, Outcome::Cancelled.message(), "");
         }
         finish(bp, ui, modal.origin);
@@ -900,7 +926,7 @@ mod tests {
 
     fn recording_key() -> Key {
         Key {
-            scope: MediaD01Scope { owner: 7, login: 8, visit: 9, online: false, game: 42 },
+            scope: CopyScope { owner: 7, login: 8, visit: 9, game: 42 },
             steam_root: "/steam".into(), media_root: "/managed/recordings".into(),
             path: "/managed/recordings/source.mp4".into(), stamp: FileStamp(1, 2, 3, 4, 5, (6, 7)), app: 42,
         }
@@ -921,6 +947,53 @@ mod tests {
             assert_eq!(modal_action(true, true, Some(outcome)), ModalAction::Back);
         }
         assert_eq!(modal_action(false, true, None), ModalAction::Stay);
+    }
+
+    #[test]
+    fn w53_local_copy_keeps_identity_across_link_changes_but_not_another_visit() {
+        let opened = MediaD01Scope { owner: 7, login: 8, visit: 9, online: true, game: 42 };
+        let key = recording_key();
+        let projected = |scope| Key { scope: CopyScope::from(scope), ..key.clone() };
+        let offline = MediaD01Scope { online: false, ..opened };
+        let mut state = client::State::default();
+        state.steam_id = opened.owner;
+        state.launch_epoch = opened.login;
+        for link in [client::Link::Online, client::Link::Offline, client::Link::Reconnecting { attempt: 1, retry_in: 5 }] {
+            state.link = link;
+            assert_eq!(scope(&state, opened.game, opened.visit), projected(opened).scope);
+        }
+        assert!(projected(opened) == projected(offline));
+        for changed in [
+            MediaD01Scope { owner: 70, ..offline }, MediaD01Scope { login: 80, ..offline },
+            MediaD01Scope { visit: 90, ..offline }, MediaD01Scope { game: 43, ..offline },
+        ] {
+            assert!(projected(opened) != projected(changed));
+            assert_eq!(changed_source_receipt(key.scope == changed.into(), true, true), None);
+        }
+        let mut replaced = projected(offline);
+        replaced.stamp.1 += 1;
+        assert!(replaced != key);
+        assert_eq!(changed_source_receipt(replaced.scope == key.scope, replaced.path == key.path, true),
+            Some(Outcome::Unconfirmed));
+    }
+
+    #[test]
+    fn w53_picker_cancel_card_close_is_not_another_cancellation() {
+        let now = Instant::now();
+        let permit = Permit::new();
+        let (tx, mut rx) = oneshot::channel();
+        tx.send(Ok(None)).unwrap();
+        let cancelled = poll_pick(&mut rx, Some(PickWindow::new(now)), now).unwrap();
+        assert!(matches!(cancelled, Stage::Finished(Outcome::Cancelled)));
+        assert_eq!(cancelled.back_exit(&permit), Some(Exit::Close));
+        assert!(permit.open());
+        let selected = Stage::Selected("synthetic.mp4".into(), now);
+        assert_eq!(selected.back_exit(&permit), Some(Exit::Cancelled));
+        assert_eq!(selected.back_exit(&permit), None);
+        let claimed = Permit::new();
+        claimed.pulse();
+        assert!(claimed.claim());
+        assert_eq!(selected.back_exit(&claimed), None);
     }
 
     #[test]
