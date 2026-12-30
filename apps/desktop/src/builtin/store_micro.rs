@@ -28,12 +28,19 @@ struct Scope {
 impl Scope {
     fn current(state: &client::State) -> Option<Self> {
         let owner = crate::offline_ui::session_owner(state)?;
-        let connection = state.connection_attempt.filter(|n| *n != 0)?;
-        (state.online() && state.launch_epoch != 0).then_some(Self {
-            owner,
-            epoch: state.launch_epoch,
-            connection,
-        })
+        // The attempt belongs to pre-authentication. State::apply clears it
+        // on accepted LoggedIn, while the floor identifies the last attempt
+        // (zero is valid for the established unscoped login route).
+        // The current catalogue epoch is the accepted LaunchEpoch fence,
+        // not a requirement to have a populated catalogue. LoggedIn and
+        // non-online Link clear it before the next authenticated epoch.
+        (state.online() && state.connection_attempt.is_none()
+            && state.launch_epoch != 0 && state.catalog_license_epoch == state.launch_epoch)
+            .then_some(Self {
+                owner,
+                epoch: state.launch_epoch,
+                connection: state.connection_attempt_floor,
+            })
     }
 }
 
@@ -180,20 +187,27 @@ impl Store {
         Some(tags)
     }
 
+    // A hover paint can receive the reply before the registry tick. Both
+    // consumers must project the same receipt/expiry to the search lease;
+    // a paint must never consume it and leave the old tag admission active.
+    fn refresh_micro_readback(&mut self, now: Instant) {
+        let latest = self.micro_preferences.poll(now);
+        let expired = self.micro_preferences.expire_tag_ids(now);
+        if latest || expired {
+            let tags = self.micro_preferences.tag_ids.as_ref().map(|(ids, _)| ids.clone());
+            self.sync_native_search_account_tags(tags);
+            self.egui.request_repaint();
+        }
+        if !self.micro_preferences.allows(now) {
+            self.micro.stop();
+        }
+    }
+
     pub(super) fn tick_micro_preferences(&mut self, ctx: &extensions::Ctx<'_>) {
         self.sync_micro_scope(ctx.state);
         let now = Instant::now();
+        self.refresh_micro_readback(now);
         let preferences = &mut self.micro_preferences;
-        let latest = preferences.poll(now);
-        let expired = preferences.expire_tag_ids(now);
-        let refresh_search_tags = (latest || expired).then(|| preferences.tag_ids.as_ref()
-            .map(|(ids, _)| ids.clone()));
-        if refresh_search_tags.is_some() {
-            self.egui.request_repaint();
-        }
-        if !preferences.allows(now) {
-            self.micro.stop();
-        }
         if let Some(cmd) = preferences.read(now) {
             ctx.send(cmd);
         }
@@ -203,9 +217,6 @@ impl Store {
             } else if let Some(next) = preferences.next_read {
                 self.egui.request_repaint_after(next.saturating_duration_since(now));
             }
-        }
-        if let Some(ids) = refresh_search_tags {
-            self.sync_native_search_account_tags(ids);
         }
     }
 
@@ -227,11 +238,9 @@ impl Store {
             return;
         }
         let now = Instant::now();
-        let preferences = &mut self.micro_preferences;
-        preferences.wanted = true;
-        preferences.poll(now);
-        if !preferences.allows(now) {
-            self.micro.stop();
+        self.micro_preferences.wanted = true;
+        self.refresh_micro_readback(now);
+        if !self.micro_preferences.allows(now) {
             return;
         }
         let delay = self.micro.dwell(id, card, ui.ctx().viewport_id(), now);
@@ -298,6 +307,204 @@ mod preference_tests {
 
     fn flag(disabled: Option<bool>) -> Result<client::StoreAccountPreferences, String> {
         Ok(client::StoreAccountPreferences { disable_microtrailers: disabled, ..Default::default() })
+    }
+
+    fn logged_in(owner: u64) -> client::Event {
+        client::Event::LoggedIn { steam_id: owner, account: "fixture".into() }
+    }
+
+    #[test]
+    fn w52_micro_scope_accepts_the_real_login_sequence_and_rejects_reconnect_gap() {
+        use client::{Event, Link};
+        let mut state = client::State::default();
+        let owner = 76561197960265735;
+        let other = owner + 1;
+        assert_eq!(Scope::current(&state), None);
+        state.apply(&Event::ConnectingScoped { attempt: 9 });
+        assert_eq!(state.connection_attempt, Some(9));
+        assert_eq!(Scope::current(&state), None);
+        state.apply(&logged_in(owner));
+        assert_eq!(state.connection_attempt, None);
+        assert_eq!(state.connection_attempt_floor, 9);
+        assert_eq!(state.catalog_license_epoch, 0);
+        assert_eq!(Scope::current(&state), None);
+        state.apply(&Event::LaunchEpoch { owner: other, epoch: 11 });
+        assert_eq!(state.catalog_license_epoch, 0);
+        state.apply(&Event::LaunchEpoch { owner, epoch: 11 });
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(Scope::current(&state), Some(scope(owner, 11, 9)));
+        assert!(state.current_catalog_license.is_none()); // no catalogue completion needed
+
+        // A stale attempt cannot retire or grant a current login.
+        state.apply(&Event::ConnectingScoped { attempt: 9 });
+        assert_eq!(Scope::current(&state), Some(scope(owner, 11, 9)));
+        // A normal same-account LoggedIn clears the old current epoch even
+        // when Link is still Online and the old numerical launch_epoch remains.
+        state.apply(&logged_in(owner));
+        assert!(state.online());
+        assert_eq!(state.launch_epoch, 11);
+        assert_eq!(Scope::current(&state), None);
+        state.apply(&Event::LaunchEpoch { owner, epoch: 11 });
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(Scope::current(&state), None);
+        state.apply(&Event::LaunchEpoch { owner, epoch: 12 });
+        assert_eq!(Scope::current(&state), Some(scope(owner, 12, 9)));
+
+        state.apply(&Event::Link(Link::Offline));
+        assert_eq!(Scope::current(&state), None);
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(Scope::current(&state), None);
+        state.apply(&Event::LaunchEpoch { owner, epoch: 13 });
+        assert_eq!(Scope::current(&state), Some(scope(owner, 13, 9)));
+        state.apply(&Event::ConnectingScoped { attempt: 10 });
+        assert_eq!(state.connection_attempt, Some(10));
+        assert_eq!(Scope::current(&state), None);
+        state.apply(&logged_in(other));
+        assert_eq!(state.connection_attempt, None);
+        assert_eq!(Scope::current(&state), None);
+        state.apply(&Event::LaunchEpoch { owner: other, epoch: 14 });
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(Scope::current(&state), Some(scope(other, 14, 10)));
+        state.apply(&Event::LoggedIn { steam_id: other, account: "demo".into() });
+        state.apply(&Event::LaunchEpoch { owner: other, epoch: 15 });
+        assert_eq!(Scope::current(&state), None);
+
+        // The native unscoped authentication path has no positive attempt
+        // floor. An accepted, matching epoch still supplies real authority.
+        let mut unscoped = client::State::default();
+        unscoped.apply(&Event::Connecting);
+        unscoped.apply(&logged_in(owner));
+        unscoped.apply(&Event::LaunchEpoch { owner, epoch: 1 });
+        unscoped.apply(&Event::Link(Link::Online));
+        assert_eq!(unscoped.connection_attempt_floor, 0);
+        assert_eq!(Scope::current(&unscoped), Some(scope(owner, 1, 0)));
+    }
+
+    #[test]
+    fn w52_micro_real_auth_retirement_clears_autoplay_tags_and_search_lease() {
+        use client::{Event, Link};
+        // Same existing offline Store fixture pattern: runtime is never
+        // driven and the only spawned futures below are synthetic pending.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut store = Store::new(rt.handle().clone(), egui::Context::default());
+        let owner = 76561197960265735;
+        let now = Instant::now();
+        let mut state = client::State::default();
+        state.apply(&Event::ConnectingScoped { attempt: 1 });
+        state.apply(&logged_in(owner));
+        state.apply(&Event::LaunchEpoch { owner, epoch: 4 });
+        state.apply(&Event::Link(Link::Online));
+        store.sync_micro_scope(&state);
+        assert_eq!(store.micro_preferences.scope, Some(scope(owner, 4, 1)));
+        assert!(!store.micro_preferences.allows(now));
+
+        // Real scoped command is constructed but never sent.
+        store.micro_preferences.wanted = true;
+        let Some(client::Command::StoreAccountPreferences { owner: actual_owner,
+                launch_epoch, request, .. }) = store.micro_preferences.read(now)
+            else { panic!("accepted login must schedule the scoped read") };
+        assert_eq!((actual_owner, launch_epoch), (owner, 4));
+        assert_eq!(request.strong_count(), 1);
+        assert!(store.micro_preferences.read(now).is_none());
+        // Replace the synthetic unsent receiver with a controlled response.
+        assert!(pending(&mut store.micro_preferences, now).send(flag(Some(false))).is_ok());
+        store.refresh_micro_readback(now);
+        assert!(store.micro_preferences.allows(now));
+        assert_eq!(request.strong_count(), 0);
+
+        // StoreAccountExcludedTags' constructor is crate-private in client.
+        // Inject the synthetic already-decoded tag identity projection, then
+        // exercise the actual production parent search projection/lease.
+        let tags: Arc<[u32]> = Arc::from([7]);
+        store.micro_preferences.tag_ids = Some((tags.clone(), now + PREFERENCES_AGE));
+        let response = serde_json::json!({"response":{"metadata":{"total_matching_records":200},
+            "store_items":[
+                {"id":17,"appid":17,"item_type":0,"name":"A","tags":[{"tagid":7}]},
+                {"id":18,"appid":18,"item_type":0,"name":"B","tags":[{"tagid":11}]},
+                {"id":19,"appid":19,"item_type":0,"name":"C","tags":[]},
+                {"id":20,"appid":20,"item_type":0,"name":"Unknown tags"}
+            ]}}).to_string();
+        let page = store::query::decode_suggestion_response(response.as_bytes(), 19).unwrap().0;
+        assert_eq!(page.items.iter().map(|item| item.app_id).collect::<Vec<_>>(), [17,18,19,20]);
+        let (observed, _) = store.micro_preferences.tag_ids(now).unwrap();
+        let projected = super::super::project_native_search_tags(page.clone(), Some(observed.as_ref())).unwrap();
+        assert_eq!(projected.items.iter().map(|item| item.app_id).collect::<Vec<_>>(), [18, 19]);
+        assert_eq!(super::super::project_native_search_tags(page.clone(), None).unwrap().store_total, None);
+        assert!(store.poll_native_search("fixture", vec![], Some(tags.clone()),
+            |_,_,_,_|std::future::pending()).is_none());
+        let old_page = store.native_search.as_ref().unwrap().slot.clone();
+        *old_page.lock().unwrap() = super::super::Load::Ready(page.clone());
+        assert!(store.poll_native_search("fixture", vec![], Some(tags.clone()),
+            |_,_,_,_|std::future::pending()).unwrap().is_ok());
+        let ticket = store.native_search_next().unwrap();
+        assert!(store.begin_native_search_next("fixture", vec![], ticket,
+            |_,_,_,_|std::future::pending()));
+        assert!(store.native_search.as_ref().unwrap().extension.is_some());
+
+        // Paint-side consumption of a current absent/error reply publishes
+        // the lost tag evidence immediately, invalidates continuation, and
+        // stops optional autoplay instead of using last known true.
+        let later = now + PREFERENCES_REFRESH;
+        let _ = store.micro.dwell(18, egui::Id::new("fixture"), egui::ViewportId::ROOT, later);
+        assert!(store.micro.hovered.is_some());
+        assert!(pending(&mut store.micro_preferences, later).send(flag(None)).is_ok());
+        store.refresh_micro_readback(later);
+        assert!(!store.micro_preferences.allows(later));
+        assert!(store.micro.hovered.is_none());
+        assert!(store.micro_preferences.tag_ids(later).is_none());
+        assert!(store.native_search.as_ref().unwrap().account_tags.is_none());
+        assert!(store.native_search.as_ref().unwrap().extension.is_none());
+        assert_ne!(store.native_search_next().unwrap().generation, ticket.generation);
+
+        // Warm current playback/tag state and start another bounded read.
+        assert!(pending(&mut store.micro_preferences, later).send(flag(Some(false))).is_ok());
+        store.refresh_micro_readback(later);
+        assert!(store.micro_preferences.allows(later));
+        store.micro_preferences.tag_ids = Some((tags.clone(), later + PREFERENCES_AGE));
+        store.sync_native_search_account_tags(Some(tags));
+        let _ = store.micro.dwell(18, egui::Id::new("fixture"), egui::ViewportId::ROOT, later);
+        let late = pending(&mut store.micro_preferences, later);
+        let held = Arc::downgrade(&store.micro_preferences.pending.as_ref().unwrap()._lease);
+        assert_eq!(held.strong_count(), 1);
+        state.apply(&logged_in(owner)); // old numeric epoch, still Link::Online
+        store.sync_micro_scope(&state);
+        assert_eq!(store.micro_preferences.scope, None);
+        assert!(!store.micro_preferences.allows(later));
+        assert!(store.micro_preferences.tag_ids(later).is_none());
+        assert!(store.micro.hovered.is_none());
+        assert!(store.native_search.is_none());
+        assert_eq!(held.strong_count(), 0);
+        assert!(late.send(flag(Some(false))).is_err());
+        *old_page.lock().unwrap() = super::super::Load::Ready(page);
+        assert!(store.native_search_provider_generation().is_none());
+        state.apply(&Event::Link(Link::Online));
+        store.sync_micro_scope(&state);
+        assert_eq!(store.micro_preferences.scope, None);
+        state.apply(&Event::LaunchEpoch { owner, epoch: 5 });
+        store.sync_micro_scope(&state);
+        assert_eq!(store.micro_preferences.scope, Some(scope(owner, 5, 1)));
+        assert!(!store.micro_preferences.allows(later));
+        assert!(store.micro_preferences.tag_ids(later).is_none());
+        assert!(!store.begin_native_search_next("fixture", vec![], ticket,
+            |_,_,_,_|std::future::pending()));
+        assert!(pending(&mut store.micro_preferences, later).send(flag(Some(true))).is_ok());
+        store.refresh_micro_readback(later);
+        assert!(!store.micro_preferences.allows(later));
+        assert!(pending(&mut store.micro_preferences, later).send(flag(Some(false))).is_ok());
+        store.refresh_micro_readback(later);
+        assert!(store.micro_preferences.allows(later));
+        store.micro_preferences.tag_ids = Some((Arc::from([11]), later + PREFERENCES_AGE));
+        let disconnected_reply = pending(&mut store.micro_preferences, later);
+        state.apply(&Event::Link(Link::Offline));
+        store.sync_micro_scope(&state);
+        assert_eq!(store.micro_preferences.scope, None);
+        assert!(!store.micro_preferences.allows(later));
+        assert!(store.micro_preferences.tag_ids(later).is_none());
+        assert!(disconnected_reply.send(flag(Some(false))).is_err());
+        assert!(store.micro_preferences.read(later).is_none());
+        state.apply(&Event::Link(Link::Online));
+        store.sync_micro_scope(&state);
+        assert_eq!(store.micro_preferences.scope, None);
     }
 
     #[test]
