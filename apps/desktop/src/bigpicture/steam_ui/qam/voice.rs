@@ -313,13 +313,13 @@ struct MicrophoneReadout {
 }
 
 impl MicrophoneReadout {
-    fn read(state: &State, scope: VoiceCallScope, media_visible: bool) -> Option<Self> {
+    fn read(state: &State, scope: VoiceCallScope, local_talking: Option<bool>) -> Option<Self> {
         let (call, current) = call(state)?;
         if current != scope { return None; }
         let mut readout = Self { state: None, muted: call.muted };
         // The phase caption owns reconnecting/connecting. Preserve deliberate
         // mute on this call, but no stale device, mode or speech from that phase.
-        if !media_visible || call.phase != CallPhase::InCall { return Some(readout); }
+        let Some(talking) = local_talking.filter(|_| call.phase == CallPhase::InCall) else { return Some(readout); };
         let settings = &state.voice_settings;
         let rb = &settings.readback;
         let owner = rb.session == Some(scope.session);
@@ -335,10 +335,9 @@ impl MicrophoneReadout {
                 || !settings.input_volume.is_finite() || settings.input_volume <= 0.0
                 || !client::voice::ptt_config_valid(settings) { Some(Unconfirmed) }
             else {
-                let mut me = call.people.iter().filter(|p| p.steam_id == scope.session.account);
-                // Only confirmed speech, not the key or stale local VU, is a
-                // talking indicator. Readback never publishes a new input edge.
-                Some(if me.next().is_some_and(|p| p.talking) && me.next().is_none() { Talking }
+                // The scoped media projection already checked the capture and
+                // the actor's PTT sample against the current physical key epoch.
+                Some(if talking { Talking }
                     else if settings.push_to_talk { PushToTalk } else { Allowed })
             };
         Some(readout)
@@ -444,7 +443,7 @@ pub(super) fn paint(
             }
             let party_call = matches!(scope.target, CallTarget::Room { .. });
             let media = crate::bigpicture::screens::current_call_media(state, *scope, |_, _, _| live_target);
-            let mic = MicrophoneReadout::read(state, *scope, media.is_some())?;
+            let mic = MicrophoneReadout::read(state, *scope, media.as_ref().map(|m| m.local_talking()))?;
             let party_media = media.as_ref().and_then(|_| crate::bigpicture::screens::qam_party_media(state, *scope));
             let mute = action_row(rows, gestures, owner, Action::Mute(*scope),
                 t!("Microphone mute"), mic.row_label(), true, presented, can_act);
@@ -688,11 +687,16 @@ mod tests {
         (s, scope)
     }
 
+    fn mic_readout(state: &State, scope: VoiceCallScope, live_room: bool) -> Option<MicrophoneReadout> {
+        let media = crate::bigpicture::screens::current_call_media(state, scope, |_, _, _| live_room);
+        MicrophoneReadout::read(state, scope, media.as_ref().map(|m| m.local_talking()))
+    }
+
     #[test]
     fn m24r_qam_voice_mute_readback_tracks_only_the_current_capture() {
         use MicrophoneState::*;
         let (mut s, old) = party_fixture();
-        let read = |state: &State, scope| MicrophoneReadout::read(state, scope, true).unwrap();
+        let read = |state: &State, scope| mic_readout(state, scope, true).unwrap();
         let check = |state: &State, scope, expected, muted| {
             assert_eq!(read(state, scope), MicrophoneReadout { state: expected, muted });
         };
@@ -706,7 +710,10 @@ mod tests {
         s.voice.call.as_mut().unwrap().people.push(model::voice::Participant {
             steam_id: old.session.account, stream_revision: 8, talking: true, ..Default::default()
         });
-        check(&s, old, Some(Talking), false);
+        check(&s, old, Some(PushToTalk), false); // actor bit without this press's proof
+        s.voice_settings.push_to_talk = false;
+        check(&s, old, Some(Talking), false); // the same open-mic sample is current
+        s.voice_settings.push_to_talk = true;
         s.voice.call.as_mut().unwrap().muted = true;
         check(&s, old, None, true);
         s.voice.call.as_mut().unwrap().mic_problem = Some("synthetic device fault".into());
@@ -731,7 +738,7 @@ mod tests {
         s.voice_settings.readback.input_device.verified_route = Some((old, "retired-route".into()));
         let next = VoiceCallScope { generation: old.generation + 1, ..old };
         s.voice_call_scope = Some(next);
-        assert!(MicrophoneReadout::read(&s, old, true).is_none());
+        assert!(mic_readout(&s, old, true).is_none());
         check(&s, next, Some(Unconfirmed), false);
         s.voice_settings.readback.input_device.verified_route = Some((next, "synthetic-in".into()));
         check(&s, next, Some(Unconfirmed), false);
@@ -747,14 +754,57 @@ mod tests {
         s.voice_settings.input_volume = 0.0;
         check(&s, next, Some(Unconfirmed), false);
         s.voice_settings.input_volume = 1.0;
-        assert_eq!(MicrophoneReadout::read(&s, next, false).unwrap().state, None);
+        assert_eq!(mic_readout(&s, next, false).unwrap().state, None);
         s.link = client::Link::Offline;
-        assert!(MicrophoneReadout::read(&s, next, true).is_none());
+        assert!(mic_readout(&s, next, true).is_none());
         s.link = client::Link::Online;
         s.voice_session_scope = Some(VoiceSessionScope { epoch: next.session.epoch + 1, ..next.session });
-        assert!(MicrophoneReadout::read(&s, next, true).is_none());
+        assert!(mic_readout(&s, next, true).is_none());
     }
 
+
+    #[test]
+    fn m26c_qam_does_not_light_old_friend_press_in_new_room() {
+        use model::voice::{Participant, VoicePttActivity};
+        let (mut state, room) = party_fixture();
+        let peer = model::account_to_steam_id(3);
+        let friend = VoiceCallScope { generation: room.generation - 1, target: CallTarget::Friend(peer), ..room };
+        state.friends.insert(peer, Relationship::Friend);
+        state.voice_call_scope = Some(friend);
+        let settings = &mut state.voice_settings;
+        settings.input_volume = 1.0;
+        settings.push_to_talk = true;
+        settings.push_to_talk_key = "V".into();
+        settings.readback.capture = Some((friend, 3));
+        settings.readback.input_device.verified_route = Some((friend, "synthetic-in".into()));
+        let call = state.voice.call.as_mut().unwrap();
+        call.target = friend.target;
+        call.people = vec![Participant { steam_id: friend.session.account, talking: true,
+            local_ptt_activity: Some(VoicePttActivity {
+                call: friend, capture_revision: 3, key: "V", key_epoch: 5,
+            }), ..Default::default() }];
+
+        state.link = client::Link::Offline;
+        assert!(mic_readout(&state, friend, true).is_none());
+        state.link = client::Link::Online;
+        state.voice_call_scope = Some(room);
+        state.voice.call.as_mut().unwrap().target = room.target;
+        state.voice_settings.readback.capture = Some((room, 4));
+        state.voice_settings.readback.input_device.verified_route = Some((room, "synthetic-in".into()));
+        assert!(mic_readout(&state, friend, true).is_none());
+        assert_eq!(mic_readout(&state, room, true).unwrap().state, Some(MicrophoneState::PushToTalk),
+            "fresh room capture cannot authenticate the old friend's held-key sample");
+        assert!(Action::Leave(friend).resolve(&state).is_none());
+        assert!(matches!(Action::Leave(room).resolve(&state), Some(Resolved::Leave(current)) if current == room));
+
+        state.voice_settings.push_to_talk = false;
+        assert_eq!(mic_readout(&state, room, true).unwrap().state, Some(MicrophoneState::Allowed),
+            "retiring PTT does not turn its cached sample into open-mic speech");
+        state.voice.call.as_mut().unwrap().people[0].local_ptt_activity = None;
+        assert_eq!(mic_readout(&state, room, true).unwrap().state, Some(MicrophoneState::Talking));
+        assert_eq!(mic_readout(&state, room, false).unwrap().state, None,
+            "room lease retirement keeps safety actions but never projects speech");
+    }
 
     #[test]
     fn m24r_qam_voice_mute_caption_wraps_after_safety_actions() {
