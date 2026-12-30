@@ -241,6 +241,18 @@ impl EventState {
         }
     }
 
+    fn localized_open_article_read(&self, gid: &str) -> OpenArticleRead {
+        if self.last.is_some() { return self.open_article_read(gid); }
+        // A new locale cannot have an old GID witness. Report progress
+        // only; neither a body nor a manual Retry can use this state.
+        OpenArticleRead::status(match self.phase {
+            EventPhase::Queued(_) => OpenArticlePhase::Queued,
+            EventPhase::InFlight(_) => OpenArticlePhase::InFlight,
+            EventPhase::Failed { retry_at: Some(_), .. } => OpenArticlePhase::AutomaticRetry,
+            _ => OpenArticlePhase::Stale,
+        })
+    }
+
     fn retry_open_article(&mut self, gid: &str, generation: u64) -> bool {
         if !matches!(self.phase, EventPhase::Failed { generation: failed, retry_at: None, .. } if failed == generation)
             || self.last.as_ref().is_none_or(|last| unique_reader_index(&last.events, gid).is_none()) {
@@ -569,8 +581,11 @@ impl Library {
     }
 
     fn live_news_scope(&self, state: &client::State) -> bool {
+        self.news_language == i18n::language().steam_name() && self.live_news_account(state)
+    }
+
+    fn live_news_account(&self, state: &client::State) -> bool {
         crate::offline_ui::session_owner(state).is_some()
-            && self.news_language == i18n::language().steam_name()
             && self.egui.as_ref().is_some_and(|ctx| ctx.data(|d| {
                 d.get_temp::<(u64, String)>(news_scope_id()).is_some_and(|(owner, cc)|
                     owner == state.steam_id && cc.eq_ignore_ascii_case(news_country(&state.country)))
@@ -625,7 +640,26 @@ impl Library {
     // only its existing app slot. No other Home/Detail read can authorize its
     // error or retry, and a missing/evicted slot must not silently start over.
     // The page separately binds login epoch, owner, country, locale and visit.
+    pub(crate) fn begin_open_news_locale(&mut self, state: &client::State, app: AppId, gid: &str) -> bool {
+        if !state.online() || !self.live_news_account(state) || app == 0 || gid.trim().is_empty() {
+            return false;
+        }
+        // The active reader has vouched for the original GID, not for any
+        // localized body. Observe exactly this existing provider's app; it
+        // detaches the previous language and queues through the normal limit.
+        self.observe_news(app);
+        true
+    }
+
     pub(crate) fn read_open_news_article(&mut self, state: &client::State, app: AppId, gid: &str) -> OpenArticleRead {
+        self.read_open_news_article_inner(state, app, gid, false)
+    }
+
+    pub(crate) fn read_localized_open_news_article(&mut self, state: &client::State, app: AppId, gid: &str) -> OpenArticleRead {
+        self.read_open_news_article_inner(state, app, gid, true)
+    }
+
+    fn read_open_news_article_inner(&mut self, state: &client::State, app: AppId, gid: &str, locale_handoff: bool) -> OpenArticleRead {
         if !state.online() || !self.live_news_scope(state) || app == 0 || gid.trim().is_empty() {
             return OpenArticleRead::status(OpenArticlePhase::Stale);
         }
@@ -638,7 +672,8 @@ impl Library {
         };
         let (now, unix) = (Instant::now(), news_unix_now());
         current.advance(now, unix);
-        let read = current.open_article_read(gid);
+        let read = if locale_handoff { current.localized_open_article_read(gid) }
+            else { current.open_article_read(gid) };
         let queued = read.phase == OpenArticlePhase::Queued;
         let wake = current.next_wake(now, unix);
         drop(current);
@@ -1373,6 +1408,30 @@ fn w52_open_news_article_discriminates_failures_and_retries_exact_generation() {
         assert_eq!(removed.open_article_read(gid).phase, OpenArticlePhase::Missing);
         assert!(removed.open_article_read(gid).retry_generation().is_none());
     }
+}
+
+#[test]
+fn w52_localized_open_article_waits_for_a_unique_verified_gid() {
+    let mut slot = EventState::default();
+    assert_eq!(slot.open_article_read("exact").phase, OpenArticlePhase::Stale);
+    assert_eq!(slot.localized_open_article_read("exact").phase, OpenArticlePhase::Queued);
+    let request = slot.begin().unwrap();
+    let reading = slot.localized_open_article_read("exact");
+    assert_eq!(reading.phase, OpenArticlePhase::InFlight);
+    assert!(reading.article.is_none() && reading.retry_generation().is_none());
+    let fixture = |gid| sample_news_event(gid, "Localized fixture", 900);
+    let read = |events| EventRead { events, verified: true, ..Default::default() };
+    let now = Instant::now();
+    let mut duplicate = slot.clone();
+    duplicate.finish(request, Some(read(vec![fixture("exact"), fixture("exact")])), now, 900);
+    assert_eq!(duplicate.localized_open_article_read("exact").phase, OpenArticlePhase::Missing);
+    let mut withdrawn = slot.clone();
+    withdrawn.finish(request, Some(read(vec![fixture("replacement")])), now, 900);
+    assert_eq!(withdrawn.localized_open_article_read("exact").phase, OpenArticlePhase::Missing);
+    slot.finish(request, Some(read(vec![fixture("replacement"), fixture("exact")])), now, 900);
+    let reading = slot.localized_open_article_read("exact");
+    assert_eq!(reading.phase, OpenArticlePhase::Ready);
+    assert_eq!(reading.article.map(|(ordinal, event)| (ordinal, event.gid)), Some((1, "exact".into())));
 }
 
 #[test]
