@@ -5321,20 +5321,73 @@ mod recording_keys {
         guide && quick
     }
 
+    // All retries are within one private compositor/configuration and one
+    // published chord. Once a write has started, a missing ACK is not proof
+    // that Sway did nothing.
+    const BIND_ATTEMPTS: usize = 3;
+
+    #[derive(Default)]
+    struct BindingLease {
+        config: Option<String>,
+    }
+
+    impl BindingLease {
+        fn begin_install(&mut self, config: &str, current: bool) -> bool {
+            if !current || !managed_layout(config) {
+                return false;
+            }
+            if let Some(ours) = &self.config {
+                return ours == config;
+            }
+            self.config = Some(config.to_owned());
+            true
+        }
+
+        fn can_release(&self, config: &str) -> bool {
+            self.config.as_deref() == Some(config) && managed_layout(config)
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Release {
+        NotSent,
+        Acknowledged,
+        Unknown,
+    }
+
+    impl Release {
+        fn can_retry(self) -> bool {
+            // A timeout after writing may mean the chord was removed, so
+            // never issue another unbind against an unproven new owner.
+            self == Self::NotSent
+        }
+    }
+
+    fn live_publication(key: Key, requested: Option<Key>, changed: bool) -> bool {
+        !changed && requested == Some(key)
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     mod native {
-        use super::{Key, Value};
+        use super::{BIND_ATTEMPTS, BindingLease, Key, Release, Value, live_publication};
         use super::super::LinuxWake;
         use crate::bigpicture::{ReplayQueueStamp, capture_registered_recording_key};
-        use std::os::fd::AsRawFd;
+        use std::future::Future;
+    use std::os::fd::AsRawFd;
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
         use tokio::net::UnixStream;
         use tokio::sync::watch;
         use tokio::time::timeout;
 
-        type Pending = Arc<Mutex<Option<(Key, ReplayQueueStamp)>>>;
+        #[derive(Default)]
+        struct Mailbox {
+            stamp: Option<(Key, ReplayQueueStamp)>,
+            failed: Option<Key>,
+        }
+        type Pending = Arc<Mutex<Mailbox>>;
+
         #[derive(Default)]
         pub(crate) struct Channel {
             sender: Option<watch::Sender<Option<Key>>>,
@@ -5343,32 +5396,43 @@ mod recording_keys {
 
         impl Channel {
             pub(crate) fn update(&mut self, requested: Option<(char, bool, u64)>,
-                rt: &tokio::runtime::Runtime, ctx: &egui::Context) -> Option<ReplayQueueStamp> {
+                rt: &tokio::runtime::Runtime, ctx: &egui::Context) -> (Option<ReplayQueueStamp>, bool) {
                 let key = requested.map(|(symbol, manual, publication)| Key { symbol, manual, publication });
                 if self.sender.is_none() && key.is_some() {
                     if !crate::odin_session::is_drm_session()
                         || std::env::var("AURORA_WAYLAND_SESSION").as_deref() != Ok("drm") {
-                        return None;
+                        return (None, false);
                     }
-                    let pid = std::env::var("AURORA_SWAY_PID").ok()?.parse::<u32>().ok().filter(|p| *p > 0)?;
-                    let path = std::env::var("SWAYSOCK").ok()?;
+                    let Some(pid) = std::env::var("AURORA_SWAY_PID").ok()
+                        .and_then(|pid| pid.parse::<u32>().ok()).filter(|pid| *pid > 0) else {
+                        return (None, false);
+                    };
+                    let Ok(path) = std::env::var("SWAYSOCK") else { return (None, false) };
                     let (sender, receiver) = watch::channel(None);
-                    rt.spawn(drive(receiver, self.pending.clone(), LinuxWake::new(ctx), path, pid));
+                    let wake = LinuxWake::new(ctx);
+                    rt.spawn(drive(receiver, self.pending.clone(), move || {
+                        let path = path.clone();
+                        async move { connect(&path, pid).await }
+                    }, move || wake.request(), Duration::from_millis(900), Duration::from_millis(200)));
                     self.sender = Some(sender);
                 }
-                let sender = self.sender.as_ref()?;
+                let Some(sender) = self.sender.as_ref() else { return (None, false) };
                 let changed = *sender.borrow() != key;
+                let Ok(mut slot) = self.pending.lock() else { return (None, false) };
                 if changed {
+                    *slot = Mailbox::default();
                     sender.send_replace(key);
-                    self.pending.lock().ok()?.take();
-                    return None;
+                    return (None, false);
                 }
-                let (source, stamp) = self.pending.lock().ok()?.take()?;
-                (Some(source) == key && source.manual == stamp.is_manual()).then_some(stamp)
+                let stamp = slot.stamp.take().and_then(|(source, stamp)| {
+                    (Some(source) == key && source.manual == stamp.is_manual()).then_some(stamp)
+                });
+                let failed = slot.failed.take().is_some_and(|source| Some(source) == key);
+                (stamp, failed)
             }
         }
 
-        async fn read(stream: &mut UnixStream) -> Option<(u32, Value)> {
+        async fn read(stream: &mut (impl AsyncRead + Unpin)) -> Option<(u32, Value)> {
             let mut header = [0u8; 14];
             stream.read_exact(&mut header).await.ok()?;
             if &header[..6] != b"i3-ipc" { return None; }
@@ -5380,7 +5444,7 @@ mod recording_keys {
             Some((kind, serde_json::from_slice(&data).ok()?))
         }
 
-        async fn rpc(stream: &mut UnixStream, kind: u32, body: &str) -> Option<Value> {
+        async fn rpc(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: u32, body: &str) -> Option<Value> {
             let mut out = b"i3-ipc".to_vec();
             out.extend_from_slice(&(body.len() as u32).to_ne_bytes());
             out.extend_from_slice(&kind.to_ne_bytes());
@@ -5396,81 +5460,313 @@ mod recording_keys {
             Some(stream)
         }
 
-        async fn command(stream: &mut UnixStream, key: Key, enable: bool) -> Option<()> {
+        async fn command(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), key: Key, enable: bool) -> Option<bool> {
             let reply = rpc(stream, 0, &key.command(enable)?).await?;
             let [one] = reply.as_array()?.as_slice() else { return None };
-            (one["success"] == true).then_some(())
+            one["success"].as_bool()
         }
 
-        async fn drive(mut rx: watch::Receiver<Option<Key>>, pending: Pending, wake: LinuxWake,
-            path: String, pid: u32) {
-            let deadline = Duration::from_millis(900);
+        fn current(rx: &watch::Receiver<Option<Key>>, key: Key) -> bool {
+            let requested = *rx.borrow();
+            live_publication(key, requested, !matches!(rx.has_changed(), Ok(false)))
+        }
+
+        async fn release_once<S, F>(connect: &mut impl FnMut() -> F, key: Key,
+            lease: &BindingLease, deadline: Duration) -> Release
+        where
+            S: AsyncRead + AsyncWrite + Unpin,
+            F: Future<Output = Option<S>>,
+        {
+            let preflight = async {
+                let mut stream = connect().await?;
+                let config = rpc(&mut stream, 9, "").await?;
+                lease.can_release(config["config"].as_str()?).then_some(stream)
+            };
+            let Ok(Some(mut stream)) = timeout(deadline, preflight).await else {
+                return Release::NotSent;
+            };
+            if matches!(timeout(deadline, command(&mut stream, key, false)).await, Ok(Some(true))) {
+                Release::Acknowledged
+            } else {
+                Release::Unknown
+            }
+        }
+
+        async fn drive<S, F>(mut rx: watch::Receiver<Option<Key>>, pending: Pending,
+            mut connect: impl FnMut() -> F, wake: impl Fn(), deadline: Duration, backoff: Duration)
+        where
+            S: AsyncRead + AsyncWrite + Unpin,
+            F: Future<Output = Option<S>>,
+        {
+            // Unknown unbinds are not an ownership grant. Do not overwrite
+            // that chord again in this pinned compositor session.
+            let mut unknown = std::collections::HashSet::new();
             while rx.changed().await.is_ok() {
                 let Some(key) = *rx.borrow_and_update() else { continue };
-                // The subscription belongs to this one publication. Dropping
-                // its socket also discards buffered events from the old game.
-                let mut installed = false;
-                let setup = async {
-                    let mut stream = connect(&path, pid).await?;
-                    let config = rpc(&mut stream, 9, "").await?;
-                    if !super::managed_layout(config["config"].as_str()?) || rx.has_changed().ok()? {
-                        return None;
-                    }
-                    command(&mut stream, key, true).await?;
-                    installed = true;
-                    if rpc(&mut stream, 2, r#"["binding"]"#).await?["success"] != true {
-                        return None;
-                    }
-                    Some(stream)
-                };
-                let session = timeout(deadline, setup).await;
-                if let Ok(Some(mut stream)) = session {
-                    loop {
-                        tokio::select! {
-                            biased;
-                            changed = rx.changed() => {
-                                // Re-arm changed() for the outer loop after unbinding.
-                                if changed.is_ok() { rx.mark_changed(); }
-                                break;
+                let mut lease = BindingLease::default();
+                if !unknown.contains(&key.symbol) {
+                    'attempts: for attempt in 0..BIND_ATTEMPTS {
+                        if !current(&rx, key) {
+                            break;
+                        }
+                        // Each socket belongs to one attempt/publication.
+                        // A stale ACK cannot make the next publication live.
+                        let setup = async {
+                            let mut stream = connect().await?;
+                            let config = rpc(&mut stream, 9, "").await?;
+                            key.command(true)?;
+                            let already_attempted = lease.config.is_some();
+                            if !lease.begin_install(config["config"].as_str()?,
+                                current(&rx, key)) {
+                                return None;
                             }
-                            event = read(&mut stream) => {
-                                let Some((kind, event)) = event else { break };
-                                if !key.accepts(kind, &event) { continue; }
-                                let Some(stamp) = capture_registered_recording_key(key.publication, key.manual)
-                                    else { continue };
-                                if let Ok(mut slot) = pending.lock() {
-                                    if slot.is_none() {
-                                        *slot = Some((key, stamp));
-                                        drop(slot);
-                                        wake.request();
+                            // Preserve the same token if an install ACK was
+                            // lost; retry only in the same verified layout.
+                            if !command(&mut stream, key, true).await? {
+                                // An explicit rejection of the first write
+                                // is not permission to alter this chord.
+                                if !already_attempted {
+                                    lease.config = None;
+                                }
+                                return None;
+                            }
+                            if !current(&rx, key)
+                                || rpc(&mut stream, 2, r#"["binding"]"#).await?["success"] != true {
+                                return None;
+                            }
+                            Some(stream)
+                        };
+                        if let Ok(Some(mut stream)) = timeout(deadline, setup).await {
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    changed = rx.changed() => {
+                                        if changed.is_ok() { rx.mark_changed(); }
+                                        break 'attempts;
+                                    }
+                                    event = read(&mut stream) => {
+                                        let Some((kind, event)) = event else { break };
+                                        if !key.accepts(kind, &event)
+                                            || !current(&rx, key) {
+                                            continue;
+                                        }
+                                        let Some(stamp) = capture_registered_recording_key(key.publication, key.manual)
+                                            else { continue };
+                                        if let Ok(mut slot) = pending.lock() {
+                                            if slot.stamp.is_none() && current(&rx, key) {
+                                                slot.stamp = Some((key, stamp));
+                                                drop(slot);
+                                                wake();
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                        if let Ok(mut slot) = pending.lock() { slot.stamp = None; }
+                        if attempt + 1 < BIND_ATTEMPTS {
+                            tokio::select! {
+                                biased;
+                                changed = rx.changed() => {
+                                    if changed.is_ok() { rx.mark_changed(); }
+                                    break;
+                                }
+                                _ = tokio::time::sleep(backoff) => {}
+                            }
+                        }
                     }
                 }
-                if let Ok(mut slot) = pending.lock() { slot.take(); }
-                if installed {
-                    let release = async {
-                        let mut stream = connect(&path, pid).await?;
-                        command(&mut stream, key, false).await
+                if let Ok(mut slot) = pending.lock() { slot.stamp = None; }
+                if lease.config.is_some() {
+                    let mut result = Release::NotSent;
+                    for attempt in 0..BIND_ATTEMPTS {
+                        result = release_once(&mut connect, key, &lease, deadline).await;
+                        if !result.can_retry() || attempt + 1 == BIND_ATTEMPTS {
+                            break;
+                        }
+                        tokio::time::sleep(backoff).await;
+                    }
+                    if result != Release::Acknowledged {
+                        unknown.insert(key.symbol);
+                        tracing::warn!(publication = key.publication,
+                            "Managed recording shortcut cleanup is unconfirmed");
+                    }
+                }
+                if let Ok(mut slot) = pending.lock() {
+                    if current(&rx, key) {
+                        slot.failed = Some(key);
+                        drop(slot);
+                        wake();
+                    }
+                }
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use tokio::io::{DuplexStream, duplex};
+
+            const CONFIG: &str = "bindsym --no-repeat Mod4+1 nop aurora-guide\nbindsym --no-repeat Mod4+2 nop aurora-qam";
+
+            async fn expect_request(io: &mut DuplexStream, kind: u32, body: &str) {
+                let mut header = [0; 14];
+                io.read_exact(&mut header).await.unwrap();
+                assert_eq!(&header[..6], b"i3-ipc");
+                assert_eq!(u32::from_ne_bytes(header[10..14].try_into().unwrap()), kind);
+                assert_eq!(u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize, body.len());
+                let mut bytes = vec![0; body.len()];
+                io.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(bytes.as_slice(), body.as_bytes());
+            }
+
+            async fn reply(io: &mut DuplexStream, kind: u32, body: &Value) {
+                let body = body.to_string();
+                let mut frame = b"i3-ipc".to_vec();
+                frame.extend_from_slice(&(body.len() as u32).to_ne_bytes());
+                frame.extend_from_slice(&kind.to_ne_bytes());
+                frame.extend_from_slice(body.as_bytes());
+                io.write_all(&frame).await.unwrap();
+            }
+
+            async fn provide_config(io: &mut DuplexStream) {
+                expect_request(io, 9, "").await;
+                reply(io, 9, &serde_json::json!({ "config": CONFIG })).await;
+            }
+
+            #[test]
+            fn m29j_fake_rpc_recovers_lost_install_ack_in_the_same_publication() {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                rt.block_on(async {
+                    let (sender, receiver) = watch::channel(None);
+                    let (first, mut first_server) = duplex(1024);
+                    let (retry, mut retry_server) = duplex(1024);
+                    let (cleanup, mut cleanup_server) = duplex(1024);
+                    let mut streams = [first, retry, cleanup].into_iter();
+                    let pending = Pending::default();
+                    let key = Key { symbol: 'r', manual: true, publication: 37 };
+                    let script = async {
+                        sender.send_replace(Some(key));
+                        provide_config(&mut first_server).await;
+                        let bind = key.command(true).unwrap();
+                        expect_request(&mut first_server, 0, &bind).await;
+                        // First command could have executed; its ACK is lost.
+                        provide_config(&mut retry_server).await;
+                        expect_request(&mut retry_server, 0, &bind).await;
+                        reply(&mut retry_server, 0, &serde_json::json!([{ "success": true }])).await;
+                        expect_request(&mut retry_server, 2, r#"["binding"]"#).await;
+                        reply(&mut retry_server, 2, &serde_json::json!({ "success": true })).await;
+                        assert!(pending.lock().unwrap().failed.is_none());
+                        sender.send_replace(None);
+                        provide_config(&mut cleanup_server).await;
+                        expect_request(&mut cleanup_server, 0, &key.command(false).unwrap()).await;
+                        reply(&mut cleanup_server, 0, &serde_json::json!([{ "success": true }])).await;
+                        let mut byte = [0];
+                        assert_eq!(cleanup_server.read(&mut byte).await.unwrap(), 0);
                     };
-                    if !matches!(timeout(deadline, release).await, Ok(Some(()))) {
-                        tracing::warn!("Could not release managed recording shortcut");
-                    }
-                }
-                if rx.has_changed().is_err() { break; }
-                // A transient disconnect must not permanently lose a
-                // previously installed chord for the current game.
-                if installed && matches!(rx.has_changed(), Ok(false)) {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if rx.has_changed().is_ok() { rx.mark_changed(); }
-                }
+                    timeout(Duration::from_secs(5), async {
+                        tokio::select! {
+                            _ = drive(receiver, pending.clone(), || std::future::ready(streams.next()),
+                                || {}, Duration::from_millis(200), Duration::ZERO) => {
+                                panic!("worker stopped before the script completed")
+                            }
+                            _ = script => {}
+                        }
+                    }).await.unwrap();
+                });
+            }
+
+            #[test]
+            fn m29j_fake_rpc_retries_then_retires_a_delayed_install_ack() {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                rt.block_on(async {
+                    let (sender, receiver) = watch::channel(None);
+                    let (first, mut first_server) = duplex(1024);
+                    let (retry, mut retry_server) = duplex(1024);
+                    let (cleanup, mut cleanup_server) = duplex(1024);
+                    let mut streams = [first, retry, cleanup].into_iter();
+                    let pending = Pending::default();
+                    let finished = tokio::sync::Notify::new();
+                    let old = Key { symbol: 'r', manual: true, publication: 37 };
+                    let new = Key { publication: 38, ..old };
+                    let script = async {
+                        sender.send_replace(Some(old));
+                        provide_config(&mut first_server).await;
+                        let bind = old.command(true).unwrap();
+                        expect_request(&mut first_server, 0, &bind).await;
+                        // Leave the first connection open but drop its ACK.
+                        provide_config(&mut retry_server).await;
+                        expect_request(&mut retry_server, 0, &bind).await;
+                        sender.send_replace(Some(new));
+                        reply(&mut retry_server, 0, &serde_json::json!([{ "success": true }])).await;
+                        let mut byte = [0];
+                        assert_eq!(retry_server.read(&mut byte).await.unwrap(), 0); // no subscription
+                        provide_config(&mut cleanup_server).await;
+                        expect_request(&mut cleanup_server, 0, &old.command(false).unwrap()).await;
+                        // Swallow the unbind ACK: no additional connection is granted.
+                        finished.notified().await;
+                        let slot = pending.lock().unwrap();
+                        assert!(slot.stamp.is_none());
+                        assert_eq!(slot.failed, Some(new));
+                    };
+                    let mut connections = 0;
+                    timeout(Duration::from_secs(5), async {
+                        tokio::select! {
+                            _ = drive(receiver, pending.clone(), || {
+                                connections += 1;
+                                std::future::ready(streams.next())
+                            }, || finished.notify_one(), Duration::from_millis(200), Duration::ZERO) => {
+                                panic!("worker stopped before the script completed")
+                            }
+                            _ = script => {}
+                        }
+                    }).await.unwrap();
+                    assert_eq!(connections, 3);
+                });
             }
         }
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) use native::Channel;
+
+    #[test]
+    fn m29j_recording_initial_timeout_retries_same_publication_only() {
+        let config = "bindsym --no-repeat Mod4+1 nop aurora-guide\nbindsym --no-repeat Mod4+2 nop aurora-qam";
+        let key = Key { symbol: 'r', manual: true, publication: 37 };
+        let new = Key { publication: 38, ..key };
+        let mut calls = Vec::new();
+        let mut lease = BindingLease::default();
+        for outcome in [None, Some(true)].into_iter().take(BIND_ATTEMPTS) {
+            assert!(lease.begin_install(config, live_publication(key, Some(key), false)));
+            calls.push(key.command(true).unwrap());
+            // Simulated first install ACK loss, then a reply for the same token.
+            if outcome == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], calls[1]);
+        assert!(!lease.begin_install(config, live_publication(key, Some(new), true)));
+        assert!(!live_publication(key, Some(key), true)); // A -> B -> A
+        assert!(lease.can_release(config));
+    }
+
+    #[test]
+    fn m29j_recording_unconfirmed_cleanup_is_not_a_new_binding_grant() {
+        let config = "bindsym --no-repeat Mod4+1 nop aurora-guide\nbindsym --no-repeat Mod4+2 nop aurora-qam";
+        let mut lease = BindingLease::default();
+        assert!(lease.begin_install(config, true));
+        let changed = format!("{config}\nbindsym --no-repeat Control+Shift+r nop user-chord");
+        assert!(!lease.begin_install(&changed, true));
+        assert!(!lease.can_release(&changed));
+        assert!(lease.can_release(config));
+        // Retry an unavailable transport before sending, but never duplicate
+        // the unbind after the response may have been lost.
+        let mut replies = [Release::NotSent, Release::Unknown, Release::Acknowledged].into_iter();
+        let result = replies.by_ref().take(BIND_ATTEMPTS).find(|step| !step.can_retry());
+        assert!(result == Some(Release::Unknown));
+        assert!(replies.next() == Some(Release::Acknowledged));
+    }
 
     #[test]
     fn w52_recording_key_requires_exact_binding_mode_and_live_publication() {
