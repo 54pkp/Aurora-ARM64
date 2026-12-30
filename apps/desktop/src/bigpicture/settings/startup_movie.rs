@@ -541,6 +541,8 @@ fn saver_note(status: crate::bigpicture::screen_saver::PreviewStatus) -> &'stati
         Started => t!("Preview started"),
         NoArt => t!("No cached game artwork is available."),
         SourceUnavailable => t!("Game artwork is currently unavailable."),
+        NoShots => t!("No eligible screenshots are available."),
+        ShotsUnavailable => t!("Screenshots are currently unavailable."),
         NotAllowed => t!("Screensaver preview is unavailable in this session."),
         Revoked => t!("Screensaver preview is no longer available."),
         Finished => t!("Preview finished"),
@@ -548,9 +550,20 @@ fn saver_note(status: crate::bigpicture::screen_saver::PreviewStatus) -> &'stati
     }
 }
 
+fn shot_mode_label(mode:crate::bigpicture::screen_saver::ShotMode)->String{
+    use crate::bigpicture::screen_saver::ShotMode::*;
+    match mode{
+        All=>loc("#Settings_Customization_Screensaver_Screenshots_All","All"),
+        General=>loc("#Settings_Customization_Screensaver_Screenshots_General","General"),
+        None=>loc("#Settings_Customization_Screensaver_Screenshots_None","None"),
+    }
+}
+
 fn append_saver_rows(out: &mut Vec<Row>, scope: Option<Scope>, native: bool,
     recent_owner: Option<crate::bigpicture::screen_saver::RecentArtOwner>,
-    recent: crate::bigpicture::screen_saver::RecentArtView) {
+    recent: crate::bigpicture::screen_saver::RecentArtView,
+    shot_owner:Option<crate::bigpicture::screen_saver::ShotOwner>,
+    shots:crate::bigpicture::screen_saver::ShotView) {
     use crate::bigpicture::screen_saver as saver;
     out.push(info(loc("#Settings_Customization_Screensaver", "Screensaver"), ""));
     // A read-only projection of the real native source policy, not a
@@ -580,8 +593,39 @@ fn append_saver_rows(out: &mut Vec<Row>, scope: Option<Scope>, native: bool,
             else {t!("Loading…")};
         out.push(info(recent_title,reason));
     }
-    out.push(info(loc("#Settings_Customization_Screensaver_Screenshots", "Include my recent screenshots"),
-        loc("#Settings_Customization_Screensaver_Screenshots_None", "None")));
+    let title=loc("#Settings_Customization_Screensaver_Screenshots","Include my recent screenshots");
+    if let (true,Some(scope),Some(owner),Some(mode))=(native,scope,shot_owner,shots.mode){
+        let selected=saver::ShotMode::ALL.iter().position(|value|*value==mode);
+        let note=if shots.saving{t!("Saving…")}else if shots.failed{t!("Could not save settings.")}
+            else if shots.busy{t!("Loading…")}else{""};
+        if !shots.busy{
+            let step=menu_step(saver::ShotMode::ALL.map(shot_mode_label),selected,
+                move|bp,f,ctx,change|{
+                    // Native listed menus route Pick only on an explicit
+                    // presented choice. Left/right is not an opt-in.
+                    let ChoiceChange::Pick(index)=change else{return;};
+                    let Some(wanted)=saver::ShotMode::ALL.get(index).copied()else{return;};
+                    if wanted==mode{return;}
+                    if !scope.current(bp,f,ctx)||!saver_customization_root(bp)
+                        ||bp.is_lock_screen_active()||bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+                        ||saver::ShotOwner::current(&f.app.state)!=Some(owner)
+                        ||!saver::request_shot_mode(ctx,owner,shots,wanted){
+                        if !ctx.will_discard(){f.actions.push(Action::Toast(t!("Could not save settings.").into()));}
+                    }
+                });
+            out.push(choice(scope.key(Id::new("screen-saver"),"saver-shots"),&title,note,
+                shot_mode_label(mode),false,false,step));
+        }else{
+            // Same exact dropdown and focus ID, but the existing read-only
+            // listed selector retires any old popup while a write is pending.
+            out.push(choice(scope.key(Id::new("screen-saver"),"saver-shots"),&title,note,
+                shot_mode_label(mode),true,true,step_act(|_,_,_,_|{})));
+        }
+    }else{
+        let reason=if !native||scope.is_none()||shot_owner.is_none(){t!("Unavailable")}
+            else if shots.failed{t!("Readback unavailable")}else{t!("Loading…")};
+        out.push(info(title,reason));
+    }
     let origin = scope.map(|s| saver::PreviewVisit::new(s.owner, s.epoch, s.visit, s.since));
     let key = scope.map_or_else(|| "screensaver-preview-unavailable".to_owned(),
         |s| s.key(Id::new("screen-saver"), "saver-preview"));
@@ -634,7 +678,8 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
             append_theme_points_rows(&mut out, ThemePointsKind::StartupMovie, bp, f, ctx);
         }
         append_saver_rows(&mut out, None, crate::bigpicture::screen_saver::native_source_available(),
-            None, crate::bigpicture::screen_saver::RecentArtView::default());
+            None, crate::bigpicture::screen_saver::RecentArtView::default(),
+            None,crate::bigpicture::screen_saver::ShotView::default());
         return out;
     };
     let catalog = Catalog::current(&f.app.state);
@@ -745,8 +790,10 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
     append_theme_points_rows(&mut out, ThemePointsKind::StartupMovie, bp, f, ctx);
 
     let recent_owner=crate::bigpicture::screen_saver::RecentArtOwner::current(&f.app.state);
+    let shot_owner=crate::bigpicture::screen_saver::ShotOwner::current(&f.app.state);
     append_saver_rows(&mut out, Some(scope), crate::bigpicture::screen_saver::native_source_available(),
-        recent_owner, crate::bigpicture::screen_saver::recent_art_view(recent_owner));
+        recent_owner, crate::bigpicture::screen_saver::recent_art_view(recent_owner),
+        shot_owner,crate::bigpicture::screen_saver::shot_view(shot_owner));
     out
 }
 
@@ -761,8 +808,8 @@ mod tests {
         use crate::bigpicture::screen_saver::{RecentArtOwner,RecentArtView};
         let owner=RecentArtOwner::synthetic(scope.owner,scope.epoch);
         let recent_key=scope.key(Id::new("screen-saver"),"saver-recent-art");
-        append_saver_rows(&mut rows, Some(scope), true, Some(owner), RecentArtView::synthetic(true));
-        // The only newly admitted writer is the real recent artwork checkbox.
+        append_saver_rows(&mut rows, Some(scope), true, Some(owner), RecentArtView::synthetic(true),None,crate::bigpicture::screen_saver::ShotView::default());
+        // Unknown screenshot preference grants no writer or implied None.
         assert_eq!(rows.iter().filter(|r|matches!(r,Row::Toggle{..})).count(),1);
         assert!(!rows.iter().any(|r|matches!(r,Row::Choice{..})));
         assert!(rows.iter().any(|r|matches!(r,Row::Toggle{key,on:true,enabled:true,..} if key==&recent_key)));
@@ -771,23 +818,49 @@ mod tests {
             value == &loc("#Settings_Customization_ScreensaverGameSlideshow", "Game Slideshow"))));
         assert!(rows.iter().any(|r| matches!(r, Row::Info { label, value } if
             label == &loc("#Settings_Customization_Screensaver_Screenshots", "Include my recent screenshots") &&
-            value == &loc("#Settings_Customization_Screensaver_Screenshots_None", "None"))));
+            value == t!("Unavailable"))));
         let keys = rows.iter().filter_map(|r| match r { Row::Button { key, .. } => Some(key.clone()), _ => None }).collect::<Vec<_>>();
         assert_eq!(keys, vec![scope.key(Id::new("screen-saver"), "saver-preview"), scope.key(Id::new("screen-saver"), "power")]);
         rows.clear();
-        append_saver_rows(&mut rows, None, false, None, RecentArtView::default());
+        append_saver_rows(&mut rows, None, false, None, RecentArtView::default(),None,crate::bigpicture::screen_saver::ShotView::default());
         assert!(!rows.iter().any(|r|matches!(r,Row::Toggle{..})));
         assert!(rows.iter().any(|r| matches!(r, Row::Info { value, .. } if value == saver_note(crate::bigpicture::screen_saver::PreviewStatus::NotAllowed))));
         assert_eq!(rows.iter().filter(|r| matches!(r, Row::Button { .. })).count(), 1);
         rows.clear();
         let mut pending=RecentArtView::synthetic(true);pending.busy=true;pending.saving=true;
-        append_saver_rows(&mut rows,Some(scope),true,Some(owner),pending);
+        append_saver_rows(&mut rows,Some(scope),true,Some(owner),pending,None,crate::bigpicture::screen_saver::ShotView::default());
         assert!(rows.iter().any(|r|matches!(r,Row::Toggle{key,on:true,enabled:false,..} if key==&recent_key)));
         rows.clear();
         let mut failed=RecentArtView::synthetic(false);failed.failed=true;
-        append_saver_rows(&mut rows,Some(scope),true,Some(owner),failed);
+        append_saver_rows(&mut rows,Some(scope),true,Some(owner),failed,None,crate::bigpicture::screen_saver::ShotView::default());
         assert!(rows.iter().any(|r|matches!(r,Row::Toggle{key,on:false,enabled:true,note,..}
             if key==&recent_key && note==t!("Could not save settings."))));
+    }
+
+    #[test]
+    fn w52_saver_shots_listed_three_modes_and_readback_only(){
+        use crate::bigpicture::screen_saver::{ShotOwner,ShotView,ShotMode,RecentArtView};
+        let scope=Scope{owner:11,epoch:2,visit:3,since:4};
+        let owner=ShotOwner::synthetic(scope.owner,scope.epoch);
+        let mut rows=Vec::new();
+        for mode in ShotMode::ALL{
+            rows.clear();
+            append_saver_rows(&mut rows,Some(scope),true,None,RecentArtView::default(),Some(owner),ShotView::synthetic(mode));
+            let (key,value,step)=rows.iter().find_map(|r|match r{
+                Row::Choice{key,value,step,..}=>Some((key,value,step)),_=>None,
+            }).unwrap();
+            assert_eq!(*value,shot_mode_label(mode));
+            assert_eq!(step.menu.as_ref().unwrap().entries.len(),3);
+            assert_eq!(step.menu.as_ref().unwrap().selected,ShotMode::ALL.iter().position(|m|*m==mode));
+            let id=Id::unique(("bp-set-row",APPEARANCE,key.as_str()));
+            assert_eq!(super::super::resolve_row_focus(Some(id),&[id],Some(0)),Some(id));
+        }
+        rows.clear();
+        let mut view=ShotView::synthetic(ShotMode::All);
+        view.busy=true;view.saving=true;
+        append_saver_rows(&mut rows,Some(scope),true,None,RecentArtView::default(),Some(owner),view);
+        assert!(rows.iter().any(|r|matches!(r,Row::Choice{key,at_start:true,at_end:true,step,..}
+            if key==&scope.key(Id::new("screen-saver"),"saver-shots") && step.menu.is_none())));
     }
 
     #[test]
@@ -797,7 +870,7 @@ mod tests {
         let scope=Scope{owner:11,epoch:2,visit:3,since:4};
         let owner=RecentArtOwner::synthetic(scope.owner,scope.epoch);
         let mut rows=Vec::new();
-        append_saver_rows(&mut rows,Some(scope),true,Some(owner),RecentArtView::synthetic(true));
+        append_saver_rows(&mut rows,Some(scope),true,Some(owner),RecentArtView::synthetic(true),None,crate::bigpicture::screen_saver::ShotView::default());
         let (key,label,note)=rows.iter().find_map(|r|match r{
             Row::Toggle{key,label,note,enabled:true,..}=>Some((key.clone(),label.clone(),note.clone())),
             _=>None,

@@ -191,6 +191,111 @@ impl Slideshow {
     }
 }
 
+// Pure cursor is keyed by the opaque screenshot identity, not AppID.
+// A same-app pair therefore really rotates. While source is being
+// revalidated the cursor may survive, but no texture/pixels may survive.
+struct ShotCursor<I> {
+    selected:Option<I>, due:Option<Instant>,
+}
+impl<I:Copy+Eq> Default for ShotCursor<I>{
+    fn default()->Self{Self{selected:None,due:None}}
+}
+impl<I:Copy+Eq> ShotCursor<I>{
+    fn select(&mut self,ids:&[I],now:Instant)->Option<I>{
+        if ids.is_empty(){self.selected=None;self.due=None;return None;}
+        let old=self.selected.and_then(|id|ids.iter().position(|i|*i==id));
+        let index=match old{
+            Some(index) if self.due.is_some_and(|at|now>=at)=>(index+1)%ids.len(),
+            Some(index)=>index,
+            None=>0,
+        };
+        let next=ids[index];
+        if self.selected!=Some(next)||self.due.is_none_or(|at|now>=at){
+            self.due=Some(now+HOLD);
+        }
+        self.selected=Some(next);Some(next)
+    }
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[derive(Default)]
+pub(super) struct ShotSlides {
+    cursor:ShotCursor<super::super::screens::media::saver_shots::ShotId>,
+    // Native visit-owned texture only; no global URI/thumbnail cache.
+    current:Option<(super::super::screens::media::saver_shots::ShotId,egui::TextureHandle)>,
+}
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+impl ShotSlides {
+    pub(super) fn clear_pixels(&mut self){self.current=None;}
+    pub(super) fn update_and_paint(&mut self,ui:&egui::Ui,rect:Rect,now:Instant,
+        images:&[super::super::screens::media::saver_shots::SaverShot],paint:bool)->bool{
+        // Source already caps to 20; never accept an over-cap or ambiguous list.
+        if images.len()>20 {self.clear_pixels();return false;}
+        if !paint{self.clear_pixels();return false;}
+        let ids:Vec<_>=images.iter().map(|image|image.id).collect();
+        if ids.iter().enumerate().any(|(n,id)|ids[..n].contains(id)){
+            self.clear_pixels();return false;
+        }
+        let Some(id)=self.cursor.select(&ids,now)else{self.clear_pixels();return false;};
+        let Some(image)=images.iter().find(|item|item.id==id)else{self.clear_pixels();return false;};
+        let Some(visible)=paint_clip(rect,ui.clip_rect())else{self.clear_pixels();return false;};
+        let [w,h]=image.pixels.size;
+        if w==0||h==0||w>960||h>540||w.checked_mul(h)!=Some(image.pixels.pixels.len()){
+            self.clear_pixels();return false;
+        }
+        if self.current.as_ref().is_none_or(|(key,_)|*key!=id){
+            self.current=None;
+            let texture=ui.ctx().load_texture("saver-owned-shot-visit",image.pixels.clone(),TextureOptions::LINEAR);
+            self.current=Some((id,texture));
+        }
+        let Some((_,texture))=&self.current else{return false;};
+        let Some(uv)=cover_uv(rect.size(),egui::vec2(w as f32,h as f32))else{self.clear_pixels();return false;};
+        ui.painter().with_clip_rect(visible).image(texture.id(),rect,uv,Color32::WHITE);
+        if let Some(due)=self.cursor.due{ui.ctx().request_repaint_after(due.saturating_duration_since(now));}
+        true
+    }
+}
+
+#[cfg(all(test,target_os="linux",target_arch="aarch64"))]
+#[test]
+fn w52_saver_owned_same_app_frames_use_visit_textures_only_until_revoked(){
+    use super::super::screens::media::saver_shots::{SaverShot,ShotId};
+    let ctx=Context::default();
+    let rect=Rect::from_min_size(pos2(0.0,0.0),egui::vec2(200.0,100.0));
+    let images=[SaverShot{id:ShotId::synthetic(1),app:42,
+        pixels:egui::ColorImage::filled([2,2],Color32::RED)},
+        SaverShot{id:ShotId::synthetic(2),app:42,
+        pixels:egui::ColorImage::filled([2,2],Color32::BLUE)}];
+    let now=Instant::now();let mut slides=ShotSlides::default();
+    let mut first=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
+        assert!(slides.update_and_paint(ui,rect,now,&images,true));
+    });
+    first.textures_delta.clear();
+    assert!(slides.current.as_ref().is_some_and(|(id,_)|*id==images[0].id));
+    let mut next=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
+        assert!(slides.update_and_paint(ui,rect,now+HOLD,&images,true));
+    });
+    next.textures_delta.clear();
+    assert!(slides.current.as_ref().is_some_and(|(id,_)|*id==images[1].id));
+    slides.clear_pixels();assert!(slides.current.is_none());
+    let mut pending=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
+        assert!(!slides.update_and_paint(ui,rect,now+HOLD,&images,false));
+    });
+    pending.textures_delta.clear();
+    assert!(slides.current.is_none());
+}
+
+#[test]
+fn w52_saver_shot_cursor_rotates_distinct_same_app_identities_and_preserves_deadline(){
+    let now=Instant::now();
+    let mut cursor=ShotCursor::<u64>::default();
+    assert_eq!(cursor.select(&[11,12],now),Some(11));
+    assert_eq!(cursor.select(&[11,12],now+Duration::from_secs(15)),Some(11));
+    assert_eq!(cursor.select(&[11,12],now+HOLD),Some(12));
+    assert_eq!(cursor.select(&[11,12],now+HOLD+HOLD),Some(11));
+    assert_eq!(cursor.select(&[12],now+HOLD+HOLD),Some(12));
+}
+
 pub(super) fn paint_clip(rect: Rect, clip: Rect) -> Option<Rect> {
     let visible = rect.intersect(clip);
     (visible.is_positive() && visible.is_finite()).then_some(visible)

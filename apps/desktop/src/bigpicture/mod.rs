@@ -9365,6 +9365,9 @@ impl BigPicture {
     }
 }
 
+/// ROOT lifecycle retirement of only this saver-owned private source.
+pub(crate) fn retire_saver_shots(ctx:&egui::Context){screen_saver::retire_shots(ctx);}
+
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     install_accessibility_reader_retained_pass(ui.ctx());
@@ -9383,6 +9386,9 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     // reconciliation path below before a saver may own the frame.
     let saver_pin_scope=system::family_pin::PinSessionScope::new(
         crate::offline_ui::session_owner(&app.state),app.state.launch_epoch);
+    if app.bigpicture.pin_session_scope!=saver_pin_scope{
+        retire_saver_shots(ui.ctx());
+    }
     if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         app.bigpicture.system.retire_ambient_session();

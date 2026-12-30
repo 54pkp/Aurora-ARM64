@@ -4702,7 +4702,8 @@ pub(super) fn draw_choice(
     let audio_full = (audio_route && note.is_empty()).then(||
         step.menu.as_ref().and_then(|menu| menu.selected
             .and_then(|index|menu.entries.get(index))).map(|(_,label)|label.clone())).flatten();
-    let unavailable_appearance_filter = section == ACCESSIBILITY && key == "disp-acc-colorblind"
+    let unavailable_appearance_filter = ((section == ACCESSIBILITY && key == "disp-acc-colorblind")
+        || (section==APPEARANCE&&key.ends_with("-saver-shots")))
         && at_start && at_end && step.menu.is_none();
     let dropdown = position_row || theme_row || listed_row || unavailable_mode || unavailable_appearance_filter || blocked_download_region;
     let launcher_theme_row = theme_row && steam_launcher;
