@@ -483,7 +483,7 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
     ui.add(egui::Label::new(w::text_bold(&data.title, if io.overlay { 19.0 } else { 24.0 }, t.text)).wrap());
     ui.add_space(10.0);
     if page == 1 {
-        post(hv, ui, t, io, &data.op, None, true);
+        post(hv, ui, t, io, &data.op, None, true, None);
         ui.add_space(14.0);
     }
     let pages = page_count(u64::from(data.total), data.page_size);
@@ -504,20 +504,27 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
         });
     });
     ui.add_space(6.0);
-    let first = u64::from(page - 1) * u64::from(data.page_size.max(1));
-    if data.posts.is_empty() && data.total > 0 && page <= pages {
-        ui.label(w::text(i18n::tr_dyn("No comments are visible on this page."), 13.0, t.text_dim));
-        if super::reader_button(io, ui, t, Some(icons::REFRESH), &t!("Try again")) {
-            hv.reader_page(io, app, target, true);
-        }
-    }
-    for (i, p) in data.posts.iter().enumerate() {
-        post(hv, ui, t, io, p, Some(first + i as u64 + 1), false);
-        ui.add_space(8.0);
+    if thread_replies(hv, ui, t, io, &data, page, i18n::tr(REPLY_WITHOUT_BODY)) {
+        hv.reader_page(io, app, target, true);
     }
     if page <= pages && let Some(p) = reader_pager(io, ui, t, page, pages) {
         hv.pages.insert(url.to_string(), p);
     }
+}
+
+/// Paint the replies of a loaded page. Only the existing whole-page state can
+/// offer a retry; an individual unreadable body is passive.
+fn thread_replies(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, data: &hub::Thread, page: u32, empty_reply_label: &str) -> bool {
+    if data.posts.is_empty() && data.total > 0 && page <= page_count(u64::from(data.total), data.page_size) {
+        ui.label(w::text(i18n::tr_dyn("No comments are visible on this page."), 13.0, t.text_dim));
+        return super::reader_button(io, ui, t, Some(icons::REFRESH), &t!("Try again"));
+    }
+    let first = u64::from(page - 1) * u64::from(data.page_size.max(1));
+    for (i, p) in data.posts.iter().enumerate() {
+        post(hv, ui, t, io, p, Some(first + i as u64 + 1), false, Some(empty_reply_label));
+        ui.add_space(8.0);
+    }
+    false
 }
 
 fn pager_compact(io: &mut Io, ui: &mut Ui, t: &Theme, page: u32, pages: u32) -> Option<u32> {
@@ -557,8 +564,19 @@ fn reading_segments(rect:egui::Rect,viewport:f32)->impl Iterator<Item=egui::Rect
     })
 }
 
+const REPLY_WITHOUT_BODY: &str = "Some community content is unavailable.";
+
+fn paint_native_post_body(ui: &mut Ui, t: &Theme, doc: &rich::Doc, empty_reply_label: Option<&str>) {
+    if let Some(label) = empty_reply_label.filter(|_| !rich::has_visible_body(doc)) {
+        ui.add(egui::Label::new(w::text(label, 13.0, t.text_dim)).wrap());
+    } else {
+        // The native reader has already stripped all links and filtered media.
+        let _ = rich::show(ui, t, doc, 14.0);
+    }
+}
+
 /// One post: author, time, number and the text.
-fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, number: Option<u64>, op: bool) {
+fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, number: Option<u64>, op: bool, empty_reply_label: Option<&str>) {
     let fill = if op { t.surface } else { t.surface.gamma_multiply(0.6) };
     egui::Frame::new().fill(fill).corner_radius(t.corner_small()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -582,7 +600,7 @@ fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, nu
         ui.add_space(6.0);
         let doc = super::reader_doc(io, &p.html);
         if io.native() {
-            let painted=ui.scope(|ui|rich::show(ui,t,&doc,14.0));
+            let painted = ui.scope(|ui| paint_native_post_body(ui, t, &doc, empty_reply_label));
             // Native links remain inert as before. Only actual measured text
             // layout supplies a passive reading stop, never a fake action.
             let rect=painted.response.rect;
@@ -603,6 +621,124 @@ mod tests {
     use super::*;
 
     const TOPIC: &str = "https://steamcommunity.com/app/42/discussions/0/123/";
+
+    #[test]
+    fn w53_forum_native_existing_reply_without_visible_body_is_honest() {
+        use super::super::{ReaderAdmission, ReaderVisit};
+
+        let posts = [
+            hub::Post { id: 1, name: "U1".into(), html: "[previewyoutube=Synthetic01;full][/previewyoutube]".into(), ..Default::default() },
+            hub::Post { id: 2, name: "U2".into(), html: "<p>&nbsp;</p><blockquote>  </blockquote>".into(), ..Default::default() },
+            hub::Post {
+                id: 3, name: "U3".into(),
+                html: format!("{}Deep reply{}Quote tail{}", "<blockquote>".repeat(7), "</blockquote>", "</blockquote>".repeat(6)),
+                ..Default::default()
+            },
+            hub::Post { id: 4, name: "U4".into(), html: "<p>Normal reply</p>".into(), ..Default::default() },
+        ];
+        // The input is truly media-only, not an already empty parsed document.
+        assert!(rich::has_visible_body(&rich::parse(&posts[0].html)));
+        let whole_page_hint = i18n::tr_dyn("No comments are visible on this page.");
+        for label in [
+            i18n::tr_for_language(i18n::Lang::SimplifiedChinese, REPLY_WITHOUT_BODY),
+            "Der Inhalt dieser Antwort kann in dieser Ansicht momentan nicht angezeigt werden.",
+        ] {
+            assert_ne!(label, REPLY_WITHOUT_BODY);
+            let thread = hub::Thread { posts: posts.to_vec(), total: posts.len() as u32, page_size: 15, locked: true, ..Default::default() };
+            let empty = hub::Thread { total: 3, page_size: 15, locked: true, ..Default::default() };
+            for zoom in [1.0, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.set_zoom_factor(zoom);
+                let state = client::State::default();
+                let t = Theme::default();
+                let mut hv = HubView::default();
+                let mut frame = |data: &hub::Thread, events| {
+                    let mut panel = egui::Rect::NOTHING;
+                    let mut stops = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 720.0))),
+                        events,
+                        ..Default::default()
+                    }, |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            ui.allocate_ui_with_layout(vec2(180.0, 0.0), Layout::top_down(Align::Min), |ui| {
+                                ui.set_width(180.0);
+                                panel = egui::Rect::from_min_size(ui.min_rect().min, vec2(180.0, 600.0));
+                                ui.set_clip_rect(ui.clip_rect().intersect(panel));
+                                let mut witness = |_: &Ui, response: &egui::Response| {
+                                    if !response.sense.senses_click() {
+                                        stops.push(response.rect);
+                                    }
+                                    ReaderAdmission::Pointer
+                                };
+                                let visit = ReaderVisit { app: 42, generation: 5, token: 7 };
+                                let mut io = Io::new_witnessed_reader(&state, visit, &mut witness, 0.0);
+                                assert!(!thread_replies(&mut hv, ui, &t, &mut io, data, 1, label));
+                                assert!(io.actions.is_empty() && io.open.is_empty());
+                                let (commands, choice) = io.finish_reader(visit);
+                                assert!(commands.is_empty() && choice.is_none());
+                            });
+                        });
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    (out, panel, stops)
+                };
+                let (out, panel, stops) = frame(&thread, Vec::new());
+                let locate = |needle: &str| out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == needle =>
+                        Some((text, shape.clip_rect)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                let hints = locate(label);
+                assert_eq!(hints.len(), 2);
+                let normal = locate("Normal reply");
+                assert_eq!(normal.len(), 1);
+                for (index, (text, clip)) in hints.iter().enumerate() {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(!text.galley.elided);
+                    if label.contains("Inhalt") {
+                        assert!(text.galley.rows.len() > 1);
+                    }
+                    assert!(clip.expand(1.0).contains_rect(rect) && panel.expand(1.0).contains_rect(rect));
+                    assert!(stops.iter().any(|stop| stop.expand(1.0).contains_rect(rect)));
+                    let author = locate(&format!("U{}", index + 1));
+                    let number = locate(&format!("#{}", index + 1));
+                    assert_eq!((author.len(), number.len()), (1, 1));
+                    assert!(number[0].0.pos.y < text.pos.y);
+                }
+                for number in ["U3", "#3", "U4", "#4"] {
+                    assert_eq!(locate(number).len(), 1);
+                }
+                let deep = locate("Deep reply");
+                let tail = locate("Quote tail");
+                assert_eq!((deep.len(), tail.len()), (1, 1));
+                assert!(hints[0].0.pos.y < hints[1].0.pos.y && hints[1].0.pos.y < deep[0].0.pos.y);
+                assert!(deep[0].0.pos.y < tail[0].0.pos.y && tail[0].0.pos.y < normal[0].0.pos.y);
+                assert!(locate(whole_page_hint).is_empty());
+                assert!(locate(i18n::tr("Try again")).is_empty());
+
+                let pos = hints[0].0.pos + vec2(6.0, 6.0);
+                for pressed in [true, false] {
+                    let _ = frame(&thread, vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos, button: egui::PointerButton::Primary, pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                }
+                let (out, _, stops) = frame(&empty, Vec::new());
+                let labels = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert!(labels.contains(&whole_page_hint));
+                assert!(!labels.contains(&label) && !labels.contains(&"#1") && !labels.contains(&"Normal reply"));
+                assert!(stops.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn w52_native_discussion_long_reply_read_stops_cover_actual_body_without_action() {
