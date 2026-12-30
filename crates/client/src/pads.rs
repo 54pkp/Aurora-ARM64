@@ -2774,17 +2774,55 @@ fn gyro_trigger(
     }, touch, activation_button_mask)
 }
 
-// SDL's button getter returns false even for an absent mapping. Positive
-// hold already fails closed there; reverse hold additionally needs the
-// actual same connected physical button capability. No other gate calls the
-// optional capability API or changes its existing behavior.
-fn retain_reverse_gyro_button_sample(trigger: &mut gyro::GyroTriggerState,
-    config: Option<gyro::GyroConfig>, supported: impl FnOnce(u16) -> bool)
-{
-    let Some(cfg) = config.filter(|cfg| cfg.activation == gyro::GyroActivation::ButtonNotHeld) else { return; };
-    let mask = trigger.observed_button_mask;
-    if mask == 0 || mask != cfg.activation_button_mask || !supported(mask) {
+// A false returned for an unmapped button is indistinguishable from an up
+// value. Never combine the bulk pad report with a later capability query.
+#[derive(Debug, PartialEq, Eq)]
+struct SdlButtonSource {
+    instance: u32,
+    mapping: String,
+}
+
+fn fenced_gyro_button_value(
+    expected: u32,
+    mut probe: impl FnMut() -> Option<SdlButtonSource>,
+    read: impl FnOnce() -> bool,
+) -> Option<(SdlButtonSource, bool)> {
+    if expected == 0 { return None; }
+    let before = probe().filter(|source| source.instance == expected)?;
+    let down = read();
+    (probe().as_ref() == Some(&before)).then_some((before, down))
+}
+
+// Per opened pad, not shared by instance ID or a saved profile. Changing
+// source between valid polls also has to retire a previously active hold.
+#[derive(Default)]
+struct ReverseGyroButton {
+    last: Option<(u16, SdlButtonSource)>,
+}
+
+impl ReverseGyroButton {
+    fn apply(&mut self, trigger: &mut gyro::GyroTriggerState,
+        config: Option<gyro::GyroConfig>, read: impl FnOnce(u16) -> Option<(SdlButtonSource, bool)>)
+    {
+        let Some(cfg) = config.filter(|c| c.activation == gyro::GyroActivation::ButtonNotHeld) else {
+            self.last = None;
+            return; // Other inputs keep their ordinary batch values.
+        };
+        let mask = trigger.observed_button_mask;
         trigger.observed_button_mask = 0;
+        trigger.button_hold = false;
+        let sample = (mask != 0 && mask == cfg.activation_button_mask).then(|| read(mask)).flatten();
+        let Some((source, down)) = sample else {
+            self.last = None;
+            return; // An unobserved gate makes AimStream retire its old motion.
+        };
+        let next = (mask, source);
+        let changed = self.last.as_ref().is_some_and(|last| last != &next);
+        self.last = Some(next);
+        if !changed {
+            trigger.observed_button_mask = mask;
+            trigger.button_hold = down;
+        }
     }
 }
 
@@ -3818,6 +3856,8 @@ mod sdl_dyn {
         pub update: unsafe extern "C" fn(),
         pub button: unsafe extern "C" fn(Gp, i32) -> bool,
         pub has_button: Option<unsafe extern "C" fn(Gp, i32) -> bool>,
+        lock_joysticks: Option<unsafe extern "C" fn()>,
+        unlock_joysticks: Option<unsafe extern "C" fn()>,
         pub axis: unsafe extern "C" fn(Gp, i32) -> i16,
         pub has_axis: Option<unsafe extern "C" fn(Gp, i32) -> bool>,
         pub rumble: unsafe extern "C" fn(Gp, u16, u16, u32) -> bool,
@@ -3833,7 +3873,6 @@ mod sdl_dyn {
         pub connection_state: Option<unsafe extern "C" fn(Gp) -> i32>,
         pub power_info: Option<unsafe extern "C" fn(Gp, *mut i32) -> i32>,
         pub get_path: Option<unsafe extern "C" fn(Gp) -> *const c_char>,
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         pub gamepad_id: Option<unsafe extern "C" fn(Gp) -> u32>,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         pub path_for_gamepad_id: Option<unsafe extern "C" fn(u32) -> *const c_char>,
@@ -3968,6 +4007,8 @@ mod sdl_dyn {
             update: f!("SDL_UpdateGamepads"),
             button: f!("SDL_GetGamepadButton"),
             has_button: opt!("SDL_GamepadHasButton"),
+            lock_joysticks: opt!("SDL_LockJoysticks"),
+            unlock_joysticks: opt!("SDL_UnlockJoysticks"),
             axis: f!("SDL_GetGamepadAxis"),
             has_axis: opt!("SDL_GamepadHasAxis"),
             rumble: f!("SDL_RumbleGamepad"),
@@ -3983,7 +4024,6 @@ mod sdl_dyn {
             connection_state: opt!("SDL_GetGamepadConnectionState"),
             power_info: opt!("SDL_GetGamepadPowerInfo"),
             get_path: opt!("SDL_GetGamepadPath"),
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             gamepad_id: opt!("SDL_GetGamepadID"),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             path_for_gamepad_id: opt!("SDL_GetGamepadPathForID"),
@@ -4163,13 +4203,29 @@ mod sdl_dyn {
         })
     }
 
-    /// Confirm the same standard button mapped by read_raw. Missing optional
-    /// HasButton, absent mapping or disconnection is not an observed release.
-    pub fn native_gyro_button_observed(sdl: &Sdl, gp: Gp, mask: u16) -> bool {
-        BUTTONS.iter().find(|(_, bit)| *bit == mask)
-            .is_some_and(|(index, _)| sdl.has_button.is_some_and(|has| unsafe {
-                (sdl.connected)(gp) && has(gp, *index)
-            }))
+    /// Sample only the configured reverse button; the bulk read remains
+    /// untouched for ordinary buttons and positive hold. SDL's recursive
+    /// joystick lock prevents a remap-away-and-back during the value read.
+    pub(super) fn reverse_button_value(sdl: &Sdl, gp: Gp, expected: u32, mask: u16)
+        -> Option<(super::SdlButtonSource, bool)>
+    {
+        let &(index, _) = BUTTONS.iter().find(|(_, bit)| *bit == mask)?;
+        let (id, has) = (sdl.gamepad_id?, sdl.has_button?);
+        let (lock, unlock) = (sdl.lock_joysticks?, sdl.unlock_joysticks?);
+        struct Unlock(unsafe extern "C" fn());
+        impl Drop for Unlock {
+            fn drop(&mut self) { unsafe { (self.0)() }; }
+        }
+        unsafe { lock() };
+        let _guard = Unlock(unlock);
+        super::fenced_gyro_button_value(expected, || {
+            if !unsafe { (sdl.connected)(gp) } { return None; }
+            let instance = unsafe { id(gp) };
+            if instance != expected || !unsafe { has(gp, index) } { return None; }
+            // The open handle's current mapping, not the cached launch/ID lookup.
+            let mapping = mapping_for_gamepad(sdl, gp)?;
+            Some(super::SdlButtonSource { instance, mapping })
+        }, || unsafe { (sdl.button)(gp, index) })
     }
 
     #[cfg(target_os = "windows")]
@@ -5586,6 +5642,7 @@ mod platform {
     struct OpenPad {
         gyro_instance: Option<u64>,
         sdl_rates: super::gyro::FreshSdlRates,
+        reverse_button: super::ReverseGyroButton,
         gyro_endpoint: super::inspection::GyroEndpoint,
         r5: super::action_layers::RearRuntime,
         extended_gate: super::action_layers::ExtendedButtonsGate,
@@ -5817,6 +5874,7 @@ mod platform {
                     pads.push(OpenPad {
                         gyro_instance: next_gyro_instance(),
                         sdl_rates: Default::default(),
+                        reverse_button: Default::default(),
                         gyro_endpoint: Default::default(),
                         r5: Default::default(),
                         extended_gate: Default::default(),
@@ -5961,8 +6019,8 @@ mod platform {
                 let effective = super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref());
                 let hold_mask = effective.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
                 let mut trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(), touch);
-                super::retain_reverse_gyro_button_sample(&mut trigger,effective,
-                    |mask| sdl_dyn::native_gyro_button_observed(sdl,o.gp,mask));
+                o.reverse_button.apply(&mut trigger, effective,
+                    |mask| sdl_dyn::reverse_button_value(sdl, o.gp, o.id, mask));
                 let mode_changed = o.aim.configure(game_id, effective, gyro_bias);
                 // Existing SDL virtual/SHM pad route: the native timed report
                 // alone is not authority to reuse the activation/inspection
@@ -7563,6 +7621,7 @@ mod platform {
         gyro_endpoint: super::inspection::GyroEndpoint,
         idle: super::idle::Activity,
         sdl_rates: super::gyro::FreshSdlRates,
+        reverse_button: super::ReverseGyroButton,
         gyro_output_aim: super::gyro::AimStream,
         gyro_route_clock: Option<super::gyro::MotionClock>,
         gyro_scope: Option<(u64, u64, super::gyro::MotionClock)>,
@@ -8352,6 +8411,7 @@ mod platform {
                         gyro_endpoint: Default::default(),
                         idle: Default::default(),
                         sdl_rates: Default::default(),
+                        reverse_button: Default::default(),
                         gyro_output_aim: Default::default(),
                         gyro_route_clock: None,
                         gyro_scope: None,
@@ -8805,8 +8865,8 @@ mod platform {
                 let hold_mask = gyro_config.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
                 let mut trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(),
                     touchpads.iter().any(|t| t.down));
-                super::retain_reverse_gyro_button_sample(&mut trigger,gyro_config,
-                    |mask| sdl_dyn::native_gyro_button_observed(sdl,o.gp,mask));
+                o.reverse_button.apply(&mut trigger, gyro_config,
+                    |mask| sdl_dyn::reverse_button_value(sdl, o.gp, o.id, mask));
                 o.aim.configure(game_id, gyro_config, gyro_bias);
                 // Inspection may retain its own projection. Output has a separate
                 // integrator, tied to a timed device report and foreground grant.
@@ -10470,7 +10530,7 @@ mod platform {
                     // Fallback inspection has no current SDL per-button
                     // presence proof. Do not promote an absent button to a
                     // released reverse gate even in this non-output stream.
-                    super::retain_reverse_gyro_button_sample(&mut trigger,effective,|_|false);
+                    super::ReverseGyroButton::default().apply(&mut trigger, effective, |_| None);
                     trigger.back_paddle = paddles.physical.iter().any(|down| *down);
                     let fresh = motion.is_some_and(|m| !m.fresh.is_empty());
                     let output = aim.admit_scoped_live(report.is_some() && !flush_neutral,
@@ -11307,6 +11367,81 @@ mod tests {
     }
 
     #[test]
+    fn w53_m29f_sdl_button_value_brackets_capability_mapping_and_instance() {
+        let a = Some((9, "a:b0,"));
+        let b = Some((9, "a:b3,"));
+        let reconnect = Some((10, "a:b0,"));
+        for (expected, before, after, down, reads, want) in [
+            (9, a, a, false, 1, Some(false)), (9, a, a, true, 1, Some(true)),
+            (9, None, a, false, 0, None), // false while absent is not a release
+            (9, a, None, false, 1, None), // disconnected or lost HasButton
+            (9, a, b, false, 1, None),   // still capable, but a different binding
+            (9, a, reconnect, false, 1, None),
+            (9, reconnect, reconnect, false, 0, None),
+            (0, a, a, false, 0, None),
+        ] {
+            let mut ends = [before, after].into_iter();
+            let mut count = 0;
+            let out = fenced_gyro_button_value(expected,
+                || ends.next().unwrap().map(|(instance, map)| SdlButtonSource {
+                    instance, mapping: map.into(),
+                }),
+                || { count += 1; down });
+            assert_eq!((count, out.map(|(_, held)| held)), (reads, want));
+        }
+    }
+
+    #[test]
+    fn w53_m29f_sdl_reverse_retires_stale_hold_and_rearms_only_with_fresh_motion() {
+        use gyro::{AimStream, GyroActivation, GyroBehavior, GyroConfig, GyroTriggerState};
+        let mask = 0x0200;
+        let cfg = GyroConfig { behavior: GyroBehavior::AsRightStick,
+            activation: GyroActivation::ButtonNotHeld, activation_button_mask: mask,
+            deadzone_deg_s: 0.0, ..Default::default() };
+        let mut aim = AimStream::default();
+        aim.configure(42, Some(cfg), Default::default());
+        let mut reverse = ReverseGyroButton::default();
+        let a = Some((9, "rightshoulder:b5,"));
+        let b = Some((9, "rightshoulder:b9,"));
+        let new_pad = Some((10, "rightshoulder:b9,"));
+        let mut tick = |expected, before: Option<(u32, &str)>, after: Option<(u32, &str)>,
+                        bulk, down, fresh| {
+            let mut trigger = GyroTriggerState::from_live_input(
+                &LiveInput { raw_buttons: bulk, ..Default::default() }, false, mask);
+            let mut ends = [before, after].into_iter();
+            reverse.apply(&mut trigger, Some(cfg), |bit| {
+                assert_eq!(bit, mask);
+                fenced_gyro_button_value(expected, || ends.next().unwrap().map(|(instance, map)|
+                    SdlButtonSource { instance, mapping: map.into() }), || down)
+            });
+            let physical = crate::vpad::VirtualPadState { rx: 500, ry: -250, ..Default::default() };
+            let mut out = physical;
+            if aim.admit_scoped_live(true, true, fresh, trigger)
+                && let Some(output) = aim.gamepad(Some([0.0, -45.0, 0.0]), trigger)
+            {
+                apply_gyro_projection(output, &mut out);
+            }
+            (trigger.observed_button_mask, trigger.button_hold, out != physical)
+        };
+        // An earlier batch false cannot override a currently observed hold.
+        assert_eq!(tick(9, a, a, 0, true, true), (mask, true, false));
+        assert_eq!(tick(9, a, a, mask, false, true), (mask, false, false));
+        assert_eq!(tick(9, a, a, mask, false, true), (mask, false, true));
+        assert_eq!(tick(9, a, b, 0, false, false), (0, false, false));
+        assert_eq!(tick(9, b, b, 0, false, false), (mask, false, false));
+        assert_eq!(tick(9, b, b, 0, false, false), (mask, false, false));
+        assert_eq!(tick(9, b, b, 0, false, true), (mask, false, true));
+        // Remapped entirely between two valid polls: neutral despite a fresh report.
+        assert_eq!(tick(9, a, a, 0, false, true), (0, false, false));
+        assert_eq!(tick(9, a, a, 0, false, true), (mask, false, false));
+        assert_eq!(tick(9, a, a, 0, false, true), (mask, false, true));
+        assert_eq!(tick(9, a, None, 0, false, true), (0, false, false));
+        assert_eq!(tick(9, new_pad, new_pad, 0, false, true), (0, false, false));
+        assert_eq!(tick(10, new_pad, new_pad, 0, false, false), (mask, false, false));
+        assert_eq!(tick(10, new_pad, new_pad, 0, false, true), (mask, false, true));
+    }
+
+    #[test]
     fn w53_m28u_reverse_stick_clears_projection_on_hold_unobserved_and_disabled_route() {
         use gyro::{AimStream, GyroActivation, GyroBehavior, GyroConfig, GyroTriggerState, MotionClock};
         use std::time::{Duration, Instant};
@@ -11317,14 +11452,18 @@ mod tests {
             GyroActivationCapabilities::default(),GyroOutputCapability::NativePad).unwrap();
         assert_eq!(cfg.activation, GyroActivation::ButtonNotHeld);
         let mut missing=GyroTriggerState::from_live_input(&LiveInput::default(),false,mask);
-        retain_reverse_gyro_button_sample(&mut missing,Some(cfg),|seen|{assert_eq!(seen,mask);false});
+        let mut reverse = ReverseGyroButton::default();
+        reverse.apply(&mut missing, Some(cfg), |seen| { assert_eq!(seen, mask); None });
         assert!(!cfg.activation_active(missing));
         let mut available=GyroTriggerState::from_live_input(&LiveInput::default(),false,mask);
-        retain_reverse_gyro_button_sample(&mut available,Some(cfg),|seen|seen==mask);
+        reverse.apply(&mut available, Some(cfg), |seen| {
+            assert_eq!(seen, mask);
+            Some((SdlButtonSource { instance: 9, mapping: "map-a".into() }, false))
+        });
         assert!(cfg.activation_active(available));
         let mut positive=GyroTriggerState::from_live_input(&LiveInput{raw_buttons:mask,..Default::default()},false,mask);
         let old=GyroConfig{activation:GyroActivation::ButtonHold,..cfg};
-        retain_reverse_gyro_button_sample(&mut positive,Some(old),|_|panic!("old gate unchanged"));
+        reverse.apply(&mut positive, Some(old), |_| panic!("old gate unchanged"));
         assert!(old.activation_active(positive));
         assert!(gyro_with_scoped_gate(Some(base),Some(gate),
             GyroActivationCapabilities::default(),GyroOutputCapability::RelativeOnly).is_none());
