@@ -6905,6 +6905,7 @@ mod drawer_level_tests {
         let mut monitor = SystemMonitor::default();
         monitor.started = true; // only the two fixture workers below may run
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let (repaint_tx, repaints) = mpsc::channel();
         ctx.set_request_repaint_callback(move |info| {
             if info.viewport_id == egui::ViewportId::ROOT { let _ = repaint_tx.send(()); }
@@ -6931,7 +6932,10 @@ mod drawer_level_tests {
         for (visit, value) in [73u8, 36].into_iter().enumerate() {
             fast_level.store(value, Ordering::SeqCst);
             // Consume egui's startup/previous-frame repaints; only a new worker wake counts.
-            for _ in 0..3 { ctx.run_ui(Default::default(), |_| {}).textures_delta.clear(); }
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(Default::default(), |_| {});
+                textures.finish(&mut out);
+            }
             while repaints.try_recv().is_ok() {}
             let start = Instant::now();
             monitor.prime_drawer_levels(&ctx);
