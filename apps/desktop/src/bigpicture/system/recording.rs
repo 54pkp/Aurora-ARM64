@@ -750,6 +750,10 @@ const CAPTURE_STATUS_KEYS: &[&str] = &[
     "Unsafe recordings directory",
     "Recording destination volume is full",
     "Recording destination filesystem quota exceeded",
+    "Recording destination is read-only",
+    "Recording destination is missing or unmounted",
+    "Recording destination permission denied",
+    "Recording destination I/O error",
     "Recording storage limit reached; review saved recordings in Media.",
     "Recording writeback failed",
     "Recording export failed",
@@ -941,16 +945,51 @@ impl VideoEncoder {
 
 const RECORDING_VOLUME_FULL: &str = "Recording destination volume is full";
 const RECORDING_FILESYSTEM_QUOTA: &str = "Recording destination filesystem quota exceeded";
+const RECORDING_VOLUME_READ_ONLY: &str = "Recording destination is read-only";
+const RECORDING_VOLUME_MISSING: &str = "Recording destination is missing or unmounted";
+const RECORDING_VOLUME_PERMISSION_DENIED: &str = "Recording destination permission denied";
+const RECORDING_VOLUME_IO_ERROR: &str = "Recording destination I/O error";
 
 fn recording_volume_exhausted(reason: &str) -> bool {
     matches!(reason, RECORDING_VOLUME_FULL | RECORDING_FILESYSTEM_QUOTA)
 }
 
+fn recording_storage_fault(reason: &str) -> bool {
+    matches!(
+        reason,
+        RECORDING_VOLUME_FULL
+            | RECORDING_FILESYSTEM_QUOTA
+            | RECORDING_VOLUME_READ_ONLY
+            | RECORDING_VOLUME_MISSING
+            | RECORDING_VOLUME_PERMISSION_DENIED
+            | RECORDING_VOLUME_IO_ERROR
+    )
+}
+
 fn recording_volume_error(error: &io::Error) -> Option<&'static str> {
     match error.kind() {
-        io::ErrorKind::StorageFull => Some(RECORDING_VOLUME_FULL),
-        io::ErrorKind::QuotaExceeded => Some(RECORDING_FILESYSTEM_QUOTA),
-        _ => None,
+        io::ErrorKind::StorageFull => return Some(RECORDING_VOLUME_FULL),
+        io::ErrorKind::QuotaExceeded => return Some(RECORDING_FILESYSTEM_QUOTA),
+        io::ErrorKind::ReadOnlyFilesystem => return Some(RECORDING_VOLUME_READ_ONLY),
+        io::ErrorKind::NotFound => return Some(RECORDING_VOLUME_MISSING),
+        io::ErrorKind::PermissionDenied => return Some(RECORDING_VOLUME_PERMISSION_DENIED),
+        _ => {}
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match error.raw_os_error() {
+            Some(libc::ENOSPC) => Some(RECORDING_VOLUME_FULL),
+            Some(libc::EDQUOT) => Some(RECORDING_FILESYSTEM_QUOTA),
+            Some(libc::EROFS) => Some(RECORDING_VOLUME_READ_ONLY),
+            Some(libc::ENOENT | libc::ENODEV | libc::ENXIO | libc::ESTALE) => Some(RECORDING_VOLUME_MISSING),
+            Some(libc::EACCES | libc::EPERM) => Some(RECORDING_VOLUME_PERMISSION_DENIED),
+            Some(libc::EIO) => Some(RECORDING_VOLUME_IO_ERROR),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -1200,7 +1239,17 @@ impl ProbeCell {
 static BACKEND_PROBE: OnceLock<Arc<Mutex<ProbeCell>>> = OnceLock::new();
 static GLOBAL_MANAGER: OnceLock<Mutex<RecordingManager>> = OnceLock::new();
 static CLIP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(target_os = "linux", test))]
+static RING_PREFIX_SEQ: AtomicU64 = AtomicU64::new(1);
 static RECORDING_SAVE_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(any(target_os = "linux", test))]
+fn next_ring_segment_prefix(session: u64) -> String {
+    let seq = RING_PREFIX_SEQ.fetch_add(1, Ordering::Relaxed);
+    // Keep a single all-digit session token so is_ring_segment_extension stays
+    // strict while guaranteeing uniqueness across same-second restarts and NTP steps.
+    format!("ring_{session}{seq:020}_")
+}
 fn next_recording_save_job() -> u64 {
     let ns=SystemTime::now().duration_since(UNIX_EPOCH)
         .ok().and_then(|t|u64::try_from(t.as_nanos()).ok()).unwrap_or(1);
@@ -1878,6 +1927,34 @@ impl ReplayLedger{
         Self::remember_source(&mut s, at, elapsed);
         self.changed.notify_all();Ok(())
     }
+    fn fail_zero_byte_segment(&self) -> &'static str {
+        const EMPTY_SEGMENT: &str = "Replay stopped: storage quota or segment integrity error";
+        if let Ok(mut state) = self.state.lock() {
+            if state.source_stopped {
+                return REPLAY_SOURCE_STOPPED;
+            }
+            state.error.get_or_insert(EMPTY_SEGMENT);
+            state.ended = true;
+            self.changed.notify_all();
+            EMPTY_SEGMENT
+        } else {
+            "Replay ledger unavailable"
+        }
+    }
+
+    fn read_closed_segment_stamp(&self, path: &Path) -> Result<TrimSourceStamp, &'static str> {
+        if fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink() && meta.len() == 0)
+        {
+            return Err(self.fail_zero_byte_segment());
+        }
+        let stamp = TrimSourceStamp::read(path)?;
+        if stamp.len == 0 {
+            return Err(self.fail_zero_byte_segment());
+        }
+        Ok(stamp)
+    }
+
     fn append_closed(&self,line:&str)->Result<(),&'static str>{
         match self.append_closed_until(line, Instant::now() + CLOSE_SOURCE_WAIT) {
             // The reader must still drain stdout after an intentional stop;
@@ -1896,7 +1973,7 @@ impl ReplayLedger{
         let index=name.strip_prefix(self.prefix.as_str()).and_then(|s|s.strip_suffix(".ts")).and_then(|s|s.parse::<u64>().ok()).ok_or("Foreign replay segment")?;
         // Only our exact basename, never an absolute path or another session.
         if name!=format!("{}{:06}.ts",self.prefix,index){return Err("Foreign replay segment");}
-        let path=self.root.join(name);let stamp=TrimSourceStamp::read(&path)?;
+        let path=self.root.join(name);let stamp=self.read_closed_segment_stamp(&path)?;
         let mut state = self.state.lock().map_err(|_| "Replay ledger unavailable")?;
         let mut waited = false;
         let mut stamp_rechecked = false;
@@ -1932,7 +2009,7 @@ impl ReplayLedger{
                         // Recheck sequence, authority and coverage again after
                         // reacquiring; another close or stop may have won.
                         drop(state);
-                        if TrimSourceStamp::read(&path)? != stamp {
+                        if self.read_closed_segment_stamp(&path)? != stamp {
                             return Err("Replay closed segment changed during verification");
                         }
                         state = self.state.lock().map_err(|_| "Replay ledger unavailable")?;
@@ -3660,7 +3737,7 @@ impl PublicationQuota {
         if !permit.valid(){return Err("Recording publication authorization revoked");}
         source_current()?;
         validate_publication_stage(root,&identity,staged,stamp,target)?;
-        let used=saved_recording_usage(root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
+        let used=saved_recording_usage(root).map_err(|e|recording_io_reason(e,"Recording quota unavailable"))?.saved_bytes;
         self.check(used,stamp.len)?;
         // Publication may wait behind another export or a slow inventory.
         // Refresh exact source/stage/root identities and the current limit at
@@ -3677,7 +3754,7 @@ impl PublicationQuota {
             // Re-read the actual final-file inventory at the last worker
             // boundary as well (for example a user could have moved a file
             // into the library while this job was verifying its source).
-            let final_used=saved_recording_usage(root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
+            let final_used=saved_recording_usage(root).map_err(|e|recording_io_reason(e,"Recording quota unavailable"))?.saved_bytes;
             validate_publication_stage(root,&identity,staged,stamp,target)?;
             self.check(final_used,stamp.len)?;
             if !permit.not_expired(){return Err("Recording publication authorization revoked");}
@@ -4096,8 +4173,24 @@ impl RecordingManager {
         let now = Instant::now();
         let next = scope.filter(RecordingScope::valid);
         #[cfg(target_os="linux")]
-        if next.is_none() || self.covered.as_ref().is_some_and(|cover|
-            now>=cover.expires || next.as_ref()!=Some(&cover.scope)) { self.clear_sealed_replay(); }
+        {
+            let returning_to_live_cover = self.covered.as_ref().is_some_and(|cover|
+                next.as_ref() == Some(&cover.scope) && now < cover.expires);
+            let stale_offer = self.cover_offer.as_ref().is_some_and(|offer|
+                now >= offer.expires || next.as_ref() != Some(&offer.scope));
+            let stale_manual = self.sealed_manual.as_ref().is_some_and(|sealed|
+                now >= sealed.expires || next.as_ref() != Some(&sealed.scope));
+            if next.is_none()
+                || (!returning_to_live_cover
+                    && (self.covered.is_some()
+                        || self.cover_offer.is_some()
+                        || self.sealed_manual.is_some()))
+                || stale_offer
+                || stale_manual
+            {
+                self.clear_sealed_replay();
+            }
+        }
         // Returning to the game retires an unused QAM offer, not a job that
         // was already admitted for this same owner before the return.
         #[cfg(target_os="linux")]
@@ -4124,7 +4217,13 @@ impl RecordingManager {
         }
         if !returning_to_cover_owner && (self.observed.is_some()||next.is_some()){self.revoke_save_permits();}
         if let Some(grant) = self.consent.take() { grant.revoke(); }
-        if self.background_armed { self.stop_background_capture(); }
+        let has_live_ring = {
+            #[cfg(target_os = "linux")]
+            { self.ring.is_some() || self.pending_ring.is_some() }
+            #[cfg(not(target_os = "linux"))]
+            { false }
+        };
+        if self.background_armed || has_live_ring { self.stop_background_capture(); }
         if matches!(self.state, RecordingState::Recording { .. }) {
             // Do not silently publish when consent/current scope is lost.
             let _ = self.stop_and_save_with_permission(false);
@@ -4616,7 +4715,7 @@ impl RecordingManager {
                 let _finish = FinishOnDrop(worker_finished);
                 let build = (|| {
                     if worker_cancel.load(Ordering::Acquire) || !grant.valid() { return Err("Replay start cancelled"); }
-                    let used=recording_usage(&dir).map_err(|_| "Unable to read recording usage")?.saved_bytes;
+                    let used=recording_usage(&dir).map_err(|e| recording_io_reason(e, "Unable to read recording usage"))?.saved_bytes;
                     let remaining=cfg.max_storage_bytes().saturating_sub(used);
                     if remaining==0 { return Err("Recording storage limit reached"); }
                     grant.set_budget(remaining);
@@ -4629,7 +4728,7 @@ impl RecordingManager {
                     if worker_cancel.load(Ordering::Acquire) { return Err("Replay start cancelled"); }
                     let recorder = caps.recorder.as_ref().ok_or(caps.unavailable_reason_text())?;
                     let max_segments = live_segment_limit(&cfg);
-                    let prefix=format!("ring_{}_",now_unix_secs());
+                    let prefix = next_ring_segment_prefix(grant.scope.session);
                     let ledger=Arc::new(ReplayLedger::new(directory.path().to_owned(),prefix));
                     grant.bind_replay_source(&ledger)?;
                     let captures = spawn_linux_ring_recorder(recorder, cfg.video(), ledger.clone(),grant.clone())?;
@@ -5341,7 +5440,7 @@ impl RecordingManager {
             };
             ensure_safe_directory(dir).map_err(|e| recording_io_reason(e, "Unable to access local recordings directory"))?;
             // Never silently delete permanent local recordings to make space.
-            let used=recording_usage(dir).map_err(|_|"Unable to read recording usage")?.saved_bytes;
+            let used=recording_usage(dir).map_err(|e| recording_io_reason(e, "Unable to read recording usage"))?.saved_bytes;
             let remaining=self.config.max_storage_bytes().saturating_sub(used);
             if remaining==0{return Err(i18n::t!("Recording storage limit reached; review saved recordings in Media."));}
             grant.set_budget(remaining);
@@ -5813,16 +5912,21 @@ impl RecordingManager {
             let mut offer=self.cover_offer.take().ok_or("No current sealed replay offer")?;
             let Some((mut read,directory))=offer.source.take() else {
                 permit.revoke();
+                self.covered = None;
                 return Err("Sealed replay offer already consumed");
             };
             // From this point a source was handed off; even an error must not
             // resurrect it. The final admission and publisher recheck below.
             if let Err(reason) = read.restrict_cover_tail(duration_secs) {
                 permit.revoke();
+                self.covered = None;
                 return Err(reason);
             }
             let result = self.enqueue_prepared_replay(scope,read,directory,audio,permit.clone(),prepared);
-            if result.is_err() { permit.revoke(); }
+            if result.is_err() {
+                permit.revoke();
+                self.covered = None;
+            }
             result
         }
         #[cfg(not(target_os="linux"))]
@@ -6169,6 +6273,19 @@ impl RecordingManager {
         Self::trim_clip_inner(source,expected,range.into(),Some((asset,job_id,permit,quota,published)),||
             !cancelled.load(Ordering::Acquire)&&permit.not_expired())
     }
+    fn resolved_trim_source_duration_ms(
+        actual_duration: Option<u64>,
+        owned_duration_ms: Option<u64>,
+    ) -> Option<u64> {
+        match (actual_duration.filter(|&ms| ms > 0), owned_duration_ms) {
+            (Some(measured), Some(asset_ms)) if asset_ms > 0 => Some(measured.min(asset_ms)),
+            (Some(_), Some(_)) => None,
+            (None, Some(asset_ms)) => (asset_ms > 0).then_some(asset_ms),
+            (Some(measured), None) => Some(measured),
+            (None, None) => None,
+        }
+    }
+
     fn trim_clip_inner(source:&Path,expected:TrimSourceStamp,range:ClipTrimRangeMs,
         owner:Option<(&RecordingAssetReceipt,u64,&PublicationPermit,&PublicationQuota,&OnceLock<PathBuf>)>,
         current:impl Fn()->bool)->Result<PathBuf,&'static str>{
@@ -6179,18 +6296,30 @@ impl RecordingManager {
             return Err(i18n::t!("Trim end exceeds source duration"));
         }
         let root = default_recordings_dir().ok_or_else(|| i18n::t!("Local recording directory is unavailable"))?;
-        let validated = validate_trim_source(&root, source)?;
-        ensure_safe_directory(&root).map_err(|_| i18n::t!("Unsafe recordings directory"))?;
+        Self::trim_clip_in_root(&root, source, expected, range, owner, current)
+    }
+
+    fn trim_clip_in_root(root:&Path,source:&Path,expected:TrimSourceStamp,range:ClipTrimRangeMs,
+        owner:Option<(&RecordingAssetReceipt,u64,&PublicationPermit,&PublicationQuota,&OnceLock<PathBuf>)>,
+        current:impl Fn()->bool)->Result<PathBuf,&'static str>{
+        if range.end_ms <= range.start_ms {
+            return Err(i18n::t!("Trim start must be earlier than trim end"));
+        }
+        if range.end_ms > ClipTrimRangeMs::MAX_MS {
+            return Err(i18n::t!("Trim end exceeds source duration"));
+        }
+        let validated = validate_trim_source(root, source)?;
+        ensure_safe_directory(root).map_err(|e| recording_io_reason(e, i18n::t!("Unsafe recordings directory")))?;
         let before = TrimSourceStamp::read(&validated)?;
         if before!=expected{return Err(i18n::t!("Clip source changed before export"));}
         if !current() { return Err("Recording source authorization changed"); }
         #[cfg(target_os="linux")]
         let mut original = if let Some((asset,_,permit,quota,_))=owner {
             const CHANGED: &str = "Recording source authorization changed";
-            if !permit.valid() || read_published_asset(&root,asset.scope.account,asset.job_id).as_ref()!=Some(asset) {
+            if !permit.valid() || read_published_asset(root,asset.scope.account,asset.job_id).as_ref()!=Some(asset) {
                 return Err(CHANGED);
             }
-            let used=saved_recording_usage(&root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
+            let used=saved_recording_usage(root).map_err(|e|recording_io_reason(e,"Recording quota unavailable"))?.saved_bytes;
             quota.check(used,1)?;
             let mut file=open_trim_asset(asset).map_err(|_|CHANGED)?;
             if digest_open_asset(&mut file,&validated,before,&current).ok().as_deref()!=Some(asset.sha256.as_str()){
@@ -6203,14 +6332,18 @@ impl RecordingManager {
             |file|local::media_manager::clip_trim_limit_ms(file));
         #[cfg(not(target_os="linux"))]
         let actual_duration = trim_duration_ms(&validated);
-        let total = actual_duration.ok_or_else(|| {
+        // A container header is only an admission ceiling. For an owned,
+        // SHA-256-verified fallback MKV missing EBML Info.Duration, fall back
+        // to the verified receipt duration; render_proved_trim still proves
+        // every selected video frame before publication.
+        let total = Self::resolved_trim_source_duration_ms(
+            actual_duration,
+            owner.map(|(asset,_,_,_,_)| asset.duration_ms),
+        ).ok_or_else(|| {
             tracing::warn!(codec = "stream-copy", start_ms = range.start_ms, end_ms = range.end_ms,
                 "trim source duration unavailable");
             i18n::t!("Duration unknown")
         })?;
-        // A container header is only an admission ceiling. A shorter signed asset
-        // narrows it; the pinned decoder must still prove every selected video frame.
-        let total = owner.map_or(total, |(asset,_,_,_,_)| total.min(asset.duration_ms));
         let range = ClipTrimRangeMs::checked(range.start_ms as i64, range.end_ms as i64, total)
             .ok_or_else(|| {
                 tracing::warn!(codec = "stream-copy", start_ms = range.start_ms, end_ms = range.end_ms,
@@ -6228,7 +6361,7 @@ impl RecordingManager {
         #[cfg(not(target_os = "linux"))]
         let (ffmpeg, _) = tools.paths().map_err(|_| i18n::t!("Clip export requires ffmpeg"))?;
         if !current() { return Err("Recording source authorization changed"); }
-        let out_path = trimmed_output_path(&root, &validated, range)?;
+        let out_path = trimmed_output_path(root, &validated, range)?;
         #[cfg(target_os="linux")]
         if let Some((asset,job,permit,quota,published))=owner {
             const CHANGED: &str = "Recording source authorization changed";
@@ -6239,7 +6372,7 @@ impl RecordingManager {
             // /proc/self/fd/0 uses the verified original descriptor; the
             // gallery pathname is never reopened as an encoder input.
             let input = pinned.try_clone().map_err(|_|CHANGED)?;
-            let used=saved_recording_usage(&root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
+            let used=saved_recording_usage(root).map_err(|e|recording_io_reason(e,"Recording quota unavailable"))?.saved_bytes;
             let proof=std::cell::Cell::new(None);
             let render=|mut output|{
                 let stamp=render_proved_trim(ffmpeg,probe,&input,&mut output,range,&current,
@@ -6247,7 +6380,7 @@ impl RecordingManager {
                 proof.set(Some(stamp));
                 Ok(())
             };
-            return export_trim_with_publication(&root,&validated,before,&out_path,render,|stage|{
+            return export_trim_with_publication(root,&validated,before,&out_path,render,|stage|{
                 if !current() || !permit.valid(){return Err(CHANGED);}
                 let (stamp,measured)=proof.get().ok_or("Trim frame evidence unavailable")?;
                 let path=stage.path().to_owned();
@@ -6263,14 +6396,14 @@ impl RecordingManager {
                 let source_current=|| {
                     if TrimSourceStamp::read(&path).ok()!=Some(stamp){return Err("Verified trim candidate changed");}
                     if !current() || !trim_asset_metadata_matches(&pinned,before)
-                        || read_published_asset(&root,asset.scope.account,asset.job_id).as_ref()!=Some(asset)
+                        || read_published_asset(root,asset.scope.account,asset.job_id).as_ref()!=Some(asset)
                     {return Err(CHANGED);}
                     Ok(())
                 };
-                quota.publish(&root,&path,stamp,&out_path,permit,source_current,||{
+                quota.publish(root,&path,stamp,&out_path,permit,source_current,||{
                     if !current() {return Err(CHANGED);}
                     let path=publish_trim_traced(stage,&validated,before,&out_path,Some(published))?;
-                    persist_published_asset(&root,&asset.scope,job,&path,measured).map_err(|_|"Trim asset index could not be committed; decoded file retained")?;
+                    persist_published_asset(root,&asset.scope,job,&path,measured).map_err(|_|"Trim asset index could not be committed; decoded file retained")?;
                     Ok(path)
                 })
             });
@@ -6282,7 +6415,7 @@ impl RecordingManager {
             let src=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK)
                 .open(&validated).map_err(|_|"Recording source unavailable")?;
             let render=|mut out|render_proved_trim(ffmpeg,probe,&src,&mut out,range,&current,&|_|true).map(|_|());
-            export_trim_in(&root,&validated,before,&out_path,render)
+            export_trim_in(root,&validated,before,&out_path,render)
         }
         #[cfg(not(all(test,target_os="linux")))]
         { Err("Recording source authorization unavailable") }
@@ -6351,7 +6484,7 @@ fn record_scoped_save_receipt(
         .and_then(|permit| permit.4.as_ref()).cloned();
     let previous_phase = managed.as_ref().map(|control| control.finish_phase());
     let already_diagnosed = result.as_ref().err().is_some_and(|reason|
-        recording_volume_exhausted(reason) || *reason == "Recording storage limit reached");
+        recording_storage_fault(reason) || *reason == "Recording storage limit reached");
     let (result, duration_ms, recovery_path) = match (managed, previous_phase) {
         (Some(control), Some(SaveJobPhase::Cancelling)) if !already_diagnosed => {
             guard.cancel_exits.insert(job_id, control);
@@ -6531,15 +6664,32 @@ fn w52_save_job_claim_and_real_storage_failure_never_become_cancelled() {
     assert!(!job.finish());
 
     let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "DSI-1".into() };
-    let p = PublicationPermit::new().for_managed_save();
-    p.4.as_ref().unwrap().attach_worker(std::thread::spawn(|| {}));
-    assert!(p.try_cancel_save_job());
-    let state = Mutex::new(AsyncSaveStatus { in_flight: 1, ..Default::default() });
-    state.lock().unwrap().scoped_pending.insert(9, scope.clone());
-    state.lock().unwrap().save_permits.insert(9, p);
-    record_scoped_save_receipt(&state,9,Some(2),None,Some(scope),
-        Err("Recording destination volume is full"),None,None);
-    assert_eq!(state.lock().unwrap().completed[&9].result, Err("Recording destination volume is full"));
+    for (job_id, reason) in [
+        (9, RECORDING_VOLUME_FULL),
+        (10, RECORDING_FILESYSTEM_QUOTA),
+        (11, RECORDING_VOLUME_READ_ONLY),
+        (12, RECORDING_VOLUME_MISSING),
+        (13, RECORDING_VOLUME_PERMISSION_DENIED),
+        (14, RECORDING_VOLUME_IO_ERROR),
+    ] {
+        let p = PublicationPermit::new().for_managed_save();
+        p.4.as_ref().unwrap().attach_worker(std::thread::spawn(|| {}));
+        assert!(p.try_cancel_save_job());
+        let state = Mutex::new(AsyncSaveStatus { in_flight: 1, ..Default::default() });
+        state.lock().unwrap().scoped_pending.insert(job_id, scope.clone());
+        state.lock().unwrap().save_permits.insert(job_id, p);
+        record_scoped_save_receipt(
+            &state,
+            job_id,
+            Some(2),
+            None,
+            Some(scope.clone()),
+            Err(reason),
+            None,
+            None,
+        );
+        assert_eq!(state.lock().unwrap().completed[&job_id].result, Err(reason));
+    }
 }
 
 #[cfg(target_os="linux")]
@@ -7526,6 +7676,99 @@ mod w52_selected_audio {
         for p in shifted["packets"].as_array_mut().unwrap(){p["pts"]=json!(p["pts"].as_i64().unwrap()+48_000);}
         assert_eq!(trim_audio_matches(a,&shifted.to_string()),Some(()));
     }
+
+    #[test]
+    fn m29x_manual_audio_coverage_rejects_truncated_empty_or_gapped_aac_streams() {
+        let mut video_lines = String::new();
+        for i in 0..20u64 {
+            let flags = if i == 0 { "K__" } else { "___" };
+            video_lines.push_str(&format!(
+                "packet|pts_time={}|duration_time=0.100000|flags={flags}\n",
+                replay_microseconds_text(i * 100_000)
+            ));
+        }
+        video_lines.push_str("format|start_time=0.000000\n");
+        let video = manual_output_video_coverage(&video_lines, 20).unwrap();
+        assert_eq!(video.duration_ms, 2_000);
+
+        // MP4 (1/48000) stream header alone passes layout check, but empty,
+        // priming-only, early-truncated, gapped, and stretched AAC fail coverage.
+        let empty = report(vec![]);
+        assert_eq!(game_audio_layout(&empty), Some(true));
+        assert!(manual_aac_coverage(&empty, video).is_none());
+
+        let priming_only = report(vec![trimmed(-1024, 1024, 1024, 0)]);
+        assert!(manual_aac_coverage(&priming_only, video).is_none());
+
+        let truncated: Vec<Value> = (0..24).map(|k| packet(k * 1024, 1024)).collect();
+        assert!(manual_aac_coverage(&report(truncated), video).is_none());
+
+        let mut gapped: Vec<Value> = vec![trimmed(-1024, 1024, 1024, 0)];
+        for k in 0..93 {
+            if k == 40 { continue; }
+            gapped.push(packet(k * 1024, 1024));
+        }
+        gapped.push(trimmed(93 * 1024, 1024, 0, 256));
+        assert!(manual_aac_coverage(&report(gapped), video).is_none());
+
+        let stretched: Vec<Value> = (0..141).map(|k| packet(k * 1024, 1024)).collect();
+        assert!(manual_aac_coverage(&report(stretched), video).is_none());
+
+        let mut synced = vec![trimmed(-1024, 1024, 1024, 0)];
+        for k in 0..93 {
+            synced.push(packet(k * 1024, 1024));
+        }
+        synced.push(trimmed(93 * 1024, 1024, 0, 256));
+        let synced_report = report(synced);
+        assert_eq!(manual_aac_coverage(&synced_report, video), Some(()));
+        assert_eq!(
+            verify_manual_video_and_audio(&video_lines, 20, Some(2_000), Some(&synced_report))
+                .map(|v| v.duration_ms),
+            Some(2_000)
+        );
+        // Stretched MP4 video metadata must fail even with valid synced audio.
+        assert!(
+            verify_manual_video_and_audio(&video_lines, 20, Some(3_000), Some(&synced_report)).is_none()
+        );
+
+        // Matroska (1/1000) quantized 1024-sample AAC ticks.
+        let mkv_stream = || json!({
+            "index": 1, "codec_name": "aac", "channels": 2,
+            "sample_rate": "48000", "time_base": "1/1000"
+        });
+        let mkv_report = |packets: Vec<Value>| {
+            json!({"format": {"start_time": "0.000000"}, "streams": [mkv_stream()], "packets": packets})
+                .to_string()
+        };
+        assert!(manual_aac_coverage(&mkv_report(vec![]), video).is_none());
+        let mut mkv_priming = trimmed(-21, 21, 1024, 0);
+        mkv_priming["flags"] = json!("K_D");
+        assert!(manual_aac_coverage(&mkv_report(vec![mkv_priming.clone()]), video).is_none());
+
+        let mkv_pts = |k: i64| (k * 1024 * 1000 + 24_000) / 48_000;
+        let mkv_short: Vec<Value> = (0..20)
+            .map(|k| packet(mkv_pts(k), mkv_pts(k + 1) - mkv_pts(k)))
+            .collect();
+        assert!(manual_aac_coverage(&mkv_report(mkv_short), video).is_none());
+
+        let mut mkv_good = vec![mkv_priming];
+        for k in 0..94i64 {
+            let p = mkv_pts(k);
+            mkv_good.push(packet(p, mkv_pts(k + 1) - p));
+        }
+        assert_eq!(manual_aac_coverage(&mkv_report(mkv_good.clone()), video), Some(()));
+
+        // Adding a mid-stream dropout or an overlong tail fails Matroska coverage.
+        let mut mkv_gapped = mkv_good.clone();
+        mkv_gapped.remove(45);
+        assert!(manual_aac_coverage(&mkv_report(mkv_gapped), video).is_none());
+        let mut mkv_tail = mkv_good;
+        for k in 94..140i64 {
+            let p = mkv_pts(k);
+            mkv_tail.push(packet(p, mkv_pts(k + 1) - p));
+        }
+        assert!(manual_aac_coverage(&mkv_report(mkv_tail), video).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -7907,6 +8150,282 @@ fn probe_replay_audio_coverage(probe:&Path,stage:&Path,video:ReplayVideoCoverage
     replay_aac_coverage(&report,video)?;
     (current()&&TrimSourceStamp::read(stage).ok()==Some(stamp)).then_some(())
 }
+
+// Manual clips can be arbitrarily long (not capped at 30s) and start as
+// Matroska before optional MP4 stream-copy. Measure video duration strictly
+// from decoded video packet timestamps rather than container format=duration,
+// require MP4 video track metadata agreement, and prove AAC audio packet
+// coverage when audio was authorized.
+#[cfg(any(target_os = "linux", test))]
+fn manual_output_video_coverage(text: &str, decoded_frames: u64) -> Option<ReplayVideoCoverage> {
+    if decoded_frames == 0 {
+        return None;
+    }
+    let head_slop = i64::try_from(MAX_CAPTURE_GAP_MS).ok()?.checked_mul(1000)? + 2;
+    let mut origin = None;
+    let mut packets = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split('|');
+        let kind = fields.next()?;
+        let get = |key| {
+            fields
+                .clone()
+                .filter_map(|f| f.split_once('='))
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value)
+        };
+        match kind {
+            "format" => {
+                if origin.replace(replay_timestamp_us(get("start_time")?)?).is_some() {
+                    return None;
+                }
+            }
+            "packet" => {
+                let flags = get("flags")?;
+                if flags.contains('C') || flags.contains('D') || (packets.is_empty() && !flags.starts_with('K')) {
+                    return None;
+                }
+                let pts = replay_timestamp_us(get("pts_time")?)?;
+                let duration = match get("duration_time") {
+                    None | Some("N/A") => None,
+                    Some(raw) => Some(replay_timestamp_us(raw)?),
+                };
+                if duration.is_some_and(|d| d <= 0) {
+                    return None;
+                }
+                packets.push((pts, duration));
+            }
+            _ => return None,
+        }
+    }
+    if u64::try_from(packets.len()).ok()? != decoded_frames {
+        return None;
+    }
+    let first_key_pts = packets.first()?.0;
+    packets.sort_unstable_by_key(|(pts, _)| *pts);
+    if packets.first()?.0 != first_key_pts
+        || packets
+            .windows(2)
+            .any(|pair| pair[1].0.checked_sub(pair[0].0).is_none_or(|gap| gap <= 0))
+    {
+        return None;
+    }
+    let origin = origin?;
+    let first = first_key_pts.checked_sub(origin)?;
+    if !(-2..=head_slop).contains(&first) {
+        return None;
+    }
+    let &(last, last_duration) = packets.last()?;
+    let duration = last_duration.filter(|&d| d > 0)?;
+    let end_us = last.checked_add(duration)?;
+    let visible = end_us.checked_sub(first_key_pts)?;
+    if visible <= 0 {
+        return None;
+    }
+    let duration_ms = u64::try_from(visible).ok()?.checked_add(500)? / 1000;
+    if duration_ms == 0 || duration_ms > ClipTrimRangeMs::MAX_MS {
+        return None;
+    }
+    Some(ReplayVideoCoverage {
+        first_us: first_key_pts,
+        last_pts_us: last,
+        end_us,
+        duration_ms,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn manual_mp4_metadata_valid(video_ms: u64, metadata_ms: u64) -> bool {
+    video_ms > 0
+        && metadata_ms > 0
+        && video_ms <= ClipTrimRangeMs::MAX_MS
+        && metadata_ms <= ClipTrimRangeMs::MAX_MS
+        && video_ms.abs_diff(metadata_ms) <= REPLAY_TERMINAL_ROUNDING_US / 1000
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn manual_aac_coverage(text: &str, video: ReplayVideoCoverage) -> Option<()> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let [stream] = v.get("streams")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let time_base = stream.get("time_base")?.as_str()?;
+    // Exact 48 kHz (MP4) reuses the sample-exact replay proof directly.
+    if time_base != "1/1000" {
+        return replay_aac_coverage(text, video);
+    }
+    // Matroska quantizes 1024-sample (21.333 ms) AAC frames onto 1 ms ticks.
+    const AAC_SAMPLES: i64 = 1024;
+    const EDGE_US: i128 = 40_000 + MAX_REPLAY_AAC_PREROLL_US as i128;
+    const AAC_TAIL_US: i128 = MAX_REPLAY_AAC_PREROLL_US as i128 + 1_000;
+    if stream.get("codec_name")?.as_str() != Some("aac")
+        || stream.get("sample_rate")?.as_str() != Some("48000")
+        || stream.get("channels")?.as_u64() != Some(2)
+    {
+        return None;
+    }
+    let index = stream.get("index")?.as_u64()?;
+    let packets = v.get("packets")?.as_array()?;
+    let mut prev_pts_ms = None::<i64>;
+    let mut prev_end_ms = None::<i64>;
+    let mut first_us = None::<i128>;
+    let mut end_us = None::<i128>;
+    for (i, p) in packets.iter().enumerate() {
+        if p.get("stream_index")?.as_u64() != Some(index) {
+            return None;
+        }
+        let flags = p.get("flags")?.as_str()?;
+        if flags.contains('C') {
+            return None;
+        }
+        let pts_ms = p.get("pts")?.as_i64()?;
+        let dur_ms = p.get("duration")?.as_i64()?;
+        if !(1..=22).contains(&dur_ms) {
+            return None;
+        }
+        if prev_pts_ms.is_some_and(|prior| pts_ms <= prior)
+            || prev_end_ms.is_some_and(|prior| pts_ms.abs_diff(prior) > 1)
+        {
+            return None;
+        }
+        let next_ms = pts_ms.checked_add(dur_ms)?;
+        prev_pts_ms = Some(pts_ms);
+        prev_end_ms = Some(next_ms);
+        let (mut skip, mut discard) = (0i64, 0i64);
+        if let Some(side) = p.get("side_data_list") {
+            match side.as_array()?.as_slice() {
+                [] => {}
+                [data] if data.get("side_data_type")?.as_str() == Some("Skip Samples") => {
+                    skip = i64::try_from(data.get("skip_samples")?.as_u64()?).ok()?;
+                    discard = i64::try_from(data.get("discard_padding")?.as_u64()?).ok()?;
+                }
+                _ => return None,
+            }
+        }
+        if skip.checked_add(discard)? > AAC_SAMPLES
+            || (skip != 0 && i != 0)
+            || (discard != 0 && i + 1 != packets.len())
+        {
+            return None;
+        }
+        let pts_u = i128::from(pts_ms).checked_mul(1_000)?;
+        let next_u = i128::from(next_ms).checked_mul(1_000)?;
+        let skip_u = (i128::from(skip) * 1_000_000 + 24_000) / 48_000;
+        let discard_u = (i128::from(discard) * 1_000_000 + 24_000) / 48_000;
+        let visible_start = pts_u.checked_add(skip_u)?;
+        let visible_end = next_u.checked_sub(discard_u)?;
+        if skip + discard == AAC_SAMPLES || visible_end <= visible_start {
+            continue;
+        }
+        if flags.contains('D') {
+            return None;
+        }
+        first_us.get_or_insert(visible_start);
+        end_us = Some(visible_end);
+    }
+    let first = first_us?;
+    let end = end_us?;
+    let vf = i128::from(video.first_us);
+    let vl = i128::from(video.last_pts_us);
+    let ve = i128::from(video.end_us);
+    if vf > vl || vl >= ve {
+        return None;
+    }
+    let span = ve.checked_sub(vf)?;
+    let edge = EDGE_US.min(span / 2);
+    let aac_tail = AAC_TAIL_US.min(span / 2);
+    let overlap = end.min(ve).checked_sub(first.max(vf))?;
+    (overlap > 0
+        && overlap.checked_mul(2)? >= span
+        && overlap >= span - edge
+        && first >= vf - edge
+        && first <= vf + edge
+        && end >= ve - edge
+        && end <= ve + aac_tail)
+        .then_some(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn verify_manual_video_and_audio(
+    video_report: &str,
+    decoded_frames: u64,
+    mp4_metadata_ms: Option<u64>,
+    audio_report: Option<&str>,
+) -> Option<ReplayVideoCoverage> {
+    let video = manual_output_video_coverage(video_report, decoded_frames)?;
+    if let Some(metadata_ms) = mp4_metadata_ms
+        && !manual_mp4_metadata_valid(video.duration_ms, metadata_ms)
+    {
+        return None;
+    }
+    if let Some(audio) = audio_report {
+        manual_aac_coverage(audio, video)?;
+    }
+    Some(video)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_manual_clip_av(
+    probe: &Path,
+    stage: &Path,
+    decoded_frames: u64,
+    approx_ms: u64,
+    expect_audio: bool,
+    check_mp4_metadata: bool,
+    current: &impl Fn() -> bool,
+) -> Option<ReplayVideoCoverage> {
+    if !current() {
+        return None;
+    }
+    let stamp = TrimSourceStamp::read(stage).ok()?;
+    let timeout = Duration::from_secs((approx_ms / 1000).clamp(8, 75));
+    let video_file = fs::File::open(stage).ok()?;
+    let video_report = bounded_media_output_with_input(
+        media_command(probe).args([
+            "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", TRIM_FORMATS,
+            "-select_streams", "v:0", "-show_packets",
+            "-show_entries", "packet=pts_time,duration_time,flags:format=start_time",
+            "-of", "compact=p=1:nk=0", "-i", "/proc/self/fd/0",
+        ]),
+        timeout,
+        current,
+        video_file.into(),
+        16 * 1024 * 1024,
+    )?;
+    let mp4_metadata_ms = if check_mp4_metadata {
+        Some(
+            fs::File::open(stage)
+                .ok()
+                .and_then(|mut file| local::media_manager::clip_mp4_video_limit_ms(&mut file))?,
+        )
+    } else {
+        None
+    };
+    let audio_report = if expect_audio {
+        let audio_file = fs::File::open(stage).ok()?;
+        Some(bounded_media_output_with_input(
+            media_command(probe).args([
+                "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", TRIM_FORMATS,
+                "-select_streams", "a:0", "-show_packets", "-show_streams",
+                "-show_entries", "packet=stream_index,pts,duration,flags:packet_side_data=side_data_type,skip_samples,discard_padding:stream=index,codec_name,sample_rate,channels,time_base",
+                "-of", "json", "-i", "/proc/self/fd/0",
+            ]),
+            timeout,
+            current,
+            audio_file.into(),
+            16 * 1024 * 1024,
+        )?)
+    } else {
+        None
+    };
+    let video = verify_manual_video_and_audio(
+        &video_report,
+        decoded_frames,
+        mp4_metadata_ms,
+        audio_report.as_deref(),
+    )?;
+    (current() && TrimSourceStamp::read(stage).ok() == Some(stamp)).then_some(video)
+}
 // FFprobe prints PTS and format start as decimal seconds. Parse their
 // signed microsecond values without a floating-point or guessed origin.
 #[cfg(any(target_os="linux",test))]
@@ -8058,7 +8577,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
     let mut copied=false;
     let result=(||{
         if !current(){return Err("Recording publication authorization revoked");}
-        let used=saved_recording_usage(root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
+        let used=saved_recording_usage(root).map_err(|e|recording_io_reason(e,"Recording quota unavailable"))?.saved_bytes;
         quota.check(used,1)?; // early worker hint only; final size is authoritative
         let begin=read.begin;let end=read.end;
         let length=end.checked_sub(begin).ok_or("Invalid replay interval")?;
@@ -8205,12 +8724,31 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
     // release the claim, preserving the existing private recovery behavior.
     if result.is_ok() { segment_save.mark_linked(); }
     else { software_inventory.invalidate(encoder_key.as_ref()); }
-    // A hard scope/permission revocation must not retain a new private
-    // recovery copy of that previous source. Keep recoverable failures only
-    // while the already admitted publication authority has not been revoked.
-    let recovery=if result.is_err()&&copied&&permit.not_expired()&&!permit.user_cancel_requested()
-        &&wake_current(){Some(work.keep())}else{None};
+    // A hard scope/permission revocation or destination storage fault must not
+    // retain a new private recovery copy (which would pin .ts/tail.mp4 on a
+    // full, read-only, missing, or failing volume). Keep recoverable failures
+    // only while the already admitted publication authority has not been revoked.
+    let recovery = match &result {
+        Err(reason) if should_keep_replay_work_on_error(reason, copied, permit, wake_current()) => {
+            Some(work.keep())
+        }
+        _ => None,
+    };
     (result,recovery)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_keep_replay_work_on_error(
+    reason: &str,
+    copied: bool,
+    permit: &PublicationPermit,
+    wake_current: bool,
+) -> bool {
+    !recording_storage_fault(reason)
+        && copied
+        && permit.not_expired()
+        && !permit.user_cancel_requested()
+        && wake_current
 }
 
 #[cfg(target_os="linux")]
@@ -8258,12 +8796,22 @@ fn publish_finished_clip(root:&Path,stage:&Path,stamp:TrimSourceStamp,target:&Pa
     let root_witness = publication_root(root)?;
     // Only this original one-shot authorized save may record a cold preview
     // witness. Failure to write the advisory note cannot counterfeit a save.
-    let _ = recovery::persist_note(root, stage, stamp, target, scope, job, ms);
-    if !permit.not_expired() || TrimSourceStamp::read(stage)? != stamp {
-        return Err("Recording publication authorization or staged file changed");
+    let wrote_note = recovery::persist_note(root, stage, stamp, target, scope, job, ms).is_ok();
+    let prelink = (|| -> Result<(), &'static str> {
+        if !permit.not_expired() || TrimSourceStamp::read(stage)? != stamp {
+            return Err("Recording publication authorization or staged file changed");
+        }
+        validate_publication_stage(root, &root_witness, stage, stamp, target)?;
+        fs::hard_link(stage, target)
+            .map_err(|e| recording_io_reason(e, "Could not publish clip without overwriting media"))?;
+        Ok(())
+    })();
+    if let Err(reason) = prelink {
+        if wrote_note {
+            let _ = recovery::retire_note(root, scope.account, job);
+        }
+        return Err(reason);
     }
-    validate_publication_stage(root, &root_witness, stage, stamp, target)?;
-    fs::hard_link(stage,target).map_err(|e| recording_io_reason(e, "Could not publish clip without overwriting media"))?;
     // The manifest lives in a different directory. Its fsync does not commit
     // the new media name in the recording root, especially if the index existed.
     Ok(finish_linked_clip(target,stamp,ms,|| {
@@ -8291,8 +8839,12 @@ fn checked_saved_result(clip:PublishedClip,scope:Option<&RecordingScope>,job:u64
         clip.path.parent().and_then(|root|read_published_asset(root,scope.account,job))
             .is_some_and(|asset|&asset.scope==scope&&asset.job_id==job&&asset.path==clip.path
                 &&asset.duration_ms==clip.duration_ms&&asset.stamp==linked));
-    if indexed {(Ok(Some(clip.path)),Some(clip.duration_ms),None)}
-    else {(Err(clip.index_result.err().unwrap_or(UNCONFIRMED_INDEX)),None,Some(clip.path))}
+    if indexed {
+        if let (Some(scope), Some(root)) = (scope, clip.path.parent()) {
+            let _ = recovery::retire_note(root, scope.account, job);
+        }
+        (Ok(Some(clip.path)),Some(clip.duration_ms),None)
+    } else {(Err(clip.index_result.err().unwrap_or(UNCONFIRMED_INDEX)),None,Some(clip.path))}
 }
 #[cfg(all(test,target_os="linux"))]
 fn finalize_manual_recording_worker(
@@ -8348,11 +8900,14 @@ fn publish_closed_manual(receipt:ManualCaptureReceipt,staging:Option<PathBuf>,ou
     // completed native write count. A partial decode cannot be a fallback.
     permit.advance_save_job(SaveJobPhase::PreparingSource);
     let current=||permit.valid();
-    let (raw_ms,raw_frames)=verify_video_decode(&ffmpeg,&probe,&part,&current,true)
+    let (raw_probe_ms,raw_frames)=verify_video_decode(&ffmpeg,&probe,&part,&current,true)
         .filter(|&(_,frames)| receipt.accepts_decode(frames))
         .ok_or("Recording source could not be decoded completely")?;
     let source_audio=encoded_game_audio(&probe,&part,&current).ok_or("Recording audio layout could not be verified")?;
     if receipt.audio!=source_audio{return Err("Recording did not contain the approved audio layout");}
+    let raw_video=probe_manual_clip_av(&probe,&part,raw_frames,raw_probe_ms,receipt.audio,false,&current)
+        .ok_or("Recording source audio/video timeline could not be verified")?;
+    let raw_ms=raw_video.duration_ms;
     let work=tempfile::Builder::new().prefix(".capture-export-").tempdir_in(&root)
         .map_err(|e| recording_io_reason(e, "Cannot create a private export directory"))?;
     let tmp=work.path().join("remux.mp4");
@@ -8365,12 +8920,13 @@ fn publish_closed_manual(receipt:ManualCaptureReceipt,staging:Option<PathBuf>,ou
     if !current(){return Err("Recording publication authorization revoked");}
     permit.advance_save_job(SaveJobPhase::VerifyingClip);
     if remux && encoded_game_audio(&probe,&tmp,&current)==Some(source_audio)
-        && let Some((ms,frames))=verify_video_decode(&ffmpeg,&probe,&tmp,&current,true)
-        && receipt.accepts_remux((raw_ms,raw_frames),(ms,frames))
+        && let Some((mp4_probe_ms,frames))=verify_video_decode(&ffmpeg,&probe,&tmp,&current,true)
+        && let Some(mp4_video)=probe_manual_clip_av(&probe,&tmp,frames,mp4_probe_ms,receipt.audio,true,&current)
+        && receipt.accepts_remux((raw_ms,raw_frames),(mp4_video.duration_ms,frames))
         && fs::File::open(&tmp).and_then(|f|f.sync_all()).is_ok(){
         let candidate=TrimSourceStamp::read(&tmp)?;
         return quota.publish(&root,&tmp,candidate,&out,permit,source_current,
-            ||publish_finished_clip(&root,&tmp,candidate,&out,ms,scope,job_id,permit));
+            ||publish_finished_clip(&root,&tmp,candidate,&out,mp4_video.duration_ms,scope,job_id,permit));
     }
     // Reclaim any partial/rejected remux bytes before attempting the MKV fallback.
     drop(work);
@@ -8532,6 +9088,9 @@ fn spawn_ring_pruner(
                     let floor=s.last_end.unwrap_or_default().saturating_sub(window);
                     while let Some(seg)=s.closed.front(){
                         if used<=budget&&s.closed.len()<=count_limit&&seg.end_ms>floor{break;}
+                        // Propagate real volume errors (missing/unmounted, read-only,
+                        // permission denied, EIO) before reporting integrity failure.
+                        let _ = fs::symlink_metadata(&seg.path)?;
                         // A changed closed file is an integrity failure, not an
                         // invitation to unlink a path we no longer own.
                         if TrimSourceStamp::read(&seg.path).ok()!=Some(seg.stamp){return Err(io::Error::other("closed segment changed"));}
@@ -8981,19 +9540,27 @@ mod tests {
     fn w52_recording_writeback_preserves_only_proven_os_space_causes() {
         use io::ErrorKind;
         for (kind, expected) in [
-            (ErrorKind::StorageFull, "Recording destination volume is full"),
-            (ErrorKind::QuotaExceeded, "Recording destination filesystem quota exceeded"),
-            (ErrorKind::PermissionDenied, "Replay writeback failed"),
+            (ErrorKind::StorageFull, RECORDING_VOLUME_FULL),
+            (ErrorKind::QuotaExceeded, RECORDING_FILESYSTEM_QUOTA),
+            (ErrorKind::ReadOnlyFilesystem, RECORDING_VOLUME_READ_ONLY),
+            (ErrorKind::NotFound, RECORDING_VOLUME_MISSING),
+            (ErrorKind::PermissionDenied, RECORDING_VOLUME_PERMISSION_DENIED),
             (ErrorKind::Other, "Replay writeback failed"),
         ] {
             assert_eq!(recording_io_reason(io::Error::from(kind), "Replay writeback failed"), expected);
         }
         #[cfg(target_os = "linux")]
         for (errno, expected) in [
-            (libc::ENOSPC, "Recording destination volume is full"),
-            (libc::EDQUOT, "Recording destination filesystem quota exceeded"),
-            (libc::EACCES, "Replay writeback failed"),
-            (libc::EIO, "Replay writeback failed"),
+            (libc::ENOSPC, RECORDING_VOLUME_FULL),
+            (libc::EDQUOT, RECORDING_FILESYSTEM_QUOTA),
+            (libc::EROFS, RECORDING_VOLUME_READ_ONLY),
+            (libc::ENOENT, RECORDING_VOLUME_MISSING),
+            (libc::ENODEV, RECORDING_VOLUME_MISSING),
+            (libc::ENXIO, RECORDING_VOLUME_MISSING),
+            (libc::ESTALE, RECORDING_VOLUME_MISSING),
+            (libc::EACCES, RECORDING_VOLUME_PERMISSION_DENIED),
+            (libc::EIO, RECORDING_VOLUME_IO_ERROR),
+            (libc::EINVAL, "Replay writeback failed"),
         ] {
             assert_eq!(recording_io_reason(io::Error::from_raw_os_error(errno), "Replay writeback failed"), expected);
         }
@@ -9695,6 +10262,12 @@ mod tests {
             "Replay stopped: storage quota or segment integrity error",
             "Unable to start replay capture worker",
             "Unable to start replay stop worker",
+            RECORDING_VOLUME_FULL,
+            RECORDING_FILESYSTEM_QUOTA,
+            RECORDING_VOLUME_READ_ONLY,
+            RECORDING_VOLUME_MISSING,
+            RECORDING_VOLUME_PERMISSION_DENIED,
+            RECORDING_VOLUME_IO_ERROR,
         ];
         for lang in i18n::Lang::ALL {
             for key in expected {
@@ -9808,6 +10381,126 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn m29x_resolved_trim_source_duration_handles_owned_fallback_and_bounds() {
+        assert_eq!(RecordingManager::resolved_trim_source_duration_ms(None, Some(4_500)), Some(4_500));
+        assert_eq!(RecordingManager::resolved_trim_source_duration_ms(Some(10_000), Some(4_500)), Some(4_500));
+        assert_eq!(RecordingManager::resolved_trim_source_duration_ms(Some(3_000), Some(4_500)), Some(3_000));
+        assert_eq!(RecordingManager::resolved_trim_source_duration_ms(None, Some(0)), None);
+        assert_eq!(RecordingManager::resolved_trim_source_duration_ms(Some(5_000), Some(0)), None);
+        assert_eq!(RecordingManager::resolved_trim_source_duration_ms(None, None), None);
+        assert_eq!(RecordingManager::resolved_trim_source_duration_ms(Some(0), None), None);
+        assert_eq!(RecordingManager::resolved_trim_source_duration_ms(Some(5_000), None), Some(5_000));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m29x_trim_owned_mkv_missing_info_duration_falls_back_to_verified_receipt() {
+        use std::os::unix::fs::PermissionsExt;
+        fn synthetic_ebml_mkv(duration_ms: Option<u64>) -> Vec<u8> {
+            let mut info = vec![0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40];
+            if let Some(ms) = duration_ms {
+                info.extend_from_slice(&[0x44, 0x89, 0x88]);
+                info.extend_from_slice(&(ms as f64).to_be_bytes());
+            }
+            let mut segment = vec![0x15, 0x49, 0xA9, 0x66, 0x80 | (info.len() as u8)];
+            segment.extend_from_slice(&info);
+            let mut bytes = vec![
+                0x1A, 0x45, 0xDF, 0xA3, 0x80,
+                0x18, 0x53, 0x80, 0x67, 0x80 | (segment.len() as u8),
+            ];
+            bytes.extend_from_slice(&segment);
+            bytes
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let scope = RecordingScope { account: 9, app_id: 42, session: 7, output: "synthetic".into() };
+        let quota = PublicationQuota::new(root.to_owned(), Arc::new(AtomicU64::new(1 << 20)), 1 << 20, 1 << 20);
+        let permit = PublicationPermit::new();
+
+        // 1. Owned fallback MKV missing EBML Info.Duration + SHA-256 verified receipt.
+        let mkv_missing = root.join("aurora_clip_42_1000_0.mkv");
+        fs::write(&mkv_missing, synthetic_ebml_mkv(None)).unwrap();
+        fs::set_permissions(&mkv_missing, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            local::media_manager::clip_trim_limit_ms(&mut fs::File::open(&mkv_missing).unwrap()),
+            None
+        );
+        let asset_missing = persist_published_asset(root, &scope, 701, &mkv_missing, 4_500).unwrap();
+        let stamp_missing = TrimSourceStamp::read(&mkv_missing).unwrap();
+        let published = OnceLock::new();
+        assert_eq!(
+            RecordingManager::trim_clip_in_root(
+                root,
+                &mkv_missing,
+                stamp_missing,
+                ClipTrimRangeMs { start_ms: 0, end_ms: 4_501 },
+                Some((&asset_missing, 702, &permit, &quota, &published)),
+                || true,
+            ),
+            Err(i18n::t!("Trim end exceeds source duration"))
+        );
+        let admitted_err = RecordingManager::trim_clip_in_root(
+            root,
+            &mkv_missing,
+            stamp_missing,
+            ClipTrimRangeMs { start_ms: 500, end_ms: 4_500 },
+            Some((&asset_missing, 703, &permit, &quota, &published)),
+            || true,
+        )
+        .unwrap_err();
+        assert_ne!(admitted_err, i18n::t!("Duration unknown"));
+        assert_ne!(admitted_err, i18n::t!("Trim end exceeds source duration"));
+
+        // 2. Owned MKV whose container Info.Duration (10_000 ms) exceeds receipt (4_500 ms).
+        let mkv_longer = root.join("aurora_clip_42_1000_1.mkv");
+        fs::write(&mkv_longer, synthetic_ebml_mkv(Some(10_000))).unwrap();
+        fs::set_permissions(&mkv_longer, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            local::media_manager::clip_trim_limit_ms(&mut fs::File::open(&mkv_longer).unwrap()),
+            Some(10_000)
+        );
+        let asset_longer = persist_published_asset(root, &scope, 704, &mkv_longer, 4_500).unwrap();
+        let stamp_longer = TrimSourceStamp::read(&mkv_longer).unwrap();
+        assert_eq!(
+            RecordingManager::trim_clip_in_root(
+                root,
+                &mkv_longer,
+                stamp_longer,
+                ClipTrimRangeMs { start_ms: 0, end_ms: 4_501 },
+                Some((&asset_longer, 705, &permit, &quota, &published)),
+                || true,
+            ),
+            Err(i18n::t!("Trim end exceeds source duration"))
+        );
+        let bounded_err = RecordingManager::trim_clip_in_root(
+            root,
+            &mkv_longer,
+            stamp_longer,
+            ClipTrimRangeMs { start_ms: 0, end_ms: 4_500 },
+            Some((&asset_longer, 706, &permit, &quota, &published)),
+            || true,
+        )
+        .unwrap_err();
+        assert_ne!(bounded_err, i18n::t!("Duration unknown"));
+        assert_ne!(bounded_err, i18n::t!("Trim end exceeds source duration"));
+
+        // 3. Unowned MKV missing EBML Info.Duration still fails with Duration unknown.
+        assert_eq!(
+            RecordingManager::trim_clip_in_root(
+                root,
+                &mkv_missing,
+                stamp_missing,
+                ClipTrimRangeMs { start_ms: 0, end_ms: 1_000 },
+                None,
+                || true,
+            ),
+            Err(i18n::t!("Duration unknown"))
+        );
     }
 
     #[test]
@@ -10509,6 +11202,118 @@ mod ui_w09_k3_scope_tests{
         assert_eq!(replay_output_video_duration_ms(&short.replace("0.033000|flags=K__","N/A|flags=K__"),110),None);
         assert_eq!(replay_output_video_duration_ms(&short.replace("flags=K__","flags=K_C"),110),None);
         assert_eq!(replay_output_video_duration_ms(&format!("{short}{last}"),110),None);
+    }
+
+    #[test]
+    fn m29x_manual_clip_duration_uses_video_packets_and_rejects_stretched_mp4_metadata() {
+        // Normal manual clip exceeding the 30s replay ceiling (45s = 450 * 100ms frames).
+        let mut long_video = String::new();
+        for i in 0..450u64 {
+            let flags = if i == 0 { "K__" } else { "___" };
+            long_video.push_str(&format!(
+                "packet|pts_time={}|duration_time=0.100000|flags={flags}\n",
+                replay_microseconds_text(i * 100_000)
+            ));
+        }
+        long_video.push_str("format|start_time=0.000000\n");
+        let long_cov = manual_output_video_coverage(&long_video, 450).unwrap();
+        assert_eq!(long_cov.duration_ms, 45_000);
+        assert!(manual_mp4_metadata_valid(45_000, 45_000));
+        assert!(manual_mp4_metadata_valid(45_000, 44_998));
+        assert!(!manual_mp4_metadata_valid(45_000, 45_003));
+        assert_eq!(
+            verify_manual_video_and_audio(&long_video, 450, Some(45_000), None).map(|v| v.duration_ms),
+            Some(45_000)
+        );
+        // Stretched container/AAC-tail MP4 metadata fails verification.
+        assert!(verify_manual_video_and_audio(&long_video, 450, Some(48_500), None).is_none());
+        // Dropped decoded frame count or missing terminal duration fails closed.
+        assert!(manual_output_video_coverage(&long_video, 449).is_none());
+        let missing_last = long_video.replacen(
+            "packet|pts_time=44.900000|duration_time=0.100000|flags=___",
+            "packet|pts_time=44.900000|duration_time=N/A|flags=___",
+            1,
+        );
+        assert!(manual_output_video_coverage(&missing_last, 450).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m29x_game_switch_stops_orphan_ring_and_clears_residual_sealed_manual() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = manager(dir.path());
+        let game_a = scope(10, 42, 3, "DSI-1");
+        let game_b = scope(10, 43, 4, "DSI-1");
+
+        // 1. background_armed=false with a still-live ring must stop on game switch.
+        mgr.observe_running_scope(Some(game_a.clone()));
+        let ring_root = dir.path().join("recordings").join(RING_SUBDIR_NAME);
+        fs::create_dir_all(&ring_root).unwrap();
+        let session_dir = Arc::new(tempfile::Builder::new().prefix("session-").tempdir_in(&ring_root).unwrap());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let ledger = Arc::new(ReplayLedger::new(session_dir.path().to_owned(), next_ring_segment_prefix(game_a.session)));
+        mgr.background_armed = false;
+        mgr.ring = Some(RingCapture {
+            limits: Arc::new(Mutex::new((15, 1 << 20))),
+            stop_flag: Arc::clone(&stop_flag),
+            video: mgr.config.video(),
+            expected_audio: false,
+            started_unix_secs: 1,
+            worker: None,
+            directory: session_dir,
+            children: Arc::new(Mutex::new(vec![Capture::FrozenFixture])),
+            ledger,
+        });
+        mgr.observe_running_scope(Some(game_b.clone()));
+        assert!(mgr.ring.is_none());
+        assert!(stop_flag.load(Ordering::Acquire));
+        assert_eq!(mgr.running_scope().as_ref(), Some(&game_b));
+
+        // Also cover background_armed=false with a live pending_ring on game switch.
+        let pending_cancelled = Arc::new(AtomicBool::new(false));
+        let pending_finished = Arc::new(AtomicBool::new(true));
+        mgr.background_armed = false;
+        mgr.pending_ring = Some(PendingRing {
+            cancelled: Arc::clone(&pending_cancelled),
+            finished: pending_finished,
+            result: Arc::new(Mutex::new(None)),
+        });
+        mgr.observe_running_scope(Some(game_a.clone()));
+        assert!(mgr.pending_ring.is_none());
+        assert!(pending_cancelled.load(Ordering::Acquire));
+
+        // 2. covered=None with residual sealed_manual / cover_offer must clear on direct switch to game B.
+        let manual_dir = Arc::new(tempfile::tempdir_in(dir.path()).unwrap());
+        let manual_weak = Arc::downgrade(&manual_dir);
+        mgr.covered = None;
+        mgr.sealed_manual = Some(SealedManual {
+            scope: game_a.clone(),
+            ticket: 88,
+            expires: Instant::now() + Duration::from_secs(20),
+            staging: manual_dir.path().join("capture.mkv"),
+            output: dir.path().join("recordings").join("never.mp4"),
+            directory: manual_dir,
+            max_bytes: 4096,
+            remaining: 4096,
+            closed: std::thread::spawn(|| Err("synthetic")),
+        });
+        let offer_permit = PublicationPermit::new();
+        mgr.cover_offer = Some(CoveredReplayOffer {
+            scope: game_a.clone(),
+            expires: Instant::now() + Duration::from_secs(20),
+            configured_mode: RecordingMode::Background,
+            ceiling: 4096,
+            budget: 4096,
+            audio: false,
+            permit: offer_permit.clone(),
+            source: None,
+        });
+        mgr.observe_running_scope(Some(game_b.clone()));
+        assert!(mgr.sealed_manual.is_none());
+        assert!(mgr.sealed_manual_ticket(&game_a).is_none());
+        assert!(manual_weak.upgrade().is_none());
+        assert!(mgr.cover_offer.is_none());
+        assert!(!offer_permit.valid());
     }
     #[test]
     fn w52_manual_terminal_count_must_survive_capture_and_stream_copy() {
@@ -11841,6 +12646,110 @@ mod ui_w10_rolling_replay_tests{
         assert!(l.append_closed(&format!("{name},2.500,4.000")).is_err());
         assert!(l.note_frame(base+Duration::from_millis(4100),wall+Duration::from_millis(4500)).is_err());
         assert!(l.admit_at(30,base+Duration::from_millis(4100)).is_err());assert!(!l.healthy());
+
+        // Zero-byte closed .ts segment must fail immediately without advancing
+        // next_seq/last_end/closed, marking the ledger unhealthy with a known key.
+        let dir_zero = tempfile::tempdir().unwrap();
+        let l_zero = ledger(dir_zero.path());
+        frame_range(&l_zero, base, wall, 0, 40);
+        closed(&l_zero, 0, 0, 2000);
+        let empty_name = format!("{PREFIX}000001.ts");
+        fs::write(dir_zero.path().join(&empty_name), b"").unwrap();
+        let zero_err = l_zero.append_closed(&format!("{empty_name},2.000,4.000")).unwrap_err();
+        assert_eq!(zero_err, "Replay stopped: storage quota or segment integrity error");
+        assert_eq!(capture_reason_key(zero_err, CaptureStatusKind::ReplayFailure), zero_err);
+        {
+            let s = l_zero.state.lock().unwrap();
+            assert_eq!(s.next_seq, 1);
+            assert_eq!(s.last_end, Some(2000));
+            assert_eq!(s.closed.len(), 1);
+            assert_eq!(s.error, Some(zero_err));
+        }
+        assert!(!l_zero.healthy());
+        assert_eq!(l_zero.failure_reason(), Some(zero_err));
+        assert!(l_zero.admit_at(30, base + Duration::from_millis(4000)).is_err());
+
+        // Recheck path: segment becomes 0 bytes while append_closed_until waits.
+        let dir_recheck = tempfile::tempdir().unwrap();
+        let l_recheck = ledger(dir_recheck.path());
+        source_range(&l_recheck, base, 0, 19);
+        let seg0 = format!("{PREFIX}000000.ts");
+        fs::write(dir_recheck.path().join(&seg0), b"fixture-0").unwrap();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let l_ref = &l_recheck;
+            let row = format!("{seg0},0.000,2.000");
+            scope.spawn(move || {
+                entered.send(()).unwrap();
+                done_tx.send(l_ref.append_closed_until(&row, Instant::now() + Duration::from_secs(2))).unwrap();
+            });
+            started.recv_timeout(Duration::from_secs(1)).unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+            fs::write(dir_recheck.path().join(&seg0), b"").unwrap();
+            l_recheck.note_source_frame(base + Duration::from_millis(2000), 1_000_000 + 20 * 100_000_000).unwrap();
+        });
+        let recheck_err = done_rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap_err();
+        assert_eq!(recheck_err, "Replay stopped: storage quota or segment integrity error");
+        {
+            let s = l_recheck.state.lock().unwrap();
+            assert_eq!(s.next_seq, 0);
+            assert_eq!(s.last_end, None);
+            assert!(s.closed.is_empty());
+            assert_eq!(s.error, Some(recheck_err));
+        }
+        assert!(!l_recheck.healthy());
+    }
+
+    #[test]
+    fn m29x_same_second_ring_prefixes_are_unique_and_isolate_foreign_segments() {
+        let p1 = next_ring_segment_prefix(42);
+        let p2 = next_ring_segment_prefix(42);
+        let p3 = next_ring_segment_prefix(43);
+        assert_ne!(p1, p2);
+        assert_ne!(p1, p3);
+        assert_ne!(p2, p3);
+        for prefix in [&p1, &p2, &p3] {
+            assert!(is_ring_segment_extension(Path::new(&format!("{prefix}000000.ts"))));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let next_ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), p2.clone()));
+        let now = Instant::now();
+        source_range(&next_ledger, now, 0, 20);
+        let old_seg = format!("{p1}000000.ts");
+        fs::write(dir.path().join(&old_seg), b"old-session-segment").unwrap();
+        assert_eq!(
+            next_ledger.append_closed(&format!("{old_seg},0.000,2.000")),
+            Err("Foreign replay segment")
+        );
+        assert!(next_ledger.state.lock().unwrap().closed.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m29x_covered_save_failure_clears_covered_scope() {
+        assert!(find_executable_in_path("ffprobe").is_some(), "needs ffprobe");
+        let root = tempfile::tempdir().unwrap();
+        let (mut m, owner, l, _) = w50_cover_setup(root.path(), Some(b"fixture"));
+        m.backend_override.as_mut().unwrap().recorder = Some(RecorderBackend::NativeGameCaptureFfmpeg {
+            ffmpeg: PathBuf::from("synthetic-ffmpeg"),
+            encoder: VideoEncoder::Mpeg4,
+        });
+        m.fence_replay_offer_for_cover(&owner);
+        assert_eq!(m.covered_replay_scope(), Some(&owner));
+        let offer_permit = m.cover_offer.as_ref().unwrap().permit.clone();
+        // Expire source history so restrict_cover_tail(1) fails after cover_offer.take().
+        l.state.lock().unwrap().accepted_source_ms.clear();
+        assert_eq!(
+            m.save_covered_replay_scoped(&owner, 1).err(),
+            Some("Replay source coverage expired")
+        );
+        assert!(m.cover_offer.is_none());
+        assert!(m.covered.is_none());
+        assert!(m.covered_replay_scope().is_none());
+        assert!(!offer_permit.valid());
+        m.observe_covered_scope(&owner);
+        assert!(m.covered_replay_scope().is_none());
     }
     #[test]
     fn ui_w12_sealed_tail_does_not_wait_for_or_admit_post_cover_frames(){
@@ -14013,5 +14922,154 @@ mod m28o_replay_stop_disk_tests {
         );
         assert_eq!(outcome.err(), Some("Recording produced no video data"));
         assert!(!manual_grant.manual_pcm.tail_current());
+    }
+
+    #[test]
+    fn m29x_volume_faults_classify_disk_errors_and_never_keep_replay_tempdir() {
+        for (kind, expected) in [
+            (io::ErrorKind::StorageFull, RECORDING_VOLUME_FULL),
+            (io::ErrorKind::QuotaExceeded, RECORDING_FILESYSTEM_QUOTA),
+            (io::ErrorKind::ReadOnlyFilesystem, RECORDING_VOLUME_READ_ONLY),
+            (io::ErrorKind::NotFound, RECORDING_VOLUME_MISSING),
+            (io::ErrorKind::PermissionDenied, RECORDING_VOLUME_PERMISSION_DENIED),
+        ] {
+            assert_eq!(recording_io_reason(io::Error::from(kind), "fallback"), expected);
+            assert!(recording_storage_fault(expected));
+        }
+
+        // On ENOSPC / EDQUOT / read-only / missing / permission / EIO failure,
+        // export_live_tail must never call work.keep() so .replay-* is freed.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("recordings");
+        ensure_safe_directory(&root).unwrap();
+        let permit = PublicationPermit::new().for_managed_save();
+        for fault in [
+            RECORDING_VOLUME_FULL,
+            RECORDING_FILESYSTEM_QUOTA,
+            RECORDING_VOLUME_READ_ONLY,
+            RECORDING_VOLUME_MISSING,
+            RECORDING_VOLUME_PERMISSION_DENIED,
+            RECORDING_VOLUME_IO_ERROR,
+        ] {
+            let recovery = {
+                let work = tempfile::Builder::new().prefix(".replay-").tempdir_in(&root).unwrap();
+                fs::write(work.path().join("ring_777_000000.ts"), b"copied-segment").unwrap();
+                fs::write(work.path().join("tail.mp4"), b"partial-tail").unwrap();
+                assert!(!should_keep_replay_work_on_error(fault, true, &permit, true));
+                if should_keep_replay_work_on_error(fault, true, &permit, true) {
+                    Some(work.keep())
+                } else {
+                    None
+                }
+            };
+            assert!(recovery.is_none());
+            let leftover = fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".replay-")));
+            assert!(!leftover, "storage fault {fault} must not leave .replay-* behind");
+        }
+        assert!(should_keep_replay_work_on_error(
+            "Failed to export actual replay interval",
+            true,
+            &permit,
+            true
+        ));
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (errno, expected) in [
+                (libc::EROFS, RECORDING_VOLUME_READ_ONLY),
+                (libc::ENOENT, RECORDING_VOLUME_MISSING),
+                (libc::ENODEV, RECORDING_VOLUME_MISSING),
+                (libc::ENXIO, RECORDING_VOLUME_MISSING),
+                (libc::ESTALE, RECORDING_VOLUME_MISSING),
+                (libc::EACCES, RECORDING_VOLUME_PERMISSION_DENIED),
+                (libc::EIO, RECORDING_VOLUME_IO_ERROR),
+            ] {
+                assert_eq!(recording_io_reason(io::Error::from_raw_os_error(errno), "fallback"), expected);
+            }
+
+            if unsafe { libc::geteuid() } != 0 {
+                // Real export_live_tail against a read-only recordings root surfaces
+                // permission denied and leaves zero .replay-* directories.
+                let ring_root = dir.path().join("ring-src");
+                fs::create_dir_all(&ring_root).unwrap();
+                let ring_dir = Arc::new(
+                    tempfile::Builder::new().prefix("session-").tempdir_in(&ring_root).unwrap(),
+                );
+                let ledger = Arc::new(ReplayLedger::new(
+                    ring_dir.path().to_owned(),
+                    "ring_777_".into(),
+                ));
+                let now = Instant::now();
+                for i in 0..=20u64 {
+                    ledger
+                        .note_source_frame(now + Duration::from_millis(i * 100), 1_000_000 + i * 100_000_000)
+                        .unwrap();
+                }
+                let seg_name = "ring_777_000000.ts";
+                fs::write(ring_dir.path().join(seg_name), b"synthetic-ts").unwrap();
+                ledger.append_closed(&format!("{seg_name},0.000,2.000")).unwrap();
+                let read = ledger.admit_at(2, now + Duration::from_millis(2_000)).unwrap();
+
+                let ro_root = dir.path().join("ro-recordings");
+                ensure_safe_directory(&ro_root).unwrap();
+                let target = ro_root.join("aurora_replay_42_100_0.mp4");
+                let quota = PublicationQuota::new(
+                    ro_root.clone(),
+                    Arc::new(AtomicU64::new(1 << 20)),
+                    1 << 20,
+                    1 << 20,
+                );
+                let export_permit = PublicationPermit::new().for_managed_save();
+                let owner = scope(9);
+                fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o500)).unwrap();
+                let (res, rec) = export_live_tail(
+                    Path::new("synthetic-ffmpeg"),
+                    Path::new("synthetic-ffprobe"),
+                    VideoEncoder::X264,
+                    None,
+                    read,
+                    ring_dir,
+                    &ro_root,
+                    &target,
+                    &export_permit,
+                    &owner,
+                    77,
+                    &quota,
+                    false,
+                );
+                fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o700)).unwrap();
+                assert_eq!(res.err(), Some(RECORDING_VOLUME_PERMISSION_DENIED));
+                assert!(rec.is_none());
+                assert!(!fs::read_dir(&ro_root).unwrap().flatten().any(|e| {
+                    e.file_name().to_str().is_some_and(|n| n.starts_with(".replay-"))
+                }));
+
+                // PublicationQuota::publish propagates real PermissionDenied instead
+                // of swallowing io::Error into "Recording quota unavailable".
+                let stage_dir = ro_root.join(".replay-stage");
+                ensure_safe_directory(&stage_dir).unwrap();
+                let stage_file = stage_dir.join("tail.mp4");
+                fs::write(&stage_file, b"synthetic-staged").unwrap();
+                fs::set_permissions(&stage_file, fs::Permissions::from_mode(0o600)).unwrap();
+                let stamp = TrimSourceStamp::read(&stage_file).unwrap();
+                let pub_permit = PublicationPermit::new();
+                fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o100)).unwrap();
+                let pub_res = quota.publish(
+                    &ro_root,
+                    &stage_file,
+                    stamp,
+                    &target,
+                    &pub_permit,
+                    || Ok(()),
+                    || Ok(()),
+                );
+                fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o700)).unwrap();
+                assert_eq!(pub_res, Err(RECORDING_VOLUME_PERMISSION_DENIED));
+            }
+        }
     }
 }

@@ -7800,3 +7800,9 @@
 "and {n} more files|few" = "и ещё {n} файла"
 "{n} conflicting file · Review before syncing" = "{n} файл с конфликтом · Проверьте перед синхронизацией"
 "{n} conflicting files · Review before syncing|few" = "{n} файла с конфликтом · Проверьте перед синхронизацией"
+
+# M29X: recording destination storage / volume errors.
+"Recording destination is read-only" = "Том назначения записи доступен только для чтения"
+"Recording destination is missing or unmounted" = "Том назначения записи отсутствует или отключён"
+"Recording destination permission denied" = "Нет прав доступа к тому назначения записи"
+"Recording destination I/O error" = "Ошибка ввода-вывода тома назначения записи"

@@ -7677,3 +7677,9 @@
 "{n} file" = "{n} fichier"
 "and {n} more file" = "et {n} autre fichier"
 "{n} conflicting file · Review before syncing" = "{n} fichier en conflit · Examiner avant de synchroniser"
+
+# M29X: recording destination storage / volume errors.
+"Recording destination is read-only" = "La destination d’enregistrement est en lecture seule"
+"Recording destination is missing or unmounted" = "La destination d’enregistrement est introuvable ou démontée"
+"Recording destination permission denied" = "Accès refusé à la destination d’enregistrement"
+"Recording destination I/O error" = "Erreur d’E/S sur la destination d’enregistrement"

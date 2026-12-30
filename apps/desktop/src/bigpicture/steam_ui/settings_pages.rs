@@ -8116,6 +8116,21 @@ mod categories {
             list
         }
 
+        pub(in crate::bigpicture::settings) fn recording_steam_usage_text(
+            usage: Option<Result<recording::RecordingUsage, &'static str>>,
+        ) -> String {
+            match usage {
+                Some(Ok(u)) => format!(
+                    "{} · {}: {}",
+                    recording::format_size_bytes(u.saved_bytes.saturating_add(u.ring_bytes)),
+                    t!("Saved recordings"),
+                    u.saved_count
+                ),
+                Some(Err(reason)) => i18n::tr(reason).into(),
+                None => t!("Measuring local recording usage").into(),
+            }
+        }
+
         fn recording_steam_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Vec<Row> {
             use recording::{RecordingManager, RecordingMode};
             // Keep the Steam layout, but share the authorization-sensitive
@@ -8159,12 +8174,7 @@ mod categories {
             }
             if let Some(row) = mode_row { out.insert(0, row); }
             let info = |label: &str, value: String| Row::Info { label: label.into(), value };
-            let usage_text = match usage {
-                Some(Ok(u)) => format!("{} · {}: {}", recording::format_size_bytes(u.saved_bytes.saturating_add(u.ring_bytes)),
-                    t!("Saved recordings"), u.saved_count),
-                Some(Err(reason)) => reason.into(),
-                None => t!("Measuring local recording usage").into(),
-            };
+            let usage_text = Self::recording_steam_usage_text(usage);
             if !quiet {
                 out.push(info(if mode == RecordingMode::Off && manager_quiet && no_session {
                     t!("Background recording is off")
@@ -10949,6 +10959,45 @@ mod wave89_settings_parity_tests {
         assert!((layout.list.top() + downloads.top + downloads.height - 998.97).abs() < 0.1);
         assert!(layout.list.top() + cloud.top < layout.list.bottom());
         assert!(layout.list.top() + cloud.top + cloud.height > layout.list.bottom());
+    }
+
+    #[test]
+    fn m29x_recording_steam_usage_errors_are_localized_in_every_language() {
+        use crate::bigpicture::system::recording::RecordingUsage;
+        let reasons = [
+            "Unable to read local recording usage",
+            "Local recording directory is unavailable",
+            "Recording destination volume is full",
+            "Recording destination filesystem quota exceeded",
+            "Recording destination is read-only",
+            "Recording destination is missing or unmounted",
+            "Recording destination permission denied",
+            "Recording destination I/O error",
+        ];
+        for reason in reasons {
+            assert_eq!(
+                SettingsPageLayout::recording_steam_usage_text(Some(Err(reason))),
+                i18n::tr(reason),
+                "non-Off usage error must localize via i18n::tr for {reason}"
+            );
+            for lang in i18n::Lang::ALL {
+                let translated = i18n::tr_for_language(lang, reason);
+                assert!(!translated.trim().is_empty(), "empty translation for {reason} in {lang:?}");
+                if lang != i18n::Lang::English {
+                    assert_ne!(translated, reason, "untranslated {reason} in {lang:?}");
+                }
+            }
+        }
+        let ok_text = SettingsPageLayout::recording_steam_usage_text(Some(Ok(RecordingUsage {
+            saved_count: 2,
+            saved_bytes: 2 * 1024 * 1024,
+            ring_bytes: 0,
+        })));
+        assert!(ok_text.contains("2.0 MB") && ok_text.contains(": 2"));
+        assert_eq!(
+            SettingsPageLayout::recording_steam_usage_text(None),
+            i18n::t!("Measuring local recording usage")
+        );
     }
 }
 

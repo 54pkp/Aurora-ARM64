@@ -7671,3 +7671,9 @@
 "{n} file" = "{n} 个文件"
 "and {n} more file" = "另有 {n} 个文件"
 "{n} conflicting file · Review before syncing" = "{n} 个冲突文件 · 同步前请先查看"
+
+# M29X: recording destination storage / volume errors.
+"Recording destination is read-only" = "录制目标位置为只读"
+"Recording destination is missing or unmounted" = "录制目标位置不存在或已卸载"
+"Recording destination permission denied" = "没有访问录制目标位置的权限"
+"Recording destination I/O error" = "录制目标位置发生 I/O 错误"
