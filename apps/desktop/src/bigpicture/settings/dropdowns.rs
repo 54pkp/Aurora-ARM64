@@ -4277,6 +4277,33 @@ impl W21BodyInput {
             .then_some(delta)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn charge_threshold_step(
+        &self,
+        ui: &Ui,
+        id: Id,
+        hit: &Hit,
+        (row, controls): (Rect, Rect),
+        pending: Option<i32>,
+        arrow_taps: (bool, bool),
+        at_limits: (bool, bool),
+    ) -> Option<i32> {
+        // A/Enter is reveal-only. Pointer adjustment is exclusively the
+        // existing same-hit arrow release; directional input must be current.
+        self.reveal_range(ui, id, hit, row, controls);
+        let pending = self.step(ui, id, hit, row, Some(controls), pending);
+        recording_slider_input_delta(self.direction, pending, arrow_taps, at_limits)
+    }
+
+    fn charge_threshold_arrow(&self, ui: &Ui, id: Id, rect: Rect,
+        response: Option<&egui::Response>, clicked: bool, scope: Option<Id>) -> bool
+    {
+        // Still visit a retired same-ID contact to invalidate it. Scope loss
+        // must not become a new unscoped release on a replacement power row.
+        self.pointer_scoped(ui, id, if scope.is_some() { rect } else { Rect::NOTHING },
+            response, clicked && scope.is_some(), self.clip, scope)
+    }
+
     pub(super) fn pointer(
         &self, ui: &Ui, id: Id, rect: Rect, response: Option<&egui::Response>, clicked: bool,
     ) -> bool {
@@ -5001,6 +5028,108 @@ mod w21_settings_body_tests {
             assert_eq!(body.step(ui, id, &confirm_hit(), row, Some(track), Some(1)), Some(1));
             assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_charge_threshold_reveal_and_focus_never_emit_an_adjustment() {
+        let id = Id::new("w52-charge-range");
+        let cue = Id::unique("w21-settings-body-confirm");
+        for s in [1.0, 1.42, 1.50] {
+            let ctx = egui::Context::default();
+            let clip = r(0., 0., 320. * s, 80. * s);
+            let row = r(0., 10. * s, 320. * s, 40. * s);
+            let arrows = r(190. * s, 10. * s, 120. * s, 40. * s);
+            let shift = vec2(0., 48. * s);
+            let hidden = row.translate(shift);
+            let clipped = arrows.translate(shift);
+            let mut focus = confirm_hit();
+            focus.activated = false;
+            for (hit, target, controls, direction, pending, scrolling, expected, reveal) in [
+                (&focus, row, arrows, None, None, false, None, None),
+                (&confirm_hit(), row, arrows, None, None, false, None, None),
+                (&confirm_hit(), hidden, clipped, None, None, false, None, Some((id, hidden))),
+                (&confirm_hit(), row, arrows, Some(Dir::Right), Some(1), false, None, None),
+                (&focus, row, arrows, Some(Dir::Right), Some(2), false, None, None),
+                (&focus, hidden, clipped, Some(Dir::Right), Some(1), false, None, Some((id, hidden))),
+                (&focus, row, arrows, Some(Dir::Left), Some(-1), true, None, None),
+                (&focus, row, arrows, Some(Dir::Left), Some(-1), false, Some(-1), None),
+                (&focus, row, arrows, Some(Dir::Right), Some(1), false, Some(1), None),
+            ] {
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let body = input(clip, scrolling, direction);
+                    assert_eq!(body.charge_threshold_step(ui, id, hit, (target, controls), pending,
+                        (false, false), (false, false)), expected);
+                    assert_eq!(body.reveal.get(), reveal);
+                    assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
+                    if expected.is_some() {
+                        assert_eq!(body.charge_threshold_step(ui, id, hit, (target, controls), pending,
+                            (false, false), (false, false)), None, "no second step in the same frame");
+                    }
+                }).textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w52_charge_threshold_accepted_arrow_release_is_directional_and_stops_at_the_end() {
+        let ctx = egui::Context::default();
+        let id = Id::new("w52-charge-arrow");
+        let clip = r(0., 0., 320., 100.);
+        let row = r(0., 10., 320., 44.);
+        let (_, _, _, left, right) = choice_arrow_geometry(298.0, row.center().y, row.height(), 35.0, 1.0);
+        let controls = left.union(right);
+        let mut focus = confirm_hit();
+        focus.activated = false;
+        for (taps, limits, direction, expected) in [
+            ((true, false), (false, false), None, Some(-1)),
+            ((false, true), (false, false), None, Some(1)),
+            ((true, false), (true, false), None, None),
+            ((false, true), (false, true), None, None),
+            ((true, false), (true, true), None, None),
+            ((true, true), (false, false), None, None),
+            ((true, false), (false, false), Some(Dir::Up), None),
+        ] {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let body = input(clip, false, direction);
+                assert_eq!(body.charge_threshold_step(ui, id, &focus, (row, controls), None,
+                    taps, limits), expected);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_m25g_charge_threshold_old_touch_cannot_step_replacement_or_unavailable_receipt() {
+        let id = Id::new("charge-threshold-increment-fixture");
+        let old = Id::new("old exact receipt");
+        let fresh = Id::new("fresh exact receipt");
+        let clip = r(0., 0., 320., 100.);
+        let row = r(0., 10., 320., 44.);
+        let (_, _, _, _left, arrow) = choice_arrow_geometry(298.0, row.center().y, row.height(), 35.0, 1.0);
+        let point = arrow.center();
+        let event = |pressed| egui::Event::PointerButton { pos: point, pressed,
+            button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        for replacement in [None, Some(fresh), Some(old)] {
+            let ctx = egui::Context::default();
+            let mut output = Vec::new();
+            for (frame, events) in [
+                vec![egui::Event::PointerMoved(point)], vec![event(true)], vec![event(false)],
+                vec![], vec![event(true)], vec![event(false)],
+            ].into_iter().enumerate() {
+                let scope = if frame < 2 { Some(old) } else if frame == 2 { replacement } else { Some(fresh) };
+                ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+                    let body = input(clip, false, None);
+                    let response = ui.interact(arrow, id, egui::Sense::click());
+                    let accepted = body.charge_threshold_arrow(ui, id, arrow, Some(&response),
+                        response.clicked_by(egui::PointerButton::Primary), scope);
+                    let mut hit = confirm_hit();
+                    hit.activated = false;
+                    output.push(body.charge_threshold_step(ui, id, &hit, (row, arrow), None,
+                        (false, accepted), (false, false)));
+                }).textures_delta.clear();
+            }
+            assert_eq!(output, [None, None, (replacement == Some(old)).then_some(1),
+                None, None, Some(1)]);
+        }
     }
 
     #[test]
@@ -5767,18 +5896,31 @@ pub(super) fn draw_choice(
     let left_arrow_response = pointer_response(left_id, left_hit);
     let right_arrow_response = pointer_response(right_id, right_hit);
     let clicked = |r: Option<&egui::Response>| r.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let charge_threshold_range = section == POWER && key == power::CHARGE_THRESHOLD_ROW_KEY;
+    let charge_scope = charge_threshold_range.then(|| power::charge_threshold_input_scope(child.ctx(), bp.page_focus_epoch)).flatten();
     let left_click = if body_input.native {
         let armed = !at_start && body_input.visible(r, Some(left_hit));
-        body_input.pointer(child, left_id, if armed { left_hit } else { Rect::NOTHING },
-            left_arrow_response.as_ref(), clicked(left_arrow_response.as_ref()))
+        let rect = if armed { left_hit } else { Rect::NOTHING };
+        if charge_threshold_range {
+            body_input.charge_threshold_arrow(child, left_id, rect, left_arrow_response.as_ref(),
+                clicked(left_arrow_response.as_ref()), charge_scope)
+        } else {
+            body_input.pointer(child, left_id, rect, left_arrow_response.as_ref(), clicked(left_arrow_response.as_ref()))
+        }
     } else { left_arrow_response.as_ref().is_some_and(|r| r.clicked()) };
     let right_click = if body_input.native {
         let armed = !at_end && body_input.visible(r, Some(right_hit));
-        body_input.pointer(child, right_id, if armed { right_hit } else { Rect::NOTHING },
-            right_arrow_response.as_ref(), clicked(right_arrow_response.as_ref()))
+        let rect = if armed { right_hit } else { Rect::NOTHING };
+        if charge_threshold_range {
+            body_input.charge_threshold_arrow(child, right_id, rect, right_arrow_response.as_ref(),
+                clicked(right_arrow_response.as_ref()), charge_scope)
+        } else {
+            body_input.pointer(child, right_id, rect, right_arrow_response.as_ref(), clicked(right_arrow_response.as_ref()))
+        }
     } else { right_arrow_response.as_ref().is_some_and(|r| r.clicked()) };
     let controls = left_hit.union(right_hit).intersect(shown);
-    let activation = body_input.activate(child, id, &hit, r, Some(controls));
+    let activation = if charge_threshold_range { Activation::None }
+        else { body_input.activate(child, id, &hit, r, Some(controls)) };
 
     let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
     let label_y = shown.center().y - total_h * 0.5;
@@ -5790,6 +5932,11 @@ pub(super) fn draw_choice(
     let pending = bp.settings.pending_step
         .filter(|(target, _)| *target == id)
         .map(|(_, delta)| delta);
+    if charge_threshold_range {
+        let delta = body_input.charge_threshold_step(child, id, &hit, (r, controls), pending,
+            (left_click, right_click), (at_start, at_end));
+        return (y, delta.map(|delta| (step, ChoiceChange::Step(delta))));
+    }
     let pending = body_input.step(child, id, &hit, r, Some(controls), pending);
     let recording_range = section == GAME_RECORDING
         && matches!(key.as_str(), "rec-buffer-min" | "rec-max-storage");

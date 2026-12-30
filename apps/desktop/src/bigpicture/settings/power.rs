@@ -5,8 +5,11 @@ use super::super::system::power as native_power;
 use super::super::system::power::IdlePowerSource;
 
 const CHARGE_LIMIT_FILENAME: &str = "charge_limit.json";
+pub(super) const CHARGE_THRESHOLD_ROW_KEY: &str = "power-charge-limit-pct";
 const CHARGE_LIMIT_STEPS_PCT: [u8; 9] = [60, 65, 70, 75, 80, 85, 90, 95, 100];
 
+// Compatibility for the preset-choice API; the Settings threshold is an
+// absolute range and does not use these presets or their activation gesture.
 pub(crate) fn step_charge_limit_pct(current: u8, delta: i32) -> u8 {
     step_power_preset(
         &CHARGE_LIMIT_STEPS_PCT,
@@ -648,8 +651,57 @@ fn charge_enabled_row(saved: Option<armada_power::ChargeLimitPolicy>, enabled: b
     }
 }
 
+fn adjust_charge_threshold(
+    policy: armada_power::ChargeLimitPolicy,
+    delta: i32,
+) -> Option<armada_power::ChargeLimitPolicy> {
+    use armada_power::{CHARGE_LIMIT_MAX_PCT, CHARGE_LIMIT_MIN_PCT};
+
+    let mut next = policy.sanitized();
+    if !next.enabled {
+        return None;
+    }
+
+    // Only single, directed adjustments are valid for an absolute threshold.
+    // In particular, the compact choice's A/Enter token (2) is not a step.
+    let pct = match delta {
+        -1 if next.threshold_pct > CHARGE_LIMIT_MIN_PCT => next.threshold_pct - 1,
+        1 if next.threshold_pct < CHARGE_LIMIT_MAX_PCT => next.threshold_pct + 1,
+        _ => return None,
+    };
+    next.set_threshold_pct(pct);
+    Some(next)
+}
+
+// An old touch release must not adjust a visually identical replacement
+// row. Use already published preference and capability generations, not a
+// new backend observation, and fail closed when either receipt is absent.
+#[cfg(any(test, target_os = "linux"))]
+fn charge_threshold_scope_id(visit: u64, wake: u64, power_revision: u64, preference_revision: u64,
+    requested: Instant, sampled: Instant) -> Id
+{
+    Id::new(("charge-threshold-input", visit, wake, power_revision, preference_revision, requested, sampled))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn charge_threshold_input_scope(ctx: &egui::Context, visit: u64) -> Option<Id> {
+    let gate = ChargeGate::capture(ctx, visit);
+    let prefs = preference_readback(ctx)?;
+    let memo = ctx.data(|d| d.get_temp::<ChargeProbeMemo>(cap_key()))?;
+    let (sampled, probe) = memo.observed.as_ref()?;
+    if prefs.visit != visit || prefs.wake != gate.scope.wake || prefs.charge.is_none_or(|p| !p.enabled)
+        || memo.scope != gate.scope || memo.running || !gate.current()
+        || !charge_probe_fresh(memo.request, *sampled, Instant::now())
+        || !matches!(&probe.capability, armada_power::ChargeProbe::Writable(_))
+    {
+        return None;
+    }
+    Some(charge_threshold_scope_id(visit, gate.scope.wake, gate.scope.power.revision,
+        prefs.charge_revision, memo.request, *sampled))
+}
+
 fn charge_threshold_row(saved: Option<armada_power::ChargeLimitPolicy>, enabled: bool, note: &str, step: StepAct) -> Row {
-    let key = "power-charge-limit-pct";
+    let key = CHARGE_THRESHOLD_ROW_KEY;
     let Some(policy) = saved else {
         // Keep the disabled row, but no thumb at 60% for an unknown value.
         return choice(key, t!("Charge limit threshold"), note, t!("Unknown").into(),
@@ -1108,9 +1160,8 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     if charge_threshold_visible(saved) {
         let step_cap = cap.clone();
         out.push(charge_threshold_row(saved, enabled, &note, step_act(move |bp, f, ctx, delta| {
-            let Some(pol) = saved else { return; };
-            let mut next = pol;
-            next.set_threshold_pct(super::step_charge_limit_pct(pol.threshold_pct, delta));
+            let Some(pol) = saved.filter(|_| enabled) else { return; };
+            let Some(next) = adjust_charge_threshold(pol, delta) else { return; };
             charge_edit(bp, f, ctx, charge_scope, prefs, step_cap, pol, next, ChargeEditMode::Change { apply: next.enabled });
         })));
     }
@@ -1988,7 +2039,7 @@ mod w16_charge_pref_tests{
         assert!(matches!(row(None, false), Row::Choice {
             at_start: true, at_end: true, slider_fraction: None, value, ..
         } if value == t!("Unknown")));
-        for pct in CHARGE_LIMIT_STEPS_PCT.into_iter().chain([63, 99]) {
+        for pct in armada_power::CHARGE_LIMIT_MIN_PCT..=armada_power::CHARGE_LIMIT_MAX_PCT {
             for enabled in [true, false] {
                 let Row::Choice { value, at_start, at_end, slider_fraction, .. } = row(Some(pct), enabled)
                     else { panic!("missing threshold row") };
@@ -1996,6 +2047,52 @@ mod w16_charge_pref_tests{
                 assert_eq!(slider_fraction, Some(f32::from(pct - 60) / 40.0));
                 assert_eq!((at_start, at_end), (!enabled || pct == 60, !enabled || pct == 100));
             }
+        }
+    }
+
+    #[test]
+    fn w52_charge_threshold_is_bounded_1pp_and_keeps_the_original_100_percent_mapping() {
+        use armada_power::{CHARGE_LIMIT_MAX_PCT, CHARGE_LIMIT_MIN_PCT, ChargeLimitPolicy};
+
+        for pct in CHARGE_LIMIT_MIN_PCT..=CHARGE_LIMIT_MAX_PCT {
+            let before = ChargeLimitPolicy { enabled: true, threshold_pct: pct };
+            for delta in [-1, 1] {
+                let expected = u8::try_from(i32::from(pct) + delta).unwrap();
+                let change = adjust_charge_threshold(before, delta);
+                if !(CHARGE_LIMIT_MIN_PCT..=CHARGE_LIMIT_MAX_PCT).contains(&expected) {
+                    assert_eq!(change, None, "{pct}% {delta:+}");
+                    continue;
+                }
+                let next = change.expect("explicit in-range adjustment");
+                assert_eq!(next.threshold_pct, expected);
+                assert!(next.enabled);
+                assert_eq!(next.effective_dbus_level(), if expected == CHARGE_LIMIT_MAX_PCT { 0 } else { i32::from(expected) });
+                assert_eq!(next.expected_readback_pct(), expected);
+            }
+            for delta in [i32::MIN, -2, 0, 2, i32::MAX] {
+                assert_eq!(adjust_charge_threshold(before, delta), None, "{pct}% {delta:+}");
+            }
+            for delta in [-1, 1] {
+                assert_eq!(adjust_charge_threshold(ChargeLimitPolicy { enabled: false, ..before }, delta), None);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_m25g_charge_threshold_contact_scope_retires_same_geometry_on_each_receipt_edge() {
+        let now = Instant::now();
+        let sampled = now + Duration::from_millis(1);
+        let later = sampled + Duration::from_millis(1);
+        let scope = charge_threshold_scope_id(7, 8, 9, 10, now, sampled);
+        assert_eq!(scope, charge_threshold_scope_id(7, 8, 9, 10, now, sampled));
+        for replaced in [
+            charge_threshold_scope_id(8, 8, 9, 10, now, sampled), // reentry
+            charge_threshold_scope_id(7, 9, 9, 10, now, sampled), // wake
+            charge_threshold_scope_id(7, 8, 10, 10, now, sampled), // AC/power revision
+            charge_threshold_scope_id(7, 8, 9, 11, now, sampled), // saved policy
+            charge_threshold_scope_id(7, 8, 9, 10, sampled, later), // refreshed capability
+        ] {
+            assert_ne!(scope, replaced);
         }
     }
 

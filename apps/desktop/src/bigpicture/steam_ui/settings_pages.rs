@@ -5785,12 +5785,14 @@ mod row_renderer {
                             let face=OsUpdateFace::measure_in_group(&q,&value,width,control_scale,
                                 field_label_font.clone(),&mut update_card_remaining);
                             let r=column.next(&mut y,face.height,row_gap);
-                            let id=Id::unique(("bp-status",section,label.as_str()));
-                            let bounds=(id,r.top()-row_top,r.bottom()-row_top);
-                            let index=rendered_rows.len(); rendered_rows.push(bounds); first_row.get_or_insert(bounds);
-                            let hit=steam_settings_row_item(&mut bp.focus,&child,&q,id,r,row_clip,row_scale,calibrated||gap2);
-                            if hit.focused {bp.settings.last_row_index=Some(index);reveal=Some(bounds);}
-                            face.paint(&q,r,false,false,control_scale);
+                            let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows,
+                                &mut first_row, &mut reveal, system::OS_CHECK_ROW, r, &label);
+                            if let Some(response) = &hit.response {
+                                let accessible = format!("{label} · {value}");
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, false, &accessible));
+                            }
+                            steam_skin_settings::paint_settings_field_card(&q, shown, hit.focused, row_scale);
+                            face.paint(&q, shown, false, false, control_scale);
                             continue;
                         }
                         if section == OVERLAY && steam_launcher && super::in_game::screenshot_heading(&label, &value) {
@@ -7063,13 +7065,13 @@ mod row_renderer {
                             continue;
                         }
                         if steam_skin && steam_launcher && section==SYSTEM
-                            && matches!(key.as_str(),"sys-os-update-read-retry"|"sys-os-review-release")
+                            && matches!(key.as_str(), system::OS_CHECK_ROW | system::OS_REVIEW_ROW)
                         {
                             let face=OsUpdateFace::measure_in_group(&q,&label,width,control_scale,
                                 field_label_font.clone(),&mut update_card_remaining);
                             let r=column.next(&mut y,face.height,row_gap);
                             let title=t!("Software Updates");
-                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,title);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,system::OS_CHECK_ROW,r,title);
                             if let Some(response)=&hit.response {
                                 let accessible=format!("{title} · {label}");
                                 response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,!skin_overlay&&child.is_enabled(),&accessible));
@@ -10340,6 +10342,7 @@ mod page_session {
         }
 
         pub(in crate::bigpicture::settings) fn back_from_root_body(bp: &mut BigPicture) -> bool {
+            if system::consume_os_check_back(bp) { return true; }
             if !matches!(bp.page(), Page::Settings)
                 || !bp.is_steam_skin()
                 || !bp.settings.root_rendered
@@ -10431,6 +10434,10 @@ mod page_session {
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if show_wifi_modal(bp, ui, f, steam_skin) {
+                display::refresh_scale_preview(ui.ctx(), bp.settings.section, bp.page_focus_epoch, false);
+                return f.view.height();
+            }
+            if system::show_os_check_failure(bp, ui, f) {
                 display::refresh_scale_preview(ui.ctx(), bp.settings.section, bp.page_focus_epoch, false);
                 return f.view.height();
             }

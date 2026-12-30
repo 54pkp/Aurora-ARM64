@@ -583,6 +583,13 @@ impl ReadoutLayout {
         }
     }
 
+    fn page_overlap(&self) -> f32 {
+        self.label.rows.iter().chain(&self.value.rows)
+            .map(|row| row.size.y)
+            .fold(0.0, f32::max)
+            .ceil() + 1.0
+    }
+
     pub(super) fn row_height(&self, min: f32, s: f32) -> f32 {
         min.max((self.value_top + self.value.size().y.ceil()) / s + 7.0)
     }
@@ -813,10 +820,30 @@ pub(super) enum DetailsAction {
 pub(super) struct BodyResult {
     pub next_y: f32,
     pub action: Option<DetailsAction>,
+    pub readout_scroll: Option<f32>,
 }
 
-/// Paint only a Back row and cached facts. Readout rows register with Focus
-/// for scrolling but intentionally have no action receiver.
+/// A controller confirm on an already revealed oversized row advances about
+/// one viewport, with enough overlap to read a line crossing either edge.
+/// At the end, normal reveal returns to the start of the same read-only row.
+fn readout_page_scroll(rect: Rect, body: Rect, origin: f32, line_height: f32) -> Option<f32> {
+    let height = body.height();
+    let remaining = rect.bottom() - body.bottom();
+    if !rect.intersect(body).is_positive() || height <= 0.0
+        || rect.height() <= height + 0.5 || rect.top() > body.top() + 0.5
+        || remaining <= 0.5
+    {
+        return None;
+    }
+    // The measured line height includes the independent accessibility text
+    // scale. Geometric overlap alone can split one resolver across both pages.
+    let overlap = line_height.min(height * 0.9);
+    let offset = body.top() - origin + (height - overlap).min(remaining);
+    offset.is_finite().then_some(offset)
+}
+
+/// Paint only a Back row and cached facts. A readout confirmation may scroll
+/// its wrapped text, but cannot dispatch an operation or change focus.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     ui: &Ui,
@@ -894,6 +921,7 @@ pub(super) fn draw_with_default_route_interfaces(
     let action = back.then_some(DetailsAction::Back);
     let mut y = first.bottom();
     let mut focused_readout = None;
+    let mut readout_scroll = None;
     let [status, ssid, ipv4, gateway, dns, clock] = project_with_family(snapshot, ipv6.and_then(|sample| sample.device), ipv6);
     let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
     let wifi_owner = current_routes(snapshot).and(ipv6).and_then(|sample| sample.device);
@@ -923,7 +951,14 @@ pub(super) fn draw_with_default_route_interfaces(
             // alone won't request a reveal. Confirm should bring its full
             // wrapped bounds into view without changing the selected row.
             if hit.activated && !clip.contains_rect(rect) {
-                focus.moved = true;
+                // Pointer scrolling is independent; only controller/keyboard
+                // confirmation progressively reads the rest of a tall value.
+                if !hit.response.as_ref().is_some_and(|response| response.clicked()) {
+                    readout_scroll = readout_page_scroll(rect, clip, start_y, layout.page_overlap());
+                }
+                if readout_scroll.is_none() {
+                    focus.moved = true;
+                }
             }
         }
         let visible = rect.intersect(clip);
@@ -957,7 +992,7 @@ pub(super) fn draw_with_default_route_interfaces(
     if active {
         reveal_reflow(ui, focus, back_id(), clip, start_y, focused_readout);
     }
-    BodyResult { next_y: y, action }
+    BodyResult { next_y: y, action, readout_scroll }
 }
 
 #[cfg(test)]
@@ -2047,6 +2082,68 @@ mod tests {
         assert!(during_transition[..5].iter().all(|field| field.value == t!("Unknown")));
         cached.status_label = Some(t!("Wi-Fi operation pending"));
         assert_eq!(project(&cached)[0].value, t!("Wi-Fi operation pending"));
+    }
+
+
+    #[test]
+    fn m25f_confirm_reads_a_tall_dns_tail_without_leaving_the_cached_row() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(530.0, 390.0));
+        let pane = Rect::from_min_size(pos2(240.0, 70.0), vec2(154.0, 102.0));
+        let dns = (1..=8)
+            .map(|i| format!("2001:db8:abcd:ffff:eeee:dddd:cccc:{i:x}"))
+            .collect::<Vec<_>>();
+        let cached = fixture(&dns);
+        let value = dns.join(", ");
+        let id = info_id("dns");
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            settings_paint::publish_native_text_scale(&ctx, 150);
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            let mut frame = |offset, pressed| {
+                let mut bounds = Rect::NOTHING;
+                let mut scroll = None;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, pressed);
+                    let result = draw(ui, &mut focus, pane, pane.x_range(),
+                        pane.top() - offset, scale, true, Place::Page, &cached);
+                    assert_eq!(result.action, None);
+                    assert_eq!(focus.current, Some(id));
+                    bounds = focus.focused().unwrap().0;
+                    scroll = result.readout_scroll;
+                });
+                output.textures_delta.clear();
+                (bounds, scroll, output.shapes)
+            };
+
+            let (row, hidden_scroll, _) = frame(0.0, true);
+            assert!(row.height() > pane.height() * 2.0);
+            assert_eq!(hidden_scroll, None, "first confirm only reveals an offscreen row");
+            let mut offset = row.top() - pane.top();
+            for page in 0..128 {
+                let (row, next, shapes) = frame(offset, true);
+                if let Some(next) = next {
+                    assert!(next > offset && next - offset < pane.height(),
+                        "successive pages overlap: {offset} -> {next}");
+                    offset = next;
+                } else {
+                    assert!(page > 0 && row.bottom() <= pane.bottom() + 0.5);
+                    assert!(shapes.iter().any(|shape| match &shape.shape {
+                        Shape::Text(text) if text.galley.job.text == value => {
+                            let bottom = text.pos.y + text.galley.rect.bottom();
+                            !text.galley.elided && bottom > pane.top()
+                                && bottom <= shape.clip_rect.bottom() + 0.5
+                        }
+                        _ => false,
+                    }), "the same focused row paints the final resolver");
+                    break;
+                }
+                assert!(page < 127, "readout paging failed to settle at the tail");
+            }
+        }
     }
 
     #[test]

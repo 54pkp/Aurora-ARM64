@@ -7,6 +7,7 @@ use audio_mixer::{
 use audio_mixer::SettingsAudioServer;
 
 mod update_channels;
+pub(super) use update_channels::{consume_os_check_back, show_os_check_failure, OS_CHECK_ROW, OS_REVIEW_ROW};
 #[cfg(any(test, target_os = "linux"))]
 mod game_input_use;
 
@@ -4261,6 +4262,53 @@ mod w34_bt_row_ticket_tests {
     }
 
     #[test]
+    fn w52_pair_progress_follows_only_the_original_live_operation_and_returns_on_back() {
+        let at = Instant::now();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(BLUETOOTH, 0.0);
+        let scope = RadioSettingsVisit { page_epoch: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        let visit = 19;
+        let initial = w52_focus_snapshot(at, false, false);
+        let mac = &initial.devices[0].mac;
+        let ticket = BtRowTicket::capture(&initial, mac, at).unwrap();
+        assert_eq!(ticket.mode, BtRowAction::PairAndConnect);
+        let session = bluez_manager::BtPairSession::new(mac.clone(), "fixture".into());
+        let attempt = BtDeviceAttempt::new(scope, visit, ticket.clone()).unwrap();
+        let same_device_new_op = BtDeviceAttempt::new(scope, visit, ticket.clone()).unwrap();
+        let mut origin = BtPairOrigin::new(ticket.clone(), scope, &session).with_operation(attempt.operation);
+        assert_eq!(origin.progress_display(&attempt, scope, Some(visit)), Some(BtDeviceDisplay::Requested));
+        assert_eq!(origin.progress_display(&same_device_new_op, scope, Some(visit)), None);
+        assert_eq!(origin.progress_display(&attempt, scope, Some(visit + 1)), None);
+        assert_eq!(origin.progress_display(&attempt, RadioSettingsVisit { login_epoch: 3, ..scope }, Some(visit)), None);
+        for action in [BtRowAction::PairAndConnect, BtRowAction::Connect] {
+            attempt.accepted(attempt.operation, action);
+            assert_eq!(origin.progress_display(&attempt, scope, Some(visit)), Some(BtDeviceDisplay::Accepted(action)));
+        }
+        let mut replacement = initial.clone();
+        replacement.witnesses[0].path.push_str("_replacement");
+        let mut replaced = BtDeviceAttempt::new(scope, visit, BtRowTicket::capture(&replacement, mac, at).unwrap()).unwrap();
+        std::sync::Arc::get_mut(&mut replaced).unwrap().operation = attempt.operation;
+        assert_eq!(origin.progress_display(&replaced, scope, Some(visit)), None);
+
+        origin.progress = Some(BtPairProgress { display: BtDeviceDisplay::Accepted(BtRowAction::Connect),
+            last_frame: 1, review: BtPairReviewInput::default(), pointer_armed: true });
+        let cancel = Id::unique(("bt-pair-progress-cancel", attempt.operation));
+        bp.focus.current = Some(cancel);
+        bp.settings.bt_pair_origin = Some(origin);
+        bp.settings.bt_pair_session = Some(session.clone());
+        bp.settings.bt_cache = Some((at, initial));
+        assert!(cancel_pair_back(&mut bp));
+        assert!(!session.active());
+        assert!(session.visible_prompt().is_none());
+        assert_eq!(session.failure(), Some(bluez_manager::BtNativeFailure::Cancelled));
+        assert_eq!(bp.focus.current, Some(ticket.id()));
+        assert!(cancel_pair_back(&mut bp), "no second Back on the old view");
+        attempt.finish(attempt.operation, at, BtDeviceOutcome::TimedOut);
+        assert_eq!(bp.settings.bt_pair_origin.as_ref().unwrap().progress_display(&attempt, scope, Some(visit)), None);
+    }
+
+    #[test]
     fn held_row_ticket_is_not_reused_on_state_object_or_publication_change() {
         let at = Instant::now();
         let original = sample(at);
@@ -5275,13 +5323,40 @@ pub(super) struct BtPairOrigin {
     ticket: BtRowTicket,
     scope: RadioSettingsVisit,
     session: std::sync::Weak<bluez_manager::BtPairSession>,
+    operation: Option<u64>,
+    progress: Option<BtPairProgress>,
 }
 
 impl BtPairOrigin {
     fn new(ticket: BtRowTicket, scope: RadioSettingsVisit,
         session: &std::sync::Arc<bluez_manager::BtPairSession>) -> Self
     {
-        Self { ticket, scope, session: std::sync::Arc::downgrade(session) }
+        Self { ticket, scope, session: std::sync::Arc::downgrade(session),
+            operation: None, progress: None }
+    }
+
+    fn with_operation(mut self, operation: u64) -> Self {
+        self.operation = Some(operation);
+        self
+    }
+
+    // This is a presentation of the existing pairing transaction, not a new
+    // command or a substitute authorization for any Agent1 prompt.
+    fn progress_display(&self, attempt: &BtDeviceAttempt, scope: RadioSettingsVisit,
+        visit: Option<u64>) -> Option<BtDeviceDisplay>
+    {
+        if self.operation != Some(attempt.operation) || self.scope != scope
+            || attempt.scope != scope || visit != Some(attempt.visit)
+            || self.ticket.mode != BtRowAction::PairAndConnect || !self.same_object(&attempt.ticket)
+        {
+            return None;
+        }
+        match attempt.phase() {
+            BtDevicePhase::Requested => Some(BtDeviceDisplay::Requested),
+            BtDevicePhase::Accepted(action @ (BtRowAction::PairAndConnect | BtRowAction::Connect)) =>
+                Some(BtDeviceDisplay::Accepted(action)),
+            _ => None, // The existing fresh-inventory readback owns terminal messages.
+        }
     }
 
     fn owns_session(&self, session: &std::sync::Arc<bluez_manager::BtPairSession>) -> bool {
@@ -6365,7 +6440,8 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                             ctx.request_repaint();
                             if mode.needs_pair_session() {
                                 let session = bluez_manager::BtPairSession::new(mac.clone(), pair_name);
-                                bp.settings.bt_pair_origin = Some(BtPairOrigin::new(ticket.clone(), scope, &session));
+                                bp.settings.bt_pair_origin = Some(
+                                    BtPairOrigin::new(ticket.clone(), scope, &session).with_operation(attempt.operation));
                                 bp.settings.bt_pair_session = Some(session.clone());
                                 ctx.request_repaint();
                                 spawn_bt_job(f, ctx.clone(), list, rfkill_copy, Some(session), None, Some((ticket, poll_ttl, attempt)));
@@ -9263,7 +9339,8 @@ pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
         return true;
     }
     let Some(session) = bp.settings.bt_pair_session.as_ref() else { return false };
-    let shown = bp.settings.bt_pair_modal.is_some();
+    let shown = bp.settings.bt_pair_modal.is_some() || bp.settings.bt_pair_origin.as_ref()
+        .is_some_and(|origin| origin.owns_session(session) && origin.progress.is_some());
     let active = session.active() || shown;
     let origin = bt_pair_return_origin(bp, session, None, Instant::now());
     let owns_focus = shown || bp.settings.bt_pair_origin.as_ref().is_some_and(|bound|
@@ -9556,35 +9633,42 @@ fn bt_pair_centered(p: &egui::Painter, rect: Rect, galley: std::sync::Arc<egui::
 fn bt_pair_review_frame(bp: &mut BigPicture, ctx: &egui::Context, modal: &mut BtPairModal,
     geometry: Option<BtPairReviewGeometry>) -> bool
 {
+    bt_pair_review_transition(bp, ctx, &mut modal.review, &mut modal.pointer_armed, modal.fresh, geometry)
+}
+
+fn bt_pair_review_transition(bp: &mut BigPicture, ctx: &egui::Context,
+    review: &mut BtPairReviewInput, pointer_armed: &mut bool, fresh: bool,
+    geometry: Option<BtPairReviewGeometry>) -> bool
+{
     let frame = ctx.cumulative_frame_nr();
-    if modal.fresh || modal.review.geometry != geometry {
-        modal.review.geometry = geometry;
-        modal.review.transition_frame = Some(frame);
-        modal.pointer_armed = false;
+    if fresh || review.geometry != geometry {
+        review.geometry = geometry;
+        review.transition_frame = Some(frame);
+        *pointer_armed = false;
         bp.focus.take_press();
         bp.focus.retire_drawer_pointer_for_repaint();
     }
-    modal.review.transition_frame == Some(frame)
+    review.transition_frame == Some(frame)
 }
 
-fn bt_pair_paint_review(ui: &Ui, f: &Frame, modal: &mut BtPairModal, layout: &BtPairReviewLayout,
-    p: &egui::Painter, bg: Color32, fg: Color32)
+fn bt_pair_paint_review(ui: &Ui, f: &Frame, review: &mut BtPairReviewInput, scroll_id: Id,
+    layout: &BtPairReviewLayout, p: &egui::Painter, bg: Color32, fg: Color32)
 {
     let g = layout.geometry;
     p.rect_filled(g.card, paint::radius(10.0 * f.s), bg);
     let viewport = p.with_clip_rect(g.body);
     let max = (layout.height - g.body.height()).max(0.0);
-    let drag = ui.interact(g.body, Id::unique(("bt-pair-review-scroll", modal.prompt.id)), egui::Sense::drag());
+    let drag = ui.interact(g.body, scroll_id, egui::Sense::drag());
     let wheel = if ui.rect_contains_pointer(g.body) {
         ui.input(|i| i.smooth_scroll_delta.y)
     } else { 0.0 };
     let frame = ui.ctx().cumulative_frame_nr();
-    let delta = if modal.review.scroll_frame == Some(frame) { 0.0 }
+    let delta = if review.scroll_frame == Some(frame) { 0.0 }
         else { f.stick_scroll - wheel - drag.drag_delta().y };
-    modal.review.scroll_frame = Some(frame);
-    let position = modal.review.scroll + if delta.is_finite() { delta } else { 0.0 };
-    modal.review.scroll = position.clamp(0.0, max);
-    let mut y = g.body.top() - modal.review.scroll;
+    review.scroll_frame = Some(frame);
+    let position = review.scroll + if delta.is_finite() { delta } else { 0.0 };
+    review.scroll = position.clamp(0.0, max);
+    let mut y = g.body.top() - review.scroll;
     for text in &layout.body {
         let line = Rect::from_min_size(pos2(g.body.left() + layout.gap, y),
             vec2(g.body.width() - 2.0 * layout.gap, text.size().y));
@@ -9595,7 +9679,7 @@ fn bt_pair_paint_review(ui: &Ui, f: &Frame, modal: &mut BtPairModal, layout: &Bt
     }
     if max > 0.0 {
         let height = (g.body.height().powi(2) / layout.height).max(layout.gap).min(g.body.height());
-        let top = g.body.top() + (g.body.height() - height) * modal.review.scroll / max;
+        let top = g.body.top() + (g.body.height() - height) * review.scroll / max;
         let track = Rect::from_min_size(pos2(g.body.right() - (2.0 * f.s).min(layout.gap), top),
             vec2((2.0 * f.s).min(layout.gap), height));
         viewport.rect_filled(track, CornerRadius::ZERO, fg.gamma_multiply(0.45));
@@ -9621,6 +9705,73 @@ fn bt_pair_text_scale(bp: &BigPicture, ctx: &egui::Context) -> f32 {
 fn bt_pair_escape(ui: &Ui) -> bool {
     ui.input(|i| i.events.iter().any(|event| matches!(event,
         egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })))
+}
+
+struct BtPairProgress {
+    display: BtDeviceDisplay,
+    last_frame: u64,
+    review: BtPairReviewInput,
+    pointer_armed: bool,
+}
+
+fn show_bt_pair_progress(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
+    session: &std::sync::Arc<bluez_manager::BtPairSession>, scope: RadioSettingsVisit,
+    attempt: &BtDeviceAttempt, display: BtDeviceDisplay)
+{
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let previous = bp.settings.bt_pair_origin.as_mut().and_then(|bound| bound.progress.take())
+        .filter(|view| view.display == display && frame.saturating_sub(view.last_frame) <= 1);
+    let fresh = previous.is_none();
+    let mut progress = previous.unwrap_or_else(|| BtPairProgress {
+        display, last_frame: frame, review: BtPairReviewInput::default(), pointer_armed: false,
+    });
+    progress.last_frame = frame;
+    let screen = ctx.content_rect();
+    let p = ui.painter().clone();
+    let bg = if bp.is_steam_skin() { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
+    let fg = if bp.is_steam_skin() { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
+    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(185));
+    let status = if display == BtDeviceDisplay::Requested {
+        steam_system_text("Waiting to pair…", "Dans l’attente de l’appairage…", "Esperando el emparejamiento…",
+            "Ожидание сопряжения…", "正在等待配对…")
+    } else { display.label() };
+    let layout = bt_pair_review_layout(&p, screen.intersect(p.clip_rect()), f.s, bt_pair_text_scale(bp, ctx),
+        &[(status, 23.0)], &session.mac, None, false, [Some(t!("Cancel")), None]);
+    let blocked = bt_pair_review_transition(bp, ctx, &mut progress.review, &mut progress.pointer_armed,
+        fresh, layout.as_ref().map(|view| view.geometry));
+    let cancel = Id::unique(("bt-pair-progress-cancel", attempt.operation));
+    bp.focus.current = Some(cancel);
+    bp.preferred = Some(cancel);
+    let mut clicked = false;
+    if let Some(view) = layout {
+        let scroll = Id::unique(("bt-pair-progress-scroll", attempt.operation));
+        bt_pair_paint_review(ui, f, &mut progress.review, scroll, &view, &p, bg, fg);
+        if let Some((rect, label)) = view.geometry.buttons[0].zip(view.labels[0].clone()) {
+            let controller = bp.focus.controller_press_on(cancel);
+            let hit = bp.focus.item(ui, cancel, rect, view.geometry.card, Place::Bar);
+            clicked = hit.activated && (controller || progress.pointer_armed);
+            bt_pair_paint_button(&p, f, rect, label, hit.focused, fg);
+        }
+    }
+    if !blocked && (clicked || bt_pair_escape(ui)) && radio_settings_action(bp, f, ctx, BLUETOOTH, scope)
+        // A native request can arrive after the render's initial snapshot.
+        // Never replay the old progress input into that newly owned view.
+        && session.active() && session.visible_prompt().is_none()
+    {
+        session.cancel();
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        // The next owning draw performs exactly one same-row return. Keep
+        // progress ownership until then so duplicate Back cannot pop Settings.
+        if let Some(bound) = bp.settings.bt_pair_origin.as_mut() { bound.progress = Some(progress); }
+        ctx.request_repaint();
+        return;
+    }
+    if !ui.input(|i| i.pointer.any_down()) { progress.pointer_armed = true; }
+    if let Some(bound) = bp.settings.bt_pair_origin.as_mut() {
+        bound.progress = Some(progress);
+    }
 }
 
 pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool {
@@ -9650,19 +9801,30 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
         return true;
     }
     if !session.active() {
-        let shown = bp.settings.bt_pair_modal.is_some();
+        let shown = bp.settings.bt_pair_modal.is_some()
+            || bp.settings.bt_pair_origin.as_ref().is_some_and(|bound| bound.progress.is_some());
         let restored = restore_closed_bt_pair(bp, ui.ctx(), &session, current_scope, shown, Instant::now());
         bp.settings.cancel_bt_pair();
         return restored;
     }
     ui.ctx().request_repaint_after(Duration::from_millis(150));
     let Some(prompt) = prompt else {
-        if bp.settings.bt_pair_modal.take().is_some() {
-            restore_closed_bt_pair(bp, ui.ctx(), &session, current_scope, true, Instant::now());
-            return true; // Do not let the closing prompt activate the device row below.
+        let closed_prompt = bp.settings.bt_pair_modal.take().is_some();
+        if let Some(attempt) = current_bt_device_attempt(ui.ctx())
+            && let Some(display) = bp.settings.bt_pair_origin.as_ref()
+                .and_then(|bound| bound.progress_display(&attempt, current_scope, body_visit))
+        {
+            if closed_prompt { bp.osk.reset_focus(); }
+            show_bt_pair_progress(bp, ui, f, &session, current_scope, &attempt, display);
+            return true;
         }
-        return false; // No current Agent1 prompt for this session.
+        if closed_prompt || bp.settings.bt_pair_origin.as_mut().and_then(|bound| bound.progress.take()).is_some() {
+            restore_closed_bt_pair(bp, ui.ctx(), &session, current_scope, true, Instant::now());
+            return true;
+        }
+        return false;
     };
+    if let Some(bound) = bp.settings.bt_pair_origin.as_mut() { bound.progress = None; }
     let cancel = Id::unique(("bt-pair-cancel", prompt.id));
     let confirm = Id::unique(("bt-pair-confirm", prompt.id));
     let mut modal = match bp.settings.bt_pair_modal.take() {
@@ -9704,7 +9866,7 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
     bp.preferred = Some(cancel);
     let mut choices = [false; 2];
     if let Some(view) = layout {
-        bt_pair_paint_review(ui, f, &mut modal, &view, &p, bg, fg);
+        bt_pair_paint_review(ui, f, &mut modal.review, Id::unique(("bt-pair-review-scroll", modal.prompt.id)), &view, &p, bg, fg);
         for (i, (id, rect)) in [cancel, confirm].into_iter().zip(view.geometry.buttons).enumerate() {
             let Some((rect, label)) = rect.zip(view.labels[i].clone()) else { continue };
             let controller = bp.focus.controller_press_on(id);
@@ -9810,7 +9972,7 @@ fn show_bt_pair_entry(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
         bp.preferred = Some(cancel);
     }
     if let Some(view) = layout {
-        bt_pair_paint_review(ui, f, &mut modal, &view, &p, bg, fg);
+        bt_pair_paint_review(ui, f, &mut modal.review, Id::unique(("bt-pair-review-scroll", modal.prompt.id)), &view, &p, bg, fg);
         let g = view.geometry;
         let field = g.field.expect("input review reserves its own field");
         let mut field_focused = editing;
@@ -10884,10 +11046,16 @@ fn draw_cached_network_details_with_ipv6(
     let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
         .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
     let scroller = bp.scroller("network-details");
-    if ui.rect_contains_pointer(body) {
-        scroller.target -= ui.input(|i| i.smooth_scroll_delta.y);
-    }
-    if let Some((start, end)) = reveal {
+    let wheel = if ui.rect_contains_pointer(body) {
+        ui.input(|i| i.smooth_scroll_delta.y)
+    } else {
+        0.0
+    };
+    scroller.target -= wheel;
+    if let Some(offset) = body_result.readout_scroll.filter(|_| wheel == 0.0) {
+        // Paging a tall readout never changes focus, routes, or the B action.
+        scroller.target = offset;
+    } else if let Some((start, end)) = reveal {
         scroller.reveal(start, end, body.height(), 16.0 * s);
     }
     scroller.clamp(body_result.next_y - origin, body.height());
@@ -11850,6 +12018,30 @@ mod wave8_settings_tests {
             assert_eq!(actions.len(), accumulated);
         }
         assert_eq!(actions, [OverlayAction::Char('a')]);
+    }
+
+    #[test]
+    fn w52_bt_pair_progress_geometry_has_one_cancel_and_no_credential_at_150_percent() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut state = BtPairReviewInput::default();
+        let mut armed = true;
+        for (frame, (width, expected)) in [(180.0, true), (180.0, false), (230.0, true)].into_iter().enumerate() {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 155.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                let status = "Connexion Bluetooth toujours en cours…";
+                let view = bt_pair_review_layout(ui.painter(), screen, 1.5, 1.5,
+                    &[(status, 23.0)], "02:00:00:00:00:01", None, false, [Some("Annuler"), None]).unwrap();
+                let g = view.geometry;
+                let cancel = g.buttons[0].unwrap();
+                assert!(screen.contains_rect(cancel) && !cancel.intersects(g.body) && !cancel.intersects(g.address));
+                assert!(g.buttons[1].is_none() && g.challenge.is_none() && g.field.is_none());
+                assert_eq!(bt_pair_review_transition(&mut bp, &ctx, &mut state, &mut armed,
+                    frame == 0, Some(g)), expected);
+                assert!(!armed);
+            });
+            output.textures_delta.clear();
+        }
     }
 
     #[test]

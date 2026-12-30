@@ -229,6 +229,7 @@ pub(crate) mod wake_readback {
     // Let the existing bounded worker refresh without flickering the value
     // on every request, but do not cache a healthy service or zone forever.
     const MAX_AGE: Duration = Duration::from_secs(20);
+    const READ_WINDOW: Duration = Duration::from_secs(4);
 
     #[derive(Default)]
     struct Cache {
@@ -237,6 +238,7 @@ pub(crate) mod wake_readback {
         running: bool,
         requested: bool,
         completed_at: Option<Instant>,
+        started_at: Option<Instant>,
         snapshot: Option<(bool, String)>,
     }
 
@@ -262,6 +264,7 @@ pub(crate) mod wake_readback {
                 return None;
             }
             self.running = true;
+            self.started_at = Some(now);
             Some(self.generation)
         }
 
@@ -287,11 +290,17 @@ pub(crate) mod wake_readback {
             now: Instant,
         ) -> Option<u64> {
             if ticket != self.generation {
+                self.started_at = Some(now);
                 return Some(self.generation);
             }
             self.running = false;
-            self.completed_at = Some(now);
-            self.snapshot = value;
+            let started = self.started_at.take().filter(|at| {
+                now.checked_duration_since(*at).is_some_and(|age| age < READ_WINDOW)
+            });
+            // Do not make a received-late service value look newly measured.
+            // Failed/expired probes keep a completion timestamp for backoff.
+            self.snapshot = started.and(value);
+            self.completed_at = if self.snapshot.is_some() { started } else { Some(now) };
             None
         }
     }
@@ -451,6 +460,21 @@ pub(crate) mod wake_readback {
                 c.request_snapshot(0, retry_at),
                 Some((false, "America/St_Johns".into()))
             );
+        }
+
+        #[test]
+        fn slow_service_reply_cannot_backdate_or_refresh_clock_proof() {
+            let t = Instant::now();
+            let mut c = Cache::default();
+            c.request_snapshot(0, t);
+            let first = c.poll(0, false, t).unwrap();
+            assert_eq!(c.finish(first, Some((true, "UTC".into())), t + READ_WINDOW), None);
+            assert_eq!(c.request_snapshot(0, t + READ_WINDOW), None);
+            let next_t = t + READ_WINDOW + REFRESH_AFTER;
+            let next = c.poll(0, false, next_t).unwrap();
+            c.finish(next, Some((true, "Asia/Kathmandu".into())), next_t + Duration::from_secs(2));
+            assert!(c.request_snapshot(0, next_t + MAX_AGE - Duration::from_millis(1)).is_some());
+            assert_eq!(c.request_snapshot(0, next_t + MAX_AGE), None);
         }
 
         #[test]
