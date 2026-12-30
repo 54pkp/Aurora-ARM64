@@ -215,11 +215,13 @@ pub(crate) fn resolved_achievement_progress(
     full_list_counts: Option<(usize, usize)>,
     coarse_counts: Option<(u32, u32)>,
 ) -> Option<(usize, usize)> {
-    full_list_counts.or_else(|| {
-        coarse_counts
-            .filter(|&(done, total)| total != 0 && done <= total)
-            .map(|(done, total)| (done as usize, total as usize))
-    })
+    full_list_counts
+        .map(|(done, total)| (done.min(total), total))
+        .or_else(|| {
+            coarse_counts
+                .filter(|&(done, total)| total != 0 && done <= total)
+                .map(|(done, total)| (done as usize, total as usize))
+        })
 }
 
 /// Keep a real tiny positive percentage distinct from the model's unknown zero,
@@ -274,6 +276,9 @@ pub(crate) fn summarize_achievements(
 
     let mut rarest: Option<(&AchievementEntry, f32)> = None;
     for entry in entries.iter().filter(|e| e.unlocked && sync_freshness.allows_rarity()) {
+        if entry.name.trim().is_empty() {
+            continue;
+        }
         let Some(pct) = entry.sanitized_global_percent() else {
             continue;
         };
@@ -668,5 +673,45 @@ mod tests {
                 .id,
             "a_id"
         );
+    }
+
+    #[test]
+    fn w53_achievement_summary_offline_switch_and_blank_name_guard() {
+        let rows = [
+            detail_fixture("   ", false, true, 10, 0.2),
+            detail_fixture("Named Rare", false, true, 5, 4.5),
+            detail_fixture("Common Locked", false, false, 0, 80.0),
+            detail_fixture("Rare Locked", false, false, 0, 1.0),
+        ];
+        let entries: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| AchievementEntry::from_model(format!("a-{i}"), row))
+            .collect();
+
+        // Online: blank-named unlocked counts toward progress, but rarest highlight skips blank title.
+        let live = summarize_achievements(&entries, SyncFreshness::from_read_state(true, false));
+        assert_eq!((live.unlocked_count, live.total_count), (2, 4));
+        assert_eq!(live.rarest_unlocked.as_ref().map(|r| r.name.as_str()), Some("Named Rare"));
+
+        // Offline or refresh-failed: suppresses stale rarity highlight and rarity-based teaser sort.
+        for freshness in [
+            SyncFreshness::from_read_state(false, false),
+            SyncFreshness::from_read_state(true, true),
+            SyncFreshness::from_read_state(false, true),
+        ] {
+            assert!(!freshness.allows_rarity());
+            let cached = summarize_achievements(&entries, freshness);
+            assert_eq!((cached.unlocked_count, cached.total_count), (2, 4));
+            assert!(cached.rarest_unlocked.is_none());
+            let teaser: Vec<_> = achievement_teaser(&rows, freshness)
+                .map(|r| r.name.as_str())
+                .collect();
+            assert_eq!(teaser, ["   ", "Named Rare", "Common Locked", "Rare Locked"]);
+        }
+
+        // Clamping malformed full-list counts while keeping authoritative empty list intact.
+        assert_eq!(resolved_achievement_progress(Some((9, 4)), Some((1, 4))), Some((4, 4)));
+        assert_eq!(resolved_achievement_progress(Some((0, 0)), Some((3, 10))), Some((0, 0)));
     }
 }
