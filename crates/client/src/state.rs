@@ -1596,6 +1596,8 @@ impl State {
             Event::Reviews { steam_id, page, result } => {
                 self.reviews.insert((*steam_id, *page), result.clone());
             }
+            // Scoped pages belong only to their requesting window, never to Store's shared cache.
+            Event::AppReviewsScoped { .. } => {}
             Event::AppReviews { app_id, filter, more, result } => match (result, self.app_reviews.get_mut(&(*app_id, *filter))) {
                 (Ok(page), Some(Ok(have))) if *more => {
                     have.items.extend(page.items.iter().cloned());
@@ -8001,5 +8003,44 @@ mod m27b_direct_history_tests {
         ui.apply(&event(next,&[(1,0,12,"stale")],false));
         assert!(ui.older_friend_history(12,(17,1)).is_none());
         assert!(ui.chats.get(&12).is_none());assert_eq!(ui.unread.get(&12),None);
+    }
+}
+
+#[cfg(test)]
+mod m29b_review_cache_tests {
+    use crate::{Event, State};
+    use std::sync::Arc;
+
+    #[test]
+    fn scoped_review_receipts_do_not_publish_or_replace_store_pages() {
+        let mut state = State::default();
+        let owner = Arc::new(());
+        let request = Arc::downgrade(&owner);
+        let scoped_page = model::AppReviews {
+            label: "window".into(),
+            cursor: Some("window-next".into()),
+            ..Default::default()
+        };
+        state.apply(&Event::AppReviewsScoped {
+            request: request.clone(),
+            result: Ok(scoped_page.clone()),
+        });
+        assert!(state.app_reviews.is_empty());
+
+        let filter = model::ReviewFilter::default();
+        let store_page = model::AppReviews { label: "store".into(), ..Default::default() };
+        state.apply(&Event::AppReviews {
+            app_id: 41,
+            filter,
+            more: false,
+            result: Ok(store_page),
+        });
+        let before = state.app_reviews.clone();
+        assert!(matches!(before.get(&(41, filter)), Some(Ok(page)) if page.label == "store"));
+        state.apply(&Event::AppReviewsScoped { request: request.clone(), result: Ok(scoped_page) });
+        assert_eq!(state.app_reviews, before);
+        drop(owner);
+        state.apply(&Event::AppReviewsScoped { request, result: Err("late window".into()) });
+        assert_eq!(state.app_reviews, before);
     }
 }
