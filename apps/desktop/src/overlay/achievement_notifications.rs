@@ -905,6 +905,7 @@ mod tests {
         for steam in [false, true] {
             for corner in [Align2::LEFT_TOP, Align2::RIGHT_TOP, Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut fonts = FontDefinitions::default();
                 let fallback = fonts.families[&FontFamily::Proportional].clone();
                 for family in ["semibold", "bold"] {
@@ -924,7 +925,7 @@ mod tests {
                 let no_surface = ToastPlacement::new(Rect::NOTHING, corner, false);
                 assert!(notices.show_at_time(&ctx, &theme, no_surface, true, first_frame).is_none());
                 assert!(notices.active.front().unwrap().visible_until.get().is_none());
-                let render = |at| {
+                let mut render = |at| {
                     let mut achievement = None;
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         let placement = ToastPlacement::new(ui.ctx().content_rect(), corner, true);
@@ -933,7 +934,7 @@ mod tests {
                             &toasts, false, steam, ui.ctx(), &theme, 1.0, true, placement.after(achievement), true, false,
                         );
                     });
-                    out.textures_delta.clear(); // No GPU in the shape fixture.
+                    textures.finish(&mut out);
                     (achievement.expect("achievement footprint"), out)
                 };
                 let _ = render(first_frame); // egui Area measures itself on its first pass.
@@ -983,6 +984,7 @@ mod tests {
         for steam in [false, true] {
             for corner in [Align2::LEFT_TOP, Align2::RIGHT_BOTTOM] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let mut fonts = FontDefinitions::default();
                 let fallback = fonts.families[&FontFamily::Proportional].clone();
                 for family in ["semibold", "bold"] {
@@ -1004,7 +1006,7 @@ mod tests {
                 let slots = notices.active.iter().map(|toast| toast.slot).collect::<Vec<_>>();
                 assert_eq!(slots, [0, 1, 2]);
                 let hud = [crate::app::Toast::feedback_for_test("Extra HUD card", "", 5.0)];
-                let paint_motion = |n: &Notifications, time, height: f32, reduced_motion: bool| {
+                let mut paint_motion = |n: &Notifications, time, height: f32, reduced_motion: bool| {
                     let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(600.0, height));
                     let mut footprint = StackFootprint::default();
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -1016,7 +1018,7 @@ mod tests {
                             MAX_VISIBLE_TOASTS.saturating_sub(footprint.count),
                         );
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let inks = (1..=5).map(|id| {
                         let label = format!("Synthetic award {id}");
                         out.shapes.iter().find_map(|shape| match &shape.shape {
@@ -1031,9 +1033,8 @@ mod tests {
                         Shape::Text(text) if text.galley.job.text == "Extra HUD card"));
                     (footprint, inks, extra_hud)
                 };
-                let paint = |n: &Notifications, time, height| paint_motion(n, time, height, true);
-                let _ = paint(&notices, at, 120.0); // native Area measures on first pass
-                let (tiny, inks, _) = paint(&notices, at, 120.0);
+                let _ = paint_motion(&notices, at, 120.0, true); // native Area measures on first pass
+                let (tiny, inks, _) = paint_motion(&notices, at, 120.0, true);
                 assert_eq!(tiny.count, 1);
                 assert!(inks[0].is_some() && inks[1..].iter().all(Option::is_none));
                 assert_eq!(notices.active[0].visible_until.get(), Some(at + TOAST_DURATION));
@@ -1053,8 +1054,8 @@ mod tests {
                 // A larger logical aperture (resolution or DPI change) makes
                 // room for actual sibling cards, each with its own paint clock.
                 let larger = at + Duration::from_secs(2);
-                let _ = paint(&notices, larger, 600.0);
-                let (stack, inks, extra) = paint(&notices, larger, 600.0);
+                let _ = paint_motion(&notices, larger, 600.0, true);
+                let (stack, inks, extra) = paint_motion(&notices, larger, 600.0, true);
                 assert_eq!(stack.count, MAX_VISIBLE_TOASTS);
                 assert!(inks[..3].iter().all(Option::is_some));
                 assert!(inks[3..].iter().all(Option::is_none));
@@ -1073,10 +1074,10 @@ mod tests {
                 assert_eq!(notices.active.iter().map(|toast| toast.slot).collect::<Vec<_>>(), [1, 2, 0]);
                 assert_eq!(notices.active[0].visible_until.get(), Some(larger + TOAST_DURATION));
                 assert!(notices.active[2].visible_until.get().is_none());
-                let _ = paint(&notices, at + TOAST_DURATION, 600.0);
+                let _ = paint_motion(&notices, at + TOAST_DURATION, 600.0, true);
                 notices.set_private(true);
                 notices.set_private(false);
-                let (_, inks, _) = paint(&notices, at + TOAST_DURATION, 600.0);
+                let (_, inks, _) = paint_motion(&notices, at + TOAST_DURATION, 600.0, true);
                 assert!(inks.iter().all(Option::is_none), "no redacted preview returns");
                 notices.set_quiet(true);
                 assert!(notices.active.is_empty() && notices.queue.is_empty() && notices.waiting.is_empty());
@@ -1142,6 +1143,7 @@ mod tests {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
         let game_ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = FontDefinitions::default();
         let fallback = fonts.families[&FontFamily::Proportional].clone();
         for family in ["semibold", "bold"] {
@@ -1171,11 +1173,11 @@ mod tests {
         let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(500.0, 340.0));
         let placement = ToastPlacement::new(screen, Align2::LEFT_TOP, true);
         let theme = Theme::aurora();
-        let draws_name = |n: &Notifications, at: Instant| {
+        let mut draws_name = |n: &Notifications, at: Instant| {
             let mut out = game_ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 assert!(n.show_at_time(ui.ctx(), &theme, placement, true, at).is_some());
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
                 Shape::Text(t) if t.galley.job.text == "Synthetic successor")),
                 "a privately admitted successor cannot expose its title");
@@ -1579,6 +1581,7 @@ mod tests {
         let secret = Achievement { name: "Secret Boss".into(), icon: "https://example.invalid/boss.png".into(), unlocked: true, ..Achievement::default() };
         n.enqueue_stored(570, &[secret.clone()]);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         n.update(true, &ctx);
         assert_eq!(n.displayed_title(&secret).as_deref(), Some("Secret Boss"));
 
@@ -1595,7 +1598,7 @@ mod tests {
         let mut out = ctx.run_ui(raw, |ui| {
             let _ = n.show(ui.ctx(), &Theme::default(), ToastCorner::BottomRight, false, false);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let texts: Vec<&str> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
             _ => None,
@@ -1867,6 +1870,7 @@ mod tests {
         let name = "Une réussite inattendue au-delà des montagnes et des anciennes forteresses";
         for scale in [1.0_f32, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut fonts = FontDefinitions::default();
             let mut fallback = fonts.families[&FontFamily::Proportional].clone();
             let icon_font = "w45-notification-icons";
@@ -1895,7 +1899,7 @@ mod tests {
             }, |ui| {
                 occupied = notices.show_at(ui.ctx(), &theme, placement, true);
             });
-            result.textures_delta.clear();
+            textures.finish(&mut result);
             let reserved = occupied.expect("visible achievement footprint");
             assert!(reserved.height() > skin::TOAST_HEIGHT);
             assert!(placement.bounds.contains_rect(reserved));
@@ -1929,6 +1933,7 @@ mod tests {
             (1.5, "Une réussite inattendue au-delà des montagnes et des anciennes forteresses"),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut fonts = FontDefinitions::default();
             let mut fallback = fonts.families[&FontFamily::Proportional].clone();
             let icon_font = "w51-notification-icons";
@@ -1958,7 +1963,7 @@ mod tests {
             }, |ui| {
                 occupied = notices.show_at(ui.ctx(), &theme, placement, true);
             });
-            result.textures_delta.clear();
+            textures.finish(&mut result);
 
             let reserved = occupied.expect("visible achievement footprint");
             assert!(reserved.height() > skin::TOAST_HEIGHT);
@@ -2018,6 +2023,7 @@ mod tests {
         n.active.front().unwrap().visible_until.set(Some(Instant::now() + Duration::from_secs(3)));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| {
             d.insert_temp(
                 egui::Id::unique("aurora_active_skin"),
@@ -2029,7 +2035,7 @@ mod tests {
         let mut out_steam = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let _ = n.show(ui.ctx(), &theme, ToastCorner::BottomRight, false, false);
         });
-        out_steam.textures_delta.clear();
+        textures.finish(&mut out_steam);
         assert!(!out_steam.shapes.is_empty(), "SteamGameMode achievement toast must emit shapes");
         let has_steam_title = out_steam.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Text(t) => t.galley.job.text.contains("Golden Path"),
@@ -2047,7 +2053,7 @@ mod tests {
         let mut out_default = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let _ = n.show(ui.ctx(), &theme, ToastCorner::BottomRight, false, false);
         });
-        out_default.textures_delta.clear();
+        textures.finish(&mut out_default);
         assert!(!out_default.shapes.is_empty(), "AuroraDefault achievement toast must continue rendering");
     }
 
@@ -2099,6 +2105,7 @@ mod tests {
         }
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         // Use only bundled fonts and egui defaults. Installing platform
         // fallbacks could consult HOME, the system font cache, or fontconfig.
         let mut fonts = FontDefinitions::default();
@@ -2119,7 +2126,7 @@ mod tests {
         ));
         let theme = Theme::aurora();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
-        let render = |n: &mut Notifications| {
+        let mut render = |n: &mut Notifications| {
             n.update(true, &ctx);
             if n.visible() {
                 // Sample the real stable paint phase rather than waiting out
@@ -2129,7 +2136,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let _ = n.show(ui.ctx(), &theme, ToastCorner::BottomRight, false, false);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             [ALPHA, BETA, STALE].map(|name| visible_labels(&out.shapes, name))
         };
 
