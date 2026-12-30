@@ -313,6 +313,7 @@ pub(super) fn paint(
                     action_row(rows, gestures, owner, action,
                         t!("People in voice chat"), "", true, presented, can_act)
                 } else { None };
+                if let Some(media) = media.as_ref() { qa_caption(rows, &media.playback_label()); }
                 if let Some((_, speaker)) = party_media {
                     if let Some(speaker) = speaker {
                         let rect = rows.next_rect(26.0);
@@ -325,8 +326,10 @@ pub(super) fn paint(
                     }
                 }
                 open
-            } else { None };
-            if let Some(media) = media { qa_caption(rows, &media.playback_label()); }
+            } else {
+                if let Some(media) = media { qa_caption(rows, &media.playback_label()); }
+                None
+            };
             mute.or(leave).or(party)
         }
         View::Incoming(tickets) => {
@@ -597,6 +600,26 @@ mod tests {
                 assert!(talk.galley.elided, "real long-name text must fit at 150%");
                 assert!(talk.galley.size().x <= 313.);
             }
+            // A cached room and the same local stream are not a live room lease.
+            // Keep the safety rows, but do not repaint either private identity
+            // or participant activity after the admission provider retires.
+            let mut retired = ctx.run_ui(RawInput {screen_rect:Some(bounds),focused:true,..Default::default()}, |ui| {
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows {ui, focus:&mut focus, theme:&theme, clip:bounds,
+                    span:egui::Rangef::new(32., 344.), y:20., s:1.5,
+                    active:true,place:crate::bigpicture::focus::Place::Page,open_style:true};
+                assert!(paint(&mut rows, &mut gestures, Id::new("test-party-view"),
+                    &View::Call(scope), &s, |_, _, _| false, 1., true, true, true).is_none());
+            });
+            retired.textures_delta.clear();
+            let text = retired.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert!(text.iter().any(|label| label.contains(t!("Microphone mute"))));
+            assert!(text.iter().any(|label| label.contains(t!("Leave voice chat"))));
+            assert!(!text.iter().any(|label| label.contains("Synthetic member") || label.contains("Studio")
+                || label.starts_with(t!("Talking"))), "retired admission cannot present cached names/activity");
             assert_eq!(s.voice, before, "navigation and B never dial, leave, mute or join");
         }
     }
