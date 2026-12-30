@@ -51,6 +51,68 @@ impl BackdropBlur {
     }
 }
 
+fn veil_alpha(dim: f32, extent: f32) -> u8 {
+    if !dim.is_finite() || !extent.is_finite() {
+        return 0;
+    }
+    (255.0 * dim.clamp(0.0, 1.0) * extent.clamp(0.0, 1.0)).round() as u8
+}
+
+fn effective_veil_alpha(alpha: u8, opacity: f32) -> u8 {
+    if alpha == 0 || !opacity.is_finite() || opacity <= 0.0 {
+        return 0;
+    }
+    Color32::from_black_alpha(alpha)
+        .gamma_multiply(opacity.clamp(0.0, 1.0))
+        .a()
+}
+
+/// Decompose `target \ cover` into up to four disjoint positive rectangles.
+fn subtract_rect(target: Rect, cover: Rect, out: &mut Vec<Rect>) {
+    let overlap = target.intersect(cover);
+    if !overlap.is_positive() {
+        out.push(target);
+        return;
+    }
+    let strips = [
+        Rect::from_min_max(target.min, egui::pos2(target.right(), overlap.top())),
+        Rect::from_min_max(egui::pos2(target.left(), overlap.bottom()), target.max),
+        Rect::from_min_max(
+            egui::pos2(target.left(), overlap.top()),
+            egui::pos2(overlap.left(), overlap.bottom()),
+        ),
+        Rect::from_min_max(
+            egui::pos2(overlap.right(), overlap.top()),
+            egui::pos2(target.right(), overlap.bottom()),
+        ),
+    ];
+    for strip in strips {
+        if strip.is_positive() {
+            out.push(strip);
+        }
+    }
+}
+
+fn subtract_covered_rects(target: Rect, covers: &[Rect]) -> Vec<Rect> {
+    let mut remaining = vec![target];
+    let mut next = Vec::new();
+    for &cover in covers {
+        if remaining.is_empty() {
+            break;
+        }
+        next.clear();
+        for piece in remaining.drain(..) {
+            subtract_rect(piece, cover, &mut next);
+        }
+        std::mem::swap(&mut remaining, &mut next);
+    }
+    remaining
+}
+
+fn is_uncovered(rect: Rect, covers: &[Rect]) -> bool {
+    rect.is_positive() && !covers.iter().any(|cover| cover.intersect(rect).is_positive())
+}
+
 pub(crate) fn paint_power_backdrop(
     painter: &Painter,
     rect: Rect,
@@ -58,7 +120,7 @@ pub(crate) fn paint_power_backdrop(
     extent: f32,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
-    let _ = paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, false, None, callback);
+    paint_d01_backdrop_guarded(painter, rect, points_per_css_px, extent, false, None, callback);
 }
 
 type DrawCallback = dyn Any + Send + Sync;
@@ -73,20 +135,76 @@ struct BackdropShapes {
 
 #[derive(Clone)]
 struct RootDialogVeil {
-    frame: u64,
-    pass: u64,
     rect: Rect,
     layer: egui::LayerId,
     shapes: BackdropShapes,
+    slots_owned: bool,
 }
 
-fn root_dialog_veil_alive(ctx: &egui::Context, receipt: &RootDialogVeil) -> bool {
-    ctx.graphics(|g| g.get(receipt.layer).and_then(|list|
-        list.all_entries().nth(receipt.shapes.veil.0)).is_some_and(|entry| {
-        matches!(&entry.shape, egui::Shape::Rect(r)
-            if r.rect == receipt.rect && r.fill.r() == 0 && r.fill.g() == 0
-                && r.fill.b() == 0 && r.fill.a() > 0)
-    }))
+#[derive(Clone)]
+struct RootVeilList {
+    frame: u64,
+    pass: u64,
+    entries: Vec<RootDialogVeil>,
+}
+
+fn d01_veil_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("ordinary-root-d01-veil", ctx.viewport_id()))
+}
+
+fn glass_veil_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("ordinary-root-glass-veil", ctx.viewport_id()))
+}
+
+fn root_dialog_veil_alpha(ctx: &egui::Context, receipt: &RootDialogVeil) -> Option<u8> {
+    ctx.graphics(|g| {
+        let entry = g.get(receipt.layer)?.all_entries().nth(receipt.shapes.veil.0)?;
+        match &entry.shape {
+            egui::Shape::Rect(r)
+                if r.rect == receipt.rect
+                    && r.fill.r() == 0
+                    && r.fill.g() == 0
+                    && r.fill.b() == 0
+                    && r.fill.a() > 0 =>
+            {
+                Some(r.fill.a())
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Raise an already-emitted live black veil in place when a nested modal or
+/// switch frame in the same pass requires stronger dim (e.g. a settled child
+/// over an animating parent veil), without stacking opacity or resampling blur.
+fn upgrade_root_dialog_veil_alpha(ctx: &egui::Context, receipt: &RootDialogVeil, alpha: u8) {
+    if alpha == 0 {
+        return;
+    }
+    ctx.graphics_mut(|g| {
+        let list = g.entry(receipt.layer);
+        let needs_upgrade = list
+            .all_entries()
+            .nth(receipt.shapes.veil.0)
+            .is_some_and(|entry| match &entry.shape {
+                egui::Shape::Rect(r) => {
+                    r.rect == receipt.rect
+                        && r.fill.r() == 0
+                        && r.fill.g() == 0
+                        && r.fill.b() == 0
+                        && r.fill.a() > 0
+                        && r.fill.a() < alpha
+                }
+                _ => false,
+            });
+        if needs_upgrade {
+            list.mutate_shape(receipt.shapes.veil, |entry| {
+                if let egui::Shape::Rect(r) = &mut entry.shape {
+                    r.fill = Color32::from_black_alpha(alpha);
+                }
+            });
+        }
+    });
 }
 
 /// A replaced shape is not evidence that a veil is still displayed. Retire
@@ -97,14 +215,165 @@ fn retire_root_dialog_marker(ctx: &egui::Context, receipt: &RootDialogVeil) {
     {
         ctx.graphics_mut(|g| {
             let list = g.entry(receipt.layer);
-            let same = list.all_entries().nth(index.0).is_some_and(|entry|
+            let same = list.all_entries().nth(index.0).is_some_and(|entry| {
                 matches!(&entry.shape, egui::Shape::Callback(mark)
-                    if mark.rect == receipt.rect && Arc::ptr_eq(&mark.callback, &callback)));
+                    if mark.rect == receipt.rect && Arc::ptr_eq(&mark.callback, &callback))
+            });
             if same {
                 list.mutate_shape(*index, |entry| entry.shape = egui::Shape::Noop);
             }
         });
     }
+}
+
+fn prune_live_veils(
+    ctx: &egui::Context,
+    key: egui::Id,
+    frame: u64,
+    pass: u64,
+) -> Vec<RootDialogVeil> {
+    let prior = ctx
+        .data(|d| d.get_temp::<RootVeilList>(key))
+        .filter(|list| list.frame == frame && list.pass == pass);
+    let Some(prior) = prior else {
+        return Vec::new();
+    };
+    let mut alive = Vec::with_capacity(prior.entries.len());
+    for entry in prior.entries {
+        if root_dialog_veil_alpha(ctx, &entry).is_some() {
+            alive.push(entry);
+        } else {
+            retire_root_dialog_marker(ctx, &entry);
+        }
+    }
+    alive
+}
+
+fn store_live_veils(
+    ctx: &egui::Context,
+    key: egui::Id,
+    frame: u64,
+    pass: u64,
+    entries: Vec<RootDialogVeil>,
+) {
+    ctx.data_mut(|d| {
+        if entries.is_empty() {
+            d.remove::<RootVeilList>(key);
+        } else {
+            d.insert_temp(key, RootVeilList { frame, pass, entries });
+        }
+    });
+}
+
+fn paint_d01_backdrop_guarded(
+    painter: &Painter,
+    rect: Rect,
+    points_per_css_px: f32,
+    extent: f32,
+    preserve_destination_alpha: bool,
+    slots: Option<[egui::layers::ShapeIdx; 2]>,
+    callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
+) {
+    // Slot ownership is established by the caller. Clear caller-owned slots
+    // BEFORE pruning live D01 receipts so a same-pass replacement of those
+    // exact slots retires its own prior entry without blocking itself.
+    if let Some(slots) = slots {
+        for slot in slots {
+            painter.set(slot, egui::Shape::Noop);
+        }
+    }
+    let clipped = rect.intersect(painter.clip_rect());
+    let e = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
+    let raw_alpha = veil_alpha(D01_DIM, e);
+    let effective_alpha = effective_veil_alpha(raw_alpha, painter.opacity());
+    if !clipped.is_finite() || !clipped.is_positive() || effective_alpha == 0 {
+        return;
+    }
+
+    let ctx = painter.ctx();
+    let key = d01_veil_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    let mut alive = prune_live_veils(ctx, key, frame, pass);
+
+    // A live D01 veil in the same pass (full viewport, body/drawer aperture,
+    // Power, or QAM preset) already dims its region: raise a weaker animating
+    // or faded veil in place rather than stacking a second 0.85 scrim or blur.
+    for entry in &alive {
+        if !entry.slots_owned
+            && entry.rect.intersect(clipped).is_positive()
+            && (clipped.contains_rect(entry.rect) || entry.rect.contains_rect(clipped))
+        {
+            upgrade_root_dialog_veil_alpha(ctx, entry, effective_alpha);
+        }
+    }
+
+    if slots.is_some() {
+        if alive.iter().any(|entry| entry.rect.intersect(clipped).is_positive()) {
+            store_live_veils(ctx, key, frame, pass, alive);
+            return;
+        }
+        if let Some(shapes) = paint_dimmed_backdrop(
+            painter, clipped, points_per_css_px, e, D01_DIM, D01_BLUR_CSS_PX,
+            preserve_destination_alpha, slots, callback,
+        ) {
+            let receipt = RootDialogVeil {
+                rect: clipped,
+                layer: painter.layer_id(),
+                shapes,
+                slots_owned: true,
+            };
+            if root_dialog_veil_alpha(ctx, &receipt).is_some() {
+                alive.push(receipt);
+            }
+        }
+        store_live_veils(ctx, key, frame, pass, alive);
+        return;
+    }
+
+    let covers: Vec<Rect> = alive.iter().map(|entry| entry.rect).collect();
+    let remaining = subtract_covered_rects(clipped, &covers);
+    if remaining.is_empty() {
+        store_live_veils(ctx, key, frame, pass, alive);
+        return;
+    }
+    if remaining.len() == 1 && remaining[0] == clipped {
+        if let Some(shapes) = paint_dimmed_backdrop(
+            painter, clipped, points_per_css_px, e, D01_DIM, D01_BLUR_CSS_PX,
+            preserve_destination_alpha, None, callback,
+        ) {
+            let receipt = RootDialogVeil {
+                rect: clipped,
+                layer: painter.layer_id(),
+                shapes,
+                slots_owned: false,
+            };
+            if root_dialog_veil_alpha(ctx, &receipt).is_some() {
+                alive.push(receipt);
+            }
+        }
+    } else {
+        // Partial overlap (e.g. full-screen modal over a body-aperture modal):
+        // cover only the disjoint uncovered strips with dim-only so the shared
+        // interior never double-darkens and blur never resamples dimmed pixels.
+        for piece in remaining {
+            if let Some(shapes) = paint_dimmed_backdrop(
+                painter, piece, points_per_css_px, e, D01_DIM, D01_BLUR_CSS_PX,
+                preserve_destination_alpha, None, |_| None,
+            ) {
+                let receipt = RootDialogVeil {
+                    rect: piece,
+                    layer: painter.layer_id(),
+                    shapes,
+                    slots_owned: false,
+                };
+                if root_dialog_veil_alpha(ctx, &receipt).is_some() {
+                    alive.push(receipt);
+                }
+            }
+        }
+    }
+    store_live_veils(ctx, key, frame, pass, alive);
 }
 
 /// D01 dialog has the same verified dim and narrow Gaussian as Power; its
@@ -116,43 +385,7 @@ pub(crate) fn paint_dialog_backdrop(
     extent: f32,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
-    let ctx = painter.ctx();
-    let e = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
-    // Only ordinary visible full ROOT dialogs participate. Cropped/child
-    // dialogs, Power and explicit reserved QAM slots keep their own policy.
-    let full_root = ctx.viewport_id() == egui::ViewportId::ROOT
-        && rect.is_finite() && rect.is_positive()
-        && (rect == ctx.content_rect() || rect == ctx.input(|i| i.viewport_rect()))
-        && painter.clip_rect().contains_rect(rect) && painter.opacity().is_finite()
-        && painter.opacity() > 0.0 && (255.0 * D01_DIM * e).round() > 0.0;
-    if !full_root {
-        paint_dialog_backdrop_at(painter, rect, points_per_css_px, extent, None, callback);
-        return;
-    }
-    let key = egui::Id::unique(("ordinary-root-d01-veil", ctx.viewport_id()));
-    let frame = ctx.cumulative_frame_nr();
-    let pass = ctx.cumulative_pass_nr();
-    if let Some(prior) = ctx.data(|d| d.get_temp::<RootDialogVeil>(key))
-        && prior.frame == frame && prior.pass == pass
-    {
-        if root_dialog_veil_alive(ctx, &prior) {
-            // A changed aperture is replanned on the next actual layout
-            // pass; don't stack opacity or schedule a perpetual repaint
-            // when the viewport and safe content area differ.
-            // A faded first veil is also a real claim: adding a fresh
-            // blur above it would sample already dimmed content.
-            return;
-        }
-        retire_root_dialog_marker(ctx, &prior);
-    }
-
-    if let Some(shapes) = paint_dimmed_backdrop(painter, rect, points_per_css_px, extent,
-        D01_DIM, D01_BLUR_CSS_PX, true, None, callback)
-    {
-        ctx.data_mut(|d| d.insert_temp(key, RootDialogVeil {
-            frame, pass, rect, layer: painter.layer_id(), shapes,
-        }));
-    }
+    paint_d01_backdrop_guarded(painter, rect, points_per_css_px, extent, true, None, callback);
 }
 
 pub(crate) fn paint_dialog_backdrop_at(
@@ -160,7 +393,7 @@ pub(crate) fn paint_dialog_backdrop_at(
     slots: Option<[egui::layers::ShapeIdx; 2]>,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
-    let _ = paint_dimmed_backdrop(painter, rect, points_per_css_px, extent, D01_DIM, D01_BLUR_CSS_PX, true, slots, callback);
+    paint_d01_backdrop_guarded(painter, rect, points_per_css_px, extent, true, slots, callback);
 }
 
 fn paint_dimmed_backdrop(
@@ -186,7 +419,8 @@ fn paint_dimmed_backdrop(
     }
     // Preserve the previous D01 dim fallback even if animation timing is unavailable.
     let extent = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
-    if extent == 0.0 {
+    let alpha = veil_alpha(dim, extent);
+    if alpha == 0 {
         return None;
     }
     let p = painter.with_clip_rect(rect);
@@ -203,7 +437,7 @@ fn paint_dimmed_backdrop(
     // Native callbacks do not inherit Painter's opacity. A faded/occluded
     // modal must not blur at full strength while its ordinary veil fades.
     // As for BackgroundGlass, keep only the honest opacity-scaled dim.
-    if p.opacity() >= 0.999 && sigma_points.is_finite() && sigma_points > 0.0 {
+    if p.opacity() >= 0.999 && p.is_visible() && sigma_points.is_finite() && sigma_points > 0.0 {
         if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: false, preserve_destination_alpha }) {
             let weak = Arc::downgrade(&callback);
             marker = Some((emit(0, egui::Shape::Callback(egui::PaintCallback { rect, callback })), weak));
@@ -211,7 +445,7 @@ fn paint_dimmed_backdrop(
     }
     // Explicit fallback when the renderer cannot sample the current frame.
     let veil = emit(1, egui::Shape::rect_filled(
-        rect, 0.0, Color32::from_black_alpha((255.0 * dim * extent).round() as u8),
+        rect, 0.0, Color32::from_black_alpha(alpha),
     ));
     Some(BackdropShapes { marker, veil })
 }
@@ -230,6 +464,17 @@ pub(crate) fn paint_background_glass_blur(
     extent: f32,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
+    let _ = paint_background_glass_blur_tracked(painter, exposed, blur_css_px, scale, extent, callback);
+}
+
+fn paint_background_glass_blur_tracked(
+    painter: &Painter,
+    exposed: Rect,
+    blur_css_px: f32,
+    scale: f32,
+    extent: f32,
+    callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
+) -> Option<(egui::layers::ShapeIdx, Weak<DrawCallback>)> {
     if !exposed.is_finite()
         || !blur_css_px.is_finite()
         || blur_css_px <= 0.0
@@ -237,16 +482,36 @@ pub(crate) fn paint_background_glass_blur(
         || !scale.is_finite()
         || scale <= 0.0
         || painter.opacity() < 0.999
+        || !painter.is_visible()
     {
-        return;
+        return None;
     }
     let rect = exposed.intersect(painter.clip_rect());
     let sigma_points = blur_css_px * scale * extent.clamp(0.0, 1.0);
     if rect.is_positive() && sigma_points > 0.0 && sigma_points.is_finite() {
         if let Some(callback) = callback(BackdropBlur { sigma_points, launcher_qam: true, preserve_destination_alpha: true }) {
-            painter.with_clip_rect(rect).add(egui::PaintCallback { rect, callback });
+            let weak = Arc::downgrade(&callback);
+            let idx = painter.with_clip_rect(rect).add(egui::PaintCallback { rect, callback });
+            return Some((idx, weak));
         }
     }
+    None
+}
+
+/// True when the current pass already holds a live `<BackgroundGlass>` dim veil
+/// overlapping `rect`, so a side-drawer switch or duplicate footer pass must not
+/// resample already-dimmed pixels.
+pub(crate) fn has_live_glass_veil(ctx: &egui::Context, rect: Rect) -> bool {
+    if !rect.is_finite() || !rect.is_positive() {
+        return false;
+    }
+    let key = glass_veil_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    let alive = prune_live_veils(ctx, key, frame, pass);
+    let covered = alive.iter().any(|entry| entry.rect.intersect(rect).is_positive());
+    store_live_veils(ctx, key, frame, pass, alive);
+    covered
 }
 
 /// Samples only the exposed launcher to the left of the right QAM drawer using
@@ -327,7 +592,7 @@ pub(crate) fn paint_launcher_qam_backdrop_with_footer(
         return;
     }
     let e = extent.clamp(0.0, 1.0);
-    if e <= 0.0 {
+    if e <= 0.0 || veil_alpha(QAM_BACKDROP_DIM, e) == 0 {
         return;
     }
     let body = launcher_qam_exposed(bounds, panel_left);
@@ -335,13 +600,26 @@ pub(crate) fn paint_launcher_qam_backdrop_with_footer(
     // second dim/blur over the body. Only its exact disjoint full-width
     // continuation is eligible, whether Glow is available or not.
     let footer = disjoint_launcher_footer(bounds, footer);
-    for region in [body, footer] {
+    let ctx = painter.ctx();
+    let key = glass_veil_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    let alive = prune_live_veils(ctx, key, frame, pass);
+    let covers: Vec<Rect> = alive.iter().map(|entry| entry.rect).collect();
+    store_live_veils(ctx, key, frame, pass, alive);
+    let regions = [body, footer];
+    let mut markers: [Option<(egui::layers::ShapeIdx, Weak<DrawCallback>)>; 2] = [None, None];
+    for (slot, region) in regions.into_iter().enumerate() {
         let rect = region.intersect(painter.clip_rect());
-        paint_background_glass_blur(painter, rect, BACKGROUND_GLASS_BLUR_CSS_PX, scale, e,
-            |blur| callback(rect, blur));
+        if rect.is_positive() && is_uncovered(rect, &covers) {
+            markers[slot] = paint_background_glass_blur_tracked(
+                painter, rect, BACKGROUND_GLASS_BLUR_CSS_PX, scale, e,
+                |blur| callback(rect, blur),
+            );
+        }
     }
-    for region in [body, footer] {
-        paint_background_glass_footer_dim(painter, region, QAM_BACKDROP_DIM, e);
+    for (region, marker) in regions.into_iter().zip(markers) {
+        paint_background_glass_dim_internal(painter, region, QAM_BACKDROP_DIM, e, marker);
     }
 }
 
@@ -377,6 +655,16 @@ pub(crate) fn paint_background_glass_footer_dim(
     dim: f32,
     extent: f32,
 ) {
+    paint_background_glass_dim_internal(painter, footer_band, dim, extent, None);
+}
+
+fn paint_background_glass_dim_internal(
+    painter: &Painter,
+    footer_band: Rect,
+    dim: f32,
+    extent: f32,
+    marker: Option<(egui::layers::ShapeIdx, Weak<DrawCallback>)>,
+) {
     if !footer_band.is_finite()
         || !footer_band.is_positive()
         || !dim.is_finite()
@@ -385,16 +673,50 @@ pub(crate) fn paint_background_glass_footer_dim(
         return;
     }
     let e = extent.clamp(0.0, 1.0);
-    if e <= 0.0 {
+    let alpha = veil_alpha(dim, e);
+    let effective = effective_veil_alpha(alpha, painter.opacity());
+    let clip = footer_band.intersect(painter.clip_rect());
+    if effective == 0 || !clip.is_positive() {
         return;
     }
-    let clip = footer_band.intersect(painter.clip_rect());
-    let alpha = (255.0 * dim.clamp(0.0, 1.0) * e).round() as u8;
-    if alpha > 0 && clip.is_positive() {
-        painter
-            .with_clip_rect(clip)
-            .rect_filled(clip, 0.0, Color32::from_black_alpha(alpha));
+    let ctx = painter.ctx();
+    let key = glass_veil_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    let mut alive = prune_live_veils(ctx, key, frame, pass);
+    for entry in &alive {
+        if entry.rect.intersect(clip).is_positive()
+            && (clip.contains_rect(entry.rect) || entry.rect.contains_rect(clip))
+        {
+            upgrade_root_dialog_veil_alpha(ctx, entry, effective);
+        }
     }
+    let covers: Vec<Rect> = alive.iter().map(|entry| entry.rect).collect();
+    let remaining = subtract_covered_rects(clip, &covers);
+    if remaining.is_empty() {
+        store_live_veils(ctx, key, frame, pass, alive);
+        return;
+    }
+    let mut marker = marker;
+    let whole = remaining.len() == 1 && remaining[0] == clip;
+    for piece in remaining {
+        let veil = painter
+            .with_clip_rect(piece)
+            .add(egui::Shape::rect_filled(piece, 0.0, Color32::from_black_alpha(alpha)));
+        let receipt = RootDialogVeil {
+            rect: piece,
+            layer: painter.layer_id(),
+            shapes: BackdropShapes {
+                marker: if whole { marker.take() } else { None },
+                veil,
+            },
+            slots_owned: false,
+        };
+        if root_dialog_veil_alpha(ctx, &receipt).is_some() {
+            alive.push(receipt);
+        }
+    }
+    store_live_veils(ctx, key, frame, pass, alive);
 }
 
 /// A launcher QAM child is painted after the sharp root header and before
@@ -558,8 +880,8 @@ mod tests {
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
             let p = ui.painter().with_clip_rect(root);
             paint_dialog_backdrop(&p, root, 1.0, 1.0, make);
-            let key = egui::Id::unique(("ordinary-root-d01-veil", ctx.viewport_id()));
-            let prior = ctx.data(|d| d.get_temp::<RootDialogVeil>(key)).unwrap();
+            let key = d01_veil_key(&ctx);
+            let prior = ctx.data(|d| d.get_temp::<RootVeilList>(key)).unwrap().entries[0].clone();
             // Simulate a same-pass owner withdrawing just its own veil.
             p.set(prior.shapes.veil, Shape::Noop);
             paint_dialog_backdrop(&p, root, 1.0, 1.0, make);
@@ -570,6 +892,256 @@ mod tests {
         assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
             Shape::Callback(m) if m.rect == root)).count(), 1);
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn m28j_nested_body_mixed_aperture_and_power_dialogs_never_double_darken_or_reblur() {
+        use egui::{Id, LayerId, Order, RawInput, Shape, pos2};
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1353.5, 761.5));
+        let drawer_screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1353.5, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1353.5, 720.0));
+        let dim = Color32::from_black_alpha((255.0 * D01_DIM).round() as u8);
+        for has_glow in [false, true] {
+            let ctx = egui::Context::default();
+            let make = |blur: BackdropBlur| -> Option<Arc<DrawCallback>> {
+                has_glow.then(|| Arc::new(blur) as Arc<DrawCallback>)
+            };
+            for scale in [1.0_f32, 1.42, 1.5] {
+                // Case A: nested modals on body/drawer_screen (strictly smaller than content_rect).
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let first = ui.painter().with_clip_rect(view);
+                    let second = ui.ctx().layer_painter(LayerId::new(Order::Foreground,
+                        Id::new("m28j-nested-body"))).with_clip_rect(view);
+                    paint_dialog_backdrop(&first, view, scale, 1.0, make);
+                    paint_dialog_backdrop(&second, view, scale, 1.0, make);
+                    paint_power_backdrop(&second, view, scale, 1.0, make);
+                });
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Rect(r) if r.rect == view && r.fill == dim)).count(), 1);
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Callback(m) if m.rect == view)).count(), usize::from(has_glow));
+                out.textures_delta.clear();
+
+                // Case B: full-screen modal followed by drawer_screen modal and Power modal.
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let p = ui.painter().with_clip_rect(screen);
+                    paint_dialog_backdrop(&p, screen, scale, 1.0, make);
+                    paint_dialog_backdrop(&p, drawer_screen, scale, 1.0, make);
+                    paint_power_backdrop(&p, screen, scale, 1.0, make);
+                });
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Rect(r) if r.fill == dim)).count(), 1);
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Callback(_))).count(), usize::from(has_glow));
+                out.textures_delta.clear();
+
+                // Case C: body-rect modal followed by full-screen modal, then a third full-screen modal.
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let p = ui.painter().with_clip_rect(screen);
+                    paint_dialog_backdrop(&p, view, scale, 1.0, make);
+                    paint_dialog_backdrop(&p, screen, scale, 1.0, make);
+                    paint_dialog_backdrop(&p, screen, scale, 1.0, make);
+                });
+                let veils: Vec<Rect> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == dim => Some(r.rect),
+                    _ => None,
+                }).collect();
+                assert_eq!(veils.len(), 3, "view + disjoint top/bottom strips only");
+                for i in 0..veils.len() {
+                    for j in i + 1..veils.len() {
+                        assert!(!veils[i].intersect(veils[j]).is_positive(), "strips must never overlap");
+                    }
+                }
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Callback(m) if m.rect == view)).count(), usize::from(has_glow));
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Callback(_))).count(), usize::from(has_glow));
+                out.textures_delta.clear();
+
+                // Case D: Power modal first, then Dialog modal on the same aperture.
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let p = ui.painter().with_clip_rect(screen);
+                    paint_power_backdrop(&p, screen, scale, 1.0, make);
+                    paint_dialog_backdrop(&p, screen, scale, 1.0, make);
+                });
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Rect(r) if r.rect == screen && r.fill == dim)).count(), 1);
+                assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+                    Shape::Callback(_))).count(), usize::from(has_glow));
+                out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn m28j_animating_nested_modal_upgrades_single_veil_and_skips_zero_alpha_tail() {
+        use egui::{RawInput, Shape, pos2};
+        let root = Rect::from_min_max(pos2(0.0, 0.0), pos2(320.0, 180.0));
+        let make = |blur: BackdropBlur| -> Option<Arc<DrawCallback>> { Some(Arc::new(blur)) };
+        let ctx = egui::Context::default();
+
+        // Tiny sub-1/255 animation tail must emit neither veil nor blur.
+        let mut tail = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(root);
+            paint_dialog_backdrop(&p, root, 1.42, 0.001, make);
+            paint_power_backdrop(&p, root, 1.42, 0.001, make);
+            paint_launcher_qam_backdrop(&p, root, 220.0, 1.42, 0.001, make);
+        });
+        assert!(tail.shapes.is_empty());
+        tail.textures_delta.clear();
+
+        // Animating parent (0.35) + settled child (1.0): single veil raised to 217, one blur only.
+        for (first_ext, second_ext) in [(0.35_f32, 1.0_f32), (1.0_f32, 0.35_f32)] {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(root), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(root);
+                paint_dialog_backdrop(&p, root, 1.42, first_ext, make);
+                paint_dialog_backdrop(&p, root, 1.42, second_ext, make);
+            });
+            let veils: Vec<Color32> = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect == root => Some(r.fill),
+                _ => None,
+            }).collect();
+            assert_eq!(veils, vec![Color32::from_black_alpha(217)]);
+            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Callback(_))).count(), 1);
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn m28j_background_glass_same_pass_switch_deduplicates_dim_and_blur() {
+        use egui::{RawInput, Shape, pos2};
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(480.0, 270.0));
+        let body = Rect::from_min_max(pos2(0.0, 20.0), pos2(480.0, 240.0));
+        let footer = Rect::from_min_max(pos2(0.0, 240.0), full.max);
+        let exposed = Rect::from_min_max(body.min, pos2(340.0, body.bottom()));
+        let make = |_: Rect, blur: BackdropBlur| -> Option<Arc<DrawCallback>> { Some(Arc::new(blur)) };
+        let ctx = egui::Context::default();
+        for scale in [1.0_f32, 1.42, 1.5] {
+            // Duplicate same-pass QAM backdrop across animation ramp: 1 veil/region upgraded to 179, 2 blurs total.
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(full);
+                paint_launcher_qam_backdrop_with_footer(&p, body, 340.0, footer, scale, 0.45, make);
+                paint_launcher_qam_backdrop_with_footer(&p, body, 340.0, footer, scale, 1.0, make);
+            });
+            let veils: Vec<(Rect, u8)> = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill.r() == 0 && r.fill.g() == 0 && r.fill.b() == 0 => {
+                    Some((r.rect, r.fill.a()))
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(veils, vec![(exposed, 179), (footer, 179)]);
+            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Callback(_))).count(), 2);
+            out.textures_delta.clear();
+
+            // Left menu footer dim followed by QAM backdrop in the same pass: footer never double-darkens or reblurs.
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(full);
+                paint_background_glass_footer_dim(&p, footer, BACKGROUND_GLASS_DIM, 0.5);
+                assert!(has_live_glass_veil(&ctx, footer));
+                paint_launcher_qam_backdrop_with_footer(&p, body, 340.0, footer, scale, 1.0, make);
+            });
+            let footer_veils: Vec<u8> = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect == footer => Some(r.fill.a()),
+                _ => None,
+            }).collect();
+            assert_eq!(footer_veils, vec![179]);
+            let callbacks: Vec<Rect> = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Callback(m) => Some(m.rect),
+                _ => None,
+            }).collect();
+            assert_eq!(callbacks, vec![exposed]);
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn m28j_software_blur_matches_gpu_paired_taps_luminance_and_rejects_bad_kernel() {
+        let (w, h) = (48usize, 32usize);
+        let rect = Rect::from_min_max(egui::pos2(6.0, 4.0), egui::pos2(42.0, 28.0));
+        let mut src = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < 18 { 24u8 } else if x < 32 { 216u8 } else { ((x * 5 + y * 3) % 256) as u8 };
+                let a = (60 + (x * 7 + y * 11) % 190) as u8;
+                let off = (y * w + x) * 4;
+                src[off..off + 4].copy_from_slice(&[v, v.saturating_sub(12), v.saturating_add(8), a]);
+            }
+        }
+        let sample_lin = |buf: &[u8], x: f32, y: f32, ch: usize| -> f32 {
+            let cx = x.clamp(0.0, (w - 1) as f32);
+            let cy = y.clamp(0.0, (h - 1) as f32);
+            let x0 = cx.floor() as usize;
+            let y0 = cy.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let tx = cx - x0 as f32;
+            let ty = cy - y0 as f32;
+            let at = |ix: usize, iy: usize| f32::from(buf[(iy * w + ix) * 4 + ch]);
+            let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
+            let bot = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
+            top * (1.0 - ty) + bot * ty
+        };
+        for kernel in [
+            BlurKernel::new(3.0, 1.0).unwrap(),
+            BlurKernel::new(3.0, 1.42).unwrap(),
+            BlurKernel::launcher_qam(8.0, 1.0).unwrap(),
+            BlurKernel::launcher_qam(8.0, 1.42).unwrap(),
+        ] {
+            let mut sw = src.clone();
+            assert!(blur_rgba8(&mut sw, w, h, rect, &kernel));
+            let (offs, pw, count) = kernel.pairs();
+            let count = count as usize;
+            let mut tmp = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    for ch in 0..4 {
+                        let mut acc = sample_lin(&src, x as f32, y as f32, ch) * pw[0];
+                        for k in 1..count {
+                            acc += (sample_lin(&src, x as f32 + offs[k], y as f32, ch)
+                                + sample_lin(&src, x as f32 - offs[k], y as f32, ch))
+                                * pw[k];
+                        }
+                        tmp[(y * w + x) * 4 + ch] = acc.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            let mut gpu = src.clone();
+            let channels = if kernel.preserve_destination_alpha { 3 } else { 4 };
+            for y in 4..28 {
+                for x in 6..42 {
+                    for ch in 0..channels {
+                        let mut acc = sample_lin(&tmp, x as f32, y as f32, ch) * pw[0];
+                        for k in 1..count {
+                            acc += (sample_lin(&tmp, x as f32, y as f32 + offs[k], ch)
+                                + sample_lin(&tmp, x as f32, y as f32 - offs[k], ch))
+                                * pw[k];
+                        }
+                        gpu[(y * w + x) * 4 + ch] = acc.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            let max_diff = sw.iter().zip(&gpu).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+            assert!(max_diff <= 1, "GL bilinear vs software blur diverged by {max_diff}");
+        }
+
+        // Malformed or unnormalized kernels must be rejected without touching the buffer.
+        let mut bad_buf = src.clone();
+        let mut unnorm = BlurKernel::new(3.0, 1.0).unwrap();
+        unnorm.weights[0] = 0.9;
+        assert!(!blur_rgba8(&mut bad_buf, w, h, rect, &unnorm));
+        assert_eq!(bad_buf, src);
+        let mut oob = BlurKernel::new(3.0, 1.0).unwrap();
+        oob.radius = oob.weights.len();
+        assert!(!blur_rgba8(&mut bad_buf, w, h, rect, &oob));
+        assert!(!blur_rgba8_pair(
+            &mut bad_buf,
+            w,
+            h,
+            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(48.0, 16.0)),
+            Rect::from_min_max(egui::pos2(0.0, 16.0), egui::pos2(48.0, 32.0)),
+            &unnorm,
+        ));
+        assert_eq!(bad_buf, src);
     }
 
     #[test]
