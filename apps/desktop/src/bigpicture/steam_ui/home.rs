@@ -6755,7 +6755,7 @@ mod tests {
 
         // Use the calibrated production registration, not a hand-primed HomeOpenState.
         // 'press' is the host Focus edge; 'fresh' is its independent physical-edge proof.
-        let draw = |bp: &mut BigPicture, model: &HomeModel, now: f64, press, fresh, events| {
+        let mut draw = |bp: &mut BigPicture, model: &HomeModel, now: f64, press, fresh, events| {
             let mut action = None;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), events, ..Default::default()
@@ -6888,7 +6888,7 @@ mod tests {
         let original = model.carousel[0].app_id;
         let key = recent_game_focus_id(original);
         bp.focus.current = Some(key);
-        let draw = |bp: &mut BigPicture, model: &HomeModel, time, scale, press, fresh, options, events| {
+        let mut draw = |bp: &mut BigPicture, model: &HomeModel, time, scale, press, fresh, options, events| {
             let mut intent = None;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(view), time: Some(time), events, ..Default::default()
@@ -7000,7 +7000,7 @@ mod tests {
             bp.focus.current = Some(id);
             bp.scroller("steam-home-carousel").pos = start_x;
             bp.scroller("steam-home-carousel").target = start_x;
-            let draw = |bp: &mut BigPicture, now, press| {
+            let mut draw = |bp: &mut BigPicture, now, press| {
                 let mut action = None;
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(view), time: Some(now), ..Default::default()
@@ -7380,7 +7380,7 @@ mod tests {
             bp.focus.current = Some(id);
             let discovery = id == discovery_queue_entry_id();
             let tab = if discovery { HomeTab::Recommended } else { HomeTab::Friends };
-            let draw = |bp: &mut BigPicture, now, press, fresh| {
+            let mut draw = |bp: &mut BigPicture, now, press, fresh| {
                 let mut action = None;
                 let top = 270.0 - bp.scroller("page").pos;
                 let mut out = ctx.run_ui(egui::RawInput {
@@ -7426,7 +7426,7 @@ mod tests {
         let button = |pressed| egui::Event::PointerButton {
             pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         };
-        let draw = |bp: &mut BigPicture, now, account, events| {
+        let mut draw = |bp: &mut BigPicture, now, account, events| {
             let mut open = false;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), events, ..Default::default()
@@ -7621,7 +7621,7 @@ mod tests {
         let mouse = |pressed, pos| egui::Event::PointerButton {
             pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         };
-        let paint = |bp: &mut BigPicture, now, events| {
+        let mut paint = |bp: &mut BigPicture, now, events| {
             let mut action = None;
             let mut output = ctx.run_ui(
                 egui::RawInput { events, focused: true, time: Some(now), screen_rect: Some(view),
@@ -7782,7 +7782,7 @@ mod tests {
         assert!(observed_news_focus(&ctx, &model, retry));
         let view = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 690.0));
         let rail = NewsRail::calibrated(34.0, 265.0, 1.0);
-        let draw = |bp: &mut BigPicture, press| {
+        let mut draw = |bp: &mut BigPicture, press| {
             let mut activated = false;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 bp.focus.current = Some(retry);
@@ -7833,7 +7833,7 @@ mod tests {
         let mut loading = ready.clone();
         loading.news.clear();
         loading.news_loading = true;
-        let draw = |bp: &mut BigPicture, model: &HomeModel, observation: HomeNewsLive, focused, press, fresh| {
+        let mut draw = |bp: &mut BigPicture, model: &HomeModel, observation: HomeNewsLive, focused, press, fresh| {
             let mut action = None;
             ctx.data_mut(|d| d.insert_temp(home_news_live_id(), observation));
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
@@ -7961,7 +7961,7 @@ mod tests {
         let id = Id::unique("fixture-w25-card");
         let mut bp = BigPicture::default();
         bp.focus.current = Some(id);
-        let draw = |bp: &mut BigPicture, a, clip| {
+        let mut draw = |bp: &mut BigPicture, a, clip| {
             let mut result = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 ui.set_clip_rect(clip);
@@ -8010,7 +8010,7 @@ mod tests {
         let b = Id::unique("fixture-w25-touch-b");
         let mut bp = BigPicture::default();
         bp.focus.current = Some(a);
-        let draw = |bp: &mut BigPicture, ids: [Id; 2], time, events, press| {
+        let mut draw = |bp: &mut BigPicture, ids: [Id; 2], time, events, press| {
             let mut opened = None;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(time), events, ..Default::default()
@@ -8066,7 +8066,7 @@ mod tests {
         bp.focus.current = Some(id);
         bp.scroller("steam-home-news").pos = rail.card_w + rail.gap;
         bp.scroller("steam-home-news").target = rail.card_w + rail.gap;
-        let draw = |bp: &mut BigPicture, model: &HomeModel, press| {
+        let mut draw = |bp: &mut BigPicture, model: &HomeModel, press| {
             let mut action = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, press);
@@ -8100,12 +8100,12 @@ mod tests {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 350.0));
-        let run = |events| {
+        let mut run = |events| {
             let mut out = (false, 0.0);
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
                 out = news_gesture(ui, "fixture", clip, 1.0);
             });
-            textures.finish(&mut out);
+            textures.finish(&mut frame);
             out
         };
         let start = pos2(100.0, 100.0);
@@ -8986,7 +8986,7 @@ mod tests {
         let loader=std::sync::Arc::new(HeroTestLoader{assets:std::sync::Mutex::new(urls.iter().enumerate().map(|(n,u)|(u.clone(),HeroTestState::Ready(200+n as u64))).collect()),calls:Default::default()});
         ctx.add_texture_loader(loader.clone());
         ctx.add_image_loader(loader.clone());
-        let run=|i:usize,t:f64,moving:bool| {
+        let mut run=|i:usize,t:f64,moving:bool| {
             loader.calls.lock().unwrap().clear();
             let mut meshes=Vec::new();
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),time:Some(t),..Default::default()},|ui|{
@@ -9042,7 +9042,7 @@ mod tests {
         });
         ctx.add_texture_loader(loader.clone());
         ctx.add_image_loader(loader.clone());
-        let render = |index, at| {
+        let mut render = |index, at| {
             let mut meshes = Vec::new();
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(rect), time: Some(at), ..Default::default()
@@ -9097,7 +9097,7 @@ mod tests {
         });
         ctx.add_texture_loader(loader.clone());
         ctx.add_image_loader(loader.clone());
-        let render = |focus, at, foreground, animate| {
+        let mut render = |focus, at, foreground, animate| {
             loader.calls.lock().unwrap().clear();
             let mut meshes = Vec::new();
             let mut out = ctx.run_ui(
@@ -9167,7 +9167,7 @@ mod tests {
         });
         ctx.add_texture_loader(loader.clone());
         ctx.add_image_loader(loader.clone());
-        let render = |focus, now, visible| {
+        let mut render = |focus, now, visible| {
             let mut result = (None, Vec::new());
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(rect), time: Some(now), ..Default::default() },
@@ -9213,7 +9213,7 @@ mod tests {
         });
         ctx.add_texture_loader(loader.clone());
         ctx.add_image_loader(loader.clone());
-        let render = |size, focus, now| {
+        let mut render = |size, focus, now| {
             let rect = Rect::from_min_size(Pos2::ZERO, size);
             let mut output = (None, Vec::new());
             let mut frame = ctx.run_ui(
@@ -9268,7 +9268,7 @@ mod tests {
         ctx.add_image_loader(loader.clone());
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         // Relative fixture root bypasses private filesystem and network probes.
-        let run = |focus: Option<usize>, t, visible, owner, visit| {
+        let run = |textures: &mut crate::test_textures::FrameTextures, focus: Option<usize>, t, visible, owner, visit| {
             loader.calls.lock().unwrap().clear();
             let mut meshes = Vec::new();
             let mut out = ctx.run_ui(
@@ -9287,31 +9287,31 @@ mod tests {
             textures.finish(&mut out);
             (meshes, loader.calls.lock().unwrap().clone())
         };
-        let (initial, calls) = run(None, 0.0, true, 7, 1);
+        let (initial, calls) = run(&mut textures, None, 0.0, true, 7, 1);
         assert_eq!(initial[0].texture_id, egui::TextureId::Managed(300));
         assert!(!calls.is_empty() && calls.iter().all(|uri| uri == &urls[0]));
-        run(Some(1), 1.0, true, 7, 1);
-        let (focused, _) = run(Some(1), 8.0, true, 7, 1);
+        run(&mut textures, Some(1), 1.0, true, 7, 1);
+        let (focused, _) = run(&mut textures, Some(1), 8.0, true, 7, 1);
         assert_eq!(focused[0].texture_id, egui::TextureId::Managed(301));
-        let (held, calls) = run(None, 10.0, true, 7, 1);
+        let (held, calls) = run(&mut textures, None, 10.0, true, 7, 1);
         assert!(calls.is_empty());
         assert_eq!(held[0].vertices, focused[0].vertices, "exact frozen mask and UV");
-        let (hidden, calls) = run(None, 20.0, false, 7, 1);
+        let (hidden, calls) = run(&mut textures, None, 20.0, false, 7, 1);
         assert!(hidden.is_empty() && calls.is_empty());
-        let (returned, calls) = run(None, 40.0, true, 7, 1);
+        let (returned, calls) = run(&mut textures, None, 40.0, true, 7, 1);
         assert!(calls.is_empty());
         assert_eq!(returned[0].vertices, held[0].vertices);
-        let (resumed, _) = run(Some(1), 40.5, true, 7, 1);
+        let (resumed, _) = run(&mut textures, Some(1), 40.5, true, 7, 1);
         assert_eq!(resumed[0].vertices, held[0].vertices, "resume excludes the paused wall time");
-        let (switched, calls) = run(None, 41.0, true, 8, 1);
+        let (switched, calls) = run(&mut textures, None, 41.0, true, 8, 1);
         assert_eq!(switched[0].texture_id, egui::TextureId::Managed(300));
         assert!(!calls.is_empty() && calls.iter().all(|uri| uri == &urls[0]));
-        run(Some(1), 42.0, true, 8, 1);
-        run(Some(1), 43.0, true, 8, 1);
-        let (new_visit, _) = run(None, 44.0, true, 8, 2);
+        run(&mut textures, Some(1), 42.0, true, 8, 1);
+        run(&mut textures, Some(1), 43.0, true, 8, 1);
+        let (new_visit, _) = run(&mut textures, None, 44.0, true, 8, 2);
         assert_eq!(new_visit[0].texture_id, egui::TextureId::Managed(300));
-        run(Some(1), 45.0, true, 8, 2);
-        run(Some(1), 46.0, true, 8, 2);
+        run(&mut textures, Some(1), 45.0, true, 8, 2);
+        run(&mut textures, Some(1), 46.0, true, 8, 2);
         // A real frame without Home is unmount, even when the next visit
         // carries the same owner and visit value.
         let mut out = ctx.run_ui(
@@ -9319,7 +9319,7 @@ mod tests {
             |_| {},
         );
         textures.finish(&mut out);
-        let (reopened, _) = run(None, 48.0, true, 8, 2);
+        let (reopened, _) = run(&mut textures, None, 48.0, true, 8, 2);
         assert_eq!(reopened[0].texture_id, egui::TextureId::Managed(300));
     }
 
@@ -9743,7 +9743,7 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.focus.current = Some(ids[0]);
 
-        let step = |bp: &mut BigPicture, now, events, expected: usize, ready| {
+        let mut step = |bp: &mut BigPicture, now, events, expected: usize, ready| {
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
                 |ui| {
@@ -12655,7 +12655,7 @@ mod tests {
                     activated: false,
                     response: None,
                 };
-                let frame = |phase, home_path| {
+                let mut frame = |phase, home_path| {
                     loader.phase.store(phase, Ordering::Relaxed);
                     let mut out = ctx.run_ui(
                         egui::RawInput {
@@ -13536,7 +13536,7 @@ mod tests {
                 id: HomeTab::ALL[i].id(), label: labels[i].as_str(), count: None, unread_dot: false,
             });
             let tab_row = Rect::from_min_size(pos2(10.0, 2.0), vec2(310.0, 40.0 * s));
-            let draw=|bp:&mut BigPicture,now,view:FavoriteRailView,events:Vec<Event>,press,cards:&[HomeFriendFavorite]|{
+            let mut draw=|bp:&mut BigPicture,now,view:FavoriteRailView,events:Vec<Event>,press,cards:&[HomeFriendFavorite]|{
                 let mut result=(0.0,None);
                 let mut hit=None;
                 let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(bounds),time:Some(now),events,..Default::default()},|ui|{
@@ -13663,7 +13663,7 @@ mod tests {
                 bp.tab = Tab::Home;
                 bp.steam_home_tab = HomeTab::Friends;
                 if !touch { bp.focus.current = Some(id); }
-                let draw = |bp: &mut BigPicture, now, events, accept| {
+                let mut draw = |bp: &mut BigPicture, now, events, accept| {
                     let mut action = None;
                     let mut out = ctx.run_ui(egui::RawInput {
                         events, time: Some(now), screen_rect: Some(bounds), ..Default::default()
@@ -13750,7 +13750,7 @@ mod tests {
                     )
                 }
             };
-            let draw = |bp: &mut BigPicture, now, page_scroll, events| {
+            let mut draw = |bp: &mut BigPicture, now, page_scroll, events| {
                 let mut result = None;
                 let mut out = ctx.run_ui(
                     egui::RawInput {
