@@ -2982,7 +2982,10 @@ fn soundtrack_settings_rows(
         let command = if n < 2 {
             let fraction = if n == 1 {state.mix.volume.map(|v|f32::from(v)/100.0).unwrap_or(0.0)}
                 else {clock.position_ms.zip(clock.duration_ms).map_or(0.0,|(p,d)|p as f32/d.max(1) as f32)};
-            let bar = paint_steam_sp_slider_row(&painter,rect,None,None,labels[n],&value,fraction,focused,rows.s,&palette,QamSliderRail::Standard);
+            // The test-only wrapper delegates here with the same None
+            // motion argument; use the actual cross-platform painter.
+            let bar = paint_steam_sp_slider_row_with_focus(&painter,rect,None,None,labels[n],&value,
+                fraction,focused,rows.s,&palette,QamSliderRail::Standard,None);
             let fraction = qam::activity::soundtrack_rail_release(rows.ui,id,rect,bar,rows.s,live,response);
             let delta = if live && focused {step.for_item(id,false).signum()} else {0};
             if n == 1 {
