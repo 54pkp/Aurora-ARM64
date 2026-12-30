@@ -335,7 +335,6 @@ pub(crate) enum Page {
     Support(SteamId, Option<AppId>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Broadcasts(SteamId, Option<u64>),
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CommunityNews(SteamId, screens::community_news::View),
     Embedded(String, Option<String>),
     /// A store trailer, playing over the page.
@@ -479,7 +478,6 @@ impl Page {
     }
 
     fn key(&self) -> String {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Self::CommunityNews(owner, view) = self {
             return format!("community-news/{owner}/{}", view.key());
         }
@@ -22179,7 +22177,6 @@ mod qa_state {
             Page::Support(..) => "Support",
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Page::Broadcasts(..) => "Broadcasts",
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Page::CommunityNews(..) => "CommunityNews",
             Page::Embedded(..) => "Embedded",
             Page::Video(..) => "Video",
