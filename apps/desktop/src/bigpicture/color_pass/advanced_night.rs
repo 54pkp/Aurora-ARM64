@@ -342,11 +342,14 @@ mod tests {
         assert!(!advanced_night_applied(&ctx,tint,0.8));
         assert_eq!(with_advanced_night(&ctx,fallback,None,Some(0.8),&params),fallback);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        for eligible in [false,true] {
-            let mut out = ctx.run_ui(Default::default(), |ui| paint_root_color_pass(ui.ctx(),&plan,eligible));
-            out.textures_delta.clear();
-            assert_eq!(out.shapes.iter().filter(|s| matches!(s.shape,egui::Shape::Rect(_))).count(),1);
-            assert!(!out.shapes.iter().any(|s| matches!(s.shape,egui::Shape::Callback(_))));
+        {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            for eligible in [false,true] {
+                let mut out = ctx.run_ui(Default::default(), |ui| paint_root_color_pass(ui.ctx(),&plan,eligible));
+                textures.finish(&mut out);
+                assert_eq!(out.shapes.iter().filter(|s| matches!(s.shape,egui::Shape::Rect(_))).count(),1);
+                assert!(!out.shapes.iter().any(|s| matches!(s.shape,egui::Shape::Callback(_))));
+            }
         }
     }
 
