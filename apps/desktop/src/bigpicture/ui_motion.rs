@@ -357,7 +357,6 @@ impl FocusRectSpring {
     }
 
     /// Target focus rectangle, if initialized.
-    #[cfg(test)]
     #[inline]
     pub const fn target(&self) -> Option<Rect> {
         self.target
