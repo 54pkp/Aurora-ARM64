@@ -5702,6 +5702,13 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let events: Vec<_> = rx.try_iter()
         .filter_map(|event| input::quicktest_current_event(ctx, event))
         .filter_map(|event| input::capture_current_event(ctx, event)).collect();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    quick_access::app_volume_target::stamp_gain_direction(ctx, 0);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let isolated_direction = bp.queued.is_empty() && bp.pointer_hint.is_none()
+        && matches!(events.as_slice(), [PadEvent::NavigationMove {
+            dir: Dir::Left | Dir::Right, repeated: false, ..
+        }]);
     let (reader_count,reader_competing)=reader_view_batch(&events);
     let reader_admitted=reader_count==1&&!reader_competing&&reader_scope_before.is_some()
         &&bp.queued.is_empty()&&bp.pointer_hint.is_none()&&!reader_view_raw_conflict(ctx);
@@ -5745,7 +5752,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             }
             DrawerPadRoute::Press(press) => {
                 if !native_back || press == Press::B {
-                    bp.odin.push_unbridged_pad_press(press);
+                    let fresh = matches!(_movement, Some((Dir::Left | Dir::Right, _, false)));
+                    bp.odin.push_unbridged_pad_press_with_direction(press, fresh);
                 }
                 ctx.request_repaint();
                 continue;
@@ -5914,6 +5922,17 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                     bp.media.note_crop_pad_direction(dir, source, repeated);
                 }
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if isolated_direction && focused && bp.active && signed_in && !show_window
+                    && bp.queued.as_slice() == [press]
+                {
+                    let delta = match press {
+                        Press::Move(Dir::Left) => -1,
+                        Press::Move(Dir::Right) => 1,
+                        _ => 0,
+                    };
+                    quick_access::app_volume_target::stamp_gain_direction(ctx, delta);
+                }
             }
             PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::NavigationMove { .. }
             | PadEvent::QuickTestStamped(..) | PadEvent::CaptureStamped(..) => {}

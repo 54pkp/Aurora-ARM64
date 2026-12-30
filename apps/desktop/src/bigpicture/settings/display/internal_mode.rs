@@ -5,6 +5,8 @@ use crate::odin_sway::output_mode::{Mode, Phase, internal::{self as backend, Cho
 
 mod preference;
 
+use std::time::{Duration, Instant};
+
 const AUTO: &str = "disp-internal-auto-resolution";
 const MODE: &str = "disp-internal-resolution";
 const KEEP: &str = "disp-internal-resolution-confirm";
@@ -106,6 +108,119 @@ fn handle_receipt_job(ctx: &egui::Context, f: &mut Frame, scope: Option<Scope>, 
         f.actions.push(Action::Toast(format!("{} · {}", t!("Display mode kept"), t!("Preference was not saved"))));
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SavedScope {
+    page: Scope,
+    generation: u64,
+    identity: [u8; 32],
+    rotation: &'static str,
+}
+
+impl SavedScope {
+    fn verified(page: Scope, view: &GuardView, passive: Option<PanelMode>) -> Option<Self> {
+        let s = &view.readback;
+        if view.access != GuardAccess::Observed || !s.ready()
+            || !matches!(s.phase, Phase::Idle | Phase::Confirmed | Phase::Reverted)
+        {
+            return None;
+        }
+        let current = PanelMode::guardian(s)?;
+        if passive.is_some_and(|mode| mode != current) { return None; }
+        Some(Self { page, generation: s.generation, identity: s.identity?, rotation: current.rotation })
+    }
+}
+
+#[derive(Clone)]
+enum SavedRead {
+    Waiting,
+    InFlight(preference::PendingRead),
+    Finished(Option<PanelMode>),
+}
+
+#[derive(Clone)]
+struct SavedUi {
+    scope: SavedScope,
+    painted: u64,
+    deadline: Instant,
+    read: SavedRead,
+}
+
+impl SavedUi {
+    fn covers(&self, scope: SavedScope, frame: u64) -> bool {
+        self.scope == scope && frame >= self.painted && frame - self.painted <= 1
+    }
+
+    fn accept(&mut self, scope: SavedScope, frame: u64, now: Instant, record: Option<&preference::Receipt>) {
+        if self.covers(scope, frame) && now < self.deadline {
+            self.read = SavedRead::Finished(record.and_then(|r| r.saved_panel(scope.identity, scope.rotation)));
+        }
+    }
+
+    fn shown(&self, scope: SavedScope, frame: u64) -> Option<PanelMode> {
+        if !self.covers(scope, frame) { return None; }
+        match &self.read {
+            SavedRead::Finished(mode) => *mode,
+            _ => None,
+        }
+    }
+}
+
+fn saved_key() -> Id { Id::unique("aurora-internal-resolution-history") }
+
+fn saved_panel(ctx: &egui::Context, scope: Option<SavedScope>) -> Option<PanelMode> {
+    saved_panel_with(ctx, scope, preference::PendingRead::start)
+}
+fn saved_panel_with(ctx: &egui::Context, scope: Option<SavedScope>,
+    start: impl FnOnce(Instant, egui::Context) -> std::io::Result<preference::PendingRead>) -> Option<PanelMode> {
+    let Some(scope) = scope else {
+        ctx.data_mut(|d| d.remove::<SavedUi>(saved_key()));
+        return None;
+    };
+    let frame = ctx.cumulative_frame_nr();
+    let state: Option<SavedUi> = ctx.data(|d| d.get_temp(saved_key()));
+    let state = state.filter(|s| s.covers(scope, frame));
+    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+        return state.and_then(|s| s.shown(scope, frame));
+    }
+    let now = Instant::now();
+    let mut state = state.unwrap_or(SavedUi {
+        scope, painted: frame, deadline: now + preference::READ_WINDOW, read: SavedRead::Waiting,
+    });
+    state.painted = frame;
+    match state.read.clone() {
+        SavedRead::Finished(_) => {}
+        _ if now >= state.deadline => state.read = SavedRead::Finished(None),
+        SavedRead::InFlight(job) => {
+            if let Some(record) = job.result() {
+                state.accept(scope, frame, now, record.as_ref());
+            }
+        }
+        SavedRead::Waiting => {
+            match start(state.deadline, ctx.clone()) {
+                Ok(job) => state.read = SavedRead::InFlight(job),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => state.read = SavedRead::Finished(None),
+            }
+        }
+    }
+    if !matches!(state.read, SavedRead::Finished(_)) {
+        ctx.request_repaint_after(Duration::from_millis(120));
+    }
+    let mode = state.shown(scope, frame);
+    ctx.data_mut(|d| d.insert_temp(saved_key(), state));
+    mode
+}
+
+fn add_saved_note(rows: &mut [Row], mode: Option<PanelMode>) {
+    if let Some(mode) = mode
+        && let Some(Row::Choice { note, .. }) =
+            rows.iter_mut().find(|row| matches!(row, Row::Choice { key, .. } if key == MODE))
+    {
+        if !note.is_empty() { note.push('\n'); }
+        note.push_str(&format!("{}: {}", t!("Last saved"), mode.label()));
+    }
+}
+
 fn row_id(key:&str)->Id {Id::unique(("bp-set-row",DISPLAY,key))}
 fn review_focus(bp:&BigPicture)->bool {
     bp.focus.current.is_some_and(|id| id==row_id(CANCEL)||id==row_id(KEEP))
@@ -431,6 +546,7 @@ pub(super) fn rows(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,output:
             if scope==Some(r.scope) && (ctx.current_pass_index()!=0 || ctx.will_discard()) {
                 // A discarded pass cannot spend the terminal save receipt.
                 ctx.request_repaint();
+                saved_panel(ctx, None);
                 return preview_rows(&s,r);
             }
             remove_review(ctx);
@@ -483,15 +599,30 @@ pub(super) fn rows(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,output:
                 store_review(ctx,r);
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(180));
+            saved_panel(ctx, None);
             return preview_rows(&s,r);
         }
     }
-    if output!=LauncherOutputScope::InternalOnly {return Vec::new();}
-    let Some(scope)=scope else{return locked_rows(t!("Not verified for this session"),passive);};
-    if !crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {return Vec::new();}
+    if output!=LauncherOutputScope::InternalOnly {
+        saved_panel(ctx, None);
+        return Vec::new();
+    }
+    let Some(scope)=scope else {
+        saved_panel(ctx, None);
+        return locked_rows(t!("Not verified for this session"),passive);
+    };
+    if !crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {
+        saved_panel(ctx, None);
+        return Vec::new();
+    }
     let view=backend::guard_view();
     if let Some(delay)=view.access.repaint_after() {ctx.request_repaint_after(delay);}
-    guarded_rows(&view,scope,passive)
+    let mut rows = guarded_rows(&view,scope,passive);
+    // Do not race a pending explicit Keep write or surface an old value while
+    // its replacement is being verified on disk. Nothing here sets live policy.
+    let key = receipt_job(ctx).is_none().then(|| SavedScope::verified(scope, &view, passive)).flatten();
+    add_saved_note(&mut rows, saved_panel(ctx, key));
+    rows
 }
 
 #[cfg(test)]
@@ -538,6 +669,15 @@ mod tests {
             if key==AUTO && value==t!("Not selected") && step.menu.as_ref()
                 .is_some_and(|menu| menu.selected.is_none() && menu.entries.len()==2)));
         assert!(matches!(&rows[1],Row::Choice{key,..} if key==MODE));
+        let (_, history) = keep_720_fixture();
+        let mut projected = rows;
+        add_saved_note(&mut projected, history.saved_panel([3; 32], "90"));
+        assert!(matches!(&projected[0], Row::Choice {key, value, step, ..} if key == AUTO
+            && value == t!("Not selected") && step.menu.as_ref().is_some_and(|m| m.selected.is_none())));
+        assert!(matches!(&projected[1], Row::Choice {key, note, value, step, ..} if key == MODE
+            && note.contains(t!("Not verified")) && note.contains(t!("Last saved"))
+            && note.contains("1280 × 720 @ 120.000 Hz") && value == "1920 × 1080 @ 120.000 Hz"
+            && step.menu.as_ref().is_some_and(|m| m.selected.is_none())));
         s.choice=Some(ModeChoice::Auto);
         let rows=idle_rows(&s,scope());
         assert!(matches!(&rows[0],Row::Toggle{key,on:true,enabled:true,..} if key==AUTO));
@@ -686,6 +826,8 @@ mod tests {
             assert_eq!(absent.len(),1);
             assert_locked_auto(absent.remove(0),unavailable_reason(access),true);
             let mut rows = guarded_rows(&view,scope(),Some(timing));
+            assert!(SavedScope::verified(scope(), &view, Some(timing)).is_none());
+            add_saved_note(&mut rows, None);
             assert_locked_auto(rows.remove(0),unavailable_reason(access),true);
             assert!(matches!(&rows[..],[Row::Choice{key,value,at_start:true,at_end:true,step,..}]
                 if key==MODE && value=="1920 \u{00d7} 1080 @ 60.090 Hz" && step.menu.is_none()));
@@ -697,9 +839,12 @@ mod tests {
         source.resolutions = vec![native.into(),preferred];
         source.preferred = Some(preferred);
         let view = GuardView { access: GuardAccess::Observed, readback: source.clone() };
-        let rows = guarded_rows(&view,scope(),Some(timing));
-        assert!(matches!(&rows[1],Row::Choice{value,step,..}
-            if value=="1920 \u{00d7} 1080 @ 60.090 Hz"
+        let current = SavedScope::verified(scope(), &view, Some(timing)).unwrap();
+        let (_, old) = keep_720_fixture();
+        let mut rows = guarded_rows(&view,scope(),Some(timing));
+        add_saved_note(&mut rows, old.saved_panel(current.identity, current.rotation));
+        assert!(matches!(&rows[1],Row::Choice{value,note,step,..}
+            if note.contains("1280 × 720 @ 120.000 Hz") && value=="1920 \u{00d7} 1080 @ 60.090 Hz"
                 && step.menu.as_ref().is_some_and(|m|m.selected.is_none()
                     && m.entries[0].1.contains("1280 \u{00d7} 720 @ 60.090 Hz")
                     && m.entries[0].0!=m.entries[2].0
@@ -786,6 +931,152 @@ mod tests {
             preview_frame: None, keep_at: std::time::Instant::now(), decision: None,
         };
         (s, r)
+    }
+
+    fn keep_720_fixture() -> (Readback, preference::Receipt) {
+        let (mut s, mut r) = resolution_review_fixture();
+        assert_eq!(current_label(&s), "1920 × 1080 @ 120.000 Hz");
+        r.choice = ModeChoice::Override(r.target.into());
+        s.current = Some(r.target);
+        s.choice = Some(r.choice);
+        s.phase = Phase::Preview;
+        s.remaining_ms = 5_000;
+        r.preview_frame = Some(10);
+        assert!(r.deliberate(Some(scope()), &s, 11));
+        assert!(preference::confirmed(&r, &s).is_none());
+        r.decision = Some(true);
+        s.phase = Phase::Confirmed;
+        s.remaining_ms = 0;
+        s.generation += 1;
+        let Some(TerminalReview::Save(receipt)) = terminal_review(&s, &r, Some(scope())) else {
+            panic!("only the exact terminal Keep may produce this record");
+        };
+        (s, receipt)
+    }
+
+    #[test]
+    fn m29zw_internal_history_rejects_stale_scope_and_guardian_evidence() {
+        let (_, record) = keep_720_fixture();
+        let mut view = GuardView { access: GuardAccess::Observed, readback: fixture() };
+        let initial = SavedScope::verified(scope(), &view, None).unwrap();
+        let now = Instant::now();
+        let before = SavedUi { scope: initial, painted: 7,
+            deadline: now + preference::READ_WINDOW, read: SavedRead::Waiting };
+        for invalid in [
+            SavedScope { page: Scope { visit: 8, ..scope() }, ..initial },
+            SavedScope { page: Scope { wake: 8, ..scope() }, ..initial },
+            SavedScope { page: Scope { owner: 8, ..scope() }, ..initial },
+            SavedScope { page: Scope { login: 8, ..scope() }, ..initial },
+            SavedScope { page: Scope { viewport: egui::ViewportId::from_hash_of("other"), ..scope() }, ..initial },
+            SavedScope { generation: 8, ..initial },
+            SavedScope { identity: [8; 32], ..initial },
+            SavedScope { rotation: "270", ..initial },
+        ] {
+            let mut pending = before.clone();
+            pending.accept(invalid, 8, now, Some(&record));
+            assert!(pending.shown(initial, 8).is_none());
+            pending.accept(initial, 8, now, Some(&record));
+            assert!(pending.shown(initial, 8).is_some());
+            assert!(pending.shown(invalid, 8).is_none());
+        }
+        for (frame, time) in [(9, now), (8, before.deadline)] {
+            let mut pending = before.clone();
+            pending.accept(initial, frame, time, Some(&record));
+            assert!(pending.shown(initial, 8).is_none());
+        }
+
+        let contradictory = PanelMode::new(view.readback.current.unwrap(), "270").unwrap();
+        assert!(SavedScope::verified(scope(), &view, Some(contradictory)).is_none());
+        view.readback.phase = Phase::Preview;
+        assert!(SavedScope::verified(scope(), &view, None).is_none());
+        view.readback.phase = Phase::Idle;
+        view.readback.connector = "HDMI-A-1".into();
+        assert!(SavedScope::verified(scope(), &view, None).is_none());
+    }
+
+    #[test]
+    fn m29zw_internal_history_paints_kept_720_after_guardian_reinit_without_focus_loss() {
+        super::super::super::tests::with_slim_settings_host(|ctx, app| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(ctx);
+            let (kept, record) = keep_720_fixture();
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("synthetic-internal-resolution.json");
+            preference::persist_at(&record, &path, || true).unwrap();
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(ctx);
+            bp.open_settings_at(DISPLAY, 1.0);
+            bp.focus.current = Some(row_id(MODE));
+
+            let mut reinit = fixture();
+            reinit.generation = kept.generation + 1;
+            reinit.resolutions.push(kept.current.unwrap().into());
+            let guard = GuardView { access: GuardAccess::Observed, readback: reinit };
+            let scope = scope();
+            let key = SavedScope::verified(scope, &guard, PanelMode::guardian(&guard.readback)).unwrap();
+            let time = Instant::now();
+            let mut paint = |lang, size, scale, key| {
+                i18n::set_language(lang);
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+                let area = screen.shrink2(vec2(24.0, 18.0));
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    let mut actions = Vec::new();
+                    let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                        s: scale, view: screen, pad: 24.0, now: 1.0 + time.elapsed().as_secs_f64(),
+                        x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                    let clip = area.intersect(ui.clip_rect());
+                    let body = W21BodyInput { native: true, active: true, scrolling: false,
+                        direction: None, clip, reveal: std::cell::Cell::new(None) };
+                    let mut rows = guarded_rows(&guard, scope, None);
+                    add_saved_note(&mut rows, saved_panel_with(ctx, key, |deadline, ctx| {
+                        preference::PendingRead::at_path(deadline, ctx, path.clone())
+                    }));
+                    let row_pass = SettingsRowPass {
+                        area, rows_top: area.top(), x: area.left(), width: area.width(),
+                        header_scrolls: false, reduced_motion: true, steam_skin: true,
+                        steam_launcher: true, launcher_page_scale: Some(scale),
+                        reference: None, gap_style: None, gap_group: None, gap2: false, gap2_system: false,
+                        gap7_screen: false, gap8_downloads: false, gap1b_cards: false, gap19_security: false,
+                        download_unit: None, controller_inventory: false, visible_controller_cards: 0,
+                        gap18_inventory: false, gap18_advanced: false, security_grouped: false,
+                        security_more_open: false, security_more_id: Id::unique("history-fixture"),
+                        skin_overlay: false, dir: None,
+                    };
+                    let drawn = row_pass.render(&mut bp, ui, &mut f, rows, &body);
+                    assert_eq!(drawn.rendered_rows.iter().map(|r| r.0).collect::<Vec<_>>(), [row_id(AUTO), row_id(MODE)]);
+                    assert!(drawn.picked.is_none() && drawn.picked_step.is_none() && actions.is_empty());
+                    bp.focus.end(&[], nav_id(DISPLAY));
+                });
+                textures.finish(&mut out);
+                assert_eq!(bp.focus.current, Some(row_id(MODE)));
+                let shape = |text: &str| out.shapes.iter().find_map(|sh| match &sh.shape {
+                    egui::Shape::Text(t) if t.galley.job.text.contains(text) =>
+                        Some((t.galley.elided, t.galley.mesh_bounds.translate(t.pos.to_vec2()), sh.clip_rect)),
+                    _ => None,
+                });
+                let visible = |text: &str| shape(text).is_some_and(|(elided, ink, clip)| {
+                    assert!(!elided && clip.expand(0.5).contains_rect(ink) && area.contains_rect(ink),
+                        "native field clipped {text:?}: {ink:?} / {clip:?}");
+                    true
+                });
+                assert!(visible(t!("Not selected")));
+                assert!(visible("1920 × 1080 @ 120.000 Hz"));
+                visible(&format!("{}: 1280 × 720 @ 120.000 Hz", t!("Last saved")))
+            };
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            while !paint(i18n::Lang::English, vec2(930.0, 430.0), 1.0, Some(key)) {
+                assert!(Instant::now() < deadline, "bounded offline history was never drawn");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(paint(i18n::Lang::SimplifiedChinese, vec2(650.0, 265.0), 1.3, Some(key)));
+            assert!(paint(i18n::Lang::English, vec2(650.0, 265.0), 1.3, Some(key)));
+            assert!(!paint(i18n::Lang::English, vec2(650.0, 265.0), 1.3, None));
+        });
     }
 
     #[test]

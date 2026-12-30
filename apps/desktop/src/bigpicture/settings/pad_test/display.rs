@@ -867,7 +867,9 @@ pub(super) fn draw_with_gyro(
     swap: bool,
     controls: Option<TestControls>,
 ) -> (bool, bool, bool) {
-    draw(ui, t, user_scale, pad, view, c, leaving, swap, controls, None).0
+    let scope = (view.host == Some(super::TestOrigin::WizardGyro))
+        .then(|| view.gyro_scope.as_ref().map(Id::new)).flatten();
+    draw(ui, t, user_scale, pad, view, c, leaving, swap, controls, None, scope).0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -876,7 +878,7 @@ pub(super) fn draw_read_only(
     leaving: bool, swap: bool, section: Section, sample: Option<Sample>, motion_capable: bool, tabs_enabled: bool,
 ) -> (bool, Option<Section>) {
     let ((close, _, _), picked) = draw(ui, t, user_scale, pad, view, c, leaving, swap,
-        None, Some((section, sample, motion_capable, tabs_enabled)));
+        None, Some((section, sample, motion_capable, tabs_enabled)), None);
     (close, picked)
 }
 
@@ -884,6 +886,7 @@ pub(super) fn draw_read_only(
 fn draw(
     ui: &mut Ui, t: &Theme, user_scale: f32, pad: &Device, view: &View, c: PadCalibration,
     leaving: bool, swap: bool, controls: Option<TestControls>, detail: Option<(Section, Option<Sample>, bool, bool)>,
+    gyro_contact_scope: Option<Id>,
 ) -> ((bool, bool, bool), Option<Section>) {
     let wizard_observation = view.host == Some(super::TestOrigin::WizardObserve);
     let lost_wizard = view.disconnected && view.host.is_some_and(super::TestOrigin::pins_instance);
@@ -1018,7 +1021,7 @@ fn draw(
                 super::MotionFailure::Lost => 0u8,
                 super::MotionFailure::TimedOut => 1,
                 super::MotionFailure::Rejected => 2,
-            }))),
+            }), gyro_contact_scope)),
         };
         calibrate_clicked=gyro_canvas.action(ui,"calibrate-gyro-drift",0,action,
             kind!=0 && cal_ui.can_calibrate && !leaving && view.live.is_some());
@@ -1162,6 +1165,70 @@ mod tests {
             assert!(screen.contains_rect(rect));
             if let Some(prior)=prior { assert_eq!(rect,prior); }
             prior=Some(rect);
+        }
+    }
+
+    #[test]
+    fn w53_gyro_wizard_calibrate_touch_rejects_reopened_scope_same_rect() {
+        use client::pads::{GyroReportSource, GyroReportStamp};
+        let pad = Device { id: "w53-gyro-contact".into(),
+            name: "Manette de démonstration, vérification du mouvement et calibrage".into(),
+            backend: "SDL3", vendor: 1, product: 2, has_gyro: true };
+        let now = std::time::Instant::now();
+        let mut view = View {
+            host: Some(super::super::TestOrigin::WizardGyro),
+            bound: Some(std::sync::Arc::new(pad.clone())),
+            live: Some(LiveInput { has_motion: true, ..Default::default() }),
+            ..Default::default()
+        };
+        let controls = TestControls {
+            gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0,
+                failure: None, bias: GyroBias::default(), can_calibrate: true }),
+            can_probe: false, probe_count: 0, probe_interval_ms: None,
+            receipt: super::super::ProbeReceipt::NoEndpoint,
+        };
+        for scale in [1.0, 1.5] {
+            let ctx = test_context();
+            let mut textures = FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280. / scale, 720. / scale));
+            let clipped = Rect::from_min_max(screen.min, egui::pos2(screen.max.x * 0.5, screen.max.y));
+            let mut render = |clip: Rect, generation: u64, report: u64, events| {
+                view.gyro_report = Some(GyroReportStamp { source: GyroReportSource::SdlDevice,
+                    generation: 7, timestamp_ns: report, received_at: now });
+                // Synthetic display witnesses only. A real production frame
+                // derives this Id from the opaque backend scope, not the report.
+                let witness = Id::new((pad.id.as_str(), generation));
+                let mut result = (false, false, false);
+                let mut output = ctx.run_ui(RawInput { focused: true, screen_rect: Some(screen),
+                    events, ..Default::default() }, |ui| {
+                    ui.set_clip_rect(clip);
+                    result = draw(ui, &Theme::default(), scale, &pad, &view,
+                        PadCalibration::default(), false, false, Some(controls), None, Some(witness)).0;
+                });
+                textures.finish(&mut output);
+                result.1
+            };
+            let id = Id::unique("calibrate-gyro-drift");
+            let event = |pos, pressed| vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            assert!(!render(screen, 1, 1, vec![]));
+            let rect = ctx.read_response(id).unwrap().rect;
+            let point = rect.center();
+            assert!(screen.contains_rect(rect));
+            assert!(!render(screen, 1, 2, event(point, true)));
+            // The reader closed and reopened between UI paints. There was
+            // no disabled frame and both rendered rectangles are identical.
+            assert!(!render(screen, 2, 3, event(point, false)));
+            assert_eq!(ctx.read_response(id).unwrap().rect, rect);
+            assert!(!render(screen, 2, 4, event(point, true)));
+            assert!(render(screen, 2, 5, event(point, false)), "same scope admits one new tap");
+            assert!(!render(screen, 2, 6, vec![]));
+            assert!(!render(screen, 2, 7, event(point, true)));
+            assert!(!render(clipped, 2, 8, event(point, false)));
         }
     }
 
