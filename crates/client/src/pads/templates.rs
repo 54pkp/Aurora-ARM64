@@ -1399,6 +1399,74 @@ pub fn save_personal_template(scope: &PersonalScope, expected: Option<&PersonalT
     write_personal(&path, &before, &next)?;
     Ok(record)
 }
+/// Result of a preview's explicitly named, create-only personal copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonalCopyFailure { Duplicate, Invalid, Stale, Retry, Unconfirmed }
+
+impl PersonalStore {
+    fn create_copy(&mut self, scope: &PersonalScope, origin: PersonalOrigin,
+        content: PersonalContent, title: &str) -> Result<PersonalTemplate, PersonalCopyFailure> {
+        if !personal_template_name_valid(title) {
+            return Err(PersonalCopyFailure::Invalid);
+        }
+        let content = match content {
+            PersonalContent::Document(raw) => {
+                if !matches!(&origin.choice, crate::BindingChoice::Community(id) if *id != 0)
+                    || raw != origin.document { return Err(PersonalCopyFailure::Invalid); }
+                let mut doc = canonical_personal_document(&raw).ok_or(PersonalCopyFailure::Invalid)?;
+                doc.set_title(title);
+                if doc.title() != Some(title) { return Err(PersonalCopyFailure::Invalid); }
+                PersonalContent::Document(doc.write())
+            }
+            // Keep built-in descriptive snapshots exactly that. Their source
+            // and fixed name are not a synthetic, applicable mapping.
+            PersonalContent::Preview(layout) if title == layout.template_id.name_en() =>
+                PersonalContent::Preview(layout),
+            PersonalContent::Preview(_) => return Err(PersonalCopyFailure::Invalid),
+        };
+        let folded = title.to_lowercase();
+        if self.records.iter().filter(|record| &record.scope == scope).any(|record| {
+            match &record.content {
+                PersonalContent::Document(_) => record.document().is_some_and(|doc|
+                    doc.title().is_some_and(|name| name.to_lowercase() == folded)),
+                PersonalContent::Preview(layout) => layout.template_id.name_en().to_lowercase() == folded,
+            }
+        }) {
+            return Err(PersonalCopyFailure::Duplicate);
+        }
+        self.save(scope, None, origin, content).map_err(|failure| match failure {
+            PersonalFailure::Invalid => PersonalCopyFailure::Invalid,
+            PersonalFailure::Conflict => PersonalCopyFailure::Stale,
+            PersonalFailure::Unavailable => PersonalCopyFailure::Retry,
+        })
+    }
+}
+
+/// Single create under the existing store lock and guarded file/readback CAS.
+/// No write is retried here, including a failed post-publication readback.
+pub fn create_personal_template_copy(scope: &PersonalScope, origin: PersonalOrigin,
+    content: PersonalContent, title: &str, current: impl Fn() -> bool,
+) -> Result<PersonalTemplate, PersonalCopyFailure> {
+    let _lock = personal_lock().lock().map_err(|_| PersonalCopyFailure::Retry)?;
+    if !current() { return Err(PersonalCopyFailure::Stale); }
+    let path = personal_path();
+    let before = read_personal(&path).map_err(|_| PersonalCopyFailure::Retry)?;
+    let mut next = before.clone();
+    let record = next.create_copy(scope, origin, content, title)?;
+    match write_personal_guarded(&path, &before, &next, &current) {
+        Ok(()) => Ok(record),
+        Err(_) => Err(personal_copy_failed(&before, current(), || read_personal(&path))),
+    }
+}
+
+fn personal_copy_failed(before: &PersonalStore, current: bool,
+    read: impl FnOnce() -> Result<PersonalStore, PersonalFailure>,
+) -> PersonalCopyFailure {
+    if !current { return PersonalCopyFailure::Stale; }
+    if read().is_ok_and(|actual| &actual == before) { PersonalCopyFailure::Retry }
+    else { PersonalCopyFailure::Unconfirmed }
+}
+
 pub fn rename_personal_template(scope: &PersonalScope, expected: &PersonalTemplate, title: &str,
     current: impl Fn() -> bool,
 ) -> Result<PersonalTemplate, PersonalFailure> {
@@ -1423,6 +1491,63 @@ pub fn delete_personal_template(scope: &PersonalScope, expected: &PersonalTempla
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_preview_copy_names_are_scope_local_and_keep_original_material() {
+        let scope = PersonalScope { owner: 7, app: 42,
+            device: PersonalDevice { id: "fixture-a".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+        let mut other = scope.clone();
+        other.device.id = "fixture-b".into();
+        let mut source = crate::LayoutDocument::automatic();
+        source.set_title("Original");
+        source.set_binding(crate::Control::A, &crate::Output::Pad(crate::Control::B));
+        source.add_action_set("Driving").unwrap();
+        let raw = source.write();
+        let origin = PersonalOrigin { choice: crate::BindingChoice::Community(42), revision: 7, document: raw.clone() };
+        let payload = PersonalContent::Document(raw.clone());
+        let mut store = PersonalStore::default();
+        let copy = store.create_copy(&scope, origin.clone(), payload.clone(), "Straße").unwrap();
+        let mut document = copy.document().unwrap();
+        assert_eq!(document.title(), Some("Straße"));
+        document.set_title("Original");
+        assert_eq!(document, source);
+        assert_eq!(copy.origin, origin);
+        let after_first = store.clone();
+        assert_eq!(store.create_copy(&scope, origin.clone(), payload.clone(), "STRAßE"), Err(PersonalCopyFailure::Duplicate));
+        assert_eq!(store.create_copy(&scope, origin.clone(), payload.clone(), " invalid"), Err(PersonalCopyFailure::Invalid));
+        let mut changed = source.clone();
+        changed.set_binding(crate::Control::A, &crate::Output::Pad(crate::Control::X));
+        assert_eq!(store.create_copy(&scope, origin.clone(), PersonalContent::Document(changed.write()),
+            "Not the reviewed document"), Err(PersonalCopyFailure::Invalid));
+        assert_eq!(store, after_first);
+        let foreign_copy = store.create_copy(&other, origin.clone(), payload.clone(), "STRAßE").unwrap();
+        assert_eq!(foreign_copy.scope, other);
+        assert_ne!(foreign_copy.id, copy.id);
+        let builtin = ControllerTemplateId::ALL.into_iter().find(|id| *id != ControllerTemplateId::OfficialGameDefault).unwrap();
+        let descriptive = PersonalContent::Preview(GameControllerLayout::for_app(scope.app, builtin));
+        let official_origin = PersonalOrigin { choice: crate::BindingChoice::Auto, ..origin.clone() };
+        assert_eq!(store.create_copy(&scope, official_origin.clone(), descriptive.clone(), "Not its title"),
+            Err(PersonalCopyFailure::Invalid));
+        let saved = store.create_copy(&scope, official_origin, descriptive, builtin.name_en()).unwrap();
+        assert!(matches!(&saved.content, PersonalContent::Preview(_)));
+        assert!(saved.document().is_none());
+        assert_eq!(store.create_copy(&scope, origin, payload, builtin.name_en()), Err(PersonalCopyFailure::Duplicate));
+    }
+
+    #[test]
+    fn w52_preview_copy_failed_readback_never_suggests_retry_without_exact_preimage() {
+        use std::cell::Cell;
+        let before = PersonalStore::default();
+        let mut changed = before.clone();
+        changed.next_id += 1;
+        assert_eq!(personal_copy_failed(&before, true, || Ok(before.clone())), PersonalCopyFailure::Retry);
+        assert_eq!(personal_copy_failed(&before, true, || Ok(changed)), PersonalCopyFailure::Unconfirmed);
+        assert_eq!(personal_copy_failed(&before, true, || Err(PersonalFailure::Unavailable)), PersonalCopyFailure::Unconfirmed);
+        let observed = Cell::new(false);
+        assert_eq!(personal_copy_failed(&before, false, || { observed.set(true); Ok(before.clone()) }),
+            PersonalCopyFailure::Stale);
+        assert!(!observed.get());
+    }
 
     #[test]
     fn w31_personal_template_cas_preserves_original_document_and_foreign_records() {

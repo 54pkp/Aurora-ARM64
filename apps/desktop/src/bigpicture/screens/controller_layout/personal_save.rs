@@ -487,6 +487,381 @@ pub(super) fn paint_selected_review(preview: &Preview, selected: usize, bp: &mut
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) enum TemplateCopySource {
+    Official(ControllerTemplateId),
+    Community(Item, LayoutDocument),
+}
+
+impl TemplateCopySource {
+    fn capture(picker: &Picker, f: &Frame, visit: Visit) -> Option<Self> {
+        match picker.view {
+            View::TemplatePreview(template) if snapshot_template_supported(template) =>
+                Some(Self::Official(template)),
+            View::CachedCommunity if picker.community_action_current(visit, f) => {
+                let (item, preview) = picker.cached_community_preview(visit, catalog_login(f))?;
+                let proof = picker.personal_proof.as_ref()?;
+                let device_kind = proof.document.mappings().str("controller_type")?;
+                if preview.document.mappings().str("controller_type") != Some(device_kind) {
+                    return None;
+                }
+                Some(Self::Community(item.clone(), preview.document.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn matches_preview(&self, picker: &Picker, f: &Frame, visit: Visit) -> bool {
+        match self {
+            Self::Official(template) => picker.view == View::TemplatePreview(*template),
+            Self::Community(expected, reviewed) => picker.community_action_current(visit, f)
+                && picker.cached_community_preview(visit, catalog_login(f)).is_some_and(|(item, preview)|
+                    item == expected && community_browse::personal_copy_review_matches(
+                        &expected.choice, reviewed, &item.choice, Some(&preview.document))),
+        }
+    }
+
+    fn managed_current(&self, proof: &PersonalProof) -> bool {
+        match self {
+            Self::Official(template) => snapshot_template_supported(*template),
+            Self::Community(item, reviewed) => {
+                let actual = client::binding_document(&item.choice, &proof.root,
+                    model::account_id(proof.visit.owner), proof.visit.game);
+                community_browse::personal_copy_review_matches(
+                    &item.choice, reviewed, &item.choice, actual.as_ref())
+                    && actual.as_ref().is_some_and(|doc|
+                        item.matches_header(doc.title(), doc.mappings().str("controller_type")))
+            }
+        }
+    }
+
+    fn provenance(&self) -> String {
+        match self {
+            Self::Official(template) => format!("{} · {}", t!("Templates"), i18n::tr(template.name_en())),
+            Self::Community(item, doc) => {
+                let title = doc.title().map(summary_caption).unwrap_or_default();
+                let key = match &item.choice { BindingChoice::Community(id) => id.to_string(), _ => String::new() };
+                format!("{} · {} · #{}", t!("Cached community layout (read-only)"), title, key)
+            }
+        }
+    }
+
+    fn title(&self) -> String {
+        match self {
+            Self::Official(template) => template.name_en().to_owned(),
+            Self::Community(_, doc) => doc.title().unwrap_or_default().to_owned(),
+        }
+    }
+
+    fn payload(self, proof: &PersonalProof) -> (PersonalOrigin, PersonalContent) {
+        match self {
+            Self::Official(template) => (proof.origin(),
+                PersonalContent::Preview(GameControllerLayout::for_app(proof.visit.game, template))),
+            Self::Community(item, doc) => {
+                let raw = doc.write();
+                (PersonalOrigin { choice: item.choice, revision: proof.revision, document: raw.clone() },
+                    PersonalContent::Document(raw))
+            }
+        }
+    }
+}
+
+pub(super) struct TemplateCopyReturn {
+    source: TemplateCopySource,
+    proof: Arc<PersonalProof>,
+    epoch: u64,
+    scroll: f32,
+}
+
+impl TemplateCopyReturn {
+    fn current(&self, picker: &Picker, f: &Frame, visit: Visit) -> bool {
+        self.epoch == picker.epoch && self.proof.visit == visit
+            && picker.personal_proof.as_ref() == Some(&self.proof)
+            && self.source.matches_preview(picker, f, visit)
+    }
+}
+
+pub(super) struct TemplateCopy {
+    opener: TemplateCopyReturn,
+    title: String,
+    keyboard: Option<crate::bigpicture::osk::OskState>,
+    after: u64,
+    failure: Option<templates::PersonalCopyFailure>,
+    pending: Option<TemplateCopyPending>,
+}
+
+impl TemplateCopy {
+    pub(super) fn pending(&self) -> bool { self.pending.is_some() }
+    pub(super) fn cancel(self) -> TemplateCopyReturn { self.opener }
+}
+
+pub(super) fn open_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &Ui, f: &Frame, visit: Visit) {
+    if !personal_template_surface(bp, ui, f, visit) { return; }
+    let Some(proof) = picker.personal_proof.as_ref().cloned() else { return; };
+    let Some(source) = TemplateCopySource::capture(picker, f, visit) else { return; };
+    let title = source.title();
+    picker.template_copy = Some(TemplateCopy {
+        opener: TemplateCopyReturn { source, proof, epoch: picker.epoch,
+            scroll: bp.scroller("page").pos.max(0.0) },
+        title, keyboard: None, after: ui.ctx().cumulative_frame_nr(),
+        failure: None, pending: None,
+    });
+    picker.template_copy_return = None;
+    picker.review_contact_retired |= ui.input(|i| i.pointer.primary_down());
+    *bp.scroller("page") = Default::default();
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.moved = true;
+    ui.ctx().request_repaint();
+}
+
+pub(super) fn restore_copy_preview(picker: &mut Picker, bp: &mut BigPicture, ui: &Ui, f: &Frame,
+    visit: Visit, row: Id, action_visible: bool) {
+    let Some(return_to) = picker.template_copy_return.take() else { return; };
+    if action_visible && return_to.current(picker, f, visit)
+        && personal_template_surface(bp, ui, f, visit)
+        && return_to.opener_source_current(bp, f, picker) {
+        let scroll = bp.scroller("page");
+        scroll.pos = return_to.scroll;
+        scroll.target = return_to.scroll;
+        restore_template_focus(bp, row);
+        ui.ctx().request_repaint();
+    }
+}
+
+impl TemplateCopyReturn {
+    fn opener_source_current(&self, bp: &BigPicture, f: &Frame, picker: &Picker) -> bool {
+        self.proof.current(bp, f, picker.native_endpoint.as_ref()) && self.source.managed_current(&self.proof)
+    }
+}
+
+struct TemplateCopyPending {
+    gate: Gate,
+    reply: mpsc::Receiver<Result<PersonalTemplate, templates::PersonalCopyFailure>>,
+}
+
+impl TemplateCopyPending {
+    fn begin(ui: &Ui, f: &Frame, edit: &TemplateCopy, input: Option<&Input>, stamp: Option<InputStamp>) -> Option<Self> {
+        let pair = match (input, stamp) {
+            (Some(input), Some(stamp)) if input.accepts(stamp) => Some((input.clone(), stamp)),
+            (None, None) => None,
+            _ => return None,
+        };
+        let worker = Worker::acquire()?;
+        let proof = edit.opener.proof.clone();
+        let source = edit.opener.source.clone();
+        let title = edit.title.clone();
+        let native = proof.live_scope.get("device").filter(|device|
+            proof.endpoint.is_some() && device.get("generation").is_some()).cloned();
+        let lease = Arc::new(Lease::new(pair, native));
+        let check = lease.clone();
+        let (send, reply) = mpsc::sync_channel(1);
+        let (authorize, gate) = mpsc::sync_channel(1);
+        let _worker = f.app._rt.spawn_blocking(move || {
+            use templates::PersonalCopyFailure::{Stale, Unconfirmed};
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if gate.recv_timeout(check.until.saturating_duration_since(Instant::now())).is_err() {
+                    return Err(Stale);
+                }
+                let current = || check.current() && client::preferences_revision() == proof.preferences
+                    && client::ActionSetSummary::personal_copy_selection_current(
+                        proof.visit.owner, proof.actor_login, proof.visit.game, proof.revision, &proof.choice)
+                    && source.managed_current(&proof) && check.current();
+                if !current() { return Err(Stale); }
+                let (origin, content) = source.clone().payload(&proof);
+                templates::create_personal_template_copy(&proof.scope, origin, content, &title, current)
+            })).unwrap_or(Err(Unconfirmed));
+            let _ = send.try_send(result);
+            drop(worker);
+        });
+        Some(Self { gate: Gate::new(ui.ctx(), lease, authorize), reply })
+    }
+
+    fn poll(&self, ctx: &egui::Context) -> Option<Result<PersonalTemplate, templates::PersonalCopyFailure>> {
+        if self.gate.retired() || self.gate.viewport != ctx.viewport_id() {
+            self.gate.lease.retire();
+            return Some(Err(templates::PersonalCopyFailure::Unconfirmed));
+        }
+        self.gate.observe(ctx);
+        if ctx.current_pass_index() != 0 || ctx.will_discard() { return None; }
+        match self.reply.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(templates::PersonalCopyFailure::Unconfirmed)),
+        }
+    }
+}
+
+pub(super) fn draw_template_copy(picker: &mut Picker, bp: &mut BigPicture, ui: &Ui, f: &Frame,
+    visit: Visit, y: &mut f32, step: f32, rect: &impl Fn(f32) -> Rect, key: &impl Fn(usize) -> Id,
+    ready: bool, input: Option<&Input>, stamp: Option<InputStamp>,
+) {
+    use crate::bigpicture::osk;
+    use templates::PersonalCopyFailure::{Duplicate, Invalid, Retry, Stale, Unconfirmed};
+
+    let Some(mut edit) = picker.template_copy.take() else { return; };
+    if !edit.opener.current(picker, f, visit) || !personal_template_surface(bp, ui, f, visit) {
+        picker.notice = Some(Notice::ControllerSaveFailed);
+        bp.focus.take_press();
+        bp.focus.moved = true;
+        ui.ctx().request_repaint();
+        return;
+    }
+
+    let frame = ui.ctx().cumulative_frame_nr();
+    let can_press = ready && frame > edit.after && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard() && ui.is_enabled();
+    heading(ui, f, y, t!("Save a local copy"));
+    note(ui, f, y, &edit.opener.source.provenance());
+    note(ui, f, y, t!("Current layout stays active"));
+    if let Some(failure) = edit.failure {
+        note(ui, f, y, match failure {
+            Duplicate => t!("Already exists"),
+            Invalid => t!("Not saved"),
+            Retry => t!("Could not save layout snapshots. You can retry."),
+            Stale | Unconfirmed => t!("Could not verify the saved copy. Reopen the layout."),
+        });
+    }
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut close = escape;
+    let field = key(97_001);
+    let save_id = key(97_002);
+    if edit.keyboard.is_none() { bp.preferred = Some(key(97_000)); }
+    let editable = matches!(&edit.opener.source, TemplateCopySource::Community(..));
+    if !close && let Some(mut keyboard) = edit.keyboard.take() {
+        let target = rect(*y);
+        *y += step;
+        cfg_paint::paint_inline_action_row(ui.painter(), target, f.s, false, t!("Name"), &edit.title,
+            cfg_paint::ControlVisualState::Normal);
+        keyboard.field_rect = Some(target);
+        if can_press {
+            let before = edit.title.clone();
+            osk::edit_template_search_physical(&mut keyboard, &mut edit.title, ui.ctx(),
+                i18n::language() == i18n::Lang::SimplifiedChinese);
+            if edit.title.chars().count() > 128 && edit.title.chars().count() > before.chars().count() {
+                edit.title = before;
+                keyboard.sync_target(field, &edit.title);
+            }
+        }
+        let confirm = bp.focus.take_press();
+        let actions = osk::draw_overlay(&mut keyboard, ui, &f.t, f.s, ui.ctx().content_rect(), f.now,
+            t!("Name"), osk::OskInput { dir: bp.focus.last_dir, confirm: can_press && confirm,
+                x: can_press && f.x, y: can_press && f.y, lt: can_press && f.lt, rt: can_press && f.rt,
+                lb: can_press && f.lb, rb: can_press && f.rb, ..Default::default() });
+        let mut submitted = false;
+        if can_press {
+            for action in actions {
+                let out = osk::apply_overlay_action(&mut keyboard, &mut edit.title, action, Some(128), false);
+                if out.hide { close = true; break; }
+                if out.submitted { submitted = true; break; }
+            }
+        }
+        if submitted {
+            edit.after = frame;
+            restore_template_focus(bp, save_id);
+            ui.ctx().request_repaint();
+        } else if !close {
+            edit.keyboard = Some(keyboard);
+        }
+    } else if !close {
+        let target = rect(*y);
+        let cancel = layout_action_row(bp, ui, f, key(97_000), target, icons::CARET_LEFT, t!("Cancel"), "");
+        *y += step;
+        close = personal_action_ready(ui, f, can_press, &cancel, target);
+        if !close && edit.pending.is_some() {
+            note(ui, f, y, t!("Saving…"));
+            if let Some(receipt) = edit.pending.as_ref().and_then(|pending| pending.poll(ui.ctx())) {
+                edit.pending = None;
+                edit.after = frame;
+                match receipt {
+                    Ok(record) if edit.opener.opener_source_current(bp, f, picker) => {
+                        match &edit.opener.source {
+                            TemplateCopySource::Community(..) => if let Some(opener) = picker.catalog_opener.take() {
+                                picker.personal_catalog_opener = Some(PersonalCatalogOpener {
+                                    target: PersonalReturnTarget::Catalog(opener.item), visit: opener.visit,
+                                    login: opener.login, tab: opener.tab, search_revision: picker.catalog_search.revision,
+                                    scroll: opener.scroll,
+                                });
+                            },
+                            TemplateCopySource::Official(_) => if let Some(opener) = picker.template_opener.take() {
+                                picker.personal_catalog_opener = Some(PersonalCatalogOpener {
+                                    target: PersonalReturnTarget::Template(opener.template), visit: opener.visit,
+                                    login: opener.login, tab: 0, search_revision: picker.catalog_search.revision,
+                                    scroll: opener.scroll,
+                                });
+                            },
+                        }
+                        picker.switch(View::PersonalTemplates);
+                        picker.personal_record = Some(record);
+                        picker.notice = Some(Notice::TemplateApplied);
+                        bp.focus.take_press();
+                        bp.focus.moved = true;
+                        ui.ctx().request_repaint();
+                        return;
+                    }
+                    Ok(_) => edit.failure = Some(Unconfirmed),
+                    Err(failure) => edit.failure = Some(failure),
+                }
+                bp.focus.take_press();
+                bp.focus.moved = true;
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
+            }
+        } else if !close && !matches!(edit.failure, Some(Stale | Unconfirmed)) {
+            let name_target = rect(*y);
+            let edit_name = editable && {
+                let hit = layout_action_row(bp, ui, f, field, name_target, icons::CONTROLLER, t!("Name"), &edit.title);
+                *y += step;
+                personal_action_ready(ui, f, can_press, &hit, name_target)
+            };
+            if edit_name {
+                let mut keyboard = osk::OskState::game_draft();
+                keyboard.sync_target(field, &edit.title);
+                keyboard.reset_focus();
+                edit.keyboard = Some(keyboard);
+                edit.after = frame;
+                edit.failure = None;
+                bp.focus.take_press();
+                bp.focus.moved = true;
+                ui.ctx().request_repaint();
+            } else if edit.failure != Some(Duplicate) {
+                let target = rect(*y);
+                let save = layout_action_row(bp, ui, f, save_id, target, icons::CHECK, t!("Save"), "");
+                *y += step;
+                if personal_action_ready(ui, f, can_press, &save, target) {
+                    edit.after = frame;
+                    if !templates::personal_template_name_valid(&edit.title) {
+                        edit.failure = Some(Invalid);
+                    } else if !edit.opener.opener_source_current(bp, f, picker) {
+                        edit.failure = Some(Stale);
+                    } else if let Some(job) = TemplateCopyPending::begin(ui, f, &edit, input, stamp) {
+                        edit.pending = Some(job);
+                        edit.failure = None;
+                    } else {
+                        edit.failure = Some(Retry);
+                    }
+                    bp.focus.take_press();
+                    bp.focus.moved = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    }
+
+    if close {
+        picker.template_copy_return = Some(edit.cancel());
+        picker.review_contact_retired |= ui.input(|i| i.pointer.primary_down());
+        picker.displayed = None;
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.moved = true;
+        ui.ctx().request_repaint();
+    } else {
+        picker.template_copy = Some(edit);
+    }
+}
+
 pub(super) struct PersonalRename {
     proof: std::sync::Arc<PersonalProof>,
     record: PersonalTemplate,
@@ -746,6 +1121,32 @@ impl RenamePending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_template_copy_b_consumes_draft_before_leaving_the_original_preview() {
+        let visit = Visit { owner: 7, game: 42, opened: 91 };
+        let template = ControllerTemplateId::ALL.into_iter().find(|id| snapshot_template_supported(*id)).unwrap();
+        let proof = Arc::new(PersonalProof { visit,
+            scope: PersonalScope { owner: visit.owner, app: visit.game,
+                device: PersonalDevice { id: "fixture".into(), backend: "SDL3".into(), vendor: 1, product: 2 }},
+            choice: BindingChoice::Auto, revision: 4, document: LayoutDocument::automatic(),
+            endpoint: None, live_scope: serde_json::json!({}), actor_login: 11, ui_login: 12,
+            preferences: 3, root: PathBuf::new() });
+        let mut picker = Picker { view: View::TemplatePreview(template), epoch: 9, displayed: Some(9),
+            template_copy: Some(TemplateCopy {
+                opener: TemplateCopyReturn { source: TemplateCopySource::Official(template), proof, epoch: 9, scroll: 135.0 },
+                title: "fixture".into(), keyboard: None, after: 4,
+                failure: Some(templates::PersonalCopyFailure::Retry), pending: None,
+            }), ..Picker::default() };
+        assert!(picker.back());
+        assert!(picker.template_copy.is_none());
+        assert!(picker.view == View::TemplatePreview(template));
+        assert_eq!(picker.template_copy_return.as_ref().unwrap().scroll, 135.0);
+        assert!(picker.back()); // duplicate B before this preview repaints
+        assert!(picker.view == View::TemplatePreview(template));
+        picker.switch(View::Templates);
+        assert!(picker.template_copy_return.is_none());
+    }
 
     #[test]
     fn w52_personal_copy_retry_needs_exact_old_record_and_second_press() {
