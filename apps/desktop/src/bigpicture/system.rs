@@ -113,12 +113,261 @@ impl SystemStatus {
 
 static RUNTIME_TOUCHSCREEN: AtomicBool = AtomicBool::new(false);
 
+/// Positive provenance for touchscreen capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchscreenSource {
+    /// Direct touchscreen capabilities verified in Linux `/sys/class/input`.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    SysfsInput,
+    /// Real touch input event (`Event::Touch`) observed at runtime.
+    RuntimeTouch,
+    /// Explicit `AURORA_TOUCHSCREEN` environment override.
+    EnvOverride,
+    /// Steam Deck hardware/session profile fallback (no direct input node confirmed).
+    SteamDeckProfile,
+}
+
+/// Provenance for confirmed absence of a direct touchscreen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchscreenAbsentSource {
+    /// All enumerated `/sys/class/input/inputN` devices were readable and none exposed direct touch.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    SysfsInput,
+    /// Explicitly disabled via `AURORA_TOUCHSCREEN=0`.
+    EnvOverride,
+}
+
+/// Reason touchscreen capability could neither be confirmed present nor confirmed absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchscreenUnavailableReason {
+    /// Platform or session exposes no sysfs input inventory provider.
+    NoProvider,
+    /// Permission denied reading `/sys/class/input` or device capability files.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    PermissionDenied,
+    /// `/sys/class/input` enumerated zero `inputN` devices.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    EmptyInventory,
+    /// Input directory or required capability files were missing, unreadable, or malformed.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    UnreadableCapabilities,
+    /// Hardware probe is disabled or unavailable (e.g. demo/isolated probe or worker unavailable).
+    #[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+    ProbeDisabled,
+}
+
+/// Read-only touchscreen capability readback with explicit provenance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TouchscreenReadback {
+    /// Deferred background hardware probe has not completed yet.
+    #[default]
+    Pending,
+    /// Touchscreen detected (or explicitly enabled / Deck profile fallback) with provenance.
+    Detected(TouchscreenSource),
+    /// Confirmed no direct touchscreen is present.
+    ConfirmedAbsent(TouchscreenAbsentSource),
+    /// Presence could not be determined; never collapsed to confirmed absent.
+    Unavailable(TouchscreenUnavailableReason),
+}
+
+impl TouchscreenReadback {
+    /// Boolean compatibility accessor for runtime/login consumers.
+    pub const fn is_detected(self) -> bool {
+        matches!(self, Self::Detected(_))
+    }
+
+    /// True only for direct positive evidence (sysfs input, observed touch, or explicit override),
+    /// distinct from a Steam Deck profile fallback.
+    #[cfg(test)]
+    pub const fn has_positive_evidence(self) -> bool {
+        matches!(
+            self,
+            Self::Detected(
+                TouchscreenSource::SysfsInput
+                    | TouchscreenSource::RuntimeTouch
+                    | TouchscreenSource::EnvOverride
+            )
+        )
+    }
+
+    #[cfg(test)]
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    #[cfg(test)]
+    pub const fn is_confirmed_absent(self) -> bool {
+        matches!(self, Self::ConfirmedAbsent(_))
+    }
+
+    #[cfg(test)]
+    pub const fn is_unavailable(self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
+}
+
+/// Combine deferred hardware discovery, probe availability, and runtime touch
+/// observation into a read-only [`TouchscreenReadback`]. Observed touch input
+/// always latches positive evidence even while discovery is pending or denied.
+pub(crate) fn resolve_touchscreen_readback(
+    probe: Option<TouchscreenReadback>,
+    runtime_touch_observed: bool,
+    probe_disabled: bool,
+) -> TouchscreenReadback {
+    if runtime_touch_observed {
+        return TouchscreenReadback::Detected(TouchscreenSource::RuntimeTouch);
+    }
+    match probe {
+        Some(readback) => readback,
+        None if probe_disabled => {
+            TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::ProbeDisabled)
+        }
+        None => TouchscreenReadback::Pending,
+    }
+}
+
+/// Provenance of the startup host display PPI estimate (cached once, not live per-output).
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+pub enum StaticDisplayPpiSource {
+    /// Process environment override `AURORA_DISPLAY_PPI`.
+    EnvOverride,
+    /// Startup Linux DRM sysfs EDID from an internal panel (`eDP`/`DSI`).
+    InitialInternalEdid { connector: String },
+    /// Startup Linux DRM sysfs EDID from an external connector.
+    InitialExternalEdid { connector: String },
+    /// Static Steam Deck panel estimate (210 PPI) when no EDID was read.
+    SteamDeckEstimate,
+}
+
+/// Read-only provenance for startup/static host display PPI discovery.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum StaticDisplayPpiReadback {
+    /// Deferred background hardware probe has not completed yet.
+    #[default]
+    #[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+    Pending,
+    /// A static startup PPI value was read, along with its non-live provenance.
+    Available {
+        ppi: f32,
+        #[allow(dead_code)]
+        source: StaticDisplayPpiSource,
+    },
+    /// No valid startup PPI could be read.
+    Unavailable,
+}
+
+impl StaticDisplayPpiReadback {
+    pub fn ppi(&self) -> Option<f32> {
+        match self {
+            Self::Available { ppi, .. } if ppi.is_finite() && (45.0..=500.0).contains(ppi) => {
+                Some(*ppi)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Physical output rotation from a live read-only compositor output provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum OutputRotation {
+    Normal,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+}
+
+impl OutputRotation {
+    pub const fn oriented_size(self, width_px: u32, height_px: u32) -> (u32, u32) {
+        match self {
+            Self::Normal | Self::Rotate180 => (width_px, height_px),
+            Self::Rotate90 | Self::Rotate270 => (height_px, width_px),
+        }
+    }
+}
+
+/// Exact identity, generation, mode, and rotation of one unique active output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedOutputIdentity {
+    /// Non-zero monotonic output generation from the live provider.
+    pub generation: u64,
+    /// Connector name (e.g. `DSI-1`, `DP-1`, `HDMI-A-1`).
+    pub connector: String,
+    /// Optional compositor output node / display instance discriminator so a
+    /// replug on the same connector name cannot inherit old density.
+    pub output_node: Option<u64>,
+    /// Active physical mode in native KMS pixels.
+    pub mode_px: (u32, u32),
+    /// Verified output rotation from the same observation.
+    pub rotation: OutputRotation,
+}
+
+impl VerifiedOutputIdentity {
+    pub fn is_valid(&self) -> bool {
+        self.generation != 0
+            && !self.connector.trim().is_empty()
+            && self.mode_px.0 >= 320
+            && self.mode_px.1 >= 240
+    }
+
+    pub const fn oriented_mode_px(&self) -> (u32, u32) {
+        self.rotation.oriented_size(self.mode_px.0, self.mode_px.1)
+    }
+}
+
+/// Verified physical pixel density bound to one exact current output identity/generation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerifiedOutputDensity {
+    pub output: VerifiedOutputIdentity,
+    /// Physical PPI derived from this exact output's verified EDID/panel proof.
+    pub ppi: f32,
+}
+
+impl VerifiedOutputDensity {
+    pub fn is_valid(&self) -> bool {
+        self.output.is_valid() && self.ppi.is_finite() && (45.0..=500.0).contains(&self.ppi)
+    }
+}
+
+/// Why no verified current-output physical density is available for Auto root scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum OutputDensityUnavailableReason {
+    /// No live read-only current-output density provider exists on this host/session.
+    MissingProvider,
+    /// Live current-output provider has not settled an observation yet.
+    Pending,
+    /// Multiple active outputs or non-unique topology (ambiguous root output).
+    AmbiguousTopology,
+    /// Output identity, generation, rotation, or viewport geometry changed.
+    IdentityOrViewportMismatch,
+    /// Current output is known, but has no verified EDID physical size / PPI.
+    NoVerifiedEdid,
+}
+
+/// Read-only live current-output density readback for Auto root scale.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+pub enum CurrentOutputDensityReadback {
+    /// Verified current output identity, generation, rotation, and physical PPI.
+    Verified(VerifiedOutputDensity),
+    /// No current verified proof; Auto root scale uses existing neutral/default.
+    Unavailable(OutputDensityUnavailableReason),
+}
+
+impl Default for CurrentOutputDensityReadback {
+    fn default() -> Self {
+        Self::Unavailable(OutputDensityUnavailableReason::MissingProvider)
+    }
+}
+
 #[derive(Default)]
 struct HostHardwareInfo {
     session_label: String,
     is_steam_deck: bool,
-    has_touchscreen: bool,
-    display_ppi: Option<f32>,
+    touchscreen: TouchscreenReadback,
+    display_ppi_readback: StaticDisplayPpiReadback,
 }
 
 static HARDWARE: OnceLock<HostHardwareInfo> = OnceLock::new();
@@ -126,10 +375,10 @@ static HARDWARE: OnceLock<HostHardwareInfo> = OnceLock::new();
 fn host_hardware_info() -> &'static HostHardwareInfo {
     HARDWARE.get_or_init(|| {
         let is_steam_deck = detect_steam_deck();
-        let has_touchscreen = detect_touchscreen(is_steam_deck);
-        let display_ppi = detect_display_ppi(is_steam_deck);
+        let touchscreen = detect_touchscreen_readback(is_steam_deck);
+        let display_ppi_readback = detect_display_ppi_readback(is_steam_deck);
         let session_label = detect_session_label();
-        HostHardwareInfo { session_label, is_steam_deck, has_touchscreen, display_ppi }
+        HostHardwareInfo { session_label, is_steam_deck, touchscreen, display_ppi_readback }
     })
 }
 
@@ -170,8 +419,12 @@ pub struct SystemStatus {
     pub is_steam_deck: bool,
     /// True when a direct touchscreen is detected (or touch input has been observed).
     pub has_touchscreen: bool,
-    /// Estimated physical display density in pixels per inch (from EDID or Deck hardware).
+    /// Read-only touchscreen capability provenance (pending/unavailable/permission vs confirmed absent).
+    pub touchscreen: TouchscreenReadback,
+    /// Startup host display density estimate in pixels per inch (not live per-output).
     pub display_ppi: Option<f32>,
+    /// Read-only verified current-output physical density for Auto root scale and diagnostics.
+    pub current_output_density: CurrentOutputDensityReadback,
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -339,8 +592,9 @@ pub struct SystemMonitor {
     worker: Option<ControlWorker>,
     session_label: String,
     is_steam_deck: bool,
-    has_touchscreen: bool,
-    display_ppi: Option<f32>,
+    touchscreen_probe: TouchscreenReadback,
+    runtime_touchscreen: bool,
+    display_ppi_readback: StaticDisplayPpiReadback,
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -360,8 +614,9 @@ impl Default for SystemMonitor {
             worker: None,
             session_label: host.session_label.clone(),
             is_steam_deck: host.is_steam_deck,
-            has_touchscreen: host.has_touchscreen,
-            display_ppi: host.display_ppi,
+            touchscreen_probe: host.touchscreen,
+            runtime_touchscreen: false,
+            display_ppi_readback: host.display_ppi_readback.clone(),
         }
     }
 }
@@ -372,18 +627,30 @@ impl SystemMonitor {
         self.is_steam_deck
     }
 
+    pub fn touchscreen_readback(&self) -> TouchscreenReadback {
+        resolve_touchscreen_readback(
+            Some(self.touchscreen_probe),
+            self.runtime_touchscreen || RUNTIME_TOUCHSCREEN.load(Ordering::Relaxed),
+            false,
+        )
+    }
+
     pub fn has_touchscreen(&self) -> bool {
-        self.has_touchscreen || RUNTIME_TOUCHSCREEN.load(Ordering::Relaxed)
+        self.touchscreen_readback().is_detected()
     }
 
     pub fn display_ppi(&self) -> Option<f32> {
-        self.display_ppi
+        self.display_ppi_readback.ppi()
+    }
+
+    pub fn current_output_density(&self) -> CurrentOutputDensityReadback {
+        CurrentOutputDensityReadback::Unavailable(OutputDensityUnavailableReason::MissingProvider)
     }
 
     /// Latch touchscreen presence once a real touch event is observed at runtime
     /// (covers sandboxed environments where `/sys/class/input` is hidden).
     pub fn mark_touchscreen(&mut self) {
-        self.has_touchscreen = true;
+        self.runtime_touchscreen = true;
         RUNTIME_TOUCHSCREEN.store(true, Ordering::Relaxed);
     }
 
@@ -405,6 +672,8 @@ impl SystemMonitor {
             self.maybe_refresh_audio(ctx);
         }
         let (clock, secs_until_next_minute) = local_clock_hm();
+        let touchscreen = self.touchscreen_readback();
+        let current_output_density = self.current_output_density();
         let audio = self.audio.lock().unwrap();
         SystemStatus {
             clock,
@@ -421,8 +690,10 @@ impl SystemMonitor {
             can_set_mic: audio.can_control_mic,
             session_label: self.session_label.clone(),
             is_steam_deck: self.is_steam_deck,
-            has_touchscreen: self.has_touchscreen(),
-            display_ppi: self.display_ppi,
+            has_touchscreen: touchscreen.is_detected(),
+            touchscreen,
+            display_ppi: self.display_ppi(),
+            current_output_density,
         }
     }
 
@@ -610,6 +881,17 @@ fn read_small_text(path: &std::path::Path, max_bytes: usize) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+/// Read a small UTF-8 file (capped to `max_bytes`), preserving `std::io::ErrorKind`
+/// so permission denials and missing sysfs capability files are not collapsed to absence.
+#[cfg(any(target_os = "linux", test))]
+fn read_small_text_io(path: &std::path::Path, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(max_bytes.min(256));
+    f.take(max_bytes as u64).read_to_end(&mut buf)?;
+    String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
 /// Read a small binary file (capped to `max_bytes`).
 #[cfg(target_os = "linux")]
 fn read_small_bytes(path: &std::path::Path, max_bytes: usize) -> Option<Vec<u8>> {
@@ -778,36 +1060,246 @@ pub(crate) fn parse_input_has_touchscreen(
     has_mt || (has_touch && !is_pen)
 }
 
-/// Detect whether a direct touchscreen is attached (or Steam Deck hardware is present).
-pub fn detect_touchscreen(is_steam_deck: bool) -> bool {
-    if let Some(forced) = parse_env_bool("AURORA_TOUCHSCREEN") {
-        return forced;
+/// Validate that a Linux sysfs capability mask is non-empty and consists only of hex words.
+#[cfg(any(target_os = "linux", test))]
+fn is_valid_hex_bitmask(mask: &str) -> bool {
+    let mut words = mask.split_whitespace().peekable();
+    if words.peek().is_none() {
+        return false;
     }
-    if is_steam_deck {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
+    words.all(|w| !w.is_empty() && u64::from_str_radix(w, 16).is_ok())
+}
+
+/// Classification of one `/sys/class/input/inputN` device's capability files.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputDeviceTouchProbe {
+    DirectTouchscreen,
+    NotTouchscreen,
+    PermissionDenied,
+    UnreadableCapabilities,
+}
+
+/// Classify one input device's read-only sysfs capability files without collapsing
+/// `PermissionDenied`, missing files, or malformed bitmasks into `NotTouchscreen`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn classify_input_device_files(
+    properties: Result<&str, std::io::ErrorKind>,
+    ev: Result<&str, std::io::ErrorKind>,
+    abs: Result<&str, std::io::ErrorKind>,
+    key: Result<&str, std::io::ErrorKind>,
+    word_bits: usize,
+) -> InputDeviceTouchProbe {
+    use std::io::ErrorKind;
+
+    const INPUT_PROP_DIRECT: usize = 1;
+    const EV_ABS: usize = 3;
+    const ABS_MT_POSITION_X: usize = 0x35;
+    const BTN_TOOL_PEN: usize = 0x140;
+    const BTN_TOUCH: usize = 0x14a;
+
+    let props = match properties {
+        Ok(text) if is_valid_hex_bitmask(text) => text,
+        Err(ErrorKind::PermissionDenied) => return InputDeviceTouchProbe::PermissionDenied,
+        _ => return InputDeviceTouchProbe::UnreadableCapabilities,
+    };
+    let ev_text = match ev {
+        Ok(text) if is_valid_hex_bitmask(text) => text,
+        Err(ErrorKind::PermissionDenied) => return InputDeviceTouchProbe::PermissionDenied,
+        _ => return InputDeviceTouchProbe::UnreadableCapabilities,
+    };
+    if !hex_bitmask_has_bit(props, INPUT_PROP_DIRECT, word_bits)
+        || !hex_bitmask_has_bit(ev_text, EV_ABS, word_bits)
     {
-        let word_bits = usize::BITS as usize;
-        if let Ok(entries) = std::fs::read_dir("/sys/class/input") {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(s) = name.to_str() else { continue };
-                if !s.starts_with("input") || !s[5..].bytes().all(|b| b.is_ascii_digit()) {
-                    continue;
-                }
-                let dir = entry.path();
-                let props = read_small_text(&dir.join("properties"), 256).unwrap_or_default();
-                let ev = read_small_text(&dir.join("capabilities/ev"), 256).unwrap_or_default();
-                let abs = read_small_text(&dir.join("capabilities/abs"), 512).unwrap_or_default();
-                let key = read_small_text(&dir.join("capabilities/key"), 1024).unwrap_or_default();
-                if parse_input_has_touchscreen(&props, &ev, &abs, &key, word_bits) {
-                    return true;
-                }
+        return InputDeviceTouchProbe::NotTouchscreen;
+    }
+
+    let abs_state = match abs {
+        Ok(text) if is_valid_hex_bitmask(text) => {
+            if hex_bitmask_has_bit(text, ABS_MT_POSITION_X, word_bits) {
+                return InputDeviceTouchProbe::DirectTouchscreen;
             }
+            Ok(())
+        }
+        Err(ErrorKind::PermissionDenied) => Err(InputDeviceTouchProbe::PermissionDenied),
+        _ => Err(InputDeviceTouchProbe::UnreadableCapabilities),
+    };
+    let key_state = match key {
+        Ok(text) if is_valid_hex_bitmask(text) => {
+            let has_touch = hex_bitmask_has_bit(text, BTN_TOUCH, word_bits);
+            let is_pen = hex_bitmask_has_bit(text, BTN_TOOL_PEN, word_bits);
+            if has_touch && !is_pen {
+                return InputDeviceTouchProbe::DirectTouchscreen;
+            }
+            Ok(())
+        }
+        Err(ErrorKind::PermissionDenied) => Err(InputDeviceTouchProbe::PermissionDenied),
+        _ => Err(InputDeviceTouchProbe::UnreadableCapabilities),
+    };
+
+    match (abs_state, key_state) {
+        (Ok(()), Ok(())) => InputDeviceTouchProbe::NotTouchscreen,
+        (Err(InputDeviceTouchProbe::PermissionDenied), _)
+        | (_, Err(InputDeviceTouchProbe::PermissionDenied)) => {
+            InputDeviceTouchProbe::PermissionDenied
+        }
+        _ => InputDeviceTouchProbe::UnreadableCapabilities,
+    }
+}
+
+/// Aggregate enumerated sysfs input device probes into a truthful [`TouchscreenReadback`].
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn classify_touchscreen_inventory(
+    env_override: Option<bool>,
+    is_steam_deck: bool,
+    inventory: Result<&[InputDeviceTouchProbe], std::io::ErrorKind>,
+) -> TouchscreenReadback {
+    if let Some(forced) = env_override {
+        return if forced {
+            TouchscreenReadback::Detected(TouchscreenSource::EnvOverride)
+        } else {
+            TouchscreenReadback::ConfirmedAbsent(TouchscreenAbsentSource::EnvOverride)
+        };
+    }
+    match inventory {
+        Ok(devices) => {
+            if devices.contains(&InputDeviceTouchProbe::DirectTouchscreen) {
+                return TouchscreenReadback::Detected(TouchscreenSource::SysfsInput);
+            }
+            if is_steam_deck {
+                return TouchscreenReadback::Detected(TouchscreenSource::SteamDeckProfile);
+            }
+            if devices.contains(&InputDeviceTouchProbe::PermissionDenied) {
+                return TouchscreenReadback::Unavailable(
+                    TouchscreenUnavailableReason::PermissionDenied,
+                );
+            }
+            if devices.contains(&InputDeviceTouchProbe::UnreadableCapabilities) {
+                return TouchscreenReadback::Unavailable(
+                    TouchscreenUnavailableReason::UnreadableCapabilities,
+                );
+            }
+            if devices.is_empty() {
+                return TouchscreenReadback::Unavailable(
+                    TouchscreenUnavailableReason::EmptyInventory,
+                );
+            }
+            TouchscreenReadback::ConfirmedAbsent(TouchscreenAbsentSource::SysfsInput)
+        }
+        Err(kind) => {
+            if is_steam_deck {
+                return TouchscreenReadback::Detected(TouchscreenSource::SteamDeckProfile);
+            }
+            let reason = match kind {
+                std::io::ErrorKind::PermissionDenied => {
+                    TouchscreenUnavailableReason::PermissionDenied
+                }
+                std::io::ErrorKind::NotFound => TouchscreenUnavailableReason::NoProvider,
+                _ => TouchscreenUnavailableReason::UnreadableCapabilities,
+            };
+            TouchscreenReadback::Unavailable(reason)
         }
     }
-    false
+}
+
+/// Read-only `/sys/class/input` touchscreen probe rooted at `input_root`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn detect_touchscreen_readback_in_dir(
+    input_root: &std::path::Path,
+    env_override: Option<bool>,
+    is_steam_deck: bool,
+    word_bits: usize,
+) -> TouchscreenReadback {
+    const INPUT_PROP_DIRECT: usize = 1;
+    const EV_ABS: usize = 3;
+
+    if env_override.is_some() {
+        return classify_touchscreen_inventory(env_override, is_steam_deck, Ok(&[]));
+    }
+    let entries = match std::fs::read_dir(input_root) {
+        Ok(entries) => entries,
+        Err(err) => return classify_touchscreen_inventory(None, is_steam_deck, Err(err.kind())),
+    };
+    let mut probes = Vec::new();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(err) => {
+                probes.push(if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    InputDeviceTouchProbe::PermissionDenied
+                } else {
+                    InputDeviceTouchProbe::UnreadableCapabilities
+                });
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.starts_with("input") || s.len() <= 5 || !s[5..].bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let dir = entry.path();
+        let props = read_small_text_io(&dir.join("properties"), 256);
+        let ev = read_small_text_io(&dir.join("capabilities/ev"), 256);
+        let needs_abs_key = props.as_deref().is_ok_and(|p| {
+            is_valid_hex_bitmask(p) && hex_bitmask_has_bit(p, INPUT_PROP_DIRECT, word_bits)
+        }) && ev.as_deref().is_ok_and(|e| {
+            is_valid_hex_bitmask(e) && hex_bitmask_has_bit(e, EV_ABS, word_bits)
+        });
+        let (abs, key) = if needs_abs_key {
+            (
+                read_small_text_io(&dir.join("capabilities/abs"), 512),
+                read_small_text_io(&dir.join("capabilities/key"), 1024),
+            )
+        } else {
+            (Ok(String::from("0")), Ok(String::from("0")))
+        };
+        let probe = classify_input_device_files(
+            props.as_deref().map_err(|e| e.kind()),
+            ev.as_deref().map_err(|e| e.kind()),
+            abs.as_deref().map_err(|e| e.kind()),
+            key.as_deref().map_err(|e| e.kind()),
+            word_bits,
+        );
+        if probe == InputDeviceTouchProbe::DirectTouchscreen {
+            return TouchscreenReadback::Detected(TouchscreenSource::SysfsInput);
+        }
+        probes.push(probe);
+    }
+    classify_touchscreen_inventory(None, is_steam_deck, Ok(&probes))
+}
+
+/// Detect direct touchscreen capability with truthful read-only provenance.
+pub fn detect_touchscreen_readback(is_steam_deck: bool) -> TouchscreenReadback {
+    let env_override = parse_env_bool("AURORA_TOUCHSCREEN");
+    #[cfg(target_os = "linux")]
+    {
+        detect_touchscreen_readback_in_dir(
+            std::path::Path::new("/sys/class/input"),
+            env_override,
+            is_steam_deck,
+            usize::BITS as usize,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Some(forced) = env_override {
+            if forced {
+                TouchscreenReadback::Detected(TouchscreenSource::EnvOverride)
+            } else {
+                TouchscreenReadback::ConfirmedAbsent(TouchscreenAbsentSource::EnvOverride)
+            }
+        } else if is_steam_deck {
+            TouchscreenReadback::Detected(TouchscreenSource::SteamDeckProfile)
+        } else {
+            TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::NoProvider)
+        }
+    }
+}
+
+/// Detect whether a direct touchscreen is attached (or Steam Deck hardware is present).
+pub fn detect_touchscreen(is_steam_deck: bool) -> bool {
+    detect_touchscreen_readback(is_steam_deck).is_detected()
 }
 
 /// Parse physical display density (PPI) from a standard 128+ byte EDID block.
@@ -843,17 +1335,20 @@ pub(crate) fn parse_edid_ppi(edid: &[u8]) -> Option<f32> {
     None
 }
 
-/// Detect physical display PPI (Linux DRM EDID, falling back to Steam Deck panel density).
-pub fn detect_display_ppi(is_steam_deck: bool) -> Option<f32> {
+/// Detect startup host physical display PPI with non-live provenance.
+pub fn detect_display_ppi_readback(is_steam_deck: bool) -> StaticDisplayPpiReadback {
     if let Ok(raw) = std::env::var("AURORA_DISPLAY_PPI")
         && let Ok(v) = raw.trim().parse::<f32>()
         && (45.0..=500.0).contains(&v)
     {
-        return Some(v);
+        return StaticDisplayPpiReadback::Available {
+            ppi: v,
+            source: StaticDisplayPpiSource::EnvOverride,
+        };
     }
     #[cfg(target_os = "linux")]
     {
-        let mut fallback_ppi: Option<f32> = None;
+        let mut fallback_ppi: Option<(f32, String)> = None;
         if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
             for entry in entries.flatten() {
                 let name = entry.file_name();
@@ -876,19 +1371,38 @@ pub fn detect_display_ppi(is_steam_deck: bool) -> Option<f32> {
                 let Some(ppi) = parse_edid_ppi(&edid) else {
                     continue;
                 };
+                let connector = s.split_once('-').map_or(s, |(_, c)| c).to_owned();
                 // Prefer built-in panel (eDP / DSI) if present; otherwise remember first connected display.
                 if s.contains("-eDP-") || s.contains("-DSI-") {
-                    return Some(ppi);
+                    return StaticDisplayPpiReadback::Available {
+                        ppi,
+                        source: StaticDisplayPpiSource::InitialInternalEdid { connector },
+                    };
                 }
-                fallback_ppi.get_or_insert(ppi);
+                fallback_ppi.get_or_insert((ppi, connector));
             }
         }
-        if fallback_ppi.is_some() {
-            return fallback_ppi;
+        if let Some((ppi, connector)) = fallback_ppi {
+            return StaticDisplayPpiReadback::Available {
+                ppi,
+                source: StaticDisplayPpiSource::InitialExternalEdid { connector },
+            };
         }
     }
     // Steam Deck LCD (7.0", 215 PPI) and OLED (7.4", 204 PPI) fallback when EDID is unavailable.
-    is_steam_deck.then_some(210.0)
+    if is_steam_deck {
+        StaticDisplayPpiReadback::Available {
+            ppi: 210.0,
+            source: StaticDisplayPpiSource::SteamDeckEstimate,
+        }
+    } else {
+        StaticDisplayPpiReadback::Unavailable
+    }
+}
+
+/// Detect physical display PPI (Linux DRM EDID, falling back to Steam Deck panel density).
+pub fn detect_display_ppi(is_steam_deck: bool) -> Option<f32> {
+    detect_display_ppi_readback(is_steam_deck).ppi()
 }
 
 /// Format local wall-clock time as `HH:MM` and return seconds remaining until the next minute.
@@ -1770,5 +2284,210 @@ mod tests {
         assert_eq!(status.mic_volume_percent, None);
         assert!(!status.mic_muted);
         assert!(!status.can_set_mic);
+    }
+
+    #[test]
+    fn m29i_touchscreen_inventory_separates_positive_absent_empty_denied_unreadable_and_override() {
+        use std::io::ErrorKind;
+
+        // Direct multi-touch and single-touch devices classify as positive evidence.
+        assert_eq!(
+            classify_input_device_files(Ok("2"), Ok("b"), Ok("20000000000000"), Ok("0"), 64),
+            InputDeviceTouchProbe::DirectTouchscreen
+        );
+        assert_eq!(
+            classify_input_device_files(Ok("2"), Ok("b"), Ok("3"), Ok("400 0 0 0 0 0"), 64),
+            InputDeviceTouchProbe::DirectTouchscreen
+        );
+        // Indirect touchpad and pen-only direct tablet are definitively not touchscreens.
+        assert_eq!(
+            classify_input_device_files(Ok("1"), Ok("b"), Ok("20000000000000"), Ok("0"), 64),
+            InputDeviceTouchProbe::NotTouchscreen
+        );
+        assert_eq!(
+            classify_input_device_files(Ok("2"), Ok("b"), Ok("3"), Ok("401 0 0 0 0 0"), 64),
+            InputDeviceTouchProbe::NotTouchscreen
+        );
+        // Permission denials, missing capability files, and malformed hex never collapse to NotTouchscreen.
+        assert_eq!(
+            classify_input_device_files(Err(ErrorKind::PermissionDenied), Ok("b"), Ok("0"), Ok("0"), 64),
+            InputDeviceTouchProbe::PermissionDenied
+        );
+        assert_eq!(
+            classify_input_device_files(Ok("2"), Err(ErrorKind::PermissionDenied), Ok("0"), Ok("0"), 64),
+            InputDeviceTouchProbe::PermissionDenied
+        );
+        assert_eq!(
+            classify_input_device_files(Ok("2"), Ok("b"), Err(ErrorKind::PermissionDenied), Ok("0"), 64),
+            InputDeviceTouchProbe::PermissionDenied
+        );
+        assert_eq!(
+            classify_input_device_files(Ok("2"), Ok("b"), Ok("0"), Err(ErrorKind::NotFound), 64),
+            InputDeviceTouchProbe::UnreadableCapabilities
+        );
+        assert_eq!(
+            classify_input_device_files(Ok(""), Ok("b"), Ok("0"), Ok("0"), 64),
+            InputDeviceTouchProbe::UnreadableCapabilities
+        );
+        assert_eq!(
+            classify_input_device_files(Ok("not-hex"), Ok("b"), Ok("0"), Ok("0"), 64),
+            InputDeviceTouchProbe::UnreadableCapabilities
+        );
+
+        // Inventory aggregation distinguishes empty/denied/unreadable vs confirmed absent.
+        let empty = classify_touchscreen_inventory(None, false, Ok(&[]));
+        assert_eq!(empty, TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::EmptyInventory));
+        assert!(!empty.is_detected() && empty.is_unavailable() && !empty.is_confirmed_absent());
+
+        let denied_dir = classify_touchscreen_inventory(None, false, Err(ErrorKind::PermissionDenied));
+        assert_eq!(denied_dir, TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::PermissionDenied));
+        assert!(!denied_dir.is_detected() && !denied_dir.is_confirmed_absent());
+
+        let missing_dir = classify_touchscreen_inventory(None, false, Err(ErrorKind::NotFound));
+        assert_eq!(missing_dir, TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::NoProvider));
+
+        let mixed_denied = classify_touchscreen_inventory(
+            None,
+            false,
+            Ok(&[InputDeviceTouchProbe::NotTouchscreen, InputDeviceTouchProbe::PermissionDenied]),
+        );
+        assert_eq!(mixed_denied, TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::PermissionDenied));
+
+        let mixed_unreadable = classify_touchscreen_inventory(
+            None,
+            false,
+            Ok(&[InputDeviceTouchProbe::NotTouchscreen, InputDeviceTouchProbe::UnreadableCapabilities]),
+        );
+        assert_eq!(
+            mixed_unreadable,
+            TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::UnreadableCapabilities)
+        );
+
+        // Positive direct device wins over an unrelated denied device.
+        let positive_wins = classify_touchscreen_inventory(
+            None,
+            false,
+            Ok(&[InputDeviceTouchProbe::PermissionDenied, InputDeviceTouchProbe::DirectTouchscreen]),
+        );
+        assert_eq!(positive_wins, TouchscreenReadback::Detected(TouchscreenSource::SysfsInput));
+        assert!(positive_wins.is_detected() && positive_wins.has_positive_evidence());
+
+        // Only readable non-empty inventory with zero touch devices is confirmed absent.
+        let absent = classify_touchscreen_inventory(
+            None,
+            false,
+            Ok(&[InputDeviceTouchProbe::NotTouchscreen, InputDeviceTouchProbe::NotTouchscreen]),
+        );
+        assert_eq!(absent, TouchscreenReadback::ConfirmedAbsent(TouchscreenAbsentSource::SysfsInput));
+        assert!(!absent.is_detected() && absent.is_confirmed_absent());
+
+        // Explicit env overrides and Steam Deck profile fallback preserve login boolean behavior with provenance.
+        assert_eq!(
+            classify_touchscreen_inventory(Some(true), false, Err(ErrorKind::PermissionDenied)),
+            TouchscreenReadback::Detected(TouchscreenSource::EnvOverride)
+        );
+        assert_eq!(
+            classify_touchscreen_inventory(Some(false), true, Ok(&[InputDeviceTouchProbe::DirectTouchscreen])),
+            TouchscreenReadback::ConfirmedAbsent(TouchscreenAbsentSource::EnvOverride)
+        );
+        let deck_fallback = classify_touchscreen_inventory(None, true, Err(ErrorKind::PermissionDenied));
+        assert_eq!(deck_fallback, TouchscreenReadback::Detected(TouchscreenSource::SteamDeckProfile));
+        assert!(deck_fallback.is_detected() && !deck_fallback.has_positive_evidence());
+    }
+
+    #[test]
+    fn m29i_touchscreen_resolve_handles_delayed_probe_disabled_and_runtime_touch_latch() {
+        // Delayed startup before async HARDWARE finishes is Pending (boolean false, not confirmed absent).
+        let pending = resolve_touchscreen_readback(None, false, false);
+        assert_eq!(pending, TouchscreenReadback::Pending);
+        assert!(pending.is_pending() && !pending.is_detected() && !pending.is_confirmed_absent());
+
+        // Disabled probe (e.g. demo/isolated probe or failed thread spawn) is Unavailable(ProbeDisabled).
+        let disabled = resolve_touchscreen_readback(None, false, true);
+        assert_eq!(disabled, TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::ProbeDisabled));
+        assert!(disabled.is_unavailable() && !disabled.is_detected());
+
+        // Real observed runtime touch input latches positive across pending, denied, empty, and absent probes.
+        for (probe, probe_disabled) in [
+            (None, false),
+            (None, true),
+            (Some(TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::PermissionDenied)), false),
+            (Some(TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::EmptyInventory)), false),
+            (Some(TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::NoProvider)), false),
+            (Some(TouchscreenReadback::ConfirmedAbsent(TouchscreenAbsentSource::SysfsInput)), false),
+            (Some(TouchscreenReadback::ConfirmedAbsent(TouchscreenAbsentSource::EnvOverride)), false),
+        ] {
+            let latched = resolve_touchscreen_readback(probe, true, probe_disabled);
+            assert_eq!(latched, TouchscreenReadback::Detected(TouchscreenSource::RuntimeTouch));
+            assert!(latched.is_detected() && latched.has_positive_evidence());
+        }
+    }
+
+    #[test]
+    fn m29i_touchscreen_dir_probe_reads_synthetic_sysfs_tree() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "aurora-m29i-touch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let root = TempDir(std::env::temp_dir().join(unique));
+        std::fs::create_dir_all(&root.0).expect("create synthetic input root");
+
+        // Nonexistent path -> NoProvider.
+        assert_eq!(
+            detect_touchscreen_readback_in_dir(&root.0.join("missing"), None, false, 64),
+            TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::NoProvider)
+        );
+
+        // Empty inventory (ignoring non-inputN nodes such as mice/event0) -> EmptyInventory.
+        std::fs::create_dir_all(root.0.join("event0")).expect("create event0");
+        std::fs::write(root.0.join("mice"), "").expect("create mice");
+        assert_eq!(
+            detect_touchscreen_readback_in_dir(&root.0, None, false, 64),
+            TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::EmptyInventory)
+        );
+
+        // input0 with missing capabilities/ev -> UnreadableCapabilities (not confirmed absent).
+        let input0 = root.0.join("input0");
+        std::fs::create_dir_all(input0.join("capabilities")).expect("create input0");
+        std::fs::write(input0.join("properties"), "0\n").expect("write input0 properties");
+        assert_eq!(
+            detect_touchscreen_readback_in_dir(&root.0, None, false, 64),
+            TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::UnreadableCapabilities)
+        );
+
+        // Complete readable keyboard (input0) + pen-only tablet (input1) -> ConfirmedAbsent.
+        std::fs::write(input0.join("capabilities/ev"), "120013\n").expect("write input0 ev");
+        let input1 = root.0.join("input1");
+        std::fs::create_dir_all(input1.join("capabilities")).expect("create input1");
+        std::fs::write(input1.join("properties"), "2\n").expect("write input1 properties");
+        std::fs::write(input1.join("capabilities/ev"), "b\n").expect("write input1 ev");
+        std::fs::write(input1.join("capabilities/abs"), "3\n").expect("write input1 abs");
+        std::fs::write(input1.join("capabilities/key"), "401 0 0 0 0 0\n").expect("write input1 key");
+        assert_eq!(
+            detect_touchscreen_readback_in_dir(&root.0, None, false, 64),
+            TouchscreenReadback::ConfirmedAbsent(TouchscreenAbsentSource::SysfsInput)
+        );
+
+        // Adding input2 direct multi-touch touchscreen -> Detected(SysfsInput).
+        let input2 = root.0.join("input2");
+        std::fs::create_dir_all(input2.join("capabilities")).expect("create input2");
+        std::fs::write(input2.join("properties"), "2\n").expect("write input2 properties");
+        std::fs::write(input2.join("capabilities/ev"), "b\n").expect("write input2 ev");
+        std::fs::write(input2.join("capabilities/abs"), "20000000000000\n").expect("write input2 abs");
+        std::fs::write(input2.join("capabilities/key"), "0\n").expect("write input2 key");
+        assert_eq!(
+            detect_touchscreen_readback_in_dir(&root.0, None, false, 64),
+            TouchscreenReadback::Detected(TouchscreenSource::SysfsInput)
+        );
     }
 }

@@ -588,7 +588,7 @@ impl TemplateCopySource {
     fn payload(self, proof: &PersonalProof) -> (PersonalOrigin, PersonalContent) {
         match self {
             Self::Official(template) => (proof.origin(),
-                PersonalContent::Preview(GameControllerLayout::for_app(proof.visit.game, template))),
+                PersonalContent::Preview(GameControllerLayout::for_personal_template(&proof.scope, template))),
             Self::Community(item, doc) => {
                 let raw = doc.write();
                 (PersonalOrigin { choice: item.choice, revision: proof.revision, document: raw.clone() },
@@ -604,7 +604,7 @@ impl TemplateCopySource {
         match self {
             Self::Official(template) => (title == template.name_en()).then(|| (
                 proof.origin(),
-                PersonalContent::Preview(GameControllerLayout::for_app(proof.visit.game, template)),
+                PersonalContent::Preview(GameControllerLayout::for_personal_template(&proof.scope, template)),
             )),
             Self::Community(item, mut doc) => {
                 if !matches!(&item.choice, BindingChoice::Community(id) if *id != 0) {
@@ -1578,6 +1578,40 @@ mod tests {
         assert!(picker.view == View::TemplatePreview(template));
         picker.switch(View::Templates);
         assert!(picker.template_copy_return.is_none());
+    }
+
+    #[test]
+    fn m29g_back_paddles_official_copy_and_scoped_badge_use_selected_target() {
+        let visit = Visit { owner: 7, game: 42, opened: 91 };
+        let (vendor, product) = client::pads::emulation::EmulatedDevice::DeckUhid.usb_vid_pid();
+        let mut proof = PersonalProof { visit, scope: PersonalScope { owner: visit.owner, app: visit.game,
+            device: PersonalDevice { id: "fixture-handheld".into(), backend: "SDL3".into(), vendor, product }},
+            choice: BindingChoice::Auto, revision: 4, document: LayoutDocument::automatic(),
+            endpoint: None, live_scope: serde_json::json!({}), actor_login: 11, ui_login: 12,
+            preferences: 3, root: PathBuf::new() };
+        let template = ControllerTemplateId::GamepadWithCameraControls;
+        let (origin, content) = TemplateCopySource::Official(template).payload(&proof);
+        assert_eq!(TemplateCopySource::Official(template).overwrite_payload(&proof, template.name_en()),
+            Some((origin.clone(), content.clone())), "copy and overwrite use the same selected rear target");
+        assert!(TemplateCopySource::Official(template).overwrite_payload(&proof, "Other").is_none());
+        let PersonalContent::Preview(mut snapshot) = content else { panic!("expected descriptive preview"); };
+        assert_eq!(template_back_paddles_summary(snapshot.back_paddles.unwrap()),
+            "L4: L3   R4: R3   L5: X   R5: A");
+        assert_eq!(origin.document, proof.document.write());
+        let mut row = PersonalTemplate { id: 1, revision: 1, scope: proof.scope.clone(), origin: origin.clone(),
+            content: PersonalContent::Preview(snapshot.clone()) };
+        let has_badge = |row| scoped_template_badges(&proof.scope, &origin, &[row]).contains(&template);
+        assert!(has_badge(row.clone()));
+        snapshot.back_paddles.as_mut().unwrap().r4 = client::pads::reorder::PaddleAction::B;
+        row.content = PersonalContent::Preview(snapshot.clone());
+        assert!(!has_badge(row.clone()), "a customized rear map is not the catalog preset");
+        snapshot.back_paddles = None;
+        row.content = PersonalContent::Preview(snapshot);
+        assert!(has_badge(row), "legacy snapshots stay visible");
+
+        proof.scope.device.product = 0;
+        let (_, other) = TemplateCopySource::Official(template).payload(&proof);
+        assert_eq!(other, PersonalContent::Preview(GameControllerLayout::for_app(visit.game, template)));
     }
 
     #[test]

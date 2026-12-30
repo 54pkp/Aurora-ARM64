@@ -13,6 +13,8 @@
 //!   corrupt or out-of-range JSON payloads are rejected cleanly. Scoped
 //!   personal previews require an explicit canonical template identity.
 
+use super::emulation::EmulatedDevice;
+use super::reorder::PaddleAction;
 use model::AppId;
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
@@ -648,6 +650,62 @@ pub enum LayoutIoError {
     Io(#[from] std::io::Error),
 }
 
+/// Local, descriptive four-grip snapshot, keyed by the labels on the handheld.
+/// Absence is different from explicitly recording four unbound buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BackPaddleSnapshot {
+    pub l4: PaddleAction,
+    pub r4: PaddleAction,
+    pub l5: PaddleAction,
+    pub r5: PaddleAction,
+}
+
+impl<'de> Deserialize<'de> for BackPaddleSnapshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Require a named map, not an ordered array; never accept duplicate or
+        // partial bindings. Reuse the closed gamepad action vocabulary as-is.
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "lowercase")]
+        enum Grip { L4, R4, L5, R5 }
+
+        struct Grips;
+        impl<'de> Visitor<'de> for Grips {
+            type Value = BackPaddleSnapshot;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map with exactly l4, r4, l5 and r5")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let (mut l4, mut r4, mut l5, mut r5) = (None, None, None, None);
+                while let Some(grip) = map.next_key::<Grip>()? {
+                    let (slot, name) = match grip {
+                        Grip::L4 => (&mut l4, "l4"),
+                        Grip::R4 => (&mut r4, "r4"),
+                        Grip::L5 => (&mut l5, "l5"),
+                        Grip::R5 => (&mut r5, "r5"),
+                    };
+                    if slot.is_some() {
+                        return Err(de::Error::duplicate_field(name));
+                    }
+                    let raw: String = map.next_value()?;
+                    *slot = Some(PaddleAction::deserialize(
+                        de::value::StringDeserializer::<M::Error>::new(raw),
+                    )?);
+                }
+                Ok(BackPaddleSnapshot {
+                    l4: l4.ok_or_else(|| <M::Error as de::Error>::missing_field("l4"))?,
+                    r4: r4.ok_or_else(|| <M::Error as de::Error>::missing_field("r4"))?,
+                    l5: l5.ok_or_else(|| <M::Error as de::Error>::missing_field("l5"))?,
+                    r5: r5.ok_or_else(|| <M::Error as de::Error>::missing_field("r5"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Grips)
+    }
+}
+
 /// Per-game controller template selection and customization snapshot.
 ///
 /// Stored strictly in Aurora's local metadata (`controller_layouts.json`) so
@@ -673,6 +731,9 @@ pub struct GameControllerLayout {
     pub gyro_sensitivity_percent: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trackpad_sensitivity_percent: Option<u16>,
+    /// Local snapshot only; never applied to the live device or Steam's VDF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back_paddles: Option<BackPaddleSnapshot>,
 }
 
 impl GameControllerLayout {
@@ -687,7 +748,36 @@ impl GameControllerLayout {
             gyro_enabled: None,
             gyro_sensitivity_percent: None,
             trackpad_sensitivity_percent: None,
+            back_paddles: None,
         }
+    }
+
+    /// Describe a catalog preset for the verified device scope of a personal
+    /// snapshot. A generic source VDF, a display name or a configured preference
+    /// is not evidence of the selected target's rear-grip capabilities.
+    pub fn for_personal_template(scope: &PersonalScope, template_id: ControllerTemplateId) -> Self {
+        let mut layout = Self::for_app(scope.app, template_id);
+        let target_has_grips = scope.valid()
+            && scope.device.backend != "XInput"
+            && EmulatedDevice::ARMADA_IP_TARGETS.iter().any(|target| {
+                target.supports_back_paddles()
+                    && target.usb_vid_pid() == (scope.device.vendor, scope.device.product)
+            });
+        if target_has_grips {
+            use ControllerTemplateId::*;
+            use PaddleAction::{A, B, L3, R3, X, Y};
+            layout.back_paddles = match template_id {
+                GamepadWithJoystickTrackpad | GamepadWithMouseTrackpad =>
+                    Some(BackPaddleSnapshot { l4: X, r4: A, l5: Y, r5: B }),
+                GamepadWithCameraControls =>
+                    Some(BackPaddleSnapshot { l4: L3, r4: R3, l5: X, r5: A }),
+                NintendoFaceLayout =>
+                    Some(BackPaddleSnapshot { l4: Y, r4: B, l5: X, r5: A }),
+                // No invented gamepad outputs for keyboard/browser/native policies.
+                KeyboardWasdAndMouse | WebBrowser | OfficialGameDefault => None,
+            };
+        }
+        layout
     }
 
     /// Validate structural invariants for export/import.
@@ -755,6 +845,7 @@ impl GameControllerLayout {
         self.gyro_enabled = None;
         self.gyro_sensitivity_percent = None;
         self.trackpad_sensitivity_percent = None;
+        self.back_paddles = None;
     }
 
     /// Resolve effective bindings by merging `binding_overrides` onto the selected built-in template.
@@ -1491,6 +1582,112 @@ pub fn delete_personal_template(scope: &PersonalScope, expected: &PersonalTempla
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn m29g_handheld_scope() -> PersonalScope {
+        let (vendor, product) = EmulatedDevice::DeckUhid.usb_vid_pid();
+        PersonalScope { owner: 7, app: 42, device: PersonalDevice {
+            id: "synthetic-rear-grips".into(), backend: "SDL3".into(), vendor, product,
+        }}
+    }
+
+    #[test]
+    fn m29g_back_paddles_round_trip_through_local_snapshot_and_personal_copy() {
+        use PaddleAction::{A, B, X, Y};
+        let scope = m29g_handheld_scope();
+        let template = ControllerTemplateId::GamepadWithJoystickTrackpad;
+        let mut snapshot = GameControllerLayout::for_personal_template(&scope, template);
+        assert_eq!(snapshot.back_paddles, Some(BackPaddleSnapshot { l4: X, r4: A, l5: Y, r5: B }));
+        let legacy = GameControllerLayout::for_app(scope.app, template);
+        assert_eq!(snapshot.effective_bindings(), legacy.effective_bindings());
+
+        // Explicit unbound is a choice, not an omitted preset.
+        snapshot.back_paddles.as_mut().unwrap().r5 = PaddleAction::Unbound;
+        let raw = snapshot.export_json().unwrap();
+        let encoded: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(encoded["back_paddles"], serde_json::json!({
+            "l4":"x", "r4":"a", "l5":"y", "r5":"unbound"
+        }));
+        assert_eq!(GameControllerLayout::import_json(&raw).unwrap(), snapshot);
+        assert_eq!(GameControllerLayout::import_json_for_app(&raw, 43).unwrap().back_paddles, snapshot.back_paddles);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = GameControllerLayoutStore::default();
+        store.set_layout(snapshot.clone()).unwrap();
+        let store_path = dir.path().join(LAYOUTS_FILENAME);
+        save_store_to_path(&store_path, &store).unwrap();
+        assert_eq!(load_store_from_path(&store_path), (store, LayoutLoadStatus::Loaded));
+
+        // The actual scoped copy store writes and reads only synthetic local
+        // metadata; even a generic source document survives byte-for-byte.
+        let doc = crate::LayoutDocument::automatic();
+        let origin = PersonalOrigin { choice: crate::BindingChoice::Auto, revision: 3, document: doc.write() };
+        let before = PersonalStore::default();
+        let mut next = before.clone();
+        let canonical = GameControllerLayout::for_personal_template(&scope, template);
+        let payload = PersonalContent::Preview(canonical.clone());
+        let copy = next.create_copy(&scope, origin.clone(), payload.clone(), template.name_en()).unwrap();
+        assert_eq!(next.create_copy(&scope, origin.clone(), payload, template.name_en()), Err(PersonalCopyFailure::Duplicate));
+        let path = dir.path().join(PERSONAL_FILENAME);
+        assert_eq!(write_personal_guarded(&path, &before, &next, &|| false), Err(PersonalFailure::Conflict));
+        assert_eq!(read_personal(&path).unwrap(), before);
+        write_personal_guarded(&path, &before, &next, &|| true).unwrap();
+        assert_eq!(read_personal(&path).unwrap().records, vec![copy.clone()]);
+        assert_eq!(copy.content, PersonalContent::Preview(canonical));
+        assert_eq!(copy.origin.document, doc.write());
+        assert!(copy.document().is_none(), "a saved preview is not an applicable device document");
+        snapshot.reset_customizations();
+        assert_eq!(snapshot, legacy);
+    }
+
+    #[test]
+    fn m29g_back_paddles_legacy_and_capability_boundaries() {
+        let legacy = GameControllerLayout::import_json(r#"{"app_id":42}"#).unwrap();
+        assert_eq!(legacy.back_paddles, None);
+        assert!(!legacy.export_json().unwrap().contains("back_paddles"));
+        assert_eq!(GameControllerLayout::import_json(r#"{"app_id":42,"back_paddles":null}"#).unwrap(), legacy);
+        let scope = m29g_handheld_scope();
+        use ControllerTemplateId::*;
+        for id in [KeyboardWasdAndMouse, WebBrowser, OfficialGameDefault] {
+            assert_eq!(GameControllerLayout::for_personal_template(&scope, id), GameControllerLayout::for_app(scope.app, id));
+        }
+        let base = GameControllerLayout::for_personal_template(&scope, GamepadWithJoystickTrackpad);
+        let mouse = GameControllerLayout::for_personal_template(&scope, GamepadWithMouseTrackpad);
+        let camera = GameControllerLayout::for_personal_template(&scope, GamepadWithCameraControls);
+        let nintendo = GameControllerLayout::for_personal_template(&scope, NintendoFaceLayout);
+        assert_eq!(mouse.back_paddles, base.back_paddles);
+        assert_eq!(camera.back_paddles.unwrap().r4, PaddleAction::R3);
+        assert_eq!(nintendo.back_paddles.unwrap().r4, PaddleAction::B);
+        for (vendor, product) in [EmulatedDevice::DualSense.usb_vid_pid(), EmulatedDevice::XboxSeries.usb_vid_pid(),
+                                  EmulatedDevice::Xbox360.usb_vid_pid(), (scope.device.vendor, 0), (0, 0)] {
+            let mut other = scope.clone();
+            (other.device.vendor, other.device.product) = (vendor, product);
+            assert!(GameControllerLayout::for_personal_template(&other, base.template_id).back_paddles.is_none());
+        }
+        let mut unqualified = scope.clone();
+        unqualified.device.backend = "XInput".into();
+        assert!(GameControllerLayout::for_personal_template(&unqualified, base.template_id).back_paddles.is_none());
+        unqualified = scope; unqualified.device.id.clear();
+        assert!(GameControllerLayout::for_personal_template(&unqualified, base.template_id).back_paddles.is_none());
+    }
+
+    #[test]
+    fn m29g_back_paddles_reject_invalid_snapshot_payloads() {
+        for bad in [
+            r#"{}"#,
+            r#"{"l4":"a","r4":"b","l5":"x"}"#,
+            r#"{"l4":"a","r4":"b","l5":"x","r5":"unbound","l6":"y"}"#,
+            r#"{"l4":"a","r4":"b","l5":"x","r5":"y","l4":"x"}"#,
+            r#"{"l4":"macro","r4":"b","l5":"x","r5":"y"}"#,
+            r#"{"l4":null,"r4":"b","l5":"x","r5":"y"}"#,
+            r#"{"l4":{"a":null},"r4":"b","l5":"x","r5":"y"}"#,
+            r#"["a","b","x","y"]"#, "false",
+        ] {
+            let raw = format!(r#"{{"app_id":42,"template_id":"gamepad_with_joystick_trackpad","back_paddles":{bad}}}"#);
+            assert!(matches!(GameControllerLayout::import_json(&raw), Err(LayoutIoError::InvalidJson(_))), "{bad}");
+            assert!(serde_json::from_str::<PersonalContent>(&format!(r#"{{"Preview":{raw}}}"#)).is_err(), "{bad}");
+        }
+        let oversized = format!(r#"{{"app_id":42,"back_paddles":{{"l4":"{}"}}}}"#, "a".repeat(MAX_LAYOUT_JSON_BYTES));
+        assert!(matches!(GameControllerLayout::import_json(&oversized), Err(LayoutIoError::PayloadTooLarge { .. })));
+    }
 
     #[test]
     fn w52_preview_copy_names_are_scope_local_and_keep_original_material() {

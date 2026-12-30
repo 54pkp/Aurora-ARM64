@@ -409,8 +409,8 @@ struct Input {
     cal: Option<PadCalibration>,
     action_document: Option<InputActionDocument>,
     action_sequence: u64,
-    action_outbox: HashMap<u32, (Instant, InputActionObservation)>,
-    early_action_observations: HashMap<u32, Instant>,
+    action_outbox: HashMap<u32, PendingNativeReadback>,
+    early_action_observations: HashMap<u32, (Instant, LegacySeat)>,
     legacy_map_generation: Option<u64>,
     legacy_document: Option<LayoutDocument>,
     // Unlike the native SDK's broadcast default, a Legacy override is
@@ -422,6 +422,14 @@ struct Input {
     // Canonical parsed document hash, captured once at actual layout replace.
     // It is independent of the host context response, never a per-getter hash.
     analog_document_digest: Option<String>,
+}
+
+// Local lifetime evidence only. The device number in the IPC payload is not
+// a connection generation, so it must never be used to adopt a queued reply.
+struct PendingNativeReadback {
+    at: Instant,
+    seat: LegacySeat,
+    observation: InputActionObservation,
 }
 
 static I: LazyLock<Mutex<Input>> = LazyLock::new(|| Mutex::new(Input::default()));
@@ -921,8 +929,9 @@ pub(crate) fn load() {
                         if s.bindings.is_some() || s.legacy_map_generation.is_some() {
                             s.action_document = Some(InputActionDocument { instance, revision, sha256: layout_sha256 });
                             poll(&mut s);
-                            for (device, observed_at) in std::mem::take(&mut s.early_action_observations) {
-                                if observed_at.elapsed() <= Duration::from_millis(750) {
+                            for (device, (observed_at, seat)) in std::mem::take(&mut s.early_action_observations) {
+                                if observed_at.elapsed() <= Duration::from_millis(750)
+                                    && s.native_readback_seat(device) == Some(seat) {
                                     s.queue_action_readback((1u64 << 32) | u64::from(device), observed_at);
                                 }
                             }
@@ -942,16 +951,16 @@ pub(crate) fn load() {
                     for observation in legacy_batch {
                         let _ = crate::ipc::request(Request::InputActionObserved(observation));
                     }
-                    for (device, (at, observation)) in batch {
-                        if at.elapsed() > Duration::from_millis(750) { continue; }
-                        if crate::ipc::request(Request::InputActionObserved(observation.clone())).is_none() {
+                    for (device, pending) in batch {
+                        if pending.at.elapsed() > Duration::from_millis(750)
+                            || !st().native_readback_current(&pending) { continue; }
+                        if crate::ipc::request(Request::InputActionObserved(pending.observation.clone())).is_none() {
                             let mut s = st();
-                            if s.action_document.as_ref().is_some_and(|d|
-                                d.instance == observation.instance && d.revision == observation.revision
-                                    && d.sha256 == observation.layout_sha256)
-                                && s.pads.iter().flatten().any(|pad| pad.device_id == device) {
-                                // Never requeue over a newer operation or retry a definite rejection.
-                                s.action_outbox.entry(device).or_insert((at, observation));
+                            poll(&mut s);
+                            // A mouse layer released, or its controller reconnected, while
+                            // the request was outside the lock. Never reinstall its receipt.
+                            if s.native_readback_current(&pending) {
+                                s.action_outbox.entry(device).or_insert(pending);
                             }
                         }
                     }
@@ -1275,12 +1284,17 @@ impl Input {
     }
 
     fn replace_pads(&mut self, next: [Option<SteamInputPad>; 4]) {
-        // A known device can move between slots. For an anonymous XInput
-        // slot, even one observed empty sample ends its previous lifetime.
+        // A physical connection can move between game-visible slots. Its SDK
+        // handle alone is not a lifetime: either backend can replace a pad
+        // between polls without ever exposing an empty frame.
         for (index, old) in self.pads.iter().enumerate() {
             if let Some(pad) = *old {
                 let handle = pad_handle(index, pad);
-                if slot_for(&next, handle).is_none() {
+                let mut owners = next.iter().enumerate().filter_map(|(i, p)|
+                    p.filter(|candidate| pad_handle(i, *candidate) == handle));
+                if owners.next().is_none_or(|candidate| candidate.legacy_seat != pad.legacy_seat)
+                    || owners.next().is_some() {
+                    // Keep the game's broadcast default and other pads' manual mappings.
                     self.active.remove(&handle);
                     self.action_outbox.remove(&pad.device_id);
                     self.early_action_observations.remove(&pad.device_id);
@@ -1415,6 +1429,28 @@ impl Input {
         self.legacy_map_generation = crate::pads::publish_legacy_maps(default, maps, layout_changed);
     }
 
+    // The authenticated shared seat is the only path which can attribute a
+    // native game observation to a host controller. Neither an XInput index
+    // nor a recycled SDK handle proves who made the original operation.
+    fn native_readback_seat(&self, device: u32) -> Option<LegacySeat> {
+        let mut candidates = self.pads.iter().flatten().filter(|p| p.device_id == device);
+        let seat = candidates.next()?.legacy_seat?;
+        match seat {
+            LegacySeat::Shared { slot, device_id, connection } if slot < 4 && device != 0
+                && device_id == device && connection != 0 && candidates.next().is_none() => Some(seat),
+            _ => None,
+        }
+    }
+
+    fn native_readback_current(&self, pending: &PendingNativeReadback) -> bool {
+        let obs = &pending.observation;
+        !self.stopped && self.native_readback_seat(obs.device) == Some(pending.seat)
+            && self.action_document.as_ref().is_some_and(|doc| doc.instance == obs.instance
+                && doc.revision == obs.revision && doc.sha256 == obs.layout_sha256)
+            && self.action_outbox.get(&obs.device)
+                .is_none_or(|newer| newer.observation.sequence <= obs.sequence)
+    }
+
     /// Reconstruct the effective state from the post-operation mixer, not the
     /// requested handle or the presence of a loaded document. Anonymous
     /// XInput slots have no independently linkable controller generation.
@@ -1422,13 +1458,11 @@ impl Input {
         let stamp = self.action_document.clone();
         let Some(bindings) = self.bindings.as_ref().filter(|b| !b.presets.is_empty()) else { return };
         for (slot, pad) in self.pads.into_iter().enumerate().filter_map(|(n, p)| Some((n, p?))) {
-            if pad.device_id == 0 || self.pads.iter().flatten().filter(|p| p.device_id == pad.device_id).count() != 1 {
-                continue;
-            }
+            let Some(seat) = self.native_readback_seat(pad.device_id) else { continue };
             let derived = pad_handle(slot, pad);
             if handle != ALL && derived != handle { continue; }
             let Some(stamp) = stamp.as_ref() else {
-                self.early_action_observations.insert(pad.device_id, observed_at);
+                self.early_action_observations.insert(pad.device_id, (observed_at, seat));
                 continue;
             };
             let Some((base, active_layers)) = self.action_state(derived) else { continue };
@@ -1449,7 +1483,8 @@ impl Input {
             };
             if next.well_formed() {
                 self.action_sequence = sequence;
-                self.action_outbox.insert(pad.device_id, (observed_at, next));
+                self.action_outbox.insert(pad.device_id,
+                    PendingNativeReadback { at: observed_at, seat, observation: next });
             }
         }
     }
@@ -2124,13 +2159,14 @@ mod identity_tests {
         let text = r##""controller_mappings" {
             "version" "3" "controller_type" "controller_xboxone"
             "actions" { "Game" { "title" "#Game" } "Menu" { "title" "#Menu" } }
-            "action_layers" { "Mix" { "title" "#Mix" } }
+            "action_layers" { "Mix" { "title" "#Mix" } "MouseHold" { "title" "#MouseHold" } }
             "group" { "id" "1" "mode" "joystick_move" "gameactions" { "Game" "Look" } }
             "group" { "id" "2" "mode" "joystick_move" "gameactions" { "Game" "Look" } }
             "group" { "id" "3" "mode" "joystick_camera" "gameactions" { "Menu" "Look" } }
             "preset" { "id" "0" "name" "Game" "group_source_bindings" { "1" "right_joystick active" } }
             "preset" { "id" "1" "name" "Menu" "group_source_bindings" { "3" "right_joystick active" } }
             "preset" { "id" "2" "name" "Mix" "group_source_bindings" { "2" "left_joystick active" } }
+            "preset" { "id" "3" "name" "MouseHold" "group_source_bindings" { "3" "right_joystick active" } }
         }"##;
         let pad = SteamInputPad {
             device_id: 19, calibrated: true,
@@ -2141,7 +2177,7 @@ mod identity_tests {
         let digest = analog_document_digest(&doc);
         let s = Input {
             bindings: Bindings::compile(&doc), actions: vec!["Look".into()],
-            sets: vec!["Game".into(), "Menu".into(), "Mix".into()],
+            sets: vec!["Game".into(), "Menu".into(), "Mix".into(), "MouseHold".into()],
             action_document: Some(InputActionDocument { instance: 5, revision: 9, sha256: digest.clone() }),
             analog_document_digest: Some(digest),
             pads: [Some(pad), None, None, None], polled: Some(at), cal: Some(PadCalibration::default()),
@@ -2252,6 +2288,83 @@ mod identity_tests {
         let camera = s.read_analog_current(handle, 1, next).unwrap();
         assert_eq!(camera, (8, ordinary.1 * 12.0, -ordinary.2 * 12.0));
         assert!(s.take_shared_analog_read(next).is_none());
+    }
+
+    #[test]
+    fn m29e_held_mouse_layer_release_set_switch_and_reconnect_retire_original_owner() {
+        use ActionUpdate::{Activate, Deactivate, Set};
+        let now = Instant::now();
+        let (mut s, handle) = shared_analog_fixture(now);
+        // The parsed MouseHold preset and the manual Menu base both use the
+        // camera group; only their ownership, not their output values, differs.
+        s.pads[0].as_mut().unwrap().pad.ry = 16384;
+        let read = |s: &mut Input| s.read_analog_current(handle, 1, now).unwrap();
+        let physical = read(&mut s);
+        assert_eq!(physical.0, 6);
+        assert!(physical.2 > 0.0);
+        let mouse = (8, physical.1 * 12.0, -physical.2 * 12.0);
+
+        // Game's explicit base is manual. Activating the layer does not
+        // authorize a competing cursor-visibility map on this connection.
+        s.update_actions(ALL, Set(1));
+        s.update_actions(handle, Activate(4));
+        assert_eq!(read(&mut s), mouse);
+        let seat = s.pads[0].unwrap().legacy_seat.unwrap();
+        assert!(s.cursor.manual.contains(&seat));
+        s.queue_action_readback(handle, now);
+        let held = s.action_outbox.remove(&19).unwrap();
+        assert_eq!(held.observation.layers, ["MouseHold"]);
+        assert!(s.native_readback_current(&held));
+        s.update_actions(handle, Deactivate(4)); // physical key-up delivered by game
+        s.queue_action_readback(handle, now);
+        assert!(!s.native_readback_current(&held)); // newer release already queued
+        assert!(s.reported_layers(handle).is_empty());
+        assert_eq!(read(&mut s), physical);
+        s.update_actions(handle, Activate(4));
+        s.update_actions(handle, Set(2)); // opening menu while modifier still held
+        assert!(s.reported_layers(handle).is_empty());
+        assert_eq!(read(&mut s), mouse); // legitimate manual menu camera is not muted
+        s.update_actions(handle, Set(1));
+        assert_eq!(read(&mut s), physical);
+
+        s.update_actions(handle, Activate(4));
+        let initial = s.pads[0].unwrap();
+        s.replace_pads([None, Some(initial), None, None]); // display slot only
+        assert_eq!(s.reported_layers(handle), &[4]);
+        s.queue_action_readback(handle, now);
+        let in_flight = s.action_outbox.remove(&19).unwrap();
+        s.queue_action_readback(handle, now); // also leave a receipt in the queue
+        let mut replacement = initial;
+        replacement.legacy_seat = Some(LegacySeat::Shared { slot: 2, device_id: 19, connection: 8 });
+        s.replace_pads([None, Some(replacement), None, None]); // same handle, no empty poll
+        assert_eq!(s.action_state(handle).unwrap().0, 1); // broadcast default survives
+        assert!(s.reported_layers(handle).is_empty());
+        assert!(s.action_outbox.is_empty() && !s.native_readback_current(&in_flight));
+        assert!(!s.cursor.manual.contains(&seat));
+        assert_eq!(read(&mut s), physical);
+        s.update_actions(handle, Set(2)); // a genuinely new manual selection still wins
+        assert_eq!(read(&mut s), mouse);
+        s.queue_action_readback(handle, now);
+        let current = s.action_outbox.remove(&19).unwrap();
+        assert!(s.native_readback_current(&current) && current.seat != in_flight.seat);
+        assert_eq!(current.observation.set.as_deref(), Some("Menu"));
+        assert!(current.observation.layers.is_empty());
+    }
+
+    #[test]
+    fn m29e_context_wait_cannot_transfer_an_early_layer_to_a_reused_device() {
+        let now = Instant::now();
+        let (mut s, handle) = shared_analog_fixture(now);
+        s.action_document = None;
+        s.update_actions(handle, ActionUpdate::Activate(4));
+        s.queue_action_readback(handle, now);
+        let old_seat = s.early_action_observations[&19].1;
+        let mut next = s.pads;
+        next[0].as_mut().unwrap().legacy_seat =
+            Some(LegacySeat::Shared { slot: 2, device_id: 19, connection: 8 });
+        s.replace_pads(next);
+        assert!(s.early_action_observations.is_empty() && s.reported_layers(handle).is_empty());
+        assert_ne!(s.native_readback_seat(19), Some(old_seat));
     }
 
     #[test]

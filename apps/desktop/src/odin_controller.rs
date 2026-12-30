@@ -2,7 +2,7 @@
 //! This is a separate process launched immediately before the shell execs Aurora.
 
 use futures_util::{
-    StreamExt,
+    Stream, StreamExt,
     future::{try_join, try_join_all},
 };
 use std::fs;
@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::runtime::{Builder, Runtime};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use zbus::{Connection, Proxy, proxy::MethodFlags, zvariant::OwnedValue};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -37,6 +37,9 @@ const READ_READY_BACKOFF_MS: &[u64] = &[50, 100, 150, 200];
 /// of requested waits/read deadlines in total. Never extend the 30 s health poll.
 const RESTART_READY_BACKOFF_MS: &[u64] = &[100, 200, 400, 800, 1200];
 const RESTART_READ_TIMEOUT: Duration = Duration::from_millis(1250);
+const SLEEP_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
+const SLEEP_SUBSCRIBE_RETRY_MIN: Duration = Duration::from_secs(1);
+const SLEEP_SUBSCRIBE_RETRY_MAX: Duration = Duration::from_secs(15);
 /// Immediate t=0 confirmation check followed by short bounded backoff while targets settle.
 const CONFIRM_BACKOFF_MS: &[u64] = &[0, 50, 100, 150, 250, 250, 250, 250, 250, 250];
 
@@ -136,16 +139,36 @@ fn dropped_owned_companion(confirmed: &Controller, current: &Controller) -> bool
 }
 
 async fn reconcile_after_event(
+    bus: &Connection,
     watch: &Watch,
     session: &mut Session<'_>,
     reason: &str,
 ) {
-    let Ok(Ok(Some(current))) = timeout(
-        Duration::from_secs(3),
-        Controller::read_when_ready(READ_READY_BACKOFF_MS, || watch.stopped(0), Controller::read),
-    )
-    .await
-    else {
+    if !matches!(&session.activation, Activation::Confirmed(_) | Activation::Observed(_)) {
+        return;
+    }
+    let Ok(Some(current)) = timeout(Duration::from_secs(3), async {
+        if reason == "companion check" {
+            // Keep periodic reads unchanged: they are not proof of a restart.
+            return Controller::read_when_ready(
+                READ_READY_BACKOFF_MS, || watch.stopped(0), Controller::read,
+            ).await.ok().flatten();
+        }
+        let expected = session.original.companion_targets()?;
+        // A wake can arrive before all targets register. Use the same readiness
+        // criteria as restart, but a shorter budget and pin the first observed owner.
+        let observation = read_settled_targets_with(
+            None, expected, READ_READY_BACKOFF_MS, RESTART_READ_TIMEOUT, || async {
+                if watch.stopped(0)? {
+                    return Ok(None);
+                }
+                Controller::read_on(bus, None).await
+            },
+        ).await?;
+        Some(match observation {
+            RestartObservation::Ready(current) | RestartObservation::Conflict(current) => current,
+        })
+    }).await else {
         return;
     };
     reconcile_snapshot(watch, session, reason, current).await;
@@ -167,12 +190,13 @@ async fn reconcile_snapshot(
     match plan_wake_or_restart_reconcile(&session.original, confirmed, &current) {
         ReconcilePlan::ReapplyXb360 => {
             if let Ok(Ok(())) = timeout(Duration::from_secs(5), current.add_xbox()).await {
-                if let Ok(Ok(Activation::Confirmed(confirmed))) =
+                if let Ok(Ok(confirmation)) =
                     timeout(Duration::from_secs(3), current.confirm(watch)).await
+                    && apply_reapply_confirmation(
+                        &mut session.original, &mut session.activation, current, confirmation,
+                    )
                 {
                     eprintln!("aurora-pad: re-applied xb360 target after {reason}");
-                    session.original = current;
-                    session.activation = Activation::Confirmed(confirmed);
                 }
             }
         }
@@ -190,6 +214,28 @@ async fn reconcile_snapshot(
             // later get reused by another Deck/DS5/xb360 target.
             session.retire_if_superseded(&current);
         }
+    }
+}
+
+// Only a verified confirmation takes new ownership. A complete conflicting
+// snapshot retires the session, including its eventual exit-time restoration.
+fn apply_reapply_confirmation(
+    original: &mut Controller,
+    activation: &mut Activation,
+    current: Controller,
+    confirmation: Activation,
+) -> bool {
+    match confirmation {
+        Activation::Confirmed(confirmed) => {
+            *original = current;
+            *activation = Activation::Confirmed(confirmed);
+            true
+        }
+        Activation::Superseded => {
+            *activation = Activation::Superseded;
+            false
+        }
+        Activation::Pending | Activation::Observed(_) => false,
     }
 }
 
@@ -217,6 +263,20 @@ async fn probe_restart(
 
 async fn read_restarted_with<R, Fut>(
     owner: &str,
+    expected: TargetSets,
+    backoff_ms: &[u64],
+    read_deadline: Duration,
+    read: R,
+) -> Option<RestartObservation>
+where
+    R: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Controller>>>,
+{
+    read_settled_targets_with(Some(owner), expected, backoff_ms, read_deadline, read).await
+}
+
+async fn read_settled_targets_with<R, Fut>(
+    owner: Option<&str>,
     (base, augmented): TargetSets,
     backoff_ms: &[u64],
     read_deadline: Duration,
@@ -226,12 +286,16 @@ where
     R: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Option<Controller>>>,
 {
+    let mut owner = owner.map(str::to_owned);
     for &delay_ms in std::iter::once(&0u64).chain(backoff_ms) {
         if delay_ms != 0 {
             sleep(Duration::from_millis(delay_ms)).await;
         }
         let current = match timeout(read_deadline, read()).await {
-            Ok(Ok(Some(current))) if current.owner == owner => current,
+            Ok(Ok(Some(current))) if owner.as_ref().is_none_or(|owner| *owner == current.owner) => {
+                owner.get_or_insert_with(|| current.owner.clone());
+                current
+            }
             // The name moved again. Only a subsequent verified signal can
             // open a fresh retry window; this one must not follow it.
             Ok(Ok(_)) => return None,
@@ -248,6 +312,47 @@ where
         }
     }
     None
+}
+
+// Retry logind independently: losing PrepareForSleep must not disable the
+// InputPlumber owner stream or reset the periodic health timer.
+struct SleepSubscription<S> {
+    stream: Option<S>,
+    retry_at: Instant,
+    backoff: Duration,
+}
+
+impl<S: Stream + Unpin> SleepSubscription<S> {
+    fn new() -> Self {
+        Self { stream: None, retry_at: Instant::now(), backoff: SLEEP_SUBSCRIBE_RETRY_MIN }
+    }
+
+    fn retry(&mut self) {
+        self.retry_at = Instant::now() + self.backoff;
+        self.backoff = (self.backoff * 2).min(SLEEP_SUBSCRIBE_RETRY_MAX);
+    }
+
+    async fn next<F, Fut>(&mut self, subscribe: F) -> Option<S::Item>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<S>>,
+    {
+        if let Some(stream) = &mut self.stream {
+            if let Some(event) = stream.next().await {
+                self.backoff = SLEEP_SUBSCRIBE_RETRY_MIN;
+                return Some(event);
+            }
+            self.stream = None;
+            self.retry();
+        } else {
+            sleep_until(self.retry_at).await;
+            match timeout(SLEEP_SUBSCRIBE_TIMEOUT, subscribe()).await {
+                Ok(Some(stream)) => self.stream = Some(stream),
+                _ => self.retry(),
+            }
+        }
+        None
+    }
 }
 
 /// Multiplex parent-exit `pidfd` + signal `signalfd` with system D-Bus
@@ -308,10 +413,7 @@ async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result
             backoff = (backoff * 2).min(Duration::from_secs(15));
             continue;
         };
-        let mut sleep_signals = match Proxy::new(&bus, LOGIN_BUS, LOGIN_PATH, LOGIN_MANAGER).await {
-            Ok(login) => login.receive_signal("PrepareForSleep").await.ok(),
-            Err(_) => None,
-        };
+        let mut sleep_signals = SleepSubscription::new();
         backoff = Duration::from_secs(1);
         let period = Duration::from_secs(30);
         let mut health = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -345,21 +447,16 @@ async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result
                         }
                     }
                 }
-                sleep_ev = async {
-                    match sleep_signals.as_mut() {
-                        Some(stream) => stream.next().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    let Some(sig) = sleep_ev else {
-                        sleep_signals = None;
-                        continue;
-                    };
+                sleep_ev = sleep_signals.next(|| async {
+                    let login = Proxy::new(&bus, LOGIN_BUS, LOGIN_PATH, LOGIN_MANAGER).await.ok()?;
+                    login.receive_signal("PrepareForSleep").await.ok()
+                }) => {
+                    let Some(sig) = sleep_ev else { continue; };
                     match sig.body().deserialize::<bool>() {
                         Ok(true) => restart = None,
                         // Don't race a verified restart with an unpinned wake read.
                         Ok(false) if !restart_pending => {
-                            reconcile_after_event(watch, session, "PrepareForSleep(false)").await;
+                            reconcile_after_event(&bus, watch, session, "PrepareForSleep(false)").await;
                         }
                         _ => {}
                     }
@@ -383,7 +480,7 @@ async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result
                     }
                 }
                 _ = health.tick(), if !restart_pending => {
-                    reconcile_after_event(watch, session, "companion check").await;
+                    reconcile_after_event(&bus, watch, session, "companion check").await;
                 }
             }
         }
@@ -1262,6 +1359,92 @@ mod tests {
         let mut restarted = odin(&DS5_WITH_COMPANION);
         restarted.owner = ":1.99".into();
         assert_eq!(plan_wake_or_restart_reconcile(&base, &confirmed, &restarted), ReconcilePlan::RefreshOwner);
+    }
+
+    #[test]
+    fn m29h_sleep_signal_drop_resubscribes_and_wake_waits_partial_targets() {
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut signals = SleepSubscription::new();
+            let mut subscriptions = std::collections::VecDeque::from([
+                None, // logind was unavailable at guard startup
+                Some(futures_util::stream::iter([true, false])),
+                Some(futures_util::stream::iter([true, false])),
+            ]);
+            let mut subscribe = || std::future::ready(subscriptions.pop_front().unwrap());
+
+            let mut original = odin(&ORIGINAL);
+            let mut confirmed = odin(&AUGMENTED);
+            let expected = original.companion_targets().unwrap();
+            let attempted_at = Instant::now();
+            assert_eq!(signals.next(&mut subscribe).await, None);
+            assert!(signals.retry_at >= attempted_at + SLEEP_SUBSCRIBE_RETRY_MIN);
+            assert_eq!(signals.backoff, SLEEP_SUBSCRIBE_RETRY_MIN * 2);
+            for owner in [":1.10", ":1.20"] {
+                // Advance the retry deadline without sleeping a wall-clock second.
+                signals.retry_at = Instant::now();
+                assert_eq!(signals.next(&mut subscribe).await, None); // stream acquired
+                assert_eq!(signals.next(&mut subscribe).await, Some(true));
+                assert_eq!(signals.next(&mut subscribe).await, Some(false));
+
+                let mut partial = odin(&["keyboard"]);
+                partial.owner = owner.into();
+                let mut ready = odin(&ORIGINAL);
+                ready.owner = owner.into();
+                let mut snapshots = std::collections::VecDeque::from([
+                    Ok(Some(partial)), Ok(Some(ready)),
+                ]);
+                let Some(RestartObservation::Ready(current)) = read_settled_targets_with(
+                    None, expected, &[0], RESTART_READ_TIMEOUT,
+                    || std::future::ready(snapshots.pop_front().unwrap()),
+                ).await else {
+                    panic!("wake failed to wait for the complete target set");
+                };
+                assert!(snapshots.is_empty());
+                assert_eq!(plan_wake_or_restart_reconcile(&original, &confirmed, &current),
+                    ReconcilePlan::ReapplyXb360);
+                original = current;
+                confirmed.owner = owner.into();
+
+                let ended_at = Instant::now();
+                assert_eq!(signals.next(&mut subscribe).await, None); // stream ended
+                assert!(signals.stream.is_none());
+                assert!(signals.retry_at >= ended_at + SLEEP_SUBSCRIBE_RETRY_MIN);
+                assert_eq!(signals.backoff, SLEEP_SUBSCRIBE_RETRY_MIN * 2);
+            }
+            assert!(subscriptions.is_empty());
+
+            // Do not follow a second owner discovered after a partial wake snapshot.
+            let partial = odin(&["keyboard"]);
+            let mut different_owner = odin(&ORIGINAL);
+            different_owner.owner = ":1.51".into();
+            let mut snapshots = std::collections::VecDeque::from([
+                Ok(Some(partial)), Ok(Some(different_owner)),
+            ]);
+            assert!(read_settled_targets_with(
+                None, expected, &[0], RESTART_READ_TIMEOUT,
+                || std::future::ready(snapshots.pop_front().unwrap()),
+            ).await.is_none());
+            assert!(snapshots.is_empty());
+        });
+    }
+
+    #[test]
+    fn m29h_reapply_confirm_superseded_retires_session() {
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let mut original = odin(&ORIGINAL);
+        let mut activation = Activation::Confirmed(odin(&AUGMENTED));
+        let mut current = odin(&ORIGINAL);
+        current.owner = ":1.20".into();
+        let mut external = odin(&DS5_BASE);
+        external.owner = current.owner.clone();
+        let confirmation = rt.block_on(current.confirm_with(
+            &[0], || Ok(false), || std::future::ready(Ok(external.clone())),
+        )).unwrap();
+        assert!(matches!(confirmation, Activation::Superseded));
+        assert!(!apply_reapply_confirmation(&mut original, &mut activation, current, confirmation));
+        assert!(matches!(activation, Activation::Superseded));
+        assert_ne!(original.owner, external.owner, "a conflicting target is not owned");
     }
 
     #[test]

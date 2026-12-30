@@ -441,4 +441,48 @@ mod tests {
         assert!(cache.begin_edit(seen, false, 10, now + POLL).is_none());
         assert!(cache.begin_read(now + POLL).is_none());
     }
+
+    #[test]
+    fn m29d_saver_rejects_demo_invalid_presets_and_corrupt_documents_without_mutating_disk() {
+        let now = Instant::now();
+        let mut cache = Cache::default();
+        let read = cache.begin_read(now).unwrap();
+        let confirmed = Policy::default();
+        assert!(cache.finish(read, Receipt { observed: Some(confirmed), failed: false }, now));
+        let reviewed = cache.snapshot(now);
+
+        // Start a passive read; invalid/no-op/demo edits must leave it undisturbed.
+        let poll = now + POLL;
+        let passive = cache.begin_read(poll).unwrap();
+        assert!(cache.begin_edit(Snapshot::demo(), true, 5, poll).is_none());
+        assert!(cache.begin_edit(reviewed, true, 0, poll).is_none()); // no-op
+        for invalid in [7_u16, 240, u16::MAX] {
+            assert!(cache.begin_edit(reviewed, true, invalid, poll).is_none());
+        }
+        assert!(cache.finish(passive, Receipt { observed: Some(confirmed), failed: false }, poll));
+        assert_eq!(cache.snapshot(poll).revision, reviewed.revision);
+
+        // Valid non-preset on-disk minutes read cleanly and keep the untouched source on edit.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(FILENAME);
+        std::fs::write(&path, br#"{"version":1,"ac_minutes":7,"battery_minutes":20}"#).unwrap();
+        let custom = read_at(&path).unwrap();
+        assert_eq!((custom.minutes(true), custom.minutes(false)), (7, 20));
+        assert!(custom.edited(true, 7).is_none());
+        let next = custom.edited(true, 10).unwrap();
+        let saved = perform_at(&path, Work::Save { before: custom, after: next });
+        assert!(!saved.failed);
+        assert_eq!(saved.observed.map(|p| (p.minutes(true), p.minutes(false))), Some((10, 20)));
+
+        // Non-object JSON, malformed JSON, and oversized files fail closed without rewriting disk.
+        let oversized = vec![b' '; (LIMIT + 1) as usize];
+        for bad in [b"[]".as_slice(), b"{bad".as_slice(), oversized.as_slice()] {
+            std::fs::write(&path, bad).unwrap();
+            let read_res = perform_at(&path, Work::Read);
+            assert!(read_res.failed && read_res.observed.is_none());
+            let save_res = perform_at(&path, Work::Save { before: custom, after: next });
+            assert!(save_res.failed && save_res.observed.is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+        }
+    }
 }

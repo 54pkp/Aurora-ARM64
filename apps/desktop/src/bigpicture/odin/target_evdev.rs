@@ -30,10 +30,17 @@ const BTN_SOUTH: u16 = 0x130;
 const BTN_TR: u16 = 0x137;
 const IOC_EVDEV: u32 = b'E' as u32;
 const WORD_BITS: usize = libc::c_ulong::BITS as usize;
+const MAX_SYSFS_INPUT_ENTRIES: usize = 256;
 // Also retire an idle fd if virtual-device teardown does not wake the reader.
 // Edges and snapshots are checked regardless of this timer.
 const BINDING_RECHECK: Duration = Duration::from_millis(250);
 type KeyMap = [libc::c_ulong; 0x300 / WORD_BITS];
+
+const TARGET_PRIORITY: [TargetKind; 3] = [
+    TargetKind::Xb360,
+    TargetKind::XboxSeries,
+    TargetKind::DeckUhid,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TargetKind {
@@ -55,33 +62,53 @@ impl TargetKind {
         })
     }
 
-    fn matches(self, input: &Path, id: [u16; 4], name: &str, phys: &str) -> bool {
-        if phys.starts_with("aurora-vpad/") {
-            return false;
-        }
+    fn index(self) -> usize {
         match self {
-            Self::Xb360 => {
-                input.starts_with("/sys/devices/virtual/input")
-                    && id == [3, 0x045e, 0x028e, 1]
-                    && name == "Microsoft X-Box 360 pad"
-                    && phys.is_empty()
-            }
-            Self::XboxSeries => {
-                input.starts_with("/sys/devices/virtual/input")
-                    && id == [3, 0x045e, 0x0b12, 1]
-                    && name == "Microsoft Xbox Series S|X Controller"
-                    && phys.is_empty()
-            }
-            Self::DeckUhid => {
-                input.starts_with("/sys/devices/virtual/misc/uhid")
-                    && matches!(id, [3, 0x28de, 0x12f0 | 0x1205, _])
-                    && matches!(
-                        name,
-                        "Generic Steam Controller" | "Steam Controller" | "Steam Deck"
-                    )
-            }
+            Self::Xb360 => 0,
+            Self::XboxSeries => 1,
+            Self::DeckUhid => 2,
         }
     }
+
+    fn classify(
+        input: &Path,
+        virtual_input: &Path,
+        virtual_uhid: &Path,
+        id: [u16; 4],
+        name: &str,
+        phys: &str,
+    ) -> Option<Self> {
+        if phys.starts_with("aurora-vpad/") {
+            return None;
+        }
+        if input.starts_with(virtual_input) && phys.is_empty() {
+            match (id, name) {
+                ([3, 0x045e, 0x028e, 1], "Microsoft X-Box 360 pad") => Some(Self::Xb360),
+                ([3, 0x045e, 0x0b12, 1], "Microsoft Xbox Series S|X Controller") => {
+                    Some(Self::XboxSeries)
+                }
+                _ => None,
+            }
+        } else if input.starts_with(virtual_uhid)
+            && matches!(id, [3, 0x28de, 0x12f0 | 0x1205, _])
+            && matches!(
+                name,
+                "Generic Steam Controller" | "Steam Controller" | "Steam Deck"
+            )
+        {
+            Some(Self::DeckUhid)
+        } else {
+            None
+        }
+    }
+}
+
+fn eligible_kinds(kinds: &[TargetKind]) -> [bool; 3] {
+    let mut counts = [0usize; 3];
+    for &kind in kinds {
+        counts[kind.index()] += 1;
+    }
+    counts.map(|count| count == 1)
 }
 
 fn numbered(name: &str, prefix: &str) -> bool {
@@ -123,6 +150,12 @@ fn named_node_identity(path: &Path, rdev: u64) -> Option<FileIdentity> {
     char_node_identity(&fs::symlink_metadata(path).ok()?, rdev)
 }
 
+enum CandidateSlot {
+    Empty,
+    Unique(Candidate),
+    Ambiguous,
+}
+
 struct Candidate {
     class: PathBuf,
     event: PathBuf,
@@ -131,49 +164,83 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn inspect(kind: TargetKind, class: &Path) -> Option<Self> {
+    fn inspect_entry(
+        class: &Path,
+        virtual_input: &Path,
+        virtual_uhid: &Path,
+        eligible: &[bool; 3],
+        slots: &[CandidateSlot; 3],
+        read_to_string: &mut impl FnMut(&Path) -> io::Result<String>,
+    ) -> Option<(TargetKind, Self)> {
         let event_name = class.file_name()?.to_str()?;
         if !numbered(event_name, "event") {
             return None;
         }
         let event = fs::canonicalize(class).ok()?;
         let input = event.parent()?;
+        let is_virtual_input = input.starts_with(virtual_input);
+        let is_virtual_uhid = !is_virtual_input && input.starts_with(virtual_uhid);
         if event.file_name()?.to_str()? != event_name
             || !numbered(input.file_name()?.to_str()?, "input")
-            || !(input.starts_with("/sys/devices/virtual/input")
-                || input.starts_with("/sys/devices/virtual/misc/uhid"))
+            || !(is_virtual_input || is_virtual_uhid)
         {
             return None;
         }
-        let hex =
-            |key| u16::from_str_radix(fs::read_to_string(input.join(key)).ok()?.trim(), 16).ok();
+        let bus_wanted = (is_virtual_input
+            && ((eligible[TargetKind::Xb360.index()]
+                && !matches!(slots[TargetKind::Xb360.index()], CandidateSlot::Ambiguous))
+                || (eligible[TargetKind::XboxSeries.index()]
+                    && !matches!(
+                        slots[TargetKind::XboxSeries.index()],
+                        CandidateSlot::Ambiguous
+                    ))))
+            || (is_virtual_uhid
+                && eligible[TargetKind::DeckUhid.index()]
+                && !matches!(slots[TargetKind::DeckUhid.index()], CandidateSlot::Ambiguous));
+        if !bus_wanted {
+            return None;
+        }
+        let mut hex = |key| {
+            u16::from_str_radix(read_to_string(&input.join(key)).ok()?.trim(), 16).ok()
+        };
         let id = [
             hex("id/bustype")?,
             hex("id/vendor")?,
             hex("id/product")?,
             hex("id/version")?,
         ];
-        let name = fs::read_to_string(input.join("name")).ok()?;
-        let phys = fs::read_to_string(input.join("phys")).ok()?;
-        let keys = fs::read_to_string(input.join("capabilities/key")).ok()?;
-        if !kind.matches(input, id, name.trim(), phys.trim())
-            || !sysfs_has_key(&keys, BTN_X)
-            || !sysfs_has_key(&keys, BTN_SOUTH)
-        {
+        let name = read_to_string(&input.join("name")).ok()?;
+        let phys = read_to_string(&input.join("phys")).ok()?;
+        let kind = TargetKind::classify(
+            input,
+            virtual_input,
+            virtual_uhid,
+            id,
+            name.trim(),
+            phys.trim(),
+        )?;
+        if !eligible[kind.index()] || matches!(slots[kind.index()], CandidateSlot::Ambiguous) {
+            return None;
+        }
+        let keys = read_to_string(&input.join("capabilities/key")).ok()?;
+        if !sysfs_has_key(&keys, BTN_X) || !sysfs_has_key(&keys, BTN_SOUTH) {
             return None;
         }
         // Bind the class/event path to the expected character-device number
         // before any open; re-check its generation on the opened descriptor.
-        let numbers = fs::read_to_string(event.join("dev")).ok()?;
+        let numbers = read_to_string(&event.join("dev")).ok()?;
         let (major, minor) = numbers.trim().split_once(':')?;
         let rdev = libc::makedev(major.parse().ok()?, minor.parse().ok()?);
         let identity = fs::metadata(&event).ok()?;
-        Some(Self {
-            class: class.to_path_buf(),
-            event,
-            sysfs: (&identity).into(),
-            rdev,
-        })
+        Some((
+            kind,
+            Self {
+                class: class.to_path_buf(),
+                event,
+                sysfs: (&identity).into(),
+                rdev,
+            },
+        ))
     }
 
     fn same_generation(&self) -> bool {
@@ -238,40 +305,71 @@ pub(super) struct TargetEvdev {
     dropping: bool,
 }
 
+fn discover_in<T>(
+    kinds: &[TargetKind],
+    sysfs_root: &Path,
+    mut read_to_string: impl FnMut(&Path) -> io::Result<String>,
+    mut open: impl FnMut(Candidate) -> Option<T>,
+) -> Option<T> {
+    let eligible = eligible_kinds(kinds);
+    if !eligible.iter().any(|&wanted| wanted) {
+        return None;
+    }
+    let class_input = sysfs_root.join("class/input");
+    let virtual_input = sysfs_root.join("devices/virtual/input");
+    let virtual_uhid = sysfs_root.join("devices/virtual/misc/uhid");
+    let mut slots = [
+        CandidateSlot::Empty,
+        CandidateSlot::Empty,
+        CandidateSlot::Empty,
+    ];
+    let mut seen = 0usize;
+    for entry in fs::read_dir(&class_input).ok()? {
+        if seen == MAX_SYSFS_INPUT_ENTRIES {
+            return None; // Do not declare a unique match on a partial scan.
+        }
+        seen += 1;
+        let class = entry.ok()?.path();
+        if let Some((kind, candidate)) = Candidate::inspect_entry(
+            &class,
+            &virtual_input,
+            &virtual_uhid,
+            &eligible,
+            &slots,
+            &mut read_to_string,
+        ) {
+            let slot = &mut slots[kind.index()];
+            *slot = match std::mem::replace(slot, CandidateSlot::Empty) {
+                CandidateSlot::Empty => CandidateSlot::Unique(candidate),
+                CandidateSlot::Unique(_) | CandidateSlot::Ambiguous => CandidateSlot::Ambiguous,
+            };
+        }
+    }
+    // D-Bus v0.83 exposes types, not devnodes: pair only a unique virtual
+    // sysfs identity with a unique active target of that type. Prefer the
+    // XB360 compatibility output where two targets mirror the same pad.
+    for kind in TARGET_PRIORITY {
+        if !eligible[kind.index()] {
+            continue;
+        }
+        if let CandidateSlot::Unique(candidate) =
+            std::mem::replace(&mut slots[kind.index()], CandidateSlot::Empty)
+            && let Some(pad) = open(candidate)
+        {
+            return Some(pad);
+        }
+    }
+    None
+}
+
 impl TargetEvdev {
     pub(super) fn discover(kinds: &[TargetKind]) -> Option<Self> {
-        if kinds.is_empty() {
-            return None;
-        }
-        let mut classes = Vec::new();
-        for entry in fs::read_dir("/sys/class/input").ok()? {
-            if classes.len() == 256 {
-                return None; // Do not declare a unique match on a partial scan.
-            }
-            classes.push(entry.ok()?.path());
-        }
-        // D-Bus v0.83 exposes types, not devnodes: pair only a unique virtual
-        // sysfs identity with a unique active target of that type. Prefer the
-        // XB360 compatibility output where two targets mirror the same pad.
-        for kind in [
-            TargetKind::Xb360,
-            TargetKind::XboxSeries,
-            TargetKind::DeckUhid,
-        ] {
-            if kinds.iter().filter(|&&active| active == kind).count() != 1 {
-                continue;
-            }
-            let mut matches = classes
-                .iter()
-                .filter_map(|path| Candidate::inspect(kind, path));
-            if let Some(first) = matches.next()
-                && matches.next().is_none()
-                && let Some(pad) = first.open()
-            {
-                return Some(pad);
-            }
-        }
-        None
+        discover_in(
+            kinds,
+            Path::new("/sys"),
+            |path| fs::read_to_string(path),
+            Candidate::open,
+        )
     }
 
     pub(super) fn verify_current(&self) -> io::Result<()> {
@@ -567,5 +665,468 @@ mod layout_tests {
             assert_eq!(x_edge(EV_SYN, label, 1), None);
         }
         assert_eq!(x_edge(EV_KEY, 0x134, 1), None);
+    }
+
+    fn bitmap_with_keys(codes: &[u16]) -> String {
+        let mut words: KeyMap = [0; 0x300 / WORD_BITS];
+        for &code in codes {
+            let bit = usize::from(code);
+            words[bit / WORD_BITS] |= 1 << (bit % WORD_BITS);
+        }
+        words
+            .iter()
+            .rev()
+            .map(|w| format!("{w:x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    struct SyntheticSysfs {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl SyntheticSysfs {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+            fs::create_dir_all(root.join("class/input")).expect("class/input");
+            fs::create_dir_all(root.join("devices/virtual/input")).expect("virtual/input");
+            fs::create_dir_all(root.join("devices/virtual/misc/uhid")).expect("virtual/uhid");
+            Self { _dir: dir, root }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn add_event(
+            &self,
+            event_num: usize,
+            input_dir: PathBuf,
+            id: [u16; 4],
+            name: &str,
+            phys: &str,
+            key_bitmap: &str,
+            dev: &str,
+        ) -> (PathBuf, PathBuf, PathBuf) {
+            let event_name = format!("event{event_num}");
+            let event_dir = input_dir.join(&event_name);
+            fs::create_dir_all(input_dir.join("id")).expect("id dir");
+            fs::create_dir_all(input_dir.join("capabilities")).expect("capabilities dir");
+            fs::create_dir_all(&event_dir).expect("event dir");
+            fs::write(input_dir.join("id/bustype"), format!("{:04x}\n", id[0])).unwrap();
+            fs::write(input_dir.join("id/vendor"), format!("{:04x}\n", id[1])).unwrap();
+            fs::write(input_dir.join("id/product"), format!("{:04x}\n", id[2])).unwrap();
+            fs::write(input_dir.join("id/version"), format!("{:04x}\n", id[3])).unwrap();
+            fs::write(input_dir.join("name"), format!("{name}\n")).unwrap();
+            fs::write(input_dir.join("phys"), format!("{phys}\n")).unwrap();
+            fs::write(input_dir.join("capabilities/key"), format!("{key_bitmap}\n")).unwrap();
+            fs::write(event_dir.join("dev"), format!("{dev}\n")).unwrap();
+            let class_link = self.root.join("class/input").join(&event_name);
+            std::os::unix::fs::symlink(&event_dir, &class_link).expect("symlink event");
+            (class_link, input_dir, event_dir)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn add_virtual_input(
+            &self,
+            event_num: usize,
+            input_num: usize,
+            id: [u16; 4],
+            name: &str,
+            phys: &str,
+            key_bitmap: &str,
+            dev: &str,
+        ) -> (PathBuf, PathBuf, PathBuf) {
+            let input_dir = self
+                .root
+                .join("devices/virtual/input")
+                .join(format!("input{input_num}"));
+            self.add_event(event_num, input_dir, id, name, phys, key_bitmap, dev)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn add_uhid(
+            &self,
+            event_num: usize,
+            uhid_subdir: &str,
+            input_num: usize,
+            id: [u16; 4],
+            name: &str,
+            phys: &str,
+            key_bitmap: &str,
+            dev: &str,
+        ) -> (PathBuf, PathBuf, PathBuf) {
+            let input_dir = self
+                .root
+                .join("devices/virtual/misc/uhid")
+                .join(uhid_subdir)
+                .join(format!("input/input{input_num}"));
+            self.add_event(event_num, input_dir, id, name, phys, key_bitmap, dev)
+        }
+    }
+
+    #[test]
+    fn w53_single_pass_enumeration_reuses_observations_when_first_kind_absent_and_later_hits() {
+        use std::collections::HashMap;
+
+        let sysfs = SyntheticSysfs::new();
+        let valid_keys = bitmap_with_keys(&[BTN_X, BTN_SOUTH]);
+        fs::write(sysfs.root.join("class/input/mice"), "").unwrap();
+        fs::write(sysfs.root.join("class/input/js0"), "").unwrap();
+        let (_phys_class, phys_input, _phys_event) = sysfs.add_event(
+            90,
+            sysfs.root.join("devices/platform/i8042/serio0/input/input90"),
+            [3, 0x045e, 0x028e, 1],
+            "Microsoft X-Box 360 pad",
+            "",
+            &valid_keys,
+            "13:154",
+        );
+        let (_mouse_class, mouse_input, _mouse_event) = sysfs.add_virtual_input(
+            1,
+            1,
+            [3, 0x1234, 0x5678, 1],
+            "Virtual Mouse",
+            "",
+            &valid_keys,
+            "13:65",
+        );
+        let (_vpad_class, vpad_input, _vpad_event) = sysfs.add_virtual_input(
+            2,
+            2,
+            [3, 0x045e, 0x028e, 1],
+            "Microsoft X-Box 360 pad",
+            "aurora-vpad/0",
+            &valid_keys,
+            "13:66",
+        );
+        let (deck_class, _deck_input, deck_event) = sysfs.add_uhid(
+            3,
+            "0005:28DE:12F0.0001",
+            3,
+            [3, 0x28de, 0x12f0, 1],
+            "Steam Deck",
+            "",
+            &valid_keys,
+            "13:67",
+        );
+
+        let all_kinds = [TargetKind::Xb360, TargetKind::XboxSeries, TargetKind::DeckUhid];
+        let mut reads: HashMap<PathBuf, usize> = HashMap::new();
+        let picked = discover_in(
+            &all_kinds,
+            &sysfs.root,
+            |path| {
+                *reads.entry(path.to_path_buf()).or_default() += 1;
+                fs::read_to_string(path)
+            },
+            |candidate| candidate.same_generation().then_some(candidate),
+        )
+        .expect("DeckUhid should match when Xb360 and XboxSeries are absent");
+        assert_eq!(picked.class, deck_class);
+        assert_eq!(picked.rdev, libc::makedev(13, 67));
+        assert!(
+            reads.values().all(|&count| count == 1),
+            "single fresh enumeration must read each sysfs attribute at most once: {reads:?}"
+        );
+        assert!(reads.keys().all(|p| !p.starts_with(&phys_input)));
+        assert!(!reads.contains_key(&mouse_input.join("capabilities/key")));
+        assert!(!reads.contains_key(&vpad_input.join("capabilities/key")));
+        assert_eq!(reads.get(&deck_event.join("dev")), Some(&1));
+
+        // Priority order: XboxSeries beats DeckUhid, and Xb360 beats both, still in one pass.
+        let (series_class, _series_input, _series_event) = sysfs.add_virtual_input(
+            4,
+            4,
+            [3, 0x045e, 0x0b12, 1],
+            "Microsoft Xbox Series S|X Controller",
+            "",
+            &valid_keys,
+            "13:68",
+        );
+        reads.clear();
+        let picked = discover_in(
+            &all_kinds,
+            &sysfs.root,
+            |path| {
+                *reads.entry(path.to_path_buf()).or_default() += 1;
+                fs::read_to_string(path)
+            },
+            |candidate| candidate.same_generation().then_some(candidate),
+        )
+        .expect("XboxSeries should beat DeckUhid");
+        assert_eq!(picked.class, series_class);
+        assert!(reads.values().all(|&count| count == 1));
+
+        let (xb_class, _xb_input, _xb_event) = sysfs.add_virtual_input(
+            5,
+            5,
+            [3, 0x045e, 0x028e, 1],
+            "Microsoft X-Box 360 pad",
+            "",
+            &valid_keys,
+            "13:69",
+        );
+        reads.clear();
+        let picked = discover_in(
+            &all_kinds,
+            &sysfs.root,
+            |path| {
+                *reads.entry(path.to_path_buf()).or_default() += 1;
+                fs::read_to_string(path)
+            },
+            |candidate| candidate.same_generation().then_some(candidate),
+        )
+        .expect("Xb360 should beat XboxSeries and DeckUhid");
+        assert_eq!(picked.class, xb_class);
+        assert!(reads.values().all(|&count| count == 1));
+
+        // When only DeckUhid is active, virtual/input nodes need not be read at all.
+        reads.clear();
+        let picked = discover_in(
+            &[TargetKind::DeckUhid],
+            &sysfs.root,
+            |path| {
+                *reads.entry(path.to_path_buf()).or_default() += 1;
+                fs::read_to_string(path)
+            },
+            |candidate| candidate.same_generation().then_some(candidate),
+        )
+        .expect("DeckUhid alone should match");
+        assert_eq!(picked.class, deck_class);
+        assert!(
+            reads
+                .keys()
+                .all(|p| !p.starts_with(sysfs.root.join("devices/virtual/input")))
+        );
+    }
+
+    #[test]
+    fn w53_duplicate_identity_rejects_ambiguous_kind_and_falls_through_without_rescan() {
+        use std::collections::HashMap;
+
+        let sysfs = SyntheticSysfs::new();
+        let valid_keys = bitmap_with_keys(&[BTN_X, BTN_SOUTH]);
+        let missing_x = bitmap_with_keys(&[BTN_SOUTH]);
+        let (xb0_class, _, _) = sysfs.add_virtual_input(
+            0,
+            0,
+            [3, 0x045e, 0x028e, 1],
+            "Microsoft X-Box 360 pad",
+            "",
+            &valid_keys,
+            "13:64",
+        );
+        // A sibling missing BTN_X is not a valid candidate and must not cause ambiguity.
+        sysfs.add_virtual_input(
+            1,
+            1,
+            [3, 0x045e, 0x028e, 1],
+            "Microsoft X-Box 360 pad",
+            "",
+            &missing_x,
+            "13:65",
+        );
+        let picked = discover_in(
+            &[TargetKind::Xb360],
+            &sysfs.root,
+            |path| fs::read_to_string(path),
+            |candidate| candidate.same_generation().then_some(candidate),
+        )
+        .expect("invalid sibling must not make unique Xb360 ambiguous");
+        assert_eq!(picked.class, xb0_class);
+
+        // Duplicate D-Bus target kinds must return None without reading sysfs.
+        let mut reads: HashMap<PathBuf, usize> = HashMap::new();
+        assert!(
+            discover_in(
+                &[TargetKind::Xb360, TargetKind::Xb360],
+                &sysfs.root,
+                |path| {
+                    *reads.entry(path.to_path_buf()).or_default() += 1;
+                    fs::read_to_string(path)
+                },
+                |candidate| candidate.same_generation().then_some(candidate),
+            )
+            .is_none()
+        );
+        assert!(reads.is_empty());
+
+        // Adding a second valid Xb360 makes Xb360 ambiguous; reject Xb360 alone,
+        // and fall through to unique DeckUhid in the same single pass.
+        sysfs.add_virtual_input(
+            2,
+            2,
+            [3, 0x045e, 0x028e, 1],
+            "Microsoft X-Box 360 pad",
+            "",
+            &valid_keys,
+            "13:66",
+        );
+        let (deck_class, _, _) = sysfs.add_uhid(
+            3,
+            "0005:28DE:1205.0001",
+            3,
+            [3, 0x28de, 0x1205, 1],
+            "Steam Controller",
+            "",
+            &valid_keys,
+            "13:67",
+        );
+        assert!(
+            discover_in(
+                &[TargetKind::Xb360],
+                &sysfs.root,
+                |path| fs::read_to_string(path),
+                |candidate| candidate.same_generation().then_some(candidate),
+            )
+            .is_none()
+        );
+
+        reads.clear();
+        let picked = discover_in(
+            &[TargetKind::Xb360, TargetKind::DeckUhid],
+            &sysfs.root,
+            |path| {
+                *reads.entry(path.to_path_buf()).or_default() += 1;
+                fs::read_to_string(path)
+            },
+            |candidate| candidate.same_generation().then_some(candidate),
+        )
+        .expect("ambiguous Xb360 must fall through to unique DeckUhid");
+        assert_eq!(picked.class, deck_class);
+        assert!(reads.values().all(|&count| count == 1));
+    }
+
+    #[test]
+    fn w53_replacement_during_enumeration_is_rejected_at_open_and_preserves_fallback() {
+        use std::cell::Cell;
+        use std::collections::HashMap;
+
+        let sysfs = SyntheticSysfs::new();
+        let valid_keys = bitmap_with_keys(&[BTN_X, BTN_SOUTH]);
+        let (xb_class, xb_input, xb_event) = sysfs.add_virtual_input(
+            0,
+            0,
+            [3, 0x045e, 0x028e, 1],
+            "Microsoft X-Box 360 pad",
+            "",
+            &valid_keys,
+            "13:64",
+        );
+        let (deck_class, _deck_input, _deck_event) = sysfs.add_uhid(
+            1,
+            "0005:28DE:12F0.0002",
+            1,
+            [3, 0x28de, 0x12f0, 1],
+            "Generic Steam Controller",
+            "",
+            &valid_keys,
+            "13:65",
+        );
+
+        // Replace event0's sysfs inode while enumeration is still in progress
+        // (keeping the old directory renamed so tmpfs/ext4 cannot reuse its inode).
+        let saw_xb_dev = Cell::new(false);
+        let replaced = Cell::new(false);
+        let replace_xb_inode = || {
+            if !replaced.replace(true) {
+                fs::rename(&xb_event, xb_event.with_file_name("event0.retired")).unwrap();
+                fs::create_dir(&xb_event).unwrap();
+                fs::write(xb_event.join("dev"), "13:64\n").unwrap();
+            }
+        };
+        let mut reads: HashMap<PathBuf, usize> = HashMap::new();
+        let picked = discover_in(
+            &[TargetKind::Xb360, TargetKind::DeckUhid],
+            &sysfs.root,
+            |path| {
+                *reads.entry(path.to_path_buf()).or_default() += 1;
+                if saw_xb_dev.get() && !path.starts_with(&xb_input) {
+                    replace_xb_inode();
+                }
+                let content = fs::read_to_string(path);
+                if path == xb_event.join("dev") {
+                    saw_xb_dev.set(true);
+                }
+                content
+            },
+            |candidate| {
+                if candidate.class == xb_class {
+                    replace_xb_inode();
+                }
+                candidate.same_generation().then_some(candidate)
+            },
+        )
+        .expect("replaced Xb360 must be rejected at open and fall through to DeckUhid");
+        assert!(replaced.get());
+        assert_eq!(picked.class, deck_class);
+        assert!(reads.values().all(|&count| count == 1));
+
+        // A subsequent attempt performs a fresh enumeration and sees the new inode.
+        let fresh = discover_in(
+            &[TargetKind::Xb360],
+            &sysfs.root,
+            |path| fs::read_to_string(path),
+            |candidate| candidate.same_generation().then_some(candidate),
+        )
+        .expect("next attempt must enumerate freshly");
+        assert_eq!(fresh.class, xb_class);
+
+        // Symlink retargeting during enumeration must also be rejected when no fallback exists.
+        let retargeted = Cell::new(false);
+        let replacement_dir = sysfs.root.join("devices/virtual/input/input99/event0");
+        fs::create_dir_all(&replacement_dir).unwrap();
+        let res = discover_in(
+            &[TargetKind::Xb360],
+            &sysfs.root,
+            |path| fs::read_to_string(path),
+            |candidate| {
+                if !retargeted.replace(true) {
+                    fs::remove_file(&xb_class).unwrap();
+                    std::os::unix::fs::symlink(&replacement_dir, &xb_class).unwrap();
+                }
+                candidate.same_generation().then_some(candidate)
+            },
+        );
+        assert!(retargeted.get());
+        assert!(res.is_none());
+    }
+
+    #[test]
+    fn w53_enumeration_enforces_256_entry_boundary() {
+        let sysfs = SyntheticSysfs::new();
+        let valid_keys = bitmap_with_keys(&[BTN_X, BTN_SOUTH]);
+        let (xb_class, _, _) = sysfs.add_virtual_input(
+            0,
+            0,
+            [3, 0x045e, 0x028e, 1],
+            "Microsoft X-Box 360 pad",
+            "",
+            &valid_keys,
+            "13:64",
+        );
+        for i in 0..(MAX_SYSFS_INPUT_ENTRIES - 1) {
+            fs::write(sysfs.root.join("class/input").join(format!("dummy{i}")), "").unwrap();
+        }
+        let picked = discover_in(
+            &[TargetKind::Xb360],
+            &sysfs.root,
+            |path| fs::read_to_string(path),
+            |candidate| candidate.same_generation().then_some(candidate),
+        )
+        .expect("exactly 256 entries must succeed");
+        assert_eq!(picked.class, xb_class);
+
+        fs::write(sysfs.root.join("class/input/dummy_overflow"), "").unwrap();
+        assert!(
+            discover_in(
+                &[TargetKind::Xb360],
+                &sysfs.root,
+                |path| fs::read_to_string(path),
+                |candidate| candidate.same_generation().then_some(candidate),
+            )
+            .is_none(),
+            "more than 256 entries must refuse a partial scan"
+        );
     }
 }

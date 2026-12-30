@@ -216,7 +216,10 @@ fn host_level(
 ) -> Option<HostLevelIntent> {
     let steam = super::is_steam_skin(rows.ui.ctx());
     let s = rows.s;
-    let writable = writable && current.is_some();
+    // Drawer fade is paint only; never admit an absolute or controller
+    // backlight edit, or retain a previous touch, through a translucent pass.
+    let writable = writable && current.is_some() && (key != "brightness"
+        || (rows.ui.is_enabled() && rows.ui.is_visible() && rows.ui.opacity() >= 0.99));
     let rect = if steam { super::steam_qam_field_rect(rows, 64.0) } else { rows.next_rect(80.0) };
     let item = qa_id(key);
     let value = special.unwrap_or_else(|| super::level_readout(current));
