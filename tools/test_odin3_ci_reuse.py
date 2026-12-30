@@ -561,6 +561,7 @@ class Promotion(unittest.TestCase):
                 "CURRENT_RUNTIME": ci.compact(dict(proof.get("runtime", {}), **{ci.X64_ROLE: "f"*64})),
                 "CURRENT_X64_COMPONENTS": ci.compact(dict(proof.get("runtime_x64_components", {}), packages="e"*64)),
                 "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/" + ci.MAIN,
+                "GITHUB_RUN_ATTEMPT": "1", "CURRENT_X64_BYTE_RECEIPT": "",
                 "GITHUB_STEP_SUMMARY": "unused", "GITHUB_RUN_ID": "222"}
 
     def split_decision(self, proof, error=None, env=None, summary_error=False):
@@ -722,7 +723,8 @@ class Promotion(unittest.TestCase):
                 return src.now
         expected_env = {"SOURCE_PROOF": ci.compact(proof), "CURRENT_RUNTIME": ci.compact(proof["runtime"]),
                         "CURRENT_X64_COMPONENTS": ci.compact(proof["runtime_x64_components"]),
-                        "GITHUB_EVENT_NAME":"push", "GITHUB_REF":"refs/heads/"+ci.MAIN, "GITHUB_STEP_SUMMARY":"unused", "GITHUB_RUN_ID":"222"}
+                        "GITHUB_EVENT_NAME":"push", "GITHUB_REF":"refs/heads/"+ci.MAIN, "GITHUB_RUN_ATTEMPT":"1",
+                        "CURRENT_X64_BYTE_RECEIPT":"", "GITHUB_STEP_SUMMARY":"unused", "GITHUB_RUN_ID":"222"}
         writer = mock_open()
         with patch.dict(os.environ, expected_env), patch.object(ci,"local_context",return_value=src.c), \
              patch.object(ci,"GitHub",return_value=src), patch.object(ci,"datetime",Frozen), \
@@ -865,6 +867,12 @@ class FreshX64Bytes(unittest.TestCase):
         with patch.dict(os.environ,env), patch.object(src,"read",side_effect=read), \
              patch.object(ci,"local_context",return_value=src.c), patch.object(ci,"GitHub",return_value=src), \
              patch.object(ci,"datetime",Frozen), patch.object(ci,"output") as out, patch("builtins.open",writer):
+            if isinstance(expected, (type, tuple)):
+                with self.assertRaises(expected):
+                    ci.main(["decide"])
+                out.assert_not_called()
+                writer.assert_not_called()
+                return
             ci.main(["decide"])
             out.assert_called_once_with(expected,"true")
             return writer().write.call_args[0][0]
@@ -874,19 +882,137 @@ class FreshX64Bytes(unittest.TestCase):
         summary = self.decide(e,"reuse")
         self.assertIn("byte-identical",summary)
         self.assertIn("no rebuilt guest output",summary)
-        for changed in ({"source_id":121},{"attempt":2},{"sha256":"f"*64},{"size":1},{"current_id":223}):
+        for changed in ({"sha256":"f"*64},{"size":1}):
             with self.subTest(changed=changed):
                 self.decide(self.proof_env(changed),"reuse_arm_tests")
-        for env_change in ({"CURRENT_X64_BYTE_RECEIPT":""},{"GITHUB_RUN_ATTEMPT":"2"}):
-            self.decide(dict(e,**env_change),"reuse_arm_tests")
+        # Source/caller/attempt binding and malformed proofs are not a
+        # merely missing x64 byte-equality result.
+        for changed in ({"source_id":121},{"attempt":2},{"current_id":223}):
+            with self.subTest(changed=changed):
+                self.decide(self.proof_env(changed),ci.Ineligible)
+        self.decide(dict(e,CURRENT_X64_BYTE_RECEIPT=""),"reuse_arm_tests")
+        self.decide(dict(e,GITHUB_RUN_ATTEMPT="2"),ci.Ineligible)
+        self.decide(dict(e,CURRENT_X64_BYTE_RECEIPT="invalid"),json.JSONDecodeError)
         rows = copy.deepcopy(self.current_jobs)
         x64 = next(j for j in rows if j["name"]==ci.PROBE_PREFIX+ci.X64_ROLE)
         x64["steps"] = [s for s in x64["steps"] if s["name"] != ci.X64_VERIFY]
         self.decide(e,"reuse_arm_tests",rows)
-        self.decide(e,"reuse_arm_tests",self.current_jobs+[dict(name="steamclient-guest",status="in_progress")])
-        self.decide(e,"reuse_arm_tests",self.current_jobs+[self.current_jobs[0].copy()])
+        self.decide(e,ci.Ineligible,self.current_jobs+[dict(name="steamclient-guest",status="in_progress")])
+        self.decide(e,ci.Ineligible,self.current_jobs+[self.current_jobs[0].copy()])
         with patch.dict(self.source.perm,{"permission":"read"}):
-            self.decide(e,"reuse_arm_tests")
+            self.decide(e,ci.Ineligible)
+
+    def all_decisions(self):
+        e = self.proof_env()
+        p = json.loads(e["SOURCE_PROOF"])
+        return (
+            ("whole", dict(e, CURRENT_RUNTIME=ci.compact(p["runtime"]),
+                          CURRENT_X64_COMPONENTS=ci.compact(p["runtime_x64_components"]),
+                          CURRENT_X64_BYTE_RECEIPT=""), "reuse"),
+            ("arm-tests", dict(e, CURRENT_X64_BYTE_RECEIPT=""), "reuse_arm_tests"),
+            ("x64-byte", e, "reuse"),
+        )
+
+    def test_all_reuse_exits_require_original_source_and_authority_after_lookup(self):
+        src = self.source
+        for kind, env, expected in self.all_decisions():
+            with self.subTest(kind=kind, change="valid"):
+                self.decide(env, expected)
+            with self.subTest(kind=kind, change="revoked"), patch.dict(src.perm, permission="read"):
+                self.decide(env, ci.Ineligible)
+            # Even if a different actor is currently trusted and both
+            # actor/triggering IDs agree, it is not the original author.
+            swapped = dict(login="maintainer", id=88)
+            with self.subTest(kind=kind, change="actor"), patch.dict(src.r, actor=swapped, triggering_actor=swapped), \
+                 patch.dict(src.perm, user=swapped):
+                self.decide(env, ci.Ineligible)
+            with self.subTest(kind=kind, change="caller"), patch.dict(src.pushes[0], actor=swapped):
+                self.decide(env, ci.Ineligible)
+            with self.subTest(kind=kind, change="source"), patch.dict(src.r, updated_at=(src.now-timedelta(minutes=4)).isoformat()):
+                self.decide(env, ci.Ineligible)
+            with self.subTest(kind=kind, change="permission identity"), patch.dict(src.perm, user=swapped):
+                self.decide(env, ci.Ineligible)
+            normal_read = src.read
+            def api_error(path):
+                if path == "collaborators/maintainer/permission":
+                    raise OSError("synthetic permission query failure")
+                return normal_read(path)
+            with self.subTest(kind=kind, change="API unknown"), patch.object(src, "read", side_effect=api_error):
+                self.decide(env, OSError)
+            art = src.archives[0]
+            with self.subTest(kind=kind, change="artifact"), patch.dict(art, expired=True):
+                self.decide(env, ci.Ineligible)
+
+    def test_all_reuse_exits_recheck_late_revocation_and_manifest_integrity(self):
+        src = self.source
+        for kind, env, _ in self.all_decisions():
+            normal_read = src.read
+            checks = 0
+            def late_revoke(path):
+                nonlocal checks
+                value = normal_read(path)
+                if path == "collaborators/maintainer/permission":
+                    checks += 1
+                    if checks >= 2:
+                        return dict(value, permission="read")
+                return value
+            with self.subTest(kind=kind, change="late revoke"), patch.object(src, "read", side_effect=late_revoke):
+                self.decide(env, ci.Ineligible)
+            self.assertGreaterEqual(checks, 2)
+            normal_archive = src.archive
+            def missing_manifest(record, **kwargs):
+                if record["id"] == 999:
+                    raise OSError("synthetic provenance query failure")
+                return normal_archive(record, **kwargs)
+            with self.subTest(kind=kind, change="manifest API"), patch.object(src, "archive", side_effect=missing_manifest):
+                self.decide(env, OSError)
+            manifest = src.files[999]
+            with self.subTest(kind=kind, change="manifest digest"), \
+                 patch.dict(src.files, {999:manifest[:-1]+bytes([manifest[-1]^1])}):
+                self.decide(env, ci.Ineligible)
+
+    def test_x64_only_missing_proof_never_downgrades_non_x64_or_integrity_failure(self):
+        src = self.source
+        env = self.proof_env()
+        rows = copy.deepcopy(self.current_jobs)
+        x64 = next(j for j in rows if j["name"] == ci.PROBE_PREFIX+ci.X64_ROLE)
+        x64["steps"] = [s for s in x64["steps"] if s["name"] != ci.X64_VERIFY]
+        self.decide(env,"reuse_arm_tests",rows)  # narrow valid miss
+        other = next(j for j in rows if j["name"] == ci.PROBE_PREFIX+ci.ARM_TESTS_ROLE)
+        other["steps"] = other["steps"][1:]
+        self.decide(env,ci.Ineligible,rows)  # independent probe also missing
+        normal_archive = src.archive
+        def lost_source_archive(record, **kwargs):
+            if record["id"] == self.inventory()[ci.GUEST_ARTIFACT]["id"]:
+                raise OSError("synthetic original guest archive unavailable")
+            return normal_archive(record, **kwargs)
+        with patch.object(src, "archive", side_effect=lost_source_archive):
+            self.decide(env,OSError)
+        # A mismatched fresh x64 byte receipt cannot hide a later failure
+        # reading a different original, immutable archive.
+        mismatch = self.proof_env({"sha256":"f"*64})
+        other_id = self.inventory()["Odin3-Decky-Host-Check"]["id"]
+        def late_archive_error(record, **kwargs):
+            if record["id"] == other_id:
+                raise OSError("synthetic other source archive unavailable")
+            return normal_archive(record, **kwargs)
+        with patch.object(src, "archive", side_effect=late_archive_error):
+            self.decide(mismatch,OSError)
+        normal_read = src.read
+        # Authorization/API failure during the common gate on the ARM-only
+        # fallback must never be hidden by the optional x64 miss either.
+        count = 0
+        def late_api_error(path):
+            nonlocal count
+            value = normal_read(path)
+            if path == "collaborators/maintainer/permission":
+                count += 1
+                if count >= 3:
+                    raise OSError("synthetic final authorization unavailable")
+            return value
+        with patch.object(src, "read", side_effect=late_api_error):
+            self.decide(dict(env,CURRENT_X64_BYTE_RECEIPT=""),OSError)
+        self.assertGreaterEqual(count,3)
 
     def test_probe_receipt_only_after_actual_raw_byte_equality(self):
         src = self.source
