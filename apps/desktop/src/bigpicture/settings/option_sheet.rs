@@ -3,7 +3,8 @@
 use super::{ACCESSIBILITY, AUDIO, DISPLAY, DOWNLOADS, NOTIFICATIONS};
 #[cfg(target_os = "linux")]
 use super::COMPATIBILITY;
-use egui::{Id, Rect};
+use egui::{Color32, FontId, Galley, Id, Painter, Rect};
+use std::sync::Arc;
 
 // Compatibility is a real Linux-only page. On the other platforms the
 // same numeric rail position is SYSTEM, not a native compatibility source.
@@ -33,6 +34,27 @@ pub(super) fn applies(section: usize, row: Id) -> bool {
 
 pub(super) fn css_unit(view: Rect, scale: f32, pixels_per_point: f32) -> f32 {
     crate::bigpicture::steam_ui::chrome::steam_launcher_css_scale(view, scale, pixels_per_point)
+}
+
+/// Prefer full-size wrapping; compact only a label whose ink exceeds its
+/// dedicated band. Never borrow the neighboring control's paint or hit area.
+pub(super) fn fitted_label(
+    painter: &Painter, text: &str, mut font: FontId, color: Color32, width: f32, room: f32,
+) -> Arc<Galley> {
+    let width = width.max(1.0);
+    let room = room.max(1.0);
+    let min_size = font.size.min(4.0);
+    let mut galley = painter.layout(text.to_owned(), font.clone(), color, width);
+    for _ in 0..8 {
+        let size = galley.size();
+        if (size.y <= room + 0.25 && size.x <= width + 0.25) || font.size <= min_size {
+            break;
+        }
+        let factor = (room / size.y.max(1.0)).min(width / size.x.max(1.0));
+        font.size = (font.size * factor.clamp(0.5, 0.92)).max(min_size);
+        galley = painter.layout(text.to_owned(), font.clone(), color, width);
+    }
+    galley
 }
 
 /// Only the checklist needs a compact short-viewport presentation. Preserve

@@ -158,8 +158,9 @@ pub(super) struct LayoutDraft {
     offset: f32,
     root_scroll: (f32,f32),
     last_items: Vec<Item>,
+    presentation: Option<Id>,
     snapshot_frame: Option<u64>,
-    snapshot_contact: bool,
+    presentation_contact: bool,
     #[cfg(test)]
     visible_rows: Vec<(Item,Rect)>,
     drag: Option<(egui::Pos2, egui::Pos2, bool)>,
@@ -170,7 +171,7 @@ impl LayoutDraft {
         Self { scope, values: LayoutValues::new(before), opened, painted: None, back: None,
             focus: Focus::default(), geometry: SettingsPickerGeometry::default(), offset: 0.0,
             root_scroll:(0.0,0.0), last_items:Vec::new(), drag: None,
-            snapshot_frame:None, snapshot_contact:false,
+            presentation:None, snapshot_frame:None, presentation_contact:false,
             #[cfg(test)]
             visible_rows:Vec::new(),
         }
@@ -257,29 +258,13 @@ pub(super) fn capture(draft: &mut LayoutDraft, ctx: &egui::Context,
     result
 }
 
-fn fitted_label(p: &egui::Painter, text: String, mut font: FontId, color: Color32,
-    width: f32, room: f32) -> std::sync::Arc<egui::Galley> {
-    // Natural wrapping is the ordinary case. Fit only a genuinely oversized
-    // label in the short view, keeping the full accessible label on its row.
-    let mut g = p.layout(text.clone(), font.clone(), color, width);
-    for _ in 0..8 {
-        if (g.size().y <= room + 0.25 && g.size().x <= width + 0.25) || font.size <= 4.0 { break; }
-        let factor = (room / g.size().y.max(1.0)).min(width / g.size().x.max(1.0));
-        let smaller = (font.size * factor.clamp(0.5, 0.92)).max(4.0);
-        if smaller >= font.size { break; }
-        font.size = smaller;
-        g = p.layout(text.clone(), font.clone(), color, width);
-    }
-    g
-}
-
 fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     input: &SettingsDropdownFrame) -> bool {
     let ctx = ui.ctx();
     let frame = ctx.cumulative_frame_nr();
     let fresh = frame != draft.opened && draft.painted.is_some_and(|last|last.checked_add(1)==Some(frame))
         && !ctx.will_discard() && ctx.current_pass_index() == 0;
-    let screen = screen.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+    let screen = screen.intersect(ctx.content_rect()).intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
     if !screen.is_positive() || !screen.is_finite() || screen.width()<24.0 || screen.height()<24.0 {
         draft.back = None;
         return false;
@@ -293,7 +278,7 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     let card_max = screen.height() * 0.90;
     let title_room = (card_max * 0.4).min((card_max - 48.0*s).max(1.0)).max(1.0);
     let title = t!("Select Available Keyboards");
-    let title_g = fitted_label(p, title.into(), font.clone(), Color32::WHITE,
+    let title_g = option_sheet::fitted_label(p, title, font.clone(), Color32::WHITE,
         (width-2.0*pad).max(1.0), (title_room-2.0*pad).max(1.0));
     let title_h = (title_g.size().y+2.0*pad).max(48.0*s).min(title_room);
     let body_capacity = (card_max - title_h).max(1.0);
@@ -305,7 +290,7 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     let rows: Vec<_> = items.iter().map(|&item| {
         let label_room = if matches!(item,Item::Check(_)) { row_width-3.0*pad-check }
             else { row_width-2.0*pad };
-        let g = fitted_label(p, item.label(), font.clone(), Color32::PLACEHOLDER,
+        let g = option_sheet::fitted_label(p, &item.label(), font.clone(), Color32::PLACEHOLDER,
             label_room.max(1.0), (body_capacity-2.0*pad).max(1.0));
         let h = (g.size().y+2.0*pad).max(48.0*s).min(body_capacity);
         (item,g,h)
@@ -338,10 +323,15 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     // old input presentation.
     let (reflow, retired) = draft.geometry.observe_surface(ctx, screen,
         primitives::sanitize_scale(scale), Some(s), contact);
-    let snapshot_changed = draft.snapshot_frame == Some(frame);
-    if snapshot_changed && contact { draft.snapshot_contact = true; }
-    if !snapshot_changed && !contact { draft.snapshot_contact = false; }
-    let reflow=reflow || snapshot_changed || (!draft.last_items.is_empty()&&draft.last_items!=items);
+    // Same BCP47 row does not imply the same touch surface: localized
+    // wrapping can move its boundary without changing viewport or scale.
+    let presentation = rows.iter().fold(Id::new((title, title_h.to_bits())), |id, (item, g, h)|
+        id.with((*item, g.job.text.as_str(), h.to_bits())));
+    let changed = draft.presentation.replace(presentation).is_some_and(|old| old != presentation)
+        || draft.snapshot_frame == Some(frame);
+    if changed && contact { draft.presentation_contact = true; }
+    if !changed && !contact { draft.presentation_contact = false; }
+    let reflow = reflow || changed;
     let root=opener().with(("keyboard-checklist",draft.opened));
     // When an Earlier row no longer exists, retain the actual language, not
     // the next item occupying its old pixel rectangle.
@@ -353,7 +343,7 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     draft.last_items=items.clone();
     #[cfg(test)]
     draft.visible_rows.clear();
-    let allowed = fresh && !reflow && !retired && !draft.snapshot_contact;
+    let allowed = fresh && !reflow && !retired && !draft.presentation_contact;
     // Native B/Escape Done is explicit only on a fresh, neutral pass.
     // A simultaneous scroll/release is not a save or a second edge.
     if safe_back(draft, frame, allowed && !contact && !input.raw_move
@@ -799,7 +789,7 @@ mod tests {
         assert!(room>=96.0*s);
         let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui|{
             let text="Déplacer le clavier norvégien (QWERTY) plus tôt dans la liste".to_owned();
-            let g=fitted_label(ui.painter(),text.clone(),FontId::proportional(21.0*s),
+            let g=option_sheet::fitted_label(ui.painter(),&text,FontId::proportional(21.0*s),
                 Color32::WHITE,130.0,45.0);
             assert_eq!(g.job.text,text);
             assert!(g.size().y<=45.5);
