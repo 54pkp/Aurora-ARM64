@@ -505,6 +505,13 @@ pub(crate) enum SoundtrackCardIntent {
     Transport(SoundtrackAction),
 }
 
+/// One current AppID only; Library owns the existing managed album resolver.
+pub(crate) fn soundtrack_cover(
+    ui: &Ui, app: &crate::app::SteamApp, current: model::AppId, rect: Rect,
+) -> Option<egui::load::SizedTexture> {
+    super::super::library::qam_managed_album_cover_texture(ui, app, current, rect)
+}
+
 /// Register the card's real controls once. Clipped or unarmed items can be
 /// revealed using focus, but no pointer or confirm may dispatch from them.
 pub(crate) fn soundtrack_card(
@@ -513,6 +520,7 @@ pub(crate) fn soundtrack_card(
     layout: super::panel_paint::SoundtrackCardLayout,
     title: &str,
     album: Option<&str>,
+    cover: Option<egui::load::SizedTexture>,
     identity: Id,
     detail_id: Option<Id>,
     controls: [(SoundtrackAction, bool); 3],
@@ -585,7 +593,7 @@ pub(crate) fn soundtrack_card(
     });
     let painter = rows.ui.painter().with_clip_rect(viewport);
     super::panel_paint::paint_soundtrack_card(
-        &painter, card, layout, title, album, summary_focused, visual, rows.s,
+        &painter, card, layout, title, album, cover, summary_focused, visual, rows.s,
     );
     (intent, pressed)
 }
@@ -595,9 +603,16 @@ fn w52_soundtrack_summary_registers_exact_a_and_touch_at_narrow_150_percent() {
     use egui::{Event, Modifiers, PointerButton, Pos2};
     use super::super::super::menu::DrawerRows;
 
-    for (scale, width) in [(1.0, 268.0), (1.5, 157.0), (1.5, 268.0)] {
+    for (scale, width, with_cover) in [
+        (1.0, 268.0, false), (1.0, 268.0, true),
+        (1.5, 157.0, false), (1.5, 157.0, true),
+        (1.5, 268.0, false), (1.5, 268.0, true),
+    ] {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
+        let art = ctx.load_texture("synthetic album block",
+            egui::ColorImage::filled([8, 8], Color32::RED), egui::TextureOptions::NEAREST);
+        let cover = with_cover.then(|| egui::load::SizedTexture::from_handle(&art));
         let theme = ui::Theme::daylight();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(550.0, 500.0));
         let card = Rect::from_min_size(pos2(40.0, 50.0), vec2(width, 138.0 * scale));
@@ -610,7 +625,9 @@ fn w52_soundtrack_summary_registers_exact_a_and_touch_at_narrow_150_percent() {
         let old = Id::new("fake-detail/9");
         let replacement = Id::new("fake-detail/10");
         let transport = Id::new("fake-controls");
-        let pos = layout.title.center();
+        // Both the cover art and the original text-only row must retain
+        // exactly the same detail intent/press fencing and transport priority.
+        let pos = if with_cover { layout.cover_rect(scale).unwrap().center() } else { layout.title.center() };
         let button = |pressed| Event::PointerButton {
             pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
         };
@@ -631,7 +648,7 @@ fn w52_soundtrack_summary_registers_exact_a_and_touch_at_narrow_150_percent() {
                 };
                 (intent, _) = soundtrack_card(
                     &mut rows, card, layout, "曲目 длинное название για δοκιμή", Some("Álbum de prueba очень длинное"),
-                    transport, Some(id), soundtrack_controls(false, true, true), armed, true,
+                    cover, transport, Some(id), soundtrack_controls(false, true, true), armed, true,
                 );
                 assert!(rows.focus.exists(id)); // even clipped: retained for focus reveal
             });

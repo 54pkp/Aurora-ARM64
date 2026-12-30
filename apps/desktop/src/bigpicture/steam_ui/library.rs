@@ -5537,6 +5537,38 @@ struct LibraryPosterPaint {
     quiet_portrait_edge: bool,
 }
 
+/// QAM's one current album uses the same managed AppID image worker and
+/// texture loader as the Soundtracks shelf. Neither a new cache nor a URL
+/// fallback: if this source is pending/missing, QAM keeps its text card.
+pub(super) fn qam_managed_album_cover_texture(
+    ui: &Ui, app: &crate::app::SteamApp, current: AppId, rect: Rect,
+) -> Option<egui::load::SizedTexture> {
+    if current == 0 || app.demo || app.exiting || !rect.intersect(ui.clip_rect()).is_positive()
+        || !app.state.has_current_catalog_license(current)
+        || !app.state.apps.as_ref()?.get(&current).is_some_and(|row|
+            row.app_id == current && local::is_music_kind(&row.kind))
+    { return None; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let installed = if !app.local.installations.is_empty() {
+        &app.local.installations
+    } else { &app.local.games };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let installed = &app.local.games;
+    // A single album tile: the shared source lookup uses the album flag.
+    let grid = gap15::Gallery {
+        u: 1.0, album: true, edge: 0.0, gap: 0.0, width: rect.width(),
+        height: rect.height(), row_gap: 0.0, installed_recent_css: None,
+    };
+    let scene = gap15::Reference {
+        grid, steam_root: &app.local.steam_root, installed: installed.as_slice(), runtime: app._rt.handle(),
+    };
+    let index = gap15::AlbumInstallIndex::for_grid(scene, [current]);
+    let lookup = gap15::album_cover_lookup(ui, scene, Some(&index), current, rect);
+    let urls: Vec<_> = lookup.urls.iter().map(String::as_str).collect();
+    let (_, texture) = w::cover_texture_first_for_size(ui, rect.size(), &urls);
+    texture
+}
+
 fn album_index_for_visible<'a>(scene:Option<gap15::Reference<'a>>,games:&[LibraryCapsuleItem],
     visible:impl IntoIterator<Item=usize>)->Option<gap15::AlbumInstallIndex<'a>>{
     let scene=scene.filter(|r|r.grid.album)?;
