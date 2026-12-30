@@ -555,15 +555,29 @@ impl StorageRootFocusRows {
     // This only chooses focus from the new projection. In particular, a
     // match by game after a move/remount is not a match for the old copy.
     pub(super) fn copy_return_focus(&self, old: &StorageCopyRow, rank: Option<usize>) -> Option<Id> {
-        let valid = |copy: &&StorageFocusCopy| self.contains(copy.row);
-        let mut exact = self.copies.iter().filter(valid).filter(|copy|
+        // Uniqueness is about the *whole* projection (including non-copy
+        // controls), not just the candidates in one of the three scans.
+        let mut counts = std::collections::HashMap::with_capacity(self.ids.len());
+        for &id in &self.ids {
+            #[cfg(test)]
+            copy_return_work(true);
+            let count = counts.entry(id).or_insert(0u8);
+            *count = (*count + 1).min(2);
+        }
+        let unique = |id| {
+            #[cfg(test)]
+            copy_return_work(false);
+            counts.get(&id) == Some(&1)
+        };
+        let mut exact = self.copies.iter().filter(|copy|
             copy.app_id == old.app_id && copy.install_dir == old.install_dir
-                && old.volume.volume().is_some_and(|volume| volume.same_instance(&copy.volume)));
+                && old.volume.volume().is_some_and(|volume| volume.same_instance(&copy.volume))
+                && unique(copy.row));
         if let Some(copy) = exact.next().filter(|_| exact.next().is_none()) {
             return Some(copy.row);
         }
 
-        let mut game = self.copies.iter().filter(valid).filter(|copy| copy.app_id == old.app_id);
+        let mut game = self.copies.iter().filter(|copy| copy.app_id == old.app_id && unique(copy.row));
         if let Some(copy) = game.next().filter(|_| game.next().is_none()) {
             // Only another library root can be the navigation hint for a
             // moved game. At the old root, a different mount or install
@@ -576,16 +590,32 @@ impl StorageRootFocusRows {
         rank.and_then(|rank| self.copies.iter().enumerate()
             // If the same AppID is ambiguous, do not pick whichever copy
             // happens to sort first. Choose a different visible neighbor.
-            .filter(|(_, copy)| copy.app_id != old.app_id && self.contains(copy.row))
+            .filter(|(_, copy)| copy.app_id != old.app_id && unique(copy.row))
             .min_by_key(|(index, _)| (index.abs_diff(rank), *index < rank))
             .map(|(_, copy)| copy.row))
-            .or_else(|| self.selected_tab())
+            .or_else(|| self.selected.as_ref().map(VolumeKey::tab_id).filter(|&id| unique(id)))
     }
 
     pub(super) fn rendered_focus(&self,current:Option<Id>,rendered:&[Id])->Option<Id> {
         current.filter(|id| (self.contains(*id) || self.other_info() == Some(*id)) && rendered.contains(id))
             .or_else(||self.selected_tab().filter(|id|rendered.contains(id)))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static COPY_RETURN_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+#[cfg(test)]
+fn copy_return_work(read: bool) {
+    COPY_RETURN_WORK.with(|work| {
+        let (reads, lookups) = work.get();
+        work.set(if read { (reads + 1, lookups) } else { (reads, lookups + 1) });
+    });
+}
+#[cfg(test)]
+pub(super) fn take_copy_return_work() -> (usize, usize) {
+    COPY_RETURN_WORK.with(|work| work.replace((0, 0)))
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -2381,19 +2411,113 @@ fn admitted_detail_copy(
         && observed_detail_copy(selected, entry, copy)
 }
 
+#[derive(Clone)]
+struct DetailVisitProjection {
+    selected: ReadOnlyLibrarySelection,
+    visit: Id,
+    frame: u64,
+    entry: usize,
+    accounting: VolumeStorageUsage,
+    complete: bool,
+    language: &'static str,
+    content: Arc<(DetailView, VolumeUsage, Id)>,
+}
+
+fn detail_projection_key(ctx: &egui::Context) -> Id {
+    Id::unique(("storage-detail-observed-projection", ctx.viewport_id()))
+}
+
+fn retire_detail_projection(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        let key = detail_projection_key(ctx);
+        if let Some(last) = data.get_temp::<DetailVisitProjection>(key) {
+            let sort = sort_id(last.selected.root()).with(last.selected.row_id());
+            data.remove::<(u64, DetailOrder)>(sort.with(last.visit).with("order"));
+        }
+        data.remove::<DetailVisitProjection>(key);
+        data.remove::<(Id, Arc<MeasuredStorageGames>)>(detail_geometry_key(ctx));
+    });
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn draw_observed_fixture(
+    ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, text: f32, active: bool,
+    selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>,
+    copy: Option<&StorageCopyRow>, can_manage: bool, media: &[StorageMediaRow],
+    summarize: impl FnOnce(&StorageEntry) -> String,
+) -> BodyResult {
+    draw_observed(ui, focus, clip, origin, s, text, active, selected, snapshot, copy,
+        can_manage, media, summarize, None)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_observed(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, text: f32, active: bool,
     selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>,
-    copy: Option<&StorageCopyRow>, can_manage: bool, media: &[StorageMediaRow], summarize: impl FnOnce(&StorageEntry) -> String,
+    copy: Option<&StorageCopyRow>, can_manage: bool, media: &[StorageMediaRow],
+    summarize: impl FnOnce(&StorageEntry) -> String, visit: Option<Id>,
 ) -> BodyResult {
-    match observed_volume(selected, snapshot).and_then(|entry| {
+    let observed = observed_volume(selected, snapshot).and_then(|entry| {
         if copy.is_none_or(|copy| admitted_detail_copy(selected, entry, snapshot, copy)) {
             Ok(entry)
         } else {
             Err(VolumeIssue::Unavailable)
         }
-    }) {
+    });
+    if let (Ok(entry), Some(visit), None, VolumeSnapshot::Accounted { usage: accounting, app_usage_complete, .. })
+        = (observed, visit, copy, snapshot)
+        && selected.volume().is_some() && active && ui.is_enabled()
+    {
+        // The host only issues Accounted after validating the live probe and
+        // exact mount. Its receipt changes on every immutable cache publication.
+        // Recheck authorization above even on a hit; this is only paint data.
+        let ctx = ui.ctx();
+        let key = detail_projection_key(ctx);
+        let frame = ctx.cumulative_frame_nr();
+        let entry_address = std::ptr::from_ref(entry) as usize;
+        let language = i18n::language().code();
+        let current = ctx.data(|data| data.get_temp::<DetailVisitProjection>(key));
+        if let Some(cache) = current.as_ref().filter(|cache| cache.visit != visit) {
+            let sort = sort_id(cache.selected.root()).with(cache.selected.row_id());
+            ctx.data_mut(|data| {
+                data.remove::<(u64, DetailOrder)>(sort.with(cache.visit).with("order"));
+            });
+        }
+        let stored = current.filter(|cache| frame >= cache.frame && frame - cache.frame <= 1
+            && cache.visit == visit && cache.selected == *selected && cache.entry == entry_address
+            && cache.accounting == accounting && cache.complete == app_usage_complete
+            && cache.language == language);
+        let stored = if let Some(mut cache) = stored {
+            cache.frame = frame;
+            cache
+        } else {
+            // A same-visit accounting/locale change rebuilds geometry but
+            // does not reset the user's order. Recovery or Back retires it.
+            ctx.data_mut(|data| {
+                data.remove::<(Id, Arc<MeasuredStorageGames>)>(detail_geometry_key(ctx));
+            });
+            #[cfg(test)]
+            record_detail_work(0);
+            let (view, mut usage) = volume_detail(entry, snapshot, summarize);
+            usage.read_only = selected.volume().is_some_and(|key|
+                super::downloads::mountinfo_line_is_read_only(&key.mount.mount));
+            let contents = Id::unique((&view.library, &view.summary, &view.games));
+            DetailVisitProjection {
+                selected: selected.clone(), visit, frame, entry: entry_address, accounting,
+                complete: app_usage_complete, language, content: Arc::new((view, usage, contents)),
+            }
+        };
+        let content = Arc::clone(&stored.content);
+        ctx.data_mut(|data| data.insert_temp(key, stored));
+        let result = draw_detail(ui, focus, clip, origin, s, text, active, selected.root(),
+            Some(&content.0), Some(content.1), None, None, Some((selected, media)),
+            Some(selected.row_id()), Some((visit, content.2)));
+        if result.back { retire_detail_projection(ctx); }
+        return result;
+    }
+    retire_detail_projection(ui.ctx());
+    match observed {
         Ok(entry) => {
             let (mut view, mut usage) = volume_detail(entry, snapshot, summarize);
             usage.read_only = selected.volume()
@@ -2404,10 +2528,10 @@ pub(super) fn draw_observed(
             }
             draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), Some(&view),
                 Some(usage), None, copy.filter(|_| can_manage && selected.volume().is_some()),
-                if copy.is_none() { Some((selected, media)) } else { None }, Some(selected.row_id()))
+                if copy.is_none() { Some((selected, media)) } else { None }, Some(selected.row_id()), None)
         }
         Err(issue) => draw_detail(ui, focus, clip, origin, s, text, active, selected.root(),
-            None, None, Some(issue), None, None, Some(selected.row_id())),
+            None, None, Some(issue), None, None, Some(selected.row_id()), None),
     }
 }
 
@@ -2641,7 +2765,7 @@ fn draw(
     active: bool, requested_root: &Path, view: Option<&DetailView>,
 ) -> BodyResult {
     let text = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(ui.ctx()));
-    draw_detail(ui, focus, clip, origin, s, text, active, requested_root, view, None, None, None, None, None)
+    draw_detail(ui, focus, clip, origin, s, text, active, requested_root, view, None, None, None, None, None, None)
 }
 
 // One viewer-local paint stamp: only layout continuity, never ownership or
@@ -2693,6 +2817,120 @@ fn storage_detail_paint(
     })
 }
 
+struct MeasuredStorageGame {
+    before: f32,
+    after: f32,
+    source: usize,
+    focus: Option<Id>,
+}
+
+struct MeasuredStorageGames {
+    rows: Vec<MeasuredStorageGame>,
+    // Only unambiguous IDs get stops. Adjacent focusable rows need not be
+    // adjacent array entries when several duplicate IDs are in the view.
+    stops: Vec<usize>,
+    by_id: std::collections::HashMap<Id, usize>,
+    end: f32,
+}
+
+fn detail_geometry_key(ctx: &egui::Context) -> Id {
+    Id::unique(("storage-detail-measured-games", ctx.viewport_id()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static DETAIL_WORK: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+#[cfg(test)]
+fn record_detail_work(kind: usize) {
+    DETAIL_WORK.with(|work| {
+        let mut counts = work.get();
+        counts[kind] += 1;
+        work.set(counts);
+    });
+}
+/// Content builds, game-row measurements/layouts, focus registrations, painted rows.
+#[cfg(test)]
+pub(super) fn take_detail_work() -> [usize; 4] {
+    DETAIL_WORK.with(|work| work.replace([0; 4]))
+}
+
+#[cfg(test)]
+pub(super) fn test_detail_geometry(ctx: &egui::Context) -> Option<(usize, f32, Option<Id>)> {
+    ctx.data(|data| data.get_temp::<(Id, Arc<MeasuredStorageGames>)>(detail_geometry_key(ctx)))
+        .map(|(_, measured)| (measured.rows.len(), measured.end,
+            measured.stops.last().and_then(|&last| measured.rows[last].focus)))
+}
+
+#[cfg(test)]
+pub(super) fn test_detail_full_extent(ui: &Ui) -> Option<bool> {
+    let ctx = ui.ctx();
+    let (projection, paint) = ctx.data(|data| Some((
+        data.get_temp::<DetailVisitProjection>(detail_projection_key(ctx))?,
+        data.get_temp::<StorageDetailPaint>(Id::unique(("storage-details-paint", ctx.viewport_id())))?,
+    )))?;
+    let mut focus = Focus::default();
+    // Run the previous full-list draw with the very same pane and measured
+    // text settings; do not use the new prefix to derive the expected extent.
+    let baseline = draw_detail(ui, &mut focus, paint.clip, paint.origin, paint.scale, paint.text,
+        false, projection.selected.root(), Some(&projection.content.0), Some(projection.content.1),
+        None, None, Some((&projection.selected, &[])), None, None);
+    let (_, end, _) = test_detail_geometry(ctx)?;
+    Some(baseline.next_y == paint.origin + end)
+}
+
+impl MeasuredStorageGames {
+    #[allow(clippy::too_many_arguments)]
+    fn measure(games: &[GameLine], order: DetailOrder, root: &Path, scope: impl Fn(Id) -> Id,
+        layout: impl Fn(&str, &str, Option<&str>) -> StorageRowLayout, span: Rangef,
+        mut y: f32, s: f32) -> Self
+    {
+        let mut counts = std::collections::HashMap::new();
+        for game in games { *counts.entry(game.app_id).or_insert(0usize) += 1; }
+        let mut rows = Vec::with_capacity(games.len());
+        let mut stops = Vec::with_capacity(games.len());
+        let mut by_id = std::collections::HashMap::with_capacity(games.len());
+        for source in ordered_games(games, order) {
+            let game = &games[source];
+            #[cfg(test)]
+            record_detail_work(1);
+            let field = layout(&game.name, &storage_top_apps::recorded_bytes_label(game.bytes), None);
+            let after = super::settings_detail_row(span, y, field.height(58.0, s), s).bottom();
+            let focus = (game.app_id != 0 && counts.get(&game.app_id) == Some(&1))
+                .then(|| scope(game_focus_id(root, game, source)));
+            if let Some(id) = focus {
+                by_id.insert(id, stops.len());
+                stops.push(rows.len());
+            }
+            rows.push(MeasuredStorageGame { before: y, after, source, focus });
+            y = after;
+        }
+        Self { rows, stops, by_id, end: y }
+    }
+
+    fn visible_and_neighbors(&self, clip: Rect, origin: f32, current: Option<Id>) -> Vec<usize> {
+        // Test the translated bounds directly to use the same rounding as paint.
+        let first = self.rows.partition_point(|row| row.after + origin <= clip.top());
+        let last = self.rows.partition_point(|row| row.before + origin < clip.bottom());
+        let mut indices: Vec<_> = (first..last).collect();
+        let before = self.stops.partition_point(|&i| i < first);
+        let after = self.stops.partition_point(|&i| i < last);
+        indices.extend_from_slice(&self.stops[before.saturating_sub(1)..before]);
+        indices.extend_from_slice(&self.stops[after..(after + 1).min(self.stops.len())]);
+        if let Some(&at) = current.as_ref().and_then(|id| self.by_id.get(id)) {
+            // A wheel scroll can leave logical controller focus far away.
+            // Preserve its exact geometry and each actual directional neighbor.
+            indices.extend_from_slice(&self.stops[at.saturating_sub(1)..(at + 2).min(self.stops.len())]);
+        } else {
+            // The header/sort's next list target is always the first stop.
+            indices.extend(self.stops.first().copied());
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_detail(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, text: f32,
@@ -2700,6 +2938,7 @@ fn draw_detail(
     usage: Option<VolumeUsage>, issue: Option<VolumeIssue>, management: Option<&StorageCopyRow>,
     media: Option<(&ReadOnlyLibrarySelection, &[StorageMediaRow])>,
     receipt_scope: Option<Id>,
+    projected_visit: Option<(Id, Id)>,
 ) -> BodyResult {
     let clip = clip.intersect(ui.clip_rect());
     if !clip.is_positive() {
@@ -2710,12 +2949,15 @@ fn draw_detail(
     let active = active && ui.is_enabled();
     let (resumed, reflowed, blocked) = if active {
         receipt_scope.map_or((false, false, false), |scope| {
-            let contents = Id::unique((view.map(|v| (&v.library, &v.summary, &v.games)),
+            let projection = projected_visit.map(|(_, contents)| contents).or_else(||
+                view.map(|v| Id::unique((&v.library, &v.summary, &v.games))));
+            let contents = Id::unique((projection,
                 usage, issue, management.map(StorageCopyRow::row_id),
                 media.map(|(selected, rows)| (selected.row_id(), rows.iter().map(|r|
                     (r.action, r.measured, r.reason, r.enabled)).collect::<Vec<_>>()))));
             let (down, edge) = ui.input(|i| (i.pointer.primary_down(),
                 i.pointer.primary_pressed() || i.pointer.primary_released()));
+            let scope = projected_visit.map_or(scope, |(visit, _)| scope.with(visit));
             storage_detail_paint(ui.ctx(), scope, view.is_none(), clip, s, text,
                 contents, origin, down, edge)
         })
@@ -2929,7 +3171,7 @@ fn draw_detail(
             manage = complete && activated && !back;
         }
         let sort = scope(sort_id(requested_root));
-        let state = sort.with("order");
+        let state = projected_visit.map_or(sort, |(visit, _)| sort.with(visit)).with("order");
         let frame = ui.ctx().cumulative_frame_nr();
         let mut order = remembered_order(ui, state, frame);
         let count = format!("{} {} · {}", t!("Items"), view.games.len(), t!("Read-only"));
@@ -2987,27 +3229,72 @@ fn draw_detail(
             info(&field, project(rect));
             y = rect.bottom();
         }
-        let mut game_counts = std::collections::BTreeMap::new();
-        for game in &view.games { *game_counts.entry(game.app_id).or_insert(0usize) += 1; }
-        for source_index in ordered_games(&view.games, order) {
-            let game = &view.games[source_index];
-            let field = layout(&game.name, &storage_top_apps::recorded_bytes_label(game.bytes), None);
-            let rect = row(y, field.height(58.0, s));
-            y = rect.bottom();
-            let rect = project(rect);
-            // Read-only keyboard/DPAD inspection stops for scrolling, not
-            // clickable pseudo-buttons; the parent retains Manage actions.
-            if game.app_id != 0 && game_counts.get(&game.app_id) == Some(&1) {
-                let id = scope(game_focus_id(requested_root, game, source_index));
-                let item = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
-                if item.focused {
-                    focus.hide_ring();
-                    painter.rect_filled(rect, primitives::corner_radius(4.0 * s), SpPalette::GREYNEUTRAL_8);
+        if let Some((visit, contents)) = projected_visit {
+            let key = Id::unique((visit, contents, order as u8, y.to_bits(),
+                (span.max - span.min).to_bits(), s.to_bits(), text.to_bits(),
+                ui.ctx().pixels_per_point().to_bits(), i18n::language().code()));
+            let slot = detail_geometry_key(ui.ctx());
+            let cached = ui.ctx().data(|data| data.get_temp::<(Id, Arc<MeasuredStorageGames>)>(slot));
+            let measured = if let Some((_, rows)) = cached.filter(|(known, _)| *known == key) {
+                rows
+            } else {
+                let rows = Arc::new(MeasuredStorageGames::measure(&view.games, order,
+                    requested_root, scope, |label, value, icon|
+                        StorageRowLayout::new(&painter, span, s, text, label, value, icon),
+                    span, y, s));
+                ui.ctx().data_mut(|data| data.insert_temp(slot, (key, Arc::clone(&rows))));
+                rows
+            };
+            for index in measured.visible_and_neighbors(clip, origin, focus.current) {
+                let game_row = &measured.rows[index];
+                let rect = project(Rect::from_min_max(pos2(span.min, game_row.before),
+                    pos2(span.max, game_row.after)));
+                let visible = rect.intersect(clip).is_positive();
+                if let Some(id) = game_row.focus {
+                    #[cfg(test)]
+                    record_detail_work(2);
+                    let item = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+                    if item.focused {
+                        focus.hide_ring();
+                        if visible {
+                            painter.rect_filled(rect, primitives::corner_radius(4.0 * s), SpPalette::GREYNEUTRAL_8);
+                        }
+                    }
+                }
+                if visible {
+                    let game = &view.games[game_row.source];
+                    #[cfg(test)]
+                    {
+                        record_detail_work(1);
+                        record_detail_work(3);
+                    }
+                    let field = layout(&game.name, &storage_top_apps::recorded_bytes_label(game.bytes), None);
+                    info(&field, rect);
                 }
             }
-            info(&field, rect);
+            y = measured.end;
+        } else {
+            let mut game_counts = std::collections::BTreeMap::new();
+            for game in &view.games { *game_counts.entry(game.app_id).or_insert(0usize) += 1; }
+            for source_index in ordered_games(&view.games, order) {
+                let game = &view.games[source_index];
+                let field = layout(&game.name, &storage_top_apps::recorded_bytes_label(game.bytes), None);
+                let rect = row(y, field.height(58.0, s));
+                y = rect.bottom();
+                let rect = project(rect);
+                // Read-only keyboard/DPAD inspection stops for scrolling, not
+                // clickable pseudo-buttons; the parent retains Manage actions.
+                if game.app_id != 0 && game_counts.get(&game.app_id) == Some(&1) {
+                    let id = scope(game_focus_id(requested_root, game, source_index));
+                    let item = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+                    if item.focused {
+                        focus.hide_ring();
+                        painter.rect_filled(rect, primitives::corner_radius(4.0 * s), SpPalette::GREYNEUTRAL_8);
+                    }
+                }
+                info(&field, rect);
+            }
         }
-
     }
     // Resize or text scale can move the same controller focus out of view
     // without generating a direction edge. Reuse the host's truthful extent
@@ -3700,7 +3987,7 @@ mod tests {
                         focus.begin(ui, None, press);
                         let text = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(ui.ctx()));
                         let result = draw_detail(ui, &mut focus, pane, origin, s, text, true, root,
-                            Some(&view), Some(usage), None, None, Some((&selected, &media)), None);
+                            Some(&view), Some(usage), None, None, Some((&selected, &media)), None, None);
                         extent = result.next_y - origin;
                         accepted = result.media;
                         assert_eq!(focus.current, Some(media_id));
@@ -5188,7 +5475,7 @@ mod tests {
                     screen_rect: Some(screen), focused: true, ..Default::default()
                 }, |ui| {
                     focus.begin(ui, None, true);
-                    let result = draw_observed(ui, &mut focus, pane, scrolled, factor, factor, true,
+                    let result = draw_observed_fixture(ui, &mut focus, pane, scrolled, factor, factor, true,
                         &selected, VolumeSnapshot::Expired, None, false, &[],
                         |_| panic!("no stale title/capacity on recovery"));
                     assert_eq!(result.back, already_on_back);
@@ -5241,7 +5528,7 @@ mod tests {
                     focus.begin(ui, None, press);
                     let snapshot = if scanning { VolumeSnapshot::Scanning }
                         else { VolumeSnapshot::Ready { receipt, entries: &failed } };
-                    let result = draw_observed(ui, &mut focus, pane, origin, s, text, true,
+                    let result = draw_observed_fixture(ui, &mut focus, pane, origin, s, text, true,
                         &selected, snapshot, None, false, &[],
                         |_| panic!("failed or in-flight readout must withhold cached data"));
                     assert!(!result.back && !result.manage && result.media.is_none());
@@ -5294,7 +5581,7 @@ mod tests {
                     focus.begin(ui, None, press);
                     let snapshot = if ready { VolumeSnapshot::Ready { receipt, entries: &entries } }
                         else { VolumeSnapshot::Unavailable };
-                    let body = draw_observed(ui, &mut focus, pane, origin, s, text, true,
+                    let body = draw_observed_fixture(ui, &mut focus, pane, origin, s, text, true,
                         &selected, snapshot, None, false, &[], |_| "0 B".into());
                     assert_eq!(focus.current, Some(back_id()));
                     assert!(!body.manage && body.media.is_none());
@@ -5355,7 +5642,7 @@ mod tests {
             }, |ui| {
                 focus.begin(ui, None, press);
                 let body = draw_detail(ui, &mut focus, pane, origin, 1.0, text, true, root,
-                    Some(&view), None, None, None, Some((&selected, &media)), scope);
+                    Some(&view), None, None, None, Some((&selected, &media)), scope, None);
                 assert_eq!(focus.current, Some(media_id));
                 assert!(!body.back && !body.manage);
                 result = Some((focus.focused().expect("same media action").0,
@@ -5565,7 +5852,7 @@ mod tests {
                     screen_rect: Some(screen), focused: true, ..Default::default()
                 }, |ui| {
                     focus.begin(ui, None, false);
-                    let res = draw_observed(ui, &mut focus, pane, pane.top(), s, text, true,
+                    let res = draw_observed_fixture(ui, &mut focus, pane, pane.top(), s, text, true,
                         &selected, snapshot, None, false, &[], |_| "0 B free / 16777216.0 TB".into());
                     assert!(!res.back);
                     extent = res.next_y - pane.top();
@@ -5580,7 +5867,7 @@ mod tests {
                     screen_rect: Some(screen), focused: true, ..Default::default()
                 }, |ui| {
                     focus.begin(ui, None, false);
-                    let res = draw_observed(ui, &mut focus, pane, pane.top() - scroll.target, s, text, true,
+                    let res = draw_observed_fixture(ui, &mut focus, pane, pane.top() - scroll.target, s, text, true,
                         &selected, snapshot, None, false, &[], |_| "0 B free / 16777216.0 TB".into());
                     assert!(!res.back);
                     let visible = focus.focused().expect("revealed last item").0;
@@ -5595,7 +5882,7 @@ mod tests {
                     screen_rect: Some(screen), focused: true, ..Default::default()
                 }, |ui| {
                     focus.begin(ui, None, true);
-                    let res = draw_observed(ui, &mut focus, pane, pane.top(), s, text, true,
+                    let res = draw_observed_fixture(ui, &mut focus, pane, pane.top(), s, text, true,
                         &selected, snapshot, None, false, &[], |_| "0 B free / 16777216.0 TB".into());
                     back_triggered = res.back && !res.manage && res.media.is_none();
                 });
@@ -5655,7 +5942,7 @@ mod tests {
                 egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
                 |ui| {
                     focus.begin(ui, None, false);
-                    let res = draw_observed(
+                    let res = draw_observed_fixture(
                         ui, &mut focus, pane, pane.top(), 1.0, 1.0, true, selected,
                         VolumeSnapshot::Accounted {
                             receipt, entries, usage, app_usage_complete: complete,
