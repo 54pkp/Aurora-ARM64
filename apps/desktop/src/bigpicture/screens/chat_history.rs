@@ -585,7 +585,7 @@ pub(super) fn follow_after_scroll(follow: bool, toward_tail: bool, target: f32, 
 #[derive(Clone, Copy)]
 enum PrependPosition {
     Waiting(VisibleAnchors),
-    Ready { frame: u64, anchors: VisibleAnchors },
+    Ready { frame: u64, anchors: VisibleAnchors, held_by_overlay: bool },
 }
 
 fn unique_anchor_row(
@@ -725,7 +725,7 @@ impl History {
 
     fn reconcile_prepend(
         &mut self, current: bool, pending: Option<(Cursor, Instant)>,
-        cursor: Option<Cursor>, now: Instant, frame: u64,
+        cursor: Option<Cursor>, now: Instant, frame: u64, overlay_open: bool,
     ) {
         if !current {
             self.prepend = None;
@@ -737,12 +737,21 @@ impl History {
                     now.saturating_duration_since(at) <= RETRY_AFTER && older_cursor_advanced(before, cursor));
                 if advanced {
                     self.prepend = anchors.iter().any(Option::is_some)
-                        .then_some(PrependPosition::Ready { frame, anchors });
+                        .then_some(PrependPosition::Ready { frame, anchors, held_by_overlay: overlay_open });
                 } else if self.older.is_none() {
                     self.prepend = None;
                 }
             }
-            Some(PrependPosition::Ready { frame: old, .. }) if old != frame => self.prepend = None,
+            Some(PrependPosition::Ready { frame: old, anchors, held_by_overlay }) if old != frame => {
+                // If an in-page composer overlay (OSK or emoticon picker) hid
+                // the transcript when the older page arrived, carry the ready
+                // anchor until the first uncovered frame can apply it once.
+                self.prepend = held_by_overlay.then_some(PrependPosition::Ready {
+                    frame,
+                    anchors,
+                    held_by_overlay: overlay_open,
+                });
+            }
             _ => {}
         }
     }
@@ -764,7 +773,7 @@ impl History {
     }
 
     fn take_prepend(&mut self, frame: u64, keep_input: bool) -> Option<VisibleAnchors> {
-        let Some(PrependPosition::Ready { frame: ready, anchors }) = self.prepend else { return None; };
+        let Some(PrependPosition::Ready { frame: ready, anchors, .. }) = self.prepend else { return None; };
         self.prepend = None;
         (frame == ready && !keep_input).then_some(anchors)
     }
@@ -1483,10 +1492,11 @@ pub(super) fn header(
     let rejected = bp.drafts.not_sent(target);
     let pending = history.older;
     let earlier = history.earlier(now, &step, cursor, more);
+    let overlay_open = bp.chat_keys || bp.chat_emoticon_picker;
     history.reconcile_prepend(
         !fresh_view && online && !matches!(step, Step::Load | Step::Offline)
             && bp.chat_visible(target, ui.ctx()) && super::super::handoff::focused(ui.ctx()),
-        pending, cursor, now, ui.ctx().cumulative_frame_nr(),
+        pending, cursor, now, ui.ctx().cumulative_frame_nr(), overlay_open,
     );
     let mut right = f.view.right() - f.pad;
     let s = f.s;
@@ -1542,7 +1552,9 @@ pub(super) fn header(
             {
                 let input = super::chat_input_id();
                 bp.osk.reset_focus();
-                bp.osk.caret = bp.drafts.text.chars().count();
+                let caret = bp.drafts.text.chars().count();
+                bind_composer_caret(bp, target, caret);
+                bp.drafts.remember_caret(target, bp.osk.caret);
                 bp.focus.current = Some(input);
                 bp.focus.by_pointer = false;
                 bp.focus.moved = true;
@@ -2102,7 +2114,7 @@ mod tests {
             h.remember_prepend(hint);
             let pending = h.older;
             let _ = h.earlier(now, &Step::Ready, older, false);
-            h.reconcile_prepend(true, pending, older, now, 9);
+            h.reconcile_prepend(true, pending, older, now, 9, false);
         };
         let anchors = [Some(anchor), None, None, None];
         ready(&mut history, anchors);
@@ -2126,7 +2138,7 @@ mod tests {
         history.remember_prepend(anchors);
         let pending = history.older;
         let _ = history.earlier(now, &Step::Ready, Some(before), false);
-        history.reconcile_prepend(true, pending, Some(before), now, 9);
+        history.reconcile_prepend(true, pending, Some(before), now, 9, false);
         assert_eq!(history.take_prepend(9, false), None);
     }
 
@@ -2152,7 +2164,7 @@ mod tests {
         let arrive = |h: &mut History, frame| {
             let pending = h.older;
             h.earlier(now, &Step::Ready, cursor, true);
-            h.reconcile_prepend(true, pending, cursor, now, frame);
+            h.reconcile_prepend(true, pending, cursor, now, frame, false);
             h.take_prepend(frame, false)
                 .and_then(|anchors| relocated_scroll(new.into_iter(), anchors, clip))
         };
@@ -3070,6 +3082,58 @@ mod tests {
             assert_eq!(ring_strokes, 0, "SteamGameMode chat_history zoo control must suppress cyan ring");
             let has_white_fill = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG));
             assert!(has_white_fill, "SteamGameMode chat_history zoo control must use SpPalette::FOCUS_BG inversion");
+        }
+    }
+
+    #[test]
+    fn m28e_prepend_survives_composer_overlay_frames_without_stealing_reading_position() {
+        let now = Instant::now();
+        let before = (30, 1);
+        let older = Some((20, 5));
+        let row = |time, ordinal, top| AnchorRow {
+            key: Some(((time, ordinal), 7)),
+            top,
+            height: 40.0,
+        };
+        let clip = (2.0, 80.0);
+        let old = [row(30, 1, 10.0), row(30, 2, 52.0), row(31, 1, 95.0)];
+        let new = [row(20, 5, 10.0), row(30, 1, 60.0), row(30, 2, 102.0), row(31, 1, 145.0)];
+        let anchors = visible_anchors(old.into_iter(), 25.0, clip);
+        for target_tag in ["friend", "group"] {
+            let mut history = History::default();
+            history.bind_scope(super::super::Id::unique(("m28e-prepend-overlay", target_tag)));
+            history.begin_prepend(before, now);
+            history.remember_prepend(anchors);
+            let pending = history.older;
+            let _ = history.earlier(now, &Step::Ready, older, true);
+            // Frame 9: older page arrives while OSK / emoticon picker hides transcript.
+            history.reconcile_prepend(true, pending, older, now, 9, true);
+            // Frame 10: overlay still open -> anchor stays held.
+            history.reconcile_prepend(true, None, older, now, 10, true);
+            // Frame 11: overlay closes -> first uncovered frame gets the exact anchor once.
+            history.reconcile_prepend(true, None, older, now, 11, false);
+            let taken = history.take_prepend(11, false).expect("prepend anchor must survive overlay");
+            assert_eq!(relocated_scroll(new.into_iter(), taken, clip), Some(75.0));
+            assert!(history.take_prepend(11, false).is_none());
+
+            // Switching chats while held by overlay revokes the anchor immediately.
+            history.begin_prepend(before, now);
+            history.remember_prepend(anchors);
+            let pending = history.older;
+            let _ = history.earlier(now, &Step::Ready, older, true);
+            history.reconcile_prepend(true, pending, older, now, 12, true);
+            assert!(history.bind_scope(super::super::Id::unique(("m28e-other-chat", target_tag))));
+            assert!(history.take_prepend(12, false).is_none());
+
+            // Explicit user scroll on the uncovered frame wins over the held prepend.
+            history.begin_prepend(before, now);
+            history.remember_prepend(anchors);
+            let pending = history.older;
+            let _ = history.earlier(now, &Step::Ready, older, true);
+            history.reconcile_prepend(true, pending, older, now, 13, true);
+            history.reconcile_prepend(true, None, older, now, 14, false);
+            assert!(history.take_prepend(14, true).is_none());
+            assert!(history.take_prepend(14, false).is_none());
         }
     }
 }

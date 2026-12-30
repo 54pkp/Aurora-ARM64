@@ -1967,6 +1967,67 @@ mod tests {
     }
 
     #[test]
+    fn m28e_emoticon_insert_return_keeps_reading_position_and_settles_composer() {
+        use super::super::super::Page;
+        let friend = ChatTarget::Friend(2);
+        let group = ChatTarget::Group(3, 4);
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.launch_epoch = 17;
+        state.friends.insert(2, model::Relationship::Friend);
+        state.chat_groups.insert(3, model::ChatGroup {
+            id: 3, rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }],
+            ..Default::default()
+        });
+        for target in [friend, group] {
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.drafts.bind(1);
+            bp.drafts.select(Some(target));
+            bp.stack.push(Page::Chat(target));
+            bp.chat_for = Some(target);
+            bp.chat_follow = false; // scrolled up reading history
+            bp.chat_emoticon_picker = true;
+            bp.drafts.text = "合成回复".into();
+            bp.osk.sync_target(Id::unique(("bp-osk-chat", target)), &bp.drafts.text);
+            bp.osk.caret = 4;
+            let ctx = egui::Context::default();
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
+            }).textures_delta.clear();
+            // Pick an emoticon while scrolled up reading history.
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
+                bp.drafts.render_connected(target, true);
+                bp.drafts.observe_emoticon_input(ui.ctx());
+                let pick = PickerEdit::new(&bp, &state, target, frame, 1);
+                assert!(pick.apply(&mut bp, &state, frame, false, "😀"));
+                assert_eq!(bp.drafts.text, "合成回复😀");
+                assert!(!bp.chat_follow, "inserting an emoticon must not steal reading position");
+                assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
+            }).textures_delta.clear();
+            // Neutral release frame must request repaint to settle editor/Pinyin admission.
+            let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
+                bp.drafts.render_connected(target, true);
+                assert!(!bp.drafts.accepts_editor_input_for(&state, target));
+            });
+            out.textures_delta.clear();
+            assert!(out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero()));
+            // Next settled frame: composer and Pinyin candidate bar are reachable again.
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, true);
+                bp.drafts.render_connected(target, true);
+                assert!(bp.drafts.accepts_editor_input_for(&state, target));
+                assert!(!bp.chat_follow);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w52_picker_replaces_physical_selection_at_limit_in_either_direction() {
         use egui::{Event, Key, Modifiers};
         for (target, key) in [(ChatTarget::Friend(2), Key::ArrowRight),
