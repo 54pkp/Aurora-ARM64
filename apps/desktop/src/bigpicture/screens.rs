@@ -13143,9 +13143,9 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         return height;
     }
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    let gear_proof=controller_device_menu::present(bp,gear_origin.as_ref());
+    let device_gear=controller_device_menu::present(bp,ui.ctx(),gear_origin.as_ref());
     #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
-    let gear_proof=None;
+    let device_gear=None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let quick=can_edit.then(||controller_layout::overview_summary_scoped(bp,ui,f,id,observed));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -13167,7 +13167,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         rumble_enabled: client::controller_settings().calibration.rumble_enabled, quick,
     };
     let (height, action, view_layout_rect) = controller::draw_controller_overview_mode_with_device_gear(
-        ui,&mut bp.focus,f.view,top,f.s,&model,overview_mode,gear_proof);
+        ui,&mut bp.focus,f.view,top,f.s,&model,overview_mode,device_gear);
     match action {
         Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -13186,7 +13186,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             if let (Some(proof),Some(origin))=(proof,gear_origin) {
                 if controller_device_menu::open(bp,ui,f,origin,proof) {return height;}
             }
-            f.actions.push(extensions::Action::Toast(t!("Input unavailable").into()));
+            f.actions.push(extensions::Action::Toast(t!("Controller-specific settings are unavailable.").into()));
         }
         Some(Intent::OpenCalibrationReadback)
             if !bp.focus.moved && controller_calibration_uncovered(bp, ui) =>
