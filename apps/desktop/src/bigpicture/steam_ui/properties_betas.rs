@@ -1375,7 +1375,10 @@
             assert!(beta_expanded_layout(None,false,false,300.0,75.0,150.0));
             assert!(beta_expanded_layout(None,true,false,90.0,75.0,150.0));
             let long=model::Branch{name:"build_very_long_feature_branch_".repeat(8),
-                description:"Developer preview description ".repeat(8),build_id:42,..Default::default()};
+                description:"Developer preview description ".repeat(8),
+                // A two-column row must have a real timestamp. Zero means no
+                // date in production and leaves the full body to the text.
+                build_id:42,updated:1_704_067_200,..Default::default()};
             for scale in [1.0,1.5]{
                 let text=beta_row_text(ui.painter(),&long,Some("Selected"),480.0,58.0*scale,true,scale);
                 assert_eq!(text.name.job.text,long.name);
@@ -1384,7 +1387,44 @@
                 assert!(!text.status.as_ref().unwrap().elided);
                 assert_eq!(text.description.as_ref().unwrap().job.text,long.description);
                 assert!(text.height>58.0*scale);
+                assert!(text.stacked_date.is_none(), "480pt fixture must use a side date");
                 assert!(text.name.size().x <= (480.0*0.71-48.0*scale)+2.0);
+                assert!(text.name.rows.len() > 1);
+
+                // Missing dates and narrow panes have different production
+                // budgets. Neither may elide a real branch key or its copy.
+                for (width, updated, name, description) in [
+                    (480.0, 0, "Missing build timestamp", "Synthetic preview with no build date."),
+                    (168.0, long.updated, "多语言测试分支", "完整保留狭窄视口中的版本说明。"),
+                    (190.0, long.updated, "Экспериментальная ветвь", "Описание доступного выпуска."),
+                    (212.0, long.updated, "Branche expérimentale", "Description de la version disponible."),
+                    (230.0, long.updated, "Rama experimental", "Descripción de la versión disponible."),
+                ] {
+                    let branch = model::Branch {
+                        name: name.repeat(8), description: description.repeat(6),
+                        updated, build_id: 43, ..Default::default()
+                    };
+                    let body = beta_row_text(ui.painter(), &branch, Some("Selected"),
+                        width, 58.0*scale, true, scale);
+                    let budget = width - body.left_pad - body.right_pad;
+                    for (galley, expected) in [
+                        (&body.name, branch.name.as_str()),
+                        (body.description.as_ref().unwrap(), branch.description.as_str()),
+                        (body.status.as_ref().unwrap(), "Selected"),
+                    ] {
+                        assert_eq!(galley.job.text, expected);
+                        assert!(!galley.elided);
+                        assert!(galley.size().x <= budget + 2.0);
+                    }
+                    assert!(body.name.rows.len() > 1 && body.height > 58.0*scale);
+                    if updated == 0 {
+                        assert!(body.stacked_date.is_none());
+                    } else {
+                        let date = body.stacked_date.as_ref().expect("narrow date stacks");
+                        assert_eq!(date.job.text, ui::date(updated));
+                        assert!(!date.elided && date.size().x <= budget + 2.0);
+                    }
+                }
                 let label = "Synthetic access-code check label ".repeat(5);
                 let (field, check, caption) = beta_code_controls(
                     ui.painter(), 5.0, 10.0, 250.0 * scale, scale, 44.0, &label,

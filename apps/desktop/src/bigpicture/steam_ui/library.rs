@@ -2136,6 +2136,13 @@ fn gap6_library_paint_key(ui: &Ui) -> Id {
     Id::unique(("w28-library-painted-card", ui.ctx().viewport_id()))
 }
 
+fn current_grid_menu_card(ui: &Ui, model: &LibraryModel, focus: Option<Id>) -> Option<CurrentGridMenuCard> {
+    let key = gap6_library_paint_key(ui);
+    ui.data(|d| d.get_temp::<CurrentGridMenuCard>(key))
+        .filter(|proof| proof.pass == ui.ctx().cumulative_pass_nr() && !ui.ctx().will_discard())
+        .filter(|proof| proof.card.current(ui.ctx().cumulative_frame_nr(), model, focus).is_some())
+}
+
 fn gap6_library_footer_key(ui: &Ui) -> Id {
     Id::unique(("w195-gap6-grid", ui.ctx().viewport_id()))
 }
@@ -2785,9 +2792,7 @@ pub(crate) fn draw(
         return (height, None);
     }
     let frame = ui.ctx().cumulative_frame_nr();
-    let menu_card = ui.data(|d| d.get_temp::<CurrentGridMenuCard>(paint_key))
-        .filter(|proof| proof.pass == ui.ctx().cumulative_pass_nr() && !ui.ctx().will_discard())
-        .and_then(|proof| proof.card.current(frame, model, bp.focus.current).map(|_| proof));
+    let menu_card = current_grid_menu_card(ui, model, bp.focus.current);
     let footer = Gap6LibraryFooter::from_library(
         frame, model, bp.focus.current, menu_card.filter(|proof| proof.complete).map(|proof| proof.card),
         steam_layout && keyboard_ready && action.is_none(),
@@ -4852,6 +4857,9 @@ fn draw_capsule_grid(
         bp.preferred = Some(resumed.map_or(model.games[0].focus_id, |(id, _)| id));
     }
 
+    // A parent painter can narrow the gallery body. A partially painted tile
+    // may still be navigated, but it cannot certify a complete keyboard target.
+    let paint_clip = clip.intersect(input.view).intersect(ui.clip_rect());
     let mut activation = LibraryCardActivation::begin(bp, ui, input, model, "capsules", jump.is_some());
     // Registration pass (register visible rows + 1 neighbor row + row 0 + jump target for D-pad).
     let mut visible_cells: Vec<(usize, Rect, Hit)> = Vec::new();
@@ -4888,8 +4896,7 @@ fn draw_capsule_grid(
             // generic focus reveal undo the manual-scroll priority either.
             bp.focus.moved = false;
         }
-        let allowed = activation.allow(bp, ui, item.focus_id.with(item.app_id), hit_rect,
-            clip.intersect(input.view), &hit);
+        let allowed = activation.allow(bp, ui, item.focus_id.with(item.app_id), hit_rect, paint_clip, &hit);
         if allowed && !returning && !replaced && action.is_none() && recovering != Some(item.focus_id) {
             action = collection_member_action(model, item.focus_id, LibraryAction::OpenGame(item.app_id));
         }
@@ -4961,7 +4968,6 @@ fn draw_capsule_grid(
         }
     }
 
-    let paint_clip=clip.intersect(input.view).intersect(ui.clip_rect());
     let paint_date_h=date_h.max(measured.map_or(0.0,|unit|45.0*unit));
     // Preserve the virtual hit graph (including the previous manual focus)
     // while retiring only genuinely invisible paint and resident accesses.
@@ -11387,26 +11393,34 @@ mod tests {
         let item = &model.games[0];
         let theme = Theme::default();
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
-        for (clip_y, focused, covered, expected) in [
-            (100.0, true, false, true),
-            (158.0, true, false, false), // focused first row partly clipped by pinned content
-            (400.0, true, false, false), // may be registered for navigation, fully offscreen
-            (100.0, false, false, false), // native window lost focus
-            (100.0, true, true, false), // Sort drawer owns this frame
+        for (clip_y, painter_y, focused, covered, expected) in [
+            (100.0, 100.0, true, false, true),
+            (158.0, 100.0, true, false, false), // pinned content cuts into the tile
+            (100.0, 158.0, true, false, false), // parent painter clips an otherwise complete tile
+            (400.0, 100.0, true, false, false), // lower edge or virtual registration alone is insufficient
+            (640.0, 100.0, true, false, false), // registered for navigation, but offscreen
+            (100.0, 100.0, false, false, false), // native window lost focus
+            (100.0, 100.0, true, true, false), // Sort drawer owns this frame
+            (100.0, 100.0, true, false, true), // the unobscured card can advertise again
         ] {
             bp.library_filter_drawer = covered.then(|| LibraryFilterDrawerState::sort_menu(1.0));
             ctx.run_ui(egui::RawInput { focused, screen_rect: Some(view), ..Default::default() }, |ui| {
                 let clip = Rect::from_min_max(pos2(40.0, clip_y), pos2(1240.0, 660.0));
-                ui.set_clip_rect(clip);
+                ui.set_clip_rect(clip.intersect(Rect::from_min_max(pos2(0.0, painter_y), view.max)));
                 bp.focus.current = Some(item.focus_id);
                 bp.focus.begin(ui, None, false);
                 let key = gap6_library_paint_key(ui);
-                ui.data_mut(|d| d.remove::<Gap6PaintedCard>(key));
+                ui.data_mut(|d| d.remove::<CurrentGridMenuCard>(key));
                 let metrics = compute_library_grid_metrics(view, 1.0);
                 draw_capsule_grid(&mut bp, ui, 80.0, 140.0, 1120.0, clip,
                     &base_draw_input(view, &theme), &metrics, &model, 1.0);
-                let card = ui.data(|d| d.get_temp::<Gap6PaintedCard>(key));
-                assert_eq!(card.map(|c| c.app), expected.then_some(item.app_id));
+                let proof = current_grid_menu_card(ui, &model, bp.focus.current);
+                let footer = Gap6LibraryFooter::from_library(
+                    ui.ctx().cumulative_frame_nr(), &model, bp.focus.current,
+                    proof.filter(|p| p.complete).map(|p| p.card), true,
+                );
+                assert_eq!(footer.and_then(Gap6LibraryFooter::options), expected.then_some(item.app_id));
+                assert!(current_grid_menu_card(ui, &model, Some(model.games[1].focus_id)).is_none());
             }).textures_delta.clear();
         }
     }
@@ -11689,7 +11703,13 @@ mod tests {
         use crate::bigpicture::collections::CollectionMemberRoute as Route;
         let mut model=sample_model(LibraryTab::Collections);
         let steam=Member::Steam(model.games[0].app_id);
-        let shortcut=Member::Shortcut {owner:7,app_id:0x80000001,source:ShortcutSource::UserImport,entity:"fixture-one".into()};
+        // The collection catalog publishes an opaque, lowercase 64-hex entity,
+        // not a display name. Use a synthetic saved identity, never private storage.
+        let member = |source, entity: &str| Member::Shortcut {
+            owner: 7, app_id: 0x8000_0001, source, entity: entity.to_owned(),
+        };
+        let entity = "ab".repeat(32);
+        let shortcut = member(ShortcutSource::UserImport, &entity);
         let sf=Id::unique("steam focus"); let nf=Id::unique("shortcut focus");
         let raw=model.shortcuts[0].focus_id;
         let steam_route=Route::Steam(model.games[0].app_id);
@@ -11703,10 +11723,19 @@ mod tests {
         assert!(visible(&model,sf,&steam,7,steam_route));
         assert!(visible(&model,nf,&shortcut,7,Route::Shortcut(raw)));
         assert!(!visible(&model,nf,&shortcut,8,Route::Shortcut(raw)));
+        assert!(!visible(&model,nf,&member(ShortcutSource::Plugin, &entity),7,Route::Shortcut(raw)));
+        assert!(!visible(&model,nf,&member(ShortcutSource::UserImport, &"cd".repeat(32)),7,Route::Shortcut(raw)));
+        assert!(!visible(&model,nf,&shortcut,7,Route::Shortcut(sf)));
+        model.shortcuts[0].needs_import = true;
+        assert!(!visible(&model,nf,&shortcut,7,Route::Shortcut(raw)));
+        model.shortcuts[0].needs_import = false;
         assert!(!visible(&model,sf,&steam,7,Route::Steam(0)));
         model.typed_members.set_plan(vec![n.clone()]); // hidden/filtered Steam game
         assert!(!visible(&model,sf,&steam,7,steam_route));
         assert!(visible(&model,nf,&shortcut,7,Route::Shortcut(raw)));
+        let malformed = member(ShortcutSource::UserImport, "fixture-one");
+        model.typed_members.set_plan(vec![MixedCollectionCandidate {key:malformed.clone(),..n.clone()}]);
+        assert!(!visible(&model,nf,&malformed,7,Route::Shortcut(raw)));
         model.typed_members.set_plan(vec![MixedCollectionCandidate {focus:sf,..n}]);
         assert!(!visible(&model,sf,&steam,7,steam_route)); // same position, other identity
         model.typed_members.set_plan(vec![]);
