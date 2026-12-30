@@ -2267,6 +2267,13 @@ impl NetworkObservation {
     fn supersedes(self, previous: Self) -> bool {
         self.follows(previous) && (self.generation != previous.generation || self.at != previous.at)
     }
+
+    // A new detail worker must have been allocated after the revoked
+    // generation. A pre-edge worker may finish sampling later (e.g. after
+    // resume); a fresh timestamp cannot restamp that old ownership.
+    fn new_detail_after(self, floor: Self) -> bool {
+        self.generation > floor.generation && self.at >= floor.at
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2892,6 +2899,12 @@ struct State {
     wifi_live_active: Option<NetworkObservation>,
     wifi_attempt_at: Option<Instant>,
     wifi_cutover: Option<NetworkObservation>,
+    // The scoped Details publication has its own attempt/association floor.
+    // Clearing the cached Option cannot erase the authority to reject a
+    // late result after passive disconnect, a new association or failure.
+    wifi_route_floor: Option<NetworkObservation>,
+    // Wake withdraws all three independent read-only network detail groups.
+    network_details_wake_floor: Option<NetworkObservation>,
     bluetooth_cutover: Option<NetworkObservation>,
     network_recheck_at: Option<Instant>,
     mixer_at: Option<Instant>,
@@ -3110,6 +3123,9 @@ impl State {
         let changed = health.wifi == Wifi::Connected
             && (old.wifi != Wifi::Connected || old.wifi_details.ssid != health.wifi_details.ssid);
         if health.wifi != Wifi::Connected || changed {
+            if old.wifi == Wifi::Connected || changed {
+                self.retire_wifi_route_publication(now);
+            }
             self.invalidate_wifi_association();
             self.queued.read_wifi = changed;
             if passive && health.wifi != Wifi::Connected {
@@ -3288,6 +3304,47 @@ impl State {
             radios.airplane_mode = if health.wifi_details.airplane_mode { RadioState::On } else { RadioState::Unknown };
         }
         (health, radios)
+    }
+
+    // No task already in flight on this side of a known association edge
+    // can later restore a previous group. Health is separate, and its newer
+    // same-name observations do not invalidate a still-fresh route.
+    fn retire_wifi_route_publication(&mut self, now: Instant) {
+        let generation = self.network_generation
+            .max(self.wifi_seen.map_or(0, |stamp| stamp.generation))
+            .max(self.radio_observation.map_or(0, |stamp| stamp.generation))
+            .max(self.wifi_route_floor.map_or(0, |stamp| stamp.generation));
+        let at = self.wifi_route_floor.map_or(now, |stamp| stamp.at.max(now));
+        self.wifi_route_floor = Some(NetworkObservation { generation, at });
+    }
+
+    fn retire_network_details_on_wake(&mut self, now: Instant) {
+        self.retire_wifi_route_publication(now);
+        self.network_details_wake_floor = self.wifi_route_floor;
+    }
+
+    fn merge_scoped_wifi_route(&mut self, job: &Job, report: &mut Report, now: Instant) {
+        if report.network_generation != job.network_generation { return; }
+        let candidate = report.wifi_route_details.take()
+            .filter(|(_, stamp)| stamp.generation == job.network_generation);
+        // A failed current attempt is also a receipt: it permanently
+        // retires old route/address/DNS evidence. Never stamp a success
+        // with completion time or let an obsolete failure renew a throttle.
+        let sampled = candidate.as_ref().map(|(_, stamp)| stamp.at)
+            .or_else(|| report.wifi.as_ref()
+                .and_then(|wifi| wifi.scoped_details.as_ref().map(|(_, at)| *at)))
+            .or(report.wifi_read_finished);
+        let attempt = NetworkObservation { generation: job.network_generation,
+            at: sampled.unwrap_or(now) };
+        if self.wifi_route_floor.is_some_and(|floor| !attempt.new_detail_after(floor))
+            || self.network_details_wake_floor.is_some_and(|floor| !attempt.new_detail_after(floor))
+            || self.wifi_cutover.is_some_and(|edge| !attempt.follows(edge))
+            || self.report.wifi_route_details.as_ref().is_some_and(|(_, old)| !attempt.supersedes(*old)) {
+            return;
+        }
+        self.wifi_route_floor = Some(attempt);
+        self.network_details_at = sampled;
+        self.report.wifi_route_details = candidate;
     }
 
     fn invalidate_wifi_association(&mut self) {
@@ -3716,22 +3773,7 @@ impl State {
             }
         }
         if job.wifi.is_some() || job.read_wifi {
-            // Use the host's exact scoped observation when present, or the
-            // actual worker read completion to throttle an unsuccessful read.
-            // Never extend the lease at publication/UI time.
-            self.network_details_at = report.wifi_route_details.as_ref().map(|(_, stamp)| stamp.at)
-                .or_else(|| report.wifi.as_ref()
-                    .and_then(|wifi| wifi.scoped_details.as_ref().map(|(_, at)| *at)))
-                .or(report.wifi_read_finished);
-            // A current mutation or failed worker read retires the whole
-            // group. A late worker must not replace a newer proof.
-            if report.network_generation == job.network_generation
-                && self.report.wifi_route_details.as_ref()
-                    .is_none_or(|(_, old)| job.network_generation >= old.generation)
-            {
-                self.report.wifi_route_details = report.wifi_route_details.take()
-                    .filter(|(_, stamp)| stamp.generation == job.network_generation);
-            }
+            self.merge_scoped_wifi_route(&job,&mut report,Instant::now());
             if let Some(wifi) = report.wifi.take() {
                 if matches!(job.wifi, Some(WifiRequest::Scan))
                     || !self.report.wifi.as_ref().is_some_and(|old| old.same_scan(&wifi))
@@ -3768,6 +3810,7 @@ impl State {
         if job.read_ethernet && report.network_generation == job.network_generation
             && let Some((received, stamp)) = report.ethernet_readback.take()
             && stamp.generation == job.network_generation
+            && self.network_details_wake_floor.is_none_or(|floor| stamp.new_detail_after(floor))
             && self.report.ethernet_readback.as_ref()
                 .is_none_or(|(_, old)| stamp.supersedes(*old))
         {
@@ -3777,6 +3820,7 @@ impl State {
         if job.read_default_interfaces && report.network_generation == job.network_generation
             && let Some((interfaces, stamp)) = report.default_route_interfaces.take()
             && stamp.generation == job.network_generation
+            && self.network_details_wake_floor.is_none_or(|floor| stamp.new_detail_after(floor))
             && self.report.default_route_interfaces.as_ref()
                 .is_none_or(|(_, previous)| stamp.supersedes(*previous))
         {
@@ -4645,8 +4689,10 @@ impl State {
         if wifi_associated {
             state.scoped_wifi_readback = self.report.wifi_route_details.as_ref()
                 .filter(|(_, stamp)| {
-                    now.saturating_duration_since(stamp.at) < WIFI_DETAIL_VALID
+                    now.checked_duration_since(stamp.at).is_some_and(|age| age < WIFI_DETAIL_VALID)
                         && self.wifi_cutover.is_none_or(|edge| stamp.follows(edge))
+                        && self.wifi_route_floor.is_none_or(|floor| stamp.follows(floor))
+                        && self.network_details_wake_floor.is_none_or(|floor| stamp.new_detail_after(floor))
                 })
                 .map(|(group, _)| group.clone());
             state.wifi_network_details = self.report.wifi.as_ref()
@@ -5450,6 +5496,7 @@ impl SystemMonitor {
         state.wifi_live_active = None;
         state.wifi_attempt_at = None;
         state.wifi_cutover = None;
+        state.retire_network_details_on_wake(Instant::now());
         state.report.default_route_interfaces = None;
         state.bluetooth_cutover = None;
         state.network_recheck_at = None;
@@ -6308,15 +6355,26 @@ fn s06_net_diag_invalidates_stale_online_snapshot_on_disconnect_and_recovers() {
     let (refresh, _, _) = state.next_slow();
     assert!(refresh.read_wifi && !refresh.read_sysfs && refresh.wifi.is_none());
     let fresh = details("198.51.100.1");
-    let observed = Instant::now() - WIFI_DETAIL_RECHECK;
-    state.complete(Report { wifi: Some(WifiSnapshot { detail: Some(fresh.clone()), ..Default::default() }),
+    // This pre-association observation must not renew the detail throttle,
+    // even when delivered under a new attempt. Then model a genuinely
+    // current worker with its actual generation and captured sample time.
+    let old = Instant::now() - WIFI_DETAIL_RECHECK;
+    state.complete(Report { network_generation:refresh.network_generation,
+        wifi: Some(WifiSnapshot { detail: Some(fresh.clone()), ..Default::default() }),
+        wifi_read_finished: Some(old), ..Default::default() });
+    assert!(state.network_details_at.is_none(), "pre-association read must not renew the throttle");
+    state.queued.read_wifi = true;
+    let (refresh,_,_)=state.next_slow();
+    let observed = Instant::now();
+    state.complete(Report { network_generation:refresh.network_generation,
+        wifi: Some(WifiSnapshot { detail: Some(fresh.clone()), ..Default::default() }),
         wifi_read_finished: Some(observed), ..Default::default() });
     assert_eq!(state.cached().controls.wifi_detail, Some(fresh));
     assert_eq!(state.network_details_at, Some(observed),
         "publishing worker readback cannot extend the throttle timestamp");
     state.queued.read_wifi = true;
-    state.next_slow();
-    state.complete(Report::default());
+    let (refresh,_,_)=state.next_slow();
+    state.complete(Report {network_generation:refresh.network_generation,..Report::default()});
     assert!(state.network_details_at.is_none(), "no actual read provides no new observation time");
     let replaced = "GENERAL.DEVICE:wlan0\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\nGENERAL.CON-PATH:/old\nGENERAL.IP4-CONNECTIVITY:4 (full)\nIP4.DNS[1]:192.0.2.1\nGENERAL.CON-PATH:/new\n";
     assert!(matches!(super::net_diag::parse_nmcli_wifi_readback(replaced),
@@ -8306,6 +8364,88 @@ fn w49_ethernet_publication_expires_and_failure_retires_it_independently() {
 mod w41_scoped_wifi_publication_tests {
     use super::*;
     use super::super::net_diag::{HttpProxyState, WifiBroadcast, WifiIpv6Readback, WifiReachability};
+
+    #[test]
+    fn w52_m24r_passive_reconnect_failure_and_wake_reject_late_detail_groups() {
+        let initial=Instant::now();
+        let mut state=State::default();
+        let job=|generation| Job {read_wifi:true,read_default_interfaces:true,
+            read_ethernet:true,network_generation:generation,..Job::default()};
+        let report=|generation,at,ip:&str,name:&str,ready:bool| {
+            let stamp=NetworkObservation{generation,at};
+            Report {
+                network_generation:generation,wifi_read_finished:Some(at),
+                wifi_route_details:ready.then(||(ScopedWifiReadback{
+                    network:WifiNetworkDetails{detail:WifiConnectionDetail{
+                        device:"wlan-fixture".into(),ip4_address:ip.into(),
+                        gateway:"192.0.2.1".into(),dns:vec!["192.0.2.53".into()],..Default::default()
+                    },proxy:HttpProxyState::Unknown},
+                    ap:Some(WifiBroadcast{ssid:name.into(),signal:Some(50)}),
+                    ipv6:WifiIpv6Readback{address:Some(("2001:db8::8".parse().unwrap(),64)),
+                        gateway:Some("fe80::1".parse().unwrap())},
+                    link_rate_kbps:Some(1000),reachability:WifiReachability::Portal,
+                },stamp)),
+                default_route_interfaces:Some(([Some("vpn-fixture".into()),Some("wlan-fixture".into())],stamp)),
+                ethernet_readback:Some((Some(EthernetReadback {
+                    status:super::super::net_diag::EthernetStatus::Connected,routes:None,
+                }),stamp)),
+                ..Report::default()
+            }
+        };
+        state.report.health.wifi=Wifi::Connected;
+        state.report.health.wifi_details.ssid=Some("Synthetic AP".into());
+        state.network_generation=1;
+        state.complete_job(job(1),report(1,initial,"192.0.2.8/24","Synthetic AP",true),None);
+        assert!(state.cached_at(initial).controls.scoped_wifi_readback().is_some());
+        // The old route read was already allocated before the passive edge.
+        let next=initial+Duration::from_millis(1);
+        state.network_generation=2;
+        let old=state.report.health.clone();
+        state.report.health.wifi=Wifi::Disconnected;
+        state.retire_changed_wifi(&old,next,true);
+        assert!(state.cached_at(next).controls.scoped_wifi_readback().is_none());
+        let reconnect=next+Duration::from_millis(1);
+        state.network_generation=3;
+        let old=state.report.health.clone();
+        state.report.health.wifi=Wifi::Connected;
+        state.retire_changed_wifi(&old,reconnect,true);
+        state.complete_job(job(2),report(2,initial,"192.0.2.8/24","Synthetic AP",true),None);
+        // A worker allocated before the cutover cannot regain validity by
+        // sampling at (or after) the new health observation.
+        state.complete_job(job(3),report(3,reconnect,"192.0.2.8/24","Synthetic AP",true),None);
+        assert!(state.cached_at(reconnect).controls.scoped_wifi_readback().is_none());
+        assert!(state.network_details_at.is_none(),"retired work must not delay fresh acquisition");
+        let current=reconnect+Duration::from_millis(1);
+        state.network_generation=4;
+        state.complete_job(job(4),report(4,current,"192.0.2.44/24","Synthetic AP",true),None);
+        let snap=state.cached_at(current);
+        assert_eq!(snap.controls.scoped_wifi_readback().unwrap().network.detail.ip4_address,"192.0.2.44/24");
+        let failed=current+Duration::from_millis(1);
+        state.network_generation=5;
+        state.complete_job(job(5),report(5,failed,"","Synthetic AP",false),None);
+        state.complete_job(job(4),report(4,current,"192.0.2.44/24","Synthetic AP",true),None);
+        assert!(state.cached_at(failed).controls.scoped_wifi_readback().is_none());
+        assert_eq!(state.network_details_at,Some(failed));
+        let wake=failed+Duration::from_millis(1);
+        state.network_generation=6;
+        state.retire_network_details_on_wake(wake);
+        state.invalidate_wifi_association();
+        state.report.default_route_interfaces=None;
+        state.report.ethernet_readback=None;
+        state.complete_job(job(6),report(6,failed,"192.0.2.66/24","Old fixture",true),None);
+        state.complete_job(job(6),report(6,wake,"192.0.2.66/24","Old fixture",true),None);
+        let snap=state.cached_at(wake);
+        assert!(snap.controls.scoped_wifi_readback().is_none());
+        assert_eq!(snap.controls.default_route_interfaces(),[None,None]);
+        assert!(snap.controls.ethernet_readback().is_none());
+        let fresh=wake+Duration::from_millis(1);
+        state.network_generation=7;
+        state.complete_job(job(7),report(7,fresh,"192.0.2.77/24","New fixture",true),None);
+        let snap=state.cached_at(fresh);
+        assert_eq!(snap.controls.scoped_wifi_readback().unwrap().network.detail.ip4_address,"192.0.2.77/24");
+        assert_eq!(snap.controls.default_route_interfaces(),[Some("vpn-fixture"),Some("wlan-fixture")]);
+        assert!(snap.controls.ethernet_readback().is_some());
+    }
 
     #[test]
     fn ap_and_both_families_expire_and_retire_as_one_receipt() {
