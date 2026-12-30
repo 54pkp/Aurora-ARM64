@@ -17,7 +17,7 @@ mod shm;
 
 pub use crate::input_config::active_game_app_id;
 pub use crate::input_config::{GameControllerRuntimeConfig, RearProgramGroup, paddle_binding_readback};
-pub use crate::input_config::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,GyroBehaviorMode as ScopedGyroMode,ScopedGyroGate,selected_gyro_scope,gyro_device_scope};
+pub use crate::input_config::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,GyroBehaviorMode as ScopedGyroMode,ScopedGyroGate,ScopedGyroResponse,gyro_edit_layer_scopes,gyro_parent_scope,selected_gyro_scope,selected_gyro_scope_for_review,gyro_scope_needs_exact_set,gyro_source_review_pending,gyro_device_scope};
 pub use crate::input_config::{NativeActivator, NativeCommand, NativeCommandBank, NativeCommandEdit,
     NativeCommandProgram, MAX_NATIVE_COMMANDS, MAX_NATIVE_SUBCOMMANDS};
 mod native_commands;
@@ -90,6 +90,58 @@ pub fn native_touch_capabilities(endpoint:&NativeEndpoint)->Option<NativeTouchCa
 // scoped gyro identity or make an InputPlumber companion a binding target.
 type NativeGyroSnapshot=(ActionDeviceInstant,Vec<NativeEndpoint>,Vec<GyroActivationCapabilities>,Vec<GyroOutputCapability>);
 static NATIVE_GYRO_ENDPOINTS:OnceLock<Mutex<NativeGyroSnapshot>>=OnceLock::new();
+type GyroActionWindows = (ActionDeviceInstant, Vec<(NativeEndpoint, ActionDeviceInstant)>);
+static GYRO_ACTION_WINDOWS: OnceLock<Mutex<GyroActionWindows>> = OnceLock::new();
+
+// This registry is denial-only until a client asks for a layered route.
+// It does not publish a pad or a game input receipt. Keep the first instant of
+// continuous presence of the exact IMU, not the timestamp of each repaint.
+fn gyro_action_windows(old: &GyroActionWindows, endpoints: &[NativeEndpoint], now: ActionDeviceInstant)
+    -> GyroActionWindows {
+    let continuous = now.checked_duration_since(old.0)
+        .is_some_and(|age| age <= ActionDeviceDuration::from_millis(250));
+    let next = endpoints.iter().filter(|e|e.gyro_source.is_some() &&
+        unique_native_endpoint(endpoints,&e.id,Some(e.generation))==Some(*e))
+        .map(|e|{
+            let since = if continuous { old.1.iter().find(|(p,_)|p==e).map(|(_,at)|*at).unwrap_or(now) }
+                else { now };
+            (e.clone(),since)
+        }).collect();
+    (now,next)
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_gyro_layer_source_window_restarts_on_replug_gap_swap_or_ambiguity(){
+    let t=ActionDeviceInstant::now();
+    let ms=ActionDeviceDuration::from_millis;
+    let a=NativeEndpoint{id:"sdl-fixture".into(),generation:7,vendor:1,product:2,epoch:"trial".into(),gyro_source:Some("sdl3:7".into())};
+    let b=NativeEndpoint{gyro_source:Some("odin:1".into()),..a.clone()};
+    let first=gyro_action_windows(&(t,vec![]),std::slice::from_ref(&a),t);
+    let next=gyro_action_windows(&first,std::slice::from_ref(&a),t+ms(8));
+    assert_eq!(next.1[0].1,t);
+    let swap=gyro_action_windows(&next,std::slice::from_ref(&b),t+ms(12));
+    assert_eq!(swap.1[0].1,t+ms(12));
+    let stale=gyro_action_windows(&swap,std::slice::from_ref(&b),t+ms(300));
+    assert_eq!(stale.1[0].1,t+ms(300));
+    let dup=gyro_action_windows(&stale,&[b.clone(),b.clone()],t+ms(305));
+    assert!(dup.1.is_empty());
+    let after=gyro_action_windows(&dup,std::slice::from_ref(&b),t+ms(309));
+    assert_eq!(after.1[0].1,t+ms(309));
+}
+
+pub(crate) fn gyro_action_generation(exact:&serde_json::Value)->Option<(u32,ActionDeviceInstant)>{
+    let now=ActionDeviceInstant::now();
+    let state=GYRO_ACTION_WINDOWS.get_or_init(||Mutex::new((now,vec![]))).try_lock().ok()?;
+    if now.checked_duration_since(state.0)? > ActionDeviceDuration::from_millis(250){return None;}
+    let (e, since)=state.1.iter().find(|(e,_)|Some(e.id.as_str())==exact["id"].as_str())?;
+    if e.identity()!=*exact || e.gyro_source.is_none(){return None;}
+    let roster=ACTION_INPUT_DEVICES.get()?.try_lock().ok()?;
+    let (device,route_since)=roster.continuous_route(&e.id,now)?;
+    (device==e.generation).then_some((device,route_since.max(*since)))
+}
+
 
 mod gyro_overview;
 mod odin_gyro;
@@ -275,6 +327,10 @@ fn publish_native_gyro_endpoints(devices:Vec<(NativeEndpoint,GyroActivationCapab
     let mut caps=Vec::with_capacity(devices.len());
     let mut outputs=Vec::with_capacity(devices.len());
     for (endpoint,cap,output) in devices {endpoints.push(endpoint);caps.push(cap);outputs.push(output);}
+    if let Some(windows)=GYRO_ACTION_WINDOWS.get() {
+        let mut g=windows.lock().unwrap_or_else(|e|e.into_inner());
+        *g=gyro_action_windows(&g,&endpoints,now);
+    }
     *NATIVE_GYRO_ENDPOINTS.get_or_init(||Mutex::new((now,vec![],vec![],vec![]))).lock().unwrap_or_else(|e|e.into_inner())=(now,endpoints,caps,outputs);
 }
 pub fn native_gyro_activation_receipt(pad:&DetectedController)->Option<GyroActivationReceipt>{
@@ -2405,6 +2461,23 @@ fn gyro_with_scoped_gate(config:Option<gyro::GyroConfig>,gate:Option<ScopedGyroG
         _=>Some(config),
     }
 }
+/// Apply only the current exact route's response after the existing output
+/// capability and activation checks. These fields neither enable a sensor nor
+/// create an output path; the processor still requires the live source/grant.
+fn gyro_with_scoped_response(config:Option<gyro::GyroConfig>,tuning:Option<ScopedAxisTuning>)->Option<gyro::GyroConfig>{
+    let mut config=config?;
+    let mode=match config.behavior{
+        gyro::GyroBehavior::AsMouse=>ScopedGyroMode::AsMouse,
+        gyro::GyroBehavior::AsRightStick=>ScopedGyroMode::AsRightStick,
+        _=>return Some(config),
+    };
+    if let Some(response)=tuning.and_then(|t|t.gyro_response(mode)){
+        if !response.valid(){return None;}
+        if let Some(v)=response.sensitivity_pct{config.sensitivity=f32::from(v)/100.0;}
+        if let Some(v)=response.deadzone_deg_s{config.deadzone_deg_s=f32::from(v);}
+    }
+    Some(config)
+}
 
 #[test]
 fn w52_gyro_provenance_denial_uses_physical_endpoint_without_grant_or_gate(){
@@ -2448,6 +2521,43 @@ fn w52_gyro_set_gate_requires_exact_route_and_valid_physical_hold(){
     assert!(gyro_with_scoped_gate(Some(stick),Some(hold),caps,GyroOutputCapability::RelativeOnly).is_none());
     assert!(gyro_with_scoped_gate(Some(stick),Some(hold),caps,GyroOutputCapability::NativePad).is_some());
     assert!(gyro_with_scoped_gate(Some(cfg),Some(ScopedGyroGate{button_mask:0x0300,..hold}),caps,GyroOutputCapability::NativePad).is_none());
+}
+
+#[test]
+fn w52_gyro_mode_specific_response_uses_existing_processor_and_live_output_capability(){
+    use gyro::{GyroActivation,GyroBehavior,GyroConfig,GyroOutput,GyroProcessor,GyroTriggerState};
+    let global=GyroConfig{behavior:GyroBehavior::AsMouse,activation:GyroActivation::AlwaysOn,
+        sensitivity:1.0,deadzone_deg_s:0.0,mouse_counts_per_deg:10.0,stick_full_scale_deg_s:100.0,
+        ..Default::default()};
+    let tuning=ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsMouse,
+        gyro_mouse_response:ScopedGyroResponse{sensitivity_pct:Some(200),deadzone_deg_s:Some(5)},
+        gyro_stick_response:ScopedGyroResponse{sensitivity_pct:Some(50),deadzone_deg_s:Some(10)},
+        ..Default::default()};
+    let caps=GyroActivationCapabilities::default();
+    let response=|enabled,mode,output|gyro_with_scoped_response(
+        gyro_with_scoped_gate(effective_scoped_gyro_config(enabled,global,None,Some(mode)),None,caps,output),
+        Some(tuning));
+    let mouse=response(true,ScopedGyroMode::AsMouse,GyroOutputCapability::RelativeOnly).unwrap();
+    assert_eq!((mouse.sensitivity,mouse.deadzone_deg_s),(2.0,5.0));
+    let trigger=GyroTriggerState::default();
+    let mouse=GyroProcessor::new(mouse,true);
+    let raw=[0.0,-20.0,0.0];
+    let GyroOutput::MouseDelta{dx,dy}=mouse.step(raw,trigger,0.1)else{panic!("mouse output")};
+    assert!((dx-30.0).abs()<0.001 && dy==0.0);
+    assert_eq!(mouse.step([0.0,-5.0,0.0],trigger,0.1),GyroOutput::MouseDelta{dx:0.0,dy:0.0});
+    let stick=response(true,ScopedGyroMode::AsRightStick,GyroOutputCapability::NativePad).unwrap();
+    assert_eq!((stick.sensitivity,stick.deadzone_deg_s),(0.5,10.0));
+    let stick=GyroProcessor::new(stick,true);
+    let GyroOutput::RightStick{x,y}=stick.step(raw,trigger,0.1)else{panic!("stick output")};
+    assert!((x-0.05).abs()<0.001 && y==0.0);
+    assert_eq!(stick.step([0.0,-10.0,0.0],trigger,0.1),GyroOutput::RightStick{x:0.0,y:0.0});
+    assert!(response(true,ScopedGyroMode::AsRightStick,GyroOutputCapability::RelativeOnly).is_none());
+    assert!(response(true,ScopedGyroMode::AsMouse,GyroOutputCapability::Unavailable).is_none());
+    assert!(response(false,ScopedGyroMode::AsMouse,GyroOutputCapability::NativePad).is_none());
+    assert!(response(true,ScopedGyroMode::Off,GyroOutputCapability::NativePad).is_none());
+    assert_eq!(gyro_with_scoped_response(Some(global),None),Some(global));
+    let missing=GyroProcessor::new(mouse.config(),false);
+    assert_eq!(missing.step(raw,trigger,0.1),GyroOutput::NoImuSensor);
 }
 
 #[test]
@@ -8279,11 +8389,11 @@ mod platform {
                 let has_unproven_set=crate::STANDALONE_ARM && scoped_gyro.is_none()
                     && crate::input_config::has_scoped_gyro_set(game_id,
                         super::gyro_denial_endpoint(gyro_mode_endpoint.as_ref(),gyro_connection_endpoint).as_ref());
-                let gyro_config=super::gyro_with_scoped_gate(
+                let gyro_config=super::gyro_with_scoped_response(super::gyro_with_scoped_gate(
                     super::effective_scoped_gyro_config(pad_cal.gyro_enabled && !has_unproven_set,
                         gyro_config,game_cfg.as_ref(),scoped_tuning.map(|t|t.gyro_mode)),
                     scoped_tuning.and_then(|t|t.gyro_gate),gyro_activation_caps,gyro_output_cap,
-                );
+                ),scoped_tuning);
                 let hold_mask = gyro_config.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
                 let trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(),
                     touchpads.iter().any(|t| t.down));
