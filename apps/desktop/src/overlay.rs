@@ -1715,6 +1715,8 @@ mod w20_native_render_delivery_tests {
 /// The renderer's verified successful-present API intervals, not panel scanout.
 #[derive(Default)]
 struct HudPresentHistory {
+    // Absolute proof expiry, never a TTL measured from read or paint.
+    until: Option<Instant>,
     scope: Option<ManagedRenderScope>,
     stream: Option<(u64, u64)>,
     high: u64,
@@ -1722,7 +1724,34 @@ struct HudPresentHistory {
 }
 
 impl HudPresentHistory {
+    fn update_timed(&mut self, scope: Option<ManagedRenderScope>, sample: Option<(crate::ingame::PresentIntervals, Instant)>) -> bool {
+        let incoming = sample.as_ref().map(|(_, until)| *until);
+        let changed = self.update(scope, sample.map(|(batch, _)| batch));
+        self.until = if self.frames.is_empty() { None } else if changed { incoming }
+            else { self.until.zip(incoming).map(|(a,b)| a.min(b)) };
+        changed
+    }
+
+    // Return a one-shot delay for ROOT. Only a genuine newer packet may
+    // extend the absolute deadline. A stale graph clears once, keeping high.
+    fn expiry(&mut self, now: Instant, fps_delay: Option<Duration>) -> (Option<Duration>, bool) {
+        let visible = !self.frames.is_empty();
+        let curve = self.until.filter(|_| visible).and_then(|end| end.checked_duration_since(now))
+            .filter(|d| !d.is_zero());
+        let expired = visible && curve.is_none();
+        if expired { self.frames.clear(); self.until = None; }
+        (fps_delay.into_iter().chain(curve).min(), expired)
+    }
+
+    fn service_expiry(&mut self, now: Instant, fps_delay: Option<Duration>, fps_expired: bool,
+                      repaint_root: impl FnOnce(Duration), wake_hook: impl FnOnce()) {
+        let (next, curve_expired) = self.expiry(now, fps_delay);
+        if let Some(delay) = next { repaint_root(delay); }
+        if curve_expired || fps_expired { wake_hook(); }
+    }
+
     fn clear(&mut self) {
+        self.until = None;
         self.scope = None;
         self.stream = None;
         self.high = 0;
@@ -2095,6 +2124,37 @@ mod w15_managed_game_hud_tests {
 
 
     #[test]
+    fn m29yz_l4_hook_present_history_arms_single_expiry_wake_without_hook_fps() {
+        let now = Instant::now();
+        let ttl = Duration::from_micros(client::ingame::wire::PRESENT_TTL_US as u64);
+        let until = now + ttl;
+        let scope = ManagedRenderScope { owner: 8, app_id: 9, playing_revision: 11, output_generation: 12,
+            peer_pid: 14, peer_start_ticks: 15 };
+        let packet = || crate::ingame::PresentIntervals { connection_generation: 1, chain_generation: 2,
+            last_sequence: 8, intervals_us: vec![8_000, 20_000] };
+        let mut h = HudPresentHistory::default();
+        assert!(!h.update_timed(Some(scope), None));
+        assert_eq!(h.expiry(now,None), (None,false));
+        assert!(h.update_timed(Some(scope),Some((packet(),until))));
+        let mut one_shots = Vec::new();
+        let mut hook_wakes = 0;
+        h.service_expiry(now,None,false,|remaining|one_shots.push(now+remaining),||hook_wakes+=1);
+        assert_eq!(one_shots, [until]);
+        assert_eq!(hook_wakes, 0);
+        let early = Duration::from_millis(25);
+        assert_eq!(h.expiry(now,Some(early)), (Some(early),false));
+        assert!(!h.update_timed(Some(scope),Some((packet(),until+early))));
+        assert_eq!(h.expiry(now+early,None), (Some(ttl-early),false)); // same absolute wake
+        h.service_expiry(until,None,false,|remaining|one_shots.push(until+remaining),||hook_wakes+=1);
+        assert_eq!(hook_wakes, 1); // one empty frame even with no FPS producer
+        let snapshot = perf_hud_snapshot_for_overlay(None, &h.frames, None, true, Default::default());
+        assert!(snapshot.frametime_history.stats().is_none() && snapshot.frametime_ms.is_none());
+        assert!(!h.update_timed(Some(scope),Some((packet(),until+early))));
+        h.service_expiry(until+early,None,false,|remaining|one_shots.push(until+early+remaining),||hook_wakes+=1);
+        assert_eq!((one_shots.as_slice(),hook_wakes), (&[until][..],1));
+    }
+
+    #[test]
     fn uiw35_l4_present_windows_are_exact_fresh_scoped_and_never_backfilled() {
         let a = ManagedRenderScope { owner: 8, app_id: 9, playing_revision: 11, output_generation: 12,
             peer_pid: 14, peer_start_ticks: 15 };
@@ -2104,7 +2164,10 @@ mod w15_managed_game_hud_tests {
         });
         let mut h = HudPresentHistory::default();
         assert!(!h.update(Some(a), None)); // register interest in this visit
-        assert!(h.update(Some(a), packet(3, 4, 10, &[8_000, 24_000])));
+        let now = Instant::now();
+        let ttl = Duration::from_micros(client::ingame::wire::PRESENT_TTL_US as u64);
+        assert!(h.update_timed(Some(a), packet(3,4,10,&[8_000,24_000]).map(|p|(p,now+ttl))));
+        assert_eq!(h.expiry(now,None),(Some(ttl),false));
         assert!(h.update(Some(a), packet(3, 4, 11, &[16_000])));
         let snap = perf_hud_snapshot_for_overlay(None, &h.frames, None, true, Default::default());
         let stats = snap.frametime_history.stats().unwrap();
@@ -2432,6 +2495,8 @@ pub struct Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::odin_sway::text_target::revoke_overlay_focus_return();
         if let Some(m) = &self.manager {
             if self.registered {
                 let _ = m.unregister(self.hotkey);
@@ -2981,6 +3046,8 @@ impl Overlay {
             session_isolation::ToggleDecision::Allow => {
                 revoke_pending_screenshot();
                 self.retire_confirm_stop();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                crate::odin_sway::text_target::revoke_overlay_focus_return();
                 self.open = true;
                 self.suspended = false;
                 self.focused = false;
@@ -3005,6 +3072,19 @@ impl Overlay {
     }
 
     fn close_with_restore(&mut self, restore_game_focus: bool) {
+        self.close_with_restore_using(restore_game_focus, |id| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty()) {
+                // The matcher owns ambiguity. Never fall back to a stale handle.
+                crate::odin_sway::text_target::close_overlay_focus_via_sway(id);
+                return true;
+            }
+            let _ = id;
+            false
+        });
+    }
+
+    fn close_with_restore_using(&mut self, restore_game_focus: bool, sway: impl FnOnce(AppId) -> bool) {
         self.retire_confirm_stop();
         self.show_chord_sheet = false;
         if !self.open {
@@ -3033,16 +3113,9 @@ impl Overlay {
                     }
                 }
             }
-            #[cfg(target_arch = "aarch64")]
-            if restore_game_focus && !suspended && let Some((id, _)) = self.game.filter(|(id, _)| *id != 0)
-                && std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty()) {
-                // The Sway matcher checks both tiled and floating containers by ID
-                // and process. If ambiguous, do not fall back to a stale native handle.
-                let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(id));
-                return;
-            }
         }
         if restore_game_focus && !suspended {
+            if let Some((id, _)) = self.game && id != 0 && sway(id) { return; }
             give_focus(self.game_window);
         }
     }
@@ -3249,6 +3322,8 @@ impl Overlay {
     }
 
     fn retire_presentation(&mut self, app_id: AppId, boundary: session_isolation::PresentationBoundary) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::odin_sway::text_target::revoke_overlay_focus_return();
         if let Some(s) = &self.ingame {
             release_overlay_focus(&s.ctx, true);
         }
@@ -4300,6 +4375,8 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             }, Instant::now())
     });
     if hook_stream_changed {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::odin_sway::text_target::revoke_overlay_focus_return();
         app.overlay.standalone_sample.hide();
         s.wake_now();
     }
@@ -4314,7 +4391,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             == Some((PerfOverlayLevel::FullVertical, ManagedGameHudPath::Hook))
     });
     let packet = detailed.and_then(|scope| s.present_intervals(scope));
-    if app.overlay.present_history.update(detailed, packet) {
+    if app.overlay.present_history.update_timed(detailed, packet) {
         s.wake_now();
     }
     if let Some(fps) = res.fps {
@@ -4343,6 +4420,8 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         match session_isolation::evaluate_renderer_toggle(current, origin_app, enabled, open) {
             session_isolation::ToggleDecision::Allow => {
                 if !app.overlay.open { app.overlay.retire_confirm_stop(); }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                crate::odin_sway::text_target::revoke_overlay_focus_return();
                 app.overlay.open = true;
                 // No window to focus: the game keeps focus.
                 app.overlay.focused = true;
@@ -5906,6 +5985,10 @@ fn handle_sway_ipc_event(
     if matches!(action, SwayIpcAction::Screenshot) && client::ingame::parent_screenshot_allowed() {
         shot_route::request(Instant::now());
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if matches!(action, SwayIpcAction::QuickAccess | SwayIpcAction::Guide) {
+        crate::odin_sway::text_target::revoke_overlay_focus_return();
+    }
     if dispatch_sway_ipc_action(action, shot_flag, odin_presses) {
         // LinuxWake requests the Odin LogicWake and ROOT viewport repaint.
         // For CompositorRepaint this call is the entire observable action.
@@ -5955,6 +6038,11 @@ async fn run_sway_ipc_listener(
             tracing::warn!("sway ipc listener: refusing unexpected IPC peer");
             return;
         }
+        // Reuse this authenticated connection, not another timer/socket per
+        // paint. These extra notifications only revoke an ordinary close visit.
+        #[cfg(target_arch = "aarch64")]
+        let body: &[u8] = br#"["binding","tick","window","workspace","input"]"#;
+        #[cfg(not(target_arch = "aarch64"))]
         let body = br#"["binding","tick"]"#;
         let mut req = Vec::with_capacity(14 + body.len());
         req.extend_from_slice(MAGIC);
@@ -5994,12 +6082,22 @@ async fn run_sway_ipc_listener(
                     eprintln!("aurora-sway-ipc: ready");
                 }
             } else if subscribed {
+                #[cfg(target_arch = "aarch64")]
+                if matches!(kind, 0x8000_0000 | 0x8000_0003 | 0x8000_0015) {
+                    let change = serde_json::from_slice::<serde_json::Value>(&payload).ok();
+                    let unchanged = kind == 0x8000_0003 && change.as_ref().and_then(|v| v["change"].as_str())
+                        .is_some_and(|c| matches!(c, "title" | "urgent" | "mark"));
+                    if !unchanged { crate::odin_sway::text_target::revoke_overlay_focus_return(); }
+                    continue;
+                }
                 handle_sway_ipc_event(kind, &payload, &shot_flag, &odin_presses, || wake.request());
             }
         }
         if subscribed {
             shot_flag.store(false, Ordering::Release);
             odin_presses.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            crate::odin_sway::text_target::revoke_overlay_focus_return();
             retired.store(true, Ordering::Release);
             wake.request();
         }
@@ -6186,15 +6284,21 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
         app.prefs.fps_counter != crate::builtin::settings::FpsCorner::Off && app.overlay.fps.is_some()
     };
     if fps_visible && managed {
-        if let Some((_, age)) = managed_key.and_then(|key| app.overlay.managed_game_hud.hook_fps(key, Instant::now())) {
-            ctx.request_repaint_after_for(MANAGED_HUD_SAMPLE_MAX_AGE.saturating_sub(age), egui::ViewportId::ROOT);
-        }
-        // A stopped producer must visibly retire its sample even while the
-        // connection is alive. Do not force every frame to be due while idle.
-        if app.overlay.managed_game_hud.hook_sample.is_some_and(|(_, at, _)| at.elapsed() >= MANAGED_HUD_SAMPLE_MAX_AGE) {
-            app.overlay.managed_game_hud.hook_sample = None;
-            s.wake_now();
-        }
+        let now = Instant::now();
+        let fps_delay = managed_key.and_then(|key| app.overlay.managed_game_hud.hook_fps(key, now))
+            .map(|(_, age)| MANAGED_HUD_SAMPLE_MAX_AGE.saturating_sub(age));
+        let fps_expired = app.overlay.managed_game_hud.hook_sample
+            .is_some_and(|(_, at, _)| now.saturating_duration_since(at) >= MANAGED_HUD_SAMPLE_MAX_AGE);
+        if fps_expired { app.overlay.managed_game_hud.hook_sample = None; }
+        let current_curve = managed_key.zip(app.overlay.present_history.scope).is_some_and(|(key, scope)|
+            key.app_id == scope.app_id && key.launch_revision == scope.playing_revision
+            && key.output_generation == scope.output_generation
+            && app.overlay.managed_game_hud.selection(key, true)
+                == Some((PerfOverlayLevel::FullVertical, ManagedGameHudPath::Hook)));
+        let obsolete = !current_curve && !app.overlay.present_history.frames.is_empty();
+        if obsolete { app.overlay.present_history.clear(); }
+        app.overlay.present_history.service_expiry(now, fps_delay, fps_expired || obsolete,
+            |delay| ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT), || s.wake_now());
     }
     let feedback_only = suppress_passive_in_drm();
     let toast_sig = overlay_toast_signature(app.overlay.hud_quiet.allowed(&app.toasts), app.prefs.hide_chat_previews, feedback_only);
@@ -9641,6 +9745,21 @@ mod overlay_return_tests {
             key, physical_key: None, pressed: true, repeat,
             modifiers: if key == Key::Tab { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
         }
+    }
+
+    #[test]
+    fn w53_real_close_consumes_one_overlay_visit_before_async_ipc() {
+        let mut overlay = running_stop_overlay();
+        let mut inbox = Vec::new();
+        overlay.close_with_restore_using(true, |id| { inbox.push(id); true });
+        assert!(!overlay.open && !overlay.suspended && inbox == [570]); // worker has not run
+        overlay.close_with_restore_using(true, |_| panic!("closed visit must not replay"));
+        overlay.open = true;
+        overlay.suspended = true;
+        overlay.close_with_restore_using(true, |_| panic!("suspended visit has no return"));
+        overlay.open = true;
+        overlay.close_with_restore_using(false, |_| panic!("teardown must not return focus"));
+        assert!(!overlay.open && inbox == [570]);
     }
 
     fn running_stop_overlay() -> Overlay {
