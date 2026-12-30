@@ -1,5 +1,6 @@
 //! Ordered Steam controller documents and the legacy bindings shared by the
 //! desktop editor and the game bridge.
+mod action_set_copy;
 use crate::{Obj, Value};
 use std::collections::HashMap;
 
