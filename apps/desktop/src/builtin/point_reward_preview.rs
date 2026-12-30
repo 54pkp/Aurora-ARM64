@@ -1,7 +1,8 @@
-//! Read-only public Points Shop reward detail. No purchase/redeem commands.
+//! Read-only Points Shop reward detail. No purchase/redeem commands.
 use super::{fmt_points, kind_name, shop_url};
 use egui::{Align, CornerRadius, Rect, Ui, vec2};
 use i18n::t;
+use model::PointRewardReadback;
 use store::points::{RewardItem,RewardKey,class};
 use ui::{Theme,icons,widgets as w};
 
@@ -69,7 +70,7 @@ pub(super) fn price(item:&RewardItem)->String {
 }
 
 pub(super) fn show(ui:&mut Ui,t:&Theme,preview:&mut Preview,back:bool,confirm:bool,
-    horizontal:Option<i8>,active:bool,neutral:bool)->Choice
+    horizontal:Option<i8>,active:bool,neutral:bool,readback:PointRewardReadback)->Choice
 {
     if back&&active {return Choice::Back;}
     // Opening a reward may be the end of a press or touch. A neutral actual
@@ -137,9 +138,14 @@ pub(super) fn show(ui:&mut Ui,t:&Theme,preview:&mut Preview,back:bool,confirm:bo
             ui.add_space(10.0);
             ui.add(egui::Label::new(w::text(&item.description,15.0,t.text)).wrap().selectable(false));
         }
-        // A public listing cannot attest to this account's ownership or
-        // eligibility. Don't derive either from quote or game ownership.
-        ui.label(w::text(t!("Ownership and eligibility are not verified here"),12.0,t.text_dim));
+        // Only current authenticated evidence may lift Unknown. Even a
+        // verified owned/equipped item does not prove purchase eligibility.
+        let status = match readback {
+            PointRewardReadback::Unknown => t!("Ownership and eligibility are not verified here"),
+            PointRewardReadback::Owned => t!("Owned. Eligibility is not verified here"),
+            PointRewardReadback::Equipped => t!("Owned and equipped in the last verified profile read"),
+        };
+        ui.label(w::text(status,12.0,t.text_dim));
         ui.label(w::text(format!("{}: {}",t!("Item"),key.defid),12.0,t.text_dim));
     });
     choice
