@@ -101,9 +101,9 @@ fn reason_label(reason: Reason) -> &'static str {
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage { Offer, Reasons(u8), Confirm(Choice), Result, Hidden }
+enum Stage { Offer, Reasons(u8), Confirm(Choice), Rechecking, Result, Hidden }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Intent { Agree, Disagree, Ignore, Toggle(usize), ReviewReasons, Confirm, Close }
+enum Intent { Agree, Disagree, Ignore, Toggle(usize), ReviewReasons, Confirm, Retry, Close }
 fn choice_for_reasons(bits: u8) -> Choice {
     Choice::Disagree(Reasons::selected(REASONS.into_iter().enumerate()
         .filter(|(index, _)| bits & (1 << *index) != 0).map(|(_, reason)| reason)))
@@ -115,8 +115,16 @@ fn observed(event: Event) -> Option<State> {
         _ => None,
     }
 }
+// A new read may replace a definitively failed visit, never an ambiguous
+// write or a retired scope. This is not permission to replay a submission.
+fn can_recheck(stage: Stage, event: Event) -> bool {
+    stage == Stage::Result && matches!(event, Event::Failed(
+        Error::Busy | Error::Changed | Error::InvalidResponse | Error::Unavailable | Error::Rejected(_)
+    ))
+}
 fn result_label(event: Event) -> Option<&'static str> {
     match event {
+        Event::Loading => Some(t!("Checking…")),
         Event::Submitting => Some(t!("Submitting feedback…")),
         Event::AlreadyRecordedOpinion(_) => Some(t!("This opinion is already recorded.")),
         Event::ConfirmedOpinion(_) => Some(t!("Steam confirmed your opinion.")),
@@ -195,7 +203,8 @@ impl DetailVisit {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 if self.event == Event::Submitting { self.set_stage(Stage::Result); }
             }
-            Event::ConfirmedOpinion(_) | Event::AlreadyRecordedOpinion(_) | Event::Failed(_) if self.offered => {
+            Event::ConfirmedOpinion(_) | Event::AlreadyRecordedOpinion(_) | Event::Failed(_)
+                if self.offered || self.stage == Stage::Rechecking => {
                 self.review = None; self.set_stage(Stage::Result);
             }
             Event::Failed(error) if self.host == Host::Properties => {
@@ -210,8 +219,31 @@ impl DetailVisit {
         let tag = match self.host { Host::Detail => "detail-compat-feedback", Host::Properties => "properties-compat-feedback" };
         Id::new((tag, self.scope.visit, self.revision, index))
     }
+    fn action_row_id(&self, index: usize, intent: Intent) -> Id {
+        let id = self.row_id(index);
+        // Retry can replace Close at index zero with the same geometry.
+        // Do not let a press armed on Close become a new read.
+        if intent == Intent::Retry { id.with("feedback-recheck") } else { id }
+    }
     fn stage_owns_focus(&self, id: Id) -> bool {
-        (0..self.controls().len()).any(|index| self.row_id(index) == id)
+        self.controls().into_iter().enumerate()
+            .any(|(index, (_, _, intent))| self.action_row_id(index, intent) == id)
+    }
+    fn recheck(&mut self, state: &client::State) -> Option<client::Command> {
+        if !can_recheck(self.stage, self.event) { return None; }
+        let (view, command) = state.open_compatibility_feedback(self.scope.app)?;
+        let scope = self.scope;
+        let host = self.host;
+        let opener = self.opener;
+        let revision = self.revision.wrapping_add(1);
+        self.withdraw();
+        // The former inbox, opinion, review proof and painted rows are
+        // dropped. Only the current scope and the original focus return survive.
+        *self = Self::for_host(scope, view, host);
+        self.stage = Stage::Rechecking;
+        self.opener = opener;
+        self.revision = revision;
+        Some(command)
     }
     fn begin_review(&mut self, state: &client::State, choice: Choice) {
         if let Some(review) = self.view.as_mut().and_then(|v| v.review(state, self.scope.app, choice)) {
@@ -255,7 +287,8 @@ impl DetailVisit {
                 rows
             }
             Stage::Confirm(_) => vec![(t!("Confirm"), None, Intent::Confirm)],
-            Stage::Result => Vec::new(),
+            Stage::Result if can_recheck(self.stage, self.event) => vec![(t!("Retry"), None, Intent::Retry)],
+            Stage::Result | Stage::Rechecking => Vec::new(),
             Stage::Hidden => return Vec::new(),
         };
         rows.push((t!("Close"), None, Intent::Close));
@@ -266,7 +299,7 @@ impl DetailVisit {
             Stage::Offer => t!("Do you agree with this game's compatibility rating?"),
             Stage::Reasons(_) => t!("What issues did you experience?"),
             Stage::Confirm(_) => t!("Review compatibility feedback"),
-            Stage::Result => t!("Compatibility feedback"),
+            Stage::Result | Stage::Rechecking => t!("Compatibility feedback"),
             Stage::Hidden => "",
         }
     }
@@ -301,7 +334,14 @@ impl DetailVisit {
             self.current_rows.clear();
             return 0.0;
         }
-        if !self.owns_focus(bp.focus.current) && bp.focus.current.is_some() { self.opener = bp.focus.current; }
+        // A new revision may already own controller focus before its first
+        // paint. Never mistake that feedback action for the outside opener.
+        if self.stage == Stage::Offer && self.opener.is_none()
+            && let Some(id) = bp.focus.current
+            && !self.owns_focus(Some(id)) && !self.stage_owns_focus(id)
+        {
+            self.opener = Some(id);
+        }
         let p = ui.painter().with_clip_rect(clip);
         let pad = 12.0 * s;
         let mut y = area.top() + pad;
@@ -327,7 +367,7 @@ impl DetailVisit {
             let text = match selected { Some(true) => format!("✓  {label}"), Some(false) => format!("□  {label}"), None => label.to_owned() };
             let galley = wrapped(&p, &text, ui::widgets::font_semibold(19.0 * s), width - 2.0 * pad, SpPalette::HIGH_EMPHASIS);
             let row = Rect::from_min_size(pos2(area.left(), y), vec2(width, (48.0 * s).max(galley.size().y + 16.0 * s)));
-            let id = self.row_id(index);
+            let id = self.action_row_id(index, intent);
             self.owned_ids.push(id);
             let complete = row.is_positive() && clip.contains_rect(row);
             let controller = active && first && bp.recording_fresh_a && bp.focus.controller_press_on(id)
@@ -354,7 +394,7 @@ impl DetailVisit {
         if active && first && self.visible && (stable || neutral) {
             self.presented = Some(Presented { frame, rows: self.current_rows.clone() });
         }
-        if stable && active && first && !(self.host == Host::Properties && ambiguous) {
+        if stable && active && first && !ambiguous {
             self.intent = activated;
         }
         (y - area.top() + pad).max(0.0)
@@ -457,7 +497,14 @@ pub(super) fn finish(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, allow: boo
 }
 
 fn apply_current_intent(bp: &mut BigPicture, f: &mut Frame<'_>, visit: &mut DetailVisit, intent: Intent, revision: u64) {
-    if let Some(command) = visit.apply(&f.app.state, intent) { f.app.client.send(command); }
+    let command = if intent == Intent::Retry {
+        // Only reached after the host's exact-live scope and freshly painted
+        // input checks, and a fresh poll of the terminal event.
+        visit.recheck(&f.app.state)
+    } else {
+        visit.apply(&f.app.state, intent)
+    };
+    if let Some(command) = command { f.app.client.send(command); }
     if visit.revision != revision && visit.stage != Stage::Hidden {
         let next = visit.row_id(match intent { Intent::Toggle(index) => index, _ => 0 });
         retire_feedback_press(bp, Some(next));
@@ -651,7 +698,7 @@ fn consume_properties_back(bp: &mut BigPicture) -> bool {
     let owns = properties_uncovered(bp) && visit.selected && !visit.blocked
         && bp.page() == Page::GameManage(visit.flow.scope.app) && bp.page_focus_epoch == visit.flow.scope.visit
         && bp.manage.property_tab == GamePropertiesTab::Feedback && visit.flow.visible
-        && matches!(visit.flow.stage, Stage::Reasons(_) | Stage::Confirm(_) | Stage::Result);
+        && matches!(visit.flow.stage, Stage::Reasons(_) | Stage::Confirm(_) | Stage::Rechecking | Stage::Result);
     if owns {
         visit.withdraw();
         retire_feedback_press(bp, Some(GamePropertiesTab::Feedback.id()));
@@ -679,6 +726,41 @@ mod tests {
         drop(opening); // All tests discard the real read command; no network.
         let flow = DetailVisit::for_host(scope, view, Host::Properties);
         (bp, state, PropertiesVisit { flow, eligible: true, selected: true, blocked: false, unverified: false })
+    }
+
+    #[test]
+    fn w52_store_feedback_recheck_is_explicit_read_and_retires_old_review_and_target() {
+        for host in [Host::Detail, Host::Properties] {
+            let (_, state, properties) = property_fixture();
+            let scope = properties.flow.scope;
+            let mut v = properties.flow;
+            v.host = host;
+            let opener = Id::new("synthetic-opener");
+            v.opener = Some(opener);
+            v.stage = Stage::Result;
+            let close = v.action_row_id(0, Intent::Close);
+            assert_ne!(close, v.action_row_id(0, Intent::Retry));
+            for error in [Error::Unverified, Error::Expired, Error::NotEligible, Error::AlreadyHandled] {
+                v.event = Event::Failed(error);
+                assert!(v.controls().iter().all(|(_, _, action)| *action != Intent::Retry));
+                assert!(v.recheck(&state).is_none());
+            }
+            v.event = Event::Failed(Error::Changed);
+            assert!(v.controls().iter().any(|(_, _, action)| *action == Intent::Retry));
+            let read = v.recheck(&state).expect("synthetic read only");
+            drop(read);
+            assert!(v.scope == scope && v.host == host);
+            assert!(v.stage == Stage::Rechecking);
+            assert_eq!(v.opener, Some(opener));
+            assert!(v.event == Event::Loading && v.review.is_none() && !v.offered);
+            assert!(v.intent.is_none() && v.presented.is_none());
+            assert!(v.recheck(&state).is_none());
+            assert!(v.apply(&state, Intent::Confirm).is_none());
+            let offline = client::State::default();
+            v.stage = Stage::Result;
+            v.event = Event::Failed(Error::Busy);
+            assert!(v.recheck(&offline).is_none());
+        }
     }
 
     #[test]
