@@ -16727,15 +16727,35 @@ mod w52_osk_position_visit_tests {
         let mut state=w41_steam_fixture();
         state.apply_preferences(saved.clone());
         state.sync_target(Id::unique("touch-globe"),"");
-        assert!(w52_globe_receipt_frame(&ctx,&mut state,1.0,OskInput::default(),vec![],false).1.is_none());
-        let pos=w41_cap_rect(&state,Id::unique(("bp-osk-k",4usize,1usize))).center();
-        assert!(w52_globe_receipt_frame(&ctx,&mut state,1.1,OskInput::default(),w18_osk_pointer_edge(pos,true),false).1.is_none());
-        let (actions, receipt)=w52_globe_receipt_frame(&ctx,&mut state,1.2,OskInput::default(),w18_osk_pointer_edge(pos,false),false);
+        let globe=Id::unique(("bp-osk-k",4usize,1usize));
+        let frame=|state: &mut OskState, now, events| {
+            w52_globe_receipt_frame(&ctx,state,now,OskInput::default(),events,false)
+        };
+        assert!(frame(&mut state,1.0,vec![]).1.is_none());
+        assert!(w41_cap_rect(&state,globe).is_positive());
+        // Egui resolves a down against the previous pass's real widgets.
+        // A cold Area sizing pass reports logical caps before its live
+        // pointer registration. Settle one more actual neutral frame,
+        // just as the real multi-language touch cycle does.
+        assert!(frame(&mut state,1.05,vec![]).1.is_none());
+        let settled=w41_cap_rect(&state,globe);
+        assert!(settled.is_positive());
+        let pos=settled.center();
+        // A release alone is never a fresh visible-selection press witness.
+        let (actions, receipt)=frame(&mut state,1.1,w18_osk_pointer_edge(pos,false));
+        assert!(actions.is_empty() && receipt.is_none());
+        assert_eq!(state.current_language(),Ru);
+        assert_eq!(w41_cap_rect(&state,globe),settled, "fresh down follows the same live painted cap");
+        assert!(frame(&mut state,1.2,w18_osk_pointer_edge(pos,true)).1.is_none());
+        let (actions, receipt)=frame(&mut state,1.3,w18_osk_pointer_edge(pos,false));
         assert!(actions.is_empty());
         let receipt=receipt.expect("current real globe touch release");
         assert_eq!((receipt.from,receipt.to),(Ru,En));
+        assert_eq!(receipt.before,saved);
+        assert_eq!(state.current_language(),En);
         assert_eq!(state.prefs,saved);
-        assert!(w52_globe_receipt_frame(&ctx,&mut state,1.3,OskInput::default(),vec![],false).1.is_none());
+        let (actions, receipt)=frame(&mut state,1.4,vec![]);
+        assert!(actions.is_empty() && receipt.is_none());
     }
 
     #[test]
