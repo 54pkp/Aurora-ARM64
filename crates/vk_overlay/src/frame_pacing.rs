@@ -102,6 +102,9 @@ struct Source {
 struct Lease {
     permit: FramePacingPermit,
     last_call: Option<Instant>,
+    // Rounding only, in units of 1/target_fps nanoseconds. Never credit
+    // actual scheduler/driver lateness towards the next frame.
+    rounding_credit: u32,
     busy: bool,
 }
 
@@ -224,6 +227,7 @@ impl State {
         self.lease = Some(Lease {
             permit,
             last_call: None,
+            rounding_credit: 0,
             busy: false,
         });
         Armed
@@ -329,16 +333,28 @@ impl State {
         lease.busy = false;
         if !accepted {
             lease.last_call = None;
+            lease.rounding_credit = 0;
             self.evidence.clear();
             return;
         }
         let previous = lease.last_call.replace(call.before);
         let Some(interval) = previous.and_then(|t| call.before.checked_duration_since(t)) else {
+            lease.rounding_credit = 0;
             return;
+        };
+        let Some((step, next_credit)) = frame_step(lease.permit.target_fps, lease.rounding_credit)
+        else { return };
+        // Advance once at the accepted driver call (never on a heartbeat,
+        // spurious wake or control reply). A skipped whole slot starts a
+        // fresh sequence at the actual call: there is no time debt.
+        lease.rounding_credit = if interval >= step && interval < step * 2 {
+            next_credit
+        } else {
+            0
         };
         if wait.waited.is_zero()
             || !wait.deadline.is_some_and(|d| call.before >= d)
-            || !period(wait.permit.target_fps).is_some_and(|p| interval >= p)
+            || interval < step
         {
             return;
         }
@@ -369,10 +385,21 @@ fn nanos(value: Duration) -> u64 {
     value.as_nanos().min(u64::MAX as u128) as u64
 }
 
+// A sequence sums to ceil(N * 1e9 / fps) rather than N * ceil(1e9 / fps).
+// Each interval differs by at most a nanosecond. With a fresh lease the
+// first interval is still the conservative ceiling; no frame is budgeted
+// before its exact cumulative boundary, even for 90/120 Hz.
+fn frame_step(fps: u32, credit: u32) -> Option<(Duration, u32)> {
+    if !(24..=120).contains(&fps) || credit >= fps {
+        return None;
+    }
+    let units = 1_000_000_000u32 - credit;
+    let ns = units.div_ceil(fps);
+    Some((Duration::from_nanos(u64::from(ns)), ns * fps - units))
+}
+
 fn period(fps: u32) -> Option<Duration> {
-    (24..=120)
-        .contains(&fps)
-        .then(|| Duration::from_nanos(1_000_000_000u64.div_ceil(fps as u64)))
+    frame_step(fps, 0).map(|(step, _)| step)
 }
 
 fn deadline(last_call: Option<Instant>, now: Instant, period: Duration) -> Option<Instant> {
@@ -442,7 +469,8 @@ impl Controller {
             return None;
         }
         let permit = lease.permit;
-        let due = deadline(lease.last_call, now.mono, period(permit.target_fps)?);
+        let (step, _) = frame_step(permit.target_fps, lease.rounding_credit)?;
+        let due = deadline(lease.last_call, now.mono, step);
         lease.busy = true;
         let mut waited = Duration::ZERO;
         if let Some(due) = due {
@@ -779,6 +807,77 @@ mod tests {
         }
         for unsupported in [0, 1, 23, 121, u32::MAX] {
             assert_eq!(period(unsupported), None);
+        }
+    }
+
+    #[test]
+    fn m28w_exact_driver_boundaries_do_not_enter_a_fractional_tail_wait() {
+        // Exercise the actual wait -> finish boundary using only synthetic
+        // instants. Stop a regressed extra timed wait after its first wake.
+        let start = ClockSample::now();
+        for fps in 24..=120 {
+            let cap = ticket(1, fps);
+            let mut state = native_state(start.mono);
+            assert_eq!(state.install(cap, start.mono), FramePacingAdmission::Armed);
+            call(&mut state, cap, start.mono, None, Duration::ZERO, VK_SUCCESS, None);
+            let controller = Controller { state: Mutex::new(state), changed: Condvar::new() };
+            for tick in 1..=u64::from(fps) * 2 {
+                let offset = Duration::from_nanos((tick * 1_000_000_000).div_ceil(u64::from(fps)));
+                let at = start.advanced(offset, offset);
+                let reads = std::cell::Cell::new(0);
+                let wait = controller.wait(CHAIN, || CONNECTION, || true, || {
+                    let n = reads.get() + 1;
+                    reads.set(n);
+                    if n <= 2 { at } else { at.advanced(ACTIVE_WINDOW, ACTIVE_WINDOW) }
+                }).unwrap();
+                assert!(wait.deadline.is_none() && wait.waited.is_zero(),
+                    "spurious boundary sleep at {fps} fps, tick {tick}");
+                assert_eq!(reads.get(), 1);
+                let mut state = controller.lock();
+                let (wait, retired) = state.associate_wait(CHAIN, Some(wait));
+                assert!(!retired);
+                let epoch = state.clock_epoch;
+                state.finish(PresentCall { source: CHAIN, connection: CONNECTION, clock_epoch: epoch,
+                    before: at.mono, wait }, at.mono, VK_SUCCESS, None);
+                assert!(state.evidence.is_empty()); // no measured wait
+            }
+        }
+    }
+
+    #[test]
+    fn m28w_fraction_is_local_to_one_continuous_accepted_cadence() {
+        use FramePacingAdmission::Armed;
+        let now = Instant::now();
+        let mut s = native_state(now);
+        for (i, fps) in [90, 120, 59, 24].into_iter().enumerate() {
+            let cap = ticket((i as u64) * 2 + 1, fps);
+            let start = now + Duration::from_millis(i as u64 * 120);
+            assert_eq!(s.install(cap, start), Armed);
+            let lease = s.lease.as_ref().unwrap();
+            assert_eq!((lease.last_call, lease.rounding_credit), (None, 0));
+            call(&mut s, cap, start, None, Duration::ZERO, VK_SUCCESS, None);
+            let first = period(fps).unwrap();
+            let at = start + first;
+            call(&mut s, cap, at, Some(at), first, VK_SUCCESS, None);
+            let credit = s.lease.as_ref().unwrap().rounding_credit;
+            assert!(credit > 0 && credit < fps);
+            assert_eq!(s.install(cap, at + Duration::from_micros(50)), Armed);
+            assert_eq!(s.lease.as_ref().unwrap().rounding_credit, credit);
+            // A real measured floor-sized interval is eligible for readback
+            // only after the previous conservative ceiling provided credit.
+            let second = frame_step(fps, credit).unwrap().0;
+            let next = at + second;
+            call(&mut s, cap, next, Some(next), second, VK_SUCCESS, None);
+            assert_eq!(s.evidence.len(), 2);
+            assert_eq!(s.evidence.back().unwrap().interval_ns, nanos(second));
+            let late = next + first * 3;
+            call(&mut s, cap, late, None, Duration::ZERO, VK_SUCCESS, None);
+            let lease = s.lease.as_ref().unwrap();
+            assert_eq!((lease.last_call, lease.rounding_credit), (Some(late), 0));
+            assert_eq!(deadline(lease.last_call, late, frame_step(fps, lease.rounding_credit).unwrap().0),
+                Some(late + first));
+            assert_eq!(s.install(ticket(cap.request_id + 1, 0), late + Duration::from_micros(50)), Armed);
+            assert!(s.lease.is_none() && s.evidence.is_empty());
         }
     }
 
