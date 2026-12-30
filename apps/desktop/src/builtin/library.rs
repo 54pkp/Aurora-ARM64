@@ -3496,6 +3496,93 @@ fn observed_build_needs_update(state:&client::State,g:&InstalledGame,build:u64,b
     build!=0&&latest.is_some_and(|b|b.build_id!=build)
 }
 
+/// Canonical non-Steam compatibility runtime catalog.
+/// `None` is always Default; when `include_linux_tools` is true, Native,
+/// Proton (Default), and discovered Proton/compat builds follow in order.
+pub(crate) fn non_steam_runtime_catalog_from(
+    include_linux_tools: bool,
+    builds: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(Option<String>, String)> {
+    let mut compatible = vec![(None, t!("Default").to_owned())];
+    if include_linux_tools {
+        compatible.push((Some(client::NATIVE.to_owned()), t!("Native").to_owned()));
+        compatible.push((Some(client::DEFAULT_PROTON.to_owned()), "Proton (Default)".to_owned()));
+        for (key, title) in builds {
+            if !valid_shortcut_pin_shape(&key) {
+                continue;
+            }
+            if !compatible.iter().any(|(pin, _)| pin.as_deref() == Some(key.as_str())) {
+                compatible.push((Some(key), title));
+            }
+        }
+    }
+    compatible
+}
+
+pub(crate) fn active_non_steam_runtime_catalog() -> Vec<(Option<String>, String)> {
+    #[cfg(not(windows))]
+    {
+        non_steam_runtime_catalog_from(true, client::proton_builds())
+    }
+    #[cfg(windows)]
+    {
+        non_steam_runtime_catalog_from(false, std::iter::empty())
+    }
+}
+
+fn valid_shortcut_pin_shape(pin: &str) -> bool {
+    !pin.is_empty() && pin.len() <= 256
+        && !pin.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+}
+
+/// Shareable, immutable Big Picture snapshot of Favorites, Hidden, account
+/// static collections, and (on ARM64) dynamic collection sources. Hot scroll
+/// frames reuse the same `Arc` and monotonic `generation` in O(1) without
+/// cloning sets/members or re-sorting collections.
+#[derive(Clone, Debug)]
+pub(crate) struct BpCollectionSnapshot {
+    pub(crate) generation: u64,
+    pub(crate) collection_rev: u64,
+    pub(crate) favorites: Arc<BTreeSet<AppId>>,
+    pub(crate) hidden: Arc<BTreeSet<AppId>>,
+    pub(crate) collections: Arc<Vec<(String, String, BTreeSet<AppId>, bool)>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) dynamic: Arc<Vec<(bool, archive::DynamicCollection)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BpCollectionSnapshotStamp {
+    collection_rev: u64,
+    visible: bool,
+    demo: bool,
+    owner: SteamId,
+    login: u64,
+    online: bool,
+    logged_in: bool,
+    state_demo: bool,
+    account: Option<SteamId>,
+    hide_collections: bool,
+    collections_loaded: bool,
+    base_owner: Option<SteamId>,
+    favorites_len: usize,
+    hidden_len: usize,
+    collections_len: usize,
+    base_len: usize,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    collection_owner: Option<SteamId>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    collection_demo: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    device_groups_view: Option<(usize, usize)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    account_dynamic_ptr: usize,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    account_dynamic_len: usize,
+}
+
+static NEXT_BP_COLLECTION_SNAPSHOT_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Default)]
 pub struct Library {
     recent_history_read: Option<RecentHistoryRead>,
@@ -3578,6 +3665,11 @@ pub struct Library {
     /// Games to put on the desktop once their install finishes.
     collections: Vec<Collection>,
     collections_rev: u64,
+    bp_collection_snapshot: Option<(BpCollectionSnapshotStamp, Arc<BpCollectionSnapshot>)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    private_games_rev: u64,
+    #[cfg(test)]
+    bp_collection_snapshot_builds: usize,
     hide_collections: bool,
     collapsed_groups: BTreeSet<String>,
     collections_view: Option<CollectionsView>,
@@ -3891,9 +3983,9 @@ impl Extension for Library {
                 self.qa_verify_epoch = None;
                 self.reports.clear();
                 self.switch_collections(None);
-                self.bump_collections_rev();
                 self.account = None;
             }
+            self.bump_collections_rev();
         }
         // An uninstall can end while another page is open.
         self.finish_uninstalls(ctx);
@@ -3984,7 +4076,6 @@ impl Extension for Library {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     self.switch_collections((ctx.state.account != "demo").then_some(*steam_id));
-                    self.bump_collections_rev();
                     self.collection_demo = ctx.state.account == "demo";
                     self.invalidate_qa_check(3029110);
                     self.qa_verify_epoch = (!self.collection_demo).then(|| client::session::qa_verify::new_account_epoch(*steam_id)).flatten();
@@ -4014,6 +4105,7 @@ impl Extension for Library {
                 self.collections_loaded = false;
                 self.collections_saving = false;
                 self.collections_retry = None;
+                self.bump_collections_rev();
                 self.send_cloud_settings(ctx);
                 if !client::STANDALONE_ARM || (*steam_id != 0 && ctx.state.online() && ctx.state.account != "demo") {
                     ctx.send(Command::LoadSteamCollections);
@@ -4030,6 +4122,7 @@ impl Extension for Library {
                 self.plugin_selected = None;
                 self.account = None;
                 self.clear_plugin_shortcuts();
+                self.bump_collections_rev();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     self.builds.clear();
@@ -4044,6 +4137,7 @@ impl Extension for Library {
             }
             client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })
             | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_) => {
+                self.bump_collections_rev();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     self.auto_queued.retain_pending(|_, _, _| false);
@@ -4094,7 +4188,10 @@ impl Extension for Library {
                 self.merge_steam_collections(list);
                 // Keep filter-backed Steam collections separately, out of the static save/delete path.
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                self.record_dynamic_collections(ctx.state.steam_id, list);
+                {
+                    self.record_dynamic_collections(ctx.state.steam_id, list);
+                    self.bump_collections_rev();
+                }
             }
             client::Event::SteamCollectionsSaved { save, delete, result } => {
                 // A retired save must not advance a newly opened account baseline.
@@ -4118,6 +4215,7 @@ impl Extension for Library {
                                 base.remove(id);
                             }
                         }
+                        self.bump_collections_rev();
                     }
                     Err(e) => {
                         if self.collections_retry.is_none() {
@@ -4472,6 +4570,10 @@ impl Extension for Library {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.restore_collection_profiles(saved.collection_owner, saved.parked_collections, saved.device_collections);
         self.bump_collections_rev();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.private_games_rev = self.private_games_rev.wrapping_add(1);
+        }
         self.through_steam = saved.through_steam;
         client::launch_through_steam(self.through_steam && !client::STANDALONE_ARM);
         self.sync_controller_overrides();
@@ -7290,7 +7392,17 @@ impl Library {
     /// atomic storage and exact readback, so errors never re-anchor the UI.
     pub(crate) fn commit_shortcut_properties(&mut self, expected: &ShortcutPropertyDraft,
         values: ShortcutPropertyValues) -> Result<egui::Id, &'static str> {
-        self.commit_shortcut_properties_with(expected, values, |before, after| {
+        let catalog = (values.pin != expected.values.pin).then(active_non_steam_runtime_catalog);
+        self.commit_shortcut_properties_in_catalog(expected, values, catalog.as_deref())
+    }
+
+    pub(crate) fn commit_shortcut_properties_in_catalog(
+        &mut self,
+        expected: &ShortcutPropertyDraft,
+        values: ShortcutPropertyValues,
+        active_catalog: Option<&[(Option<String>, String)]>,
+    ) -> Result<egui::Id, &'static str> {
+        self.commit_shortcut_properties_with_catalog(expected, values, active_catalog, |before, after| {
             #[cfg(not(test))]
             before.commit(&client::store::config_dir(), after).map_err(|_| "Could not save shortcut properties.")?;
             #[cfg(test)]
@@ -7299,8 +7411,18 @@ impl Library {
         })
     }
 
+    #[cfg(test)]
     fn commit_shortcut_properties_with(&mut self, expected: &ShortcutPropertyDraft,
+        values: ShortcutPropertyValues,
+        persist: impl FnOnce(&ShortcutPropertyBook, &ShortcutPropertyBook) -> Result<(), &'static str>,
+    ) -> Result<egui::Id, &'static str> {
+        let catalog = (values.pin != expected.values.pin).then(active_non_steam_runtime_catalog);
+        self.commit_shortcut_properties_with_catalog(expected, values, catalog.as_deref(), persist)
+    }
+
+    fn commit_shortcut_properties_with_catalog(&mut self, expected: &ShortcutPropertyDraft,
         mut values: ShortcutPropertyValues,
+        active_catalog: Option<&[(Option<String>, String)]>,
         persist: impl FnOnce(&ShortcutPropertyBook, &ShortcutPropertyBook) -> Result<(), &'static str>,
     ) -> Result<egui::Id, &'static str> {
         if self.shortcut_property_draft(expected.owner, expected.key).as_ref() != Some(expected) {
@@ -7330,9 +7452,19 @@ impl Library {
                 return Err(t!("Choose a program and enter a name."));
             }
         }
-        if values.pin.as_ref().is_some_and(|pin| pin.is_empty() || pin.len() > 256
-            || pin.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))) {
-            return Err(t!("No matching games"));
+        // Only verify pin shape and exact active-catalog membership when the
+        // compatibility pin is actually changing. An existing unavailable stored
+        // pin must survive unrelated text or cover edits untouched.
+        if values.pin != expected.values.pin {
+            if values.pin.as_ref().is_some_and(|pin| !valid_shortcut_pin_shape(pin)) {
+                return Err(t!("No matching games"));
+            }
+            let Some(catalog) = active_catalog else {
+                return Err(t!("No matching games"));
+            };
+            if !catalog.iter().any(|(pin, _)| pin == &values.pin) {
+                return Err(t!("No matching games"));
+            }
         }
         if values.cover != expected.values.cover {
             if let Some(Some(raw)) = &values.cover {
@@ -13369,10 +13501,15 @@ mod themed_library_tests {
         let mut changed = original.values.clone();
         changed.args.clear();
         changed.pin = Some("fixture-tool".into());
-        assert!(library.commit_shortcut_properties_with(&original, changed.clone(), |_, _| Err("synthetic IO")).is_err());
+        let catalog = non_steam_runtime_catalog_from(true, [("fixture-tool".into(), "Fixture Tool".into())]);
+        let missing_catalog = non_steam_runtime_catalog_from(true, std::iter::empty());
+        assert!(library.commit_shortcut_properties_with_catalog(&original, changed.clone(), Some(&missing_catalog), |_, _| {
+            panic!("changed pin absent from active catalog must not persist")
+        }).is_err());
+        assert!(library.commit_shortcut_properties_with_catalog(&original, changed.clone(), Some(&catalog), |_, _| Err("synthetic IO")).is_err());
         assert_eq!(library.shortcut_property_draft(7, row.key()), Some(original.clone()));
         assert_eq!(library.custom[1].property_values(), other.property_values());
-        let key = library.commit_shortcut_properties_with(&original, changed.clone(), |before, after| {
+        let key = library.commit_shortcut_properties_with_catalog(&original, changed.clone(), Some(&catalog), |before, after| {
             assert!(before.records.is_empty());
             assert_eq!(after.records.len(), 1);
             Ok(())
@@ -14979,6 +15116,7 @@ impl Library {
 
     fn bump_collections_rev(&mut self) {
         self.collections_rev = self.collections_rev.wrapping_add(1);
+        self.bp_collection_snapshot = None;
     }
 
     fn sync_download_sets(&mut self, state: &client::State) {
@@ -15048,7 +15186,16 @@ impl Library {
         if id != 0 {
             let settings = self.games.entry(id).or_default();
             settings.private = !settings.private;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                self.private_games_rev = self.private_games_rev.wrapping_add(1);
+            }
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn private_games_rev(&self) -> u64 {
+        self.private_games_rev
     }
 
     /// A stale Game Mode page must never display or edit the next user's library.
@@ -15129,6 +15276,102 @@ impl Library {
 
     pub(crate) fn hidden_set(&self) -> BTreeSet<AppId> {
         self.hidden.clone()
+    }
+
+    fn bp_collection_snapshot_stamp(
+        &self,
+        state: &client::State,
+        demo: bool,
+        visible: bool,
+    ) -> BpCollectionSnapshotStamp {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let account_dynamic = self.account_dynamic_collections(state);
+        BpCollectionSnapshotStamp {
+            collection_rev: self.collections_rev,
+            visible,
+            demo,
+            owner: state.steam_id,
+            login: state.launch_epoch,
+            online: state.online(),
+            logged_in: state.phase == client::state::Phase::LoggedIn,
+            state_demo: state.account == "demo",
+            account: self.account,
+            hide_collections: self.hide_collections,
+            collections_loaded: self.collections_loaded,
+            base_owner: self.collections_base.as_ref().map(|(who, _)| *who),
+            favorites_len: self.favorites.len(),
+            hidden_len: self.hidden.len(),
+            collections_len: self.collections.len(),
+            base_len: self.collections_base.as_ref().map_or(0, |(_, base)| base.len()),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            collection_owner: self.collection_owner,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            collection_demo: self.collection_demo,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            device_groups_view: self.device_groups(state).map(|arc| (Arc::as_ptr(&arc) as usize, arc.len())),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            account_dynamic_ptr: account_dynamic.as_ptr() as usize,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            account_dynamic_len: account_dynamic.len(),
+        }
+    }
+
+    /// Shareable, immutable Big Picture snapshot of Favorites, Hidden, account
+    /// collections and (on ARM64) dynamic collection sources. Hot scroll frames
+    /// return the existing `Arc` in O(1) without cloning sets/members or sorting.
+    pub(crate) fn bp_collection_snapshot(
+        &mut self,
+        state: &client::State,
+        demo: bool,
+        visible: bool,
+    ) -> Arc<BpCollectionSnapshot> {
+        let stamp = self.bp_collection_snapshot_stamp(state, demo, visible);
+        if let Some((cached, snapshot)) = &self.bp_collection_snapshot
+            && *cached == stamp
+        {
+            return Arc::clone(snapshot);
+        }
+        #[cfg(test)]
+        {
+            self.bp_collection_snapshot_builds += 1;
+        }
+        let collections = if visible { self.bp_account_collection_rows(state) } else { Vec::new() };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let dynamic = if !demo && state.steam_id != 0 {
+            self.bp_dynamic_collection_sources(state)
+        } else {
+            Vec::new()
+        };
+        let snapshot = Arc::new(BpCollectionSnapshot {
+            generation: NEXT_BP_COLLECTION_SNAPSHOT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            collection_rev: self.collections_rev,
+            favorites: Arc::new(self.favorites.clone()),
+            hidden: Arc::new(self.hidden.clone()),
+            collections: Arc::new(collections),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            dynamic: Arc::new(dynamic),
+        });
+        let stamp = self.bp_collection_snapshot_stamp(state, demo, visible);
+        self.bp_collection_snapshot = Some((stamp, Arc::clone(&snapshot)));
+        snapshot
+    }
+
+    pub(crate) fn empty_bp_collection_snapshot() -> Arc<BpCollectionSnapshot> {
+        static EMPTY: std::sync::OnceLock<Arc<BpCollectionSnapshot>> = std::sync::OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| Arc::new(BpCollectionSnapshot {
+            generation: 0,
+            collection_rev: 0,
+            favorites: Arc::new(BTreeSet::new()),
+            hidden: Arc::new(BTreeSet::new()),
+            collections: Arc::new(Vec::new()),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            dynamic: Arc::new(Vec::new()),
+        })))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bp_collection_snapshot_builds(&self) -> usize {
+        self.bp_collection_snapshot_builds
     }
 
     /// Steam IDs identify signed-in static collection snapshots, for display only.
@@ -16573,7 +16816,13 @@ mod w93_a2_plugin_shortcut_tests {
         let expected = library.shortcut_property_draft(OWNER, key).unwrap();
         let mut values = expected.values.clone();
         values.pin = Some("lepton_armada".into());
-        library.commit_shortcut_properties(&expected, values).unwrap();
+        let active_catalog = non_steam_runtime_catalog_from(
+            true,
+            [("lepton_armada".into(), "Lepton Armada".into())],
+        );
+        let empty_catalog = non_steam_runtime_catalog_from(true, std::iter::empty());
+        assert!(library.commit_shortcut_properties_in_catalog(&expected, values.clone(), Some(&empty_catalog)).is_err());
+        library.commit_shortcut_properties_in_catalog(&expected, values, Some(&active_catalog)).unwrap();
 
         // 1. Verify %command% + compatTool ("lepton_armada") propagation into ResolvedShortcutLaunch.
         let emu = library.resolve_shortcut_launch_by_app_id(EMU_APP_ID).expect("emu shortcut resolved");
@@ -17429,4 +17678,346 @@ mod w14_dlc_transaction_tests {
         assert!(!lib.save_verified_dlc_preferences(&frozen),"late/replayed review fails the saved-preference CAS");
     }
 
+}
+
+#[cfg(test)]
+mod m29l_library_facets_tests {
+    use super::*;
+
+    #[test]
+    fn m29l_bp_collection_snapshot_5000_games_50_collections_hot_scroll_and_invalidation() {
+        let owner = model::account_to_steam_id(92_000_053);
+        let mut state = client::State::default();
+        let login = client::Event::LoggedIn { steam_id: owner, account: "m29l_hot".into() };
+        state.apply(&login);
+        state.apply(&client::Event::LaunchEpoch { owner, epoch: 7 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+
+        let mut lib = Library::default();
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&login, &mut ctx);
+        }
+
+        // Seed 5,000 games across 50 confirmed Steam collections (100 games each),
+        // plus 200 favorites and 50 hidden games.
+        let mut remote_list: Vec<model::SteamCollection> = Vec::with_capacity(52);
+        remote_list.push(model::SteamCollection {
+            id: "favorite".into(),
+            name: String::new(),
+            games: (1..=200).collect(),
+            dynamic: false,
+        });
+        remote_list.push(model::SteamCollection {
+            id: "hidden".into(),
+            name: String::new(),
+            games: (501..=550).collect(),
+            dynamic: false,
+        });
+        for c in 0..50_u32 {
+            let start = c * 100 + 1;
+            remote_list.push(model::SteamCollection {
+                id: format!("uc-m29l-{c:02}"),
+                name: format!("Collection {c:02}"),
+                games: (start..start + 100).collect(),
+                dynamic: false,
+            });
+        }
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&client::Event::SteamCollections(Ok(remote_list)), &mut ctx);
+        }
+
+        // Cold build creates exactly 1 snapshot covering all 50 confirmed collections, favorites, and hidden.
+        let cold = lib.bp_collection_snapshot(&state, false, true);
+        assert_eq!(lib.bp_collection_snapshot_builds(), 1);
+        assert_eq!(cold.favorites.len(), 200);
+        assert_eq!(cold.hidden.len(), 50);
+        assert_eq!(cold.collections.len(), 50);
+        assert_eq!(cold.collections[0].2.len(), 100);
+
+        // 200 consecutive hot scroll frames reuse the identical Arc without cloning or sorting.
+        for _ in 0..200 {
+            let warm = lib.bp_collection_snapshot(&state, false, true);
+            assert!(Arc::ptr_eq(&warm, &cold));
+            assert_eq!(warm.generation, cold.generation);
+        }
+        assert_eq!(lib.bp_collection_snapshot_builds(), 1);
+
+        // Same-length favorite content swap (remove 1, add 5001) immediately invalidates.
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(!lib.toggle_favorite(&mut ctx, 1));
+            assert!(lib.toggle_favorite(&mut ctx, 5001));
+        }
+        let after_fav = lib.bp_collection_snapshot(&state, false, true);
+        assert_eq!(lib.bp_collection_snapshot_builds(), 2);
+        assert_ne!(after_fav.generation, cold.generation);
+        assert_eq!(after_fav.favorites.len(), 200);
+        assert!(!after_fav.favorites.contains(&1));
+        assert!(after_fav.favorites.contains(&5001));
+
+        // Same-length hidden content swap (remove 501, add 5002) immediately invalidates.
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert!(!lib.toggle_hidden(&mut ctx, 501));
+            assert!(lib.toggle_hidden(&mut ctx, 5002));
+        }
+        let after_hidden = lib.bp_collection_snapshot(&state, false, true);
+        assert_eq!(lib.bp_collection_snapshot_builds(), 3);
+        assert_eq!(after_hidden.hidden.len(), 50);
+        assert!(!after_hidden.hidden.contains(&501));
+        assert!(after_hidden.hidden.contains(&5002));
+
+        // Confirmed remote same-length member swap via SteamCollectionsSaved immediately invalidates.
+        lib.collections_saving = true;
+        let swapped_games: BTreeSet<AppId> = (2..=100).chain(std::iter::once(5099)).collect();
+        assert_eq!(swapped_games.len(), 100);
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(
+                &client::Event::SteamCollectionsSaved {
+                    save: vec![(
+                        "uc-m29l-00".into(),
+                        client::collections::Entry {
+                            name: "Collection 00".into(),
+                            games: swapped_games.clone(),
+                        },
+                    )],
+                    delete: Vec::new(),
+                    result: Ok(()),
+                },
+                &mut ctx,
+            );
+        }
+        let after_saved = lib.bp_collection_snapshot(&state, false, true);
+        assert_eq!(lib.bp_collection_snapshot_builds(), 4);
+        assert_eq!(after_saved.collections[0].0, "uc-m29l-00");
+        assert_eq!(after_saved.collections[0].2, swapped_games);
+
+        // Dynamic collection updates invalidate immediately on ARM64.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let before_dyn = lib.bp_collection_snapshot_builds();
+            let dyn_one = vec![model::SteamCollection {
+                id: "uc-dyn-1".into(),
+                name: "Dynamic Rule".into(),
+                games: vec![10, 20],
+                dynamic: true,
+            }];
+            {
+                let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                lib.on_event(&client::Event::SteamCollections(Ok(dyn_one)), &mut ctx);
+            }
+            let snap_dyn_1 = lib.bp_collection_snapshot(&state, false, true);
+            assert_eq!(lib.bp_collection_snapshot_builds(), before_dyn + 1);
+            assert!(snap_dyn_1.dynamic.iter().any(|(acct, dc)| *acct && dc.id == "uc-dyn-1" && dc.games == vec![10, 20]));
+
+            // Same-length dynamic membership swap invalidates immediately.
+            let dyn_two = vec![model::SteamCollection {
+                id: "uc-dyn-1".into(),
+                name: "Dynamic Rule".into(),
+                games: vec![10, 30],
+                dynamic: true,
+            }];
+            {
+                let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                lib.on_event(&client::Event::SteamCollections(Ok(dyn_two)), &mut ctx);
+            }
+            let snap_dyn_2 = lib.bp_collection_snapshot(&state, false, true);
+            assert_eq!(lib.bp_collection_snapshot_builds(), before_dyn + 2);
+            assert!(snap_dyn_2.dynamic.iter().any(|(acct, dc)| *acct && dc.id == "uc-dyn-1" && dc.games == vec![10, 30]));
+        }
+
+        // Offline retirement drops confirmed remote collections immediately on the next snapshot.
+        let before_offline = lib.bp_collection_snapshot_builds();
+        let offline = client::Event::Link(client::Link::Offline);
+        state.apply(&offline);
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&offline, &mut ctx);
+        }
+        let after_offline = lib.bp_collection_snapshot(&state, false, true);
+        assert_eq!(lib.bp_collection_snapshot_builds(), before_offline + 1);
+        assert!(after_offline.collections.is_empty(), "confirmed remote collections must retire offline");
+        // Stable offline scroll still reuses the retired snapshot without rebuilding.
+        let warm_offline = lib.bp_collection_snapshot(&state, false, true);
+        assert!(Arc::ptr_eq(&warm_offline, &after_offline));
+        assert_eq!(lib.bp_collection_snapshot_builds(), before_offline + 1);
+
+        // Logout retirement also invalidates immediately.
+        let logout = client::Event::LoggedOut { reason: "fixture".into() };
+        state.apply(&logout);
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&logout, &mut ctx);
+        }
+        let after_logout = lib.bp_collection_snapshot(&state, false, false);
+        assert_eq!(lib.bp_collection_snapshot_builds(), before_offline + 2);
+        assert!(after_logout.collections.is_empty());
+    }
+
+    #[test]
+    fn m29l_shortcut_runtime_catalog_commit_broken_pin_active_catalog_and_decky_readonly() {
+        let owner = model::account_to_steam_id(92_000_077);
+        let mut lib = Library { account: Some(owner), ..Default::default() };
+
+        // Catalog builder filters malformed slash/control tool names and deduplicates.
+        let catalog_v1 = non_steam_runtime_catalog_from(
+            true,
+            [
+                ("GE-Proton9-1".to_owned(), "GE-Proton 9-1".to_owned()),
+                ("GE-Proton9-1".to_owned(), "Duplicate".to_owned()),
+                ("../escape".to_owned(), "Bad".to_owned()),
+                ("bad\nline".to_owned(), "Bad2".to_owned()),
+                ("Proton-Old-7.0".to_owned(), "Proton Old 7.0".to_owned()),
+            ],
+        );
+        assert!(catalog_v1.iter().any(|(p, _)| p.is_none()));
+        assert!(catalog_v1.iter().any(|(p, _)| p.as_deref() == Some("GE-Proton9-1")));
+        assert!(catalog_v1.iter().any(|(p, _)| p.as_deref() == Some("Proton-Old-7.0")));
+        assert!(!catalog_v1.iter().any(|(p, _)| p.as_deref() == Some("../escape")));
+        assert_eq!(non_steam_runtime_catalog_from(false, [("GE-Proton9-1".into(), "GE".into())]).len(), 1);
+
+        // Discovery refreshes: Proton-Old-7.0 is removed, GE-Proton9-2 is added.
+        let catalog_v2 = non_steam_runtime_catalog_from(
+            true,
+            [
+                ("GE-Proton9-2".to_owned(), "GE-Proton 9-2".to_owned()),
+                ("GE-Proton9-1".to_owned(), "GE-Proton 9-1".to_owned()),
+            ],
+        );
+
+        // 1. Custom shortcut with an existing unavailable stored pin.
+        lib.custom.push(CustomGame {
+            name: "Synthetic Runner".into(),
+            exe: "/synthetic/runner".into(),
+            start_dir: "/synthetic".into(),
+            args: "--initial".into(),
+            owner_account_id: Some(owner),
+            steam_app_id: Some(0x9000_0055),
+            shortcut_compat: Some("Proton-Old-7.0".into()),
+            ..Default::default()
+        });
+        let key = lib.custom[0].key();
+        let draft = lib.shortcut_property_draft(owner, key).unwrap();
+        assert_eq!(draft.values.pin.as_deref(), Some("Proton-Old-7.0"));
+
+        // Unrelated text save with unchanged broken pin succeeds even without an active catalog
+        // and retains the exact broken pin untouched.
+        let mut text_only = draft.values.clone();
+        text_only.name = "Synthetic Runner Renamed".into();
+        text_only.args = "--updated".into();
+        let key2 = lib.commit_shortcut_properties(&draft, text_only.clone()).unwrap();
+        let draft2 = lib.shortcut_property_draft(owner, key2).unwrap();
+        assert_eq!(draft2.values.name, "Synthetic Runner Renamed");
+        assert_eq!(draft2.values.args, "--updated");
+        assert_eq!(draft2.values.pin.as_deref(), Some("Proton-Old-7.0"));
+        assert_eq!(
+            lib.resolve_shortcut_launch_by_key(key2).unwrap().compat_tool.as_deref(),
+            Some("Proton-Old-7.0")
+        );
+
+        // Changing pin to a removed/unlisted tool or with no catalog is rejected without mutating state.
+        let mut bad_pin = draft2.values.clone();
+        bad_pin.pin = Some("Proton-Removed-8.0".into());
+        assert!(lib.commit_shortcut_properties_in_catalog(&draft2, bad_pin.clone(), Some(&catalog_v2)).is_err());
+        assert!(lib.commit_shortcut_properties_in_catalog(&draft2, bad_pin, None).is_err());
+        assert_eq!(lib.shortcut_property_draft(owner, key2).unwrap(), draft2);
+
+        // Changing pin to an active tool in catalog_v2 succeeds; resetting to Default (None) succeeds.
+        let mut active_pin = draft2.values.clone();
+        active_pin.pin = Some("GE-Proton9-2".into());
+        let key3 = lib.commit_shortcut_properties_in_catalog(&draft2, active_pin, Some(&catalog_v2)).unwrap();
+        let draft3 = lib.shortcut_property_draft(owner, key3).unwrap();
+        assert_eq!(draft3.values.pin.as_deref(), Some("GE-Proton9-2"));
+        let mut reset_default = draft3.values.clone();
+        reset_default.pin = None;
+        let key4 = lib.commit_shortcut_properties_in_catalog(&draft3, reset_default, Some(&catalog_v2)).unwrap();
+        assert_eq!(lib.shortcut_property_draft(owner, key4).unwrap().values.pin, None);
+
+        // 2. Active Decky-managed (plugin: true) shortcut: read-only fields reject edits,
+        //    unchanged unavailable pin survives cover edit, and changed pin enforces active catalog.
+        let plugin_shortcut = local::shortcuts::Shortcut {
+            name: "Decky Managed Game".into(),
+            exe: "/synthetic/decky/launcher".into(),
+            start_dir: "/synthetic/decky".into(),
+            launch_options: "--managed".into(),
+            icon: String::new(),
+            hidden: false,
+            app_id: 0x8200_0099,
+        };
+        lib.apply_plugin_shortcuts_snapshot(
+            owner,
+            vec![(
+                plugin_shortcut,
+                local::shortcuts::ShortcutOrigin::Plugin {
+                    source_plugin: "synthetic-decky".into(),
+                    desktop_entry: String::new(),
+                },
+            )],
+        );
+        let plugin_key = lib.plugin_shortcuts.entries[0].key();
+        let pd0 = lib.shortcut_property_draft(owner, plugin_key).unwrap();
+        assert!(pd0.plugin);
+
+        // Seed Proton-Old-7.0 while it is active in catalog_v1.
+        let mut seed_pin = pd0.values.clone();
+        seed_pin.pin = Some("Proton-Old-7.0".into());
+        assert_eq!(
+            lib.commit_shortcut_properties_in_catalog(&pd0, seed_pin, Some(&catalog_v1)).unwrap(),
+            plugin_key
+        );
+        let pd1 = lib.shortcut_property_draft(owner, plugin_key).unwrap();
+        assert_eq!(pd1.values.pin.as_deref(), Some("Proton-Old-7.0"));
+
+        // Every read-only field edit on an active Decky shortcut is rejected even with valid catalog_v2.
+        let readonly_mutations: [fn(&mut ShortcutPropertyValues); 4] = [
+            |v| v.name.push_str(" edited"),
+            |v| v.exe = "/synthetic/other".into(),
+            |v| v.start_dir = "/synthetic/other".into(),
+            |v| v.args = "--override".into(),
+        ];
+        for mutate in readonly_mutations {
+            let mut edited = pd1.values.clone();
+            mutate(&mut edited);
+            assert!(
+                lib.commit_shortcut_properties_in_catalog(&pd1, edited, Some(&catalog_v2)).is_err(),
+                "Decky-managed read-only fields must remain immutable"
+            );
+        }
+
+        // Unrelated cover edit preserves the unavailable stored pin without requiring it in catalog_v2.
+        let mut clear_cover = pd1.values.clone();
+        clear_cover.cover = Some(None);
+        assert_eq!(
+            lib.commit_shortcut_properties_in_catalog(&pd1, clear_cover, None).unwrap(),
+            plugin_key
+        );
+        let pd2 = lib.shortcut_property_draft(owner, plugin_key).unwrap();
+        assert_eq!(pd2.values.pin.as_deref(), Some("Proton-Old-7.0"));
+        assert_eq!(pd2.values.cover, Some(None));
+
+        // Changing Decky pin to a removed tool fails; changing to a live catalog_v2 tool succeeds.
+        let mut bad_plugin_pin = pd2.values.clone();
+        bad_plugin_pin.pin = Some("Proton-Gone-9.0".into());
+        assert!(lib.commit_shortcut_properties_in_catalog(&pd2, bad_plugin_pin, Some(&catalog_v2)).is_err());
+
+        let mut good_plugin_pin = pd2.values.clone();
+        good_plugin_pin.pin = Some("GE-Proton9-1".into());
+        assert_eq!(
+            lib.commit_shortcut_properties_in_catalog(&pd2, good_plugin_pin, Some(&catalog_v2)).unwrap(),
+            plugin_key
+        );
+        assert_eq!(
+            lib.resolve_shortcut_launch_by_key(plugin_key).unwrap().compat_tool.as_deref(),
+            Some("GE-Proton9-1")
+        );
+    }
 }

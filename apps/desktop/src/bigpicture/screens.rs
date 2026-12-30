@@ -6665,14 +6665,29 @@ fn runs_here(app: &model::OwnedApp) -> bool {
 // or removed card must never stall the UI. No timer, watcher or per-frame I/O.
 type InstalledRows = std::collections::BTreeMap<AppId, usize>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FolderProbeStamp {
+    steam_id: model::SteamId,
+    local_rev: u64,
+    launch_epoch: u64,
+    demo: bool,
+    apps_rev: u64,
+    apps_len: Option<usize>,
+    rows_ptr: usize,
+    rows_len: usize,
+}
+
 #[derive(Clone)]
 struct FolderCheck {
+    probe_stamp: FolderProbeStamp,
     fingerprint: u64,
     ready: std::sync::Arc<std::sync::OnceLock<InstalledRows>>,
     all_ready: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeSet<usize>>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     ready_volumes: std::sync::Arc<std::sync::OnceLock<std::collections::HashMap<usize,local::odin_storage::LibraryId>>>,
     home_builds: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeMap<AppId, (u64, String)>>>,
+    #[cfg(test)]
+    hash_passes: usize,
 }
 
 fn complete_manifest(state: model::InstallState) -> bool {
@@ -6741,38 +6756,73 @@ fn folder_probe_path(state: &client::State, game: &model::InstalledGame) -> std:
 }
 
 fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
+    check_folders_from(ui, &app.state, app.demo, app.local_rev, app.apps_rev, folder_rows(app))
+}
+
+fn check_folders_from(
+    ui: &Ui,
+    state: &client::State,
+    demo: bool,
+    local_rev: u64,
+    apps_rev: u64,
+    rows: &[model::InstalledGame],
+) -> FolderCheck {
     use std::hash::{Hash, Hasher};
+    let probe_stamp = FolderProbeStamp {
+        steam_id: state.steam_id,
+        local_rev,
+        launch_epoch: state.launch_epoch,
+        demo,
+        apps_rev,
+        apps_len: state.apps.as_ref().map(|a| a.len()),
+        rows_ptr: rows.as_ptr() as usize,
+        rows_len: rows.len(),
+    };
+    let key = Id::unique("bp-lib-folders");
+    let cached = ui.ctx().data(|data| data.get_temp::<FolderCheck>(key));
+    if let Some(check) = cached.as_ref()
+        && check.probe_stamp == probe_stamp
+    {
+        return check.clone();
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    app.state.steam_id.hash(&mut h);
-    (app.local_rev,app.state.launch_epoch).hash(&mut h);
-    app.demo.hash(&mut h);
-    for game in folder_rows(app) {
+    state.steam_id.hash(&mut h);
+    (local_rev, state.launch_epoch).hash(&mut h);
+    demo.hash(&mut h);
+    for game in rows {
         game.app_id.hash(&mut h);
         (game.state as u8).hash(&mut h);
-        folder_probe_path(&app.state, game).hash(&mut h);
+        folder_probe_path(state, game).hash(&mut h);
         game.last_updated.hash(&mut h);
     }
     let fingerprint = h.finish();
-    let key = Id::unique("bp-lib-folders");
-    if let Some(check) = ui.ctx().data(|data| data.get_temp::<FolderCheck>(key))
+    if let Some(mut check) = cached
         && check.fingerprint == fingerprint
     {
+        check.probe_stamp = probe_stamp;
+        #[cfg(test)]
+        {
+            check.hash_passes += 1;
+        }
+        ui.ctx().data_mut(|data| data.insert_temp(key, check.clone()));
         return check;
     }
-    let check = FolderCheck { fingerprint, ready: Default::default(), all_ready: Default::default(),
+    let check = FolderCheck { probe_stamp, fingerprint, ready: Default::default(), all_ready: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         ready_volumes:Default::default(),
-        home_builds: Default::default() };
-    let paths: Vec<_> = folder_rows(app)
+        home_builds: Default::default(),
+        #[cfg(test)]
+        hash_passes: 1 };
+    let paths: Vec<_> = rows
         .iter()
         .enumerate()
         .filter(|(_, g)| complete_manifest(g.state))
-        .map(|(index, g)| (g.app_id, index, folder_probe_path(&app.state, g)))
+        .map(|(index, g)| (g.app_id, index, folder_probe_path(state, g)))
         .collect();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let scanned_volumes:std::collections::HashMap<_,_>=folder_rows(app).iter().enumerate()
+    let scanned_volumes:std::collections::HashMap<_,_>=rows.iter().enumerate()
         .filter_map(|(i,g)|local::odin_storage::scanned_library(&g.library).ok().map(|v|(i,(v,g.install_dir.clone())))).collect();
-    if paths.is_empty() || app.demo {
+    if paths.is_empty() || demo {
         let _ = check.home_builds.set(Default::default());
         let _ = check.all_ready.set(paths.iter().map(|(_,i,_)|*i).collect());
         let _ = check.ready.set(paths.into_iter().map(|(id, i, _)| (id, i)).collect());
@@ -6782,7 +6832,7 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let ready_volumes=check.ready_volumes.clone();
         let home_builds = check.home_builds.clone();
-        let manifests = folder_rows(app).to_vec();
+        let manifests = rows.to_vec();
         let ctx = ui.ctx().clone();
         let job = std::thread::Builder::new().name("library-folders".into()).spawn(move || {
             // One probe per exact row; retain every reachable copy for Ready
@@ -7624,24 +7674,218 @@ mod w22_library_search_sort {
 
 const LIBRARY_SHORTCUT_DISCOVERY: &str = "steam-library-discovered-shortcuts";
 
-// Keep mutable source probes outside the cached projection. In particular a
-// same-sized replacement shortcut or collection must not keep an old owner's
-// title, cover, provenance or membership visible.
+// Keep mutable source probes outside the cached projection. Shareable
+// snapshots hold owner/login/provenance-scoped versions so warm scroll frames
+// avoid cloning sets/collections or deep-hashing thousands of rows.
 struct SteamLibrarySources {
-    favorites: std::collections::BTreeSet<AppId>,
-    hidden: std::collections::BTreeSet<AppId>,
-    collections: Vec<(String, String, std::collections::BTreeSet<AppId>, bool)>,
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    dynamic: Vec<(bool, crate::builtin::library::archive::DynamicCollection)>,
-    collection_rev: u64,
+    collections_snapshot: std::sync::Arc<crate::builtin::library::BpCollectionSnapshot>,
     imported: Option<usize>,
     discovered: std::sync::Arc<Vec<super::shortcuts::DiscoveredImport>>,
+    discovered_generation: u64,
     shortcut_rows: Vec<crate::builtin::library::ShortcutRow>,
     shortcut_sort_names: std::collections::HashMap<Id, String>,
     shortcut_stops: Vec<(Id, super::steam_ui::library::ShortcutStop)>,
-    shortcut_history: std::collections::HashMap<Id,super::shortcuts::NonSteamLaunchHistory>,
+    shortcut_history: std::collections::HashMap<Id, super::shortcuts::NonSteamLaunchHistory>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    collection_catalog: Option<Vec<super::collections::CollectionCatalogRow>>,
+    collection_catalog: Option<std::sync::Arc<Vec<super::collections::CollectionCatalogRow>>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    collection_catalog_version: u64,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, PartialEq, Eq)]
+struct BpCollectionCatalogStamp {
+    owner: model::SteamId,
+    viewer: Option<model::SteamId>,
+    login: u64,
+    demo: bool,
+    exiting: bool,
+    apps_rev: u64,
+    apps_len: Option<usize>,
+    coverage: client::StoreOsCoverage,
+    collections_generation: u64,
+    private_games_rev: u64,
+    import_revision: Option<u64>,
+    shortcut_stamp: u64,
+    local_rev: u64,
+    steam_root: std::path::PathBuf,
+    libraries_len: usize,
+    incomplete_scans: Vec<std::path::PathBuf>,
+    folders_fingerprint: u64,
+    folders_ready_ptr: usize,
+    folders_ready_set: bool,
+    folders_all_ready_ptr: usize,
+    folders_all_ready_set: bool,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+struct BpCollectionCatalogCache {
+    stamp: BpCollectionCatalogStamp,
+    rows: Option<std::sync::Arc<Vec<super::collections::CollectionCatalogRow>>>,
+    version: u64,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+static NEXT_COLLECTION_CATALOG_VERSION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LibraryFolderDigestKey {
+    steam_id: model::SteamId,
+    demo: bool,
+    local_rev: u64,
+    folders_fingerprint: u64,
+    ready_ptr: usize,
+    ready_set: bool,
+    home_builds_ptr: usize,
+    home_builds_set: bool,
+    rows_ptr: usize,
+    rows_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LibraryHistoryDigestKey {
+    steam_id: model::SteamId,
+    player_games_rev: u64,
+    history_state: u8,
+    history_ptr: usize,
+    history_len: usize,
+}
+
+#[derive(Clone, Default)]
+struct LibrarySourceDigestCache {
+    folders: Option<(LibraryFolderDigestKey, u64)>,
+    history: Option<(LibraryHistoryDigestKey, u64)>,
+    #[cfg(test)]
+    folder_traversals: usize,
+    #[cfg(test)]
+    history_traversals: usize,
+}
+
+impl LibrarySourceDigestCache {
+    fn folder_digest(&mut self, app: &SteamApp, folders: &FolderCheck) -> u64 {
+        self.folder_digest_from(app.state.steam_id, app.demo, app.local_rev, folder_rows(app), folders)
+    }
+
+    fn folder_digest_from(
+        &mut self,
+        steam_id: model::SteamId,
+        demo: bool,
+        local_rev: u64,
+        rows: &[model::InstalledGame],
+        folders: &FolderCheck,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let key = LibraryFolderDigestKey {
+            steam_id,
+            demo,
+            local_rev,
+            folders_fingerprint: folders.fingerprint,
+            ready_ptr: std::sync::Arc::as_ptr(&folders.ready) as usize,
+            ready_set: folders.ready.get().is_some(),
+            home_builds_ptr: std::sync::Arc::as_ptr(&folders.home_builds) as usize,
+            home_builds_set: folders.home_builds.get().is_some(),
+            rows_ptr: rows.as_ptr() as usize,
+            rows_len: rows.len(),
+        };
+        if let Some((cached, digest)) = self.folders
+            && cached == key
+        {
+            return digest;
+        }
+        #[cfg(test)]
+        {
+            self.folder_traversals += 1;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        folders.ready.get().hash(&mut h);
+        folders.home_builds.get().is_some().hash(&mut h);
+        for g in rows {
+            (g.app_id, &g.name, g.last_updated, g.last_update_bytes, g.last_played, g.playtime_minutes,
+                g.size_on_disk, std::mem::discriminant(&g.state)).hash(&mut h);
+        }
+        let digest = h.finish();
+        self.folders = Some((key, digest));
+        digest
+    }
+
+    fn history_digest(&mut self, app: &SteamApp) -> u64 {
+        self.history_digest_from(&app.state, app.player_games_rev)
+    }
+
+    fn history_digest_from(&mut self, state: &client::State, player_games_rev: u64) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let (history_state, history) = match state.player_games.get(&state.steam_id) {
+            None => (0u8, None),
+            Some(Err(_)) => (1u8, None),
+            Some(Ok(list)) => (2u8, Some(list.as_slice())),
+        };
+        let key = LibraryHistoryDigestKey {
+            steam_id: state.steam_id,
+            player_games_rev,
+            history_state,
+            history_ptr: history.map_or(0, |slice| slice.as_ptr() as usize),
+            history_len: history.map_or(0, <[model::PlayerGame]>::len),
+        };
+        if let Some((cached, digest)) = self.history
+            && cached == key
+        {
+            return digest;
+        }
+        #[cfg(test)]
+        {
+            self.history_traversals += 1;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        history.map(<[model::PlayerGame]>::len).hash(&mut h);
+        if let Some(history) = history {
+            for g in history {
+                (g.app_id, &g.name, g.playtime_minutes, g.playtime_2weeks, g.last_played).hash(&mut h);
+            }
+        }
+        let digest = h.finish();
+        self.history = Some((key, digest));
+        digest
+    }
+}
+
+fn library_source_digest_cache_id(ui: &Ui) -> Id {
+    Id::unique(("bp-library-source-digest", ui.ctx().viewport_id()))
+}
+
+fn steam_library_source_fingerprint(ui: &Ui, app: &SteamApp, folders: &FolderCheck) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let cache_id = library_source_digest_cache_id(ui);
+    let mut cache = ui.ctx().data(|d| d.get_temp::<LibrarySourceDigestCache>(cache_id)).unwrap_or_default();
+    let folder_digest = cache.folder_digest(app, folders);
+    let history_digest = cache.history_digest(app);
+    ui.ctx().data_mut(|d| d.insert_temp(cache_id, cache));
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let state = &app.state;
+    (state.steam_id, state.account.as_str(), app.demo, std::mem::discriminant(&state.phase),
+        state.online(), state.playing, state.playing_revision, i18n::language().steam_name()).hash(&mut h);
+    (app.local_rev, app.apps_rev, app.player_games_rev, state.apps.as_ref().map(|r| r.len()),
+        app.local.games.len(), app.local.steam_root.as_path()).hash(&mut h);
+    (folders.fingerprint, folder_digest, history_digest).hash(&mut h);
+    crate::offline_ui::owns_local_history(state, &app.local.accounts).hash(&mut h);
+    for row in &state.offline_playtime { row.hash(&mut h); }
+    state.launching.hash(&mut h);
+    for id in &state.cloud_syncing { id.hash(&mut h); }
+    for (id, p) in &state.moving { (id, (p.fraction() * 100.0) as u32).hash(&mut h); }
+    for (id, p) in &state.backing_up { (id, (p.fraction() * 100.0) as u32).hash(&mut h); }
+    for id in state.install_script.keys() { id.hash(&mut h); }
+    for id in state.shader_compiling.keys() { id.hash(&mut h); }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    for row in &state.held.rows { (row.request.app_id, std::mem::discriminant(&row.reason)).hash(&mut h); }
+    state.download_queue.hash(&mut h);
+    for (app, d) in &state.downloads {
+        let (done, total) = d.shown();
+        let percent = (u128::from(done) * 100).checked_div(u128::from(total));
+        (app, std::mem::discriminant(&d.phase), d.paused, &d.error, percent).hash(&mut h);
+    }
+    h.finish()
 }
 
 type ShortcutDiscoveryRows = std::sync::Arc<Vec<super::shortcuts::DiscoveredImport>>;
@@ -7662,6 +7906,7 @@ struct ShortcutDiscoveryScope {
 struct ShortcutDiscoveryCache {
     scope: Option<ShortcutDiscoveryScope>,
     generation: u64,
+    rows_generation: u64,
     flight: Option<u64>,
     rows: Option<ShortcutDiscoveryRows>,
     next_attempt: Option<std::time::Instant>,
@@ -7674,7 +7919,9 @@ impl ShortcutDiscoveryCache {
         if self.scope != scope {
             self.scope = scope;
             self.generation = self.generation.wrapping_add(1);
-            self.rows = None;
+            if self.rows.take().is_some() {
+                self.rows_generation = self.rows_generation.wrapping_add(1);
+            }
             self.next_attempt = None;
             self.failed = false;
             self.notice = false;
@@ -7710,6 +7957,7 @@ impl ShortcutDiscoveryCache {
         match result {
             Ok(rows) => {
                 self.rows = Some(rows);
+                self.rows_generation = self.rows_generation.wrapping_add(1);
                 self.failed = false;
                 self.notice = false;
             }
@@ -7752,17 +8000,18 @@ fn invalidate_import_discovery(ctx: &egui::Context) {
 }
 
 fn observe_shortcut_discovery(ui: &Ui, f: &mut Frame,
-    scope: Option<ShortcutDiscoveryScope>) -> ShortcutDiscoveryRows {
+    scope: Option<ShortcutDiscoveryScope>) -> (ShortcutDiscoveryRows, u64) {
     static EMPTY: std::sync::OnceLock<ShortcutDiscoveryRows> = std::sync::OnceLock::new();
     let cache = shortcut_discovery_cache(ui.ctx());
     let now = std::time::Instant::now();
-    let (start, rows, notice, next_wake) = {
+    let (start, rows, rows_generation, notice, next_wake) = {
         let mut state = cache.lock().unwrap();
         state.select(scope);
         let start = state.begin(now);
         let rows = state.rows.clone().unwrap_or_else(|| EMPTY.get_or_init(Default::default).clone());
+        let rows_generation = state.rows_generation;
         let notice = std::mem::take(&mut state.notice);
-        (start, rows, notice, state.next_wake(now))
+        (start, rows, rows_generation, notice, state.next_wake(now))
     };
     if notice {
         f.actions.push(Action::Toast(t!("Could not refresh Steam shortcuts. Retrying.").into()));
@@ -7801,7 +8050,7 @@ fn observe_shortcut_discovery(ui: &Ui, f: &mut Frame,
             if accepted { ctx.request_repaint_of(viewport); }
         }
     }
-    rows
+    (rows, rows_generation)
 }
 
 #[cfg(test)]
@@ -7900,19 +8149,27 @@ mod w27_shortcut_discovery_tests {
     }
 }
 
-fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrarySources {
+fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &FolderCheck) -> SteamLibrarySources {
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = folders;
     let owner = f.app.state.steam_id;
-    let visible = !f.app.demo && super::identity::viewer(&f.app.state).is_some();
-    let (favorites, hidden, collections, collection_rev, imported, import_revision) =
-        with_library(f.app, f.actions, |lib, ctx| (lib.favorites_set(), lib.hidden_set(),
-            if visible { lib.bp_account_collection_rows(ctx.state) } else { Vec::new() },
-            lib.collections_rev(),
-            if visible { lib.bp_shortcut_count_for(owner) } else { None },
-            if visible { lib.bp_shortcut_discovery_revision(ctx) } else { None })).unwrap_or_default();
+    let demo = f.app.demo;
+    let visible = !demo && super::identity::viewer(&f.app.state).is_some();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let dynamic = if !f.app.demo && owner != 0 {
-        with_library(f.app, f.actions, |lib, ctx| lib.bp_dynamic_collection_sources(ctx.state)).unwrap_or_default()
-    } else { Vec::new() };
+    let (collections_snapshot, imported, import_revision, private_games_rev) =
+        with_library(f.app, f.actions, |lib, ctx| (
+            lib.bp_collection_snapshot(ctx.state, demo, visible),
+            if visible { lib.bp_shortcut_count_for(owner) } else { None },
+            if visible { lib.bp_shortcut_discovery_revision(ctx) } else { None },
+            lib.private_games_rev(),
+        )).unwrap_or_else(|| (crate::builtin::library::Library::empty_bp_collection_snapshot(), None, None, 0));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (collections_snapshot, imported, import_revision) =
+        with_library(f.app, f.actions, |lib, ctx| (
+            lib.bp_collection_snapshot(ctx.state, demo, visible),
+            if visible { lib.bp_shortcut_count_for(owner) } else { None },
+            if visible { lib.bp_shortcut_discovery_revision(ctx) } else { None },
+        )).unwrap_or_else(|| (crate::builtin::library::Library::empty_bp_collection_snapshot(), None, None));
 
     // Ten-second display TTL, but no main-thread VDF reads on any library tab.
     // Only the current signed-in scope may supply rows. Actual picker open and
@@ -7921,7 +8178,7 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
         owner, login: f.app.state.launch_epoch, root: f.app.local.steam_root.clone(),
         root_revision: f.app.local_rev, imported, import_revision,
     });
-    let discovered = observe_shortcut_discovery(ui, f, scope);
+    let (discovered, discovered_generation) = observe_shortcut_discovery(ui, f, scope);
     // Only a typed, current-owner LocalGroup drill needs the same raw/display
     // split as NonSteam. Other collection root/collage paths are unchanged.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7943,8 +8200,53 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
         (rows, names)
     } else { (Vec::new(), Default::default()) };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let collection_catalog = (bp.steam_library_tab == super::steam_ui::library::LibraryTab::Collections)
-        .then(|| dynamic_filter_editor::catalog(ui,f,owner)).flatten();
+    let (collection_catalog, collection_catalog_version) =
+        if bp.steam_library_tab == super::steam_ui::library::LibraryTab::Collections {
+            use std::hash::{Hash, Hasher};
+            let mut sh = std::collections::hash_map::DefaultHasher::new();
+            imported.hash(&mut sh);
+            for row in &shortcut_rows {
+                (row.key, &row.name, shortcut_sort_names.get(&row.key)).hash(&mut sh);
+            }
+            let stamp = BpCollectionCatalogStamp {
+                owner,
+                viewer: super::identity::viewer(&f.app.state),
+                login: f.app.state.launch_epoch,
+                demo,
+                exiting: f.app.exiting,
+                apps_rev: f.app.apps_rev,
+                apps_len: f.app.state.apps.as_ref().map(|a| a.len()),
+                coverage: f.app.state.store_os_coverage(),
+                collections_generation: collections_snapshot.generation,
+                private_games_rev,
+                import_revision,
+                shortcut_stamp: sh.finish(),
+                local_rev: f.app.local_rev,
+                steam_root: f.app.local.steam_root.clone(),
+                libraries_len: f.app.local.libraries.len(),
+                incomplete_scans: f.app.local.incomplete_scans.clone(),
+                folders_fingerprint: folders.fingerprint,
+                folders_ready_ptr: std::sync::Arc::as_ptr(&folders.ready) as usize,
+                folders_ready_set: folders.ready.get().is_some(),
+                folders_all_ready_ptr: std::sync::Arc::as_ptr(&folders.all_ready) as usize,
+                folders_all_ready_set: folders.all_ready.get().is_some(),
+            };
+            let cache_id = Id::unique(("bp-collection-catalog-snapshot", ui.ctx().viewport_id()));
+            if let Some(cached) = ui.ctx().data(|d| d.get_temp::<BpCollectionCatalogCache>(cache_id))
+                && cached.stamp == stamp
+            {
+                (cached.rows, cached.version)
+            } else {
+                let rows = dynamic_filter_editor::catalog(ui, f, owner).map(std::sync::Arc::new);
+                let version = NEXT_COLLECTION_CATALOG_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ui.ctx().data_mut(|d| d.insert_temp(cache_id, BpCollectionCatalogCache {
+                    stamp, rows: rows.clone(), version,
+                }));
+                (rows, version)
+            }
+        } else {
+            (None, 0)
+        };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let shortcut_stops = if !bp.in_game() && shortcut_rows.iter().any(|row| row.running) {
         use super::steam_ui::library::ShortcutStop;
@@ -7972,9 +8274,12 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
     let shortcut_history = if shortcut_rows.is_empty() { Default::default() } else {
         super::shortcuts::nonsteam_launch_history(f,ui.ctx(),&shortcut_rows)
     };
-    SteamLibrarySources { favorites, hidden, collections, collection_rev, imported, discovered, shortcut_rows, shortcut_sort_names, shortcut_stops,shortcut_history,
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog }
+    SteamLibrarySources {
+        collections_snapshot, imported, discovered, discovered_generation,
+        shortcut_rows, shortcut_sort_names, shortcut_stops, shortcut_history,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog_version,
+    }
 }
 
 fn hash_steam_filter(filter: &library_search::LibraryFilterState, h: &mut impl std::hash::Hasher) {
@@ -8101,7 +8406,7 @@ fn steam_library_inputs(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> SteamLib
     ui.ctx().data_mut(|d| d.insert_temp(view_key, view));
     let draw_deck_badges = f.app.prefs.bp_library_deck_badges || super::settings::gap7_unit(bp, ui.ctx(), f).is_none();
     let folders=check_folders(ui,f.app);
-    let sources=steam_library_sources(bp,ui,f);
+    let sources=steam_library_sources(bp,ui,f,&folders);
     let shortcut_revision=shortcut_revision(f,&sources);
     let ready_apps=if steam_filter.ready_only && super::steam_ui::library::uses_steam_facets(bp.steam_library_tab) {
         actual_ready_apps(bp,ui,f,&folders)
@@ -8114,7 +8419,7 @@ fn shortcut_revision(f:&Frame,sources:&SteamLibrarySources)->u64 {
     use std::hash::{Hash,Hasher};
     let mut h=std::collections::hash_map::DefaultHasher::new();
     (super::identity::viewer(&f.app.state),f.app.state.launch_epoch,
-        sources.imported,sources.discovered.as_ref()).hash(&mut h);
+        sources.imported,sources.discovered_generation).hash(&mut h);
     for row in &sources.shortcut_rows { (row.key,&row.name,sources.shortcut_sort_names.get(&row.key),&row.custom_cover,row.running).hash(&mut h); }
     sources.shortcut_stops.hash(&mut h);
     h.finish()
@@ -8260,10 +8565,15 @@ fn w52_library_grid_depends_only_on_the_selected_friends_rank() {
     assert!(!library_uses_playing_counts(FriendsPlaying, Some(Title)));
 }
 
-fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryInputs, collect_languages: bool) -> u64 {
+fn library_uses_achievements(mode: library_search::LibrarySortMode, explicit: Option<library_search::LibrarySortMode>) -> bool {
+    use library_search::LibrarySortMode::AchievementCompletion;
+    super::steam_ui::library::effective_sort(explicit.unwrap_or(mode)) == AchievementCompletion
+}
+
+fn steam_library_fingerprint(bp: &BigPicture, ui: &Ui, f: &Frame, inputs: &SteamLibraryInputs, collect_languages: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (steam_source_fingerprint(f.app, &inputs.folders), bp.library_cache_rev, bp.in_game(),
+    (steam_library_source_fingerprint(ui, f.app, &inputs.folders), bp.library_cache_rev, bp.in_game(),
         bp.steam_library_tab, &bp.steam_library_collection, bp.library_search_open, &bp.library_query,
         inputs.draw_deck_badges, collect_languages).hash(&mut h);
     // Coverage can change even with an identical catalogue length and Apps
@@ -8280,23 +8590,22 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     }
     (&inputs.ready_apps,inputs.shortcut_view,inputs.shortcut_revision).hash(&mut h);
     let sources = &inputs.sources;
-    (sources.collection_rev, &sources.favorites, &sources.hidden, &sources.collections,
-        sources.imported, sources.discovered.as_ref()).hash(&mut h);
+    // Key on shareable snapshot generations rather than deep-hashing sets,
+    // collections, dynamic lists, or full catalogs on every warm scroll frame.
+    (sources.collections_snapshot.generation, sources.collections_snapshot.collection_rev,
+        sources.imported, sources.discovered_generation).hash(&mut h);
     for row in &sources.shortcut_rows {
         (row.key, &row.name, sources.shortcut_sort_names.get(&row.key), &row.custom_cover, w35_history_stamp(sources.shortcut_history.get(&row.key))).hash(&mut h);
     }
     sources.shortcut_stops.hash(&mut h);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] {
         (client::collections::local::revision(), bp.local_groups.revision(),
-            f.app.local.installations.len()).hash(&mut h);
-        for (account, dc) in &sources.dynamic { (account, &dc.id, &dc.name, &dc.games).hash(&mut h); }
-        sources.collection_catalog.is_some().hash(&mut h);
-        // A current rule can change membership without any title, AppID,
-        // length or catalogue revision change (async Deck/SteamOS/install
-        // evidence). Include the exact transient row facts and login.
-        sources.collection_catalog.hash(&mut h);
+            f.app.local.installations.len(),
+            sources.collection_catalog.is_some(), sources.collection_catalog_version).hash(&mut h);
     }
-    for row in &f.app.state.achievements { row.hash(&mut h); }
+    if library_uses_achievements(inputs.steam_filter.sort_mode, inputs.explicit_search_sort) {
+        for row in &f.app.state.achievements { row.hash(&mut h); }
+    }
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
     if library_uses_playing_counts(inputs.steam_filter.sort_mode, inputs.explicit_search_sort) {
         f.app.state.library_friend_playing_stamp().hash(&mut h);
@@ -8351,7 +8660,7 @@ fn w52_library_mixed_projection_clock_rebuilds_at_actual_shortcut_history_bounda
 pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
     -> std::sync::Arc<super::steam_ui::library::LibraryModel> {
     let inputs = steam_library_inputs(bp, ui, f);
-    let fp = steam_library_fingerprint(bp, f, &inputs, collect_languages);
+    let fp = steam_library_fingerprint(bp, ui, f, &inputs, collect_languages);
     let key = Id::unique(("steam-library-model", bp.in_game(), collect_languages));
     let sort_now = inputs.sort_now;
     let clock_key = key.with("sort-clock");
@@ -8580,20 +8889,21 @@ pub(super) fn library_import_scope(bp: &BigPicture, ui: &Ui, f: &Frame)
 fn insert_authorized_static_collections(
     index: &mut super::steam_ui::library::CollectionIndex,
     owner: model::SteamId,
-    rows: Vec<(String, String, std::collections::BTreeSet<AppId>, bool)>,
+    rows: &[(String, String, std::collections::BTreeSet<AppId>, bool)],
     hidden: &std::collections::BTreeSet<AppId>,
 ) {
     use super::steam_ui::library::CollectionKey;
     if owner == 0 { return; }
-    for (id, name, mut members, confirmed) in rows {
+    for (id, name, raw_members, confirmed) in rows {
         if id.trim().is_empty() { continue; }
-        members.retain(|app| !hidden.contains(app));
-        let key = if confirmed {
-            CollectionKey::AccountStatic { owner, id }
+        let members: std::collections::BTreeSet<AppId> = raw_members.iter()
+            .copied().filter(|app| !hidden.contains(app)).collect();
+        let key = if *confirmed {
+            CollectionKey::AccountStatic { owner, id: id.clone() }
         } else {
-            CollectionKey::LocalStaticSnapshot { owner, id }
+            CollectionKey::LocalStaticSnapshot { owner, id: id.clone() }
         };
-        index.insert(key, name, members, false);
+        index.insert(key, name.clone(), members, false);
     }
 }
 
@@ -8607,7 +8917,7 @@ fn authorized_static_empty_cards_keep_exact_source_and_obey_filter() {
     insert_authorized_static_collections(
         &mut current,
         41,
-        vec![
+        &[
             ("uc-1".into(), "Same name".into(), Default::default(), true),
             ("1".into(), "Same name".into(), [42].into_iter().collect(), false),
         ],
@@ -8624,29 +8934,100 @@ fn authorized_static_empty_cards_keep_exact_source_and_obey_filter() {
     assert!(removed.resolve(selected.as_ref(), 41).is_none());
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SteamLibraryCatalogFacets {
     genres: bool,
     languages: bool,
 }
 
-/// The compact drawers share their candidate scope: visible game members,
-/// before any current search or facet makes the other choices disappear.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SteamLibraryFacetMember {
+    installed: bool,
+    compatible: bool,
+    favorite: bool,
+    remote_play: bool,
+}
+
+/// The filter sheet shares one candidate scope: verified visible parent-tab
+/// game members, before any current search or facet makes other choices
+/// disappear. Uninstalled, incompatible, or unconfirmed rows cannot crowd out
+/// or inject choices into Installed or SteamOS Compatible.
 fn steam_library_catalog_facets(
     tab: super::steam_ui::library::LibraryTab,
     app: AppId,
-    favorite: bool,
+    member: SteamLibraryFacetMember,
     collection: Option<&std::collections::BTreeSet<AppId>>,
 ) -> SteamLibraryCatalogFacets {
     use super::steam_ui::library::LibraryTab;
-    let member = match tab {
-        LibraryTab::Favorites => Some(favorite),
-        LibraryTab::Collections => Some(collection.is_some_and(|members| members.contains(&app))),
-        _ => None,
+    let in_parent = match tab {
+        LibraryTab::AllGames => true,
+        LibraryTab::Installed => member.installed,
+        LibraryTab::GreatOnDeck => member.compatible,
+        LibraryTab::Favorites => member.favorite,
+        LibraryTab::RemotePlay => member.remote_play,
+        LibraryTab::Collections => collection.is_some_and(|members| members.contains(&app)),
+        LibraryTab::NonSteam | LibraryTab::Soundtracks => false,
     };
     SteamLibraryCatalogFacets {
-        genres: member.unwrap_or(true),
-        languages: member.unwrap_or_else(|| tab.has_gap16_filter_sheet()),
+        genres: in_parent,
+        languages: in_parent,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_nonsteam_shortcuts(
+    owner: u64,
+    query: &library_search::Query,
+    shortcut_view: super::steam_ui::library::ShortcutView,
+    shortcut_rows: &[crate::builtin::library::ShortcutRow],
+    shortcut_sort_names: &std::collections::HashMap<Id, String>,
+    shortcut_stops: &[(Id, super::steam_ui::library::ShortcutStop)],
+    shortcut_history: &std::collections::HashMap<Id, super::shortcuts::NonSteamLaunchHistory>,
+    discovered: &[super::shortcuts::DiscoveredImport],
+) -> Vec<super::steam_ui::library::LibraryShortcutItem> {
+    use super::steam_ui::library::LibraryShortcutItem;
+    let mut shortcuts: Vec<LibraryShortcutItem> = shortcut_rows.iter().enumerate()
+        .filter_map(|(index, row)| {
+            let sort_name = shortcut_sort_names.get(&row.key)
+                .map(String::as_str)
+                .unwrap_or(row.name.as_str());
+            // Match the real title with the same normalized query used for
+            // importable rows, never a display-only duplicate ordinal.
+            if !query.matches(sort_name) {
+                return None;
+            }
+            Some(LibraryShortcutItem {
+                index,
+                owner,
+                needs_import: false,
+                import_source: None,
+                focus_id: row.key,
+                name: row.name.clone(),
+                sort_name: sort_name.to_owned(),
+                history: shortcut_history.get(&row.key).copied(),
+                stop: shortcut_stops.iter().find_map(|&(key, stop)| (key == row.key).then_some(stop)),
+                has_custom_cover: row.custom_cover.is_some(),
+                cover_path: row.custom_cover.clone(),
+            })
+        })
+        .collect();
+    shortcuts.extend(discovered.iter().enumerate()
+        .filter(|(_, row)| query.matches(&row.name))
+        .map(|(index, row)| LibraryShortcutItem {
+            index,
+            owner,
+            needs_import: true,
+            import_source: Some(row.key),
+            history: None,
+            focus_id: super::shortcuts::ImportOrigin::Card(row.key).opener(owner),
+            name: row.name.clone(),
+            sort_name: row.name.clone(),
+            has_custom_cover: false,
+            cover_path: None,
+            stop: None,
+        }));
+    shortcut_view.project(&mut shortcuts);
+    shortcuts
 }
 
 fn count_steam_library_genres(
@@ -8682,18 +9063,20 @@ fn w40_library_language_candidates_use_real_favorite_and_collection_members() {
     use super::steam_ui::library::LibraryTab;
     use std::collections::BTreeSet;
     let owned = [
-        (1, true, false, ["english", " "]),
-        (2, false, false, ["schinese", "english"]),
-        (3, true, true, ["hidden", "english"]),
-        (4, false, false, ["russian", ""]),
-        (5, false, false, ["only-outside", ""]),
+        (1, true, false, true, true, ["english", " "]),
+        (2, false, false, true, false, ["schinese", "english"]),
+        (3, true, true, true, true, ["hidden", "english"]),
+        (4, false, false, false, true, ["russian", ""]),
+        (5, false, false, false, false, ["only-outside", ""]),
     ];
     let root = BTreeSet::from([1, 2, 3, 4, 99]);
     let drill = BTreeSet::from([2, 3, 99]);
     let project = |tab, membership: Option<&BTreeSet<AppId>>| owned.iter()
-        .filter(|(app, favorite, hidden, _)| !*hidden
-            && steam_library_catalog_facets(tab, *app, *favorite, membership).languages)
-        .flat_map(|(_, _, _, names)| names.iter().copied())
+        .filter(|(app, favorite, hidden, installed, compatible, _)| !*hidden
+            && steam_library_catalog_facets(tab, *app, SteamLibraryFacetMember {
+                installed: *installed, compatible: *compatible, favorite: *favorite, remote_play: false,
+            }, membership).languages)
+        .flat_map(|(_, _, _, _, _, names)| names.iter().copied())
         .filter(|name| !name.trim().is_empty())
         .collect::<BTreeSet<_>>();
     assert_eq!(project(LibraryTab::Favorites, None), BTreeSet::from(["english"]));
@@ -8701,29 +9084,33 @@ fn w40_library_language_candidates_use_real_favorite_and_collection_members() {
     assert_eq!(project(LibraryTab::Collections, Some(&drill)), BTreeSet::from(["english", "schinese"]));
     assert!(project(LibraryTab::Collections, None).is_empty());
     assert!(project(LibraryTab::NonSteam, Some(&root)).is_empty());
-    assert_eq!(project(LibraryTab::AllGames, None), project(LibraryTab::Installed, None));
+    assert_eq!(project(LibraryTab::Installed, None), BTreeSet::from(["english", "schinese"]));
+    assert_eq!(project(LibraryTab::GreatOnDeck, None), BTreeSet::from(["english", "russian"]));
+    assert_eq!(project(LibraryTab::AllGames, None), BTreeSet::from(["english", "only-outside", "russian", "schinese"]));
 }
 
 #[test]
 fn w52_library_genre_facets_rank_visible_members_without_duplicate_votes() {
     use super::steam_ui::library::LibraryTab;
     use std::collections::{BTreeSet, HashMap};
-    let rows: [(AppId, bool, bool, &[u32]); 7] = [
-        (1, true, true, &[1, 1, 4, 999]),
-        (2, true, true, &[9, 4]),
-        (3, true, false, &[23, 2]),
-        (4, false, true, &[3, 4]),
-        (5, false, true, &[3, 3, 25]),
-        (6, false, true, &[2, 2]),
-        (7, false, true, &[2]),
+    let rows: [(AppId, bool, bool, bool, bool, &[u32]); 7] = [
+        (1, true, true, true, false, &[1, 1, 4, 999]),
+        (2, true, true, false, true, &[9, 4]),
+        (3, true, false, true, true, &[23, 2]),
+        (4, false, true, true, true, &[3, 4]),
+        (5, false, true, false, false, &[3, 3, 25]),
+        (6, false, true, false, false, &[2, 2]),
+        (7, false, true, false, false, &[2]),
     ];
     let root = BTreeSet::from([2, 3, 4, 5, 99]);
     let drill = BTreeSet::from([4, 5, 99]);
     let empty = BTreeSet::new();
     let project = |tab, membership: Option<&BTreeSet<AppId>>, selected: Option<&str>| {
         let mut counts = HashMap::new();
-        for (app, favorite, visible_game, genres) in rows {
-            if visible_game && steam_library_catalog_facets(tab, app, favorite, membership).genres {
+        for (app, favorite, visible_game, installed, compatible, genres) in rows {
+            if visible_game && steam_library_catalog_facets(tab, app, SteamLibraryFacetMember {
+                installed, compatible, favorite, remote_play: false,
+            }, membership).genres {
                 count_steam_library_genres(&mut counts, genres);
             }
         }
@@ -8737,14 +9124,15 @@ fn w52_library_genre_facets_rank_visible_members_without_duplicate_votes() {
     assert_eq!(project(LibraryTab::Favorites, None, Some("rpg")), ["Casual", "Action", "Racing", "rpg"]);
     let all = project(LibraryTab::AllGames, None, None);
     assert!(all.iter().any(|tag| tag == "Strategy"));
-    assert_eq!(all, project(LibraryTab::Installed, None, None));
+    assert_eq!(project(LibraryTab::Installed, None, None), ["Casual", "Action", "RPG"]);
+    assert_eq!(project(LibraryTab::GreatOnDeck, None, None), ["Casual", "RPG", "Racing"]);
 }
 
 fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
     -> super::steam_ui::library::LibraryModel {
     use super::steam_ui::library::{
         CollectionIndex, CollectionKey, DeckFilter, LibraryCapsuleItem, LibraryModel,
-        LibraryShortcutItem, LibraryTab, LibraryTabCounts,
+        LibraryTab, LibraryTabCounts,
     };
     use std::collections::{BTreeSet, HashMap};
 
@@ -8752,20 +9140,27 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let SteamLibraryInputs { folders, draw_deck_badges, mut steam_filter, mut explicit_search_sort, sources,ready_apps,shortcut_view,shortcut_revision,sort_now } = inputs;
     let previous_sort_view=library_sort_prefs::steam_view_key(bp.steam_library_tab,bp.steam_library_collection.as_ref().map(|(key,_)|key),owner);
     let installed_map = folders.ready.get();
-    let SteamLibrarySources { favorites, hidden, collections: steam_collections, imported,
-        discovered, shortcut_rows, shortcut_sort_names, shortcut_stops, shortcut_history, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
+    let SteamLibrarySources {
+        collections_snapshot, imported, discovered, discovered_generation: _,
+        shortcut_rows, shortcut_sort_names, shortcut_stops, shortcut_history,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog,
-        collection_rev: _ } = sources;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog_version: _,
+    } = sources;
+    let favorites = collections_snapshot.favorites.as_ref();
+    let hidden = collections_snapshot.hidden.as_ref();
+    let steam_collections = collections_snapshot.collections.as_slice();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let dynamic = collections_snapshot.dynamic.as_slice();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut typed_groups = HashMap::<CollectionKey, Vec<super::collections::CollectionCatalogRow>>::new();
     let mut local_drill_pending = false;
     let mut collection_index = CollectionIndex::default();
-    insert_authorized_static_collections(&mut collection_index, owner, steam_collections, &hidden);
+    insert_authorized_static_collections(&mut collection_index, owner, steam_collections, hidden);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !f.app.demo && owner != 0 {
         for (id, name, _, _) in bp.local_groups.local_collection_entries(owner, 0) {
             let key = CollectionKey::LocalGroup { owner, id };
-            let current = collection_catalog.as_ref().and_then(|catalog|
+            let current = collection_catalog.as_deref().and_then(|catalog|
                 bp.local_groups.resolve_members(owner, &format!("{}aurora/{owner}/{id}", char::from(0u8)), catalog));
             if let Some(current) = current {
                 let rows = current.rows;
@@ -8796,10 +9191,10 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             // ID-less legacy records still appear as inert gear memberships and in the archive;
             // never route two such records to a single detail by display name.
             if dc.id.trim().is_empty() { continue; }
-            let members = dc.games.into_iter().filter(|id| !hidden.contains(id)).collect();
-            let key = if account { CollectionKey::AccountDynamic { owner, id: dc.id } }
-                      else { CollectionKey::DeviceDynamic { owner, id: dc.id } };
-            collection_index.insert(key, dc.name, members, false);
+            let members = dc.games.iter().copied().filter(|id| !hidden.contains(id)).collect();
+            let key = if *account { CollectionKey::AccountDynamic { owner, id: dc.id.clone() } }
+                      else { CollectionKey::DeviceDynamic { owner, id: dc.id.clone() } };
+            collection_index.insert(key, dc.name.clone(), members, false);
         }
     }
     let drilled = collection_index.resolve(bp.steam_library_collection.as_ref(), owner);
@@ -8828,26 +9223,13 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let mut shortcuts = Vec::new();
     let non_steam_count = imported.unwrap_or(0) + discovered.len();
     if imported.is_some() && active_tab == LibraryTab::NonSteam {
-        shortcuts = shortcut_rows.iter().enumerate().map(|(index,row)| LibraryShortcutItem {
-            index, owner: super::identity::viewer(&f.app.state).unwrap_or(0), needs_import: false,
-            import_source: None, focus_id: row.key, name: row.name.clone(),
-            sort_name: shortcut_sort_names.get(&row.key).cloned().unwrap_or_else(|| row.name.clone()),
-            history:shortcut_history.get(&row.key).copied(),
-            stop: shortcut_stops.iter().find_map(|&(key, stop)| (key == row.key).then_some(stop)),
-            has_custom_cover: row.custom_cover.is_some(), cover_path: row.custom_cover.clone(),
-        }).collect();
         let query = library_search::Query::new(&bp.library_query);
         let owner = super::identity::viewer(&f.app.state).unwrap_or(0);
-        shortcuts.extend(discovered.iter().enumerate()
-            .filter(|(_, row)| query.matches(&row.name))
-            .map(|(index, row)| LibraryShortcutItem {
-                index, owner, needs_import: true, import_source: Some(row.key), history:None,
-                focus_id: super::shortcuts::ImportOrigin::Card(row.key).opener(owner),
-                name: row.name.clone(), sort_name: row.name.clone(), has_custom_cover: false, cover_path: None, stop: None,
-            }));
+        shortcuts = project_nonsteam_shortcuts(
+            owner, &query, shortcut_view, &shortcut_rows, &shortcut_sort_names,
+            &shortcut_stops, &shortcut_history, &discovered,
+        );
     }
-
-    if active_tab==LibraryTab::NonSteam{shortcut_view.project(&mut shortcuts);}
 
     // Only use the music directory as an offline type hint. An unrelated
     // leftover copy cannot reclassify an app whose current PICS type is known.
@@ -8925,7 +9307,15 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             }
             if let Some(o) = e.owned {
                 let facets = steam_library_catalog_facets(
-                    active_tab, e.app_id, favorites.contains(&e.app_id), facet_members,
+                    active_tab,
+                    e.app_id,
+                    SteamLibraryFacetMember {
+                        installed: game_installed,
+                        compatible,
+                        favorite: favorites.contains(&e.app_id),
+                        remote_play: remote_apps.contains(&e.app_id),
+                    },
+                    facet_members,
                 );
                 if collect_languages && facets.languages {
                     languages.extend(o.supported_languages.iter().map(String::as_str).filter(|s| !s.trim().is_empty()));
@@ -9124,7 +9514,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                             let Some(raw_name) = shortcut_sort_names.get(&id) else { continue; };
                             let cover = actual.custom_cover.clone();
                             typed_members.insert(id, row.member.clone());
-                            shortcuts.push(LibraryShortcutItem {
+                            shortcuts.push(super::steam_ui::library::LibraryShortcutItem {
                                 index: shortcuts.len(), owner, needs_import:false, import_source:None,
                                 focus_id:id, name:actual.name.clone(), sort_name:raw_name.clone(), has_custom_cover:cover.is_some(),
                                 cover_path:cover, stop:None, history:shortcut_history.get(&id).copied(),
@@ -33639,4 +34029,430 @@ fn unknown_denominator_native_transfer_never_borrows_app_history() {
     let (network,disk,_) = re5_download_active_bars(&d);
     assert!(network.is_none());
     assert!(disk.is_some());
+}
+
+#[cfg(test)]
+mod m29l_library_facets_tests {
+    use super::*;
+    use crate::bigpicture::shortcuts::{discover_library_imports, ImportOrigin};
+    use crate::bigpicture::steam_ui::library::{
+        retain_selected_facet, LibraryTab, ShortcutScope, ShortcutSort, ShortcutView,
+    };
+    use crate::builtin::library::ShortcutRow;
+    use std::collections::{BTreeSet, HashMap};
+
+    #[test]
+    fn m29l_nonsteam_inline_query_filters_added_and_importable_consistently() {
+        let owner = 77_u64;
+        let hades_a = Id::unique(("m29l-added-hades", 1_u32));
+        let hades_b = Id::unique(("m29l-added-hades", 2_u32));
+        let celeste = Id::unique("m29l-added-celeste");
+        let racer = Id::unique("m29l-added-racer");
+        let added = vec![
+            ShortcutRow { key: hades_a, name: "#1 · Hades".into(), running: false, custom_cover: None },
+            ShortcutRow { key: hades_b, name: "#2 · Hades".into(), running: false, custom_cover: None },
+            ShortcutRow { key: celeste, name: "Celeste".into(), running: false, custom_cover: None },
+            ShortcutRow { key: racer, name: "#1 Racer".into(), running: false, custom_cover: None },
+        ];
+        let sort_names = HashMap::from([
+            (hades_a, "Hades".to_owned()),
+            (hades_b, "Hades".to_owned()),
+            (celeste, "Celeste".to_owned()),
+            (racer, "#1 Racer".to_owned()),
+        ]);
+        let discovered = discover_library_imports(vec![
+            (
+                local::shortcuts::Shortcut {
+                    app_id: 0x8100_0001,
+                    name: "Hades".into(),
+                    exe: "/synthetic/vdf/hades".into(),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                local::shortcuts::Shortcut {
+                    app_id: 0x8100_0002,
+                    name: "Hollow Knight".into(),
+                    exe: "/synthetic/vdf/hollow".into(),
+                    ..Default::default()
+                },
+                true,
+            ),
+        ]);
+        let import_hades_key = discovered[0].key;
+        let project = |raw: &str, view: ShortcutView| {
+            let query = library_search::Query::new(raw);
+            project_nonsteam_shortcuts(
+                owner,
+                &query,
+                view,
+                &added,
+                &sort_names,
+                &[],
+                &HashMap::new(),
+                &discovered,
+            )
+        };
+
+        // Display-only "#1 · " ordinal must NEVER match "Hades"; only real "#1 Racer" matches.
+        let by_ordinal = project("#1", ShortcutView { scope: ShortcutScope::All, sort: ShortcutSort::Library });
+        assert_eq!(by_ordinal.len(), 1);
+        assert_eq!(by_ordinal[0].focus_id, racer);
+        assert_eq!(by_ordinal[0].sort_name, "#1 Racer");
+        assert!(!by_ordinal[0].needs_import);
+
+        assert!(project("·", ShortcutView::default()).is_empty());
+
+        // Same-name cross-source query applies identically to Added and Importable while
+        // preserving owner, focus_id, source, and display labels.
+        let cross_source = project("  HADES  ", ShortcutView { scope: ShortcutScope::All, sort: ShortcutSort::Library });
+        assert_eq!(cross_source.len(), 3);
+        assert_eq!(cross_source[0].focus_id, hades_a);
+        assert_eq!(cross_source[0].name, "#1 · Hades");
+        assert_eq!(cross_source[0].sort_name, "Hades");
+        assert_eq!((cross_source[0].owner, cross_source[0].needs_import, cross_source[0].import_source), (owner, false, None));
+        assert_eq!(cross_source[1].focus_id, hades_b);
+        assert_eq!(cross_source[1].name, "#2 · Hades");
+        assert_eq!(cross_source[2].focus_id, ImportOrigin::Card(import_hades_key).opener(owner));
+        assert_eq!((cross_source[2].owner, cross_source[2].needs_import, cross_source[2].import_source), (owner, true, Some(import_hades_key)));
+
+        // Added + non-matching query must yield zero actionable cards (never retain Added unfiltered).
+        assert!(project("no-such-title", ShortcutView { scope: ShortcutScope::Added, sort: ShortcutSort::Library }).is_empty());
+        assert!(project("hollow", ShortcutView { scope: ShortcutScope::Added, sort: ShortcutSort::Library }).is_empty());
+        assert!(project("celeste", ShortcutView { scope: ShortcutScope::Importable, sort: ShortcutSort::Library }).is_empty());
+
+        // Independent Added / Importable scope filters compose cleanly with the inline query.
+        let only_added = project("hades", ShortcutView { scope: ShortcutScope::Added, sort: ShortcutSort::Library });
+        assert_eq!(only_added.iter().map(|r| r.focus_id).collect::<Vec<_>>(), vec![hades_a, hades_b]);
+        let only_import = project("hades", ShortcutView { scope: ShortcutScope::Importable, sort: ShortcutSort::Library });
+        assert_eq!(only_import.len(), 1);
+        assert_eq!(only_import[0].import_source, Some(import_hades_key));
+
+        // Zero-hit -> clear restores exact full set and Alphabetical reorder keeps exact identities.
+        assert!(project("zzz-zero-hit", ShortcutView::default()).is_empty());
+        let cleared = project("", ShortcutView { scope: ShortcutScope::All, sort: ShortcutSort::Alphabetical });
+        assert_eq!(cleared.len(), 6);
+        assert_eq!(cleared[0].focus_id, racer);
+        assert_eq!(cleared[1].focus_id, celeste);
+        assert!(cleared.iter().any(|r| r.focus_id == hades_a && !r.needs_import));
+        assert!(cleared.iter().any(|r| r.import_source == Some(import_hades_key) && r.needs_import));
+    }
+
+    #[test]
+    fn m29l_installed_and_steamos_facet_population_1000_plus_uninstalled_and_unknown() {
+        // 1,200 uninstalled incompatible games span 12 popular genres and 6 languages;
+        // 300 uninstalled unknown (steamos_compat=0) games carry Early Access + korean;
+        // a handful of verified installed and confirmed SteamOS-compatible games hold
+        // distinct genres/languages that would otherwise be crowded out or polluted.
+        let popular_genres: [u32; 12] = [1, 2, 3, 4, 18, 23, 25, 29, 37, 51, 56, 57];
+        let popular_langs = ["english", "french", "german", "spanish", "italian", "polish"];
+        let mut owned: Vec<model::OwnedApp> = Vec::with_capacity(1_510);
+
+        for i in 0..1_200_u32 {
+            owned.push(model::OwnedApp {
+                app_id: 10_000 + i,
+                kind: "game".into(),
+                steamos_compat: 1, // Unsupported / incompatible
+                genres: vec![popular_genres[(i as usize) % popular_genres.len()]],
+                supported_languages: vec![popular_langs[(i as usize) % popular_langs.len()].into()],
+                ..Default::default()
+            });
+        }
+        for i in 0..300_u32 {
+            owned.push(model::OwnedApp {
+                app_id: 20_000 + i,
+                kind: "game".into(),
+                steamos_compat: 0, // Unknown / untested
+                genres: vec![70],  // Early Access
+                supported_languages: vec!["korean".into()],
+                ..Default::default()
+            });
+        }
+        // Drive A: 3 verified installed, incompatible games (Racing + Simulation; japanese, schinese).
+        for (app_id, genres, lang) in [
+            (30_001, vec![9], "japanese"),
+            (30_002, vec![28], "schinese"),
+            (30_003, vec![9, 28], "japanese"),
+        ] {
+            owned.push(model::OwnedApp {
+                app_id,
+                kind: "game".into(),
+                steamos_compat: 1,
+                genres,
+                supported_languages: vec![lang.into()],
+                ..Default::default()
+            });
+        }
+        // Drive B: 1 game (initially uninstalled, later installed after drive swap).
+        owned.push(model::OwnedApp {
+            app_id: 30_100,
+            kind: "game".into(),
+            steamos_compat: 1,
+            genres: vec![18], // Sports
+            supported_languages: vec!["thai".into()],
+            ..Default::default()
+        });
+        // 2 uninstalled, confirmed SteamOS-compatible games (Game Development + portuguese).
+        for app_id in [40_001, 40_002] {
+            owned.push(model::OwnedApp {
+                app_id,
+                kind: "game".into(),
+                steamos_compat: 2, // Confirmed SteamOS compatible
+                genres: vec![59],  // Game Development
+                supported_languages: vec!["portuguese".into()],
+                ..Default::default()
+            });
+        }
+        // 1 favorite game (uninstalled, confirmed compatible, Indie + ukrainian).
+        owned.push(model::OwnedApp {
+            app_id: 50_001,
+            kind: "game".into(),
+            steamos_compat: 2,
+            genres: vec![23], // Indie
+            supported_languages: vec!["ukrainian".into()],
+            ..Default::default()
+        });
+
+        let favorites = BTreeSet::from([50_001_u32]);
+        let collection = BTreeSet::from([20_000_u32, 40_001_u32]);
+        let hidden = BTreeSet::new();
+
+        let compute = |tab: LibraryTab,
+                       installed_set: Option<&BTreeSet<AppId>>,
+                       membership: Option<&BTreeSet<AppId>>,
+                       selected_genre: Option<&str>,
+                       selected_lang: Option<&str>|
+         -> (Vec<String>, Vec<String>) {
+            let mut genre_counts = HashMap::new();
+            let mut languages = BTreeSet::new();
+            for app in &owned {
+                let is_hidden = hidden.contains(&app.app_id);
+                let compatible = visible_steamos_compatible(Some(app), is_hidden);
+                let is_installed = installed_game(
+                    installed_set.is_some_and(|set| set.contains(&app.app_id)),
+                    false,
+                );
+                let facets = steam_library_catalog_facets(
+                    tab,
+                    app.app_id,
+                    SteamLibraryFacetMember {
+                        installed: is_installed,
+                        compatible,
+                        favorite: favorites.contains(&app.app_id),
+                        remote_play: false,
+                    },
+                    membership,
+                );
+                if facets.genres {
+                    count_steam_library_genres(&mut genre_counts, &app.genres);
+                }
+                if facets.languages {
+                    languages.extend(
+                        app.supported_languages
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|s| !s.trim().is_empty()),
+                    );
+                }
+            }
+            let genres = ranked_steam_library_genres(genre_counts, selected_genre);
+            let mut langs: Vec<String> = languages.into_iter().map(str::to_owned).collect();
+            retain_selected_facet(&mut langs, selected_lang);
+            (genres, langs)
+        };
+
+        let drive_a = BTreeSet::from([30_001_u32, 30_002, 30_003]);
+        let drive_b = BTreeSet::from([30_100_u32]);
+
+        // Installed: ONLY Drive A's verified installed games; 1,200 uninstalled + 300 unknown cannot crowd out or inject.
+        let (inst_genres, inst_langs) = compute(LibraryTab::Installed, Some(&drive_a), None, None, None);
+        assert_eq!(inst_genres, vec!["Racing", "Simulation"]);
+        assert_eq!(inst_langs, vec!["japanese", "schinese"]);
+
+        // SteamOS Compatible (GreatOnDeck): ONLY confirmed steamos_compat==2 games; neither 1,200 incompatible nor 300 unknown leak.
+        let (compat_genres, compat_langs) = compute(LibraryTab::GreatOnDeck, Some(&drive_a), None, None, None);
+        assert_eq!(compat_genres, vec!["Game Development", "Indie"]);
+        assert_eq!(compat_langs, vec!["portuguese", "ukrainian"]);
+
+        // Initial unknown (folder probe pending => installed_set is None): empty candidates,
+        // while active selected genre/language stay retained so the user can remove them.
+        let (unk_genres, unk_langs) = compute(LibraryTab::Installed, None, None, Some("Racing"), Some("japanese"));
+        assert_eq!(unk_genres, vec!["Racing"]);
+        assert_eq!(unk_langs, vec!["japanese"]);
+        let (unk_cleared_g, unk_cleared_l) = compute(LibraryTab::Installed, None, None, None, None);
+        assert!(unk_cleared_g.is_empty() && unk_cleared_l.is_empty());
+
+        // Drive swap (Drive A -> Drive B) while old selections are active:
+        // Drive B's actual genre/language appear AND old active selections remain removable;
+        // once removed, only Drive B's facets remain.
+        let (swap_genres, swap_langs) = compute(LibraryTab::Installed, Some(&drive_b), None, Some("Racing"), Some("japanese"));
+        assert_eq!(swap_genres, vec!["Sports", "Racing"]);
+        assert_eq!(swap_langs, vec!["thai", "japanese"]);
+        let (after_remove_g, after_remove_l) = compute(LibraryTab::Installed, Some(&drive_b), None, None, None);
+        assert_eq!(after_remove_g, vec!["Sports"]);
+        assert_eq!(after_remove_l, vec!["thai"]);
+
+        // Favorites & Collections preserve their exact identity boundaries.
+        let (fav_genres, fav_langs) = compute(LibraryTab::Favorites, Some(&drive_a), None, None, None);
+        assert_eq!(fav_genres, vec!["Indie"]);
+        assert_eq!(fav_langs, vec!["ukrainian"]);
+        let (col_genres, col_langs) = compute(LibraryTab::Collections, Some(&drive_a), Some(&collection), None, None);
+        assert_eq!(col_genres, vec!["Early Access", "Game Development"]);
+        assert_eq!(col_langs, vec!["korean", "portuguese"]);
+    }
+
+    #[test]
+    fn m29l_library_hot_source_digest_and_folder_probe_1000_5000_games_scroll_counters() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        for count in [1_000_usize, 5_000_usize] {
+            let mut state = client::State::default();
+            state.apply(&client::Event::LoggedIn { steam_id: 99, account: "m29l".into() });
+            state.apply(&client::Event::LaunchEpoch { owner: 99, epoch: 4 });
+            let history_rows: Vec<model::PlayerGame> = (1..=count as u32)
+                .map(|app_id| model::PlayerGame {
+                    app_id,
+                    name: format!("Synthetic Game {app_id}"),
+                    playtime_minutes: app_id * 5,
+                    playtime_2weeks: Some(10),
+                    last_played: Some(1_700_000_000 + u64::from(app_id)),
+                    ..Default::default()
+                })
+                .collect();
+            state.apply(&client::Event::PlayerGames { steam_id: 99, result: Ok(history_rows) });
+
+            let mut installed_rows: Vec<model::InstalledGame> = (1..=count as u32)
+                .map(|app_id| model::InstalledGame {
+                    app_id,
+                    name: format!("Synthetic Game {app_id}"),
+                    // Relative synthetic path short-circuits is_absolute() with zero host disk I/O.
+                    install_dir: std::path::PathBuf::from(format!("synthetic/common/game-{app_id}")),
+                    library: std::path::PathBuf::from("synthetic"),
+                    size_on_disk: u64::from(app_id) * 1024,
+                    last_updated: Some(1_700_000_000),
+                    last_update_bytes: None,
+                    last_played: Some(1_700_000_000),
+                    playtime_minutes: Some(30),
+                    state: model::InstallState::Installed,
+                })
+                .collect();
+
+            let folders = FolderCheck {
+                probe_stamp: FolderProbeStamp {
+                    steam_id: 99,
+                    local_rev: 1,
+                    launch_epoch: 4,
+                    demo: false,
+                    apps_rev: 1,
+                    apps_len: None,
+                    rows_ptr: installed_rows.as_ptr() as usize,
+                    rows_len: installed_rows.len(),
+                },
+                fingerprint: 0x55aa_1234,
+                ready: Default::default(),
+                all_ready: Default::default(),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                ready_volumes: Default::default(),
+                home_builds: Default::default(),
+                hash_passes: 1,
+            };
+
+            let mut cache = LibrarySourceDigestCache::default();
+            let cold_folder = cache.folder_digest_from(99, false, 1, &installed_rows, &folders);
+            let cold_history = cache.history_digest_from(&state, 1);
+            assert_eq!((cache.folder_traversals, cache.history_traversals), (1, 1));
+
+            // 200 warm scroll frames: zero extra traversals of 1,000 / 5,000 games.
+            for _ in 0..200 {
+                assert_eq!(cache.folder_digest_from(99, false, 1, &installed_rows, &folders), cold_folder);
+                assert_eq!(cache.history_digest_from(&state, 1), cold_history);
+            }
+            assert_eq!((cache.folder_traversals, cache.history_traversals), (1, 1));
+
+            // Same-length content swap in player_games with bumped player_games_rev invalidates immediately.
+            if let Some(Ok(list)) = state.player_games.get_mut(&99) {
+                list[count / 2].playtime_minutes += 99;
+            }
+            let next_history = cache.history_digest_from(&state, 2);
+            assert_eq!(cache.history_traversals, 2);
+            assert_ne!(next_history, cold_history);
+
+            // Same-length content swap in installed_rows with bumped local_rev invalidates immediately.
+            installed_rows[count / 2].size_on_disk += 4096;
+            let swapped_folder = cache.folder_digest_from(99, false, 2, &installed_rows, &folders);
+            assert_eq!(cache.folder_traversals, 2);
+            assert_ne!(swapped_folder, cold_folder);
+
+            // Async folder readiness transition (None -> Some) invalidates without changing local_rev.
+            let _ = folders.ready.set(InstalledRows::from([(1, 0)]));
+            let ready_folder = cache.folder_digest_from(99, false, 2, &installed_rows, &folders);
+            assert_eq!(cache.folder_traversals, 3);
+            assert_ne!(ready_folder, swapped_folder);
+
+            // Warm check_folders_from over 1,000 rows: O(1) stamp hit across 200 frames.
+            if count == 1_000 {
+                let ctx = egui::Context::default();
+                let mut run_check = |local_rev: u64, apps_rev: u64, rows: &[model::InstalledGame]| {
+                    let mut out_check = None;
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        out_check = Some(check_folders_from(ui, &state, false, local_rev, apps_rev, rows));
+                    });
+                    out.textures_delta.clear();
+                    out_check.unwrap()
+                };
+                let first = run_check(10, 1, &installed_rows);
+                assert_eq!(first.hash_passes, 1);
+                for _ in 0..200 {
+                    let warm = run_check(10, 1, &installed_rows);
+                    assert_eq!(warm.hash_passes, 1);
+                    assert!(Arc::ptr_eq(&warm.ready, &first.ready));
+                }
+                // Unrelated apps_rev bump re-checks fingerprint and reuses the existing FolderCheck cell.
+                let same_fp = run_check(10, 2, &installed_rows);
+                assert_eq!(same_fp.hash_passes, 2);
+                assert!(Arc::ptr_eq(&same_fp.ready, &first.ready));
+                // Same-length local swap + local_rev bump invalidates and produces a distinct FolderCheck cell.
+                installed_rows[0].app_id = 999_999;
+                let rebuilt = run_check(11, 2, &installed_rows);
+                assert_eq!(rebuilt.hash_passes, 1);
+                assert_ne!(rebuilt.fingerprint, first.fingerprint);
+                assert!(!Arc::ptr_eq(&rebuilt.ready, &first.ready));
+            }
+        }
+
+        // ShortcutDiscoveryCache::rows_generation advances on publish and clear, never on idle ticks.
+        let mut discovery = ShortcutDiscoveryCache::default();
+        let scope = ShortcutDiscoveryScope {
+            owner: 99,
+            login: 4,
+            root: "synthetic".into(),
+            root_revision: 1,
+            imported: 2,
+            import_revision: 1,
+        };
+        let origin = Instant::now();
+        let g0 = discovery.rows_generation;
+        discovery.select(Some(scope.clone()));
+        assert_eq!(discovery.rows_generation, g0);
+        let (ticket, _) = discovery.begin(origin).unwrap();
+        assert!(discovery.complete(ticket, Ok(ShortcutDiscoveryRows::default()), origin));
+        let g1 = discovery.rows_generation;
+        assert!(g1 > g0);
+        // Stable warm frame does not advance rows_generation.
+        discovery.select(Some(scope));
+        assert!(discovery.begin(origin + Duration::from_secs(1)).is_none());
+        assert_eq!(discovery.rows_generation, g1);
+        // Scope change clearing rows advances rows_generation.
+        discovery.select(None);
+        assert!(discovery.rows_generation > g1);
+
+        // Achievements are only hashed when the effective sort consumes them.
+        use library_search::LibrarySortMode::{AchievementCompletion, Title};
+        assert!(!library_uses_achievements(Title, None));
+        assert!(library_uses_achievements(AchievementCompletion, None));
+        assert!(library_uses_achievements(Title, Some(AchievementCompletion)));
+        assert!(!library_uses_achievements(AchievementCompletion, Some(Title)));
+    }
 }
