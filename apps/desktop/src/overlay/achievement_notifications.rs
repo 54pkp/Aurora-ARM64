@@ -68,6 +68,10 @@ struct ActiveAchievement {
     // The ROOT update offers the candidate before the game may paint it.
     // Until then, it consumes queue age, not on-screen time.
     visible_until: Cell<Option<Instant>>,
+    // A verified screenshot can borrow the slot without replaying this card.
+    // Once suspended, the original admission TTL is a hard presentation cap.
+    screenshot_remaining: Cell<Option<Duration>>,
+    screenshot_yielded: Cell<bool>,
     // The game overlay has its own paint clock. A ROOT pass with the same
     // visible flag cannot retire an already-submitted card there by itself.
     paint_target: RefCell<Option<(egui::Context, egui::ViewportId)>>,
@@ -75,12 +79,35 @@ struct ActiveAchievement {
 
 impl ActiveAchievement {
     fn deadline(&self) -> Instant {
-        self.visible_until.get().unwrap_or(self.admitted + PENDING_TOAST_TTL)
+        let admission_deadline = self.admitted + PENDING_TOAST_TTL;
+        if self.screenshot_remaining.get().is_some() {
+            return admission_deadline;
+        }
+        let deadline = self.visible_until.get().unwrap_or(admission_deadline);
+        if self.screenshot_yielded.get() { deadline.min(admission_deadline) } else { deadline }
+    }
+
+    fn pause_for_screenshot_at(&self, now: Instant) {
+        if self.screenshot_remaining.get().is_some() {
+            return;
+        }
+        let Some(until) = self.visible_until.get() else { return; };
+        let Some(remaining) = until.checked_duration_since(now)
+            .filter(|remaining| !remaining.is_zero() && *remaining <= TOAST_DURATION) else { return; };
+        if now >= self.admitted + PENDING_TOAST_TTL {
+            return;
+        }
+        self.screenshot_remaining.set(Some(remaining));
+        self.screenshot_yielded.set(true);
+        self.wake_last_painter();
     }
 
     fn begin_paint_at(&self, now: Instant) -> Option<Duration> {
         if now < self.admitted || now >= self.deadline() {
             return None;
+        }
+        if let Some(remaining) = self.screenshot_remaining.take() {
+            self.visible_until.set(Some(now + remaining));
         }
         let until = self.visible_until.get().unwrap_or_else(|| {
             let until = now + TOAST_DURATION;
@@ -352,6 +379,14 @@ impl Notifications {
         }
     }
 
+    pub(super) fn yield_to_verified_screenshot_at(&mut self, now: Instant) {
+        if self.active.as_ref().is_some_and(|toast| now >= toast.admitted + PENDING_TOAST_TTL) {
+            self.retire_active();
+        } else if let Some(active) = self.active.as_ref() {
+            active.pause_for_screenshot_at(now);
+        }
+    }
+
     fn clear_presentation(&mut self) {
         self.retire_active();
         self.queue.clear();
@@ -548,6 +583,8 @@ impl Notifications {
                 achievement: toast.achievement,
                 admitted: toast.admitted,
                 visible_until: Cell::default(),
+                screenshot_remaining: Cell::default(),
+                screenshot_yielded: Cell::default(),
                 paint_target: RefCell::default(),
             });
         }
@@ -635,7 +672,7 @@ impl Notifications {
         let _ = active.paint_target.replace(Some((ctx.clone(), viewport)));
         // ROOT previously scheduled the pending deadline. The independent
         // game painter also needs the real expiry, even with reduced motion.
-        ctx.request_repaint_after_for(remaining, viewport);
+        ctx.request_repaint_after_for(active.deadline().saturating_duration_since(now), viewport);
         if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {
             let spec = crate::bigpicture::steam_skin_overlay::SteamToastSpec {
                 kind: self.steam_achievement_kind(achievement),
@@ -1361,6 +1398,68 @@ mod tests {
         notices.enqueue(440, generation, &[(5, new)]);
         assert_eq!(notices.queue.len(), MAX_QUEUED_TOASTS);
         assert_eq!(notices.displayed_title(&notices.queue.back().unwrap().achievement).as_deref(), Some("Public new unlock"));
+    }
+
+    #[test]
+    fn m26o_verified_screenshot_burst_resumes_same_award_without_replaying_entry() {
+        let at = Instant::now();
+        let mut n = Notifications::default();
+        n.start_at(7, 100);
+        let row = |name: &str| Achievement {
+            name: name.into(), unlocked: true, ..Default::default()
+        };
+        n.enqueue_stored_at(7, &[row("First"), row("Second")], at, 100);
+        n.advance(at, true);
+        // A screenshot before the first paint does not start the award clock.
+        n.yield_to_verified_screenshot_at(at);
+        let first_paint = at + Duration::from_secs(1);
+        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(first_paint), Some(TOAST_DURATION));
+        let screenshot = first_paint + Duration::from_secs(1);
+        n.yield_to_verified_screenshot_at(screenshot);
+        let later = screenshot + Duration::from_secs(8);
+        n.yield_to_verified_screenshot_at(later);
+        assert_eq!(n.advance(later, true), Some(at + PENDING_TOAST_TTL));
+        let active = n.active.as_ref().unwrap();
+        assert_eq!(active.achievement.name, "First");
+        assert_eq!(active.begin_paint_at(later), Some(Duration::from_secs(4)));
+        // Cross-source repeats do not add another First, before or after yield.
+        let since = n.session.unwrap().1;
+        n.enqueue_at(7, since, &[(1, row("First"))], later, 110);
+        let after = later + Duration::from_secs(4);
+        n.advance(after, true);
+        assert_eq!(n.active.as_ref().unwrap().achievement.name, "Second");
+        assert!(n.queue.is_empty());
+    }
+
+    #[test]
+    fn m26o_suspended_awards_expire_and_do_not_cross_app_or_launch() {
+        let at = Instant::now();
+        let row = Achievement { name: "Same title".into(), unlocked: true, ..Default::default() };
+        let mut n = Notifications::default();
+        n.start_at(7, 100);
+        let old_generation = n.session.unwrap().1;
+        n.enqueue_at(7, old_generation, &[(1, row.clone())], at, 100);
+        let paint = at + Duration::from_secs(16);
+        n.advance(paint, true);
+        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(paint), Some(TOAST_DURATION));
+        n.yield_to_verified_screenshot_at(paint + Duration::from_secs(1));
+        let resume = at + PENDING_TOAST_TTL - Duration::from_secs(1);
+        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(resume), Some(Duration::from_secs(4)));
+        assert_eq!(n.advance(at + PENDING_TOAST_TTL, true), None);
+        n.start_at(8, 110);
+        let next_generation = n.session.unwrap().1;
+        let later = at + Duration::from_secs(21);
+        n.enqueue_at(7, old_generation, &[(1, row.clone())], later, 121);
+        n.enqueue_stored_at(7, &[row.clone()], later, 121);
+        assert_eq!(n.advance(later, true), None);
+        n.enqueue_at(8, next_generation, &[(1, row.clone())], later, 121);
+        n.advance(later, true);
+        assert_eq!(n.active.as_ref().unwrap().begin_paint_at(later), Some(TOAST_DURATION));
+        n.yield_to_verified_screenshot_at(later + Duration::from_millis(300));
+        n.restart_renderer_at(8, 122);
+        n.enqueue_at(8, next_generation, &[(2, row.clone())], later, 122);
+        n.enqueue_stored_at(8, &[Achievement { unlock_time: 110, ..row }], later, 122);
+        assert_eq!(n.advance(later, true), None);
     }
 
     #[test]
