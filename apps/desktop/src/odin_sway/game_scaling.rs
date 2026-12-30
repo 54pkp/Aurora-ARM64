@@ -318,12 +318,17 @@ struct LimitCommand { ticket: Ticket, limit: ManagedResolutionLimit, deadline: I
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LimitResult { ticket: Ticket, status: u32, width: u32, height: u32, commit: u32 }
 
+fn valid_limit(limit: ManagedResolutionLimit) -> bool {
+    (1..=MAX_LOGICAL_EXTENT).contains(&limit.width)
+        && (1..=MAX_LOGICAL_EXTENT).contains(&limit.height)
+}
+
 // The refresh is a new logical source from the same server object/output.
 // The receipt's dimensions describe the actual transformed committed buffer.
 fn valid_limit_result(request: LimitCommand, original: Target, refresh: Option<Target>,
     result: LimitResult, last_commit: u32, now: Instant) -> bool
 {
-    if request.ticket != result.ticket || now >= request.deadline { return false; }
+    if !valid_limit(request.limit) || request.ticket != result.ticket || now >= request.deadline { return false; }
     match result.status {
         0 => result.commit > last_commit && result.width > 0 && result.height > 0
             && result.width <= request.limit.width && result.height <= request.limit.height
@@ -387,6 +392,7 @@ impl Gate {
         -> Result<LimitCommand, Blocked>
     {
         let target = self.target.ok_or(Blocked::NoCurrentProof)?;
+        if !valid_limit(limit) { return Err(Blocked::NoCurrentProof); }
         if self.pending.is_some() || self.limit_pending.is_some() || self.seq != 0 {
             return Err(Blocked::Busy);
         }
@@ -1897,5 +1903,314 @@ mod tests {
         shared.retire();
         shared.touch(Instant::now());
         assert!(!shared.available());
+    }
+
+    #[test]
+    fn w53_m28w_aspect_4_3_16_10_non_divisible_integer_and_inverse_touch_restore() {
+        // Mirror the exact Sway accepts()/odin_scaling_layout_to_surface() and
+        // odin_scaling_surface_to_layout() affine contracts against committed receipts.
+        let layout_to_surface = |r: Receipt, lx: f64, ly: f64| -> Option<(f64, f64)> {
+            let rx = lx - f64::from(r.destination.x);
+            let ry = ly - f64::from(r.destination.y);
+            if rx < 0.0 || ry < 0.0
+                || rx >= f64::from(r.destination.width)
+                || ry >= f64::from(r.destination.height)
+            {
+                return None;
+            }
+            Some((
+                f64::from(r.source.x) + rx * f64::from(r.source.width) / f64::from(r.destination.width),
+                f64::from(r.source.y) + ry * f64::from(r.source.height) / f64::from(r.destination.height),
+            ))
+        };
+        let surface_to_layout = |r: Receipt, sx: f64, sy: f64| -> (f64, f64) {
+            (
+                f64::from(r.destination.x) + (sx - f64::from(r.source.x)) * f64::from(r.destination.width) / f64::from(r.source.width),
+                f64::from(r.destination.y) + (sy - f64::from(r.source.y)) * f64::from(r.destination.height) / f64::from(r.source.height),
+            )
+        };
+        let check_inverse = |r: Receipt, (tw, th): (u32, u32)| {
+            let d = r.destination;
+            let s = r.source;
+            if d.x > 0 {
+                assert!(layout_to_surface(r, f64::from(d.x) - 0.5, f64::from(d.y) + 1.0).is_none());
+            }
+            if (d.x as u32) + d.width < tw {
+                assert!(layout_to_surface(r, f64::from(d.x) + f64::from(d.width), f64::from(d.y) + 1.0).is_none());
+            }
+            if d.y > 0 {
+                assert!(layout_to_surface(r, f64::from(d.x) + 1.0, f64::from(d.y) - 0.5).is_none());
+            }
+            if (d.y as u32) + d.height < th {
+                assert!(layout_to_surface(r, f64::from(d.x) + 1.0, f64::from(d.y) + f64::from(d.height)).is_none());
+            }
+            for (fx, fy) in [(0.0, 0.0), (0.5, 0.5), (0.25, 0.75), (0.999, 0.999)] {
+                let lx = f64::from(d.x) + fx * f64::from(d.width);
+                let ly = f64::from(d.y) + fy * f64::from(d.height);
+                let (sx, sy) = layout_to_surface(r, lx, ly).expect("interior touch hits video rect");
+                assert!(sx >= f64::from(s.x) && sx < f64::from(s.x) + f64::from(s.width));
+                assert!(sy >= f64::from(s.y) && sy < f64::from(s.y) + f64::from(s.height));
+                let (back_x, back_y) = surface_to_layout(r, sx, sy);
+                assert!((back_x - lx).abs() < 1e-9 && (back_y - ly).abs() < 1e-9);
+            }
+        };
+
+        let now = Instant::now();
+        let odin = (1920, 1080);
+        // (source, integer_dst, fit_dst, fill_src)
+        let cases: &[((u32, u32), Option<Rect>, Rect, Rect)] = &[
+            // 4:3
+            ((640, 480),
+                Some(Rect { x: 320, y: 60, width: 1280, height: 960 }),
+                Rect { x: 240, y: 0, width: 1440, height: 1080 },
+                Rect { x: 0, y: 60, width: 640, height: 360 }),
+            ((800, 600),
+                Some(Rect { x: 560, y: 240, width: 800, height: 600 }),
+                Rect { x: 240, y: 0, width: 1440, height: 1080 },
+                Rect { x: 0, y: 75, width: 800, height: 450 }),
+            ((1024, 768),
+                Some(Rect { x: 448, y: 156, width: 1024, height: 768 }),
+                Rect { x: 240, y: 0, width: 1440, height: 1080 },
+                Rect { x: 0, y: 96, width: 1024, height: 576 }),
+            // 16:10 (including >1080 height where integer scaling must reject)
+            ((1280, 800),
+                Some(Rect { x: 320, y: 140, width: 1280, height: 800 }),
+                Rect { x: 96, y: 0, width: 1728, height: 1080 },
+                Rect { x: 0, y: 40, width: 1280, height: 720 }),
+            ((1440, 900),
+                Some(Rect { x: 240, y: 90, width: 1440, height: 900 }),
+                Rect { x: 96, y: 0, width: 1728, height: 1080 },
+                Rect { x: 0, y: 45, width: 1440, height: 810 }),
+            ((1920, 1200),
+                None,
+                Rect { x: 96, y: 0, width: 1728, height: 1080 },
+                Rect { x: 0, y: 60, width: 1920, height: 1080 }),
+            // Non-divisible (1.5x, width-limited floor rounding, height-limited, ultrawide)
+            ((1280, 720),
+                Some(Rect { x: 320, y: 180, width: 1280, height: 720 }),
+                Rect { x: 0, y: 0, width: 1920, height: 1080 },
+                Rect { x: 0, y: 0, width: 1280, height: 720 }),
+            ((1366, 768),
+                Some(Rect { x: 277, y: 156, width: 1366, height: 768 }),
+                Rect { x: 0, y: 0, width: 1920, height: 1079 },
+                Rect { x: 0, y: 0, width: 1365, height: 768 }),
+            ((854, 480),
+                Some(Rect { x: 106, y: 60, width: 1708, height: 960 }),
+                Rect { x: 0, y: 0, width: 1920, height: 1079 },
+                Rect { x: 0, y: 0, width: 853, height: 480 }),
+            ((1000, 700),
+                Some(Rect { x: 460, y: 190, width: 1000, height: 700 }),
+                Rect { x: 189, y: 0, width: 1542, height: 1080 },
+                Rect { x: 0, y: 69, width: 1000, height: 562 }),
+            ((2560, 1080),
+                None,
+                Rect { x: 0, y: 135, width: 1920, height: 810 },
+                Rect { x: 320, y: 0, width: 1920, height: 1080 }),
+        ];
+
+        for (idx, &(src_size @ (sw, sh), int_dst, fit_dst, fill_src)) in cases.iter().enumerate() {
+            let t = Target { epoch: 40 + idx as u32, output: 11, source: src_size, destination: odin };
+            let full_src = Rect { x: 0, y: 0, width: sw, height: sh };
+            let full_dst = Rect { x: 0, y: 0, width: odin.0, height: odin.1 };
+            let mut gate = Gate::default();
+            assert!(gate.ready(t));
+            let mut commit = 0u32;
+
+            let q_int = gate.begin(7, Mode::Integer, now).unwrap();
+            if let Some(dst) = int_dst {
+                commit += 1;
+                let r = Receipt { ticket: q_int.ticket, mode: Mode::Integer, filter: None,
+                    source: full_src, destination: dst, commit };
+                assert!(!gate.confirm(Receipt { destination: Rect { x: dst.x + 1, ..dst }, ..r }, now));
+                assert!(gate.confirm(r, now));
+                check_inverse(r, odin);
+            } else {
+                let bad = Receipt { ticket: q_int.ticket, mode: Mode::Integer, filter: None,
+                    source: full_src, destination: full_dst, commit: commit + 1 };
+                assert!(!gate.confirm(bad, now));
+                assert!(gate.failed(q_int, FailureKind::Rejected));
+            }
+
+            for (mode, src, dst) in [
+                (Mode::Fit, full_src, fit_dst),
+                (Mode::Stretch, full_src, full_dst),
+                (Mode::Fill, fill_src, full_dst),
+            ] {
+                let q = gate.begin(7, mode, now).unwrap();
+                commit += 1;
+                let r = Receipt { ticket: q.ticket, mode, filter: None, source: src, destination: dst, commit };
+                // Non-divisible rounding must match provider floor arithmetic exactly.
+                if mode == Mode::Fit && dst.height < odin.1 {
+                    let over = Receipt { destination: Rect { height: dst.height + 1, ..dst }, ..r };
+                    assert!(!gate.confirm(over, now));
+                }
+                if mode == Mode::Fill && src.width < sw {
+                    let over = Receipt { source: Rect { width: src.width + 1, ..src }, ..r };
+                    assert!(!gate.confirm(over, now));
+                }
+                assert!(gate.confirm(r, now));
+                check_inverse(r, odin);
+            }
+
+            // Auto restores native 1:1 surface mapping and rejects stale scaled rects.
+            let q_auto = gate.begin(7, Mode::Auto, now).unwrap();
+            commit += 1;
+            let stale_scaled = Receipt { ticket: q_auto.ticket, mode: Mode::Auto, filter: None,
+                source: full_src, destination: fit_dst, commit };
+            if fit_dst.width != sw || fit_dst.height != sh {
+                assert!(!gate.confirm(stale_scaled, now));
+            }
+            let rw = sw.min(odin.0);
+            let rh = sh.min(odin.1);
+            let restored = Receipt {
+                ticket: q_auto.ticket,
+                mode: Mode::Auto,
+                filter: None,
+                source: Rect { x: 0, y: 0, width: rw, height: rh },
+                destination: Rect { x: ((odin.0 - rw) / 2) as i32, y: ((odin.1 - rh) / 2) as i32, width: rw, height: rh },
+                commit,
+            };
+            assert!(gate.confirm(restored, now));
+            let (sx, sy) = layout_to_surface(
+                restored,
+                f64::from(restored.destination.x) + 12.5,
+                f64::from(restored.destination.y) + 7.25,
+            ).unwrap();
+            assert!((sx - 12.5).abs() < 1e-9 && (sy - 7.25).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn w53_m28w_per_game_limit_bounds_internal_rejection_and_no_960_half_screen() {
+        let now = Instant::now();
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let native = Target { epoch: 31, output: 9, source: (1920, 1080), destination: (1920, 1080) };
+
+        // Out-of-bounds or zero resolution limits must fail admission without advancing seq.
+        let mut gate = Gate::default();
+        assert!(gate.ready(native));
+        for bad in [
+            ManagedResolutionLimit { width: 0, height: 720, allow_internal: true },
+            ManagedResolutionLimit { width: 1280, height: 0, allow_internal: true },
+            ManagedResolutionLimit { width: 0, height: 0, allow_internal: false },
+            ManagedResolutionLimit { width: MAX_LOGICAL_EXTENT + 1, height: 720, allow_internal: true },
+            ManagedResolutionLimit { width: 1280, height: MAX_LOGICAL_EXTENT + 1, allow_internal: true },
+        ] {
+            assert_eq!(gate.begin_limit(5, bad, now), Err(Blocked::NoCurrentProof));
+            assert_eq!(gate.seq, 0);
+            assert!(gate.limit_pending.is_none());
+            let synthetic = LimitCommand {
+                ticket: Ticket { connection_generation: 5, output_generation: 9, resource_generation: 31, seq: 1 },
+                limit: bad,
+                deadline: now + REQUEST_TTL,
+            };
+            let result = LimitResult { ticket: synthetic.ticket, status: 0, width: 1280, height: 720, commit: 1 };
+            assert!(!valid_limit_result(synthetic, native, Some(Target { source: (1280, 720), ..native }), result, 0, now));
+        }
+
+        // Built-in panel rejection (allow_internal=false) preserves native 1920x1080 output
+        // and keeps subsequent scaling available on the same lease.
+        let internal_blocked = ManagedResolutionLimit { width: 1280, height: 800, allow_internal: false };
+        let root = NativeForegroundProof::new(scope, 5, native, 71, 123).unwrap();
+        let mut internal_gate = Gate::default();
+        assert!(internal_gate.seal_ready(root, native));
+        let q = internal_gate.begin_limit(5, internal_blocked, now).unwrap();
+        assert!(internal_gate.native_root(scope, 5, now).is_none());
+        let refused = LimitResult { ticket: q.ticket, status: 1, width: 0, height: 0, commit: 0 };
+        assert!(!internal_gate.confirm_limit(refused, Some(Target { source: (1280, 800), ..native }), now));
+        assert!(internal_gate.confirm_limit(refused, None, now));
+        assert_eq!(internal_gate.target, Some(native));
+        assert_eq!(internal_gate.native_root(scope, 5, now), Some(root));
+        assert_eq!(internal_gate.begin(5, Mode::Auto, now).unwrap().ticket.seq, 2);
+
+        // Per-game independent resolution (16:10 1280x800 and non-divisible 1366x768) must keep
+        // native 1920x1080 destination and reject 960x1080 half-screen refresh or mode receipts.
+        for (cap_w, cap_h, fit_dst) in [
+            (1280, 800, Rect { x: 96, y: 0, width: 1728, height: 1080 }),
+            (1366, 768, Rect { x: 0, y: 0, width: 1920, height: 1079 }),
+        ] {
+            let mut g = Gate::default();
+            assert!(g.seal_ready(root, native));
+            let cap = ManagedResolutionLimit { width: cap_w, height: cap_h, allow_internal: true };
+            let lq = g.begin_limit(5, cap, now).unwrap();
+            let lr = LimitResult { ticket: lq.ticket, status: 0, width: cap_w, height: cap_h, commit: 10 };
+            let half_dst = Target { source: (cap_w, cap_h), destination: (960, 1080), ..native };
+            let shrunk_dst = Target { source: (cap_w, cap_h), destination: (cap_w, cap_h), ..native };
+            let good_refresh = Target { source: (cap_w, cap_h), ..native };
+            assert!(!g.confirm_limit(lr, Some(half_dst), now));
+            assert!(!g.confirm_limit(lr, Some(shrunk_dst), now));
+            assert!(g.confirm_limit(lr, Some(good_refresh), now));
+            assert_eq!(g.target, Some(good_refresh));
+
+            let full_src = Rect { x: 0, y: 0, width: cap_w, height: cap_h };
+            let sq = g.begin(5, Mode::Fit, now).unwrap();
+            for half_x in [0, 960] {
+                let half_receipt = Receipt {
+                    ticket: sq.ticket, mode: Mode::Fit, filter: None, source: full_src,
+                    destination: Rect { x: half_x, y: 0, width: 960, height: 1080 }, commit: 11,
+                };
+                assert!(!g.confirm(half_receipt, now));
+            }
+            let good_fit = Receipt {
+                ticket: sq.ticket, mode: Mode::Fit, filter: None,
+                source: full_src, destination: fit_dst, commit: 11,
+            };
+            assert!(g.confirm(good_fit, now));
+
+            let aq = g.begin(5, Mode::Auto, now).unwrap();
+            // Auto rejects any scaled-down 960x1080 half-screen destination mismatch.
+            assert!(!g.confirm(Receipt {
+                ticket: aq.ticket, mode: Mode::Auto, filter: None, source: full_src,
+                destination: Rect { x: 960, y: 0, width: 960, height: 1080 }, commit: 12,
+            }, now));
+            assert!(g.confirm(Receipt {
+                ticket: aq.ticket, mode: Mode::Auto, filter: None, source: full_src,
+                destination: Rect { x: ((1920 - cap_w) / 2) as i32, y: ((1080 - cap_h) / 2) as i32, width: cap_w, height: cap_h },
+                commit: 12,
+            }, now));
+        }
+
+        // Controller cancel/restore after a rejected Integer mode cannot falsely return AlreadyApplied
+        // and cleanly restores Auto before revoke clears readback.
+        let oversized = Target { epoch: 32, output: 9, source: (1920, 1200), destination: (1920, 1080) };
+        let (worker, commands) = synthetic_worker(scope, 8, oversized, now);
+        let mut c = Controller { scope: Some(scope), worker: Some(worker), generation: 8, ..Default::default() };
+        c.expose_readback();
+        let owner = foreground_readback(scope, now).unwrap();
+        let sent_fit = c.request_selection(scope, Mode::Fit, None, false, now, Some(owner)).unwrap();
+        let q_fit = commands.try_recv().unwrap();
+        assert_eq!(sent_fit, Submission::Sent(q_fit.ticket));
+        let fit_receipt = Receipt {
+            ticket: q_fit.ticket, mode: Mode::Fit, filter: None,
+            source: Rect { x: 0, y: 0, width: 1920, height: 1200 },
+            destination: Rect { x: 96, y: 0, width: 1728, height: 1080 }, commit: 1,
+        };
+        assert!(c.worker.as_ref().unwrap().shared.gate.lock().unwrap().confirm(fit_receipt, now));
+
+        let sent_int = c.request_selection(scope, Mode::Integer, None, true, now, Some(owner)).unwrap();
+        let q_int = commands.try_recv().unwrap();
+        assert_eq!(sent_int, Submission::Sent(q_int.ticket));
+        assert!(c.worker.as_ref().unwrap().shared.gate.lock().unwrap().failed(q_int, FailureKind::Rejected));
+        assert!(matches!(readback_at(scope, now), Status::Failed { failure, retry_ready: Some(_) } if failure.mode == Mode::Integer));
+
+        // Returning to Fit after a failure still submits a fresh request rather than stale AlreadyApplied.
+        let retry_fit = c.request_selection(scope, Mode::Fit, None, false, now, Some(owner)).unwrap();
+        let q_fit2 = commands.try_recv().unwrap();
+        assert_eq!(retry_fit, Submission::Sent(q_fit2.ticket));
+        assert!(c.worker.as_ref().unwrap().shared.gate.lock().unwrap().confirm(
+            Receipt { ticket: q_fit2.ticket, commit: 2, ..fit_receipt }, now));
+
+        let sent_auto = c.request_selection(scope, Mode::Auto, None, true, now, Some(owner)).unwrap();
+        let q_auto = commands.try_recv().unwrap();
+        assert_eq!(sent_auto, Submission::Sent(q_auto.ticket));
+        let auto_receipt = Receipt {
+            ticket: q_auto.ticket, mode: Mode::Auto, filter: None,
+            source: Rect { x: 0, y: 0, width: 1920, height: 1080 },
+            destination: Rect { x: 0, y: 0, width: 1920, height: 1080 }, commit: 3,
+        };
+        assert!(c.worker.as_ref().unwrap().shared.gate.lock().unwrap().confirm(auto_receipt, now));
+        assert_eq!(readback_at(scope, now), Status::Applied(auto_receipt));
+        c.revoke();
+        assert_eq!(readback_at(scope, now), Status::NoManagedForeground);
     }
 }
