@@ -175,7 +175,13 @@ fn install_location_readout_with(
             // asynchronous result happens to match an earlier approval.
             readout.issue = Some(install_storage::message(StorageError::IdentityUnknown).to_owned());
         } else if let Some((path, probe)) = unique_install_root(rows, chosen) {
-            readout.available_bytes = probe.as_ref().ok().map(|(_, space)| space.available);
+            // A zero allocation unit fails preflight with SpaceUnknown; do not
+            // pair an unverified free-space number with "Free space is unknown".
+            readout.available_bytes = probe
+                .as_ref()
+                .ok()
+                .filter(|(_, space)| space.allocation_unit != 0)
+                .map(|(_, space)| space.available);
             let (usable, status, awaiting_reselect) = install_display_status(
                 false, probe, estimated_bytes, true, picker.marks_selected(chosen, path, probe));
             readout.ready = usable && !awaiting_reselect && estimate.total.is_some();
@@ -1081,6 +1087,28 @@ fn install_display_status(incomplete: bool, probe: &Probe, estimated: u64,
     (usable, status, awaiting_reselect)
 }
 
+fn install_summary_empty_message(expired: bool, ready_count: Option<usize>) -> &'static str {
+    if expired {
+        t!("Free space is unknown")
+    } else if ready_count.is_some_and(|count| count > 0) {
+        t!("Choose an install location")
+    } else if ready_count.is_some() {
+        t!("No library folders found")
+    } else {
+        t!("Checking storage…")
+    }
+}
+
+fn install_recheck_button_width(p: &egui::Painter, label: &str, width: f32, pad_x: f32, ms: f32) -> f32 {
+    use super::super::steam_ui::modals::zoo;
+    let text = format!("{}  {label}", icons::DRIVES);
+    let wanted = paint::text_width(p, &text, w::font(16.0 * ms)) + 2.0 * zoo::BUTTON_PAD_X_CSS * ms;
+    wanted
+        .clamp(128.0 * ms, (width * 0.48).max(128.0 * ms))
+        .min((width * 0.56).max(paint::MIN_HIT_TARGET_PX))
+        .min((width - 2.0 * pad_x).max(1.0))
+}
+
 fn storage_media_has_scan_identity(
     incomplete: bool,
     probe: &Probe,
@@ -1718,10 +1746,7 @@ pub(crate) fn locations(
 
         let pad_x = (12.0 * ms).min(width * 0.04);
         let btn_h = (36.0 * ms).max(paint::MIN_HIT_TARGET_PX.min(steam_summary_h));
-        let btn_w = (paint::text_width(&p, t!("Recheck storage"), w::font_semibold(13.5 * ms)) + 34.0 * ms)
-            .clamp(128.0 * ms, (width * 0.42).max(128.0 * ms))
-            .min((width * 0.56).max(paint::MIN_HIT_TARGET_PX))
-            .min((width - 2.0 * pad_x).max(1.0));
+        let btn_w = install_recheck_button_width(&p, recheck_label, width, pad_x, ms);
         let btn_rect = Rect::from_min_size(
             pos2(summary_rect.right() - pad_x - btn_w, summary_rect.center().y - btn_h * 0.5),
             vec2(btn_w, btn_h),
@@ -1785,13 +1810,15 @@ pub(crate) fn locations(
                 );
             }
         } else {
+            let empty_msg = install_summary_empty_message(
+                probe_age.expired && probe_age.batch.ptr_eq(&Arc::downgrade(&rows)),
+                ready.map(Vec::len),
+            );
             paint::line(
                 &p,
                 pos2(summary_rect.left() + pad_x, summary_rect.center().y),
                 Align2::LEFT_CENTER,
-                if probe_age.expired && probe_age.batch.ptr_eq(&Arc::downgrade(&rows)) {
-                    t!("Free space is unknown")
-                } else if ready.is_some() { t!("No library folders found") } else { t!("Checking storage…") },
+                empty_msg,
                 w::font(14.0 * ms),
                 SpPalette::GREYNEUTRAL_11,
                 text_w,
@@ -4109,6 +4136,69 @@ fn w50_install_long_status_owns_its_row_without_covering_following_actions() {
             assert!(!row.intersects(next));
             assert!(!install_row_fully_visible(row, row.shrink(1.0)));
             assert!(install_row_fully_visible(row, row));
+        }
+    });
+    out.textures_delta.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m27y_install_disk_choice_readout_summary_and_150_percent_recheck() {
+    let root = Path::new("/synthetic/library");
+    let readonly = Path::new("/synthetic/readonly");
+    let probe = |path: &Path, mount: u64, available: u64, allocation_unit: u64| -> Probe {
+        Ok((serde_json::from_value(serde_json::json!({
+            "root": path, "canonical": path, "boot": "fixture", "mount": mount,
+            "unique_mount": mount, "mount_point": path, "device": 1,
+            "root_inode": 2, "apps_inode": 3, "apps_device": 1
+        })).unwrap(), Space { available, allocation_unit }))
+    };
+    let mut app = model::OwnedApp::default();
+    app.depots.push(model::DepotInfo {
+        os: "windows".to_owned(),
+        manifests: vec![("public".to_owned(), 1, 96 << 20)],
+        ..Default::default()
+    });
+    let need = install_required_bytes(96 << 20).unwrap();
+
+    // Unknown allocation unit must not report a numeric available_bytes alongside SpaceUnknown.
+    let mut picker = Picker::default();
+    let mut chosen = PathBuf::new();
+    let unknown_space = probe(root, 2, need * 4, 0);
+    picker.select(&mut chosen, root, &unknown_space);
+    picker.rows.set(vec![
+        (root.to_owned(), unknown_space),
+        (readonly.to_owned(), Err(StorageError::ReadOnly)),
+    ]).unwrap();
+    let readout = install_location_readout(Some(&app), "windows", &picker, &chosen, false);
+    assert!(!readout.ready);
+    assert_eq!(readout.available_bytes, None);
+    assert_eq!(readout.issue.as_deref(), Some(install_storage::message(StorageError::SpaceUnknown)));
+
+    // Selecting a read-only disk keeps its specific error and never becomes ready.
+    let ro_readout = install_location_readout(Some(&app), "windows", &picker, readonly, false);
+    assert!(!ro_readout.ready);
+    assert_eq!(ro_readout.available_bytes, None);
+    assert_eq!(ro_readout.issue.as_deref(), Some(install_storage::message(StorageError::ReadOnly)));
+
+    // Empty-detail summary must distinguish non-empty drives awaiting selection from empty drives.
+    assert_eq!(install_summary_empty_message(true, Some(2)), t!("Free space is unknown"));
+    assert_eq!(install_summary_empty_message(false, Some(2)), t!("Choose an install location"));
+    assert_eq!(install_summary_empty_message(false, Some(0)), t!("No library folders found"));
+    assert_eq!(install_summary_empty_message(false, None), t!("Checking storage…"));
+
+    // At 100% and 150% scale, the Recheck button width accommodates the actual icon + label.
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for ms in [1.0_f32, 1.5] {
+            let card_w = 672.0 * ms;
+            let pad_x = (12.0 * ms).min(card_w * 0.04);
+            let label = t!("Recheck storage");
+            let btn_w = install_recheck_button_width(ui.painter(), label, card_w, pad_x, ms);
+            let text = format!("{}  {label}", icons::DRIVES);
+            let text_w = paint::text_width(ui.painter(), &text, w::font(16.0 * ms));
+            let inner_pad = (super::super::steam_ui::modals::zoo::BUTTON_PAD_X_CSS * ms).min(btn_w * 0.25);
+            assert!(btn_w - 2.0 * inner_pad + 0.5 >= text_w, "recheck button too narrow at scale {ms}");
         }
     });
     out.textures_delta.clear();

@@ -2435,7 +2435,9 @@ fn move_confirm_modal_layout_prioritized(
     let body_min = text_h.min((24.0 * s).max(priority_h));
     let max_btn_h = (room_h - body_min - gap - between) / rows;
     let pair = inner_w >= min && max_btn_h >= min;
-    let wrap_h = if stack && wanted.iter().any(|width| *width > inner_w) { 52.0 } else { zoo::BUTTON_HEIGHT_CSS };
+    // paint_zoo_button reserves 2 * BUTTON_PAD_Y_CSS (20 CSS px) vertically
+    // and wraps at 20 CSS px per line, so 2 wrapped lines require >= 60 CSS px.
+    let wrap_h = if stack && wanted.iter().any(|width| *width > inner_w) { 62.0 } else { zoo::BUTTON_HEIGHT_CSS };
     let preferred = (wrap_h * s).max(min);
     let cancel_only = !pair && inner_w >= min && room_h >= min;
     let btn_h = if pair {
@@ -4895,6 +4897,70 @@ fn w45_move_modal_uses_each_measured_action_width_and_keeps_a_safe_exit() {
         assert!(!move_footer_target_visible(back, card));
         assert!(!move_footer_target_visible(confirm, card));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m27y_move_modal_150_percent_wrapped_actions_and_readonly_insufficient_identity() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let scale = 1.5_f32;
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 560.0));
+        let cancel = t!("Cancel");
+        // Long localized-length action label that exceeds one single-line stacked width at 150%.
+        let long_action = "Confirm move to destination drive";
+        let wanted = [
+            move_footer_label_width(ui, icons::X, cancel, scale),
+            move_footer_label_width(ui, icons::DRIVES, long_action, scale),
+        ];
+        let (card, _, [cancel_rect, confirm_rect]) =
+            move_confirm_modal_layout_prioritized(view, scale, wanted, 180.0, 0.0);
+        assert!(confirm_rect.top() > cancel_rect.bottom(), "long 150% footer buttons must stack");
+        assert!(confirm_rect.height() >= 60.0 * scale, "wrapped stacked button must fit 2 lines");
+        assert!(move_footer_label_visible(ui, cancel_rect, card, icons::X, cancel, scale));
+        assert!(move_footer_label_visible(ui, confirm_rect, card, icons::DRIVES, long_action, scale));
+    });
+    out.textures_delta.clear();
+
+    // Multi-frame SpaceProbe transitions keep action identity distinct across Ready / ReadOnly / Insufficient / Expired.
+    let now = std::time::Instant::now();
+    let ok_cap = ReviewedSpace { bytes: 64 << 20, valid_until: now + SPACE_REVIEW_TTL };
+    let checking = SpaceProbe::Checking {
+        slot: SpaceSlot::default(),
+        deadline: now + PROBE_TIMEOUT,
+    };
+    let ready_ok = SpaceProbe::Ready(Ok(ok_cap));
+    let readonly = SpaceProbe::Ready(Err(StorageError::ReadOnly));
+    let insufficient = SpaceProbe::Ready(Err(StorageError::Insufficient {
+        required: 128 << 20,
+        available: 64 << 20,
+    }));
+    let expired = SpaceProbe::Expired;
+
+    let act_checking = checking.confirmation_action(None);
+    let act_confirm = ready_ok.confirmation_action(None);
+    let act_readonly = readonly.confirmation_action(None);
+    let act_insufficient = insufficient.confirmation_action(None);
+    let act_expired = expired.confirmation_action(None);
+    assert_eq!(act_checking, SpaceAction::Checking);
+    assert_eq!(act_confirm, SpaceAction::Confirm(ok_cap));
+    assert_eq!(act_readonly, SpaceAction::Recheck);
+    assert_eq!(act_insufficient, SpaceAction::Recheck);
+    assert_eq!(act_expired, SpaceAction::ExpiredRecheck);
+    assert_ne!(act_confirm, act_readonly);
+    assert_ne!(act_confirm, act_expired);
+
+    // Invalid targets (ReadOnly / Insufficient) never dispatch on review_step.
+    assert_eq!(review_step(false, Some(ok_cap.bytes), Some(&Err(StorageError::ReadOnly))), ReviewStep::Wait);
+    assert_eq!(
+        review_step(false, Some(ok_cap.bytes), Some(&Err(StorageError::Insufficient { required: 128 << 20, available: 64 << 20 }))),
+        ReviewStep::Wait
+    );
+    assert_eq!(move_space_status(Some(&Err(StorageError::ReadOnly)), false), preflight_error_label(StorageError::ReadOnly));
+    assert_eq!(
+        move_refusal_toast(MoveTargetState::Storage(StorageError::ReadOnly)),
+        Some(preflight_error_label(StorageError::ReadOnly))
+    );
 }
 
 #[cfg(test)]
