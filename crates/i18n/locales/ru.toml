@@ -1916,6 +1916,8 @@
 "Use" = "Применить"
 "That isn't a trade URL. Find yours on Steam under Inventory › Trade Offers › Who can send me Trade Offers." = "Это не ссылка для обмена. Её можно найти в Steam: Инвентарь › Предложения обмена › Кто может отправлять мне предложения обмена."
 "Loading items…" = "Загружаем предметы…"
+"The linked item is not in this inventory." = "Предмета по ссылке нет в этом инвентаре."
+"The loaded inventory does not yet confirm the linked item." = "Загруженные данные пока не позволяют подтвердить наличие предмета по ссылке."
 "This inventory is private." = "Этот инвентарь скрыт."
 "No tradable items in this game." = "В этой игре нет предметов для обмена."
 
