@@ -32,16 +32,26 @@ struct Clip {
     can_play: bool,
 }
 impl Clip {
-    fn at(&self, seconds: f64) -> usize {
-        let cycle = (seconds.max(0.0) * 1000.0) as u64 % self.total.max(1);
+    fn sample(&self, seconds: f64) -> (usize, Duration) {
+        let millis = (seconds.max(0.0) * 1000.0).min(u64::MAX as f64);
+        let whole = millis as u64;
+        let cycle = whole % self.total.max(1);
         let mut end = 0u64;
-        self.samples
-            .iter()
-            .position(|f| {
-                end += u64::from(f.delay);
-                cycle < end
-            })
-            .unwrap_or(0)
+        for (index, frame) in self.samples.iter().enumerate() {
+            end += u64::from(frame.delay);
+            if cycle < end {
+                // Preserve the existing half-open integer-ms frame selection
+                // but include the fractional ms in its next repaint deadline.
+                let remaining = (end - cycle) as f64 - millis.fract();
+                return (index, Duration::from_secs_f64(remaining / 1000.0));
+            }
+        }
+        (0, Duration::ZERO)
+    }
+
+    #[cfg(test)]
+    fn at(&self, seconds: f64) -> usize {
+        self.sample(seconds).0
     }
 }
 
@@ -220,13 +230,26 @@ pub(super) fn clear(ctx: &Context) {
     }
 }
 
+pub(super) struct Frame {
+    pub(super) uri: String,
+    pub(super) handle: egui::TextureHandle,
+    pub(super) next_frame: Option<Duration>,
+}
+
+type FrameResult = Result<Option<Frame>, ()>;
+
+#[cfg(test)]
+fn discard_deadline(result: FrameResult) -> Result<Option<(String, egui::TextureHandle)>, ()> {
+    result.map(|frame| frame.map(|Frame { uri, handle, .. }| (uri, handle)))
+}
+
 pub(super) fn frame(
     ctx: &Context,
     art: Option<gap15::PortraitArt<'_>>,
     app: model::AppId,
     paint: Paint,
     keep: [Option<model::AppId>; 2],
-) -> Result<Option<(String, egui::TextureHandle)>, ()> {
+) -> FrameResult {
     let Some((root, rt, uid)) = art.filter(|(r, _, u)| r.is_absolute() && *u != 0 && app != 0)
     else {
         if !paint.is_preload() {
@@ -234,7 +257,7 @@ pub(super) fn frame(
         }
         return Ok(None);
     };
-    frame_with_refresh(
+    frame_with_refresh_sample(
         ctx,
         (root.to_owned(), uid, app),
         paint,
@@ -291,6 +314,7 @@ fn frame_with_staged_decoder(
 type Version = (String, [u8; 32]);
 enum Load { New(Asset), Unchanged }
 
+#[cfg(test)]
 fn frame_with_refresh(
     ctx: &Context,
     key: Key,
@@ -300,6 +324,18 @@ fn frame_with_refresh(
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
     load: impl FnOnce(&Key, bool, &dyn Fn() -> bool, &dyn Fn(Asset), Option<&Version>) -> Option<Load> + Send + 'static,
 ) -> Result<Option<(String, egui::TextureHandle)>, ()> {
+    discard_deadline(frame_with_refresh_sample(ctx, key, paint, keep, workers, spawn, load))
+}
+
+fn frame_with_refresh_sample(
+    ctx: &Context,
+    key: Key,
+    paint: Paint,
+    keep: [Option<model::AppId>; 2],
+    workers: &'static tokio::sync::Semaphore,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+    load: impl FnOnce(&Key, bool, &dyn Fn() -> bool, &dyn Fn(Asset), Option<&Version>) -> Option<Load> + Send + 'static,
+) -> FrameResult {
     let viewport = ctx.viewport_id();
     let cache = ctx.data_mut(|d| {
         d.get_temp_mut_or_insert_with(cache_id(), || Arc::new(Mutex::new(Cache::default())))
@@ -373,7 +409,7 @@ fn frame_with_refresh(
             if retry && wake && !paint.is_preload() {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
-            if let Some(state) = resident { return render_state(ctx, &state, paint); }
+            if let Some(state) = resident { return render_sample(ctx, &state, paint); }
             return Err(());
         }
         let permit = permit.map_err(|_| ())?;
@@ -479,11 +515,16 @@ fn frame_with_refresh(
     if let Some(job) = job {
         spawn(job);
     }
-    render_state(ctx, &state, paint)
+    render_sample(ctx, &state, paint)
 }
 
+#[cfg(test)]
 fn render_state(ctx: &Context, state: &Arc<Mutex<State>>, paint: Paint)
     -> Result<Option<(String, egui::TextureHandle)>, ()> {
+    discard_deadline(render_sample(ctx, state, paint))
+}
+
+fn render_sample(ctx: &Context, state: &Arc<Mutex<State>>, paint: Paint) -> FrameResult {
     let mut slot = state.lock().map_err(|_| ())?;
     let State::Ready(result) = &mut *slot else {
         return Err(());
@@ -492,7 +533,9 @@ fn render_state(ctx: &Context, state: &Arc<Mutex<State>>, paint: Paint)
     if paint.is_preload() {
         // A neighboring probe may share the active/outgoing GPU handle.
         // Only warm the decoded cache, never set frame 0 or allocate a new texture.
-        return asset.gpu.as_ref().map(|(_, handle)| Some((asset.uri.clone(), handle.clone()))).ok_or(());
+        return asset.gpu.as_ref().map(|(_, handle)| Some(Frame {
+            uri: asset.uri.clone(), handle: handle.clone(), next_frame: None,
+        })).ok_or(());
     }
     let cursor = match paint {
         Paint::Follow { elapsed, continuing, source } if asset.clip.samples.len() > 1 => {
@@ -518,7 +561,10 @@ fn render_state(ctx: &Context, state: &Arc<Mutex<State>>, paint: Paint)
             asset.phase.played
         }
     };
-    let idx = asset.clip.at(cursor);
+    let (idx, due) = asset.clip.sample(cursor);
+    let next_frame = (asset.clip.samples.len() > 1
+        && matches!(paint, Paint::Follow { .. } | Paint::ResumeAfterMiss { .. }))
+        .then_some(due);
     if !asset.gpu.as_ref().is_some_and(|(last, _)| *last == Some(idx)) {
         // egui's ImageData carries this same Arc into the upload queue.
         // No ColorImage/Vec copy while the UI holds the shared result lock.
@@ -533,10 +579,11 @@ fn render_state(ctx: &Context, state: &Arc<Mutex<State>>, paint: Paint)
             ));
         }
     }
-    Ok(Some((
-        asset.uri.clone(),
-        asset.gpu.as_ref().ok_or(())?.1.clone(),
-    )))
+    Ok(Some(Frame {
+        uri: asset.uri.clone(),
+        handle: asset.gpu.as_ref().ok_or(())?.1.clone(),
+        next_frame,
+    }))
 }
 
 fn plain_dir(p: &Path) -> bool {
@@ -980,6 +1027,52 @@ mod tests {
         0,1,8,28,40,48,32,0,33,249,4,1,0,0,1,0,44,0,0,0,0,4,0,2,0,129,0,0,255,
         0,0,0,0,0,0,0,0,0,8,7,0,1,8,28,40,48,32,0,59,
     ];
+
+    #[test]
+
+    fn m23_hero_clip_clock_runs_past_pan_and_observes_each_dwell() {
+        use super::super::{Art, Scene};
+        let ctx = Context::default();
+        for bytes in [APNG, WEBP] {
+            let mut clip = decode(bytes, true, &|| true).expect("synthetic clip decodes");
+            assert_eq!(clip.samples.len(), 2);
+            // Deliberately different dwells; use actual decoded frame pixels.
+            clip.samples[0].delay = 17;
+            clip.samples[1].delay = 91;
+            clip.total = 108;
+            assert_eq!(clip.sample(0.01675), (0, Duration::from_micros(250)));
+            assert_eq!(clip.sample(0.017), (1, Duration::from_millis(91)));
+            let state = Arc::new(Mutex::new(State::Ready(Some(Asset {
+                uri: "fixture://m23-hero".to_owned(), source_digest: [0; 32],
+                clip, phase: Phase::default(), gpu: None,
+            }))));
+            let mut scene = Scene::default();
+            scene.sampled_motion = true;
+            let first = render_sample(&ctx, &state, scene.custom_paint(77, 0., true))
+                .expect("sample").expect("texture");
+            let id = first.handle.id();
+            assert_eq!(first.next_frame, Some(Duration::from_millis(17)));
+            scene.active = Some(Art {
+                app: 77, uri: first.uri, texture: egui::load::SizedTexture::from_handle(&first.handle),
+                _owner: Some(first.handle),
+            });
+            let sample = |time, moving| render_sample(&ctx, &state, scene.custom_paint(77, time, moving))
+                .expect("sample").expect("texture");
+            let before = sample(51.000, true);
+            let after = sample(51.025, true);
+            assert_eq!(before.handle.id(), id);
+            assert_eq!(after.handle.id(), id);
+            assert_eq!(scene.active_zoom(51.025), 1.0);
+            assert_ne!(before.next_frame, after.next_frame);
+            let no_motion = sample(70., false);
+            assert_eq!(no_motion.handle.id(), id);
+            assert_eq!(no_motion.next_frame, None);
+            assert_eq!(sample(99., true).next_frame, after.next_frame,
+                "return anchors the old PTS without spending hidden time");
+            assert_eq!(render_sample(&ctx, &state, Paint::Preload { animate: true })
+                .unwrap().unwrap().next_frame, None);
+        }
+    }
 
     #[test]
     fn w52_hero_zero_delay_real_containers_and_oversize_canvas() {

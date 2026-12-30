@@ -71,15 +71,32 @@ impl<K: Clone + Eq + Ord + Hash> Plan<K> {
         let order = rows.iter().map(|r| r.focus).collect::<std::sync::Arc<[Id]>>();
         Self { rows, ranked, index, order }
     }
-    fn retained_focus(&self, previous: &[Id], wanted: Id) -> Option<Id> {
-        // All rows are already unique by key, source and focus. Only an
-        // actually retained member can replace the old member, never a new
-        // card with the same ordinal or title.
-        crate::bigpicture::screens::library_search::Gap16Facets::retained_neighbor(
-            previous, wanted, self.order.iter().copied())
+    fn retained_focus(&self, previous: &[Id], index: usize, wanted: Id) -> Option<Id> {
+        // Both orders come from Plan::build: uniqueness was proven once, so
+        // use its index instead of rebuilding membership sets on recovery.
+        retained_mixed_neighbor(previous, index, wanted, |id| self.index(id).is_some())
     }
     pub(crate) fn index(&self,id:Id)->Option<usize>{self.index.get(&id).copied()}
     pub(crate) fn by_focus(&self,id:Id)->Option<&Candidate<K>>{self.rows.get(self.index(id)?)}
+}
+
+// Only the previous, verified members are candidates. Look right, then left
+// on equal distance, just as the existing collection return did.
+fn retained_mixed_neighbor<T: Copy + Eq>(previous: &[T], index: usize, wanted: T,
+    mut present: impl FnMut(T) -> bool) -> Option<T>
+{
+    if previous.get(index) != Some(&wanted) { return None; }
+    if present(wanted) { return Some(wanted); }
+    let right = &previous[index+1..];
+    let left = &previous[..index];
+    for distance in 0..right.len().max(left.len()) {
+        for candidate in [right.get(distance), left.len().checked_sub(distance + 1).and_then(|i| left.get(i))]
+            .into_iter().flatten().copied()
+        {
+            if present(candidate) { return Some(candidate); }
+        }
+    }
+    None
 }
 
 /// Row breaks are arithmetic (two regions), not a per-frame scan or a second
@@ -117,6 +134,12 @@ impl Packed {
         let(mut low,mut high)=(0,self.rows());
         while low<high {let mid=low+(high-low)/2;if pred(self.row_top(mid)){low=mid+1}else{high=mid}}
         low
+    }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn destination(self, top: f32, clip: egui::Rect, tile_height: f32) -> Range<usize> {
+        let first = self.lower_bound(|y| top + y + tile_height <= clip.top());
+        let last = self.lower_bound(|y| top + y < clip.bottom());
+        self.range(first.min(last), last)
     }
     pub(super) fn registration(self,top:f32,clip:egui::Rect,focus:Option<usize>,jump:Option<usize>)->[Range<usize>;4] {
         let first=self.lower_bound(|y| top+y+2.0*self.stride<=clip.top());
@@ -249,6 +272,7 @@ mod native {
         scope: LibraryGridFocusScope,
         collection: CollectionKey,
         selected: Id,
+        index: usize,
         ids: std::sync::Arc<[Id]>,
     }
 
@@ -369,7 +393,7 @@ mod native {
         } else {None};
         let recover_member=|id| {
             if plan.index(id).is_some() { Some(id) }
-            else { previous_order.as_ref().and_then(|order|plan.retained_focus(&order.ids,id)) }
+            else { previous_order.as_ref().and_then(|order|plan.retained_focus(&order.ids,order.index,id)) }
         };
         if let Some(id)=empty_return {
             bp.focus.take_press();bp.focus.suppress_drawer_pointer();
@@ -410,7 +434,9 @@ mod native {
         let mut next_contact = None;
         let mut clicked_menu = None;
         let mut action=None;let mut visible=Vec::new();
-        for i in sparse_library_indices(packed.registration(top,body,focused.map(|(_,i)|i),jump)) {
+        let ranges = packed.registration(top, body, focused.map(|(_, i)| i), jump);
+        let near = ranges[0].clone();
+        for i in sparse_library_indices(ranges) {
             let r=&plan.rows[i];let hit_rect=tile(i);
             let hit=bp.focus.item(ui,r.focus,hit_rect,body,Place::Page);
             let name=match r.source{Source::Steam(i)=>&model.games[i].title,Source::Shortcut(i)=>&model.shortcuts[i].name};
@@ -426,7 +452,13 @@ mod native {
                     ui.data_mut(|d|d.insert_temp(return_key,ReturnRoute{scope,collection:collection.clone(),typed:r.focus,member:r.key.clone(),raw}));
                 }
             }
-            let menu_card = if menu_allowed && r.key.valid(collection.owner()) {
+            // Only the secondary contact's actual row needs this lookup.
+            // Keyboard/controller evidence is made once, from final focus below.
+            let menu_card = if menu_allowed && secondary.busy()
+                && (secondary.press.is_some_and(|p| hit_rect.contains(p))
+                    || before_contact.is_some_and(|contact| contact.card.focus == r.focus))
+                && r.key.valid(collection.owner())
+            {
                 model.typed_members.steam_target(r.focus, &model.games).and_then(|app|
                     MenuCard::presented(r.focus, app, hit_rect, body, activation.paint.previous.complete.get(&identity).copied()))
             } else { None };
@@ -441,7 +473,7 @@ mod native {
                     }
                 }
             }
-            if qa.is_positive(){visible.push((i,rect(i),hit,menu_card));}
+            if qa.is_positive(){visible.push((i,rect(i),hit));}
         }
         if action.is_none()&&let Some(i)=jump&&bp.focus.exists(plan.rows[i].focus){
             bp.focus.current=Some(plan.rows[i].focus);bp.focus.by_pointer=false;bp.focus.moved=true;
@@ -457,10 +489,11 @@ mod native {
             ui.data_mut(|d|d.insert_temp(contact_key, contact));
         }
         let focus=bp.focus.current;
+        let focus_index = focus.and_then(|id| plan.index(id));
         if interactive {
-            let index=focus.and_then(|id|plan.index(id));
-            let bookmark=focus.zip(index).map(|(selected,_)|FocusOrder{
-                scope,collection:collection.clone(),selected,ids:plan.order.clone(),
+            let index=focus_index;
+            let bookmark=focus.zip(index).map(|(selected,index)|FocusOrder{
+                scope,collection:collection.clone(),selected,index,ids:plan.order.clone(),
             });
             ui.data_mut(|d| {
                 if let Some(bookmark)=bookmark {d.insert_temp(order_key,bookmark);}
@@ -474,30 +507,57 @@ mod native {
                 });
             });
         }
-        activation.finish(ui);
-        if let Some(i)=focus.and_then(|id|plan.index(id))
-            && !tile(i).intersect(body).is_positive() {
+        if let Some(i) = focus_index && !tile(i).intersect(body).is_positive() {
             bp.focus.hide_ring();
         }
-        visible.sort_by_key(|(i,_,_,_)|Some(plan.rows[*i].focus)==focus);
+        paint_focus_last(&mut visible, |(i, ..)| Some(*i) == focus_index);
+        let menu_card = if menu_allowed && action.is_none() && !bp.focus.moved {
+            if secondary.busy() {
+                clicked_menu
+            } else {
+                focus_index.and_then(|i| {
+                    let r = &plan.rows[i];
+                    if !r.key.valid(collection.owner()) { return None; }
+                    let app = model.typed_members.steam_target(r.focus, &model.games)?;
+                    let identity = r.focus.with((&r.key, r.return_route));
+                    MenuCard::presented(r.focus, app, tile(i), body,
+                        activation.paint.previous.complete.get(&identity).copied())
+                })
+            }
+        } else { None };
+        activation.finish(ui);
+        let warm_owner = library_warm_art_scope(Some(scope), input.game_art)
+            .filter(|_| interactive && action.is_none() && !model.search_open && !ui.ctx().will_discard());
+        let mut painted = std::collections::HashSet::new();
         let today=input.wall_unix.and_then(local_recent_context).map(|(day,_)|day);
-        for(i,cover,mut hit,menu_card)in visible{
+        let current_sort = model.current_sort();
+        let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
+        for(i,cover,mut hit)in visible{
             let r=&plan.rows[i];hit.focused=focus==Some(r.focus);
-            if paint::is_reduced_motion_ctx(ui.ctx()) {hit.glow=if hit.focused{1.0}else{0.0};}
+            if reduced_motion {hit.glow=if hit.focused{1.0}else{0.0};}
             let paint=ui.painter().with_clip_rect(body);
             let style=SpCapsuleStyle{glow_alpha:if hit.focused{0.35}else{0.0},sheen_e:0.0,ring_sample:None};
             let(name,shown)=match r.source{
                 Source::Steam(i)=>{
                     let item=&model.games[i];
-                    // Typed local collections use the ordinary capsule route,
-                    // not the Soundtracks album shelf or its install index.
-                    let shown=paint_shelf_or_capsule(None,None,input.game_art,ui,cover,cover,item,&hit,
-                        LibraryPosterPaint{spread:0.0,quiet_portrait_edge:false},style,s,false,None);
-                    let unit=input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
-                    let badges=live_card_badges(input.family_state,item);
-                    gallery_paint::paint_library_card_decorations(&paint,shown,unit,
-                        gallery_paint::RecentCardDecor {focused:hit.focused,rim:None,badges:badges.standard,
-                            date:None,reserve_date_strip:false},None,badges.demo,false);
+                    // A clipped cover can leave a real caption or hit target.
+                    // Keep those, but do not touch the resident artwork route
+                    // unless the cover or its conservative fringe can paint.
+                    let shown = if library_cover_paint_intersects(cover, body, hit.glow, hit.focused,
+                        reduced_motion, s, 0.0)
+                    {
+                        if warm_owner.is_some() { painted.insert(item.app_id); }
+                        let shown=paint_shelf_or_capsule(None,None,input.game_art,ui,cover,cover,item,&hit,
+                            LibraryPosterPaint{spread:0.0,quiet_portrait_edge:false},style,s,false,None);
+                        let unit=input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
+                        let badges=live_card_badges(input.family_state,item);
+                        gallery_paint::paint_library_card_decorations(&paint,shown,unit,
+                            gallery_paint::RecentCardDecor {focused:hit.focused,rim:None,badges:badges.standard,
+                                date:None,reserve_date_strip:false},None,badges.demo,false);
+                        shown
+                    } else {
+                        primitives::sp_capsule_card_rect(cover, hit.glow, reduced_motion)
+                    };
                     (&item.title,shown)
                 },
                 Source::Shortcut(i)=>{
@@ -510,17 +570,31 @@ mod native {
             };
             let label_y=cover.bottom()+6.0*s;
             paint::line(&paint,pos2(cover.left(),label_y),Align2::LEFT_TOP,name,w::font_semibold(SpTypography::ACTIVITY_META*s),SpPalette::HIGH_EMPHASIS,cover.width());
-            if model.current_sort()==LibrarySortMode::Recent {
+            if current_sort==LibrarySortMode::Recent {
                 let label=match r.rank{Rank::Recent(unix)=>format_recent_card_date(unix,today),_=>t!("Unknown").into()};
                 paint::line(&paint,pos2(cover.left(),label_y+21.0*s),Align2::LEFT_TOP,label.as_ref(),w::font(SpTypography::ACTIVITY_META*s),SpPalette::LABEL_SUBTEXT,cover.width());
             }
             if hit.focused {
                 bp.focus.ring_around_clipped(shown,SpMetrics::RADIUS_SM*s,body);
-                if let Some(card)=menu_card.filter(|card| action.is_none() && shown.intersect(body).is_positive()
-                    && !bp.focus.moved && (!secondary.busy() || clicked_menu==Some(*card))) {
-                    ui.data_mut(|d| d.insert_temp(menu_key, MenuPaint { stamp, card, secondary: clicked_menu==Some(card) }));
+                if let Some(card) = menu_card.filter(|card| card.focus == r.focus && cover_was_painted(shown, body)) {
+                    ui.data_mut(|d| d.insert_temp(menu_key, MenuPaint { stamp, card, secondary: clicked_menu == Some(card) }));
                 }
             }
+        }
+        if let Some(owner) = warm_owner {
+            let shift = { let scroll = bp.scroller("page"); scroll.pos - scroll.target };
+            let incoming = if shift.is_finite() && shift.abs() >= 0.5 {
+                packed.destination(top + shift, body, size.y + caption)
+            } else { 0..0 };
+            let pending = prioritized_cover_rows(focus_index, incoming, near, shift > 0.0);
+            prewarm_library_covers(ui, bp.in_game(), Some(owner), input.game_art,
+                pending.into_iter().filter_map(|i| {
+                    let Source::Steam(index) = plan.rows.get(i)?.source else { return None; };
+                    model.games.get(index).map(|item| (item, rect(i)))
+                }), body, &painted, input.now);
+        } else {
+            let key = library_cover_warm_key(ui, bp.in_game());
+            ui.data_mut(|d| d.remove::<LibraryCoverWarm>(key));
         }
         (bottom,action)
     }
@@ -537,6 +611,39 @@ mod tests{
         let key=(u8::from(matches!(source,Source::Shortcut(_))),id);
         Candidate{key,source,focus:Id::unique(key),return_route:None,sort_name:title.into(),rank}
     }
+    #[test]
+    fn w52_mixed_warm_destination_matches_visible_rows_of_large_split_grid() {
+        let clip = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0));
+        for cols in [3, 4, 6, 8] {
+            let grid = Packed::new(12_288, 8_001, cols, 240.0, 42.0);
+            let split = -grid.top(8_008);
+            for top in [0.0, split, split-43_000.0, split+180.0, split+100.0, 1000.0, -1_000_000.0] {
+                let got: Vec<_> = grid.destination(top, clip, 220.0).collect();
+                let expected: Vec<_> = (0..12_288).filter(|&i| {
+                    let y = top + grid.top(i);
+                    y < clip.bottom() && y + 220.0 > clip.top()
+                }).collect();
+                assert_eq!(got, expected);
+                assert!(got.len() <= 5 * cols);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_mixed_focus_recovery_only_checks_old_neighbors_in_large_library() {
+        let previous: Vec<_> = (0..12_288).collect();
+        let mut looked = Vec::new();
+        let neighbor = retained_mixed_neighbor(&previous, 6000, 6000, |id| {
+            looked.push(id);
+            id == 6002 || id == 5998
+        });
+        assert_eq!(neighbor, Some(6002));
+        assert_eq!(looked, [6000, 6001, 5999, 6002]);
+        assert_eq!(retained_mixed_neighbor(&previous, 6000, 6000, |id| id == 6000), Some(6000));
+        assert_eq!(retained_mixed_neighbor(&previous, 6001, 6000, |_| panic!("stale ordinal")), None);
+        assert_eq!(retained_mixed_neighbor(&previous, 6000, 6000, |id| id == 15_000), None);
+    }
+
     #[test]
     fn w52_mixed_menu_requires_current_typed_focus_and_complete_stable_paint() {
         use egui::{Rect, pos2};
@@ -631,16 +738,16 @@ mod tests{
             row(Source::Shortcut(0),1,long,Rank::Unknown),
             row(Source::Steam(2),1,long,Rank::Unknown),
         ]);
-        assert_eq!(after.retained_focus(&before.order,wanted),Some(wanted));
+        assert_eq!(after.retained_focus(&before.order,before.index(wanted).unwrap(),wanted),Some(wanted));
         let after=Plan::build(vec![
             row(Source::Steam(0),99,long,Rank::SteamOrder(0)),
             row(Source::Steam(1),2,long,Rank::SteamOrder(1)),
             row(Source::Steam(2),1,long,Rank::Unknown),
         ]);
-        assert_eq!(after.retained_focus(&before.order,wanted),Some(before.rows[2].focus));
+        assert_eq!(after.retained_focus(&before.order,before.index(wanted).unwrap(),wanted),Some(before.rows[2].focus));
         let unrelated=Plan::build(vec![row(Source::Steam(0),99,long,Rank::Title)]);
-        assert_eq!(unrelated.retained_focus(&before.order,wanted),None);
-        assert_eq!(Plan::<(u8,u32)>::default().retained_focus(&before.order,wanted),None);
+        assert_eq!(unrelated.retained_focus(&before.order,before.index(wanted).unwrap(),wanted),None);
+        assert_eq!(Plan::<(u8,u32)>::default().retained_focus(&before.order,before.index(wanted).unwrap(),wanted),None);
     }
     #[test]
     fn w52_mixed_plan_sparse_pack_exact_last_row_and_unranked_heading(){
