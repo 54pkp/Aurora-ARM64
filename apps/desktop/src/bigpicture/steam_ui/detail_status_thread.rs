@@ -82,6 +82,10 @@ struct Reader {
     actions: Actions,
     intent: Option<ActionIntent>,
     suspended: Option<SuspendedReply>,
+    #[cfg(test)]
+    test_access: Option<bool>,
+    #[cfg(test)]
+    test_transient: (bool, bool),
 }
 
 // An exact reader whose access witness was retired or pre-flight failed may
@@ -255,6 +259,10 @@ pub(super) fn open(bp: &mut BigPicture, ui: &Ui, f: &Frame, nav: DetailNavScope,
         resume_pending: true, editor_scroll: None,
         stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
         access: None, revision: 0, actions: Actions::default(), intent: None, suspended: None,
+        #[cfg(test)]
+        test_access: None,
+        #[cfg(test)]
+        test_transient: (false, false),
     }))));
     ctx.request_repaint();
 }
@@ -287,9 +295,60 @@ fn can_append(rows: &[FriendThreadComment], next: &[FriendThreadComment]) -> boo
 }
 
 impl Reader {
+    fn access_current(&self) -> bool {
+        #[cfg(test)]
+        if let Some(access) = self.test_access {
+            return access;
+        }
+        self.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
+    }
+
+    fn has_offer(&self) -> bool {
+        #[cfg(test)]
+        if self.test_transient.0 {
+            return true;
+        }
+        self.actions.offer.is_some()
+    }
+
+    fn has_pending(&self) -> bool {
+        #[cfg(test)]
+        if self.test_transient.1 {
+            return true;
+        }
+        self.actions.pending.is_some()
+    }
+
+    fn cancel_action(&mut self) -> Id {
+        let screen = self.origin.screen();
+        self.visit.cancel_actions();
+        self.intent = None;
+        if self.actions.sending {
+            self.actions.cancel();
+            #[cfg(test)]
+            { self.test_transient = (false, false); self.test_access = None; }
+            self.suspended = None;
+            self.rows.clear(); self.cursor = None; self.access = None;
+            self.stage = Stage::Unknown;
+            self.revision = self.revision.saturating_add(1);
+            return screen.with("heading");
+        }
+        if self.has_offer() || self.has_pending() {
+            self.actions.cancel_transient(None);
+            #[cfg(test)]
+            { self.test_transient = (false, false); }
+        } else {
+            self.actions.cancel();
+            self.suspended = None;
+        }
+        self.actions.focus(screen)
+    }
+
     fn fail(&mut self, stage: Stage) {
         self.visit.cancel_actions();
         self.actions.cancel();
+        #[cfg(test)]
+        { self.test_transient = (false, false); self.test_access = None; }
         self.actions.availability=(None,None);
         self.intent=None;
         if stage == Stage::Unavailable {
@@ -461,23 +520,12 @@ impl Reader {
     }
 
     fn action_choice(&mut self, choice:Choice, bp:&mut BigPicture, f:&Frame,ctx:&Context) {
-        if !current_source(self,f.app) || !self.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
+        if !current_source(self,f.app) || !self.access_current()
             || self.pending.is_some() || self.stage.retries_older() {return;}
         let screen=self.origin.screen();
         if choice==Choice::Cancel {
-            let uncertain=self.actions.sending;
-            self.visit.cancel_actions();
-            self.actions.cancel();
-            self.intent=None;
-            self.suspended=None;
-            if uncertain {
-                self.rows.clear(); self.cursor=None; self.access=None;
-                self.stage=Stage::Unknown;
-                self.revision=self.revision.saturating_add(1);
-                bp.focus.current=Some(screen.with("heading"));
-            } else {
-                bp.focus.current=Some(self.actions.focus(screen));
-            }
+            let focus=self.cancel_action();
+            bp.focus.current=Some(focus);
             bp.focus.by_pointer=false;
             bp.focus.take_press();
             bp.recording_fresh_a=false;
@@ -578,7 +626,7 @@ pub(super) fn capture_editor(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,
         && !app.overlay.is_visible() && !bp.osk_open()
         && !bp.is_lock_screen_active() && !bp.guide_chord_sheet
         && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none();
-    let access=reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
+    let access=reader.access_current();
     if same_editor && access && cover.is_none() && card::focus_only_blur(ctx) {
         reader.actions.pause_editor_focus(ctx);
         presses.clear(); bp.focus.take_press(); bp.recording_fresh_a=false;
@@ -645,8 +693,12 @@ pub(super) fn retire_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> O
         ctx.data_mut(|d| d.remove::<Stored>(key));
         return None;
     };
-    if reader.origin.same_page(bp, f.app) && active_surface(bp, ui, f)
-        && current_source(&reader, f.app)
+    let blurred_editor = reader.actions.editor.is_some()
+        && active_surface_without_focus(bp, ui, f)
+        && card::focus_only_blur(ctx)
+        && reader.access_current();
+    if reader.origin.same_page(bp, f.app) && current_source(&reader, f.app)
+        && (active_surface(bp, ui, f) || blurred_editor)
     { return None; }
     let same = bp.page() == Page::Game(reader.origin.nav.app)
         && bp.page_focus_epoch == reader.origin.nav.visit;
@@ -699,20 +751,8 @@ pub(super) fn consume_back(bp: &mut BigPicture, ctx: &Context, app: &SteamApp, f
     // capture_editor is the only owner of editor B; a redispatch in this
     // frame cannot skip its popup/IME or erase the draft underneath it.
     if reader.actions.editor.is_some() {return Some(FriendOverflowBack::Duplicate);}
-    if reader.actions.pending.is_some() || reader.actions.offer.is_some() || reader.actions.sending {
-        let uncertain=reader.actions.sending;
-        reader.visit.cancel_actions();
-        reader.actions.cancel();
-        reader.intent=None;
-        reader.suspended=None;
-        let restore=if uncertain {
-            reader.rows.clear(); reader.cursor=None; reader.access=None;
-            reader.stage=Stage::Unknown;
-            reader.revision=reader.revision.saturating_add(1);
-            reader.origin.screen().with("heading")
-        } else {
-            reader.actions.focus(reader.origin.screen())
-        };
+    if reader.has_pending() || reader.has_offer() || reader.actions.sending {
+        let restore=reader.cancel_action();
         let fence=BackFence {nav: reader.origin.nav, frame, keyboard:from_keys};
         ctx.data_mut(|d|d.insert_temp(back_key,fence));
         bp.focus.take_press();
@@ -723,7 +763,7 @@ pub(super) fn consume_back(bp: &mut BigPicture, ctx: &Context, app: &SteamApp, f
     // Back from the reader parks only a still-authorized local draft for
     // this exact thread in this parent visit. Cancel on the card still erases it.
     if reader.pending.is_none() && card::valid_reply(&reader.actions.draft) && current_source(&reader,app)
-        && reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
+        && reader.access_current()
         && reader.actions.availability.0 == Some(true)
         && let Some(family)=HomeFriendThreadVisit::verified_home_family(&app.state) {
         let (scroll,scale)=reader.editor_scroll.take()
@@ -777,7 +817,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
     } else { top };
     if reader.actions.editor.is_some() && active_surface_without_focus(bp, ui, f)
         && card::focus_only_blur(ctx) && current_source(&reader, f.app)
-        && reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
+        && reader.access_current()
     {
         // Hold only committed editor state. Do not paint private text or
         // renew the reader lease while the window is unfocused.
@@ -1287,5 +1327,408 @@ mod tests {
             Some(scope.with((20u64, 0i32))));
         assert_eq!(painter::history_receipt_focus(scope, Stage::LoadingFirst, 0, Stage::Error, &[], true),
             Some(scope.with("heading")));
+    }
+
+    fn synthetic_detail_reader_env(
+        ctx: &Context,
+        app_id: u32,
+        scale: f32,
+    ) -> (SteamApp, BigPicture, Origin, u64) {
+        let lang = detail_language();
+        let viewer = model::account_to_steam_id(21);
+        let actor = model::account_to_steam_id(22);
+        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        app.demo = false;
+        app.state = client::State::default();
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.link = client::Link::Online;
+        app.state.steam_id = viewer;
+        app.state.account = "fixture".into();
+        app.state.friends.insert(actor, model::Relationship::Friend);
+        app.state.personas.insert(actor, model::Persona {
+            steam_id: actor,
+            name: "Friend".into(),
+            ..Default::default()
+        });
+        app.state.apply(&client::Event::LaunchEpoch { owner: viewer, epoch: 2 });
+        app.state.family = Some(Ok(model::FamilyStatus {
+            role: model::FamilyRole::Adult,
+            family: Some(model::Family {
+                id: 2,
+                members: vec![model::FamilyMember {
+                    steam_id: viewer,
+                    role: model::FamilyRole::Adult,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let post = model::detail_social::AppUserNewsEvent {
+            app_id,
+            actor,
+            time: 101,
+            kind: model::detail_social::AppUserNewsKind::UserStatus("friend status 中文".into()),
+        };
+        let target = DetailActivityTarget::from_event(&post);
+        let client::Command::LoadAppUserNews { read, .. } = app.state.refresh_app_user_news(app_id, lang).unwrap()
+            else { panic!("detail news read ticket"); };
+        app.state.apply(&client::Event::DetailUserNews { read, result: Ok(vec![post]) });
+
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.open(Page::Game(app_id), 1.0);
+        bp.steam_detail_tab = DetailTab::Activity;
+
+        let nav = DetailNavScope {
+            owner: viewer,
+            epoch: app.state.launch_epoch,
+            app: app_id,
+            visit: bp.page_focus_epoch,
+            arrived: bp.page_since.to_bits(),
+            tab: DetailTab::Activity,
+            language: lang,
+        };
+        let post_ref = detail_visible_activity(&app.state, app_id)
+            .find_map(|(id, _, ev)| (id == target).then_some(ev))
+            .expect("visible detail activity row");
+        let snapshot = DetailFriendThreadVisit::source_revision(&app.state, post_ref, lang)
+            .expect("detail source revision");
+        let origin = Origin {
+            nav,
+            target,
+            login: app.qam_identity_epochs().0,
+            snapshot,
+            opened: 0,
+        };
+        let _ = scale;
+        (app, bp, origin, 2)
+    }
+
+    fn install_synthetic_reader(
+        ctx: &Context,
+        app: &SteamApp,
+        origin: Origin,
+        scale: f32,
+        draft: &str,
+        open_editor: bool,
+        access: bool,
+    ) -> (Stored, Option<crate::bigpicture::osk::ActivityCursor>) {
+        let post = origin.source(&app.state).expect("origin source");
+        let visit = DetailFriendThreadVisit::open(&app.state, post, origin.nav.language)
+            .expect("detail visit");
+        let mut actions = Actions::default();
+        actions.availability.0 = Some(true);
+        actions.draft = draft.to_owned();
+        let cursor = crate::bigpicture::osk::ActivityCursor::capture(&actions.draft, 6, Some(3), false);
+        actions.cursor = Some(cursor);
+        let screen = origin.screen();
+        if open_editor {
+            actions.open_editor(ctx, screen);
+        }
+        let stored = Arc::new(Mutex::new(Reader {
+            origin,
+            visit,
+            parent_scroll: Scroller::default(),
+            parent_key: String::new(),
+            scale,
+            last_focus: None,
+            first_draw: false,
+            resume_pending: false,
+            editor_scroll: None,
+            stage: Stage::Ready,
+            rows: vec![FriendThreadComment { id: 11, author: 22, timestamp: 101, text: "existing".into() }],
+            cursor: None,
+            pending: None,
+            access: None,
+            revision: 1,
+            actions,
+            intent: None,
+            suspended: None,
+            test_access: Some(access),
+            test_transient: (false, false),
+        }));
+        let slot = key(ctx);
+        ctx.data_mut(|d| d.insert_temp(slot, Arc::clone(&stored)));
+        (stored, Some(cursor))
+    }
+
+    #[test]
+    fn w53_detail_thread_retire_elsewhere_holds_only_focus_only_blurred_editor() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let draft = "本地草稿 reply draft";
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let (mut app, mut bp, origin, family) = synthetic_detail_reader_env(&ctx, 42, scale);
+
+            let run_retire = |ctx: &Context,
+                              textures: &mut crate::test_textures::FrameTextures,
+                              bp: &mut BigPicture,
+                              app: &mut SteamApp,
+                              focused: bool,
+                              minimized: bool,
+                              now: f64| -> Option<f32> {
+                let mut input = RawInput {
+                    screen_rect: Some(view),
+                    time: Some(now),
+                    focused,
+                    ..Default::default()
+                };
+                let vp = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+                vp.native_pixels_per_point = Some(scale);
+                vp.focused = Some(focused);
+                vp.minimized = Some(minimized);
+                let mut retired = None;
+                let mut out = ctx.run_ui(input, |ui| {
+                    let mut actions = Vec::new();
+                    let mut f = Frame {
+                        app,
+                        actions: &mut actions,
+                        t: ui::Theme::default(),
+                        s: scale,
+                        view,
+                        pad: 24.0,
+                        now,
+                        x: false,
+                        y: false,
+                        lt: false,
+                        rt: false,
+                        lb: false,
+                        rb: false,
+                        start: false,
+                        stick_scroll: 0.0,
+                    };
+                    retired = retire_elsewhere(bp, ui, &mut f);
+                });
+                textures.finish(&mut out);
+                retired
+            };
+
+            // 1. Focused editor -> focus_only_blur holds editor/draft/cursor while retiring ParkedReply -> refocus keeps draft/cursor.
+            let (stored, expected_cursor) = install_synthetic_reader(&ctx, &app, origin, scale, draft, true, true);
+            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, true, false, 1.0).is_none());
+            assert!(saved(&ctx).is_some());
+
+            put_parked(&ctx, ParkedReply {
+                origin,
+                family,
+                text: "parked draft".into(),
+                cursor: expected_cursor,
+                pos: 24.0,
+                target: 24.0,
+                scale,
+            });
+            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 2.0).is_none());
+            assert!(saved(&ctx).is_some(), "focus_only_blur must hold active detail editor at scale={scale}");
+            assert!(take_parked(&ctx, origin, Some(family)).is_none(), "ParkedReply must still retire on blur");
+            {
+                let reader = stored.lock().unwrap();
+                assert!(reader.actions.editor.is_some());
+                assert_eq!(reader.actions.draft, draft);
+                assert_eq!(reader.actions.cursor, expected_cursor);
+            }
+            // Refocus back to window: draft and cursor remain intact.
+            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, true, false, 3.0).is_none());
+            assert!(saved(&ctx).is_some());
+            {
+                let reader = stored.lock().unwrap();
+                assert!(reader.actions.editor.is_some());
+                assert_eq!(reader.actions.draft, draft);
+                assert_eq!(reader.actions.cursor, expected_cursor);
+            }
+
+            // 2. Minimized while editing -> retires immediately and clears draft.
+            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, true, 4.0).is_some());
+            assert!(saved(&ctx).is_none());
+            assert!(stored.lock().unwrap().actions.draft.is_empty());
+
+            // 3. Lost access while focus_only_blur -> retires immediately.
+            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, true, false);
+            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 5.0).is_some());
+            assert!(saved(&ctx).is_none());
+            assert!(stored.lock().unwrap().actions.draft.is_empty());
+
+            // 4. Non-editing blur -> retires immediately.
+            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
+            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 6.0).is_some());
+            assert!(saved(&ctx).is_none());
+            assert!(stored.lock().unwrap().actions.draft.is_empty());
+
+            // 5. Popup occlusion (QAM) while blurred editor -> retires immediately.
+            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, true, true);
+            bp.open_quick_access(&ctx, crate::bigpicture::quick_access::Section::System, 7.0);
+            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 7.0).is_some());
+            assert!(saved(&ctx).is_none());
+            assert!(stored.lock().unwrap().actions.draft.is_empty());
+            bp.quick_access = None;
+
+            // 6. Tab switch while blurred editor -> retires immediately.
+            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, true, true);
+            bp.steam_detail_tab = DetailTab::GameInfo;
+            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 8.0).is_some());
+            assert!(saved(&ctx).is_none());
+            assert!(stored.lock().unwrap().actions.draft.is_empty());
+            bp.steam_detail_tab = DetailTab::Activity;
+
+            // 7. Game switch while blurred editor -> retires immediately.
+            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, true, true);
+            bp.open(Page::Game(99), 9.0);
+            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 9.0).is_none());
+            assert!(saved(&ctx).is_none());
+            assert!(stored.lock().unwrap().actions.draft.is_empty());
+        }
+    }
+
+    #[test]
+    fn w53_thread_review_cancel_and_back_preserve_unsent_draft_only_before_send() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let draft = "长回复草稿 typo check · review before send";
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let (mut app, mut bp, origin, family) = synthetic_detail_reader_env(&ctx, 42, scale);
+            let screen = origin.screen();
+
+            let mut step_frame = |now: f64| {
+                let mut input = RawInput { screen_rect: Some(view), time: Some(now), focused: true, ..Default::default() };
+                let vp = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+                vp.native_pixels_per_point = Some(scale);
+                vp.focused = Some(true);
+                let mut out = ctx.run_ui(input, |_| {});
+                textures.finish(&mut out);
+            };
+
+            // (A) offer.is_some() && !sending: B and Cancel both preserve draft & cursor and revoke offer; duplicate B hits BackFence.
+            for (i, via_back) in [true, false].into_iter().enumerate() {
+                step_frame(1.0 + i as f64);
+                let (stored, expected_cursor) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
+                {
+                    let mut r = stored.lock().unwrap();
+                    r.actions.set_return(Choice::PrepareReply);
+                    r.intent = Some(ActionIntent::Reply);
+                    r.test_transient = (true, false);
+                }
+                let expected_focus = screen.with(("thread-action-card", "reply"));
+                if via_back {
+                    let first = consume_back(&mut bp, &ctx, &app, false, scale);
+                    assert!(matches!(first, Some(FriendOverflowBack::Collapsed(id)) if id == expected_focus));
+                    let dup = consume_back(&mut bp, &ctx, &app, false, scale);
+                    assert!(matches!(dup, Some(FriendOverflowBack::Duplicate)), "same-frame duplicate B must hit BackFence");
+                } else {
+                    let mut actions = Vec::new();
+                    let f = Frame {
+                        app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                        view, pad: 24.0, now: 1.0 + i as f64, x: false, y: false, lb: false, rb: false,
+                        lt: false, rt: false, start: false, stick_scroll: 0.0,
+                    };
+                    stored.lock().unwrap().action_choice(Choice::Cancel, &mut bp, &f, &ctx);
+                    assert_eq!(bp.focus.current, Some(expected_focus));
+                }
+                let r = stored.lock().unwrap();
+                assert_eq!(r.actions.draft, draft);
+                assert_eq!(r.actions.cursor, expected_cursor);
+                assert!(!r.has_offer() && !r.has_pending() && !r.actions.sending);
+                assert_eq!(r.intent, None);
+                assert_eq!(r.stage, Stage::Ready);
+            }
+
+            // (B) pending.is_some() && !sending: B and Cancel both preserve draft & cursor and revoke pending; duplicate B hits BackFence.
+            for (i, via_back) in [true, false].into_iter().enumerate() {
+                step_frame(10.0 + i as f64);
+                let (stored, expected_cursor) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
+                {
+                    let mut r = stored.lock().unwrap();
+                    r.actions.set_return(Choice::PrepareReply);
+                    r.intent = Some(ActionIntent::Reply);
+                    r.test_transient = (false, true);
+                }
+                let expected_focus = screen.with(("thread-action-card", "reply"));
+                if via_back {
+                    let first = consume_back(&mut bp, &ctx, &app, false, scale);
+                    assert!(matches!(first, Some(FriendOverflowBack::Collapsed(id)) if id == expected_focus));
+                    let dup = consume_back(&mut bp, &ctx, &app, false, scale);
+                    assert!(matches!(dup, Some(FriendOverflowBack::Duplicate)));
+                } else {
+                    let mut actions = Vec::new();
+                    let f = Frame {
+                        app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                        view, pad: 24.0, now: 10.0 + i as f64, x: false, y: false, lb: false, rb: false,
+                        lt: false, rt: false, start: false, stick_scroll: 0.0,
+                    };
+                    stored.lock().unwrap().action_choice(Choice::Cancel, &mut bp, &f, &ctx);
+                    assert_eq!(bp.focus.current, Some(expected_focus));
+                }
+                let r = stored.lock().unwrap();
+                assert_eq!(r.actions.draft, draft);
+                assert_eq!(r.actions.cursor, expected_cursor);
+                assert!(!r.has_offer() && !r.has_pending() && !r.actions.sending);
+                assert_eq!(r.intent, None);
+                assert_eq!(r.stage, Stage::Ready);
+            }
+
+            // (C) Settled draft card: explicit Choice::Cancel discards draft; B still parks ParkedReply.
+            step_frame(20.0);
+            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
+            {
+                let mut actions = Vec::new();
+                let f = Frame {
+                    app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                    view, pad: 24.0, now: 20.0, x: false, y: false, lb: false, rb: false,
+                    lt: false, rt: false, start: false, stick_scroll: 0.0,
+                };
+                stored.lock().unwrap().action_choice(Choice::Cancel, &mut bp, &f, &ctx);
+            }
+            {
+                let r = stored.lock().unwrap();
+                assert!(r.actions.draft.is_empty());
+                assert!(r.actions.cursor.is_none());
+            }
+
+            step_frame(21.0);
+            let (_, expected_cursor) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
+            let parked_back = consume_back(&mut bp, &ctx, &app, false, scale);
+            assert!(matches!(parked_back, Some(FriendOverflowBack::Collapsed(_))));
+            let parked = take_parked(&ctx, origin, Some(family)).expect("settled draft B must park ParkedReply");
+            assert_eq!(parked.text, draft);
+            assert_eq!(parked.cursor, expected_cursor);
+
+            // (D) sending == true: both Cancel and B take Stage::Unknown and clear draft.
+            for (i, via_back) in [true, false].into_iter().enumerate() {
+                step_frame(30.0 + i as f64);
+                let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
+                {
+                    let mut r = stored.lock().unwrap();
+                    r.actions.sending = true;
+                    r.intent = Some(ActionIntent::Reply);
+                    r.test_transient = (false, true);
+                }
+                let heading = screen.with("heading");
+                if via_back {
+                    let res = consume_back(&mut bp, &ctx, &app, false, scale);
+                    assert!(matches!(res, Some(FriendOverflowBack::Collapsed(id)) if id == heading));
+                } else {
+                    let mut actions = Vec::new();
+                    let f = Frame {
+                        app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: scale,
+                        view, pad: 24.0, now: 30.0 + i as f64, x: false, y: false, lb: false, rb: false,
+                        lt: false, rt: false, start: false, stick_scroll: 0.0,
+                    };
+                    stored.lock().unwrap().action_choice(Choice::Cancel, &mut bp, &f, &ctx);
+                    assert_eq!(bp.focus.current, Some(heading));
+                }
+                let r = stored.lock().unwrap();
+                assert_eq!(r.stage, Stage::Unknown);
+                assert!(r.actions.draft.is_empty());
+                assert!(r.actions.cursor.is_none());
+                assert!(r.rows.is_empty());
+                assert_eq!(r.actions.feedback, Some("Action unconfirmed. Reload before trying again."));
+            }
+        }
     }
 }
