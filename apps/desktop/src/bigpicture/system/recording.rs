@@ -478,8 +478,7 @@ impl CaptureGrant {
         }
         *seen = None;
         self.clock.1.store(0, Ordering::Release);
-        state.source_stopped = true;
-        ledger.changed.notify_all();
+        ledger.commit_source_stop(&mut state);
         Some((now, state))
     }
     fn set_budget(&self,bytes:u64){
@@ -1642,6 +1641,9 @@ fn replay_encoder_key(path: &Path, current: &impl Fn()->bool)
 struct ReplayLedger{
     root:PathBuf,prefix:String,
     state:Mutex<ReplayLedgerState>,changed:std::sync::Condvar,
+    // Set only under the ledger lock after the actual source fence. Cleanup
+    // may observe this to skip a redundant stop, never to authorize a read.
+    stop_committed: OnceLock<()>,
     software_inventory: Arc<ReplaySoftwareInventory>,
 }
 #[cfg(any(target_os = "linux", test))]
@@ -1686,16 +1688,23 @@ fn csv_ms(s:&str)->Option<u64>{
 impl ReplayLedger{
     fn new(root:PathBuf,prefix:String)->Self{
         Self{root,prefix,state:Mutex::new(ReplayLedgerState::default()),changed:std::sync::Condvar::new(),
-            software_inventory: Arc::new(ReplaySoftwareInventory::default())}
+            stop_committed: OnceLock::new(), software_inventory: Arc::new(ReplaySoftwareInventory::default())}
     }
     fn fail(&self,why:&'static str){
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());s.error.get_or_insert(why);s.ended=true;self.changed.notify_all();
     }
     fn finish(&self){self.state.lock().unwrap_or_else(|e|e.into_inner()).ended=true;self.changed.notify_all();}
-    fn stop_source(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    fn commit_source_stop(&self, state: &mut ReplayLedgerState) {
         state.source_stopped = true;
+        let _ = self.stop_committed.set(());
         self.changed.notify_all();
+    }
+    fn stop_source(&self) {
+        // The ring-drop worker must not take the ledger lock again just to
+        // repeat the ordinary-cover fence while a user confirms that offer.
+        if self.stop_committed.get().is_some() { return; }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.commit_source_stop(&mut state);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn bind_capture_wake(&self, wake: super::recording_audio::WakeFence) -> Result<(), &'static str> {
@@ -10656,6 +10665,31 @@ mod ui_w10_rolling_replay_tests{
         assert!(m.save_covered_replay_scoped(&owner,30).is_err());
         assert_eq!(m.async_save.lock().unwrap().in_flight,1);
         m.clear_sealed_replay();assert!(!permit.valid());
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w52_ring_retirement_does_not_relock_a_committed_cover_fence() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut manager, owner, ledger, grant) = w50_cover_setup(root.path(), Some(b"fixture"));
+        let ring = manager.ring.take().unwrap();
+        let (_, state) = grant.fence_background_cover(&owner, &ledger, Instant::now).unwrap();
+        assert!(state.source_stopped);
+        // Hold the actual cover ledger guard until Drop has finished. An
+        // unconditional second stop cannot finish here; it is not a new fence.
+        let (started, ready) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let cleanup = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            drop(ring);
+            let _ = finished.send(());
+        });
+        ready.recv().unwrap();
+        let retired = done.recv_timeout(Duration::from_secs(5));
+        drop(state);
+        cleanup.join().unwrap();
+        assert!(retired.is_ok(), "retiring a fenced ring waited for its sealed ledger");
+        assert!(!grant.valid());
     }
 
     #[cfg(target_os="linux")]
