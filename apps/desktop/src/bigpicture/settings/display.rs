@@ -2758,6 +2758,7 @@ mod w09_st04_scale_tests {
             (DISPLAY, ScaleFocusOwner::ManualView, "gen-scale", ScaleEdit::View { expected: auto, next: restored }),
             (INTERFACE, ScaleFocusOwner::ManualView, "gen-scale", ScaleEdit::View { expected: auto, next: restored }),
             (DISPLAY, ScaleFocusOwner::Text, "disp-acc-text-scale", ScaleEdit::Text { expected: 125, next: 130 }),
+            (ACCESSIBILITY, ScaleFocusOwner::ManualView, "gen-scale", ScaleEdit::View { expected: auto, next: restored }),
             (ACCESSIBILITY, ScaleFocusOwner::Text, "disp-acc-text-scale", ScaleEdit::Text { expected: 125, next: 130 }),
         ] {
             // Save and Cancel share the same scoped draft consumption.
@@ -2786,6 +2787,7 @@ mod w09_st04_scale_tests {
         for (section, owner, edit) in [
             (DISPLAY, ScaleFocusOwner::Auto, ScaleEdit::View { expected: manual, next: auto }),
             (INTERFACE, ScaleFocusOwner::ManualView, ScaleEdit::View { expected: auto, next: manual }),
+            (ACCESSIBILITY, ScaleFocusOwner::ManualView, ScaleEdit::View { expected: auto, next: manual }),
             (ACCESSIBILITY, ScaleFocusOwner::Text, ScaleEdit::Text { expected: 125, next: 130 }),
         ] {
             let ctx = egui::Context::default();
@@ -5288,16 +5290,17 @@ fn w52_accessibility_actual_preview_retirement_is_visit_scoped_and_preserves_tex
     let key = scale_preview_id(&ctx);
     let retirement = retired_accessibility_scale_focus_id(&ctx);
     let text = 135;
-    for (owner, edit) in [
-        (ScaleFocusOwner::ManualView, ScaleEdit::View { expected: saved, next: ViewScalePreference::Manual(1.25) }),
-        (ScaleFocusOwner::Auto, ScaleEdit::View { expected: saved, next: auto }),
-        (ScaleFocusOwner::Text, ScaleEdit::Text { expected: text, next: 145 }),
+    for (owner, edit, baseline) in [
+        (ScaleFocusOwner::ManualView, ScaleEdit::View { expected: saved, next: ViewScalePreference::Manual(1.25) }, saved),
+        (ScaleFocusOwner::Auto, ScaleEdit::View { expected: saved, next: auto }, saved),
+        (ScaleFocusOwner::ManualView, ScaleEdit::View { expected: auto, next: ViewScalePreference::Manual(1.25) }, auto),
+        (ScaleFocusOwner::Text, ScaleEdit::Text { expected: text, next: 145 }, saved),
     ] {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             let frame = ctx.cumulative_frame_nr();
             let p = SettingsScalePreview { section: ACCESSIBILITY, frame, visit: 12, owner, edit, deadline: None };
-            assert!(p.matches_saved(text, Some(saved)));
+            assert!(p.matches_saved(text, Some(baseline)));
             if matches!(edit, ScaleEdit::View { .. }) {
                 assert!(p.text().is_none());
                 assert!(!p.matches_saved(text, Some(ViewScalePreference::Manual(1.0))));
@@ -5840,6 +5843,80 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
     accessibility_rows_with_view(bp, instant_menus, steam_ui, ctx, None)
 }
 
+// The layout rail belongs to the native Accessibility visit. The independent
+// text enhancement stays reachable after the reader, while Display and
+// legacy callers keep their original text-first projection.
+fn arrange_accessibility_rows(rows: &mut Vec<Row>, layout: Option<Row>, companions: Vec<Row>)
+    -> std::ops::Range<usize>
+{
+    let secondary_text = layout.map(|layout| {
+        let text = rows.remove(0);
+        rows.insert(0, layout);
+        text
+    });
+    let start = rows.len();
+    rows.extend(companions);
+    let end = rows.len();
+    rows.extend(secondary_text);
+    start..end
+}
+
+fn accessibility_preview_row_index(rows: &[Row], owner: ScaleFocusOwner) -> Option<usize> {
+    // The Auto switch belongs exclusively to Display, never the native
+    // Accessibility review. A retired or absent owner cannot expose Save.
+    if owner == ScaleFocusOwner::Auto { return None; }
+    rows.iter().position(|row| matches!(row,
+        Row::Choice { key, .. } if key == owner.row_key()))
+}
+
+#[test]
+fn m27e_accessibility_native_order_keeps_reader_and_text_reachable() {
+    let mut bp = BigPicture::default();
+    let mut cfg = accessibility::AccessibilityConfig::default();
+    cfg.set_ui_text_scale_pct(125);
+    bp.settings.set_accessibility_for_test(cfg);
+    let key = |key: &str| choice(key, "", "", "100%".into(), false, false, step_act(|_,_,_,_| {}));
+    let names = |rows: &[Row]| -> Vec<String> {
+        rows.iter().map(|row| match row {
+            Row::Choice { key, .. } | Row::Toggle { key, .. } => key.clone(),
+            Row::Info { label, .. } => label.clone(),
+            _ => panic!("unexpected fixture row"),
+        }).collect()
+    };
+    let companions = || vec![toggle("disp-acc-mono-audio", "", "", false, act(|_,_,_| {})),
+        Row::Info { label: "reader".into(), value: String::new() },
+        toggle("disp-reader-enabled", "", "", false, act(|_,_,_| {})),
+        key("disp-reader-volume"), key("disp-reader-rate"), key("disp-reader-pitch"), key("disp-reader-language")];
+    for value in [1.0, 1.25, 1.5] {
+        let manual = ViewScalePreference::Manual(value);
+        for view in [manual, manual.request_auto(true).unwrap()] {
+            let mut rows = accessibility_rows(&mut bp, false, true, None);
+            let layout = super::account::accessibility_view_slider(view, step_act(|_,_,_,_| {}));
+            let readers = arrange_accessibility_rows(&mut rows, Some(layout), companions());
+            assert_eq!(names(&rows), ["gen-scale", "disp-acc-high-contrast", "disp-acc-reduced-motion",
+                "disp-acc-colorblind", "disp-acc-mono-audio", "reader", "disp-reader-enabled",
+                "disp-reader-volume", "disp-reader-rate", "disp-reader-pitch", "disp-reader-language", "disp-acc-text-scale"]);
+            assert_eq!(names(&rows[readers]), ["disp-acc-mono-audio", "reader", "disp-reader-enabled",
+                "disp-reader-volume", "disp-reader-rate", "disp-reader-pitch", "disp-reader-language"]);
+            assert_eq!(accessibility_preview_row_index(&rows, ScaleFocusOwner::ManualView), Some(0));
+            assert_eq!(accessibility_preview_row_index(&rows, ScaleFocusOwner::Text), Some(rows.len()-1));
+            assert_eq!(accessibility_preview_row_index(&rows, ScaleFocusOwner::Auto), None);
+
+            // The unavailable projection still preserves independently valid
+            // companions and does not invent a manual slider or Auto switch.
+            let mut unavailable = accessibility_rows(&mut bp, false, true, None);
+            unavailable_appearance_rows(&mut unavailable);
+            let range = arrange_accessibility_rows(&mut unavailable,
+                Some(Row::Info { label: "layout unavailable".into(), value: String::new() }), companions());
+            assert_eq!(names(&unavailable[range]), names(&rows[4..11]));
+            assert_eq!(accessibility_preview_row_index(&unavailable, ScaleFocusOwner::ManualView), None);
+        }
+    }
+    let mut legacy = accessibility_rows(&mut bp, false, true, None);
+    arrange_accessibility_rows(&mut legacy, None, Vec::new());
+    assert_eq!(names(&legacy)[0], "disp-acc-text-scale");
+}
+
 fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_ui: bool,
     ctx: Option<&egui::Context>, frame: Option<&Frame>) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
@@ -6022,7 +6099,7 @@ fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_
                     if refresh_appearance(bp, ctx, ticket.visit, AppearanceRead::Retry(ticket))
                         .is_some_and(|p| p.phase == AppearancePhase::Restored) {
                         bp.focus.take_press();
-                        focus_scale_row(bp, ACCESSIBILITY, ScaleFocusOwner::Text);
+                        focus_scale_row(bp, ACCESSIBILITY, ScaleFocusOwner::ManualView);
                     }
                     ctx.request_repaint();
                 })));
@@ -6031,32 +6108,33 @@ fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_
             rows.push(Row::Info { label: t!("Accessibility").into(), value: t!("Ready").into() });
         }
         let mut saved_view = None;
-        if native_appearance && let Some(f) = frame {
+        let layout = if native_appearance && let Some(f) = frame {
             if unavailable || f.app.demo || f.app.exiting
                 || bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale).is_none() {
-                rows.insert(0, Row::Info { label: accessibility_view_label(), value: t!("Unavailable").into() });
+                Some(Row::Info { label: accessibility_view_label(), value: t!("Unavailable").into() })
             } else {
                 saved_view = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
-                rows.splice(0..0, [super::account::view_scale_row(bp, f, Some(ctx)), responsive_ui_row(bp, f, ctx)]);
+                Some(super::account::view_scale_row(bp, f, Some(ctx)))
             }
+        } else { None };
+        let mut companions = Vec::new();
+        if steam_ui {
+            companions.push(mono_audio::row(bp, ctx));
+            companions.extend(reader_panel::rows(bp,ctx));
         }
+        let companions = arrange_accessibility_rows(&mut rows, layout, companions);
         if native_appearance && let Some(f) = frame {
             restore_retired_accessibility_scale_focus(bp, f, ctx, &rows, ticket);
         }
         if !unavailable && let Some(preview) = scale_preview(ctx, ACCESSIBILITY) {
-            let owner = preview.owner.row_key();
-            if let Some(index) = rows.iter().position(|row| matches!(row,
-                Row::Choice { key, .. } | Row::Toggle { key, .. } if key == owner)) {
+            if let Some(index) = accessibility_preview_row_index(&rows, preview.owner) {
                 rows.splice(index + 1..index + 1, scale_preview_actions(bp, ctx));
             }
         }
         if steam_ui {
-            let companion_rows = rows.len();
-            rows.push(mono_audio::row(bp, ctx));
-            rows.extend(reader_panel::rows(bp,ctx));
-            // Reader's independent valid rows retain their public labels.
-            // Disabled appearance placeholders do not announce dummy values.
-            let labels = if unavailable { &rows[companion_rows..] } else { &rows[..] };
+            // Only available appearance rows can add a review; these bounds
+            // therefore still select exactly the independent rows on failure.
+            let labels = if unavailable { &rows[companions] } else { &rows[..] };
             reader_panel::publish_public_labels(bp, ctx, labels, reduced_motion, txt_pct, filter_feedback, saved_view);
         }
     }
