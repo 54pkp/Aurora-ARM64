@@ -459,6 +459,308 @@ pub fn plan_game_move(
     result
 }
 
+/// Operation kind validated by [`recheck_destination_before_commit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DestinationCommitKind {
+    CrossDriveMove,
+    Install,
+}
+
+/// Live in-memory observation of the selected destination library immediately
+/// before submitting a cross-drive move or installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveDestinationObservation<'a> {
+    /// Live drive snapshot if the selected library is still present.
+    pub drive: Option<&'a StorageDriveInfo>,
+    /// Canonical/resolved mount point observed at commit time.
+    pub resolved_mount_point: Option<&'a Path>,
+    /// Whether the target path or library root resolved through a symlink or
+    /// reparse point to another location.
+    pub is_symlink_redirect: bool,
+    /// Optional internal storage root used to detect silent removable-to-internal
+    /// fallback (L07.05).
+    pub internal_root: Option<&'a Path>,
+}
+
+/// Reason why a pre-commit destination recheck rejected a move or install.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum DestinationCommitRejection {
+    #[error("selected destination library '{drive_id}' is no longer present (original location and selection preserved)")]
+    DestinationMissing { drive_id: String },
+
+    #[error("selected destination library '{drive_id}' ({kind:?}) is no longer mounted (silent fallback forbidden)")]
+    DestinationNotMounted {
+        drive_id: String,
+        kind: StorageDriveKind,
+    },
+
+    #[error("selected destination library '{drive_id}' ({kind:?}) is read-only (silent fallback forbidden)")]
+    DestinationReadOnly {
+        drive_id: String,
+        kind: StorageDriveKind,
+    },
+
+    #[error(
+        "selected destination library '{selected_drive_id}' was redirected from '{expected_mount}' to '{observed_target}' (silent fallback forbidden)"
+    )]
+    DestinationRedirected {
+        selected_drive_id: String,
+        expected_mount: String,
+        observed_target: String,
+    },
+
+    #[error("destination library '{drive_id}' has an invalid or unsafe mount path")]
+    InvalidMountPath { drive_id: String },
+
+    #[error("destination library '{drive_id}' has no measured capacity")]
+    CapacityUnknown { drive_id: String },
+
+    #[error(
+        "insufficient space on destination library '{drive_id}' ({kind:?}): need {required_bytes} bytes, have {available_bytes} bytes (short by {shortfall_bytes} bytes; silent fallback forbidden)"
+    )]
+    InsufficientSpace {
+        drive_id: String,
+        kind: StorageDriveKind,
+        required_bytes: u64,
+        available_bytes: u64,
+        shortfall_bytes: u64,
+    },
+
+    #[error("cross-drive move source check failed: {reason}")]
+    MoveSourceInvalid { reason: MoveRejectionReason },
+}
+
+/// Pure in-memory result of [`recheck_destination_before_commit`].
+///
+/// On failure, `allowed` is `false`, `preserved_source_drive_id` keeps the
+/// original game location untouched, and `preserved_selected_drive_id` /
+/// `preserved_selected_mount_point` retain the user's original target choice
+/// without substituting internal storage or a redirected target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationCommitCheck {
+    pub allowed: bool,
+    pub kind: DestinationCommitKind,
+    pub app_id: u32,
+    pub preserved_source_drive_id: Option<String>,
+    pub preserved_selected_drive_id: String,
+    pub preserved_selected_mount_point: PathBuf,
+    pub required_bytes: u64,
+    pub available_bytes: u64,
+    pub silent_fallback_forbidden: bool,
+    pub preserves_local_saves: bool,
+    pub steam_vdf_untouched: bool,
+    pub rejection: Option<DestinationCommitRejection>,
+}
+
+impl DestinationCommitCheck {
+    /// Returns `true` when the pre-commit recheck passed with no rejection.
+    pub fn is_allowed(&self) -> bool {
+        self.allowed && self.rejection.is_none()
+    }
+}
+
+fn path_under_mount(path: &Path, root: &Path) -> bool {
+    let p = normalize_mount_key(path);
+    let r = normalize_mount_key(root);
+    if p.is_empty() || r.is_empty() {
+        return false;
+    }
+    if r == "/" {
+        return p == "/";
+    }
+    p == r || p.starts_with(&format!("{r}/"))
+}
+
+/// Recheck the selected destination library immediately before committing a
+/// cross-drive move or game installation (pure in-memory, zero disk writes).
+///
+/// Verifies that the selected target library:
+/// 1. Is still present and mounted,
+/// 2. Is still writable,
+/// 3. Has sufficient free space for the operation, and
+/// 4. Has not been redirected (via symlink, remount, or removable-to-internal
+///    fallback) to another target.
+///
+/// On any failure, preserves the original source location and the user's
+/// selected target without silently falling back to internal storage.
+pub fn recheck_destination_before_commit(
+    kind: DestinationCommitKind,
+    app_id: u32,
+    required_payload_bytes: u64,
+    source: Option<(&GameStorageEntry, &StorageDriveInfo)>,
+    selected_dst: &StorageDriveInfo,
+    live: LiveDestinationObservation<'_>,
+) -> DestinationCommitCheck {
+    let mut result = DestinationCommitCheck {
+        allowed: false,
+        kind,
+        app_id,
+        preserved_source_drive_id: source.map(|(g, _)| g.drive_id.clone()),
+        preserved_selected_drive_id: selected_dst.id.clone(),
+        preserved_selected_mount_point: selected_dst.mount_point.clone(),
+        required_bytes: required_payload_bytes,
+        available_bytes: 0,
+        silent_fallback_forbidden: true,
+        preserves_local_saves: true,
+        steam_vdf_untouched: true,
+        rejection: None,
+    };
+
+    if !is_valid_mount_path(&selected_dst.mount_point) {
+        result.rejection = Some(DestinationCommitRejection::InvalidMountPath {
+            drive_id: selected_dst.id.clone(),
+        });
+        return result;
+    }
+
+    let Some(live_dst) = live.drive else {
+        result.rejection = Some(DestinationCommitRejection::DestinationMissing {
+            drive_id: selected_dst.id.clone(),
+        });
+        return result;
+    };
+
+    let expected_mount = selected_dst.mount_point.to_string_lossy().into_owned();
+    let redirected = |observed: &Path| DestinationCommitRejection::DestinationRedirected {
+        selected_drive_id: selected_dst.id.clone(),
+        expected_mount: expected_mount.clone(),
+        observed_target: observed.to_string_lossy().into_owned(),
+    };
+
+    if live.is_symlink_redirect {
+        let observed = live.resolved_mount_point.unwrap_or(&live_dst.mount_point);
+        result.rejection = Some(redirected(observed));
+        return result;
+    }
+
+    if !is_valid_mount_path(&live_dst.mount_point) {
+        result.rejection = Some(DestinationCommitRejection::InvalidMountPath {
+            drive_id: live_dst.id.clone(),
+        });
+        return result;
+    }
+
+    if live_dst.id != selected_dst.id
+        || !same_mount_point(&live_dst.mount_point, &selected_dst.mount_point)
+        || (selected_dst.kind.is_removable() && !live_dst.kind.is_removable())
+    {
+        result.rejection = Some(redirected(&live_dst.mount_point));
+        return result;
+    }
+
+    if let Some(resolved) = live.resolved_mount_point {
+        if !is_valid_mount_path(resolved) {
+            result.rejection = Some(DestinationCommitRejection::InvalidMountPath {
+                drive_id: selected_dst.id.clone(),
+            });
+            return result;
+        }
+        if !same_mount_point(resolved, &selected_dst.mount_point) {
+            result.rejection = Some(redirected(resolved));
+            return result;
+        }
+        if selected_dst.kind.is_removable()
+            && live.internal_root.is_some_and(|internal| path_under_mount(resolved, internal))
+        {
+            result.rejection = Some(redirected(resolved));
+            return result;
+        }
+    }
+
+    if selected_dst.kind.is_removable()
+        && live.internal_root.is_some_and(|internal| path_under_mount(&live_dst.mount_point, internal))
+    {
+        result.rejection = Some(redirected(&live_dst.mount_point));
+        return result;
+    }
+
+    if !live_dst.mounted {
+        result.rejection = Some(DestinationCommitRejection::DestinationNotMounted {
+            drive_id: selected_dst.id.clone(),
+            kind: selected_dst.kind,
+        });
+        return result;
+    }
+
+    if !live_dst.writable {
+        result.rejection = Some(DestinationCommitRejection::DestinationReadOnly {
+            drive_id: selected_dst.id.clone(),
+            kind: selected_dst.kind,
+        });
+        return result;
+    }
+
+    if live_dst.total_bytes == 0 {
+        result.rejection = Some(DestinationCommitRejection::CapacityUnknown {
+            drive_id: selected_dst.id.clone(),
+        });
+        return result;
+    }
+
+    let available_bytes = live_dst.available_bytes.min(live_dst.total_bytes);
+    result.available_bytes = available_bytes;
+
+    match kind {
+        DestinationCommitKind::CrossDriveMove => {
+            let Some((game, src_drive)) = source else {
+                result.rejection = Some(DestinationCommitRejection::MoveSourceInvalid {
+                    reason: MoveRejectionReason::SourceNotMounted {
+                        drive_id: String::new(),
+                    },
+                });
+                return result;
+            };
+            let plan = plan_game_move(game, src_drive, live_dst);
+            result.required_bytes = plan.required_bytes;
+            result.available_bytes = plan.available_bytes;
+            if let Some(reason) = plan.rejection {
+                result.rejection = Some(match reason {
+                    MoveRejectionReason::InsufficientSpace {
+                        drive_id,
+                        kind,
+                        required_bytes,
+                        available_bytes,
+                        shortfall_bytes,
+                    } => DestinationCommitRejection::InsufficientSpace {
+                        drive_id,
+                        kind,
+                        required_bytes,
+                        available_bytes,
+                        shortfall_bytes,
+                    },
+                    MoveRejectionReason::DestinationNotMounted { drive_id, kind } => {
+                        DestinationCommitRejection::DestinationNotMounted { drive_id, kind }
+                    }
+                    MoveRejectionReason::DestinationReadOnly { drive_id, kind } => {
+                        DestinationCommitRejection::DestinationReadOnly { drive_id, kind }
+                    }
+                    MoveRejectionReason::CapacityUnknown { drive_id } => {
+                        DestinationCommitRejection::CapacityUnknown { drive_id }
+                    }
+                    other => DestinationCommitRejection::MoveSourceInvalid { reason: other },
+                });
+                return result;
+            }
+        }
+        DestinationCommitKind::Install => {
+            result.required_bytes = required_payload_bytes;
+            if available_bytes == 0 || available_bytes < required_payload_bytes {
+                result.rejection = Some(DestinationCommitRejection::InsufficientSpace {
+                    drive_id: selected_dst.id.clone(),
+                    kind: selected_dst.kind,
+                    required_bytes: required_payload_bytes,
+                    available_bytes,
+                    shortfall_bytes: required_payload_bytes.saturating_sub(available_bytes),
+                });
+                return result;
+            }
+        }
+    }
+
+    result.allowed = true;
+    result
+}
+
 /// Scoped cache/prefix cleanup selector (L10.09).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CleanupScope {
@@ -1690,5 +1992,195 @@ mod wave24_storage_tests {
             assert!(!selected_copy_reconciled(true,(&sel.0,&sel.1),&before,&before,false,false));
             assert!(!selected_copy_reconciled(true,(&sel.0,&sel.1),&[sel.clone(),sel.clone()],&[],false,false));
         }
+    }
+
+    #[test]
+    fn m28z_precommit_recheck_blocks_missing_readonly_low_space_and_redirects_while_preserving_selection() {
+        let internal = StorageDriveInfo {
+            id: "internal-ufs".into(),
+            label: "Internal".into(),
+            mount_point: PathBuf::from("/home/deck/.local/share/Steam"),
+            kind: StorageDriveKind::InternalUfsNvme,
+            total_bytes: 512 * GIB,
+            available_bytes: 300 * GIB,
+            writable: true,
+            mounted: true,
+            filesystem: "btrfs".into(),
+        };
+        let selected_sd = StorageDriveInfo {
+            id: "microsd-0".into(),
+            label: "SD 512G".into(),
+            mount_point: PathBuf::from("/run/media/odin/SDCARD"),
+            kind: StorageDriveKind::MicroSd,
+            total_bytes: 512 * GIB,
+            available_bytes: 120 * GIB,
+            writable: true,
+            mounted: true,
+            filesystem: "ext4".into(),
+        };
+        let game = GameStorageEntry {
+            app_id: 1245620,
+            name: "Synthetic RPG".into(),
+            drive_id: internal.id.clone(),
+            base_bytes: 40 * GIB,
+            shader_cache_bytes: 256 * MIB,
+            compatdata_bytes: 512 * MIB,
+            workshop_bytes: 128 * MIB,
+            dlc_bytes: GIB,
+        };
+
+        // 1. Healthy cross-drive move passes.
+        let ok_move = recheck_destination_before_commit(
+            DestinationCommitKind::CrossDriveMove,
+            game.app_id,
+            game.total_bytes(),
+            Some((&game, &internal)),
+            &selected_sd,
+            LiveDestinationObservation {
+                drive: Some(&selected_sd),
+                resolved_mount_point: Some(&selected_sd.mount_point),
+                is_symlink_redirect: false,
+                internal_root: Some(&internal.mount_point),
+            },
+        );
+        assert!(ok_move.is_allowed());
+        assert_eq!(ok_move.preserved_source_drive_id.as_deref(), Some("internal-ufs"));
+        assert_eq!(ok_move.preserved_selected_drive_id, "microsd-0");
+
+        // 2. Missing destination library preserves original location and target choice.
+        let missing = recheck_destination_before_commit(
+            DestinationCommitKind::CrossDriveMove,
+            game.app_id,
+            game.total_bytes(),
+            Some((&game, &internal)),
+            &selected_sd,
+            LiveDestinationObservation {
+                drive: None,
+                resolved_mount_point: None,
+                is_symlink_redirect: false,
+                internal_root: Some(&internal.mount_point),
+            },
+        );
+        assert!(!missing.is_allowed());
+        assert!(matches!(missing.rejection, Some(DestinationCommitRejection::DestinationMissing { .. })));
+        assert_eq!(missing.preserved_source_drive_id.as_deref(), Some("internal-ufs"));
+        assert_eq!(missing.preserved_selected_drive_id, "microsd-0");
+        assert_eq!(missing.preserved_selected_mount_point, selected_sd.mount_point);
+
+        // 3. Unmounted, read-only, and shrunk-space destinations fail without fallback.
+        let unmounted = StorageDriveInfo { mounted: false, ..selected_sd.clone() };
+        let r_unmounted = recheck_destination_before_commit(
+            DestinationCommitKind::Install,
+            game.app_id,
+            20 * GIB,
+            None,
+            &selected_sd,
+            LiveDestinationObservation {
+                drive: Some(&unmounted),
+                resolved_mount_point: Some(&unmounted.mount_point),
+                is_symlink_redirect: false,
+                internal_root: Some(&internal.mount_point),
+            },
+        );
+        assert!(matches!(r_unmounted.rejection, Some(DestinationCommitRejection::DestinationNotMounted { .. })));
+        assert_eq!(r_unmounted.preserved_selected_drive_id, "microsd-0");
+
+        let readonly = StorageDriveInfo { writable: false, ..selected_sd.clone() };
+        let r_ro = recheck_destination_before_commit(
+            DestinationCommitKind::Install,
+            game.app_id,
+            20 * GIB,
+            None,
+            &selected_sd,
+            LiveDestinationObservation {
+                drive: Some(&readonly),
+                resolved_mount_point: Some(&readonly.mount_point),
+                is_symlink_redirect: false,
+                internal_root: Some(&internal.mount_point),
+            },
+        );
+        assert!(matches!(r_ro.rejection, Some(DestinationCommitRejection::DestinationReadOnly { .. })));
+        assert_eq!(r_ro.preserved_selected_drive_id, "microsd-0");
+
+        let tight = StorageDriveInfo { available_bytes: 10 * GIB, ..selected_sd.clone() };
+        let r_space = recheck_destination_before_commit(
+            DestinationCommitKind::Install,
+            game.app_id,
+            20 * GIB,
+            None,
+            &selected_sd,
+            LiveDestinationObservation {
+                drive: Some(&tight),
+                resolved_mount_point: Some(&tight.mount_point),
+                is_symlink_redirect: false,
+                internal_root: Some(&internal.mount_point),
+            },
+        );
+        assert!(matches!(
+            r_space.rejection,
+            Some(DestinationCommitRejection::InsufficientSpace { shortfall_bytes, .. }) if shortfall_bytes == 10 * GIB
+        ));
+        assert_eq!(r_space.preserved_selected_drive_id, "microsd-0");
+
+        // 4. Redirected to internal storage (via resolved mount or symlink) is rejected and preserves selection.
+        let r_redirect_internal = recheck_destination_before_commit(
+            DestinationCommitKind::CrossDriveMove,
+            game.app_id,
+            game.total_bytes(),
+            Some((&game, &internal)),
+            &selected_sd,
+            LiveDestinationObservation {
+                drive: Some(&selected_sd),
+                resolved_mount_point: Some(&internal.mount_point),
+                is_symlink_redirect: false,
+                internal_root: Some(&internal.mount_point),
+            },
+        );
+        assert!(matches!(
+            r_redirect_internal.rejection,
+            Some(DestinationCommitRejection::DestinationRedirected { .. })
+        ));
+        assert_eq!(r_redirect_internal.preserved_source_drive_id.as_deref(), Some("internal-ufs"));
+        assert_eq!(r_redirect_internal.preserved_selected_drive_id, "microsd-0");
+
+        let r_symlink = recheck_destination_before_commit(
+            DestinationCommitKind::Install,
+            game.app_id,
+            20 * GIB,
+            None,
+            &selected_sd,
+            LiveDestinationObservation {
+                drive: Some(&selected_sd),
+                resolved_mount_point: Some(&selected_sd.mount_point),
+                is_symlink_redirect: true,
+                internal_root: Some(&internal.mount_point),
+            },
+        );
+        assert!(matches!(
+            r_symlink.rejection,
+            Some(DestinationCommitRejection::DestinationRedirected { .. })
+        ));
+        assert!(r_symlink.silent_fallback_forbidden);
+        assert!(r_symlink.preserves_local_saves);
+        assert!(r_symlink.steam_vdf_untouched);
+        assert_eq!(r_symlink.preserved_selected_drive_id, "microsd-0");
+
+        // 5. Healthy install passes.
+        let ok_install = recheck_destination_before_commit(
+            DestinationCommitKind::Install,
+            game.app_id,
+            20 * GIB,
+            None,
+            &selected_sd,
+            LiveDestinationObservation {
+                drive: Some(&selected_sd),
+                resolved_mount_point: Some(&selected_sd.mount_point),
+                is_symlink_redirect: false,
+                internal_root: Some(&internal.mount_point),
+            },
+        );
+        assert!(ok_install.is_allowed());
+        assert_eq!(ok_install.preserved_source_drive_id, None);
+        assert_eq!(ok_install.preserved_selected_drive_id, "microsd-0");
     }
 }
