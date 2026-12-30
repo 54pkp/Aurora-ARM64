@@ -324,15 +324,45 @@ fn decode_bytes(bytes:&[u8],work:&Work<'_>)->io::Result<egui::ColorImage>{
     Ok(egui::ColorImage::from_rgba_unmultiplied(size,rgba.as_raw()))
 }
 struct Verified { candidate:Candidate, file:File }
+type DirectoryWitness = (AppId, Option<(FileStamp,FileStamp)>);
 struct Snapshot {
     remote:Remote, proofs:Vec<Verified>, images:Arc<[SaverShot]>, scanned:Instant, checked:Instant,
+    // A valid top-N also depends on authorized directories that had no
+    // selected pixels. Retain only their bounded stamp witnesses, no files.
+    directories:Vec<DirectoryWitness>,
 }
 impl Snapshot {
-    fn verify(&self,scope:&ShotAuthorization,work:&Work<'_>)->io::Result<Instant>{
+    fn verify(&self,scope:&ShotAuthorization,work:&Work<'_>)->io::Result<Option<Instant>>{
         // Start time, not mailbox or final-check time, bounds the freshness
         // of the earliest file witness in a multi-image validation.
         let checked=Instant::now();
         let live=self.remote.current(scope,work)?;
+        // A new save in any authorized app changes the claimed top-N.
+        // Distinguish a content-only change in the same verified directory
+        // from replacement of a selected file or of its directory identity.
+        // Neither may publish old pixels; ordinary additions can rescan on
+        // the next bounded command instead of entering the error backoff.
+        for &(app,before) in &self.directories {
+            work.check()?;
+            if !scope.apps.contains_key(&app){return Err(invalid());}
+            let after=GameDir::open(&live,app,work)?.map(|dir|(dir.app_stamp,dir.shots_stamp));
+            if before!=after{
+                for proof in self.proofs.iter().filter(|p|p.candidate.dir.app==app){
+                    let (Some((old_app,old_shots)),Some((new_app,new_shots)))=(before,after)
+                        else{return Err(invalid());};
+                    let same_identity=|a:FileStamp,b:FileStamp|a.0==b.0&&a.1==b.1;
+                    if !same_identity(old_app,new_app)||!same_identity(old_shots,new_shots){
+                        return Err(invalid());
+                    }
+                    same_mount(&proof.file,live.mount,live.dev,work)?;
+                    if file_stamp(&proof.file.metadata()?,live.dev)!=Some(proof.candidate.stamp)
+                        || proof.candidate.named_stamp(&live,work)?!=proof.candidate.stamp{
+                        return Err(invalid());
+                    }
+                }
+                return Ok(None);
+            }
+        }
         for proof in &self.proofs{
             if !scope.apps.contains_key(&proof.candidate.dir.app){return Err(invalid());}
             proof.candidate.verify(&live,&proof.file,work)?;
@@ -341,7 +371,7 @@ impl Snapshot {
         self.remote.current(scope,work)?;
         work.check()?;
         if checked.elapsed()>=DISPLAY_AGE{return Err(invalid());}
-        Ok(checked)
+        Ok(Some(checked))
     }
 }
 
@@ -404,7 +434,7 @@ fn scan(scope:&ShotAuthorization,work:&Work<'_>)->io::Result<Option<Snapshot>>{
     // directory swaps/new arrivals anywhere in its permitted app set before
     // publishing rather than silently choosing from the old partial order.
     let live=remote.current(scope,work)?;
-    for (app,before) in directories{
+    for &(app,before) in &directories{
         work.check()?;
         let after=GameDir::open(&live,app,work)?.map(|dir|(dir.app_stamp,dir.shots_stamp));
         if before!=after{return Err(invalid());}
@@ -412,8 +442,8 @@ fn scan(scope:&ShotAuthorization,work:&Work<'_>)->io::Result<Option<Snapshot>>{
     remote.current(scope,work)?;
     if images.is_empty(){return if withheld{Err(invalid())}else{Ok(None)};}
     let now=Instant::now();
-    let mut snapshot=Snapshot{remote,proofs,images:Arc::from(images),scanned:now,checked:now};
-    snapshot.checked=snapshot.verify(scope,work)?;
+    let mut snapshot=Snapshot{remote,proofs,images:Arc::from(images),scanned:now,checked:now,directories};
+    snapshot.checked=snapshot.verify(scope,work)?.ok_or_else(invalid)?;
     Ok(Some(snapshot))
 }
 
@@ -456,9 +486,13 @@ impl Worker {
                         // signal Pending so UI drops its last shared Arc,
                         // then wait for the next authorized command to scan.
                         cache=None;(ReplyKind::Pending,Instant::now())
-                    }else if let Ok(at)=s.verify(&request,&work){
-                        (ReplyKind::Ready(s.images.clone()),at)
-                    }else{cache=None;(ReplyKind::Unavailable,Instant::now())}
+                    }else{
+                        match s.verify(&request,&work){
+                            Ok(Some(at))=>(ReplyKind::Ready(s.images.clone()),at),
+                            Ok(None)=>{cache=None;(ReplyKind::Pending,Instant::now())},
+                            Err(_)=>{cache=None;(ReplyKind::Unavailable,Instant::now())},
+                        }
+                    }
                 }else{
                     match scan(&request,&work){
                         Ok(Some(s))=>{let images=s.images.clone();let at=s.checked;cache=Some(s);(ReplyKind::Ready(images),at)},
@@ -704,6 +738,35 @@ mod tests{
         lease.revoke();
         assert!(scan(&source_a,&Work::new(&lease)).is_err());
     }
+    #[test]
+    fn m26c_saver_new_save_in_previously_empty_permitted_album_retires_top_set(){
+        // Synthetic only: no real screenshot/device and no personal root.
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().canonicalize().unwrap();
+        let lease=fixture_lease();
+        shot(&root,A,42,"older.png",[255,0,0]);
+        // Already-existing album has no selected candidate yet. Its own
+        // directory stamp, not the shared remote root, will change.
+        fs::create_dir_all(shot_dir(&root,A,43)).unwrap();
+        let scope=fixture_scope(&root,A,&[42,43]);
+        let snapshot=scan(&scope,&Work::new(&lease)).unwrap().unwrap();
+        assert_eq!(snapshot.images.len(),1);
+        assert_eq!(snapshot.images[0].app,42);
+        assert!(snapshot.verify(&scope,&Work::new(&lease)).unwrap().is_some());
+        shot(&root,A,43,"adjacent.png",[0,0,255]);
+        assert!(snapshot.verify(&scope,&Work::new(&lease)).unwrap().is_none());
+        let refreshed=scan(&scope,&Work::new(&lease)).unwrap().unwrap();
+        assert_eq!(refreshed.images.len(),2);
+        assert!(refreshed.images.iter().any(|shot|shot.app==43));
+        assert!(refreshed.images[0].id!=refreshed.images[1].id);
+        // A further save in an already selected album also retires the
+        // aggregate without treating an unchanged held file as replacement.
+        shot(&root,A,42,"next.png",[0,255,0]);
+        assert!(refreshed.verify(&scope,&Work::new(&lease)).unwrap().is_none());
+        let next=scan(&scope,&Work::new(&lease)).unwrap().unwrap();
+        assert_eq!(next.images.len(),3);
+    }
+
     #[test]
     fn w52_saver_shots_complete_top_twenty_corrupt_and_size_caps(){
         let tmp=tempfile::tempdir().unwrap();

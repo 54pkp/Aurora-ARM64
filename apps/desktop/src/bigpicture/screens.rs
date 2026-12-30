@@ -7937,8 +7937,14 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
         use super::steam_ui::library::ShortcutStop;
         with_library(f.app, f.actions, |lib, _| {
             shortcut_rows.iter().filter(|row| row.running).filter_map(|row| {
-                let stop = if lib.lepton_stop_pending(row.key, owner) {
-                    ShortcutStop::Pending
+                let stop = if let Some((launch_id, wait)) = lib.lepton_stop_confirmation_wait(row.key, owner) {
+                    if wait.is_zero() {
+                        ShortcutStop::Unconfirmed { launch_id }
+                    } else {
+                        // One deadline repaint, not polling a process or spinning frames.
+                        ui.ctx().request_repaint_after(wait);
+                        ShortcutStop::Pending { launch_id }
+                    }
                 } else {
                     let launch_id = lib.lepton_stop_target(row.key, owner)?;
                     ShortcutStop::Ready { owner, launch_id }

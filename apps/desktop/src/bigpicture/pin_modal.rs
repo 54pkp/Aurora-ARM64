@@ -1733,16 +1733,16 @@ impl PinLockModal {
         let pointer_blocked = self.clear_batch.blocks_pointer(frame_nr, primary_down);
         let pointer_armed = armed && !pointer_blocked;
         let pointer_active = ctx.input(|i| i.pointer.delta().length_sq() > 0.0 || i.pointer.any_pressed());
-        let footer_targets = pin_footer_targets(footer, s);
+        let (clear_target, back_target) = pin_footer_action_targets(footer, s);
         let footer_id = Id::new(("bp-pin-footer", opened_frame,
             std::mem::discriminant(&self.input_mode), self.pin_layout().1,
             ctx.viewport_id(), ctx.pixels_per_point().to_bits()));
         let aim = PinPointerAim::sample(ui, "bp-pin-host-contact",
             footer_id.with((pin_rect_key(screen), pin_rect_key(footer), s.to_bits(), steam)), pointer_armed);
-        let (clear_clicked, footer_back) = footer_targets.map_or((false, false), |(clear, back)| (
-            pin_footer_clicked(ui, clear, footer_id.with("clear"), aim),
-            pin_footer_clicked(ui, back, footer_id.with("back"), aim),
-        ));
+        let clear_clicked = clear_target
+            .is_some_and(|rect| pin_footer_clicked(ui, rect, footer_id.with("clear"), aim));
+        let footer_back = back_target
+            .is_some_and(|rect| pin_footer_clicked(ui, rect, footer_id.with("back"), aim));
         if footer_back {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
@@ -1927,14 +1927,17 @@ impl PinLockModal {
             ui.painter().rect_filled(cover, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(6, 10, 14, 196));
         }
         ui.painter().rect_filled(footer, CornerRadius::ZERO, f.t.surface);
-        if let Some((clear, cancel)) = footer_targets {
+        let footer_text_scale = super::steam_ui::modals::pin_key_text_scale(ui, s);
+        if let Some(clear) = clear_target {
             let clear_hint = match painted_layout.0 {
                 PinInputMode::Numeric => "L3 / Del",
                 PinInputMode::QuickPin => "← / Del   → = B",
             };
-            paint_pin_footer(ui, clear, t!("Clear"), clear_hint, s, f.t.text);
+            paint_pin_footer(ui, clear, t!("Clear"), clear_hint, footer_text_scale, f.t.text);
+        }
+        if let Some(cancel) = back_target {
             let cancel_label = if self.mandatory.is_some() { t!("Clear") } else { t!("Cancel") };
-            paint_pin_footer(ui, cancel, cancel_label, "B / Esc", s, f.t.text);
+            paint_pin_footer(ui, cancel, cancel_label, "B / Esc", footer_text_scale, f.t.text);
         }
         // Neither a claimed batch nor the release of a pre-clear gesture may
         // act on the card, even if its geometry overlaps on a narrow screen.
@@ -2585,6 +2588,24 @@ fn pin_footer_targets(footer: Rect, scale: f32) -> Option<(Rect, Rect)> {
         Rect::from_min_max(footer.min, pos2(x - gap * 0.5, footer.bottom())),
         Rect::from_min_max(pos2(x + gap * 0.5, footer.top()), footer.max),
     ))
+}
+
+/// When clipping leaves room for one real hit target but not the usual pair,
+/// retain the recovery route rather than hiding both. The host still maps
+/// this target to Clear (never dismissal) for a mandatory challenge.
+fn pin_footer_action_targets(footer: Rect, scale: f32) -> (Option<Rect>, Option<Rect>) {
+    if ![footer.left(), footer.top(), footer.right(), footer.bottom()]
+        .into_iter().all(f32::is_finite)
+    {
+        return (None, None);
+    }
+    match pin_footer_targets(footer, scale) {
+        Some((clear, back)) => (Some(clear), Some(back)),
+        None if footer.width() >= MIN_KEYPAD_CELL_PX && footer.height() >= 34.0 => {
+            (None, Some(footer))
+        }
+        None => (None, None),
+    }
 }
 
 /// Egui deliberately offers nearby widgets a click in the gutter. A PIN action
@@ -3949,6 +3970,21 @@ mod tests {
             assert_eq!(frame(vec![egui::Event::PointerMoved(pos), button(true)]), (false, false));
             assert_eq!(frame(vec![button(false)]), (false, armed));
             assert_eq!(frame(vec![]), (false, false));
+        }
+    }
+
+    #[test]
+    fn m26e_pin_footer_keeps_one_real_recovery_target_under_narrow_clipping() {
+        for scale in [1.0, 1.25, 1.5] {
+            let narrow = Rect::from_min_size(pos2(25.0, 300.0), vec2(90.0, 40.0));
+            assert_eq!(pin_footer_action_targets(narrow, scale), (None, Some(narrow)));
+            let tiny = Rect::from_min_size(narrow.min, vec2(90.0, 20.0));
+            assert_eq!(pin_footer_action_targets(tiny, scale), (None, None));
+            let wide = Rect::from_min_size(narrow.min, vec2(260.0, 48.0));
+            let (clear, back) = pin_footer_action_targets(wide, scale);
+            let (clear, back) = (clear.unwrap(), back.unwrap());
+            assert!(wide.contains_rect(clear) && wide.contains_rect(back));
+            assert!(clear.right() < back.left());
         }
     }
 

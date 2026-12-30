@@ -420,7 +420,45 @@ impl CollectionIndex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ShortcutStop {
     Ready { owner: u64, launch_id: u64 },
-    Pending,
+    Pending { launch_id: u64 },
+    Unconfirmed { launch_id: u64 },
+}
+
+impl ShortcutStop {
+    fn receipt_serial(self) -> Option<u64> {
+        match self {
+            Self::Pending { launch_id } | Self::Unconfirmed { launch_id } => Some(launch_id),
+            Self::Ready { .. } => None,
+        }
+    }
+
+    fn notice(self) -> Option<&'static str> {
+        match self {
+            Self::Pending { .. } => Some(t!("Stopping…")),
+            Self::Unconfirmed { .. } => Some(t!("Not confirmed")),
+            Self::Ready { .. } => None,
+        }
+    }
+}
+
+fn same_shortcut_options_stop(shown: Option<ShortcutStop>, current: Option<ShortcutStop>) -> bool {
+    shown == current || shown.and_then(ShortcutStop::receipt_serial).is_some_and(|serial| {
+        current == Some(ShortcutStop::Unconfirmed { launch_id: serial })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn lepton_unconfirmed_options_keeps_only_the_original_disabled_receipt() {
+    let pending = Some(ShortcutStop::Pending { launch_id: 42 });
+    let unconfirmed = Some(ShortcutStop::Unconfirmed { launch_id: 42 });
+    assert!(same_shortcut_options_stop(pending, unconfirmed));
+    assert!(same_shortcut_options_stop(unconfirmed, unconfirmed));
+    assert!(!same_shortcut_options_stop(pending, None));
+    assert!(!same_shortcut_options_stop(pending, Some(ShortcutStop::Unconfirmed { launch_id: 43 })));
+    assert!(!same_shortcut_options_stop(pending, Some(ShortcutStop::Ready { owner: 7, launch_id: 42 })));
+    assert!(!same_shortcut_options_stop(unconfirmed, pending));
+    assert_ne!(pending.unwrap().notice(), unconfirmed.unwrap().notice());
 }
 
 /// Read-only `2:3` card for the `Non-Steam` tab.
@@ -6481,7 +6519,7 @@ fn shortcut_footer_ids(row: &LibraryShortcutItem) -> [Option<Id>; 2] {
         Some(ShortcutStop::Ready { owner, launch_id }) => [
             Some(shortcut_stop_id(row, owner, launch_id)), None,
         ],
-        Some(ShortcutStop::Pending) => [None, None],
+        Some(ShortcutStop::Pending { .. } | ShortcutStop::Unconfirmed { .. }) => [None, None],
         None => [Some(shortcut_cover_id(row)),
             row.has_custom_cover.then(|| shortcut_clear_cover_id(row))],
     }
@@ -6814,8 +6852,8 @@ fn draw_non_steam_grid(
         let compact_status = if compact {
             match sc.stop {
                 Some(ShortcutStop::Ready { owner, .. }) if activation.accepts_owner(owner) => Some(t!("Options")),
-                Some(ShortcutStop::Pending) => Some(t!("Stopping…")),
-                _ => None,
+                Some(stop) => stop.notice(),
+                None => None,
             }
         } else { None };
         if let Some(resp) = &hit.response {
@@ -6832,10 +6870,7 @@ fn draw_non_steam_grid(
             super::super::qa_state::record_focus_label(sc.focus_id, qa_rect, &sc.name);
         }
         let owner = activation.accepts_owner(sc.owner);
-        let show = sc.stop.map(|stop| match stop {
-            ShortcutStop::Ready { owner, launch_id } => (owner, Some(launch_id)),
-            ShortcutStop::Pending => (sc.owner, None),
-        });
+        let show = sc.stop;
         let select_card = owner && activation.allow(bp, ui, sc.focus_id.with((sc.owner, show)),
             cover_rect, body_clip, &hit) && action.is_none();
         if compact && select_card && matches!(sc.stop,
@@ -6871,12 +6906,11 @@ fn draw_non_steam_grid(
                     SpPalette::HIGH_EMPHASIS,
                     card_w,
                 );
-                let caption = if compact && matches!(sc.stop, Some(ShortcutStop::Pending)) {
-                    Some(std::borrow::Cow::Borrowed(t!("Stopping…")))
-                } else {
-                    tile.dated_fact.unwrap_or_else(|| ShortcutHistoryFact::for_card(sc, history_owner, input.wall_unix))
-                        .caption(today)
-                };
+                let caption = (compact.then(|| sc.stop.and_then(ShortcutStop::notice)).flatten())
+                    .map(std::borrow::Cow::Borrowed)
+                    .or_else(|| tile.dated_fact
+                        .unwrap_or_else(|| ShortcutHistoryFact::for_card(sc, history_owner, input.wall_unix))
+                        .caption(today));
                 if show_history && let Some(caption) = caption {
                     paint::line(ui.painter(), pos2(cover_rect.left(), label_y + 19.0 * s),
                         Align2::LEFT_TOP, caption.as_ref(), w::font(SpTypography::ACTIVITY_META * s),
@@ -6917,8 +6951,9 @@ fn draw_non_steam_grid(
                             bp.focus.redirect_direction(key);
                         }
                     }
-                    ShortcutStop::Pending => {
-                        paint::line(ui.painter(), rect.center(), Align2::CENTER_CENTER, t!("Stopping…"),
+                    ShortcutStop::Pending { .. } | ShortcutStop::Unconfirmed { .. } => {
+                        let label = stop.notice().unwrap_or_else(|| t!("Unavailable"));
+                        paint::line(ui.painter(), rect.center(), Align2::CENTER_CENTER, label,
                             w::font_semibold(SpTypography::ACTIVITY_META * s), SpPalette::HIGH_EMPHASIS, card_w);
                     }
                 }
@@ -8283,7 +8318,7 @@ fn draw_w08_nonsteam(
     // every paint may hide a retired action, never follow a later launch.
     let target = state.shortcut_options_anchor.and_then(|(key, stop)| {
         shortcut_options_target(&model.shortcuts, W08View { shortcut_opener: Some(key), ..view })
-            .filter(|row| row.stop == stop)
+            .filter(|row| same_shortcut_options_stop(stop, row.stop))
     });
     let mut entries = Vec::with_capacity(7);
     if let Some(item) = target {
@@ -8293,8 +8328,10 @@ fn draw_w08_nonsteam(
                 entries.push((Row::Stop { owner, key, launch_id }, t!("Stop"),
                     Some(LibraryAction::StopShortcut { owner, key, launch_id }), true, SpButtonKind::Danger));
             }
-            Some(ShortcutStop::Pending) => entries.push((Row::Stopping { owner, key }, t!("Stopping…"),
-                None, false, SpButtonKind::Neutral)),
+            Some(stop @ (ShortcutStop::Pending { .. } | ShortcutStop::Unconfirmed { .. })) => {
+                let label = stop.notice().unwrap_or_else(|| t!("Unavailable"));
+                entries.push((Row::Stopping { owner, key }, label, None, false, SpButtonKind::Neutral));
+            }
             Some(ShortcutStop::Ready { .. }) => {}
             None => {
                 let custom = item.has_custom_cover;
@@ -12908,7 +12945,7 @@ mod tests {
 
         let mut replacement = (*model).clone();
         replacement.shortcut_revision += 1;
-        replacement.shortcuts[1199].stop = Some(ShortcutStop::Pending);
+        replacement.shortcuts[1199].stop = Some(ShortcutStop::Pending { launch_id: 42 });
         let replacement = Arc::new(replacement);
         bp.focus.current = Some(stop);
         assert_eq!(frame(&mut bp, &replacement, revealed, None, true), None);
@@ -13042,7 +13079,7 @@ mod tests {
             assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
             assert!(bp.focus.focused().is_none());
         }
-        model.shortcuts[0].stop = Some(ShortcutStop::Pending);
+        model.shortcuts[0].stop = Some(ShortcutStop::Pending { launch_id: 42 });
         bp.focus.current = Some(key);
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
         model.shortcuts[0].stop = None;
