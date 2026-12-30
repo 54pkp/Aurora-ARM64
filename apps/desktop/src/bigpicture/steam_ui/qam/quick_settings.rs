@@ -581,6 +581,7 @@ fn w52_bluetooth_nav_real_paint_requires_current_whole_row_and_same_contact() {
             let pos = rect.center();
             let mut focus = Focus::default();
             let mut now = 1.0;
+            let frame_scale = std::cell::Cell::new(scale);
             let mut frame = |focus: &mut Focus, visit: u64, active: bool, press: bool,
                 on: Option<bool>, viewport: Rect, events: Vec<Event>| {
                 now += 0.1;
@@ -596,7 +597,7 @@ fn w52_bluetooth_nav_real_paint_requires_current_whole_row_and_same_contact() {
                         bounds: viewport,
                     }), ..Default::default() };
                     got = draw_scoped_quick_settings_sections(ui, focus, None, 0, pane, viewport,
-                        pane.top(), scale, active, false, Place::Page, &current, availability, drag).1;
+                        pane.top(), frame_scale.get(), active, false, Place::Page, &current, availability, drag).1;
                     focus.end(&[row_id("system-bluetooth")], row_id("system-bluetooth"));
                 });
                 out.textures_delta.clear();
@@ -644,6 +645,17 @@ fn w52_bluetooth_nav_real_paint_requires_current_whole_row_and_same_contact() {
             focus.current = Some(row_id("system-bluetooth"));
             assert_eq!(frame(&mut focus, 7, true, true, Some(true), pane, vec![]),
                 Some(QuickSettingsSectionIntent::ToggleBluetooth(false)));
+            // A return/scale change invalidates the old controller gesture
+            // even though the typed settings entry ID itself stays stable.
+            assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, vec![]), None);
+            focus.current = Some(entry.id());
+            frame_scale.set(if scale == 1.5 { 1.0 } else { 1.5 });
+            assert_eq!(frame(&mut focus, 8, true, true, Some(true), pane, vec![]), None);
+            assert!(focus.exists(entry.id()));
+            assert_eq!(frame(&mut focus, 8, true, false, Some(true), pane, vec![]), None);
+            focus.current = Some(entry.id());
+            assert_eq!(frame(&mut focus, 8, true, true, Some(true), pane, vec![]),
+                Some(QuickSettingsSectionIntent::OpenBluetoothSettings(entry)));
         }
     }
 }

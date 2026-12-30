@@ -54,6 +54,42 @@ impl RowPress {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct RowPaint {
+    row: Id,
+    rect: Rect,
+    clip: Rect,
+}
+
+/// A contact first observed on a newly painted, moved or rescaled row is not
+/// a receipt for the earlier screen. Keep only these two viewport frames.
+#[derive(Clone)]
+struct RowPaintRoster {
+    frame: u64,
+    previous: Vec<RowPaint>,
+    current: Vec<RowPaint>,
+}
+
+impl RowPaintRoster {
+    fn observe(&mut self, frame: u64, paint: RowPaint, active: bool) -> bool {
+        if frame != self.frame {
+            self.previous = if self.frame.checked_add(1) == Some(frame) {
+                std::mem::take(&mut self.current)
+            } else {
+                self.current.clear();
+                Vec::new()
+            };
+            self.frame = frame;
+        }
+        let stable = active
+            && !self.current.iter().any(|old| old.row == paint.row)
+            && self.previous.iter().filter(|old| old.row == paint.row).count() == 1
+            && self.previous.contains(&paint);
+        if active { self.current.push(paint); }
+        stable
+    }
+}
+
 fn row_contact_edges(
     events: &[egui::Event], rect: Rect, mut held: Option<RowContact>,
 ) -> (Option<RowContact>, bool) {
@@ -100,9 +136,18 @@ pub(super) fn current_row_release(ui: &Ui, row: Id, rect: Rect, clip: Rect, elig
     let active = eligible && ui.is_visible() && !ctx.will_discard()
         && ui.input(|i| i.raw.focused && i.viewport().focused != Some(false)
             && i.viewport().minimized != Some(true));
+    let paint_key = Id::unique(("bluetooth-current-row-paint", ctx.viewport_id()));
+    let stable = ctx.data_mut(|d| {
+        let mut roster = d.get_temp::<RowPaintRoster>(paint_key).unwrap_or_else(|| RowPaintRoster {
+            frame, previous: Vec::new(), current: Vec::new(),
+        });
+        let stable = roster.observe(frame, RowPaint { row, rect, clip }, active && clip.contains_rect(rect));
+        d.insert_temp(paint_key, roster);
+        stable
+    });
     let old = ctx.data(|d| d.get_temp::<RowPress>(key));
     let previous = old.and_then(|p| p.previous_source(row, rect, clip, frame));
-    let (held, released) = if active {
+    let (held, released) = if stable {
         ui.input(|i| row_contact_edges(&i.raw.events, rect, previous))
     } else {
         (None, false)
@@ -781,4 +826,27 @@ mod tests {
             assert_eq!(anonymous_values, 3);
         }
     }
+}
+
+#[test]
+fn w52_m24g_bluetooth_new_or_rescaled_row_requires_prior_whole_paint() {
+    let row = Id::new("synthetic-bt-a");
+    let adjacent = Id::new("synthetic-bt-b");
+    let rect = Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2(200.0, 40.0));
+    let clip = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 500.0));
+    let a = RowPaint { row, rect, clip };
+    let b = RowPaint { row: adjacent, ..a };
+    let enlarged = RowPaint { rect: Rect::from_min_size(rect.min, rect.size() * 1.5), ..a };
+    let mut roster = RowPaintRoster { frame: 1, previous: Vec::new(), current: Vec::new() };
+    assert!(!roster.observe(1, a, true));
+    assert!(roster.observe(2, a, true));
+    assert!(!roster.observe(2, b, true)); // same geometry does not own A's receipt
+    assert!(!roster.observe(3, enlarged, true));
+    assert!(roster.observe(4, enlarged, true));
+    assert!(!roster.observe(4, enlarged, true)); // same-pass duplication
+    assert!(!roster.observe(5, enlarged, true)); // ambiguous previous row
+    assert!(!roster.observe(6, enlarged, false)); // clipped/covered/focus lost
+    assert!(!roster.observe(7, enlarged, true));
+    assert!(!roster.observe(9, enlarged, true)); // no adjacent prior frame
+    assert!(roster.observe(10, enlarged, true));
 }
