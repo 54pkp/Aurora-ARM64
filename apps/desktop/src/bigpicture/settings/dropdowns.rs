@@ -475,7 +475,7 @@ fn w51_view_scale_drag_requires_same_visit_and_draft() {
     let key = |visit, fraction| wide_slider_pointer_id(id, WideSliderKind::ViewScale, visit, Some(fraction));
     assert_ne!(key(7, 0.2), key(8, 0.2));
     assert_ne!(key(7, 0.2), key(7, 0.4));
-    assert_eq!(wide_slider_pointer_id(id, WideSliderKind::TextScale, 7, None), id.with("settings-wide-range"));
+    assert_eq!(wide_slider_pointer_id(id, WideSliderKind::Brightness, 7, None), id.with("settings-wide-range"));
 }
 
 pub(super) fn settings_wide_slider_pick(slider: WideSlider, fraction: Option<f32>,
@@ -5574,6 +5574,25 @@ fn w52_disabling_schedule_retires_only_the_matching_time_picker() {
     }
 }
 
+// Accessible rails reuse the native lease, with paint authority rather
+// than a fresh callback's observations owning the held contact.
+fn accessibility_rail_release(
+    body: &W21BodyInput, ui: &Ui, range: Id, (row, track, touch): (Rect, Rect, Rect),
+    clip: Rect, scope: Option<Id>,
+) -> Option<egui::Pos2> {
+    let ctx = ui.ctx();
+    let armed = scope.is_some() && touch.is_positive() && w21_body_visible(row, Some(track), clip);
+    let reply = touch.is_positive().then(|| ui.interact(touch, range, egui::Sense::click_and_drag()));
+    let clicked = armed && reply.as_ref().is_some_and(|r|
+        r.clicked_by(egui::PointerButton::Primary) || r.drag_stopped());
+    if ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && body.pointer_scoped(ui, range, if armed { touch } else { Rect::NOTHING },
+            reply.as_ref(), clicked, clip, scope)
+    {
+        reply.and_then(|r| r.interact_pointer_pos())
+    } else { None }
+}
+
 pub(super) fn draw_choice(
     bp: &mut BigPicture, f: &Frame, child: &Ui, mut y: f32,
     appearance: ChoicePresentation<'_>, entry: ChoiceEntry,
@@ -5793,6 +5812,9 @@ pub(super) fn draw_choice(
         )};
         let keyboard_admitted=!matches!(slider.kind,WideSliderKind::Keyboard(_))
             || (keyboard.is_some() && track.is_positive() && track.is_finite());
+        let accessibility_rail = steam_launcher && section == ACCESSIBILITY
+            && matches!(slider.kind, WideSliderKind::TextScale | WideSliderKind::Reader);
+        let accessibility_range = id.with("accessibility-scoped-range");
         if keyboard_admitted && settings_wide_slider_can_edit(slider, skin_overlay, slider_fraction) {
             bp.settings.choice_ids.insert(id);
             if !at_start {
@@ -5803,7 +5825,23 @@ pub(super) fn draw_choice(
                 let range=keyboard_rails::pointer_id(id,kind,bp.page_focus_epoch,bp.page_since.to_bits(),
                     f.app.state.steam_id,f.app.state.launch_epoch,current_wake_epoch(),slider_fraction);
                 keyboard_rails::pick_pointer(body_input,child,range,r,shown,track,row_clip,slider,slider_fraction,control_scale)
-            }else if touch.is_positive() {
+            } else if accessibility_rail {
+                let ctx = child.ctx();
+                let receipt = if slider.kind == WideSliderKind::TextScale {
+                    super::display::accessibility_text_rail_scope(bp, ctx)
+                } else {
+                    super::display::reader_rail_scope(bp, ctx)
+                };
+                // Keep the widget and focus IDs stable; the retained native
+                // lease itself compares the press-time authority at release.
+                let scope = receipt.map(|receipt| Id::unique(("accessibility-range-paint",
+                    bp.page_focus_epoch, bp.page_since.to_bits(), f.app.state.steam_id,
+                    f.app.state.launch_epoch, current_wake_epoch(), i18n::language().code(),
+                    slider_fraction.map(f32::to_bits), receipt)));
+                let clip = body_input.clip.intersect(row_clip).intersect(child.clip_rect());
+                accessibility_rail_release(body_input, child, accessibility_range, (r, track, touch), clip, scope)
+                    .and_then(|pos| settings_wide_slider_pick(slider, slider_fraction, track, control_scale, pos.x))
+            } else if touch.is_positive() {
                 let range = if slider.kind == WideSliderKind::NightWarmth {
                     night_warmth_pointer_id(id, bp.page_focus_epoch, bp.settings.color_edit_witness().night_warmth_scope(),
                         current_wake_epoch(), slider_fraction)
@@ -5836,6 +5874,10 @@ pub(super) fn draw_choice(
                 }
             }
         } else {
+            if accessibility_rail {
+                body_input.pointer_scoped(child, accessibility_range, Rect::NOTHING,
+                    None, false, row_clip, None);
+            }
             body_input.activate(child, id, &hit, r, Some(track));
         }
         return (y, picked_step);

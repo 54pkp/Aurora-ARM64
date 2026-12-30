@@ -133,7 +133,7 @@ fn set_owner(ctx:&egui::Context,owner:Option<PreferenceOwner>){
 }
 
 #[derive(Clone,Copy)]
-struct ReadStatus{scope:Scope,owner:Option<PreferenceOwner>,known:bool,failed_write:bool,frame:u64}
+struct ReadStatus{scope:Scope,owner:Option<PreferenceOwner>,known:bool,failed_write:bool,frame:u64,revision:u64}
 fn status_id(ctx:&egui::Context)->Id{Id::new(("w50-reader-panel-status",ctx.viewport_id()))}
 fn set_status(ctx:&egui::Context,scope:Scope,known:bool){
     set_status_result(ctx,scope,known,false);
@@ -142,15 +142,41 @@ fn set_status_result(ctx:&egui::Context,scope:Scope,known:bool,failed_write:bool
     let id=status_id(ctx);
     let frame=ctx.cumulative_frame_nr();
     let owner=current_owner(ctx);
-    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{scope,owner,known,failed_write,frame}));
+    ctx.data_mut(|d|{
+        let revision=d.get_temp::<ReadStatus>(id).map_or(1,|old|old.revision.wrapping_add(1));
+        d.insert_temp(id,ReadStatus{scope,owner,known,failed_write,frame,revision});
+    });
     crate::bigpicture::focus::reader::set_preference_read_known(ctx,known);
 }
-fn read_known(ctx:&egui::Context,scope:Scope)->bool{
+fn known_readback(ctx:&egui::Context,scope:Scope)->Option<ReadStatus>{
     let id=status_id(ctx);
     let frame=ctx.cumulative_frame_nr();
     let owner=current_owner(ctx);
-    ctx.data(|d|d.get_temp::<ReadStatus>(id)).is_some_and(|v|v.scope==scope&&v.owner==owner&&v.known
+    ctx.data(|d|d.get_temp::<ReadStatus>(id)).filter(|v|v.scope==scope&&v.owner==owner&&v.known
         &&frame.checked_sub(v.frame).is_some_and(|gap|gap<=1))
+}
+
+fn read_known(ctx:&egui::Context,scope:Scope)->bool{
+    known_readback(ctx,scope).is_some()
+}
+
+/// Bind a held rail to the exact confirmed preferences, not the current
+/// fraction alone. Another preference or a new receipt can keep its geometry.
+pub(in crate::bigpicture::settings) fn rail_readback_scope(bp:&BigPicture,ctx:&egui::Context)->Option<Id>{
+    let scope=Scope::capture(bp,ctx)?;
+    let receipt=known_readback(ctx,scope)?;
+    let prefs=bp.settings.accessibility_cfg.reader_settings();
+    (prefs.enabled&&!settings_dropdown_open(bp)&&bp.settings.input_test.is_none()).then(||
+        Id::unique(("reader-rail-readback",receipt.revision,prefs.volume,prefs.rate,prefs.pitch,prefs.language.wire())))
+}
+
+#[cfg(test)]
+pub(in crate::bigpicture::settings) fn seed_test_rail_readback(bp:&BigPicture,ctx:&egui::Context,revision:u64){
+    let scope=Scope::capture(bp,ctx).expect("synthetic retained Reader scope");
+    let id=status_id(ctx);
+    let frame=ctx.cumulative_frame_nr();
+    let owner=current_owner(ctx);
+    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{scope,owner,known:true,failed_write:false,frame,revision}));
 }
 
 struct PreferenceOutcome { confirmed:Option<AccessibilityConfig>, failed_write:bool }
@@ -219,6 +245,19 @@ fn refresh(bp:&BigPicture,ctx:&egui::Context,scope:Scope){
         confirmed:display_ergonomics::read_scale_preferences().ok(),failed_write:false,
     });
 }
+// A contiguous paint keeps the same receipt (and failed-write diagnostic).
+// A newly completed provider read below must instead advance the revision,
+// even when its preferences and painted rail position are unchanged.
+fn retain_contiguous_status(ctx:&egui::Context,scope:Scope,owner:Option<PreferenceOwner>,frame:u64)->bool{
+    let id=status_id(ctx);
+    let prior=ctx.data(|d|d.get_temp::<ReadStatus>(id));
+    let Some(previous)=prior.filter(|v|v.scope==scope&&v.owner==owner
+        &&frame.checked_sub(v.frame).is_some_and(|gap|gap<=1)) else{return false;};
+    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{frame,..previous}));
+    crate::bigpicture::focus::reader::set_preference_read_known(ctx,previous.known);
+    true
+}
+
 pub(super) fn prepare(bp:&mut BigPicture,frame:Option<&Frame>,ctx:&egui::Context){
     let Some(scope)=Scope::capture(bp,ctx) else {return;};
     let owner=frame.and_then(PreferenceOwner::capture)
@@ -261,12 +300,7 @@ pub(super) fn prepare(bp:&mut BigPicture,frame:Option<&Frame>,ctx:&egui::Context
         set_status(ctx,scope,false);
         return;
     }
-    let id=status_id(ctx);
-    let prior=ctx.data(|d|d.get_temp::<ReadStatus>(id));
-    if let Some(previous)=prior.filter(|v|v.scope==scope&&v.owner==owner&&
-        frame.checked_sub(v.frame).is_some_and(|gap|gap<=1)) {
-        set_status_result(ctx,scope,previous.known,previous.failed_write);
-    }else{
+    if !retain_contiguous_status(ctx,scope,owner,frame){
         refresh(bp,ctx,scope);
     }
 }
@@ -809,6 +843,33 @@ mod tests{
         assert_eq!(live.reader_settings(),before);
     }
 
+
+    #[test]
+    fn m29zg_reader_rail_revision_tracks_provider_receipt_not_paint_or_foreign_owner(){
+        let ctx=egui::Context::default();
+        let owner=PreferenceOwner{owner:1,launch:2,login:3};
+        let scope=Scope{viewport:egui::ViewportId::ROOT,visit:4,since:8,in_game:false,wake:0,owner:Some(owner)};
+        set_owner(&ctx,Some(owner));
+        set_status_result(&ctx,scope,true,true);
+        let first=known_readback(&ctx,scope).expect("confirmed read after a failed write");
+        let frame=ctx.cumulative_frame_nr();
+        assert!(retain_contiguous_status(&ctx,scope,Some(owner),frame));
+        let same=known_readback(&ctx,scope).unwrap();
+        assert!(same.failed_write);
+        assert_eq!(same.revision,first.revision);
+        assert!(!retain_contiguous_status(&ctx,scope,Some(owner),frame+2));
+        let other=PreferenceOwner{login:4,..owner};
+        set_owner(&ctx,Some(other));
+        assert!(known_readback(&ctx,scope).is_none());
+        assert!(!retain_contiguous_status(&ctx,Scope{owner:Some(other),..scope},Some(other),frame));
+        set_owner(&ctx,Some(owner));
+        set_status(&ctx,scope,false);
+        assert!(known_readback(&ctx,scope).is_none());
+        set_status_result(&ctx,scope,true,false);
+        let fresh=known_readback(&ctx,scope).unwrap();
+        assert!(!fresh.failed_write);
+        assert_ne!(fresh.revision,first.revision);
+    }
 
     #[test]
     fn m29v_reader_slow_preference_write_keeps_root_painting(){
