@@ -1135,6 +1135,13 @@ mod tests {
     }
 
     #[test]
+    fn w53_thread_scroll_bounds_visible_paint_with_full_reading_geometry() {
+        painter::replay_bounded_comment_stream(|ui,visit,rev,id,r,clip,hit,enabled,controller|
+            observe_detail_gesture(ui, ("detail-thread-action",id), Some(visit.with((id,rev))),
+                r,clip,hit,enabled,controller));
+    }
+
+    #[test]
     fn w52_detail_thread_scroll_restores_exact_original_and_scales_without_guess() {
         let mut scroll = Scroller::default();
         scroll.pos = 176.0;

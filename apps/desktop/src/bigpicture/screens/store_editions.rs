@@ -97,6 +97,15 @@ impl<'a> Comparison<'a> {
             details.edition_options.for_current(app, market, currency))
     }
 
+    // Preserve the unavailable/empty state for a non-payable App unless
+    // there is a separately named row with a proven positive amount.
+    fn has_independent_offer(&self) -> bool {
+        self.groups.iter().flat_map(|group| &group.packages).any(|row|
+            row.name.as_deref().is_some_and(|name| !name.trim().is_empty())
+                && row.price.as_ref().and_then(|price|
+                    price.amount_for_currency(&self.scope.currency)).is_some_and(|amount| amount > 0))
+    }
+
     fn from_scoped_reader(scope: Scope,
         read: impl FnOnce(AppId, &str, &str) -> Option<&'a [EditionGroup]>) -> Option<Self>
     {
@@ -555,21 +564,21 @@ pub(super) fn suspend(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, can_r
 /// Focus/touch rows are informational; activation discloses a name and may
 /// request independent anonymous package terms, never a commerce operation.
 pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
-    app: AppId, details: Option<&Details>, fallback: Id)
+    app: AppId, details: &Details, app_payable: bool, fallback: Id)
 {
     let permitted = edition_permitted(bp, f);
-    if permitted && details.is_none() {
+    let mut comparison = permitted.then(|| Comparison::current(
+        &f.app.state, details, app, f.app.demo, f.app.qam_identity_epochs().0,
+        bp.page_focus_epoch, i18n::language().steam_name())).flatten();
+    if permitted && !app_payable && !comparison.as_ref().is_some_and(Comparison::has_independent_offer) {
         suspend(bp, ui, f, app, true);
         return;
     }
-    let mut comparison=permitted.then(||details.and_then(|details|Comparison::current(
-        &f.app.state,details,app,f.app.demo,f.app.qam_identity_epochs().0,
-        bp.page_focus_epoch,i18n::language().steam_name()))).flatten();
     // The verified product scope can still exist while its edition menu
     // is absent. This carries only stable focus identity, never a quote.
     let scope=comparison.as_ref().map(|c|c.scope.clone()).or_else(||permitted.then(||
-        details.and_then(|details|Scope::current(&f.app.state,details,app,f.app.demo,
-            f.app.qam_identity_epochs().0,bp.page_focus_epoch,i18n::language().steam_name()))).flatten());
+        Scope::current(&f.app.state,details,app,f.app.demo,
+            f.app.qam_identity_epochs().0,bp.page_focus_epoch,i18n::language().steam_name())).flatten());
 
     let s = card::view_scale(f.s);
     let text_factor = bp.settings.ensure_accessibility_loaded().ui_text_scale_factor();
@@ -580,7 +589,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
     let clip = ui.clip_rect().intersect(f.view);
     let disclosure_key = focus_memo_key().with("disclosed-name");
     let input_owner = owns_input(bp, ui, app);
-    if let (Some(comparison), Some(details)) = (comparison.as_mut(), details) {
+    if let Some(comparison) = comparison.as_mut() {
         let scope = &comparison.scope;
         comparison.evidence = with_store(f.app, f.actions, |store, cx|
             store.package_price_observations(cx, details, scope.login, scope.visit, None))
@@ -599,7 +608,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
     let start = *y;
     // An unavailable AppDetails is still handled by the existing page. An
     // explicitly free app without options has no comparison to advertise.
-    if !permitted || (comparison.is_none() && details.is_none_or(|d| d.is_free)) {
+    if !permitted || (comparison.is_none() && details.is_free) {
         if input_owner {
             recover_edition(bp,ui,scope.as_ref(),&[]);
             remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
@@ -665,7 +674,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
         && let Some((package,row))=choices.iter().find(|(_,row)|Some(*row)==bp.focus.current) {
         save_edition_return(ui, Some(EditionReturn::focused(scope, *package, *row)));
     }
-    if let (Some(package), Some(comparison), Some(details)) = (inspect, comparison.as_ref(), details) {
+    if let (Some(package), Some(comparison)) = (inspect, comparison.as_ref()) {
         let scope = &comparison.scope;
         with_store(f.app, f.actions, |store, cx|
             store.package_price_observations(cx, details, scope.login, scope.visit, Some(package)));
@@ -1350,6 +1359,54 @@ mod tests {
         assert_eq!(bp.focus.current,Some(opener));
         assert!(name_disclosure(shown,bp.focus.current,None).is_none());
         assert!(bp.store_handoff.is_none());
+    }
+
+    #[test]
+    fn w53_editions_show_independent_rows_without_main_app_amount() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(640.0, 1100.0));
+        let state = state();
+        for (app_amount, language, name) in [
+            (Some(0), "schinese", "独立扩展"),
+            (None, "russian", "Дополнение"),
+        ] {
+            let mut d = details(42, "USD");
+            d.price.as_mut().unwrap().final_ = app_amount;
+            d.price_text = None;
+            let scope = Scope::current(&state, &d, 42, false, 9, 1, language).unwrap();
+            let groups = [EditionGroup { key: None, title: None, packages: vec![
+                package(3, Some(name), Some((2499, "USD"))),
+                package(4, Some("wrong denomination"), Some((1999, "EUR"))),
+                package(5, Some("undeclared"), None),
+            ] }];
+            let reader = |app, market: &str, ccy: &str| {
+                (app == 42 && market == "US" && ccy == "USD").then_some(groups.as_slice())
+            };
+            let comparison = Comparison::from_scoped_reader(scope.clone(), reader).unwrap();
+            assert!(comparison.has_independent_offer());
+            let unknown_only = [EditionGroup { packages: groups[0].packages[1..].to_vec(),
+                ..groups[0].clone() }];
+            assert!(!Comparison::from_scoped_reader(scope.clone(), |_, _, _| Some(unknown_only.as_slice()))
+                .unwrap().has_independent_offer());
+            assert!(Scope::current(&state, &d, 43, false, 9, 1, language).is_none());
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut y = 22.0;
+                let (rows, _) = layout_rows(ui.painter(), &comparison, None, 20.0, 540.0, 1.0, 1.5, &mut y, None);
+                assert_eq!(rows.iter().map(|row| row.4).collect::<Vec<_>>(), [true, false, false]);
+                for (_, _, row, _, known) in rows { card::paint(ui.painter(), &row, false, known, 1.0); }
+            });
+            textures.with_frame(&mut out, |_, output| {
+                let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if !text.galley.elided => Some(text.galley.job.text.as_str()),
+                    _ => None,
+                }).collect();
+                assert!(labels.iter().any(|text| text.contains("24.99 USD")));
+                assert!(labels.contains(&name));
+                assert!(!labels.iter().any(|text| text.contains("19.99") || text.contains("0.00 USD")));
+            });
+        }
     }
 
     #[test]

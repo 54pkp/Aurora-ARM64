@@ -427,12 +427,17 @@ pub(super) fn line_galley(
     rect
 }
 
-/// Wrapped text, at most `rows` lines. Returns its rect.
-pub fn wrapped(p: &Painter, pos: Pos2, text: &str, font: FontId, color: Color32, max_width: f32, rows: usize) -> Rect {
+/// Measure the exact same wrapping without painting or recording clipped text.
+pub(super) fn wrapped_galley(p: &Painter, text: &str, font: FontId, color: Color32, max_width: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
     let mut job = LayoutJob::simple(text.to_string(), font, color, max_width.max(1.0));
     job.wrap.max_rows = rows;
     job.wrap.overflow_character = Some('…');
-    let galley = p.layout_job(job);
+    p.layout_job(job)
+}
+
+/// Wrapped text, at most `rows` lines. Returns its rect.
+pub fn wrapped(p: &Painter, pos: Pos2, text: &str, font: FontId, color: Color32, max_width: f32, rows: usize) -> Rect {
+    let galley = wrapped_galley(p, text, font, color, max_width, rows);
     let rect = Rect::from_min_size(pos, galley.size());
     qa_record(p,rect,text);
     p.galley(pos, galley, color);

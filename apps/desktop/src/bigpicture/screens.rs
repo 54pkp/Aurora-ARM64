@@ -191,6 +191,9 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     feed_thread::retire_elsewhere(bp, ui.ctx());
     let retired_detail_scroll = super::steam_ui::detail::retire_status_reader_elsewhere(bp, ui, f);
+    let pos=if retired_detail_scroll.is_none(){
+        super::steam_ui::detail::prepare_detail_tab_resume(bp,ui,f,pos)
+    } else { pos };
     let top = f.view.top() - retired_detail_scroll.unwrap_or(pos);
     if !matches!(bp.page(), Page::Game(..)) {
         clear_game_notes(ui.ctx());
@@ -1744,6 +1747,50 @@ fn detail_transfer_button(
         }
     }
     main_button(a, target, waiting_for_steam)
+}
+
+fn detail_launch_preparation(
+    state: &client::State, app: AppId, install_dir: Option<&std::path::Path>,
+) -> Option<client::LaunchPreparationStage> {
+    state.launch_preparation_for(app, install_dir?).map(|receipt| receipt.stage)
+}
+
+fn detail_launch_preparation_label(
+    stage: Option<client::LaunchPreparationStage>, lang: i18n::Lang,
+) -> Option<&'static str> {
+    use client::LaunchPreparationStage::*;
+    let key = match stage? {
+        ShaderCompiling { .. } => "Compiling shaders…",
+        InstallPreparing => "Running install script…",
+        RuntimePreparing => "Preparing Proton runtime…",
+        _ => return None,
+    };
+    Some(i18n::tr_for_language(lang, key))
+}
+
+#[test]
+fn w53_bp_detail_preparation_captions_are_not_download_preparing() {
+    use client::LaunchPreparationStage::*;
+    use i18n::Lang::{English, SimplifiedChinese};
+    for (stage, en, zh) in [
+        (ShaderCompiling { done: 1, total: 3 }, "Compiling shaders…", "正在编译着色器…"),
+        (InstallPreparing, "Running install script…", "正在运行安装脚本…"),
+        (RuntimePreparing, "Preparing Proton runtime…", "正在准备 Proton 运行环境…"),
+    ] {
+        assert_eq!(detail_launch_preparation_label(Some(stage), English), Some(en));
+        assert_eq!(detail_launch_preparation_label(Some(stage), SimplifiedChinese), Some(zh));
+    }
+    assert!(detail_launch_preparation_label(Some(RuntimePreparationEnded), English).is_none());
+    assert!(detail_launch_preparation_label(detail_launch_preparation(
+        &client::State::default(), 43, None), SimplifiedChinese).is_none());
+    let download = model::DownloadStatus { app_id: 42, phase: model::DownloadPhase::Preparing,
+        ..Default::default() };
+    let (caption, icon, _, progress) = detail_transfer_button(
+        MainAction::Busy { fraction: 0.0, verifying: false, paused: false },
+        GameButton::Normal, Some(&download), false, true);
+    assert_eq!(caption, format!("{} · {}", t!("View Downloads"), t!("Preparing")));
+    assert_eq!(icon, icons::DOWNLOAD);
+    assert_eq!(progress, None);
 }
 
 /// Keep game stop behind the menu's existing confirmation.
@@ -12307,8 +12354,14 @@ pub(crate) fn build_game_detail_model(
         let cancel_launch = detail_cancel_scope(&f.app.state, installed.as_ref(),
             preparing && preparation == crate::launch_popup::Preparation::Local && !f.app.demo)
             .is_some();
+        let stage = (action == MainAction::Preparing && target == GameButton::Normal)
+            .then(|| detail_launch_preparation(&f.app.state, id,
+                installed.as_ref().filter(|copy| copy.app_id == id).map(|copy| copy.install_dir.as_path())))
+            .flatten();
         let (label, icon, _, progress) = if cancel_launch {
             (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
+        } else if let Some(label) = detail_launch_preparation_label(stage, i18n::language()) {
+            (label.to_owned(), icons::CLOCK, Kind::Muted, None)
         } else {
             detail_transfer_button(
                 action, target, download_status_for_copy(&f.app.state, id, installed.as_ref()),
@@ -12530,17 +12583,15 @@ pub(crate) fn build_game_detail_model(
     };
     let store_online = f.app.state.online();
     let store_details = if !f.app.demo && (store_online || bp.steam_detail_tab == super::steam_ui::detail::DetailTab::GameInfo) {
-        with_store(f.app, f.actions, |store, _| {
-            if store_online {
-                store.details_result(id).and_then(Result::ok)
-            } else {
-                store.cached_details(id)
-            }
-        })
-        .flatten()
-    } else {
-        None
-    };
+        // The native Store methods revalidate the account/locale and retire
+        // old weak workers; offline additionally requires a cached visibility receipt.
+        with_store(f.app, f.actions, |store, ctx| {
+            if store.big_picture_access(ctx, id) != Some(Ok(true)) { return None; }
+            store.big_picture_details(ctx, id).and_then(Result::ok)
+        }).flatten()
+    } else { None };
+    let game_info_summary = store_details.as_deref()
+        .and_then(|details| project_game_info_summary(id, details));
     let developer_publisher = store_details
         .as_deref()
         .map(format_developer_publisher)
@@ -12576,7 +12627,104 @@ pub(crate) fn build_game_detail_model(
         has_community_news_page,
         controller_summary,
         developer_publisher,
+        game_info_summary,
     }
+}
+
+/// This projection receives only the already-admitted current Store details.
+/// Treat the description as plain text (not links or HTML), cap untrusted
+/// lengths, and use the existing cache-only portrait capability for the same AppID.
+fn project_game_info_summary(id: AppId, details: &store::Details) -> Option<super::steam_ui::detail::DetailGameInfoSummary> {
+    if id == 0 || details.app_id != id { return None; }
+    let description = details.short_description.split_whitespace().flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .take(1025).collect::<String>();
+    let mut description = description.trim().to_owned();
+    if description.chars().count() > 1024 {
+        description = description.chars().take(1023).chain(std::iter::once('…')).collect();
+    }
+    let cover = format!("{}{}", crate::image_cache::CACHED_ART_PREFIX,
+        model::art::capsule_for_locale(id, i18n::language().steam_name(), false));
+    Some(super::steam_ui::detail::DetailGameInfoSummary { description, cover })
+}
+
+/// Community is a real actor read, not general page visibility. Expose
+/// connection loss separately from absent authentication, without making a ticket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum DetailCommunityEntry {
+    PlatformUnavailable,
+    Unavailable,
+    SignedOut,
+    Offline,
+    Reconnecting,
+    Awaiting,
+    Ready { owner: model::SteamId, generation: u64 },
+}
+impl DetailCommunityEntry {
+    pub(in crate::bigpicture) fn reason(self) -> Option<&'static str> {
+        Some(match self {
+            Self::PlatformUnavailable | Self::Unavailable => t!("Unavailable"),
+            Self::SignedOut => t!("Sign in to Steam to read community content. Go back and reopen this page."),
+            Self::Offline => t!("Steam is offline"),
+            Self::Reconnecting => t!("Reconnecting…"),
+            Self::Awaiting => t!("This page needs a connection to Steam."),
+            Self::Ready { .. } => return None,
+        })
+    }
+}
+
+fn classify_detail_community_entry(platform:bool, valid:bool, owner:Option<model::SteamId>, link:client::Link,
+    ticket:Option<(model::SteamId,u64)>)->DetailCommunityEntry {
+    use DetailCommunityEntry::*;
+    if !platform {return PlatformUnavailable;}
+    if !valid {return Unavailable;}
+    let Some(owner)=owner else{return SignedOut;};
+    match link {
+        client::Link::Offline=>Offline,
+        client::Link::Reconnecting{..}=>Reconnecting,
+        client::Link::Online=>ticket.filter(|(current,generation)|*current==owner&&*generation!=0)
+            .map_or(Awaiting, |(owner,generation)| Ready{owner,generation}),
+    }
+}
+
+pub(in crate::bigpicture) fn detail_community_reader_entry(state:&client::State,demo:bool,id:AppId,
+    soundtrack:bool)->DetailCommunityEntry{
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let ticket=crate::builtin::hub::native_reader_owner(state);
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let ticket=None;
+    classify_detail_community_entry(cfg!(all(target_os="linux",target_arch="aarch64")),
+        !demo&&id!=0&&!soundtrack,crate::offline_ui::session_owner(state),state.link,ticket)
+}
+
+#[test]
+fn m29v_community_reader_entry_distinguishes_link_from_login(){
+    use DetailCommunityEntry::*;
+    let ready=Some((7,8));
+    for (platform,owner,link,ticket,expected) in [
+        (true,None,client::Link::Offline,None,SignedOut),
+        (true,Some(7),client::Link::Offline,ready,Offline),
+        (true,Some(7),client::Link::Reconnecting{attempt:1,retry_in:5},ready,Reconnecting),
+        (true,Some(7),client::Link::Online,None,Awaiting),
+        (true,Some(9),client::Link::Online,ready,Awaiting),
+        (true,Some(7),client::Link::Online,Some((7,0)),Awaiting),
+        (true,Some(7),client::Link::Online,ready,Ready{owner:7,generation:8}),
+        (false,Some(7),client::Link::Online,ready,PlatformUnavailable),
+    ]{assert_eq!(classify_detail_community_entry(platform,true,owner,link,ticket),expected);}
+    assert_eq!(classify_detail_community_entry(true,false,Some(7),client::Link::Online,ready),Unavailable);
+}
+
+#[test]
+fn m29v_game_info_projects_current_cached_description_and_cover(){
+    let mut details=store::Details {app_id:7,short_description:"  Fixture
+ description ".into(),..Default::default()};
+    let got=project_game_info_summary(7,&details).unwrap();
+    assert_eq!(got.description,"Fixture description");
+    assert_eq!(got.cover,format!("{}{}",crate::image_cache::CACHED_ART_PREFIX,
+        model::art::capsule_for_locale(7,i18n::language().steam_name(),false)));
+    assert!(project_game_info_summary(8,&details).is_none());
+    assert!(project_game_info_summary(0,&details).is_none());
+    details.short_description="測".repeat(4000);
+    assert!(project_game_info_summary(7,&details).unwrap().description.chars().count()<=1024);
 }
 
 /// Losing a pinned installation is not the same as visiting a never-installed app.
@@ -12760,9 +12908,14 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
         std::mem::discriminant(&state.phase), state.online(), f.app.demo, login_epoch, state.launch_epoch);
     let visit = (bp.page_since.to_bits(), bp.page_focus_epoch, bp.in_game(), state.playing,
         state.playing_revision, state.launching);
+    let preparation_stage = (action == MainAction::Preparing && target == GameButton::Normal)
+        .then(|| detail_launch_preparation(state, id,
+            copy.as_ref().filter(|copy| copy.app_id == id).map(|copy| copy.install_dir.as_path())))
+        .flatten();
     let presentation = (licensed, soundtrack, std::mem::discriminant(&action), action_flags,
         std::mem::discriminant(&target), cancel, shared_job,
-        exit_status.as_ref().map(std::mem::discriminant));
+        exit_status.as_ref().map(std::mem::discriminant),
+        preparation_stage.as_ref().map(std::mem::discriminant));
     let operation = (download, worker, native_job, state.download_queue.contains(&id),
         cancel_scope.map(client::LaunchScope::turn_key),
         detail_operation_receipt(action, pending_worker, integrity));
@@ -13179,6 +13332,7 @@ fn dispatch_game_detail_action(
         }
         GameDetailAction::SelectTab(tab) => {
             if bp.steam_detail_tab != tab {
+                super::steam_ui::detail::save_detail_tab_switch(bp,ui,f,id,tab);
                 bp.steam_detail_tab = tab;
                 super::nav_sound::play_with_policy(
                     super::nav_sound::Cue::TabSwitch,
@@ -13258,24 +13412,25 @@ fn dispatch_game_detail_action(
         GameDetailAction::OpenNewsPost(idx) => {
             open_news_from_intent(bp, ui, f, id, idx, detail_news_intent_id());
         }
-        GameDetailAction::OpenCommunityHub => {
+        route @ (GameDetailAction::OpenCommunityHub | GameDetailAction::OpenGuides | GameDetailAction::OpenDiscussions) => {
+            let entry=detail_community_reader_entry(&f.app.state,f.app.demo,id,soundtrack);
+            if let Some(reason)=entry.reason(){
+                f.actions.push(Action::Toast(reason.into()));
+                return;
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !soundtrack && id != 0 { hub_reader::open(bp, f, id, hub_reader::Target::Hub); }
+            {
+                let target=match route {
+                    GameDetailAction::OpenCommunityHub=>hub_reader::Target::Hub,
+                    GameDetailAction::OpenGuides=>hub_reader::Target::Guides,
+                    _=>hub_reader::Target::Discussions,
+                };
+                hub_reader::open(bp,f,id,target);
+            }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if id != 0 { f.actions.push(Action::Toast(t!("Unavailable").into())); }
+            let _=route;
         }
-        GameDetailAction::OpenGuides => {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !soundtrack && id != 0 { hub_reader::open(bp, f, id, hub_reader::Target::Guides); }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if id != 0 { f.actions.push(Action::Toast(t!("Unavailable").into())); }
-        }
-        GameDetailAction::OpenDiscussions => {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !soundtrack && id != 0 { hub_reader::open(bp, f, id, hub_reader::Target::Discussions); }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if id != 0 { f.actions.push(Action::Toast(t!("Unavailable").into())); }
-        }
+
     }
     ui.ctx().request_repaint();
 }
@@ -20227,7 +20382,9 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     y = store_detail_following_y(header, description, s);
 
     if steam_skin {
-        store_editions::show(bp, ui, f, &mut y, id, payable.then_some(details.as_ref()), main_id);
+        // The product payload and access were checked above. Edition rows
+        // prove their own terms; the main App offer only controls commerce.
+        store_editions::show(bp, ui, f, &mut y, id, details.as_ref(), payable, main_id);
     }
     let mut strip = CommerceStrip::new(left, y, width);
     let free_claim = if free {
@@ -20683,12 +20840,12 @@ fn paint_store_compat_badges(
 }
 
 fn review_filter() -> model::ReviewFilter {
-    model::ReviewFilter { order: model::ReviewOrder::Recent, all_languages: true, ..Default::default() }
-}
-
-fn reviews<'a>(f: &'a Frame<'_>, id: AppId) -> Option<&'a Result<model::AppReviews, String>> {
-    let filter = if f.app.demo { model::ReviewFilter::default() } else { review_filter() };
-    f.app.state.app_reviews.get(&(id, filter))
+    model::ReviewFilter {
+        order: model::ReviewOrder::Recent,
+        window: model::ReviewWindow::AllTime,
+        all_languages: true,
+        ..Default::default()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20711,31 +20868,10 @@ fn store_review_slot(ctx: &egui::Context) -> Id {
     Id::new(("bp-store-review-history", ctx.viewport_id()))
 }
 
-// Legacy AppReviews aggregates do not carry exact request receipts. This is
-// a presentation snapshot, not authorization or a proof of request identity.
-#[derive(Clone, PartialEq, Eq)]
-enum StoreReviewStamp {
-    Missing,
-    Failed(String),
-    Page(Option<String>, usize, u32, Option<String>, Option<String>),
-}
-
-fn store_review_stamp(observed: Option<&Result<model::AppReviews, String>>) -> StoreReviewStamp {
-    match observed {
-        None => StoreReviewStamp::Missing,
-        Some(Err(error)) => StoreReviewStamp::Failed(error.clone()),
-        Some(Ok(page)) => StoreReviewStamp::Page(
-            page.cursor.clone(), page.items.len(), page.total,
-            page.items.first().map(|row| row.id.clone()),
-            page.items.last().map(|row| row.id.clone()),
-        ),
-    }
-}
-
 #[derive(Clone)]
 struct StoreReviewRead {
+    ticket: std::sync::Arc<()>,
     cursor: Option<String>,
-    before: StoreReviewStamp,
     started: f64,
 }
 
@@ -20743,19 +20879,26 @@ struct StoreReviewRead {
 struct StoreReviewHistory {
     owner: StoreReviewOwner,
     visit: u64,
+    // Keep exact focus IDs when B returns from this history's signed child.
+    origin_visit: u64,
     depth: usize,
+    filter: model::ReviewFilter,
     // Only the child actually opened from the signed snapshot can restore it.
     opened: Option<(u64, std::sync::Arc<model::AppReview>)>,
     saved: Option<std::sync::Arc<model::AppReviews>>,
     read: Option<StoreReviewRead>,
-    requested: bool,
+    error: Option<String>,
+    attempted: bool,
     seen_cursors: std::sync::Arc<std::collections::HashSet<String>>,
 }
 
 impl StoreReviewHistory {
     fn new(owner: StoreReviewOwner, visit: u64, depth: usize) -> Self {
-        Self { owner, visit, depth, opened: None, saved: None, read: None,
-            requested: false, seen_cursors: Default::default() }
+        Self {
+            owner, visit, origin_visit: visit, depth, filter: review_filter(),
+            opened: None, saved: None, read: None,
+            error: None, attempted: false, seen_cursors: Default::default(),
+        }
     }
 
     fn can_restore(&self, owner: StoreReviewOwner, visit: u64, depth: usize) -> bool {
@@ -20764,56 +20907,80 @@ impl StoreReviewHistory {
                 .is_some_and(|(child, _)| child.wrapping_add(1) == visit))
     }
 
-    fn begin(&mut self, cursor: Option<String>, before: StoreReviewStamp, now: f64) {
-        self.requested = true;
-        self.read = Some(StoreReviewRead { cursor, before, started: now });
+    fn select_filter(&mut self, filter: model::ReviewFilter) {
+        *self = Self { filter, origin_visit: self.origin_visit,
+            ..Self::new(self.owner, self.visit, self.depth) };
     }
 
-    fn observe(&mut self, observed: Option<&Result<model::AppReviews, String>>) {
-        let Some(Ok(page)) = observed else { return };
-        if let Some(read) = self.read.as_ref() {
-            if read.before == store_review_stamp(observed) {
-                return;
-            }
-            let read = self.read.take().expect("observed a pending review read");
-            if let Some(cursor) = read.cursor {
-                let Some(prior) = self.saved.as_deref() else { return };
-                let mut merged = prior.clone();
-                let mut ids: std::collections::HashSet<_> =
-                    merged.items.iter().map(|row| row.id.clone()).collect();
-                merged.items.extend(page.items.iter()
-                    .filter(|row| !row.id.is_empty() && ids.insert(row.id.clone())).cloned());
-                std::sync::Arc::make_mut(&mut self.seen_cursors).insert(cursor);
-                merged.cursor = page.cursor.as_ref()
-                    .filter(|cursor| !self.seen_cursors.contains(*cursor)).cloned();
-                self.saved = Some(std::sync::Arc::new(merged));
-                return;
-            }
-            self.seen_cursors = Default::default();
-            self.saved = Some(std::sync::Arc::new(page.clone()));
-        } else if self.saved.is_none() {
-            // Demo and the existing initial public snapshot need no pagination.
-            self.saved = Some(std::sync::Arc::new(page.clone()));
+    fn begin(&mut self, cursor: Option<String>, now: f64) -> Command {
+        let ticket = std::sync::Arc::new(());
+        let request = std::sync::Arc::downgrade(&ticket);
+        self.attempted = true;
+        self.error = None;
+        self.read = Some(StoreReviewRead { ticket, cursor: cursor.clone(), started: now });
+        Command::LoadAppReviewsScoped {
+            app_id: self.owner.app, language: self.owner.language.steam_name().into(),
+            cursor, filter: self.filter, request,
         }
     }
 
-    fn retry(&self, stamp: &StoreReviewStamp, now: f64) -> bool {
-        self.read.as_ref().is_some_and(|read| {
-            // A first observed failure is actionable immediately. If retrying
-            // left the same reducer error in place, don't queue a write/read
-            // on every paint; one explicit retry after a bounded wait suffices.
-            let failed = matches!(stamp, StoreReviewStamp::Failed(_)) && read.before != *stamp;
-            failed || now - read.started >= 12.0
-        })
+    fn observe(&mut self, state: &client::State) {
+        if self.owner.demo {
+            if self.saved.is_none() {
+                self.saved = state.app_reviews.get(&(self.owner.app, model::ReviewFilter::default()))
+                    .and_then(|result| result.as_ref().ok()).map(|page| std::sync::Arc::new(page.clone()));
+            }
+            return;
+        }
+        let Some(read) = self.read.as_ref() else { return };
+        match state.scoped_app_reviews_for(&read.ticket) {
+            // An unscoped result never seeds the new view, even when the
+            // selector is "All languages": display locale still differs.
+            None => {},
+            Some(Err(error)) => self.error = Some(error.clone()),
+            Some(Ok(page)) => {
+                let read = self.read.take().expect("observed live review request");
+                if let Some(cursor) = read.cursor {
+                    let Some(prior) = self.saved.as_deref() else { return };
+                    let mut merged = prior.clone();
+                    let mut ids: std::collections::HashSet<_> =
+                        merged.items.iter().map(|row| row.id.clone()).collect();
+                    merged.items.extend(page.items.iter()
+                        .filter(|row| !row.id.is_empty() && ids.insert(row.id.clone())).cloned());
+                    std::sync::Arc::make_mut(&mut self.seen_cursors).insert(cursor);
+                    merged.cursor = page.cursor.as_ref()
+                        .filter(|cursor| !self.seen_cursors.contains(*cursor)).cloned();
+                    self.saved = Some(std::sync::Arc::new(merged));
+                } else {
+                    self.seen_cursors = Default::default();
+                    self.saved = Some(std::sync::Arc::new(page.clone()));
+                }
+            }
+        }
+    }
+
+    fn update(&mut self, state: &client::State, live: bool, now: f64) -> Option<Command> {
+        if live || self.owner.demo {
+            self.observe(state);
+        } else if self.read.take().is_some() {
+            self.error = None;
+            self.attempted = self.saved.is_some();
+        }
+        (live && !self.attempted).then(|| self.begin(None, now))
+    }
+
+    fn retry(&self, now: f64) -> bool {
+        self.read.as_ref().is_some_and(|read| self.error.is_some() || now - read.started >= 12.0)
     }
 }
 
 #[cfg(test)]
 mod store_review_paging_tests {
     use super::*;
+    use std::sync::Weak;
 
     fn subject() -> StoreReviewOwner {
-        StoreReviewOwner { app: 41, owner: 7, login: 3, language: i18n::language(), demo: false }
+        StoreReviewOwner { app: 41, owner: 7, login: 3, language: i18n::Lang::English, demo: false }
     }
 
     fn page(ids: &[&str], cursor: Option<&str>) -> Result<model::AppReviews, String> {
@@ -20822,27 +20989,88 @@ mod store_review_paging_tests {
             ..Default::default() })
     }
 
+    fn request(command: Command, language: &str, cursor: Option<&str>,
+        filter: model::ReviewFilter) -> Weak<()>
+    {
+        match command {
+            Command::LoadAppReviewsScoped { app_id, language: actual_lang, cursor: actual_cursor,
+                filter: actual_filter, request } =>
+            {
+                assert_eq!(app_id, 41);
+                assert_eq!(actual_lang, language);
+                assert_eq!(actual_cursor.as_deref(), cursor);
+                assert_eq!(actual_filter, filter);
+                request
+            }
+            _ => panic!("review request lost its scope"),
+        }
+    }
+
+    fn deliver(state: &mut client::State, request: Weak<()>, result: Result<model::AppReviews, String>) {
+        state.apply(&client::Event::AppReviewsScoped { request, result });
+    }
+
     #[test]
     fn continuation_error_keeps_rows_and_retry_merges_a_suffix_without_duplicates() {
-        let first = page(&["one", "two"], Some("opaque"));
-        let failed = Err("offline fixture".into());
-        let suffix = page(&["two", "three"], Some("opaque"));
+        let mut state = client::State::default();
         let mut history = StoreReviewHistory::new(subject(), 10, 2);
-        history.observe(Some(&first));
-        history.begin(Some("opaque".into()), store_review_stamp(Some(&first)), 5.0);
-        history.observe(Some(&first));
+        let filter = history.filter;
+        let first = request(history.update(&state, true, 1.0).unwrap(), "english", None, filter);
+        deliver(&mut state, first, page(&["one", "two"], Some("opaque")));
+        assert!(history.update(&state, true, 1.1).is_none());
+        let more = request(history.begin(Some("opaque".into()), 5.0), "english", Some("opaque"), filter);
+        history.observe(&state);
         assert!(history.read.is_some());
-        history.observe(Some(&failed));
+        deliver(&mut state, more, Err("offline fixture".into()));
+        history.observe(&state);
         assert_eq!(history.saved.as_ref().unwrap().items.len(), 2);
-        assert!(history.retry(&store_review_stamp(Some(&failed)), 5.1));
+        assert!(history.retry(5.1));
         assert_eq!(history.read.as_ref().unwrap().cursor.as_deref(), Some("opaque"));
-        history.begin(Some("opaque".into()), store_review_stamp(Some(&failed)), 6.0);
-        assert!(!history.retry(&store_review_stamp(Some(&failed)), 6.1));
-        history.observe(Some(&suffix));
+        let retry = request(history.begin(Some("opaque".into()), 6.0), "english", Some("opaque"), filter);
+        assert!(!history.retry(6.1));
+        deliver(&mut state, retry, page(&["two", "three"], Some("opaque")));
+        history.observe(&state);
         let snapshot = history.saved.as_ref().unwrap();
-        assert_eq!(snapshot.items.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["one","two","three"]);
+        assert_eq!(snapshot.items.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
         assert!(snapshot.cursor.is_none());
         assert!(history.read.is_none());
+    }
+
+    #[test]
+    fn w53_bp_reviews_refetch_locale_and_reject_late_filter_pages() {
+        let mut state = client::State::default();
+        let mut english = StoreReviewHistory::new(subject(), 10, 2);
+        let initial = english.filter;
+        let old = request(english.update(&state, true, 1.0).unwrap(), "english", None, initial);
+        // Keep old ticket alive to prove that receipt identity, not merely
+        // worker cancellation, keeps the new Chinese view safe.
+        let old_lifetime = old.upgrade().unwrap();
+        state.apply(&client::Event::AppReviews { app_id: 41, filter: initial, more: false,
+            result: page(&["unscoped-english"], None) });
+        let cn = StoreReviewOwner { language: i18n::Lang::SimplifiedChinese, ..subject() };
+        assert!(!english.can_restore(cn, 10, 2));
+        let mut history = StoreReviewHistory::new(cn, 10, 2);
+        let cn_read = request(history.update(&state, true, 2.0).unwrap(), "schinese", None, initial);
+        deliver(&mut state, old, page(&["late-english"], None));
+        assert!(state.scoped_app_reviews_for(&old_lifetime).is_some());
+        assert!(history.update(&state, true, 2.1).is_none());
+        assert!(history.saved.is_none());
+        deliver(&mut state, cn_read, page(&["chinese"], Some("opaque")));
+        history.update(&state, true, 2.2);
+        assert_eq!(history.saved.as_ref().unwrap().items[0].id, "chinese");
+        let old_more = request(history.begin(Some("opaque".into()), 2.3), "schinese", Some("opaque"), initial);
+        let _old_lifetime = old_more.upgrade().unwrap();
+        std::sync::Arc::make_mut(&mut history.seen_cursors).insert("opaque".into());
+        let funny = model::ReviewFilter { order: model::ReviewOrder::Funny, all_languages: false, ..initial };
+        history.select_filter(funny);
+        assert!(history.saved.is_none() && history.seen_cursors.is_empty());
+        let filtered = request(history.update(&state, true, 2.4).unwrap(), "schinese", None, funny);
+        deliver(&mut state, old_more, page(&["late-old-page"], None));
+        history.update(&state, true, 2.5);
+        assert!(history.saved.is_none());
+        deliver(&mut state, filtered, page(&["funny"], None));
+        history.update(&state, true, 2.6);
+        assert_eq!(history.saved.as_ref().unwrap().items[0].id, "funny");
     }
 
     #[test]
@@ -20870,66 +21098,106 @@ fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: 
     let visit = bp.page_focus_epoch;
     let depth = bp.stack.len();
     let previous = ui.ctx().data(|d| d.get_temp::<StoreReviewHistory>(slot));
+    if previous.as_ref().is_some_and(|h| h.owner != owner) {
+        let _ = bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
+    let previous_filter = previous.as_ref().filter(|h| {
+        h.visit == visit && h.depth == depth && StoreReviewOwner { language: owner.language, ..h.owner } == owner
+    }).map(|h| h.filter);
     let mut history = previous.filter(|h| h.can_restore(owner, visit, depth))
-        .unwrap_or_else(|| StoreReviewHistory::new(owner, visit, depth));
+        .unwrap_or_else(|| {
+            let mut fresh = StoreReviewHistory::new(owner, visit, depth);
+            if let Some(filter) = previous_filter {
+                fresh.filter = filter;
+            }
+            fresh
+        });
     if history.visit != visit {
         history.visit = visit;
         history.opened = None;
     }
-    let observed = reviews(f, id);
-    let load = |history: &mut StoreReviewHistory, cursor: Option<String>, f: &Frame| {
-        debug_assert!(live);
-        let before = store_review_stamp(reviews(f, id));
-        history.begin(cursor.clone(), before, f.now);
-        f.app.client.send(Command::LoadAppReviews {
-            app_id: id, language: owner.language.steam_name().into(), cursor, filter: review_filter(),
-        });
-    };
-    if owner.demo || history.requested || live {
-        history.observe(observed);
+    let scope = Id::unique(("bp-review-controls", id, owner.owner, owner.login,
+        owner.language.code(), history.origin_visit, depth, f.s.to_bits(), f.view.width().to_bits()));
+    let content_scope = scope.with(history.filter);
+    if live && bp.reviews_requested != Some((id, owner.language)) {
+        bp.reviews_requested = Some((id, owner.language));
+        bp.review_cursor = None;
     }
-    if live && !history.requested {
-        // The shared seed is the public all-languages result for this App ID.
-        // Use it as a starting display (not an exact receipt). Otherwise an
-        // identical fresh first page is indistinguishable from the old seed.
-        if bp.reviews_requested != Some((id, owner.language)) {
-            bp.reviews_requested = Some((id, owner.language));
-        }
-        if history.saved.is_some() {
-            history.requested = true;
+    if !owner.demo {
+        heading(ui, f, y, t!("Reviews"));
+    }
+    if live {
+        use model::ReviewOrder::*;
+        let label = match history.filter.order {
+            Recent => t!("Most recent"),
+            Helpful => t!("Most helpful"),
+            Funny => t!("Funniest"),
+        };
+        let format = format!("{}: {label}", t!("Sort by"));
+        let (rect, sort) = button(bp, ui, f, scope.with("sort"), pos2(left, *y), 0.0,
+            Some(icons::CARET_DOWN), &format, Kind::Secondary, None);
+        *y = rect.bottom() + 4.0 * s;
+        let label = if history.filter.all_languages { t!("All languages") } else { t!("Your language") };
+        let (rect, language) = button(bp, ui, f, scope.with("language"), pos2(left, *y), 0.0,
+            Some(icons::CARET_DOWN), label, Kind::Secondary, None);
+        *y = rect.bottom() + 10.0 * s;
+        let next = if sort.activated {
+            Some(model::ReviewFilter {
+                order: match history.filter.order { Recent => Helpful, Helpful => Funny, Funny => Recent },
+                ..history.filter
+            })
+        } else if language.activated {
+            Some(model::ReviewFilter { all_languages: !history.filter.all_languages, ..history.filter })
         } else {
+            None
+        };
+        if let Some(next) = next {
+            history.select_filter(next);
             bp.review_cursor = None;
-            load(&mut history, None, f);
+            f.app.client.send(history.begin(None, f.now));
+            ui.ctx().data_mut(|d| d.insert_temp(slot, history));
+            let _ = bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            ui.ctx().request_repaint();
+            return;
         }
     }
-    let rating = with_store(f.app, f.actions, |store, _| store.ratings_for(id)).flatten();
+    if let Some(command) = history.update(&f.app.state, live, f.now) {
+        f.app.client.send(command);
+    }
     let summary = history.saved.clone();
-    let all = rating.or_else(|| {
+    let all_languages = history.filter.all_languages || owner.demo;
+    let rating = all_languages.then(|| with_store(f.app, f.actions, |st, _| st.ratings_for(id)))
+        .flatten().flatten();
+    let tally = rating.or_else(|| {
         let summary = summary.as_ref()?;
         let (positive, total) = (u64::from(summary.positive), u64::from(summary.total));
         (total > 0).then(|| ((positive * 100 / total).min(100) as u32, total))
     });
-    let stamp = store_review_stamp(reviews(f, id));
     ui.ctx().data_mut(|d| d.insert_temp(slot, history.clone()));
-    if all.is_none() && summary.is_none() && owner.demo {
+    if tally.is_none() && summary.is_none() && owner.demo {
         return;
     }
-    heading(ui, f, y, t!("Reviews"));
-    show_review_rating(ui, f, y, all);
-    let retry = live && history.retry(&stamp, f.now);
-    let error = match &stamp {
-        StoreReviewStamp::Failed(error) => Some(error),
-        _ => None,
-    };
+    if owner.demo {
+        heading(ui, f, y, t!("Reviews"));
+    }
+    show_review_rating(ui, f, y, tally, all_languages);
+    let retry = live && history.retry(f.now);
+    if live && !retry && let Some(read) = history.read.as_ref() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+            (read.started + 12.0 - f.now).max(0.0)));
+    }
+    let error = history.error.as_ref();
     let Some(summary) = summary else {
         if let Some(error) = error {
             paint::line(ui.painter(), pos2(left, *y), Align2::LEFT_TOP, &i18n::tr_dyn(error.as_str()), w::font(20.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
             *y += 36.0 * s;
         }
         if retry {
-            let (_, hit) = button(bp, ui, f, Id::unique("bp-reviews-retry"), pos2(left, *y), 0.0, Some(icons::REFRESH), t!("Try again"), Kind::Secondary, None);
+            let (_, hit) = button(bp, ui, f, content_scope.with("retry"), pos2(left, *y), 0.0, Some(icons::REFRESH), t!("Try again"), Kind::Secondary, None);
             if hit.activated {
-                load(&mut history, None, f);
+                f.app.client.send(history.begin(None, f.now));
                 ui.ctx().data_mut(|d| d.insert_temp(slot, history));
             }
         } else if !owner.demo {
@@ -20943,7 +21211,8 @@ fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: 
     if !summary.items.is_empty() {
         let steam_skin = is_steam_skin(ui.ctx());
         let instant_menus = f.app.prefs.bigpicture_instant_menus;
-        let tiles = shelf(bp, ui, f, y, "reviews", summary.items.len(), vec2(560.0 * s, 230.0 * s), |i| Id::unique(("bp-review", &summary.items[i].id)));
+        let tiles = shelf(bp, ui, f, y, "reviews", summary.items.len(), vec2(560.0 * s, 254.0 * s),
+            |i| content_scope.with(&summary.items[i].id));
         for (i, r, hit) in tiles {
             let review = &summary.items[i];
             let shown = achievement_review_focus_rect(ui.ctx(), instant_menus, r, 0.03, hit.glow);
@@ -20968,8 +21237,11 @@ fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: 
                 );
             }
             let origin = shown.left_top() + vec2(20.0 * s, 20.0 * s);
-            review_heading(ui, f, origin, review);
-            paint::wrapped(ui.painter(), origin + vec2(0.0, 66.0 * s), &review.text.replace('\n', " "), w::font(18.0 * s), if steam_skin { super::steam_skin::SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim }, shown.width() - 40.0 * s, 5);
+            let width = shown.width() - 40.0 * s;
+            let body_top = review_heading(ui.painter(), &f.t, f.s, origin, width, review);
+            paint::wrapped(ui.painter(), pos2(origin.x, body_top), &review.text.replace('\n', " "),
+                w::font(18.0 * s), if steam_skin { super::steam_skin::SpPalette::GREYNEUTRAL_12 }
+                    else { f.t.text_dim }, width, 4);
             if hit.focused {
                 if steam_skin {
                     bp.focus.hide_ring();
@@ -20987,6 +21259,10 @@ fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: 
             }
         }
         *y += 22.0 * s;
+    } else {
+        paint::line(ui.painter(), pos2(left, *y), Align2::LEFT_TOP, t!("No reviews match these filters."),
+            w::font(20.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
+        *y += 36.0 * s;
     }
     // Preserve the last successful rows and exact continuation on failure.
     // Keep the same widget ID through retry so Back and controller focus
@@ -20999,9 +21275,9 @@ fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: 
         *y += 36.0 * s;
     }
     if live && retry && history.read.as_ref().is_some_and(|read| read.cursor.is_none()) {
-        let (_, hit) = button(bp, ui, f, Id::unique("bp-reviews-retry"), pos2(left, *y), 0.0, Some(icons::REFRESH), t!("Try again"), Kind::Secondary, None);
+        let (_, hit) = button(bp, ui, f, content_scope.with("retry"), pos2(left, *y), 0.0, Some(icons::REFRESH), t!("Try again"), Kind::Secondary, None);
         if hit.activated {
-            load(&mut history, None, f);
+            f.app.client.send(history.begin(None, f.now));
             ui.ctx().data_mut(|d| d.insert_temp(slot, history));
         }
         *y += 92.0 * s;
@@ -21014,38 +21290,75 @@ fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: 
     if live && let Some(cursor) = next.cloned() {
         let pending = history.read.is_some() && !retry;
         let label = if pending { t!("Loading…") } else if retry { t!("Try again") } else { t!("More reviews") };
-        let (_, hit) = button(bp, ui, f, Id::unique("bp-more-reviews"), pos2(left, *y), 0.0, Some(icons::CARET_DOWN), label, Kind::Secondary, None);
+        let (_, hit) = button(bp, ui, f, content_scope.with("more"), pos2(left, *y), 0.0, Some(icons::CARET_DOWN), label, Kind::Secondary, None);
         if hit.activated && !pending {
             bp.review_cursor = Some(cursor.clone());
-            load(&mut history, Some(cursor), f);
+            f.app.client.send(history.begin(Some(cursor), f.now));
             ui.ctx().data_mut(|d| d.insert_temp(slot, history));
         }
         *y += 92.0 * s;
     }
 }
 
-fn show_review_rating(ui: &Ui, f: &Frame, y: &mut f32, rating: Option<(u32, u64)>) {
+fn show_review_rating(ui: &Ui, f: &Frame, y: &mut f32, rating: Option<(u32, u64)>, all_languages: bool) {
     let Some((pct, count)) = rating else { return };
     let s = f.s;
     let x = f.view.left() + f.pad;
     let p = ui.painter();
-    p.text(pos2(x, *y), Align2::LEFT_TOP, t!("ALL TIME"), w::font_bold(15.0 * s), f.t.text_faint);
+    let caption = if all_languages { t!("ALL TIME") } else { t!("Your language") };
+    p.text(pos2(x, *y), Align2::LEFT_TOP, caption, w::font_bold(15.0 * s), f.t.text_faint);
     let color = if pct >= 70 { Color32::from_rgb(0x66, 0xC0, 0xF4) } else if pct >= 40 { f.t.away } else { f.t.danger };
     p.text(pos2(x, *y + 24.0 * s), Align2::LEFT_TOP, t!("{pct}% positive", pct = pct), w::font_semibold(28.0 * s), color);
-    let bar = Rect::from_min_size(pos2(x, *y + 66.0 * s), vec2(300.0 * s, 8.0 * s));
+    let width = (f.view.right() - f.pad - x).max(1.0);
+    let bar = Rect::from_min_size(pos2(x, *y + 66.0 * s), vec2(width.min(300.0 * s), 8.0 * s));
     paint::bar(ui, &f.t, bar, pct as f32 / 100.0, false);
     p.text(pos2(x, *y + 82.0 * s), Align2::LEFT_TOP, t!("{count} reviews", count = crate::builtin::store::thousands(count)), w::font(17.0 * s), f.t.text_dim);
     *y += 130.0 * s;
 }
 
-fn review_heading(ui: &Ui, f: &Frame, origin: egui::Pos2, review: &model::AppReview) {
+fn review_vote_caption(review: &model::AppReview) -> String {
+    format!("{} · {}: {}", t!("{n} people found this helpful", n = review.helpful),
+        t!("Funny"), review.funny)
+}
+
+fn review_heading(
+    p: &egui::Painter, theme: &ui::Theme, s: f32, origin: egui::Pos2,
+    width: f32, review: &model::AppReview,
+) -> f32 {
     let (icon, color, verdict) = if review.recommended {
         (icons::THUMBS_UP, Color32::from_rgb(0x66, 0xC0, 0xF4), t!("Recommended|review"))
     } else {
-        (icons::THUMBS_DOWN, f.t.danger, t!("Not recommended|review"))
+        (icons::THUMBS_DOWN, theme.danger, t!("Not recommended|review"))
     };
-    ui.painter().text(origin, Align2::LEFT_TOP, format!("{icon}  {verdict}"), w::font_bold(20.0 * f.s), color);
-    ui.painter().text(origin + vec2(0.0, 32.0 * f.s), Align2::LEFT_TOP, t!("{h} hrs played", h = format!("{:.1}", review.minutes_played as f32 / 60.0)), w::font(16.0 * f.s), f.t.text_faint);
+    p.text(origin, Align2::LEFT_TOP, format!("{icon}  {verdict}"), w::font_bold(20.0 * s), color);
+    p.text(origin + vec2(0.0, 32.0 * s), Align2::LEFT_TOP,
+        t!("{h} hrs played", h = format!("{:.1}", review.minutes_played as f32 / 60.0)),
+        w::font(16.0 * s), theme.text_faint);
+    let votes = paint::wrapped(p, origin + vec2(0.0, 56.0 * s),
+        &review_vote_caption(review), w::font(16.0 * s), theme.text_faint, width, 2);
+    votes.bottom() + 12.0 * s
+}
+
+#[test]
+fn w53_bp_review_card_and_detail_paint_typed_vote_counts() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 400.0));
+    let review = model::AppReview { helpful: 17, funny: 83, ..Default::default() };
+    let caption = review_vote_caption(&review);
+    assert!(caption.contains("17") && caption.contains("83"));
+    for (scale, width) in [(1.0, 560.0), (1.5, 520.0)] {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let origin = pos2(20.0, 20.0);
+            let body_y = review_heading(ui.painter(), &ui::Theme::default(), scale, origin, width, &review);
+            assert!(body_y > origin.y + 56.0 * scale && body_y < screen.bottom());
+        });
+        textures.with_frame(&mut out, |_, output| {
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if !text.galley.elided && text.galley.job.text == caption)));
+        });
+    }
 }
 
 fn review_page(bp: &BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, review_id: &str) -> f32 {
@@ -21061,8 +21374,10 @@ fn review_page(bp: &BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId,
             w::font(22.0 * f.s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
         return 64.0 * f.s;
     };
-    review_heading(ui, f, origin, review);
-    let rect = paint::wrapped(ui.painter(), origin + vec2(0.0, 70.0 * f.s), &review.text, w::font(22.0 * f.s), f.t.text, f.view.width() - 2.0 * f.pad, usize::MAX);
+    let width = f.view.width() - 2.0 * f.pad;
+    let body_top = review_heading(ui.painter(), &f.t, f.s, origin, width, review);
+    let rect = paint::wrapped(ui.painter(), pos2(origin.x, body_top), &review.text,
+        w::font(22.0 * f.s), f.t.text, width, usize::MAX);
     rect.bottom() - top + 30.0 * f.s
 }
 
@@ -23044,6 +23359,9 @@ struct Re5DownloadRow {
     steam_os_compatible: bool,
     // Storage review metadata is never painted into the queue row.
     detail: Option<String>,
+    // Read-only measurements on the exact active hero's existing Options.
+    // Unlike review details, this never admits or grants a command.
+    legend_readout: Option<String>,
 }
 
 // The QA snapshot represents the exact full rendered model, not what happens
@@ -23097,6 +23415,7 @@ impl Re5DownloadRow {
             options: Vec::new(),
             steam_os_compatible: false,
             detail: None,
+            legend_readout: None,
         }
     }
 
@@ -24331,11 +24650,31 @@ fn re5_download_menu_ui(
     let title_galley = ordinary.then(||re5_menu_galley(ui.painter(),&row.title,w::font_bold(16.0*s),
         Color32::WHITE,(width-28.0*s).max(1.0)));
     let title_needed=title_galley.as_ref().map_or(0.0,|g|g.size().y+8.0*s);
+    let mut legend = None;
+    let mut legend_h = 0.0;
     let (header_h, h, shown) = if ordinary {
         let label_width=(width-2.0*zoo::CONTEXT_MENU_PAD_CSS*s).max(1.0);
         let label_min=items.iter().map(|(_,label)|re5_menu_galley(ui.painter(),label,w::font(16.0*s),
             Color32::WHITE,label_width).size().y+12.0*s).fold(paint::MIN_HIT_TARGET_PX,f32::max);
-        re5_ordinary_menu_geometry_measured(screen.height(),s,items.len(),label_min,title_needed)
+        let base = re5_ordinary_menu_geometry_measured(screen.height(),s,items.len(),label_min,title_needed);
+        if let Some(text) = row.legend_readout.as_deref() {
+            let ink = Color32::from_rgb(220, 222, 223);
+            let g = re5_menu_galley(ui.painter(), text, w::font(13.0 * s), ink, (width - 28.0 * s).max(1.0));
+            let needed = g.size().y + 8.0 * s;
+            let with_legend = re5_ordinary_menu_geometry_measured(
+                screen.height(), s, items.len(), label_min, base.0 + needed);
+            // At least one command must remain fully visible; never trade
+            // Back/Pause/Via Details for a read-only measurement.
+            if !g.elided && with_legend.0 >= base.0 + needed && with_legend.2 > 0 {
+                legend = Some((g, ink));
+                legend_h = needed;
+            }
+        }
+        if legend.is_some() {
+            re5_ordinary_menu_geometry_measured(screen.height(),s,items.len(),label_min,base.0+legend_h)
+        } else {
+            base
+        }
     } else {
         (40.0 * s, (46.0 * s).max(paint::MIN_HIT_TARGET_PX), items.len())
     };
@@ -24366,15 +24705,21 @@ fn re5_download_menu_ui(
     let shell = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, ui.is_enabled());
     let clip = card.intersect(screen);
     let p = ui.painter().with_clip_rect(clip);
-    let title_complete=!ordinary||title_galley.as_ref().is_some_and(|g|!g.elided&&title_needed<=header_h+0.01);
-    let title_pos=pos2(card.left()+14.0*s,card.top()+header_h*0.5);
+    let title_height = header_h - legend_h;
+    let title_complete=!ordinary||title_galley.as_ref().is_some_and(|g|!g.elided&&title_needed<=title_height+0.01);
+    let title_pos=pos2(card.left()+14.0*s,card.top()+title_height*0.5);
     if let Some(galley)=title_galley.filter(|g|g.rows.len()>1) {
-        let header=Rect::from_min_size(card.min,vec2(card.width(),header_h));
+        let header=Rect::from_min_size(card.min,vec2(card.width(),title_height));
         let origin=Align2::LEFT_CENTER.anchor_size(title_pos,galley.size()).min;
         p.with_clip_rect(header.intersect(clip)).galley(origin,galley,Color32::WHITE);
     }else{
         paint::line(&p,title_pos,Align2::LEFT_CENTER,&row.title,w::font_bold(16.0*s),
             Color32::WHITE,(card.width()-28.0*s).max(0.0));
+    }
+    if let Some((g, ink)) = legend {
+        let legend_rect = Rect::from_min_size(pos2(card.left(), card.top() + title_height), vec2(card.width(), legend_h));
+        p.with_clip_rect(legend_rect.intersect(clip))
+            .galley(legend_rect.min + vec2(14.0 * s, 4.0 * s), g, ink);
     }
 
     let frame = ui.ctx().cumulative_frame_nr();
@@ -25265,7 +25610,14 @@ fn steam_downloads(
             bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("disk-fill", d.disk_total)),
                 bar.fraction, f.now, frame, disk_motion);
         }
-        ssv::paint_downloads_top_progress(&p, &progress_layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(d));
+        if ssv::paint_downloads_top_progress(&p, &progress_layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(d)) {
+            // Paint only within the Options shell when the inline legend cannot
+            // show every rate. The row's existing owner/job lease still gates
+            // the exact current hero; no readout entry can activate a command.
+            if menu.is_some_and(|m| m.target == row.key) {
+                row.legend_readout = Some(ssv::download_legend_readout(&data));
+            }
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let (Some(probe), Some(start)) = (&mut extra, action_start) {
             probe.action(start, &p, layout.action_btn);
@@ -26902,6 +27254,54 @@ mod re5_download_tests {
             }
         });
         crate::test_textures::finish_frame(&ctx, &mut out);
+    }
+
+    #[test]
+    fn w53_download_legend_pad_options_reads_exact_active_rates_without_an_action() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 540.0));
+        let key = Id::new("active download fixture");
+        let mut row = Re5DownloadRow::new(key, Some(17), "Synthetic transfer".into(), String::new());
+        row.primary = Some((Re5DownloadAction::Pause(17), "Pause".into()));
+        row.option(Re5DownloadAction::Details(17), "Game details");
+        let mut bp = BigPicture::default();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), ..Default::default()
+        }, |ui| {
+            let frame = ui.ctx().cumulative_frame_nr();
+            bp.focus.current = Some(key);
+            bp.focus.begin(ui, None, false);
+            let mut menu = None;
+            let mut chosen = None;
+            let hero = Rect::from_min_size(pos2(16.0, 24.0), vec2(280.0, 220.0));
+            let pause = Rect::from_min_size(pos2(236.0, 176.0), vec2(52.0, 52.0));
+            re5_download_top_input(&mut bp, ui, hero, &row, Some(pause), true, true,
+                frame, &mut menu, &mut chosen);
+            let menu = menu.expect("controller Options opens the current hero");
+            assert!(chosen.is_none());
+
+            let identity = Id::new("owner");
+            let scope = Id::new("current job");
+            let offered = Re5LowerMenuLease::capture(identity, scope, menu, &row);
+            row.legend_readout = Some("NETWORK: 850.0 Mbps\nPEAK: 925.3 Mbps\nDISK USAGE: 34.7 MB/s".into());
+            assert!(offered.permits(&Re5LowerMenuLease::capture(identity, scope, menu, &row)));
+            assert!(!offered.permits(&Re5LowerMenuLease::capture(identity, scope.with("next"), menu, &row)));
+            assert_eq!(re5_download_menu_entries(&row, false).len(), 2, "no new action entries");
+            let actual = re5_download_menu_ui(&mut bp, ui, false, false, 1.5, &row,
+                menu, false, |_| false, |_| false);
+            assert_eq!(actual, (Re5DownloadMenuOutcome::Open, None));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let readout = out.shapes.iter().find_map(|shape| {
+            let egui::Shape::Text(text) = &shape.shape else { return None; };
+            let glyphs: String = text.galley.rows.iter().flat_map(|row| row.row.glyphs.iter().map(|g| g.chr)).collect();
+            if !glyphs.contains("850.0 Mbps") || !glyphs.contains("925.3 Mbps") || !glyphs.contains("34.7 MB/s") {
+                return None;
+            }
+            let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+            Some(!text.galley.elided && shape.clip_rect.expand(0.1).contains_rect(ink))
+        });
+        assert_eq!(readout, Some(true), "exact read-only values have native Options ink");
     }
 
     #[test]
@@ -34670,10 +35070,10 @@ mod steam_skin_screens_tests {
         assert_eq!(first_in_second.disk.values.as_slice(), &[10.0, 8.0]);
         history.record(at(1100), (0, 5), false);
         let view = history.view(at(1100), false);
-        // A fresh receipt in the same second replaces the bucket; network and
-        // disk samples are bytes/sec, and no Link boundary was observed.
-        assert_eq!(view.net, [20.0, 0.0]);
-        assert_eq!(view.disk.values.as_slice(), &[10.0, 5.0]);
+        // The same second retains each axis's measured high; the live pair
+        // below is still the newest receipt, without any Link boundary.
+        assert_eq!(view.net, [20.0, 8.0]);
+        assert_eq!(view.disk.values.as_slice(), &[10.0, 8.0]);
         assert_eq!(view.disk.breaks.as_slice(), &[false, false]);
         assert_eq!(view.rates, Some((0, 5)));
         assert_eq!(view.peak, Some(20));

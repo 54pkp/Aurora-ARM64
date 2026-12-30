@@ -2564,6 +2564,18 @@ impl OskState {
         self.activity_ime_frame = None;
     }
 
+    /// The local reply field lost its paint witness, not its visit. Retire
+    /// inputs which could replay into a later field without resetting the
+    /// user's OSK layout or committed draft/cursor.
+    pub(super) fn retire_occluded_activity_input(&mut self) {
+        self.cancel_preedit();
+        self.clear_chat_selection_surface();
+        self.activity_ime_retired = true;
+        self.discard_presses();
+        self.cancel_confirm();
+    }
+
+
     // Called by the authenticated chat composer, never by a plain/secret
     // field. The previous frame's paint can authorize this frame's edit.
     pub(super) fn observe_chat_selection_surface(

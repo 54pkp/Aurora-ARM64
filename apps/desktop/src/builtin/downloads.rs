@@ -677,12 +677,21 @@ impl NativeThroughputHistory {
             self.peak = Some(self.peak.map_or(net, |old| old.max(net)));
         }
         let mut break_before = std::mem::take(&mut self.break_before_next);
+        let (mut bucket_net, mut bucket_disk) = (net, disk);
         if self.samples.back().is_some_and(|old| old.second == second) {
-            // A second is replaced by its newest observation, but a later
-            // tick in that second must never erase the Link break.
-            break_before |= self.samples.pop_back().is_some_and(|old| old.break_before);
+            let old = self.samples.pop_back().expect("matching bucket");
+            // Preserve the observed maximum of each axis, not a synthesized
+            // pair for the live rates above. A pause zeroes its tail, and
+            // a new segment must not fold in any pre-boundary value.
+            if !paused && !break_before {
+                bucket_net = bucket_net.max(old.net);
+                bucket_disk = bucket_disk.max(old.disk);
+            }
+            break_before |= old.break_before;
         }
-        self.samples.push_back(ThroughputBucket { second, net, disk, break_before });
+        self.samples.push_back(ThroughputBucket {
+            second, net: bucket_net, disk: bucket_disk, break_before,
+        });
         let oldest = second.saturating_sub(Self::SLOTS - 1);
         while self.samples.front().is_some_and(|bucket| bucket.second < oldest) {
             self.samples.pop_front();
@@ -703,6 +712,13 @@ impl NativeThroughputHistory {
         match self.producer.observe(now, d) {
             RateAdmission::Ready => self.record(now, rates, false),
             RateAdmission::NewInterval => self.begin_resume(now),
+            RateAdmission::ReceiptGap => {
+                // No counter, phase or ownership boundary was observed.
+                // Keep the measured history; don't connect across the gap
+                // or publish rates while the producer window re-primes.
+                self.current = None;
+                self.break_before_next = true;
+            }
             RateAdmission::Awaiting | RateAdmission::Reject => {}
         }
     }
@@ -1044,6 +1060,127 @@ mod capsule_tests {
         evidence.graph.record(at(25000), (80, 25), false);
         evidence.set_scope((7, 4));
         assert_eq!(evidence.graph.view(at(26000), false).rates, None);
+    }
+
+    #[test]
+    fn w53_download_graph_preserves_admitted_bursts_and_sparse_same_worker_history() {
+        use crate::bigpicture::steam_skin_views::{
+            DOWNLOADS_GRAPH_SAMPLES, layout_downloads_active_top_section, paint_downloads_active_graph,
+        };
+        use egui::{Pos2, Shape, pos2};
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut evidence = CapsuleEvidence::default();
+        evidence.set_scope((WORKER.owner, 3));
+        evidence.announce(Some(WORKER));
+        let mut tick = live(WORKER.app, Phase::Downloading);
+        let row = |tick: &mut DownloadStatus, bytes| {
+            tick.downloaded = bytes;
+            tick.disk_done = bytes;
+        };
+        for (ms, bytes, rates) in [(0, 1, (15, 10)), (600, 2, (80, 50)),
+            (1_100, 3, (12, 9))] {
+            row(&mut tick, bytes);
+            evidence.sample(&tick);
+            evidence.graph.record_status(at(ms), &tick, rates, false);
+        }
+        let burst = evidence.graph.view(at(1_100), false);
+        assert_eq!(burst.net, [15.0, 80.0]);
+        assert_eq!(burst.disk.values, [10.0, 50.0]);
+        assert_eq!((burst.rates, burst.peak), (Some((12, 9)), Some(80)));
+        assert_eq!(evidence.graph.view(at(3_101), false).rates, None);
+
+        // A second app's paused state is not a pause of the current worker.
+        let mut other = live(WORKER.app + 1, Phase::Downloading);
+        other.paused = true;
+        evidence.sample(&other);
+        assert!(evidence.ready(WORKER));
+
+        for n in 0..9 {
+            let ms = 4_100 + n * 500;
+            row(&mut tick, 4 + n);
+            evidence.graph.record_status(at(ms), &tick, (999, 999), false);
+            let waiting = evidence.graph.view(at(ms), false);
+            assert_eq!(&waiting.net[..2], &[15.0, 80.0]);
+            assert_eq!(&waiting.disk[..2], &[10.0, 50.0]);
+            assert!(waiting.net[2..].iter().all(|x| x.is_nan()));
+            assert!(waiting.disk[2..].iter().all(|x| x.is_nan()));
+            assert_eq!((waiting.rates, waiting.peak), (None, Some(80)));
+        }
+        row(&mut tick, 13);
+        evidence.graph.record_status(at(8_600), &tick, (30, 22), false);
+        let sparse = evidence.graph.view(at(8_600), false);
+        let last = sparse.net.len() - 1;
+        assert_eq!(last, 9);
+        assert!(sparse.net[2..last].iter().all(|x| x.is_nan()));
+        assert!(sparse.disk[2..last].iter().all(|x| x.is_nan()));
+        assert!(sparse.disk.breaks[last]);
+        assert_eq!((sparse.net[last], sparse.disk[last]), (30.0, 22.0));
+        assert_eq!((sparse.rates, sparse.peak), (Some((30, 22)), Some(80)));
+
+        // Real chart painting, same context and texture consumer for all frames.
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for s in [1.0, 1.5] {
+            let top = Rect::from_min_size(pos2(23.0, 70.0), vec2(1850.0, 240.0 * s));
+            let layout = layout_downloads_active_top_section(top, true, true, false, true, s);
+            let plot = layout.graph_rect;
+            let x_at = |len: usize, i| {
+                plot.left() + ((DOWNLOADS_GRAPH_SAMPLES - len + i) as f32 + 0.5)
+                    * plot.width() / (DOWNLOADS_GRAPH_SAMPLES as f32 + 0.5)
+            };
+            let mut paint = |view: &NativeThroughputView| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    paint_downloads_active_graph(ui.painter(), &layout, &view.net, &view.disk, s);
+                });
+                textures.finish(&mut out);
+                let mut bars = Vec::new();
+                let mut strokes = Vec::new();
+                let mut points = Vec::new();
+                for clipped in out.shapes {
+                    match clipped.shape {
+                        Shape::Rect(r) if r.fill.b() > r.fill.r() => bars.push(r.rect),
+                        Shape::LineSegment { points, stroke } if stroke.color.g() > stroke.color.b() =>
+                            strokes.push(points),
+                        Shape::Circle(c) if c.fill.g() > c.fill.b() => points.push(c.center),
+                        _ => {}
+                    }
+                }
+                (bars, strokes, points)
+            };
+            let (bars, strokes, points) = paint(&burst);
+            assert_eq!((bars.len(), strokes.len(), points.len()), (2, 1, 0));
+            assert!(bars[1].height() > bars[0].height());
+            assert!(strokes[0][1].y < strokes[0][0].y);
+            let (bars, strokes, points) = paint(&sparse);
+            assert_eq!((bars.len(), strokes.len(), points.len()), (3, 1, 1));
+            for (bar, i) in bars.iter().zip([0, 1, last]) {
+                assert!((bar.center().x - x_at(sparse.net.len(), i)).abs() < 0.02);
+            }
+            let x = |i| x_at(sparse.disk.len(), i);
+            assert!((strokes[0][0].x - x(0)).abs() < 0.02);
+            assert!((strokes[0][1].x - x(1)).abs() < 0.02);
+            assert!((points[0].x - x(last)).abs() < 0.02);
+        }
+
+        // An actual phase boundary after silence still clears the graph.
+        tick.phase = Phase::Checking;
+        evidence.graph.record_status(at(12_000), &tick, (0, 5), false);
+        let changed = evidence.graph.view(at(12_000), false);
+        assert!(changed.net.is_empty());
+        assert_eq!((changed.rates, changed.peak), (None, None));
+
+        // A new native job can't borrow any prior peak or samples.
+        evidence.graph.record(at(12_001), (20, 16), false);
+        evidence.announce(Some(CapsuleWorker { job: WORKER.job + 1, ..WORKER }));
+        let new_job = evidence.graph.view(at(12_001), false);
+        assert!(new_job.net.is_empty() && new_job.disk.is_empty());
+        assert_eq!((new_job.rates, new_job.peak), (None, None));
     }
 
     #[test]
@@ -2035,7 +2172,7 @@ struct ProducerRateWindow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RateAdmission { Ready, NewInterval, Awaiting, Reject }
+enum RateAdmission { Ready, NewInterval, ReceiptGap, Awaiting, Reject }
 
 impl ProducerRateWindow {
     const SOURCE_SAMPLES: u8 = 10;
@@ -2045,17 +2182,25 @@ impl ProducerRateWindow {
 
     fn observe(&mut self, now: std::time::Instant, d: &model::DownloadStatus) -> RateAdmission {
         let mut new_interval = false;
+        let mut receipt_gap = false;
         if let Some((at, phase, net, disk)) = self.latest {
             let Some(elapsed) = now.checked_duration_since(at) else { return RateAdmission::Reject };
             if elapsed.is_zero() { return RateAdmission::Reject; }
-            new_interval = d.phase != phase || d.downloaded < net || d.disk_done < disk
-                || elapsed > NATIVE_RATE_FRESHNESS;
+            new_interval = d.phase != phase || d.downloaded < net || d.disk_done < disk;
+            receipt_gap = elapsed > NATIVE_RATE_FRESHNESS;
         }
         self.latest = Some((now, d.phase, d.downloaded, d.disk_done));
         let invalidated = std::mem::take(&mut self.invalidated);
-        if new_interval || invalidated {
+        if new_interval || receipt_gap || invalidated {
             self.priming = Some((now, 1));
-            return if new_interval { RateAdmission::NewInterval } else { RateAdmission::Awaiting };
+            // A simultaneous real boundary takes precedence over a time gap.
+            return if new_interval || (receipt_gap && invalidated) {
+                RateAdmission::NewInterval
+            } else if receipt_gap {
+                RateAdmission::ReceiptGap
+            } else {
+                RateAdmission::Awaiting
+            };
         }
         if let Some((last, count)) = self.priming {
             // A burst of receipts delivered together cannot flush a
@@ -2152,7 +2297,8 @@ impl DesktopThroughput {
         }
         match producer.observe(now, d) {
             RateAdmission::Ready => self.record(d.app_id, now, rates),
-            RateAdmission::NewInterval | RateAdmission::Awaiting => self.reject_row_sample(d.app_id),
+            RateAdmission::NewInterval | RateAdmission::ReceiptGap | RateAdmission::Awaiting =>
+                self.reject_row_sample(d.app_id),
             RateAdmission::Reject => {}
         }
     }

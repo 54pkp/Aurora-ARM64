@@ -10,6 +10,71 @@ pub(super) fn presented_detail_label(painted:bool,ui:&egui::Ui)->bool{
         && ui.ctx().viewport_id()==egui::ViewportId::ROOT && !ui.ctx().will_discard()
 }
 
+/// Read-only Game Info summary uses the official portrait/text/feature columns;
+/// narrow views stack the portrait and description, preserving full text extent.
+pub(super) struct GameInfoSummaryLayout {
+    pub cover: Rect,
+    pub text: Rect,
+    pub galley: std::sync::Arc<egui::Galley>,
+    pub badges: Option<Rect>,
+    pub height: f32,
+}
+
+pub(super) fn game_info_summary_layout(p:&Painter, area:Rect, description:&str,
+    scale:f32, badge_count:usize)->Option<GameInfoSummaryLayout>{
+    if !area.is_finite() || area.width()<1.0 {return None;}
+    let s=primitives::sanitize_scale(scale);
+    let width=area.width();
+    let gap=(14.0*s).min(width*0.04);
+    let cover_width=(160.0*s).min(width*0.40).max(1.0);
+    let cover=Rect::from_min_size(area.min,vec2(cover_width,cover_width*1.5));
+    let inline=width>=320.0*s;
+    let badge_width=if inline && width>=760.0*s && badge_count>0 {
+        (200.0*s).min(width*0.24)
+    } else {0.0};
+    let text_left=if inline {cover.right()+gap}else{area.left()};
+    let text_top=if inline {area.top()}else{cover.bottom()+gap};
+    let text_right=area.right()-if badge_width>0.0{badge_width+gap}else{0.0};
+    let text_width=(text_right-text_left).max(1.0);
+    let ink=SpPalette::HIGH_EMPHASIS;
+    let mut job=egui::text::LayoutJob::simple(description.to_owned(),w::font(SpTypography::FIELD_DESC*s),ink,text_width);
+    job.wrap.break_anywhere=true;
+    let galley=p.layout_job(job);
+    let text=Rect::from_min_size(pos2(text_left,text_top),vec2(text_width,galley.size().y));
+    let badges=(badge_width>0.0).then(||Rect::from_min_size(pos2(area.right()-badge_width,area.top()),
+        vec2(badge_width,badge_count as f32*26.0*s)));
+    let bottom=cover.bottom().max(text.bottom()).max(badges.map_or(area.top(),|b|b.bottom()));
+    Some(GameInfoSummaryLayout{cover,text,galley,badges,height:bottom-area.top()+gap})
+}
+
+#[cfg(test)]
+#[test]
+fn m29v_game_info_summary_layout_real_wrapping() {
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
+    for scale in [1.0_f32,1.42,1.5] {
+        for width in [250.0_f32,600.0,1300.0] {
+            let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
+                let area=Rect::from_min_size(pos2(10.0,20.0),vec2(width,1030.0));
+                let description="ThisLongUnbrokenSyntheticDescriptionWordRepeated".repeat(5);
+                let layout=game_info_summary_layout(ui.painter(),area,&description,scale,4).unwrap();
+                assert!(layout.galley.rows.len()>1);
+                assert!(!layout.cover.intersects(layout.text));
+                assert!(layout.text.right()<=area.right()+0.01);
+                assert!(layout.height>=layout.text.bottom()-area.top());
+                assert!((layout.cover.height()/layout.cover.width()-1.5).abs()<0.01);
+                if let Some(badges)=layout.badges {
+                    assert!(!layout.text.intersects(badges));
+                    assert!(layout.height>=badges.bottom()-area.top());
+                }
+                ui.painter().galley(layout.text.min, layout.galley, SpPalette::HIGH_EMPHASIS);
+            });
+            textures.finish(&mut out);
+            assert!(!out.shapes.is_empty());
+        }
+    }
+}
 /// Wrap the detail soundtrack advice without creating a click/focus target.
 /// The returned height also keeps the real track list below the text at zoom.
 pub(super) fn paint_detail_soundtrack_notice(

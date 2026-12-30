@@ -14724,6 +14724,7 @@ impl BigPicture {
         let view_layout_transition = false;
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
         if !self.news_body_unavailable && !drawer_open && !view_layout_transition && !reader_frame_covered
+            && !steam_ui::detail::detail_tab_transition_frame(self,&ctx)
             && !root_return_fenced && !top_input.pointer
             && !steam_ui::game_menus::private_beta_input_fenced(&ctx)
             && !settings::quick_chat_host::fenced(&ctx)
