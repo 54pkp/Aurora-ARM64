@@ -1232,6 +1232,12 @@ impl PinLockModal {
         };
     }
 
+    // Match the Steam skin: a recovered focus must still be visible on the
+    // equivalent native key in Quick-PIN mode, not only in Numeric mode.
+    fn native_focus_visible(&self, cell: KeypadCell, locked_out: bool) -> bool {
+        self.focus == cell && cell.focusable(self.input_mode, self.digits.len(), locked_out)
+    }
+
     /// Process a single controller/keyboard [`Press`] against `ctrl` at `now_secs`.
     pub(crate) fn apply_press(
         &mut self,
@@ -2115,8 +2121,7 @@ impl PinLockModal {
         if mode_click && armed {
             clicked_cell = Some(KeypadCell::SwitchMode);
         }
-        let mode_focused = self.input_mode == PinInputMode::Numeric
-            && self.focus == KeypadCell::SwitchMode;
+        let mode_focused = self.native_focus_visible(KeypadCell::SwitchMode, locked_out);
         let (m_fill, m_fg) = if mode_focused {
             (focus_fill, focus_fg)
         } else {
@@ -2177,8 +2182,8 @@ impl PinLockModal {
                             self.focus = cell;
                             clicked_cell = Some(cell);
                         }
-                        let focused = self.focus == cell;
-                        let (fill, fg) = if !enabled && !focused {
+                        let focused = self.native_focus_visible(cell, locked_out);
+                        let (fill, fg) = if !enabled {
                             (disabled_fill, disabled_fg)
                         } else if focused {
                             (focus_fill, focus_fg)
@@ -2278,14 +2283,18 @@ impl PinLockModal {
                     if clicked && armed {
                         clicked_cell = Some(cell);
                     }
+                    let focused = self.native_focus_visible(cell, locked_out);
                     let (fill, fg) = if !enabled {
                         (disabled_fill, disabled_fg)
-                    } else if hovered {
+                    } else if focused || hovered {
                         (focus_fill, focus_fg)
                     } else {
                         (btn_fill, btn_fg)
                     };
                     p.rect_filled(rect, cell_radius, fill);
+                    if focused {
+                        p.rect_stroke(rect, cell_radius, Stroke::new(2.0, accent), StrokeKind::Inside);
+                    }
                     super::steam_ui::modals::paint_pin_label(&p, rect, label,
                         w::font_semibold(16.0 * key_text_scale), fg);
                 }
@@ -2307,8 +2316,7 @@ impl PinLockModal {
             self.focus = KeypadCell::Confirm;
             clicked_cell = Some(KeypadCell::Confirm);
         }
-        let confirm_focused = self.input_mode == PinInputMode::Numeric
-            && self.focus == KeypadCell::Confirm;
+        let confirm_focused = self.native_focus_visible(KeypadCell::Confirm, locked_out);
         let (c_fill, c_fg) = if !confirm_enabled {
             (disabled_fill, disabled_fg)
         } else if confirm_focused {
@@ -3718,6 +3726,64 @@ mod tests {
         assert_eq!(mode.move_to_focusable(Dir::Down, 0, true), KeypadCell::Cancel);
         modal.keep_focus_visible(false);
         assert_eq!(modal.focus, KeypadCell::Cancel, "expiry does not move focus to an affirmative action");
+    }
+
+    #[test]
+    fn m27v_native_quick_pin_focus_is_visible_after_failure_and_recovery() {
+        let mut ctrl = configured_controller("1234"); // synthetic; test modal never persists
+        let mut modal = PinLockModal::open(PinModalPurpose::VerifyToDisable, 100);
+        modal.toggle_input_mode();
+        assert!(modal.native_focus_visible(KeypadCell::SwitchMode, false));
+
+        for now in 100..103 {
+            for _ in 0..MAX_PIN_LEN {
+                assert!(modal.push_key(PinInputKey::A, &ctrl, now));
+            }
+            assert!(modal.native_focus_visible(KeypadCell::Confirm, false));
+            assert_eq!(modal.submit(&mut ctrl, now), PinModalOutcome::Pending);
+            modal.fence_entry_after_action(now, false);
+            assert_eq!(modal.entered_len(), 0);
+            assert!(modal.native_focus_visible(KeypadCell::Cancel, modal.is_in_cooldown(&ctrl, now)));
+            assert!(!modal.native_focus_visible(KeypadCell::Confirm, true));
+        }
+
+        let remaining = ctrl.remaining_cooldown_secs(103);
+        assert!(remaining > 0);
+        assert!(!modal.push_key(PinInputKey::A, &ctrl, 103));
+        assert_eq!(modal.back_batch(103, false), PinModalOutcome::Cancelled);
+        assert_eq!(ctrl.remaining_cooldown_secs(103), remaining);
+        assert_eq!(ctrl.failed_attempts(), 3);
+
+        let mut reopened = PinLockModal::open(PinModalPurpose::VerifyToDisable, 104);
+        reopened.toggle_input_mode();
+        reopened.fence_entry_after_action(104, false);
+        assert_eq!(reopened.entered_len(), 0);
+        assert!(reopened.native_focus_visible(KeypadCell::Cancel, true));
+        assert!(!reopened.native_focus_visible(KeypadCell::Backspace, true));
+
+        // A compact 150% card keeps the same Quick-PIN utility target visible.
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(310.0, 390.0));
+        let (screen, footer) = pin_host_layout(viewport, 1.5, None);
+        let layout = native_pin_layout(screen, 1.5, PinInputMode::QuickPin).unwrap();
+        let compact = layout.compact.expect("short 150% card should reflow");
+        let confirm = compact.confirm(layout.card);
+        let right = Rect::from_min_max(
+            pos2(layout.inner.center().x + layout.gap * 0.5, confirm.top() - layout.gap - compact.cell_h),
+            pos2(layout.inner.right(), confirm.top() - layout.gap),
+        );
+        assert!(screen.contains_rect(right) && right.width() >= 34.0 && right.height() >= 34.0);
+        assert!(!right.intersect(confirm).is_positive() && !right.intersect(footer).is_positive());
+
+        // Move through the same visible recovery keys without reusing the draft
+        // after the release fence and expiry.
+        let retry_at = 103 + remaining;
+        assert!(!reopened.is_in_cooldown(&ctrl, retry_at));
+        reopened.toggle_input_mode();
+        reopened.focus = KeypadCell::Cancel;
+        assert!(reopened.native_focus_visible(KeypadCell::Cancel, false));
+        assert_eq!(reopened.apply_press(Press::Move(Dir::Up), &mut ctrl, retry_at).0, PinModalOutcome::Pending);
+        assert!(reopened.native_focus_visible(KeypadCell::Digit(9), false));
+        assert_eq!(reopened.entered_len(), 0);
     }
 
     #[test]
