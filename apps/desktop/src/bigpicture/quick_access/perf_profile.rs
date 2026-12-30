@@ -490,6 +490,12 @@ impl FpsSelection {
 
     fn enabled(self) -> bool { self.selected != FpsLimit::Off }
 
+    // A readback belongs to the choice actually painted in this frame, not
+    // the newly accepted preference (or a different remembered Off value).
+    fn receipt_target(self, current: Option<Self>) -> Option<FpsLimit> {
+        (current == Some(self)).then_some(self.selected)
+    }
+
     fn edit(self, rail: Option<FpsLimit>, disabled: Option<bool>, limits: &[FpsLimit]) -> Option<FpsLimit> {
         let next = match (rail, disabled) {
             // A single input intent owns the frame. Never persist two partial
@@ -5500,14 +5506,22 @@ impl Panel {
                         if rail == Some(next) { remember_fps_rail_edit(rows.ui.ctx(), next); }
                         rows.ui.ctx().request_repaint();
                     }
-                }
-                if !scope_changed && !scope_transition && live_scope
-                    && native_context.is_some_and(|context| Some(context.app) == active_app)
-                {
-                    let target = self.store.active_profile(active_app).fps_limit;
-                    let (source, phase, refresh) = native.frame_limit_for_paint(target, Instant::now());
-                    if let Some(delay) = refresh { rows.ui.ctx().request_repaint_after(delay); }
-                    fps_receipt = Some(super::perf_status::frame_limit_caption(target, source, phase));
+                    if !scope_changed && !scope_transition && live_scope
+                        && native_context.is_some_and(|context| Some(context.app) == active_app)
+                    {
+                        // The rail and switch above were drawn from selection.
+                        // An edit can already have advanced the store, while
+                        // native was sampled before the edit. Do not pair that
+                        // old presentation with the new target's receipt.
+                        let current = FpsSelection::new(self.store.active_profile(active_app).fps_limit,
+                            self.store.remembered_fps(active_app), &limits);
+                        let (source, phase, refresh) = match selection.receipt_target(current) {
+                            Some(target) => native.frame_limit_for_paint(target, Instant::now()),
+                            None => (None, NativePerfPhase::Unavailable, None),
+                        };
+                        if let Some(delay) = refresh { rows.ui.ctx().request_repaint_after(delay); }
+                        fps_receipt = Some(super::perf_status::frame_limit_caption(selection.selected, source, phase));
+                    }
                 }
             } else {
                 let fps_delta = qa_choice(rows, step, qa_id("perf-profile-fps-limit"), icons::CHART_BAR,
@@ -7963,6 +7977,42 @@ mod uiw07_native_performance_tests {
         assert_eq!(enabled.edit(None,Some(true),&limits),Some(Off));
         assert_eq!(enabled.edit(Some(Fps40),None,&limits),Some(Fps40));
         assert_eq!(nearest_fps_limit(&limits,f32::NAN),None);
+    }
+
+    #[test]
+    fn w25h_fps_receipt_requires_the_choice_actually_painted() {
+        use FpsLimit::*;
+        let limits = finite_fps_limits();
+        let mut store = ProfileStore::default();
+        let snapshot = |store: &ProfileStore, app| FpsSelection::new(
+            store.active_profile(app).fps_limit, store.remembered_fps(app), &limits);
+        let game = Some(41);
+        store.update_active(None, |p| p.fps_limit = Fps120);
+        store.set_per_game_enabled(41, true);
+        store.update_active(game, |p| p.fps_limit = Fps60);
+        let drawn = snapshot(&store, game).unwrap();
+        for hz in [Some(120_000), Some(60_000), None] {
+            assert_eq!(drawn.receipt_target(snapshot(&store, game)), Some(Fps60));
+            assert!(fps_and_observed_refresh(drawn.resume, drawn.enabled(), hz).starts_with("60 FPS"));
+        }
+        // Input is accepted only once; the old visual choice is not allowed
+        // to display native feedback as if the new Off choice were painted.
+        let off = drawn.edit(None, Some(true), &limits).unwrap();
+        assert!(store.update_active(game, |p| p.fps_limit = off));
+        assert_eq!(drawn.receipt_target(snapshot(&store, game)), None);
+        let drawn_off = snapshot(&store, game).unwrap();
+        assert_eq!(drawn_off.receipt_target(snapshot(&store, game)), Some(Off));
+        assert_eq!(drawn_off.edit(None, Some(false), &limits), Some(Fps60));
+        assert!(store.update_active(game, |p| p.fps_limit = Fps60));
+        assert_eq!(drawn_off.receipt_target(snapshot(&store, game)), None);
+        // Switching to default does not import a prior game's remembered cap.
+        store.set_per_game_enabled(41, false);
+        assert_eq!(drawn.receipt_target(snapshot(&store, game)), None);
+        assert_eq!(snapshot(&store, game).unwrap().selected, Fps120);
+        let off60 = FpsSelection::new(Off, Some(Fps60), &limits).unwrap();
+        let off120 = FpsSelection::new(Off, Some(Fps120), &limits).unwrap();
+        assert_eq!(off60.receipt_target(Some(off120)), None);
+        assert_eq!(off60.receipt_target(None), None);
     }
 
     #[test]

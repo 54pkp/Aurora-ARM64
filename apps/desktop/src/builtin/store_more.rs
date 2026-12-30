@@ -258,6 +258,7 @@ pub(crate) struct NativeShelfPage {
 pub(crate) struct NativeShelfCard {
     pub(crate) item: store::Item,
     pub(crate) price_label: Option<String>,
+    pub(crate) discount: Option<u8>,
 }
 
 #[derive(Clone)]
@@ -328,16 +329,60 @@ impl NativeShelfRead {
     }
 }
 
+/// Native shelf and wishlist share one read-only query receipt. Keep the
+/// provider's literal paid label (ambiguous currency symbols are not guessed),
+/// never turn absent/contradictory pricing into Free or a detached promotion.
+pub(crate) fn native_query_offer(it: &QueryItem) -> Option<(String, u8)> {
+    let price = &it.price;
+    if it.coming_soon || price.discount > 100
+        || price.final_.is_some_and(|n| i64::try_from(n).is_err()) { return None; }
+    let formatted = it.formatted_price.as_deref().map(str::trim).filter(|text| !text.is_empty());
+    let raw_free = formatted.is_some_and(|text| crate::builtin::free_price_key(text).is_some());
+    if formatted.is_some_and(|text| !raw_free && !text.bytes().any(|byte| byte.is_ascii_digit())) {
+        return None;
+    }
+    if price.final_ == Some(0) && formatted.is_some_and(|text|
+        !raw_free && text.bytes().any(|byte| matches!(byte, b'1'..=b'9'))) {
+        return None;
+    }
+    let currency_valid = price.currency.len() == 3
+        && price.currency.bytes().all(|byte| byte.is_ascii_uppercase());
+    let package = it.package_id.is_some_and(|id| id != 0);
+    if it.is_free {
+        return (price.discount == 0 && price.final_.is_none_or(|n| n == 0))
+            .then(|| (t!("Free").to_owned(), 0));
+    }
+    if raw_free && price.final_.is_some_and(|n| n > 0) { return None; }
+    if (price.final_ == Some(0) && (package || raw_free || currency_valid
+        || formatted.is_some_and(|text| text.bytes().any(|byte| byte.is_ascii_digit()))))
+        || (raw_free && price.final_.is_none())
+    {
+        return (price.discount == 0 || price.discount == 100)
+            .then(|| (t!("Free").to_owned(), price.discount));
+    }
+    if price.discount == 100 { return None; }
+    let label = match formatted {
+        // Non-price captions such as "Unavailable" must not certify a sale.
+        Some(label) if label.bytes().any(|byte| byte.is_ascii_digit()) => label.to_owned(),
+        Some(_) => return None,
+        None if currency_valid => store::Price::format(price.final_.filter(|n| *n > 0)?, &price.currency),
+        None => return None,
+    };
+    Some((label, price.discount))
+}
+
 // Even a source-side surprise must not show a non-discounted "Special" or
 // a paid price that doesn't prove the current currency and ceiling.
 fn native_shelf_item_allowed(item:&QueryItem,kind:NativeShelf,limit:Option<u32>,currency:Option<&str>)->bool {
-    if item.app_id==0 || (kind==NativeShelf::Specials && item.price.discount==0)
+    if item.app_id==0 || (kind==NativeShelf::Specials
+        && !native_query_offer(item).is_some_and(|(_, discount)| discount > 0))
         || (kind==NativeShelf::ComingSoon && !item.coming_soon) {return false;}
     let Some(max)=limit else {return true;};
+    if native_query_offer(item).is_none() {return false;}
     let Some(code)=currency else {return false;};
     if item.coming_soon {return false;}
     if item.is_free {return item.price.final_.is_none_or(|n|n==0);}
-    let purchase_evidence=item.package_id.is_some() || item.formatted_price.as_deref().is_some_and(|s|!s.trim().is_empty());
+    let purchase_evidence=item.package_id.is_some_and(|id|id!=0) || item.formatted_price.as_deref().is_some_and(|s|!s.trim().is_empty());
     let iso=if item.price.currency.is_empty(){
         item.formatted_price.as_deref().and_then(super::infer_currency)
     }else{Some(item.price.currency.as_str())};
@@ -427,11 +472,10 @@ impl Store {
                     match visibility {
                         Some(true)=>{
                             let card=super::query_card(item.clone());
-                            let price_label=result_row_price(item).map(|p|p.0).or_else(|| {
-                                let label=card.price.label();
-                                (!label.is_empty()).then(||crate::builtin::localized_price_label(&label))
-                            });
-                            items.push(NativeShelfCard {item:card,price_label});
+                            let (price_label, discount) = native_query_offer(item).map_or_else(
+                                || (item.coming_soon.then(|| t!("Coming soon").to_owned()), None),
+                                |(label, discount)| (Some(label), Some(discount)));
+                            items.push(NativeShelfCard {item:card,price_label,discount});
                         },
                         None=>checking=true,
                         Some(false)=>{},
@@ -2303,6 +2347,46 @@ mod tests {
             demo: None,
             discount_ends: 0,
         }
+    }
+
+    #[test]
+    fn w52_m25h_native_offer_keeps_source_currency_free_bundle_and_unknown_atomic() {
+        let mut it=sample_query_item();
+        assert!(super::native_query_offer(&it).is_none());
+        it.price.discount=75;
+        assert!(super::native_query_offer(&it).is_none());
+        it.formatted_price=Some("Unavailable".into());
+        assert!(super::native_query_offer(&it).is_none());
+        it.price.final_=Some(0);
+        assert!(super::native_query_offer(&it).is_none(), "unavailable text is not a zero receipt");
+        it.package_id=Some(91);
+        it.price.discount=100;
+        assert!(super::native_query_offer(&it).is_none(), "region unavailable dominates the package id");
+        it.formatted_price=Some("$10.00".into());
+        assert!(super::native_query_offer(&it).is_none(), "contradictory positive label is not Free");
+        it.formatted_price=None;
+        assert_eq!(super::native_query_offer(&it),Some((i18n::t!("Free").to_owned(),100)));
+        it.price.final_=Some(499);
+        it.price.discount=20;
+        it.package_id=None; // a bundle may lack a single package ID
+        for label in ["$4.99","CDN$ 4.99","4,99€","¥ 598.00","4 480₸"] {
+            it.formatted_price=Some(label.to_owned());
+            assert_eq!(super::native_query_offer(&it),Some((label.to_owned(),20)));
+        }
+        it.formatted_price=Some("Free".into());
+        assert!(super::native_query_offer(&it).is_none());
+        it.formatted_price=None;
+        it.price.currency="EUR".into();
+        assert_eq!(super::native_query_offer(&it),Some((store::Price::format(499,"EUR"),20)));
+        it.coming_soon=true;
+        assert!(super::native_query_offer(&it).is_none());
+        assert!(!super::native_shelf_item_allowed(&it,super::NativeShelf::Specials,None,None));
+        it.coming_soon=false;
+        assert!(!super::native_shelf_item_allowed(&it,super::NativeShelf::Specials,Some(500),Some("USD")));
+        it.package_id=Some(91);
+        assert!(super::native_shelf_item_allowed(&it,super::NativeShelf::Specials,Some(500),Some("EUR")));
+        it.is_free=true;it.price.final_=None;it.price.discount=0;
+        assert_eq!(super::native_query_offer(&it),Some((i18n::t!("Free").to_owned(),0)));
     }
 
     #[test]
