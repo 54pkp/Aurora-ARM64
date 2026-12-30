@@ -1363,9 +1363,10 @@ mod tests {
         use std::time::Duration;
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let ms = Duration::from_millis;
         let tick = 1.0 / 120.0;
-        let paint_frame = |n, ring: &SteamFocusRingAnim, deadlines: [Option<Duration>; 3]| {
+        let mut paint_frame = |n, ring: &SteamFocusRingAnim, deadlines: [Option<Duration>; 3]| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     time: Some(f64::from(n) / 120.0),
@@ -1389,7 +1390,7 @@ mod tests {
                     pacer.plan_repaint(0).apply(ui.ctx());
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output
                 .viewport_output
                 .get(&egui::ViewportId::ROOT)

@@ -189,6 +189,7 @@ mod tests {
 
     fn run_shapes(screen: Rect, mut draw: impl FnMut(&Painter)) -> Vec<Shape> {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut fonts = egui::FontDefinitions::default();
         let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
         for family in [w::font_bold(12.0).family, egui::FontFamily::Name("bold".into())] {
@@ -202,7 +203,7 @@ mod tests {
             },
             |ui| draw(ui.painter()),
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut flat = Vec::new();
         for clipped in &out.shapes {
             collect_shape(&clipped.shape, &mut flat);
