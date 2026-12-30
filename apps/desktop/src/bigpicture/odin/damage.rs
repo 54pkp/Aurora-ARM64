@@ -1022,6 +1022,80 @@ mod tests {
     }
 
     #[test]
+    fn m28w_native_notice_tail_and_focus_exit_have_one_timer_and_one_clear() {
+        use crate::bigpicture::{focus::{Focus, Place}, odin::{
+            native_notice_wait, paint_ingame_toasts_scoped, visible_notices,
+        }, system::notif_rules::ToastCorner};
+        use std::time::Duration;
+
+        for steam in [false, true] {
+            let ctx = egui::Context::default();
+            // A bundled synthetic font is sufficient for the two test labels.
+            let mut fonts = egui::FontDefinitions::default();
+            let faces = fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(ui::widgets::font_semibold(15.0).family, faces);
+            ctx.set_fonts(fonts);
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 480.0));
+            let row = Rect::from_min_size(egui::pos2(30.0, 60.0), egui::vec2(120.0, 48.0));
+            let key = egui::Id::new("m28w-synthetic-row");
+            let theme = ui::Theme::default();
+            let mut focus = Focus::default();
+            focus.current = Some(key);
+            let notices = [crate::app::Toast::feedback_for_test("Saved", "Local fixture", 10.0)];
+            let mut damage = Damage::default();
+            let idle_cutoff = Duration::from_millis(40); // Drawer's production idle gate.
+            let mut frame = |now, row_active| {
+                let visible: Vec<_> = visible_notices(&notices, now, false).collect();
+                let host_wait = native_notice_wait(&visible, steam, false, true);
+                let blocked_wait = native_notice_wait(&visible, steam, false, false);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), ..Default::default()
+                }, |ui| {
+                    if row_active {
+                        focus.begin(ui, None, false);
+                        focus.item(ui, key, row, screen, Place::Page);
+                    } else {
+                        focus.pause_frame();
+                    }
+                    focus.paint_ring(ui, &theme, 1.0, 6.0, screen);
+                    let _ = paint_ingame_toasts_scoped(ui, screen, &visible, &theme, true, 0.0,
+                        ToastCorner::TopRight, None, None, steam, false);
+                });
+                let egui_wait = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                let ppp = out.pixels_per_point;
+                let primitives = ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+                let prepared = damage.prepare_sized(primitives, ppp, [800, 480], &out.textures_delta,
+                    None, egui_wait >= idle_cutoff).is_some();
+                out.textures_delta.clear();
+                (prepared, host_wait, blocked_wait, egui_wait)
+            };
+
+            // Warm the UI/font atlas, then leave the focused row while the toast stays.
+            frame(8.0, true);
+            frame(8.5, true);
+            frame(9.0, false);
+            frame(9.5, false);
+            let (changed, slot_wait, blocked_wait, egui_wait) = frame(9.875, false);
+            assert!(changed, "a genuinely different fade sample reaches the painter");
+            assert!(slot_wait.is_some_and(|d| !d.is_zero() && d < idle_cutoff));
+            assert_eq!(blocked_wait, Some(Duration::from_millis(125)));
+            assert!(egui_wait >= idle_cutoff, "the card did not arm a second fast draw");
+
+            // The next drawable callback is late. Clear the last real pixels once;
+            // a missed sample does not buy another scheduled event or an extra buffer.
+            let (clear, host, blocked, _) = frame(10.03125, false);
+            assert!(clear);
+            assert_eq!((host, blocked), (None, None));
+            for now in [10.0625, 10.25, 18.0] {
+                let (prepared, host, blocked, _) = frame(now, false);
+                assert!(!prepared);
+                assert_eq!((host, blocked), (None, None));
+            }
+            assert!(frame(18.125, true).0, "first returning focus pixels are not parked");
+        }
+    }
+
+    #[test]
     fn m25l_two_notices_hud_shrink_and_late_final_clear_share_one_slot() {
         use crate::bigpicture::{frame_pacer::native_notice_phase_wait, steam_skin_overlay::toast_opacity};
         use std::time::Duration;

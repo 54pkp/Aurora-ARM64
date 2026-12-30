@@ -3834,25 +3834,26 @@ fn notice_elapsed(until: f64, now: f64) -> Option<u32> {
     crate::shell::steam_notice_elapsed_deadline(until, now)
 }
 
-// Drive only the next visible fade boundary or expiry, not a full-rate idle loop.
-fn native_notice_delay(elapsed: u32, steam: bool, reduced: bool) -> Option<Duration> {
-    super::frame_pacer::native_notice_phase_wait(elapsed, NOTICE_MS, steam, reduced)
-}
-
-fn native_notice_pose(ctx: &Context, elapsed: u32, anchor: egui::Align2, steam: bool, reduced: bool)
-    -> Option<(f32, f32, Duration)> {
-    let delay = native_notice_delay(elapsed, steam, reduced)?;
+// Both the drawer and the passive host arm native_notice_wait before their
+// dirty/slot gate. Sampling the pose must not also arm an egui paint timer:
+// it would survive backpressure and classify an unchanged tail as active.
+fn native_notice_pose(elapsed: u32, anchor: egui::Align2, steam: bool, reduced: bool)
+    -> Option<(f32, f32)> {
+    if elapsed >= NOTICE_MS { return None; }
     if steam {
-        let pose = super::steam_skin_overlay::SteamToastPose::for_frame(ctx, elapsed, NOTICE_MS, anchor, reduced)?;
-        Some((pose.dx, pose.alpha, delay))
+        let pose = super::steam_skin_overlay::SteamToastPose::sample(elapsed, NOTICE_MS, anchor, reduced)?;
+        Some((pose.dx, pose.alpha))
     } else {
         let alpha = if reduced { 1.0 } else { super::steam_skin_overlay::toast_opacity(elapsed, NOTICE_MS) };
-        Some((0.0, alpha, delay))
+        Some((0.0, alpha))
     }
 }
 
 #[test]
 fn w12_native_notice_wake_uses_original_300ms_phases_and_reduced_motion() {
+    let native_notice_delay = |age, steam, reduced| {
+        super::frame_pacer::native_notice_slot_wait(age, NOTICE_MS, steam, reduced, true)
+    };
     let active = Some(super::frame_pacer::NATIVE_120HZ_INTERVAL);
     let d = |ms| Some(Duration::from_millis(ms));
     assert_eq!(native_notice_delay(0, true, false), active);
@@ -6431,8 +6432,7 @@ fn paint_ingame_toasts_scoped(
     }).collect();
 
     for (i, (&(toast, elapsed), layout)) in toasts.iter().zip(&layouts).enumerate() {
-        let Some((dx, alpha, delay)) = native_notice_pose(ui.ctx(), elapsed, anchor, steam, reduced) else { continue };
-        ui.ctx().request_repaint_after(delay);
+        let Some((dx, alpha)) = native_notice_pose(elapsed, anchor, steam, reduced) else { continue };
         let available = if from_top { hi - cursor_y } else { cursor_y - lo };
         let budget = ingame_notice_budget(available, layout.minimum_height(),
             layouts[i + 1..].iter().map(|l| (l.minimum_height(), l.short_height())));
