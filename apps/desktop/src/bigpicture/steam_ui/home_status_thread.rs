@@ -105,6 +105,34 @@ pub(in crate::bigpicture) fn draw_home_scoped_with_prefix(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_control(
+    bp: &mut BigPicture, ui: &Ui, s: f32, dim: Color32, left: f32, y: f32, width: f32,
+    bounds: Rect, id: Id, label: String, active: bool,
+    activate: &mut impl FnMut(&BigPicture, &Ui, Id, Rect, Rect, &crate::bigpicture::focus::Hit, bool, bool) -> bool,
+) -> (Rect, bool) {
+    let p = ui.painter().with_clip_rect(bounds);
+    let mut job = egui::text::LayoutJob::simple(label.clone(), w::font(19.0 * s), Color32::WHITE,
+        (width - 20.0 * s).max(1.0));
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    let height = (48.0 * s).max(galley.size().y + 16.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
+    let controller = active && bp.recording_fresh_a && bp.focus.controller_press_on(id)
+        && bp.focus.last_dir.is_none() && !bp.focus.moved;
+    if !active && bp.focus.current == Some(id) { bp.focus.take_press(); }
+    let hit = bp.focus.item(ui, id, rect, if active { bounds } else { Rect::NOTHING }, Place::Page);
+    if let Some(response) = &hit.response {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, active, &label));
+    }
+    p.rect_filled(rect, CornerRadius::ZERO,
+        if hit.focused && active { Color32::from_rgb(68, 100, 135) } else { Color32::from_rgb(42, 52, 68) });
+    p.galley(rect.center() - galley.size() * 0.5, galley, if active { Color32::WHITE } else { dim });
+    if hit.focused && active { bp.focus.ring_around(rect, 0.0); }
+    let accepted = activate(bp, ui, id, rect, bounds, &hit, active, controller);
+    (rect, accepted)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_with_prefix(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
     stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool, stable_history:bool,
@@ -165,22 +193,10 @@ fn draw_with_prefix(
     }
     let mut output = None;
     if let Some((action, label)) = control {
-        let mut job = egui::text::LayoutJob::simple(label, w::font(19.0 * s), Color32::WHITE,
-            (width - 20.0 * s).max(1.0));
-        job.wrap.break_anywhere = true;
-        let galley = p.layout_job(job);
-        let height = (48.0 * s).max(galley.size().y + 16.0 * s);
-        let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
         let id = if stable_history {history_anchor(scope)}
             else{scope.with(("thread-button", stage as u8, revision))};
-        let controller = bp.recording_fresh_a && bp.focus.controller_press_on(id)
-            && bp.focus.last_dir.is_none() && !bp.focus.moved;
-        let hit = bp.focus.item(ui, id, rect, if active { bounds } else { Rect::NOTHING }, Place::Page);
-        p.rect_filled(rect, CornerRadius::ZERO,
-            if hit.focused { Color32::from_rgb(68, 100, 135) } else { Color32::from_rgb(42, 52, 68) });
-        p.galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
-        if hit.focused { bp.focus.ring_around(rect, 0.0); }
-        if activate(bp, ui, id, rect, bounds, &hit, active, controller) { output = Some(action); }
+        let (rect, accepted) = draw_control(bp, ui, s, f.t.text_dim, left, y, width, bounds, id, label, active, &mut activate);
+        if accepted { output = Some(action); }
         y = rect.bottom();
     }
     ((y - top + 36.0 * s).max(f.view.height()), output)
@@ -197,4 +213,37 @@ fn w52_status_notices_distinguish_unknown_zero_error_and_filtered() {
     assert!(!Stage::Empty.retryable());
     assert!(!Stage::Filtered.retryable());
     assert!(Stage::Error.retryable() && Stage::Changed.retryable() && Stage::Unknown.retryable());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m27y_status_thread_controls_respect_min_hit_target_and_inactive_guard() {
+    let scope = Id::new("w52-m27y-status-thread-control");
+    let id = history_anchor(scope);
+    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+    for scale in [0.85_f32, 1.0, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(id);
+        for (active, expected) in [(false, false), (true, true)] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), focused: true, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.by_pointer = false;
+                bp.recording_fresh_a = true;
+                bp.focus.begin(ui, None, true);
+                let (rect, accepted) = draw_control(
+                    &mut bp, ui, scale, Color32::GRAY, 24.0, 60.0, 320.0, view,
+                    id, "Load older comments".into(), active,
+                    &mut |_, _, _, r, b, hit, act, ctrl| act && ctrl && hit.activated && b.contains_rect(r),
+                );
+                assert!(rect.height() >= paint::MIN_HIT_TARGET_PX, "min hit target at scale {scale}");
+                assert_eq!(accepted, expected, "active={active} at scale {scale}");
+                bp.focus.end(&[id], id);
+            });
+            out.textures_delta.clear();
+        }
+    }
 }

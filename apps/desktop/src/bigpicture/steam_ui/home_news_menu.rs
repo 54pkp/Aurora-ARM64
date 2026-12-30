@@ -163,6 +163,7 @@ struct State {
     drawn: Vec<Witness>,
     menu: Option<Menu>,
     back_restore: Option<(u64, Menu)>,
+    back_fence: Option<u64>,
     prefs: Preference,
     pending: Option<PendingEdit>,
     restore: Option<(Rect, u64)>,
@@ -175,7 +176,7 @@ struct State {
 impl State {
     fn new(scope: Scope, frame: u64, prefs: Preference) -> Self {
         Self { scope, frame, prior: Vec::new(), drawn: Vec::new(), menu: None, back_restore: None,
-            prefs, pending: None, restore: None, previous_restore: None,
+            back_fence: None, prefs, pending: None, restore: None, previous_restore: None,
             start: false, fresh: false, retired: false, hidden_in_feed: false }
     }
     fn advance(&mut self, frame: u64, start: bool, fresh: bool) {
@@ -551,19 +552,45 @@ fn back_matches(state: &State, current: Option<&Scope>, frame: u64) -> bool {
         && state.menu.as_ref().is_some_and(|m| m.painted == state.frame && m.painted_rect.is_some())
 }
 
+fn back_fence_blocks(state: &State, current: Option<&Scope>, frame: u64, repeat_escape: bool) -> bool {
+    let Some(fence) = state.back_fence else { return false; };
+    current == Some(&state.scope) && state.menu.is_none() && frame >= fence
+        && (frame == fence || (frame - fence <= 1 && repeat_escape))
+}
+
 pub(in crate::bigpicture) fn consume_back(bp: &mut BigPicture, ctx: &egui::Context, app: &SteamApp) -> bool {
     let id = state_id(ctx);
     let Some(mut state) = ctx.data_mut(|d| take_home_temp::<State>(d, id)) else { return false; };
-    if !super::super::super::handoff::focused(ctx)
-        || !back_matches(&state, scope(bp, app).as_ref(), ctx.cumulative_frame_nr()) { return false; }
+    let frame = ctx.cumulative_frame_nr();
+    let current = scope(bp, app);
+    if !super::super::super::handoff::focused(ctx) {
+        return false;
+    }
+    let repeat_escape = ctx.input(|i| i.raw.events.iter().any(|e| matches!(e,
+        egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: true, .. })));
+    if back_fence_blocks(&state, current.as_ref(), frame, repeat_escape) {
+        // Swallow held/repeated Back after closing the context menu so it does
+        // not fall through to consume_steam_home_back or trigger an old action.
+        bp.focus.take_press();
+        bp.recording_fresh_a = false;
+        state.back_fence = Some(frame);
+        state.frame = frame;
+        state.retired = true;
+        ctx.data_mut(|d| d.insert_temp(id, state));
+        ctx.request_repaint();
+        return true;
+    }
+    if !back_matches(&state, current.as_ref(), frame) { return false; }
     let menu = state.menu.take().expect("checked menu");
     // The model for this frame has not been seen yet. Quarantine input now,
     // but only restore the original card once begin() rechecks its witness.
     close_menu(bp, &menu, false);
-    state.back_restore = Some((ctx.cumulative_frame_nr(), menu));
+    bp.recording_fresh_a = false;
+    state.back_restore = Some((frame, menu));
+    state.back_fence = Some(frame);
     state.retired = true;
     // B is handled before Home's draw; keep this retirement through the pass.
-    state.frame = ctx.cumulative_frame_nr();
+    state.frame = frame;
     state.drawn.clear();
     state.prior.clear();
     ctx.data_mut(|d| d.insert_temp(id, state));
@@ -1223,5 +1250,22 @@ mod tests {
         assert!(!back_matches(&state, Some(&other), 13));
         assert!(!back_matches(&state, Some(&current), 14));
         assert!(!back_matches(&state, None, 13));
+    }
+
+    #[test]
+    fn w52_m27y_news_menu_held_back_fence_blocks_repeat_without_old_action() {
+        let scope = Scope { owner: 42, login: 1, launch: 2, visit: 3, country: "us".into(), language: "english" };
+        let other = Scope { visit: 4, ..scope.clone() };
+        let mut state = State::new(scope.clone(), 20, Preference { root: PathBuf::new(), value: None });
+        assert!(!back_fence_blocks(&state, Some(&scope), 20, true));
+        state.back_fence = Some(20);
+        // Same-frame duplicate B or next-frame held Escape repeat is fenced.
+        assert!(back_fence_blocks(&state, Some(&scope), 20, false));
+        assert!(back_fence_blocks(&state, Some(&scope), 21, true));
+        // Fresh non-repeat Escape on next frame, later frame, or different scope is not fenced.
+        assert!(!back_fence_blocks(&state, Some(&scope), 21, false));
+        assert!(!back_fence_blocks(&state, Some(&scope), 22, true));
+        assert!(!back_fence_blocks(&state, Some(&other), 21, true));
+        assert!(!back_fence_blocks(&state, None, 21, true));
     }
 }
