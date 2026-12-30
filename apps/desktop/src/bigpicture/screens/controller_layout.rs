@@ -783,25 +783,62 @@ impl ActionSetContext {
         self.overview_set_proof(visit, index)
     }
 
-    fn overview_set_label(&self, index: usize) -> Option<String> {
-        let set = self.sets.get(index)?;
-        let name = summary_caption(&set.name);
-        let title = summary_caption(&set.title);
-        let label = if title.is_empty() {
-            name
-        } else if title != name && !name.is_empty() &&
-            self.sets.iter().enumerate().any(|(i, other)|
-                i != index && self.presentable(i) && summary_caption(&other.title) == title) {
-            format!("{title} · {name}")
-        } else {
-            title
-        };
-        (!label.is_empty()).then_some(label)
+    fn overview_set_labels(&self) -> Vec<Option<String>> {
+        let mut name_count = BTreeMap::new();
+        for set in &self.sets {
+            *name_count.entry(set.name.as_str()).or_insert(0usize) += 1;
+        }
+        let present: Vec<_> = self.sets.iter().map(|set|
+            !set.is_layer && !set.name.is_empty() && name_count[set.name.as_str()] == 1
+        ).collect();
+        let titles: Vec<_> = self.sets.iter().map(|set| summary_caption(&set.title)).collect();
+        let mut title_count = BTreeMap::new();
+        for (title, &show) in titles.iter().zip(&present) {
+            if show { *title_count.entry(title.as_str()).or_insert(0usize) += 1; }
+        }
+        let mut labels: Vec<_> = self.sets.iter().zip(&titles).zip(&present).map(|((set, title), &show)| {
+            let name = summary_caption(&set.name);
+            let repeats = title_count.get(title.as_str()).copied().unwrap_or(0) > usize::from(show);
+            let label = if title.is_empty() {
+                name
+            } else if *title != name && !name.is_empty() && repeats {
+                format!("{title} · {name}")
+            } else {
+                title.clone()
+            };
+            (!label.is_empty()).then_some(label)
+        }).collect();
+
+        // Appending a name can itself collide with an authored title. Number
+        // just the colliding presentable labels in source order, before any
+        // line wrapping or truncation. Don't reuse an authored number prefix.
+        let mut counts = BTreeMap::new();
+        let mut used = BTreeSet::new();
+        for (label, &show) in labels.iter().zip(&present) {
+            if let Some(label) = label {
+                if show { *counts.entry(label.clone()).or_insert(0usize) += 1; }
+                if let Some((number, _)) = label.strip_prefix('#').and_then(|s| s.split_once(" · "))
+                    && let Ok(number) = number.parse::<usize>() {
+                    used.insert(number);
+                }
+            }
+        }
+        let mut number = 1usize;
+        for (label, &show) in labels.iter_mut().zip(&present) {
+            if let Some(label) = label && show && counts[label.as_str()] > 1 {
+                while used.contains(&number) { number += 1; }
+                *label = format!("#{number} · {label}");
+                number += 1;
+            }
+        }
+        labels
     }
 
-    fn editor_set_label(&self, cfg: &GameControllerConfig, index: usize) -> String {
-        // Keep the same source-backed disambiguation as the overview pills.
-        let label = self.overview_set_label(index).unwrap_or_else(|| t!("Unknown").into());
+    fn overview_set_label(&self, index: usize) -> Option<String> {
+        self.overview_set_labels().get_mut(index)?.take()
+    }
+
+    fn editor_set_label(&self, cfg: &GameControllerConfig, index: usize, label: &str) -> String {
         if self.selected(cfg) == Some(index) {
             let active = self.endpoint.is_some() && self.actor_login != 0
                 && self.scope.get("game").and_then(|v| v.as_u64()).and_then(|app| AppId::try_from(app).ok())
@@ -811,7 +848,7 @@ impl ActionSetContext {
             let status = if active { t!("Active") } else { t!("Saved") };
             format!("{status}: {label}")
         } else {
-            label
+            label.to_owned()
         }
     }
 
@@ -4672,6 +4709,17 @@ fn axis_paint_proof(visit:Visit,identity:&serde_json::Value,endpoint:&NativeEndp
         identity.to_string(),endpoint.id(),endpoint.generation(),stamp,serde_json::to_string(&tuning).ok()?)))
 }
 
+// Device/ownership witnesses are polled in native gyro review. Revalidate
+// even without platform input, but let the dropdown drive its own animation
+// and input repaints instead of requesting an immediate frame while idle.
+fn config_choice_repaint(ctx: &egui::Context, native_gyro_idle: bool) {
+    if native_gyro_idle {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    } else {
+        ctx.request_repaint();
+    }
+}
+
 fn axis_review_surface_ready(bp:&BigPicture,ui:&Ui)->bool{
     use crate::bigpicture::steam_ui::controller::axis_review_input_live;
     interactive(bp,ui) && axis_review_input_live(ui)
@@ -8092,12 +8140,12 @@ fn draw_steam_configurator_editor(
             if let Some(reason)=action_reason {
                 y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,reason);
             }
-            for (idx, _) in action_sets.as_ref().into_iter().flat_map(|ctx|ctx.sets.iter().enumerate()) {
+            for (idx, label) in action_sets.as_ref().into_iter().flat_map(|ctx|ctx.overview_set_labels().into_iter().enumerate()) {
                 let ctx = action_sets.as_ref().expect("iterating real action sets");
-                let name = ctx.editor_set_label(cfg, idx);
+                let plain=label.unwrap_or_else(|| t!("Unknown").into());
+                let name = ctx.editor_set_label(cfg, idx, &plain);
                 let gear = ctx.overview_set_proof(scope, idx).map(ReviewOrigin::EditorActionSetGear);
                 let base=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
-                let plain=ctx.overview_set_label(idx).unwrap_or_else(|| t!("Unknown").into());
                 let active=format!("{}: {plain}",t!("Active"));
                 let saved_label=format!("{}: {plain}",t!("Saved"));
                 let row_h=cfg_paint::actionset_card_height_variants(
@@ -9956,9 +10004,9 @@ pub(super) fn overview_summary_scoped(
                 }
             }
             let selected = ctx.selected(&cfg);
-            for i in 0..ctx.sets.len() {
+            for (i, label) in ctx.overview_set_labels().into_iter().enumerate() {
                 if !ctx.presentable(i) { continue; }
-                if let Some(label) = ctx.overview_set_label(i) {
+                if let Some(label) = label {
                     let label = if ctx.browse_default {
                         format!("{} · {label}", t!("Official Game Default"))
                     } else { label };
@@ -11703,6 +11751,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             bp.settings.layout=picker;
             return Some(f.view.height());
         }
+        let mut native_gyro_idle = false;
         if let Some(review)=picker.config_review.as_ref() {
             if client::STANDALONE_ARM && matches!(review.kind,ReviewKind::Native(source,_) if ((source as u8)>=8 || digital_trigger_side(source).is_some())
                 && !native_touch_source_current(review.endpoint.as_ref(),source)){
@@ -11978,10 +12027,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         picker.back();
                     }
                 }
+                SpDropdownOutcome::Open => native_gyro_idle = is_native_gyro,
                 _=>{},
             }
         } else {picker.back();}
-        ui.ctx().request_repaint();
+        config_choice_repaint(ui.ctx(), native_gyro_idle);
         bp.settings.layout=picker;
         return Some(f.view.height());
     }
@@ -14911,6 +14961,115 @@ mod tests {
     }
 
     #[test]
+    fn w53_action_set_expanded_caption_collision_keeps_real_focus_proofs() {
+        use crate::bigpicture::{focus::Focus, steam_ui::controller as c};
+        use sha2::{Digest, Sha256};
+        let title = "Very long synthetic title with matching words ".repeat(3).trim_end().to_owned();
+        let matching = format!("{title} · Walk");
+        let fixture = format!(r##""controller_mappings" {{
+            "controller_type" "fixture"
+            "actions" {{
+                "Walk" {{ "title" "{title}" }}
+                "Pilot" {{ "title" "{title}" }}
+                "Label" {{ "title" "{matching}" }}
+                "Other" {{ "title" "#1 · Authored prefix" }}
+            }}
+            "preset" {{ "name" "Walk" }}
+            "preset" {{ "name" "Pilot" }}
+            "preset" {{ "name" "Label" }}
+            "preset" {{ "name" "Other" }}
+        }}"##);
+        let document = LayoutDocument::parse(&fixture).unwrap();
+        let text = document.write();
+        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let (_, sets) = client::parse_vdf_summary(&text);
+        let source = ActionSetContext {
+            document, digest: digest.clone(), device: None, endpoint: None, sets,
+            choice: BindingChoice::Auto, revision: 1,
+            scope: serde_json::json!({"account":1,"game":2,"device":{"id":"one"},"layout_sha256":digest}),
+            install: None, root: PathBuf::new(), preferences: 0, actor_login: 1, ui_login: 1,
+        };
+        let index = |name: &str| source.sets.iter().position(|s| s.name == name).expect("real source");
+        let walk = index("Walk");
+        let label = index("Label");
+        let visit = Visit { owner: 1, game: 2, opened: 3 };
+        let prove = |i| source.overview_set_proof(visit, i).expect("independent proof");
+        let labels = source.overview_set_labels();
+        let caption = |i: usize| labels[i].as_deref().expect("real caption");
+        assert_ne!(caption(walk), caption(label));
+        for i in [walk, label] {
+            assert!(caption(i).starts_with('#') && !caption(i).starts_with("#1 · "));
+            assert!(caption(i).ends_with(&matching));
+            assert_eq!(action_index_for_overview(&source, visit, prove(i)), Some(i));
+            assert_eq!(source.editor_set_label(&GameControllerConfig::default(), i, caption(i)), caption(i));
+        }
+        assert_eq!(caption(index("Pilot")), format!("{title} · Pilot"));
+        assert_eq!(caption(index("Other")), "#1 · Authored prefix");
+        let mut ambiguous = source.clone();
+        ambiguous.sets.push(source.sets[walk].clone());
+        assert!(!ambiguous.presentable(walk));
+        assert!(ambiguous.overview_set_proof(visit, walk).is_none());
+        assert_eq!(action_index_for_overview(&ambiguous, visit, prove(walk)), None);
+
+        let model = c::ControllerOverviewModel {
+            app_id: 2, game_title: "Synthetic game", steam_input_preference: c::ControllerInputPreference::Enabled,
+            virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+            device_preset_label: None, observed: None, layout_name: "Fixture layout", can_edit: true,
+            can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
+            quick: Some(c::ControllerQuickSummary {
+                extended_buttons_enabled: false, rear_origin: c::RearBindingOrigin::EndpointProven,
+                rear_scope_proof: None, rear_input_missing: false,
+                rear_bindings: ["A","B","X","Y"].map(str::to_owned),
+                r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
+                gyro_mode: "Off".into(), gyro_note: None, gyro_proof: None, odin_test: None,
+                odin_overview: None, action_sets: (0..labels.len()).map(|i|
+                    c::ActionSetPill { proof: Some(prove(i)), label: caption(i).to_owned() }).collect(),
+                active_action_set: None, saved_layout: None, axes: None,
+            }),
+        };
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 2400.0));
+        for scale in [1.0, 1.5] {
+            for i in [walk, label] {
+                for pointer in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let mut focus = Focus::default();
+                    let id = c::overview_action_set_id(2, Some(prove(i)));
+                    let mut target = None;
+                    let mut action = None;
+                    for (frame, time) in [1.0, 1.1, 1.2].into_iter().enumerate() {
+                        let events = if let Some(pos) = target.filter(|_| pointer && frame != 0) {
+                            vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                                pos, button: egui::PointerButton::Primary, pressed: frame == 1,
+                                modifiers: egui::Modifiers::NONE,
+                            }]
+                        } else { vec![] };
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(view), time: Some(time), events, ..Default::default()
+                        }, |ui| {
+                            if !pointer { focus.current = Some(id); }
+                            focus.begin(ui, None, !pointer && frame == 2);
+                            action = c::draw_controller_overview_mode(ui, &mut focus, view, 0.0, scale, &model, None).1;
+                        });
+                        textures.finish(&mut out);
+                        if frame == 0 {
+                            let response = ctx.read_response(id).expect("real pill response");
+                            assert!(view.contains_rect(response.rect));
+                            target = Some(response.rect.center());
+                            for index in [walk, label] {
+                                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                                    if t.galley.text() == caption(index))), "caption {index} at {scale}");
+                            }
+                        }
+                        if frame < 2 { assert_eq!(action, None); }
+                    }
+                    assert_eq!(action, Some(c::ControllerOverviewAction::SelectActionSet(Some(prove(i)))));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w10_action_sets_use_document_identity_not_three_demo_slots() {
         use sha2::{Digest, Sha256};
 
@@ -14965,11 +15124,11 @@ mod tests {
         assert_ne!(menu.overview_set_label(0), menu.overview_set_label(1));
         let mut saved = GameControllerConfig::default();
         saved.action_set_scope = menu.identity(0);
-        assert_eq!(menu.editor_set_label(&saved, 0), format!("{}: Shared title · Walk", t!("Saved")));
-        assert_eq!(menu.editor_set_label(&saved, 1), "Shared title · Pilot");
+        assert_eq!(menu.editor_set_label(&saved, 0, &menu.overview_set_label(0).unwrap()), format!("{}: Shared title · Walk", t!("Saved")));
+        assert_eq!(menu.editor_set_label(&saved, 1, &menu.overview_set_label(1).unwrap()), "Shared title · Pilot");
         let mut untitled = menu.clone();
         untitled.sets[1].title.clear();
-        assert_eq!(untitled.editor_set_label(&saved, 1), "Pilot");
+        assert_eq!(untitled.editor_set_label(&saved, 1, &untitled.overview_set_label(1).unwrap()), "Pilot");
         assert_eq!(action_index_for_overview(&menu, visit, walk), Some(0));
         assert_eq!(action_index_for_overview(&menu, visit, pilot), Some(1));
         assert_eq!(menu.overview_set_proof(visit, 2), None); // Layer has no pill.
@@ -17728,6 +17887,48 @@ mod w25_native_card_tests {
         ] {
             assert!(replacement.is_some());
             assert_ne!(replacement,Some(good));
+        }
+    }
+
+    #[test]
+    fn w53_native_gyro_review_idle_revalidates_without_an_immediate_frame() {
+        use crate::bigpicture::{focus::Focus, steam_ui::primitives::{self, SpDropdownOutcome}};
+        let viewport = egui::ViewportId::ROOT;
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 1000.0));
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut focus = Focus::default();
+            let owner = Id::new("scoped-gyro-review");
+            let opener = owner.with("opener");
+            let options = ["As Mouse", "As Right Stick", "Cancel"];
+            for frame in 0..8 {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(view), time: Some(1.0 + f64::from(frame) * 0.25),
+                    focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, false);
+                    let outcome = primitives::sp_dropdown_overlay_owned(
+                        ui, &mut focus, view, "Gyro behavior", &options, 0, scale, owner, opener, false,
+                    );
+                    assert_eq!(outcome, SpDropdownOutcome::Open);
+                    config_choice_repaint(ui.ctx(), outcome == SpDropdownOutcome::Open);
+                });
+                textures.finish(&mut out);
+                let delay = out.viewport_output[&viewport].repaint_delay;
+                if frame >= 5 {
+                    assert!(!delay.is_zero() && delay <= std::time::Duration::from_millis(100),
+                        "settled review at {scale}: {delay:?}");
+                }
+            }
+            // Equivalent to terminal handling after a selection, cancellation,
+            // or switching a layer: publish its next frame immediately.
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), time: Some(4.0), focused: true,
+                ..Default::default()
+            }, |ui| config_choice_repaint(ui.ctx(), false));
+            textures.finish(&mut out);
+            assert!(out.viewport_output[&viewport].repaint_delay.is_zero());
         }
     }
 
