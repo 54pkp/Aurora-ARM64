@@ -909,6 +909,55 @@ mod tests {
     }
 
     #[test]
+    fn m24t_combined_drawers_hud_notice_configure_and_game_return() {
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        let old_size = [12, 8];
+        let new_size = [10, 8];
+        let clip = |[x0, y0, x1, y1]: [f32; 4]| {
+            let rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+            let mut mesh = Mesh::default();
+            mesh.add_colored_rect(rect, Color32::WHITE);
+            ClippedPrimitive { clip_rect: rect, primitive: Primitive::Mesh(mesh) }
+        };
+        let left = || clip([0., 0., 6., 8.]);
+        let right = || clip([9., 0., 12., 8.]);
+        let large_hud = || clip([0., 5., 6., 8.]);
+        let small_hud = || clip([0., 7., 2., 8.]);
+        let notice = || clip([8., 0., 12., 2.]);
+
+        assert!(damage.prepare_sized(vec![left(), large_hud(), notice()], 1., old_size,
+            &textures, None, false).is_some());
+        assert!(damage.prepare_sized(vec![right(), large_hud(), notice()], 1., old_size,
+            &textures, None, false).is_some());
+        assert!(damage.prepare_sized(vec![right(), large_hud(), notice()], 1., old_size,
+            &textures, None, true).is_none());
+
+        // The configure and HUD shrink occur on the same wake. The new
+        // right-hand strip still includes its last visible physical column.
+        let new = damage.prepare_sized(vec![right(), small_hud(), notice()], 1., new_size,
+            &textures, None, true).unwrap();
+        assert_eq!(viewport_raster_clip(&new[0], 1., [10, 8]), Some([9, 0, 10, 8]));
+        assert_eq!(viewport_raster_clip(&new[1], 1., [10, 8]), Some([0, 7, 2, 8]));
+
+        // Closing the drawer and expiring the toast must paint the entire
+        // remaining scene, then the HUD expiry commits exactly one clear.
+        let only_hud = damage.prepare_sized(vec![small_hud()], 1., new_size,
+            &textures, None, true).unwrap();
+        assert_eq!(only_hud.len(), 1);
+        assert_eq!(viewport_raster_clip(&only_hud[0], 1., [10, 8]), Some([0, 7, 2, 8]));
+        assert!(damage.prepare_sized(Vec::new(), 1., new_size, &textures, None, true).unwrap().is_empty());
+        assert!(damage.prepare_sized(Vec::new(), 1., new_size, &textures, None, true).is_none());
+
+        // A new layer cannot reuse the previous physical attachment after
+        // game return, even if its first scene is identical and empty.
+        damage.reset();
+        assert!(damage.prepare_sized(Vec::new(), 1., new_size, &textures, None, true).is_some());
+        assert!(damage.prepare_sized(Vec::new(), 1., new_size, &textures, None, true).is_none());
+        assert_eq!((damage.committed_frames, damage.suppressed_frames), (6, 3));
+    }
+
+    #[test]
     fn w52_hud_large_small_off_on_retires_full_scene_and_scale() {
         let mut damage = Damage::default();
         let textures = TexturesDelta::default();

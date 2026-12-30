@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap,BTreeSet,HashMap};
 use egui::{Id,Rect,Ui};
 use crate::app::FriendCategoryPrefs;
+pub(super) mod return_focus;
 
 pub(super) type Revision = (u64,u64,u64,u64);
 

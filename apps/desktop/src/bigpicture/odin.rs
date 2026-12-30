@@ -3197,7 +3197,11 @@ impl Drawer {
                 {
                     publish_native_replay_gate(ui.ctx(), view, Some(notice.key), notice_now, false);
                 }
-                let paint = quick_access::show_with_native_paint(bp, ui, &mut frame, screen);
+                // Preserve the original short compositor-paced budget, but let
+                // the QAM painter decide whether pixels are still animating.
+                let fast_native_motion = !instant_menus && self.drawer_opened_at
+                    .is_some_and(|at| (0.0..0.35).contains(&(now - at)));
+                let paint = quick_access::show_with_native_paint(bp, ui, &mut frame, screen, fast_native_motion);
                 quick_access::perf_profile::finish_native_refresh_retry_frame(ui.ctx(),
                     sound_front && drawer_focus && !shielded
                         && paint.as_ref().is_some_and(|p| p.can_publish(ui.ctx(), bp)));
@@ -3325,14 +3329,9 @@ impl Drawer {
                 self.drawer_opened_at = None;
                 ui.ctx().request_repaint();
             } else if bp.menu.is_some() || bp.quick_access.is_some() {
-                if !instant_menus
-                    && self.drawer_opened_at.is_some_and(|at| (now - at) < 0.35)
-                {
-                    ui.ctx().request_repaint();
-                } else {
-                    // Only schedule clock rollover while a drawer actually remains open.
-                    ui.ctx().request_repaint_after(Duration::from_secs(bp.sys_status.secs_until_next_minute.clamp(1, 60)));
-                }
+                // The painters own their motion and terminal frame. A recent
+                // open alone is not a reason to redraw a settled layer.
+                ui.ctx().request_repaint_after(Duration::from_secs(bp.sys_status.secs_until_next_minute.clamp(1, 60)));
             }
         });
         std::mem::swap(&mut bp.system, &mut root.system);

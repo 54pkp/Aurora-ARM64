@@ -29,7 +29,8 @@ pub enum ActiveSkin {
 
 impl ActiveSkin {
     /// Preserve older callers and fixture matching until their migration.
-    /// Keep the token distinct: the Decky adapter matches it before Steam.
+    /// Keep the token distinct for desktop style restoration and visual fixtures;
+    /// live Game Mode adapters must not use it to select a second palette.
     #[allow(non_upper_case_globals)]
     pub const AuroraDefault: Self = Self::LegacyCompatibility;
 

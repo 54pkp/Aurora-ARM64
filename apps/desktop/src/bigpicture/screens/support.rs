@@ -3,6 +3,7 @@ use super::*;
 use super::super::steam_skin::SpPalette;
 use egui::{Pos2, Stroke, StrokeKind};
 use model::{InstallState, SteamId, Visibility};
+mod detail;
 
 fn destination(app: Option<AppId>) -> Option<String> {
     const BASE: &str = "https://help.steampowered.com/en/wizard/";
@@ -453,12 +454,20 @@ fn visibility(value: Visibility) -> &'static str {
     }
 }
 
+fn local_text(p: &egui::Painter, pos: Pos2, width: f32, scale: f32, color: Color32, text: &str) -> Rect {
+    paint::wrapped(p, pos, text, w::font(21.0 * scale), color, width, usize::MAX)
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner: SteamId, app: Option<AppId>) -> f32 {
     let state = &f.app.state;
     let review_id = Id::unique("support-review-topic");
+    let detail_id = Id::unique("support-local-detail");
     if f.app.demo || super::super::identity::viewer(state) != Some(owner) || app == Some(0) {
         bp.support_pending = None;
-        ui.data_mut(|d| d.remove::<SupportReview>(review_id));
+        ui.data_mut(|d| {
+            d.remove::<SupportReview>(review_id);
+            d.remove::<detail::Panel>(detail_id);
+        });
         bp.back(f.now);
         return 0.0;
     }
@@ -491,10 +500,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         } else {
             f.t.text
         };
-        let r = paint::wrapped(ui.painter(), pos2(left, *y), text, w::font(21.0 * s), color, width, usize::MAX);
+        let r = local_text(ui.painter(), pos2(left, *y), width, s, color, text);
         *y = r.bottom() + 14.0 * s;
     };
     let key = |tag: &'static str| support_key(scope, tag);
+    let saved_detail = ui.data(|d| d.get_temp::<detail::Panel>(detail_id));
+    let active_detail = page_active && !bp.in_game() && bp.support_pending.is_none()
+        && app.is_some() && !app.is_some_and(|id| state.playing == Some(id) || state.launching == Some(id));
+    if saved_detail.is_some() && !active_detail {
+        ui.data_mut(|d| d.remove::<detail::Panel>(detail_id));
+    }
     // Global B clears the latch before this page draws. Consume its UI-only
     // record once to restore the real opener and let the host reveal that row.
     // This record alone cannot authorize Open or Copy.
@@ -631,9 +646,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     if let Some(id) = app {
         let mut games = f.app.local.games.iter().filter(|g| g.app_id == id);
         let game = games.next().filter(|_| games.next().is_none());
-        if let Some(label) = &topic {
-            line(&mut y, label);
-        }
         let install = game.map(|g| g.state);
         let found = if !bp.in_game() && install.is_some_and(complete_manifest) {
             check_folders(ui, f.app).ready.get().map(|rows| rows.contains_key(&id))
@@ -644,13 +656,60 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             .filter(|v| *v != InstallState::Unknown)
             .map(|v| i18n::tr_dyn(v.label()))
             .unwrap_or_else(|| t!("Unknown").into());
+        let install_issue = detail::InstallIssue::project(install, found);
+        let failure = detail::launch_failure(state, owner, id);
+        let panel = detail::Panel {
+            scope, epoch: login_epoch, visit: bp.page_focus_epoch,
+            install: install_issue, failure: failure.map(|(scope, _)| scope),
+        };
+        let opened = detail::expanded(saved_detail, panel, active_detail);
+        if !opened && let Some(label) = &topic {
+            line(&mut y, label);
+        }
         line(&mut y, &format!("{} · {label}", t!("Installed files")));
         if state.playing == Some(id) {
             line(&mut y, t!("In game"));
         } else if state.launching == Some(id) {
             line(&mut y, t!("Launching…"));
         } else {
+
+            if saved_detail.is_some() && !opened {
+                ui.data_mut(|d| d.remove::<detail::Panel>(detail_id));
+                if active_detail && bp.focus.current == Some(key("local-details-back")) {
+                    detail::restore_local_focus(bp, key("back"));
+                }
+            }
+            if opened {
+                if let Some((_, raw)) = failure {
+                    line(&mut y, t!("Launch failed"));
+                    if let Some(advice) = detail::launch_advice(raw) {
+                        line(&mut y, advice);
+                    }
+                }
+                if let Some(issue) = install_issue {
+                    line(&mut y, issue.advice());
+                }
+                // Same page scroller, with a second Back after the last line.
+                // The top Back and normal B still return to the prior page.
+                if detail::control(bp, ui, f, key("local-details-back"), &mut y,
+                    icons::CARET_LEFT, t!("Close")) && can_act
+                {
+                    ui.data_mut(|d| d.remove::<detail::Panel>(detail_id));
+                    detail::restore_local_focus(bp, key("local-details"));
+                    ui.ctx().request_repaint();
+                }
+                return y - top + 20.0 * s;
+            }
             line(&mut y, advice(install, found));
+            if active_detail && (install_issue.is_some() || failure.is_some())
+                && detail::control(bp, ui, f, key("local-details"), &mut y, icons::INFO, t!("Details"))
+                && can_act
+            {
+                ui.data_mut(|d| d.insert_temp(detail_id, panel));
+                bp.focus.take_press();
+                ui.ctx().request_repaint();
+                return y - top + 20.0 * s;
+            }
             let soundtrack = is_soundtrack_app(state, &f.app.local, id);
             local_action = local_game_action(id, install, found, soundtrack, bp.in_game());
         }

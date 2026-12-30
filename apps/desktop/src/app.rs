@@ -7432,6 +7432,13 @@ impl SteamApp {
         }
     }
 
+    pub(crate) fn may_warm_startup_home_art(&self) -> bool {
+        self.startup_scheduler.may_warm_home_art(
+            self.state.online(),
+            !self.demo && !self.hidden && !self.exiting,
+        )
+    }
+
     fn poll_startup_scheduler(&mut self, ctx: &egui::Context) {
         use crate::bigpicture::startup_scheduler::StartupTaskId;
         let now_ms = self.startup_boot.elapsed().as_millis() as u64;
@@ -11508,10 +11515,22 @@ impl eframe::App for SteamApp {
             }
         }
         let now_ms = self.startup_boot.elapsed().as_millis() as u64;
-        if self.startup_scheduler.mark_first_frame_painted(now_ms) {
-            // Wake once after the Phase 2 stagger offset so deferred theme sync runs
-            // even when the pointer/gamepad is idle right after boot.
-            ctx.request_repaint_after_for(std::time::Duration::from_millis(260), egui::ViewportId::ROOT);
+        let visible_root = ctx.viewport_id() == egui::ViewportId::ROOT
+            && frame.is_window_attached()
+            && !self.hidden
+            && !self.exiting
+            && ctx.input(|i| {
+                i.viewport().minimized != Some(true) && i.viewport().occluded != Some(true)
+            });
+        if self.startup_scheduler.observe_first_root_paint(now_ms, visible_root) {
+            // The existing ConnectSteamSession slot dispatches the local theme
+            // worker here. Arm its exact deadline once, even when ROOT is idle.
+            use crate::bigpicture::startup_scheduler::StartupTaskId;
+            if let Some(delay) = self.startup_scheduler
+                .background_due_in_ms(StartupTaskId::ConnectSteamSession, now_ms)
+            {
+                ctx.request_repaint_after_for(std::time::Duration::from_millis(delay), egui::ViewportId::ROOT);
+            }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.boot_net.is_some() {

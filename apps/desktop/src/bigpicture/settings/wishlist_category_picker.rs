@@ -1,6 +1,8 @@
 //! Explicit, visit-local wishlist category notification checklist.
 //! Private labels are borrowed only from the live backend snapshot for visible paint.
 use super::*;
+#[path = "wishlist_category_picker/actions.rs"]
+mod actions;
 use client::{WishlistCategory, WishlistCategoryEdit, WishlistCategoryReadout,
     WishlistCategoryResult, WishlistCategorySnapshot, WishlistCategoryWatch};
 use crate::bigpicture::{Press, focus::{Focus, Place}};
@@ -93,8 +95,9 @@ struct Surface {
     geometry: SettingsPickerGeometry,
     offset: f32,
     painted: Option<u64>,
-    presented: Option<(u64,Vec<RowModel>)>,
+    readback: actions::ReadbackMemory,
     blocked_contact: Option<u64>,
+    mixed_frame: Option<u64>,
     drag: Option<(egui::Pos2,egui::Pos2,bool)>,
     scroll_settle: bool,
     #[cfg(test)]
@@ -102,6 +105,13 @@ struct Surface {
 }
 
 impl Surface {
+    fn retire_contact(&mut self, frame: u64) {
+        self.blocked_contact = Some(frame);
+        self.drag = None;
+        self.focus.take_press();
+        self.focus.retire_drawer_pointer_for_repaint();
+    }
+
     fn continuous(&self, frame: u64) -> bool {
         self.painted.is_some_and(|last| last == frame || last.checked_add(1) == Some(frame))
     }
@@ -228,7 +238,20 @@ pub(super) fn capture(bp:&mut BigPicture,ctx:&egui::Context,
     if !valid||back {
         cancel(bp,ctx);
         SettingsDropdownFrame{blocks_background:true,..Default::default()}
-    }else{out}
+    } else {
+        let contact = ctx.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down()
+            || i.pointer.primary_released() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
+        // Include repeated/duplicate A: input_batch intentionally strips them
+        // from confirm, but they still contest a simultaneous pointer gesture.
+        let pad_edge = presses.iter().any(|(press, _)| matches!(press, Press::A | Press::Move(_)));
+        if actions::mixed_contact(contact, pad_edge) {
+            if let Some(picker) = bp.settings.listed_dropdown.wishlist_categories.as_mut() {
+                picker.surface.mixed_frame=Some(ctx.cumulative_frame_nr());
+            }
+            return SettingsDropdownFrame { blocks_background: true, ..Default::default() };
+        }
+        out
+    }
 }
 
 fn body_rect(ui: &Ui, screen: Rect) -> Option<Rect> {
@@ -246,7 +269,11 @@ fn message(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, text:&str) {
     let card=Rect::from_center_size(screen.center(),vec2(width,(g.size().y+32.0*s).min(screen.height())));
     let _=primitives::sp_modal_shell(ui,screen,card,1.0,None,s);
     ui.painter().with_clip_rect(card).galley(card.center()-g.size()*0.5,g,Color32::WHITE);
-    surface.presented=None;
+    // Preserve only last confirmed numeric model/logical focus, never use
+    // it to paint stale labels/counts or to dispatch while the watch is busy.
+    surface.readback.suspend();
+    surface.focus.take_press();
+    surface.focus.retire_drawer_pointer_for_repaint();
     surface.drag=None;
     surface.scroll_settle=false;
     // Keep the same real category focus/scroll while a confirmed reply is pending.
@@ -351,12 +378,13 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
             i.events.iter().any(|e|matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Cancel,..})))
     });
     let (geom_changed,retired)=surface.geometry.observe_surface(ctx,body,s,Some(row_h),contact);
-    let changed=surface.presented.as_ref().is_none_or(|(old_version,old)|*old_version!=version||old!=&items);
+    let changed=surface.readback.changed(version,&items);
     if changed||geom_changed {
         if contact {surface.blocked_contact=Some(frame);}
         surface.drag=None;
         surface.scroll_settle=false;
     }
+    let mixed=surface.mixed_frame==Some(frame)||actions::mixed_contact(contact,input.confirm||input.raw_move);
     if cancelled||(contact&&wheel.abs()>0.01) {
         surface.blocked_contact=Some(frame);
         surface.drag=None;
@@ -386,9 +414,19 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     if settling&&contact {surface.blocked_contact=Some(frame);surface.drag=None;}
     // No action can cross a moving or newly settled geometry. Retain real
     // row registration so the following independent touch may hit it.
-    let actionable=allowed&&!scroll_motion&&!settling;
+    if mixed {
+        // Navigation-only drag/wheel may settle and keep its actual visible
+        // focus. Never award a toggle to either simultaneous input owner.
+        surface.retire_contact(frame);
+    }
+    let actionable=allowed&&!scroll_motion&&!settling&&!mixed;
     let root=opener().with(("wishlist-checklist",opened));
     let previous=surface.focus.current;
+    // A suspended paint can return only to the exact ID still published in
+    // this current Ready model. Otherwise use the existing safe category fallback.
+    if let Some(choice)=surface.readback.returning(&items) {
+        surface.focus.current=Some(choice.id(root));
+    }
     surface.focus.begin_drawer(ui,input.dir.filter(|_|actionable&&!contact),
         actionable&&!contact&&input.confirm&&!input.raw_move, |_|false,false);
     if !items.iter().any(|row|Some(row.choice.id(root))==surface.focus.current) {
@@ -500,7 +538,9 @@ fn draw_list<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         p.with_clip_rect(body).rect_filled(Rect::from_min_size(pos2(body.right()-3.0,top),vec2(3.0,thumb)),1,Color32::GRAY);
     }
     surface.focus.hide_ring();
-    surface.presented=Some((version,items));
+    let selected=items.iter().find(|row|Some(row.choice.id(root))==surface.focus.current)
+        .map(|row|row.choice);
+    surface.readback.record(version,items,selected);
     surface.painted=Some(frame);
     picked
 }
@@ -756,6 +796,75 @@ mod tests {
             assert_ne!(selected,Choice::Category(1));
             assert_eq!(pass(&mut surface,&[(Press::A,false)],vec![]),Some(selected));
         }
+    }
+
+    #[test]
+    fn m24t_merged_reordered_ready_after_empty_preserves_identity_and_rejects_mixed_tap() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,420.0));
+        let opened=ctx.cumulative_frame_nr();
+        let root_id=opener().with(("wishlist-checklist",opened));
+        let a=RowModel{choice:Choice::Category(7),checked:true,count:23};
+        let b=RowModel{choice:Choice::Category(9),checked:false,count:4};
+        let confirmed=RowModel{choice:Choice::Category(7),checked:false,count:25};
+        let mut surface=Surface::default();
+        let mut now=0.0;
+        let mut pass=|surface:&mut Surface,version:u64,rows:Option<Vec<RowModel>>,presses:&[(Press,bool)],events:Vec<egui::Event>| {
+            now+=1.0/120.0;
+            let (_,input)=input_batch(presses,false);
+            let mut result=None;
+            let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
+                time:Some(now),events,..Default::default()},|ui|{
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
+                if let Some(rows)=rows.clone() {
+                    result=draw_list(surface,ui,screen,1.5,opened,version,rows,
+                        |_|Some("Synthetic category"),&input);
+                } else {
+                    message(surface,ui,screen,1.5,"Synthetic loading");
+                }
+            });
+            out.textures_delta.clear();
+            result
+        };
+        assert_eq!(pass(&mut surface,1,Some(vec![a,b]),&[],vec![]),None);
+        assert_eq!(pass(&mut surface,1,Some(vec![a,b]),&[],vec![]),None);
+        assert_eq!(surface.focus.current,Some(a.choice.id(root_id)));
+        assert_eq!(pass(&mut surface,1,Some(vec![a,b]),&[(Press::A,false)],vec![]),Some(a.choice));
+
+        // Pending and empty observations own no actions or updated counts.
+        assert_eq!(pass(&mut surface,2,None,&[(Press::A,false)],vec![]),None);
+        assert_eq!(pass(&mut surface,2,None,&[],vec![]),None);
+        assert_eq!(surface.focus.current,Some(a.choice.id(root_id)));
+        // A merge/reorder may preserve exactly 7 while changing its count.
+        let rows=vec![b,confirmed];
+        assert_eq!(pass(&mut surface,3,Some(rows.clone()),&[(Press::A,false)],vec![]),None);
+        assert_eq!(surface.focus.current,Some(a.choice.id(root_id)));
+        assert_eq!(pass(&mut surface,3,Some(rows.clone()),&[],vec![]),None);
+        let other=surface.visible_rows.iter().find(|(choice,_)|*choice==b.choice).unwrap().1.center();
+        let edge=|pressed|vec![egui::Event::PointerMoved(other),egui::Event::PointerButton{
+            pos:other,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+        assert_eq!(pass(&mut surface,3,Some(rows.clone()),&[],edge(true)),None);
+        assert_eq!(pass(&mut surface,3,Some(rows.clone()),&[(Press::A,false)],edge(false)),None);
+        assert_eq!(pass(&mut surface,3,Some(rows.clone()),&[],vec![]),None);
+        let current=surface.focus.current.unwrap();
+        let choice=rows.iter().find(|row|row.choice.id(root_id)==current).unwrap().choice;
+        assert_eq!(pass(&mut surface,3,Some(rows),&[(Press::A,false)],vec![]),Some(choice));
+
+        // Existing global Search, not an invented picker-specific search.
+        // B first closes Search OSK, then returns via real page stack to
+        // the actual notifications opener, with no copied category authority.
+        let mut bp=BigPicture::default();
+        bp.active=true;
+        bp.open_settings_at(NOTIFICATIONS,1.0);
+        return_to_root(&mut bp,(27.0,53.0));
+        bp.open(Page::Search,2.0);
+        assert_eq!(bp.page(),Page::Search);
+        assert!(bp.search_osk_open && bp.close_osk());
+        assert_eq!(bp.page(),Page::Search);
+        bp.back(4.0);
+        assert_eq!(bp.page(),Page::Settings);
+        assert_eq!(bp.settings.section,NOTIFICATIONS);
+        assert_eq!(bp.focus.current,Some(opener()));
     }
 
     #[test]
