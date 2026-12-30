@@ -2766,6 +2766,20 @@ fn gyro_trigger(
     }, touch, activation_button_mask)
 }
 
+// SDL's button getter returns false even for an absent mapping. Positive
+// hold already fails closed there; reverse hold additionally needs the
+// actual same connected physical button capability. No other gate calls the
+// optional capability API or changes its existing behavior.
+fn retain_reverse_gyro_button_sample(trigger: &mut gyro::GyroTriggerState,
+    config: Option<gyro::GyroConfig>, supported: impl FnOnce(u16) -> bool)
+{
+    let Some(cfg) = config.filter(|cfg| cfg.activation == gyro::GyroActivation::ButtonNotHeld) else { return; };
+    let mask = trigger.observed_button_mask;
+    if mask == 0 || mask != cfg.activation_button_mask || !supported(mask) {
+        trigger.observed_button_mask = 0;
+    }
+}
+
 /// Scoped axis output is gated by the same route generation. A replacement
 /// or revoked route emits neutral on affected axes once, and reacquisition
 /// awaits a genuine centered stick/released pad, not an idle timeout.
@@ -4139,6 +4153,15 @@ mod sdl_dyn {
             if !unsafe{(sdl.connected)(gp)} {return [false;2];}
             [unsafe{has(gp,4)},unsafe{has(gp,5)}]
         })
+    }
+
+    /// Confirm the same standard button mapped by read_raw. Missing optional
+    /// HasButton, absent mapping or disconnection is not an observed release.
+    pub fn native_gyro_button_observed(sdl: &Sdl, gp: Gp, mask: u16) -> bool {
+        BUTTONS.iter().find(|(_, bit)| *bit == mask)
+            .is_some_and(|(index, _)| sdl.has_button.is_some_and(|has| unsafe {
+                (sdl.connected)(gp) && has(gp, *index)
+            }))
     }
 
     #[cfg(target_os = "windows")]
@@ -5929,7 +5952,9 @@ mod platform {
                 let touch = touchpads.iter().any(|t| t.down);
                 let effective = super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref());
                 let hold_mask = effective.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
-                let trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(), touch);
+                let mut trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(), touch);
+                super::retain_reverse_gyro_button_sample(&mut trigger,effective,
+                    |mask| sdl_dyn::native_gyro_button_observed(sdl,o.gp,mask));
                 let mode_changed = o.aim.configure(game_id, effective, gyro_bias);
                 // Existing SDL virtual/SHM pad route: the native timed report
                 // alone is not authority to reuse the activation/inspection
@@ -8763,8 +8788,10 @@ mod platform {
                     scoped_tuning.and_then(|t|t.gyro_gate),gyro_activation_caps,gyro_output_cap,
                 ),scoped_tuning);
                 let hold_mask = gyro_config.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
-                let trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(),
+                let mut trigger = super::gyro_trigger(buttons, hold_mask, triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(),
                     touchpads.iter().any(|t| t.down));
+                super::retain_reverse_gyro_button_sample(&mut trigger,gyro_config,
+                    |mask| sdl_dyn::native_gyro_button_observed(sdl,o.gp,mask));
                 o.aim.configure(game_id, gyro_config, gyro_bias);
                 // Inspection may retain its own projection. Output has a separate
                 // integrator, tied to a timed device report and foreground grant.
@@ -10415,6 +10442,10 @@ mod platform {
                     };
                     let hold_mask = effective.filter(|_| report.is_some()).map_or(0, |cfg| cfg.activation_button_mask);
                     let mut trigger = super::gyro::GyroTriggerState::from_live_input(&live, touch, hold_mask);
+                    // Fallback inspection has no current SDL per-button
+                    // presence proof. Do not promote an absent button to a
+                    // released reverse gate even in this non-output stream.
+                    super::retain_reverse_gyro_button_sample(&mut trigger,effective,|_|false);
                     trigger.back_paddle = paddles.physical.iter().any(|down| *down);
                     let fresh = motion.is_some_and(|m| !m.fresh.is_empty());
                     let output = aim.admit_scoped_live(report.is_some() && !flush_neutral,
@@ -11248,6 +11279,64 @@ mod tests {
         assert_eq!(tick(true, false), physical); // no fresh post-anchor motion
         assert!(tick(true, true).rx > physical.rx);
         assert!(tick(true, false).rx > physical.rx);
+    }
+
+    #[test]
+    fn w53_m28u_reverse_stick_clears_projection_on_hold_unobserved_and_disabled_route() {
+        use gyro::{AimStream, GyroActivation, GyroBehavior, GyroConfig, GyroTriggerState, MotionClock};
+        use std::time::{Duration, Instant};
+        let mask=0x0200;
+        let base=GyroConfig{behavior:GyroBehavior::AsRightStick,deadzone_deg_s:0.0,..Default::default()};
+        let gate=ScopedGyroGate{activation:GyroActivation::ButtonNotHeld,button_mask:mask};
+        let cfg=gyro_with_scoped_gate(Some(base),Some(gate),
+            GyroActivationCapabilities::default(),GyroOutputCapability::NativePad).unwrap();
+        assert_eq!(cfg.activation, GyroActivation::ButtonNotHeld);
+        let mut missing=GyroTriggerState::from_live_input(&LiveInput::default(),false,mask);
+        retain_reverse_gyro_button_sample(&mut missing,Some(cfg),|seen|{assert_eq!(seen,mask);false});
+        assert!(!cfg.activation_active(missing));
+        let mut available=GyroTriggerState::from_live_input(&LiveInput::default(),false,mask);
+        retain_reverse_gyro_button_sample(&mut available,Some(cfg),|seen|seen==mask);
+        assert!(cfg.activation_active(available));
+        let mut positive=GyroTriggerState::from_live_input(&LiveInput{raw_buttons:mask,..Default::default()},false,mask);
+        let old=GyroConfig{activation:GyroActivation::ButtonHold,..cfg};
+        retain_reverse_gyro_button_sample(&mut positive,Some(old),|_|panic!("old gate unchanged"));
+        assert!(old.activation_active(positive));
+        assert!(gyro_with_scoped_gate(Some(base),Some(gate),
+            GyroActivationCapabilities::default(),GyroOutputCapability::RelativeOnly).is_none());
+        let mut state=GyroOutputState{target:Some(GyroOutputTarget{
+            epoch:1,session:4,app:42,device:9,id:"pad-9".into(),
+            expires:Instant::now()+Duration::from_secs(60),relative:None,
+        }),..Default::default()};
+        let mut aim=AimStream::default();
+        aim.configure(42,Some(cfg),Default::default());
+        let clock=MotionClock::SdlDevice;
+        let mut scope=Some((1,4,clock));
+        let physical=crate::vpad::VirtualPadState{rx:500,ry:-250,..Default::default()};
+        let mut tick=|raw:Option<u16>,fresh,config:Option<GyroConfig>| {
+            let trigger=raw.map(|raw_buttons|GyroTriggerState::from_live_input(
+                &LiveInput{raw_buttons,..Default::default()},false,mask)).unwrap_or_default();
+            aim.configure(42,config,Default::default());
+            let (_,current)=state.prepare_aim_scope(&mut aim,&mut scope,42,9,"pad-9",true,
+                Some(clock),fresh,config,trigger);
+            let mut out=physical;
+            if aim.admit_scoped_live(scope.is_some(),current,fresh,trigger)
+                && let Some(output)=aim.gamepad(Some([0.,-45.,0.]),trigger)
+            {
+                apply_gyro_projection(output,&mut out);
+            }
+            out
+        };
+        assert_eq!(tick(Some(0),true,Some(cfg)),physical);
+        assert!(tick(Some(0),true,Some(cfg)).rx>physical.rx);
+        assert_eq!(tick(Some(mask),false,Some(cfg)),physical);
+        assert_eq!(tick(Some(0),false,Some(cfg)),physical);
+        assert_eq!(tick(Some(0),true,Some(cfg)),physical);
+        assert!(tick(Some(0),true,Some(cfg)).rx>physical.rx);
+        assert_eq!(tick(None,false,Some(cfg)),physical);
+        assert_eq!(tick(Some(0),true,Some(cfg)),physical);
+        assert!(tick(Some(0),true,Some(cfg)).rx>physical.rx);
+        assert_eq!(tick(Some(0),true,None),physical);
+        assert_eq!(tick(Some(0),false,Some(cfg)),physical);
     }
 
     #[test]

@@ -249,6 +249,50 @@ mod tests {
     }
 
     #[test]
+    fn w53_m28u_reverse_gate_and_dormant_response_restore_across_layers_and_template() {
+        use GyroBehaviorMode::{AsMouse,AsRightStick,Off};
+        use crate::pads::gyro::GyroActivation::{ButtonHold,ButtonNotHeld};
+        let (_,base,parent,catalog)=fixture();
+        let reverse=ScopedGyroGate{activation:ButtonNotHeld,button_mask:0x0200};
+        let forward=ScopedGyroGate{activation:ButtonHold,button_mask:0x0100};
+        let mut mouse=row(parent.clone(),AsMouse,165,4);
+        mouse.tuning.gyro_gate=Some(reverse);
+        let mut stick=row(catalog.scope(&parent,"Aim").unwrap(),AsRightStick,90,8);
+        stick.tuning.gyro_gate=Some(forward);
+        let off=NativeAxisGroup { scope:catalog.scope(&parent,"Zoom").unwrap(),
+            tuning:ScopedAxisTuning { gyro_mode:Off, gyro_gate:Some(reverse),
+                gyro_mouse_response:ScopedGyroResponse{sensitivity_pct:Some(175),deadzone_deg_s:Some(7)},
+                ..Default::default() } };
+        let groups=vec![mouse,stick,off];
+        assert!(NativeAxisGroup::validate(42,&groups));
+        let wire=serde_json::to_string(&groups).unwrap();
+        let loaded:Vec<NativeAxisGroup>=serde_json::from_str(&wire).unwrap();
+        let eval=|layers:&[&str]|resolve(&catalog,&base,&parent,&loaded,&layers.iter().map(|n|n.to_string()).collect::<Vec<_>>()).unwrap();
+        let original=eval(&[]);
+        assert_eq!((original.gyro_mode,original.gyro_gate,original.gyro_mouse_response.sensitivity_pct,
+            original.gyro_mouse_response.deadzone_deg_s),(AsMouse,Some(reverse),Some(165),Some(4)));
+        let aimed=eval(&["Aim"]);
+        assert_eq!((aimed.gyro_mode,aimed.gyro_gate,aimed.gyro_stick_response.sensitivity_pct,
+            aimed.gyro_stick_response.deadzone_deg_s),(AsRightStick,Some(forward),Some(90),Some(8)));
+        let disabled=eval(&["Aim","Zoom"]);
+        assert_eq!(disabled.gyro_mode,Off);
+        assert_eq!(disabled.gyro_mouse_response,ScopedGyroResponse::default());
+        assert_eq!(disabled.gyro_stick_response,ScopedGyroResponse::default());
+        assert_eq!(eval(&["Aim"]),aimed);
+        assert_eq!(eval(&[]),original);
+        assert_eq!(loaded[2].tuning.gyro_mouse_response.sensitivity_pct,Some(175),"disable cannot erase dormant settings");
+        let mut other_base=base.clone();
+        other_base["layout_sha256"]="b".repeat(64).into();
+        let mut other_parent=parent.clone();
+        other_parent["layout_sha256"]="b".repeat(64).into();
+        assert!(!required(&loaded,&other_parent));
+        let other=resolve(&catalog,&other_base,&other_parent,&loaded,&["Aim".into()]).unwrap();
+        assert_eq!(other.gyro_mode,GyroBehaviorMode::Inherit);
+        assert!(other.gyro_gate.is_none() && other.gyro_stick_response==ScopedGyroResponse::default());
+        assert_eq!(eval(&[]),original);
+    }
+
+    #[test]
     fn w52_gyro_layer_never_borrows_another_source_parent_or_game() {
         let (doc,base,parent,catalog)=fixture();
         let aim=catalog.scope(&parent,"Aim").unwrap();

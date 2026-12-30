@@ -102,7 +102,9 @@ fn choices_for_review(tuning:ScopedAxisTuning,caps:GyroEditorCapabilities,select
         GyroActivation::StickTouch,GyroActivation::BackPaddle]{
         gate_choices.push(Some(ScopedGyroGate{activation,button_mask:0}));
     }
-    gate_choices.extend(activation_buttons().iter().map(|&(_,mask)|Some(ScopedGyroGate{activation:GyroActivation::ButtonHold,button_mask:mask})));
+    for activation in [GyroActivation::ButtonHold,GyroActivation::ButtonNotHeld] {
+        gate_choices.extend(activation_buttons().iter().map(|&(_,mask)|Some(ScopedGyroGate{activation,button_mask:mask})));
+    }
     for gate in gate_choices {
         let label=format!("{}: {}{}",t!("Activation"),activation_label(gate),if gate==tuning.gyro_gate{format!(" · {}",t!("Current"))}else{String::new()});
         // Pending source review also keeps its existing unselectable gate rows.
@@ -412,6 +414,32 @@ mod tests {
             }, caps, true, false));
             assert_eq!(serde_json::from_value::<ScopedAxisTuning>(serde_json::to_value(off).unwrap()).unwrap(), off);
         }
+    }
+
+    #[test]
+    fn w53_m28u_reverse_hold_rows_are_scoped_physical_and_keep_response_dormant() {
+        let caps=GyroEditorCapabilities{output:GyroOutputCapability::NativePad,activation:GyroActivationCapabilities::default()};
+        let old=ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsMouse,
+            gyro_mouse_response:ScopedGyroResponse{sensitivity_pct:Some(165),deadzone_deg_s:Some(5)},
+            gyro_stick_response:ScopedGyroResponse{sensitivity_pct:Some(90),deadzone_deg_s:Some(8)},
+            ..Default::default()};
+        let rows=choices_for(old,caps,true,GyroBehaviorMode::Off);
+        for &(_,mask) in activation_buttons(){
+            let gate=ScopedGyroGate{activation:GyroActivation::ButtonNotHeld,button_mask:mask};
+            let candidate=rows.iter().find_map(|(_,next)|next.filter(|t|t.gyro_gate==Some(gate))).unwrap();
+            assert_eq!(candidate,ScopedAxisTuning{gyro_gate:Some(gate),..old});
+            assert!(can_write_choice(old,candidate,caps,true,false));
+            assert!(!can_write_choice(old,candidate,caps,false,false));
+            assert!(!can_write_choice(old,candidate,caps,true,true));
+            assert!(activation_label(Some(gate)).contains(t!("Released")));
+        }
+        for mask in [0,0x0300,0x0800] {
+            let invalid=ScopedAxisTuning{gyro_gate:Some(ScopedGyroGate{activation:GyroActivation::ButtonNotHeld,button_mask:mask}),..old};
+            assert!(!can_write_choice(old,invalid,caps,true,false));
+            assert!(!invalid.valid());
+        }
+        assert_eq!(choices_for(old,caps,false,GyroBehaviorMode::Off).len(),4);
+        assert!(old.gyro_gate.is_none(),"cancel leaves stored source untouched");
     }
 
     #[test]

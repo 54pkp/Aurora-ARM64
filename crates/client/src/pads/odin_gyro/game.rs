@@ -233,7 +233,7 @@ fn supported_activation(c: GyroConfig) -> bool {
             GyroActivation::AlwaysOn
             | GyroActivation::LeftTriggerPull
             | GyroActivation::RightTriggerPull => true,
-            GyroActivation::ButtonHold => button(c.activation_button_mask).is_some(),
+            GyroActivation::ButtonHold | GyroActivation::ButtonNotHeld => button(c.activation_button_mask).is_some(),
             _ => false,
         }
 }
@@ -906,8 +906,9 @@ pub(super) fn gate(c: GyroConfig, bytes: &[u8]) -> Option<GyroTriggerState> {
     let mut t = GyroTriggerState::default();
     match c.activation {
         GyroActivation::AlwaysOn => {}
-        GyroActivation::ButtonHold => {
-            t.button_hold = bytes[8] & button(c.activation_button_mask)? != 0
+        GyroActivation::ButtonHold | GyroActivation::ButtonNotHeld => {
+            t.button_hold = bytes[8] & button(c.activation_button_mask)? != 0;
+            t.observed_button_mask = c.activation_button_mask;
         }
         GyroActivation::LeftTriggerPull | GyroActivation::RightTriggerPull => {
             let left = c.activation == GyroActivation::LeftTriggerPull;
@@ -1579,6 +1580,12 @@ pub(super) mod motion {
                 assert!(c.activation_active(gate(c, &p).unwrap()));
                 p[8] = !bit;
                 assert!(!c.activation_active(gate(c, &p).unwrap()));
+                let inverse = GyroConfig { activation: GyroActivation::ButtonNotHeld, ..c };
+                assert!(inverse.activation_active(gate(inverse, &p).unwrap()));
+                p[8] = bit;
+                assert!(!inverse.activation_active(gate(inverse, &p).unwrap()));
+                assert!(!inverse.activation_active(GyroTriggerState::default()));
+                assert!(gate(inverse,&p[..63]).is_none());
             }
             c.activation_button_mask = 0x3000;
             assert!(gate(c, &p).is_none());
