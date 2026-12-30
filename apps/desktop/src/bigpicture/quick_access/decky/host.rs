@@ -4496,7 +4496,7 @@ mod tests {
                 panic!("regression fixture must never open an external browser ({target})");
             }
         }
-        let nav_sentinels = |actions: &[extensions::Action]| -> Vec<(&str, Option<&str>)> {
+        fn nav_sentinels<'a>(actions: &'a [extensions::Action]) -> Vec<(&'a str, Option<&'a str>)> {
             actions
                 .iter()
                 .map(|action| match action {
@@ -4504,7 +4504,7 @@ mod tests {
                     other => panic!("unexpected non-navigation action: {other:?}"),
                 })
                 .collect()
-        };
+        }
         let attach_ui = |host: &mut Host, ctx: &egui::Context| {
             host.ctx = ctx.clone();
             let (tx, rx) = mpsc::channel(8);
