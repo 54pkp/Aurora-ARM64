@@ -103,10 +103,24 @@ fn reason_label(reason: Reason) -> &'static str {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage { Offer, Reasons(u8), Confirm(Choice), Rechecking, Result, Hidden }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Intent { Agree, Disagree, Ignore, Toggle(usize), ReviewReasons, Confirm, Retry, Close }
+enum Intent { Agree, Disagree, Ignore, Toggle(usize), ReviewReasons, ReviewDraft, Confirm, Retry, Close }
 fn choice_for_reasons(bits: u8) -> Choice {
     Choice::Disagree(Reasons::selected(REASONS.into_iter().enumerate()
         .filter(|(index, _)| bits & (1 << *index) != 0).map(|(_, reason)| reason)))
+}
+fn selected_choice_text(choice: Choice) -> String {
+    match choice {
+        Choice::Agree => opinion_label(Opinion::Agree).into(),
+        Choice::Ignore => opinion_label(Opinion::Ignore).into(),
+        Choice::Disagree(bits) => {
+            let mut text = opinion_label(Opinion::Disagree).to_owned();
+            for reason in REASONS.into_iter().filter(|reason| bits.contains(*reason)) {
+                text.push('\n');
+                text.push_str(reason_label(reason));
+            }
+            text
+        }
+    }
 }
 fn observed(event: Event) -> Option<State> {
     match event {
@@ -148,6 +162,9 @@ pub(crate) struct DetailVisit {
     scope: Scope,
     view: Option<View>,
     review: Option<Review>,
+    // Presentation only; a failed attempt never leaves a re-usable Review.
+    // Properties may carry this choice through a same-scope read-only recheck.
+    draft: Option<Choice>,
     event: Event,
     offered: bool,
     stage: Stage,
@@ -164,21 +181,25 @@ impl DetailVisit {
         Self::for_host(scope, view, Host::Detail)
     }
     fn for_host(scope: Scope, view: View, host: Host) -> Self {
-        Self { host, scope, view: Some(view), review: None, event: Event::Loading,
+        Self { host, scope, view: Some(view), review: None, draft: None, event: Event::Loading,
             offered: false, stage: Stage::Hidden, revision: 0, presented: None,
             intent: None, opener: None, current_rows: Vec::new(), owned_ids: Vec::new(), visible: false }
     }
     fn set_stage(&mut self, stage: Stage) {
         if self.stage != stage {
             self.stage = stage;
-            self.revision = self.revision.wrapping_add(1);
-            self.presented = None;
-            self.intent = None;
+            self.retire_rows();
         }
+    }
+    fn retire_rows(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.presented = None;
+        self.intent = None;
     }
     pub(crate) fn withdraw(&mut self) {
         if let Some(mut view) = self.view.take() { self.event = view.withdraw(); }
         self.review = None;
+        self.draft = None;
         self.set_stage(Stage::Hidden);
         self.current_rows.clear();
         self.owned_ids.clear();
@@ -197,7 +218,7 @@ impl DetailVisit {
             }
             Event::Ready(seen) if !self.host.accepts(seen) => {
                 self.withdraw();
-                if self.host == Host::Properties { self.event = Event::Failed(Error::NotEligible); }
+                if self.host == Host::Properties { self.event = Event::Ready(seen); }
             }
             Event::Loading | Event::Submitting => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -205,7 +226,12 @@ impl DetailVisit {
             }
             Event::ConfirmedOpinion(_) | Event::AlreadyRecordedOpinion(_) | Event::Failed(_)
                 if self.offered || self.stage == Stage::Rechecking => {
-                self.review = None; self.set_stage(Stage::Result);
+                self.review = None;
+                if matches!(self.event, Event::ConfirmedOpinion(_) | Event::AlreadyRecordedOpinion(_)
+                    | Event::Failed(Error::Expired)) {
+                    self.draft = None;
+                }
+                self.set_stage(Stage::Result);
             }
             Event::Failed(error) if self.host == Host::Properties => {
                 self.withdraw();
@@ -235,11 +261,13 @@ impl DetailVisit {
         let scope = self.scope;
         let host = self.host;
         let opener = self.opener;
+        let draft = self.draft;
         let revision = self.revision.wrapping_add(1);
         self.withdraw();
         // The former inbox, opinion, review proof and painted rows are
-        // dropped. Only the current scope and the original focus return survive.
+        // dropped. Properties carries only the local selection, not consent.
         *self = Self::for_host(scope, view, host);
+        self.draft = draft;
         self.stage = Stage::Rechecking;
         self.opener = opener;
         self.revision = revision;
@@ -248,6 +276,7 @@ impl DetailVisit {
     fn begin_review(&mut self, state: &client::State, choice: Choice) {
         if let Some(review) = self.view.as_mut().and_then(|v| v.review(state, self.scope.app, choice)) {
             self.review = Some(review);
+            if self.host == Host::Properties { self.draft = Some(choice); }
             self.set_stage(Stage::Confirm(choice));
         }
     }
@@ -258,7 +287,18 @@ impl DetailVisit {
         match (self.stage, intent) {
             (Stage::Offer, Intent::Agree) => self.begin_review(state, Choice::Agree),
             (Stage::Offer, Intent::Ignore) => self.begin_review(state, Choice::Ignore),
-            (Stage::Offer, Intent::Disagree) => self.set_stage(Stage::Reasons(0)),
+            (Stage::Offer, Intent::Disagree) => {
+                let prior = match self.draft {
+                    Some(Choice::Disagree(reasons)) => REASONS.into_iter().enumerate()
+                        .filter(|(_, reason)| reasons.contains(*reason))
+                        .fold(0u8, |bits, (index, _)| bits | (1 << index)),
+                    _ => 0,
+                };
+                self.set_stage(Stage::Reasons(prior));
+            }
+            (Stage::Offer, Intent::ReviewDraft) => {
+                if let Some(choice) = self.draft { self.begin_review(state, choice); }
+            }
             (Stage::Reasons(bits), Intent::Toggle(index)) if index < REASONS.len() =>
                 self.set_stage(Stage::Reasons(bits ^ (1 << index))),
             (Stage::Reasons(bits), Intent::ReviewReasons) => self.begin_review(state, choice_for_reasons(bits)),
@@ -276,7 +316,9 @@ impl DetailVisit {
     fn controls(&self) -> Vec<(&'static str, Option<bool>, Intent)> {
         let mut rows = match self.stage {
             Stage::Offer => {
-                let mut choices = vec![(t!("Agree"), None, Intent::Agree), (t!("Disagree"), None, Intent::Disagree)];
+                let mut choices = Vec::new();
+                if self.draft.is_some() { choices.push((t!("Review"), None, Intent::ReviewDraft)); }
+                choices.extend([(t!("Agree"), None, Intent::Agree), (t!("Disagree"), None, Intent::Disagree)]);
                 if self.host == Host::Detail { choices.push((t!("Ignore"), None, Intent::Ignore)); }
                 choices
             }
@@ -305,17 +347,12 @@ impl DetailVisit {
     }
     fn confirmation(&self) -> Option<String> {
         match self.stage {
-            Stage::Confirm(Choice::Agree) => Some(opinion_label(Opinion::Agree).into()),
-            Stage::Confirm(Choice::Ignore) => Some(opinion_label(Opinion::Ignore).into()),
-            Stage::Confirm(Choice::Disagree(bits)) => {
-                let mut text = opinion_label(Opinion::Disagree).to_owned();
-                for reason in REASONS.into_iter().filter(|reason| bits.contains(*reason)) {
-                    text.push_str("\n"); text.push_str(reason_label(reason));
-                }
-                Some(text)
-            }
+            Stage::Confirm(choice) => Some(selected_choice_text(choice)),
             _ => result_label(self.event).map(str::to_owned),
         }
+    }
+    fn draft_label(&self) -> Option<String> {
+        self.draft.map(|choice| format!("{}: {}", t!("Selected"), selected_choice_text(choice)))
     }
     /// A layout measured from the full text; every row lives in the existing
     /// detail scroller rather than a fixed-height modal that can crop actions.
@@ -358,6 +395,10 @@ impl DetailVisit {
         }
         if let Some(text) = self.confirmation() {
             text_line(&text, ui::widgets::font(18.0 * s), SpPalette::HIGH_EMPHASIS, &mut y);
+        }
+        if !matches!(self.stage, Stage::Reasons(_) | Stage::Confirm(_))
+            && let Some(draft) = self.draft_label() {
+            text_line(&draft, ui::widgets::font(16.0 * s), SpPalette::GREYNEUTRAL_12, &mut y);
         }
         self.current_rows.clear();
         self.owned_ids.clear();
@@ -506,8 +547,9 @@ fn apply_current_intent(bp: &mut BigPicture, f: &mut Frame<'_>, visit: &mut Deta
     };
     if let Some(command) = command { f.app.client.send(command); }
     if visit.revision != revision && visit.stage != Stage::Hidden {
-        let next = visit.row_id(match intent { Intent::Toggle(index) => index, _ => 0 });
-        retire_feedback_press(bp, Some(next));
+        let index = match intent { Intent::Toggle(index) => index, _ => 0 };
+        let next = visit.controls().get(index).map(|(_, _, action)| visit.action_row_id(index, *action));
+        retire_feedback_press(bp, next);
     }
 }
 fn retire_feedback_press(bp: &mut BigPicture, target: Option<Id>) {
@@ -545,8 +587,16 @@ impl PropertiesVisit {
         // readout. Do not advertise a lost capability on the other tabs.
         (self.eligible && !self.blocked) || (active && self.selected)
     }
-    fn poll(&mut self, state: &client::State, ctx: &egui::Context) {
+    fn poll(&mut self, bp: &mut BigPicture, state: &client::State, ctx: &egui::Context) {
         let before = self.flow.event;
+        let stage = self.flow.stage;
+        let was_unverified = self.unverified;
+        let revision = self.flow.revision;
+        let old_rows = self.flow.controls();
+        let old_focus = if self.selected {
+            old_rows.iter().enumerate().find_map(|(index, (_, _, action))|
+                (bp.focus.current == Some(self.flow.action_row_id(index, *action))).then_some(*action))
+        } else { None };
         self.flow.poll(state, ctx);
         if let Some(seen) = observed(self.flow.event) {
             self.eligible = Host::Properties.accepts(seen);
@@ -556,6 +606,20 @@ impl PropertiesVisit {
         self.unverified |= self.flow.event == Event::Failed(Error::Unverified)
             || (before == Event::Submitting && matches!(self.flow.event,
                 Event::Failed(Error::Expired) | Event::Cancelled));
+        let rows = self.flow.controls();
+        if old_rows != rows || self.flow.revision != revision || was_unverified != self.unverified {
+            if self.flow.revision == revision { self.flow.retire_rows(); }
+            if let Some(old_focus) = old_focus {
+                // Match the action, not the old ordinal: Retry can move Close.
+                // A completed recheck returns focus to the newly available review.
+                let index = if stage == Stage::Rechecking && self.flow.stage == Stage::Offer { 0 }
+                    else { rows.iter().position(|(_, _, action)| *action == old_focus).unwrap_or(0) };
+                let next = rows.get(index).filter(|_| !self.unverified)
+                    .map(|(_, _, action)| self.flow.action_row_id(index, *action))
+                    .unwrap_or_else(|| GamePropertiesTab::Feedback.id());
+                retire_feedback_press(bp, Some(next));
+            }
+        }
     }
 }
 fn reconcile_properties(bp: &mut BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context) {
@@ -592,7 +656,7 @@ pub(super) fn prepare_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>
     let Some(mut visit) = bp.properties_compat_feedback.take() else { return false; };
     let eligible = visit.eligible;
     if scope == Some(visit.flow.scope) && !visit.blocked && feedback_ui_clear(ui) {
-        visit.poll(&f.app.state, ui.ctx());
+        visit.poll(bp, &f.app.state, ui.ctx());
     }
     if eligible != visit.eligible {
         // Tab count can change rail pitch. Never carry a held input across it.
@@ -611,6 +675,15 @@ pub(super) fn properties_tab(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, ac
         visit.withdraw();
         let rail = bp.manage.property_tab.id();
         retire_feedback_press(bp, Some(rail));
+    } else if active && reopen && visit.selected && !visit.blocked && !visit.unverified
+        && feedback_ui_clear(ui) && properties_live(bp, f.app, ui.ctx(), scope)
+        && let Some(command) = visit.flow.recheck(&f.app.state)
+    {
+        // Selecting the current failed tab is the same explicit fresh read
+        // as Retry; keep only the same-scope local draft.
+        retire_feedback_press(bp, Some(GamePropertiesTab::Feedback.id()));
+        f.app.client.send(command);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     } else if active && (!visit.selected || reopen) && !visit.unverified
         && (visit.blocked || visit.flow.view.is_none() || matches!(visit.flow.event, Event::Failed(_) | Event::Cancelled))
         && feedback_ui_clear(ui) && properties_live(bp, f.app, ui.ctx(), scope)
@@ -649,6 +722,7 @@ fn properties_status(online: bool, unverified: bool, event: Event) -> Vec<&'stat
     } else {
         vec![match event {
             Event::Loading => t!("Loading…"),
+            Event::Ready(State { eligible: None, .. }) => t!("Unknown"),
             _ => result_label(event).unwrap_or(t!("Feedback unavailable.")),
         }]
     }
@@ -669,6 +743,11 @@ pub(super) fn paint_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, 
             painter.galley(pos2(area.left(), y), ink.clone(), SpPalette::HIGH_EMPHASIS);
             y += ink.size().y + 8.0 * s;
         }
+        if scope_ok && !visit.blocked && let Some(draft) = visit.flow.draft_label() {
+            let ink = wrapped(&painter, &draft, ui::widgets::font(16.0 * s), area.width(), SpPalette::GREYNEUTRAL_12);
+            painter.galley(pos2(area.left(), y), ink.clone(), SpPalette::GREYNEUTRAL_12);
+            y += ink.size().y + 8.0 * s;
+        }
         y - area.top()
     };
     bp.properties_compat_feedback = Some(visit);
@@ -682,7 +761,7 @@ pub(super) fn finish_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>)
         && bp.manage.property_tab == GamePropertiesTab::Feedback && let Some(intent) = intent
     {
         let revision = visit.flow.revision;
-        visit.poll(&f.app.state, ui.ctx());
+        visit.poll(bp, &f.app.state, ui.ctx());
         if visit.flow.revision == revision && !visit.unverified {
             if intent == Intent::Close {
                 visit.withdraw();
@@ -764,6 +843,71 @@ mod tests {
     }
 
     #[test]
+    fn w53_properties_failed_choice_is_local_and_recheck_does_not_restore_consent() {
+        let (mut bp, state, mut visit) = property_fixture();
+        let choice = Choice::Disagree(Reasons::selected([Reason::Input, Reason::Legibility]));
+        visit.flow.draft = Some(choice);
+        visit.flow.set_stage(Stage::Result);
+        visit.flow.event = Event::Failed(Error::Rejected(15));
+        let prior_retry = visit.flow.action_row_id(0, Intent::Retry);
+        let label = visit.flow.draft_label().expect("same-scope failed draft");
+        assert!(label.contains(reason_label(Reason::Input)) && label.contains(reason_label(Reason::Legibility)));
+        assert!(observed(visit.flow.event).is_none(), "draft is not recorded opinion");
+        assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
+        drop(visit.flow.recheck(&state).expect("new read-only request"));
+        assert!(visit.flow.stage == Stage::Rechecking && visit.flow.event == Event::Loading);
+        assert!(visit.flow.review.is_none() && visit.flow.draft == Some(choice));
+        assert_ne!(prior_retry, visit.flow.action_row_id(0, Intent::Retry));
+        assert_eq!(visit.flow.draft_label().as_deref(), Some(label.as_str()));
+
+        // Even with a projected Ready frame, the real View has no verified
+        // response/Review yet. Neither ReviewDraft nor Confirm can dispatch.
+        visit.flow.event = Event::Ready(State { prompt: None, eligible: Some(true), existing: None });
+        visit.flow.set_stage(Stage::Offer);
+        assert!(visit.flow.controls().iter().any(|(_, _, i)| *i == Intent::ReviewDraft));
+        assert!(visit.flow.apply(&state, Intent::ReviewDraft).is_none());
+        assert!(visit.flow.review.is_none() && visit.flow.apply(&state, Intent::Confirm).is_none());
+        assert!(visit.flow.apply(&state, Intent::Disagree).is_none());
+        assert!(matches!(visit.flow.stage, Stage::Reasons(0b0_1100)));
+        visit.block(&mut bp);
+        assert!(visit.flow.draft_label().is_none() && visit.flow.review.is_none());
+        assert!(visit.flow.controls().is_empty());
+    }
+
+    #[test]
+    fn w53_properties_failure_reflow_and_account_expiry_retire_old_rows_and_focus() {
+        let (mut bp, mut state, mut visit) = property_fixture();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 640.0));
+        let area = Rect::from_min_size(pos2(320.0, 40.0), vec2(280.0, 1.0));
+        visit.flow.offered = true;
+        visit.flow.draft = Some(Choice::Agree);
+        visit.flow.event = Event::Failed(Error::Rejected(15));
+        visit.flow.set_stage(Stage::Result);
+        for scale in [1.0, 1.5] {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                visit.flow.paint(&mut bp, ui, 42, area, viewport, scale, true);
+                assert_eq!(visit.flow.current_rows.len(), 2);
+                assert_eq!(visit.flow.current_rows[0].id, visit.flow.action_row_id(0, Intent::Retry));
+                assert!(visit.flow.intent.is_none());
+            }).textures_delta.clear();
+        }
+        let old = visit.flow.action_row_id(0, Intent::Retry);
+        bp.focus.current = Some(old);
+        // Use real View::poll on a different account, not a fake authorization.
+        state.steam_id = 2;
+        visit.poll(&mut bp, &state, &ctx);
+        assert!(visit.flow.event == Event::Failed(Error::Expired));
+        assert!(visit.flow.draft.is_none() && visit.flow.review.is_none());
+        assert_eq!(bp.focus.current, Some(visit.flow.action_row_id(0, Intent::Close)));
+        assert_ne!(bp.focus.current, Some(old));
+        assert!(visit.flow.presented.is_none());
+        assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
+    }
+
+    #[test]
     fn w52_store_feedback_properties_eligibility_does_not_inherit_prompt_or_opinion() {
         for eligible in [None, Some(false), Some(true)] {
             for prompt in [None, Some(false), Some(true)] {
@@ -782,6 +926,10 @@ mod tests {
         let unknown = properties_status(true, true, Event::Cancelled);
         assert_ne!(prior, confirmed);
         assert_ne!(offline, unknown);
+        let not_reported = State { eligible: None, ..recorded };
+        let denied = State { eligible: Some(false), ..recorded };
+        assert_ne!(properties_status(true, false, Event::Ready(not_reported)),
+            properties_status(true, false, Event::Ready(denied)));
         assert_eq!(properties_status(false, true, Event::Cancelled), [offline[0], unknown[0]]);
         assert_ne!(unknown, properties_status(true, false, Event::Failed(Error::NotEligible)));
     }
