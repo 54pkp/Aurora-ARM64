@@ -13512,24 +13512,35 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         let document = game_input::personal_template_document(&proof.scope, &record, &proof.document)?;
                                         if !picker.personal_review.as_ref().is_some_and(|review| review.matches(&proof,&record,&document)
                                             && review.deliberate(ui.ctx().cumulative_frame_nr())) { return None; }
-                                        // Only this explicit second action materializes the raw
-                                        // document. Revalidate the source, current record AND actual
-                                        // managed selection document after the write.
+                                        // Only this explicit second action may choose the managed
+                                        // document. Recheck the source, current record and exact
+                                        // managed document, whether reused or freshly materialized.
                                         let item = game_input::materialize_personal_choice(&proof.scope, &record, &proof.document,
                                             &proof.choice, proof.revision, &proof.root)?;
                                         if !proof.current(bp, f, picker.native_endpoint.as_ref())
                                             || !game_input::personal_choice_still_verified(&proof.scope, &record,
                                                 &proof.document, &proof.root, &item.choice) { return None; }
+                                        // A saved snapshot can be the already selected exact Custom
+                                        // layout. This verified no-op neither writes a selection
+                                        // nor throws away its scoped overrides under a new id.
+                                        if item.choice == saved {
+                                            if !client::ActionSetSummary::personal_copy_selection_current(
+                                                proof.visit.owner, proof.actor_login, proof.visit.game,
+                                                proof.revision, &saved,
+                                            ) { return None; }
+                                            picker.selection.preview = None;
+                                            return Some(true);
+                                        }
                                         if !picker.selection.items.contains(&item) { picker.selection.items.push(item.clone()); }
                                         picker.selection.preview = Some(item);
                                         picker.selection.commit(scope, &saved, |choice| {
                                             with_settings(f, scope, |settings| settings.save_controller_layout(scope.owner, id, &saved, choice))
                                                 .unwrap_or(false) && client::app_binding(id) == *choice
-                                        }).then_some(())
+                                        }).then_some(false)
                                     });
-                                    if result.is_some() {
+                                    if let Some(kept) = result {
                                         // Real selected preference read back; not live device apply.
-                                        picker.notice = Some(Notice::SelectionPendingPersistence);
+                                        picker.notice = Some(if kept { Notice::Kept } else { Notice::SelectionPendingPersistence });
                                         picker.return_choice = Some(client::app_binding(id));
                                         picker.switch(View::Browse);
                                     } else {
