@@ -2368,6 +2368,20 @@ fn gear_group_count(rows: &[GearMenuRowSpec], view: GearMenuView) -> usize {
     (0..rows.len()).filter(|&i| gear_gap_after(rows, i, view)).count()
 }
 
+fn gear_manage_core_counts(children: &[GearMenuRowSpec]) -> Option<(usize, usize)> {
+    let rows = children
+        .iter()
+        .take_while(|row| matches!(row.key, "hide" | "account_privacy" | "private" | "uninstall"))
+        .count();
+    if rows == 0 {
+        return None;
+    }
+    let gaps = (0..rows - 1)
+        .filter(|&i| gear_gap_after(children, i, GearMenuView::Manage))
+        .count();
+    Some((rows, gaps))
+}
+
 /// Overflowing Aurora-only actions scroll in place instead of displacing the
 /// child panel away from its parent. Only child items are interactive.
 fn gear_manage_side_layout(
@@ -2386,9 +2400,7 @@ fn gear_manage_side_layout(
     // Do not promote an unrelated local action into the native aperture
     // when this game lacks private/install capability. Its row remains in
     // the same content and is reachable by scrolling or D-pad.
-    let core = children.iter().take_while(|row| matches!(row.key, "hide" | "account_privacy" | "private" | "uninstall")).count();
-    if core == 0 { return None; }
-    let core_gaps = (0..core.saturating_sub(1)).filter(|&i| gear_gap_after(children, i, GearMenuView::Manage)).count();
+    let (core, core_gaps) = gear_manage_core_counts(children)?;
     let min_child_h = list.body_height(core, core_gaps);
     gear_manage_paint::side_panels(
         bounds,
@@ -2871,6 +2883,15 @@ pub(crate) fn draw_gear_menu(
         0.0
     };
 
+    let flat_edges = flat.then(|| gear_manage_paint::FlatGearRows::new(
+        (viewport.top(), viewport.bottom()),
+        body_clip == viewport,
+        scroll_pos,
+        (row_h, list.gap),
+        (rows.len(), current.groups),
+        side.and_then(|_| gear_manage_core_counts(rows)),
+    ));
+    let mut gaps_before = 0;
     let mut y = viewport.top() - scroll_pos + pad_y;
     let mut first_id: Option<Id> = None;
     let mut emitted_action: Option<GameGearAction> = None;
@@ -2891,7 +2912,14 @@ pub(crate) fn draw_gear_menu(
         if enabled && first_id.is_none() {
             first_id = Some(id);
         }
-        let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
+        let rect = if let Some(edges) = flat_edges {
+            Rect::from_min_max(
+                pos2(viewport.left(), edges.edge(idx, gaps_before)),
+                pos2(viewport.right(), edges.edge(idx + 1, gaps_before)),
+            )
+        } else {
+            Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h))
+        };
         let guarded = gear_guarded_row(view, row);
         let visible = rect.intersect(body_clip);
         let local_response = (enabled && local_pointer && visible.is_positive())
@@ -3058,9 +3086,12 @@ pub(crate) fn draw_gear_menu(
 
         let next = rows.get(idx + 1);
         if flat && current.gaps[idx] {
-            paint_flat_context_gap(p, Rect::from_min_size(
-                pos2(rect.left(), rect.bottom()), vec2(rect.width(), list.gap),
-            ));
+            if let Some(edges) = flat_edges {
+                paint_flat_context_gap(p, Rect::from_min_max(
+                    pos2(rect.left(), rect.bottom()),
+                    pos2(rect.right(), edges.edge(idx + 1, gaps_before + 1)),
+                ));
+            }
         } else if !flat && next.is_some() {
             p.line_segment(
                 [
@@ -3230,7 +3261,11 @@ pub(crate) fn draw_gear_menu(
                 && (emitted_action.is_some() || close_menu || submenu_push.is_some() || pop_submenu);
         }
 
-        y += row_h + if flat && current.gaps[idx] { list.gap } else { 0.0 };
+        if flat && current.gaps[idx] {
+            gaps_before += 1;
+        } else if !flat {
+            y += row_h;
+        }
     }
 
     // The unscrolled native Manage aperture shows whole core rows.
@@ -17196,6 +17231,56 @@ mod tests {
         }
         state.focus.current = Some(gear_row_id(model.app_id, view, key, 0));
         state
+    }
+
+    #[test]
+    fn w52_gear_manage_core_and_tail_publish_whole_rows_at_fractional_scale() {
+        let model = sample_game_gear_model(false, true);
+        let root = build_gear_menu_rows(&model, GearMenuView::Root);
+        let rows = build_gear_menu_rows(&model, GearMenuView::Manage);
+        let manage_index = root.iter().position(|row| row.key == "manage").unwrap();
+        let uninstall = gear_row_id(model.app_id, GearMenuView::Manage, "uninstall", 0);
+        let back = gear_row_id(model.app_id, GearMenuView::Manage, "back", 0);
+        let manage = gear_row_id(model.app_id, GearMenuView::Root, "manage", 0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1003.0));
+        for scale in [1.15, 1.42, 1.9] {
+            let bounds = gear_menu_bounds(screen, scale);
+            let list = super::super::modals::FlatContextList::new(bounds, scale);
+            let (_, child) = gear_manage_side_layout(bounds, list, &root, manage_index, &rows).unwrap();
+            let ctx = egui::Context::default();
+            ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut state = w29_gear_fixture(&model, GearMenuView::Manage, "hide");
+            let mut now = 1.0;
+            let mut frame = |state: &mut GameGearMenuState| {
+                now += 0.1;
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), ..Default::default()
+                }, |ui| {
+                    assert_eq!(draw_gear_menu(state, ui, screen, scale, now, 0.0, &model), (None, false));
+                }).textures_delta.clear();
+            };
+            frame(&mut state);
+            let w = state.input_guard.observed.iter().find(|w| w.id == uninstall)
+                .expect("the completely visible core row must publish a strict witness");
+            assert_eq!(w.rect.bottom(), child.bottom());
+            assert!(gear_full_rect(w.rect, w.clip));
+            assert!(!state.focus.exists(manage), "passive parent is not a second target list");
+
+            let max = list.body_height(rows.len(), gear_group_count(&rows, GearMenuView::Manage))
+                - child.height();
+            assert!(max > 0.0);
+            state.scroll.pos = max;
+            state.scroll.target = max;
+            state.focus.current = Some(back);
+            frame(&mut state);
+            let w = state.input_guard.observed.iter().find(|w| w.id == back)
+                .expect("the completely revealed tail must publish a strict witness");
+            assert_eq!(w.rect.bottom(), child.bottom());
+            assert!(gear_full_rect(w.rect, w.clip));
+            assert!(!state.handle_press(Press::B, now));
+            assert_eq!(state.focus.current, Some(manage));
+        }
     }
 
     #[test]
