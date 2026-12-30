@@ -11419,7 +11419,7 @@ fn draw_properties_inner(
 
             if dlcs.is_empty() {
                 let empty_label=match projection.status {
-                    dlc_filter::Status::Unloaded if online => t!("Loading\u{2026}"),
+                    dlc_filter::Status::Unloaded if online => t!("Loading…"),
                     dlc_filter::Status::Unloaded=>t!("Unavailable"),
                     _=>t!("None"),
                 };
