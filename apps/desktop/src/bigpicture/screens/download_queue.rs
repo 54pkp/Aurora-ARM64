@@ -989,6 +989,134 @@ fn published_cancel_neighbors(
         .collect::<Vec<_>>().into())
 }
 
+// A logical selection can follow one published app between roles, never the
+// old row number. A navigation handoff is not authority to act on either job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferPlace { Pending, PendingHero, Worker, History, Other }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TransferRow { app: AppId, key: Id, place: TransferPlace }
+
+#[derive(Clone, Copy)]
+struct TransferSelection { scope: Id, frame: u64, row: TransferRow, waiting_since: Option<f64> }
+
+fn transfer_successor(old: TransferRow, rows: impl Iterator<Item = TransferRow>) -> Option<TransferRow> {
+    use TransferPlace::*;
+    let mut same = rows.filter(|row| row.app == old.app && row.app != 0);
+    let next = same.next()?;
+    if same.next().is_some() || old.place == Other || next.place == Other { return None; }
+    let allowed = old == next || matches!((old.place, next.place),
+        (Pending | PendingHero, Pending | PendingHero | Worker | History)
+        | (Worker, Pending | PendingHero | History));
+    // An active-to-active job replacement is not a pause/resume, even if the
+    // new job reused the AppID. History must not grant focus to a new job.
+    allowed.then_some(next)
+}
+
+fn selection_continues(p: TransferSelection, scope: Id, frame: u64, current: Option<Id>, neutral: Id, manual: bool) -> bool {
+    !manual && p.scope == scope && p.frame.checked_add(1) == Some(frame)
+        && current == Some(if p.waiting_since.is_some() {neutral} else {p.row.key})
+}
+
+pub(super) fn settle_transfer_selection(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scale: f32,
+    identity: Id, display: super::Re5DownloadTop<'_>, hero: Option<&super::Re5DownloadRow>,
+    groups: &[Vec<super::Re5DownloadRow>], active: bool,
+) -> bool {
+    use TransferPlace::*;
+    if ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() { return false; }
+    let saved = Id::unique(("bp-download-browse-selection", ui.ctx().viewport_id()));
+    let prior = ui.data_mut(|d| {
+        let p = d.get_temp::<TransferSelection>(saved);
+        d.remove::<TransferSelection>(saved);
+        p
+    });
+    // A reviewed cancel has a stricter, receipt-based successor policy.
+    // Let that ticket settle first; browsing must never consume its opener.
+    let cancel_key = cancel_focus_key(ui);
+    let cancel_pending = ui.data(|d| d.get_temp::<CancelFocus>(cancel_key).is_some());
+    if !active || cancel_pending || !available(bp, ui, f) || f.app.state.steam_id == 0 || f.app.state.launch_epoch == 0 {
+        return false;
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    let current = bp.focus.current;
+    let owner = f.app.state.steam_id;
+    let rows = || hero.into_iter().filter_map(|r| Some(TransferRow { app: r.app?, key: r.key,
+        place: match display { super::Re5DownloadTop::Pending(_) => PendingHero,
+            super::Re5DownloadTop::Transfer(_) => Worker, _ => Other } }))
+        .chain(groups.iter().enumerate().flat_map(move |(group, rows)| rows.iter().filter_map(move |r| {
+            let id = r.app?;
+            let place = match group {
+                0 if r.key == pending_row_key(owner,id) => Pending,
+                3 => History,
+                _ => Other,
+            };
+            Some(TransferRow { app: id, key: r.key, place })
+        })));
+    let neutral = |app: AppId| saved.with(("unpublished", identity, app));
+    let save = |row, waiting_since| ui.data_mut(|d|
+        d.insert_temp(saved, TransferSelection { scope: identity, frame, row, waiting_since }));
+    let manual = f.stick_scroll != 0.0 || bp.focus.last_dir.is_some() || bp.focus.moved || ui.input(|i| {
+        super::re5_download_scroll_active(i) || i.pointer.any_down() || i.pointer.any_released()
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
+    });
+    let prior = prior.filter(|p| selection_continues(*p,identity,frame,current,neutral(p.row.app),manual));
+    if let Some(p) = prior {
+        if let Some(next) = transfer_successor(p.row, rows()) {
+            if (next != p.row || p.waiting_since.is_some()) && bp.focus.exists(next.key) {
+                bp.focus.current = Some(next.key);
+                bp.focus.by_pointer = false;
+                bp.focus.moved = true;
+                bp.focus.take_press();
+                save(next,None);
+                if let Some((rect, super::super::focus::Place::Page)) = bp.focus.focused() {
+                    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+                    if rect.is_positive() && clip.is_positive() {
+                        let offset = (clip.top() - f.view.top()).max(0.0);
+                        bp.scroller("page").reveal(rect.top()-top-offset,rect.bottom()-top-offset,
+                            clip.height(),12.0*scale);
+                    }
+                }
+                ui.ctx().request_repaint();
+                return true;
+            }
+        } else if matches!(display,super::Re5DownloadTop::Transition) && !rows().any(|r| r.app == p.row.app)
+            && p.waiting_since.is_none_or(|since| f.now >= since && f.now - since < 2.0) {
+            // Brief unpublished handoff: no actionable widget, no fallback
+            // onto another title. Manual navigation retires this reservation.
+            let id = neutral(p.row.app);
+            bp.focus.current = Some(id);
+            bp.focus.by_pointer = false;
+            bp.focus.take_press();
+            let anchor = egui::Rect::from_min_size(f.view.min,egui::vec2(1.0,1.0));
+            bp.focus.item(ui,id,anchor,egui::Rect::NOTHING,super::super::focus::Place::Page);
+            bp.focus.hide_ring();
+            let since = p.waiting_since.unwrap_or(f.now);
+            save(p.row,Some(since));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((since+2.0-f.now).clamp(0.0,2.0)));
+            return true;
+        }
+    }
+    if let Some(row) = rows().find(|r| Some(r.key) == current.or(bp.preferred) && r.place != Other)
+        && bp.focus.exists(row.key) && transfer_successor(row, rows()) == Some(row) {
+        save(row,None);
+    }
+    false
+}
+
+pub(super) fn fresh_transfer_press(bp: &BigPicture, ui: &Ui) -> bool {
+    bp.recording_fresh_a && !ui.input(|i| i.events.iter().any(|event| matches!(event,
+        egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. })))
+}
+
+// A controller activation must be the single fresh physical A / non-repeat
+// Enter or Space captured by the shell, not a held key or footer hint.
+// Pointer proof is independent and already includes the exact contact stamp.
+pub(super) fn transfer_activation(stable: bool, controller: bool, fresh: bool,
+    pointer_busy: bool, activated: bool, proven_pointer: bool) -> bool {
+    proven_pointer || (stable && controller && fresh && !pointer_busy && activated)
+}
+
 #[derive(Clone)]
 struct CancelFocus {
     owner:SteamId,login:u64,original:AppId,expected:Target,neighbors:std::sync::Arc<[AppId]>,
@@ -1626,6 +1754,105 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_transfer_selection_follows_one_app_not_its_ordinal_or_prior_role() {
+        use TransferPlace::*;
+        let row = |app, key, place| TransferRow {app, key: Id::new(key), place};
+        let q = row(17,1,Pending);
+        let head = row(17,1,PendingHero); // same logical key, opposite geometry
+        let running = row(17,2,Worker);
+        let replacement = row(17,3,Worker);
+        let completed = row(17,4,History);
+        let other = row(24,5,Worker);
+        let moved = |from, candidates: &[TransferRow]| transfer_successor(from,candidates.iter().copied());
+        assert_eq!(moved(q,&[head]),Some(head));
+        assert_eq!(moved(head,&[other,q]),Some(q));
+        assert_eq!(moved(q,&[other,running]),Some(running));
+        assert_eq!(moved(running,&[running]),Some(running)); // pause/resume keeps the worker
+        assert_eq!(moved(running,&[other,q]),Some(q));
+        assert_eq!(moved(running,&[other,completed]),Some(completed));
+        assert_eq!(moved(q,&[other,completed]),Some(completed)); // batched publications
+        assert_eq!(moved(running,&[replacement]),None); // AppID reused by a different job
+        assert_eq!(moved(q,&[other]),None);
+        assert_eq!(moved(q,&[running,completed]),None);
+        assert_eq!(moved(q,&[row(17,6,Other)]),None);
+        assert_eq!(moved(completed,&[replacement]),None);
+    }
+
+    #[test]
+    fn w52_transfer_reservation_needs_same_visit_selection_and_adjacent_paint() {
+        let scope = Id::new("owner-login-visit");
+        let row = TransferRow { app: 17, key: Id::new("queue-17"), place: TransferPlace::Pending };
+        let neutral = Id::new("published-soon");
+        let ticket = TransferSelection { scope, frame: 8, row, waiting_since: None };
+        assert!(selection_continues(ticket,scope,9,Some(row.key),neutral,false));
+        assert!(!selection_continues(ticket,scope,10,Some(row.key),neutral,false));
+        assert!(!selection_continues(ticket,Id::new("new-login"),9,Some(row.key),neutral,false));
+        assert!(!selection_continues(ticket,scope,9,Some(row.key),neutral,true));
+        assert!(!selection_continues(ticket,scope,9,Some(Id::new("changed-game")),neutral,false));
+        let waiting = TransferSelection { waiting_since: Some(10.0), ..ticket };
+        assert!(selection_continues(waiting,scope,9,Some(neutral),neutral,false));
+        assert!(!selection_continues(waiting,scope,9,Some(row.key),neutral,false));
+    }
+
+    #[test]
+    fn w52_only_new_input_on_the_current_transfer_can_activate() {
+        assert!(transfer_activation(true,true,true,false,true,false));
+        assert!(!transfer_activation(true,true,false,false,true,false)); // repeat or queued hint
+        assert!(!transfer_activation(false,true,true,false,true,false)); // action changed
+        assert!(!transfer_activation(true,true,true,true,true,false)); // mixed input
+        assert!(!transfer_activation(true,false,true,false,true,false));
+        assert!(transfer_activation(true,false,false,true,true,true)); // proved contact
+        assert!(!transfer_activation(true,false,false,true,true,false)); // stale release
+    }
+
+    #[test]
+    fn w52_pending_body_contact_retires_across_promotion_pause_and_reorder() {
+        use super::super::{Re5DownloadAction, Re5DownloadActionContact, Re5DownloadActionStamp};
+        let rect = egui::Rect::from_min_max(egui::pos2(1.0,1.0),egui::pos2(41.0,41.0));
+        let stamp = Re5DownloadActionStamp {scope:Id::new("visit/queue-7"),row:Id::new("pending app"),
+            app:Some(17),primary:None,options:Vec::new(),rect,clip:rect};
+        let old = Re5DownloadActionContact {stamp:stamp.clone(),frame:5,down:None};
+        assert!(old.continues(&stamp,6));
+        let mut changed=stamp.clone();
+        changed.scope=Id::new("visit/queue-8");
+        assert!(!old.continues(&changed,6)); // release after reorder
+        changed=stamp.clone(); changed.rect=rect.shrink(3.0);
+        assert!(!old.continues(&changed,6)); // pending list -> same pending Hero ID
+        changed=stamp.clone(); changed.app=Some(19);
+        assert!(!old.continues(&changed,6)); // replacement in same slot
+        changed=stamp.clone(); changed.primary=Some((Re5DownloadAction::Pause(17),String::new()));
+        assert!(!old.continues(&changed,6));
+        let paused=Re5DownloadActionStamp { primary:Some((Re5DownloadAction::Resume(17),String::new())), ..changed.clone() };
+        let active=Re5DownloadActionContact {stamp:changed,frame:9,down:None};
+        assert!(!active.continues(&paused,10)); // same job, opposite direction
+        assert!(!old.continues(&stamp,7)); // missing paint
+    }
+
+    #[test]
+    fn w52_touch_down_before_queue_change_cannot_release_a_new_action() {
+        use super::super::{Re5DownloadActionContact, Re5DownloadActionStamp};
+        use crate::bigpicture::recording_contact_edges;
+        use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0,0.0),egui::pos2(48.0,48.0));
+        let event = |phase| Event::Touch { device_id:TouchDeviceId(1), id:TouchId(7), phase,
+            pos:rect.center(), force:None };
+        let stamp = Re5DownloadActionStamp {scope:Id::new("queue A,B"),row:Id::new("B"),
+            app:Some(2),primary:None,options:Vec::new(),rect,clip:rect};
+        let (down, immediate) = recording_contact_edges(&[event(TouchPhase::Start)],rect,None,true);
+        assert!(down.is_some() && !immediate);
+        let prior = Re5DownloadActionContact {stamp:stamp.clone(),frame:10,down};
+        let release = |next: &Re5DownloadActionStamp| {
+            let same = prior.continues(next,11);
+            recording_contact_edges(&[event(TouchPhase::End)],next.rect,prior.down.filter(|_| same),same).1
+        };
+        assert!(release(&stamp));
+        let moved = Re5DownloadActionStamp {scope:Id::new("queue B,A"),..stamp.clone()};
+        assert!(!release(&moved));
+        let replacement = Re5DownloadActionStamp {app:Some(3),..stamp};
+        assert!(!release(&replacement));
+    }
 
     #[test]
     fn update_heading_and_first_button_fit_above_and_below_the_clip() {

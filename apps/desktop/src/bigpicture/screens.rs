@@ -20083,8 +20083,9 @@ fn re5_download_row(
     let stable = re5_download_hero_action_continuous(ui, row, action_target, browse && !bp.focus.moved);
     let pointer_action = re5_download_pointer_action(ui, row, action_target, browse && !bp.focus.moved,
         clicked, controller_before || bp.recording_fresh_a);
-    let activated = !bp.focus.moved && (pointer_action
-        || (stable && controller_before && !pointer_busy && hit.as_ref().is_some_and(|h| h.activated)));
+    let activated = !bp.focus.moved && download_queue::transfer_activation(stable, controller_before,
+        download_queue::fresh_transfer_press(bp,ui), pointer_busy,
+        hit.as_ref().is_some_and(|h| h.activated), pointer_action);
     let right_clicked = hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(egui::Response::secondary_clicked);
     let opts_pressed = browse && request_options;
     if let Some(response) = hit.and_then(|h| h.response).filter(|r| r.hovered()) {
@@ -20883,12 +20884,15 @@ fn re5_download_top_input(
     let hit = downloads_focus_item(&mut bp.focus, ui, row.key, rect, ui.clip_rect(), &row.title);
     bp.preferred = Some(row.key);
     let right_clicked = hit.response.as_ref().is_some_and(egui::Response::secondary_clicked);
-    let activate = if let Some(button) = action_rect.filter(|_| row.primary.is_some()) {
-        // Keep the hero's logical focus/restoration ID across Pause/Resume,
-        // but use the visible single icon plate as the physical action
-        // surface and require a stable previous stamp for a fresh A too.
-        // An A/down from the old direction may reveal/focus, not toggle the
-        // new direction in the same transition frame.
+    // A pending hero's body opens only its options. It shares a logical
+    // ID with its pending list row, so both paths need a fresh contact
+    // on the *same* visible role, geometry and queue revision.
+    let surface = if row.primary.is_some() {
+        action_rect
+    } else {
+        (!row.options.is_empty()).then(|| rect.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect()))
+    };
+    let activate = if let Some(button) = surface {
         let enabled = browse && !bp.focus.moved;
         let stable = re5_download_hero_action_continuous(ui, row, button, enabled);
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
@@ -20896,12 +20900,11 @@ fn re5_download_top_input(
             || i.pointer.primary_released() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
         let pointer = re5_download_pointer_action(ui, row, button, enabled, clicked,
             controller_before || bp.recording_fresh_a);
-        enabled && (pointer || (stable && controller_before && !pointer_busy && hit.activated))
+        enabled && download_queue::transfer_activation(stable, controller_before,
+            download_queue::fresh_transfer_press(bp,ui), pointer_busy, hit.activated, pointer)
     } else {
         ui.ctx().data_mut(|d| d.remove::<Re5DownloadActionContact>(re5_download_contact_key(ui, row.key)));
-        // Pending/missing primary can still expose the existing safe options
-        // surface; it is not a Pause/Resume control.
-        hit.activated && !bp.focus.moved && row.primary.is_none()
+        false
     };
     let opts = !bp.focus.moved && (right_clicked || (hit.focused && request_options));
     if hit.focused { bp.focus.hide_ring(); }
@@ -21983,6 +21986,10 @@ fn steam_downloads(
             }
         }
         ui.data_mut(|d| d.insert_temp(Id::unique(("bp-download-footer", owner)), (frame, bp.focus.current, footer)));
+    }
+    if download_queue::settle_transfer_selection(bp,ui,f,top,s,lower_menu_identity,top_item,
+        hero_row.as_ref(),&groups,browse && menu.is_none() && chosen.is_none()) {
+        chosen = None;
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if download_queue::settle_cancel_focus(bp,ui,f,top,s,native.as_ref(),
