@@ -132,6 +132,10 @@ impl TriggerField {
         }
     }
     fn right(self)->bool {match self {Self::Output(r)|Self::Start(r)|Self::End(r)=>r}}
+    pub(super) fn choice_title(self) -> String {
+        // Qualify the physical source even when its output is swapped/off.
+        format!("{}: {}", if self.right() { "RT" } else { "LT" }, self.title())
+    }
     pub(super) fn supported(self,caps:[bool;2])->bool {caps[usize::from(self.right())]}
     fn output_label(right:bool,mode:client::pads::NativeTriggerOutput)->String {
         use client::pads::NativeTriggerOutput::*;
@@ -189,6 +193,12 @@ impl TriggerField {
     }
 }
 
+// An unproven saved action set is not the layout-level scope, even if
+// layout-level preferences exist. No saved selection keeps legacy inheritance.
+pub(super) fn editor_axis_scope<S: Clone>(layout: &S, exact_set: Option<S>, selection_saved: bool) -> Option<S> {
+    exact_set.or_else(|| (!selection_saved).then(|| layout.clone()))
+}
+
 // Each gear expands only its own physical source. All proposals travel
 // through the same immutable native-axis CAS ticket as the legacy controls.
 use client::pads::{NativeStickMode, NativeStickSide, ScopedAxisTuning};
@@ -215,6 +225,13 @@ impl StickField {
     }
     fn side(self) -> NativeStickSide {
         match self { Self::Mode(s)|Self::Deadzone(s)|Self::Curve(s)|Self::Gain(s)|Self::InvertX(s)|Self::InvertY(s)=>s }
+    }
+    pub(super) fn choice_title(self) -> String {
+        let side = match self.side() {
+            NativeStickSide::Left => t!("Left Stick"),
+            NativeStickSide::Right => t!("Right Stick"),
+        };
+        format!("{side}: {}", self.title())
     }
     fn curve_label(curve:StickResponseCurve)->&'static str{
         match curve{
@@ -396,6 +413,135 @@ mod tests {
         unavailable.readback_failed=true;
         assert_eq!(deadzone_readback(&unavailable,43),DeadzoneReadback::Unavailable);
         assert!(stick_deadzone_edit(&unavailable,43,&unavailable.get(43),DeadzoneReadback::Explicit(10),10).is_none());
+    }
+
+    #[test]
+    fn w52_side_and_action_set_readback_cancels_and_restores_exact_saved_axis() {
+        use client::pads::NativeAxisGroup;
+        use NativeStickSide::{Left, Right};
+
+        let app = 42;
+        let layout = serde_json::json!({"scope_version":2,"owner":76561197960265729u64,"login_epoch":7,
+            "account":1,"game":42,"choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64),
+            "copy_sha256":"b".repeat(64),"device":{"id":"sdl-fixture","backend":"SDL3",
+            "vendor":1,"product":2,"generation":7,"epoch":"fixture"}});
+        let mut on_foot = layout.clone();
+        on_foot["set"] = serde_json::json!("on_foot");
+        on_foot["index"] = serde_json::json!(0);
+        let mut drive = layout.clone();
+        drive["set"] = serde_json::json!("drive");
+        drive["index"] = serde_json::json!(1);
+
+        let mut foot_tuning = ScopedAxisTuning::default();
+        foot_tuning.left_trigger.start_pct = Some(17);
+        foot_tuning.right_trigger.end_pct = Some(88);
+        foot_tuning.left_stick.deadzone_pct = Some(13);
+        foot_tuning.left_stick.curve = Some(StickResponseCurve::Relaxed);
+        let mut drive_tuning = ScopedAxisTuning::default();
+        drive_tuning.left_trigger.start_pct = Some(23);
+        drive_tuning.right_trigger.end_pct = Some(73);
+        drive_tuning.right_stick.deadzone_pct = Some(9);
+        drive_tuning.right_stick.curve = Some(StickResponseCurve::Wide);
+        drive_tuning.set_stick_gain(Right, 150);
+        let default = ScopedAxisTuning::default();
+        let mut rows = vec![];
+        let mut layout_tuning = default;
+        layout_tuning.left_trigger.start_pct = Some(34);
+        assert!(NativeAxisGroup::set(app, &mut rows, &layout, default, layout_tuning));
+        assert!(NativeAxisGroup::set(app, &mut rows, &on_foot, default, foot_tuning));
+        assert!(NativeAxisGroup::set(app, &mut rows, &drive, default, drive_tuning));
+
+        let read = |scope| editor_axis_scope(&layout, scope, true)
+            .and_then(|scope| NativeAxisGroup::desired(app, &rows, &scope));
+        let foot = read(Some(on_foot.clone())).unwrap();
+        let drove = read(Some(drive.clone())).unwrap();
+        // Simulate selecting a changed source whose saved action-set identity
+        // no longer resolves. The distinct warm layout-level value cannot leak.
+        assert_eq!(read(None), None);
+        assert_eq!(editor_axis_scope(&layout, None, false)
+            .and_then(|scope| NativeAxisGroup::desired(app, &rows, &scope)), Some(layout_tuning));
+        for (tuning, left, right) in [(foot, "17%", "88%"), (drove, "23%", "73%")] {
+            for (field, value, side) in [(TriggerField::Start(false), left, "LT"), (TriggerField::End(true), right, "RT")] {
+                let (labels, selected) = field.options(tuning, [true; 2]);
+                assert_eq!(field.choice_title(), format!("{side}: {}", field.title()));
+                assert_eq!(field.current(tuning), value);
+                assert_eq!(labels[selected], value);
+                assert_eq!(field.next(tuning, [true; 2], selected), Some(tuning));
+            }
+        }
+        for (field, tuning, value) in [
+            (StickField::Deadzone(Left), foot, "13%"),
+            (StickField::Curve(Left), foot, t!("Relaxed")),
+            (StickField::Deadzone(Right), drove, "9%"),
+            (StickField::Curve(Right), drove, t!("Wide")),
+            (StickField::Gain(Right), drove, "150%"),
+        ] {
+            let (labels, selected) = field.options(tuning);
+            assert_eq!(field.current(tuning), value);
+            assert_eq!(labels[selected], value);
+            assert_eq!(field.next(tuning, selected), Some(tuning));
+        }
+        assert_eq!(StickField::Gain(Right).choice_title(), format!("{}: {}", t!("Right Stick"), t!("Sensitivity")));
+        assert_ne!(StickField::Deadzone(Left).choice_title(), StickField::Deadzone(Right).choice_title());
+
+        let gain = StickField::Gain(Right);
+        let (choices, saved) = gain.options(drove);
+        let proposed = gain.next(drove, choices.iter().position(|label| label == "175%").unwrap()).unwrap();
+        assert_eq!(gain.current(proposed), "175%");
+        assert_eq!(NativeAxisGroup::desired(app, &rows, &drive), Some(drove)); // Cancel: proposal only.
+        assert_eq!(gain.options(NativeAxisGroup::desired(app, &rows, &drive).unwrap()).1, saved);
+        assert!(!NativeAxisGroup::set(app, &mut rows, &on_foot, drove, proposed)); // stale other set.
+        assert!(NativeAxisGroup::set(app, &mut rows, &drive, drove, proposed));
+        assert!(NativeAxisGroup::set(app, &mut rows, &drive, proposed, drove));
+        assert_eq!(NativeAxisGroup::desired(app, &rows, &on_foot), Some(foot));
+        assert_eq!(NativeAxisGroup::desired(app, &rows, &drive), Some(drove));
+    }
+
+    #[test]
+    fn w52_long_gain_choice_scrolls_to_saved_value_at_150_percent_and_cancels() {
+        use crate::bigpicture::{focus::Focus, paint, steam_ui::primitives::{sp_dropdown_overlay_owned, SpDropdownOutcome}};
+        use egui::{Context, Event, Id, Key, Modifiers, Pos2, RawInput, vec2};
+
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0));
+        let mut focus = Focus::default();
+        let field = StickField::Gain(NativeStickSide::Right);
+        let mut tuning = ScopedAxisTuning::default();
+        tuning.set_stick_gain(NativeStickSide::Right, 150);
+        let (labels, selected) = field.options(tuning);
+        assert_eq!(labels.len(), 176);
+        assert_eq!(labels[selected], "150%");
+        let refs: Vec<_> = labels.iter().map(String::as_str).collect();
+        let title = field.choice_title();
+        let opener = Id::unique("synthetic-axis-gain-card");
+        let mut now = 1.0;
+        let mut frame = |owner: Id, events: Vec<Event>, confirm: bool| {
+            now += 0.05;
+            let mut result = (SpDropdownOutcome::Open, None, None);
+            let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(now),
+                events, focused: true, ..Default::default() }, |ui| {
+                focus.begin(ui, None, confirm);
+                let outcome = sp_dropdown_overlay_owned(ui, &mut focus, screen, &title, &refs,
+                    selected, 1.5, owner, opener, false);
+                let hit = focus.current.and_then(|id| ui.ctx().read_response(id)).map(|r| r.interact_rect);
+                result = (outcome, focus.current, hit);
+            });
+            output.textures_delta.clear();
+            result
+        };
+        let owner = Id::unique("fixture-axis-open");
+        assert_eq!(frame(owner, vec![], true).0, SpDropdownOutcome::Open);
+        assert!(screen.contains_rect(frame(owner, vec![], false).2.expect("visible saved row")));
+        let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true,
+            repeat: false, modifiers: Modifiers::NONE };
+        let cancelled = frame(owner, vec![escape], false);
+        assert_eq!((cancelled.0, cancelled.1), (SpDropdownOutcome::Cancelled, Some(opener)));
+        let reopened = Id::unique("fixture-axis-reopen");
+        assert_eq!(frame(reopened, vec![], false).0, SpDropdownOutcome::Open);
+        assert_eq!(frame(reopened, vec![], true).0, SpDropdownOutcome::Selected(selected));
+        assert_eq!(field.next(tuning, selected), Some(tuning));
     }
 
     #[test]

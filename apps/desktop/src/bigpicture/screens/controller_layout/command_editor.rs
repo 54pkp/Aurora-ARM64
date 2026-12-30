@@ -44,14 +44,20 @@ pub(super) fn face_neutral(states: impl IntoIterator<Item=(u16,u16)>) -> bool {
     states.into_iter().all(|(raw,mapped)|(raw|mapped)&FACE_CONFIRM_OR_BACK==0)
 }
 
-pub(super) fn raw_neutral(ui:&egui::Ui,pad_neutral:bool)->(bool,bool) {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum InputPass { Live, Repeated, Unfocused }
+
+pub(super) fn raw_neutral(ui:&egui::Ui,pad_neutral:bool)->(bool,InputPass) {
     ui.input(|i|{
         let keys=[egui::Key::Enter,egui::Key::Space,egui::Key::Escape];
         let repeating=i.raw.events.iter().any(|e|matches!(e,egui::Event::Key{key,pressed:true,repeat:true,..}if keys.contains(key)));
         let live=i.raw.focused && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
             && !i.raw.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false)));
         let touch=i.raw.events.iter().any(|e|matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Start|egui::TouchPhase::Move,..}));
-        (live && pad_neutral && !i.pointer.any_down() && !touch && keys.iter().all(|&k|!i.key_down(k)),repeating||!live)
+        let pass = if !live { InputPass::Unfocused } else if repeating {
+            InputPass::Repeated
+        } else { InputPass::Live };
+        (live && pad_neutral && !i.pointer.any_down() && !touch && keys.iter().all(|&k|!i.key_down(k)),pass)
     })
 }
 
@@ -120,16 +126,22 @@ impl Draft {
     }
     pub(super) fn revision(&self)->u64 {self.revision}
     pub(super) fn changed(&self)->bool {self.edit!=self.original}
-    pub(super) fn allow_pass(&mut self, real:bool, neutral:bool, repeating:bool)->bool {
+    pub(super) fn allow_pass(&mut self, real:bool, neutral:bool, pass:InputPass)->bool {
         // Root Back happens before this paint. Never re-arm a replacement
         // row merely because a second frame has passed with A/Enter held.
         // The actual neutral/release frame is consumed as well.
-        if !real {return false;}
-        if std::mem::take(&mut self.before_first_paint) || !self.armed {
-            self.armed=neutral;
+        // Losing the window retires an already armed draft. A pad edge
+        // sampled when focus returns must wait for a new neutral frame.
+        if pass == InputPass::Unfocused {
+            self.armed = false;
             return false;
         }
-        !repeating
+        if !real {return false;}
+        if std::mem::take(&mut self.before_first_paint) || !self.armed {
+            self.armed=neutral && pass == InputPass::Live;
+            return false;
+        }
+        pass == InputPass::Live
     }
     pub(super) fn mode_label(&self)->&'static str {
         match &self.edit {
@@ -489,21 +501,69 @@ mod tests {
     }
 
     #[test]
+    fn w52_command_focus_return_drains_old_pad_before_committing_exact_timing() {
+        use egui::{Context, Event, RawInput};
+        use Row::*;
+
+        let ctx = Context::default();
+        let program = NativeCommandProgram { commands: vec![NativeCommand {
+            id: 17, target: NativeTarget::X,
+            activator: NativeActivator::LongPress { hold_ms: 1500 },
+            subcommands: vec![NativeTarget::Y],
+        }] };
+        let mut draft = Draft::new(None, Some(&program)).unwrap();
+        assert_eq!(draft.choose(Main(17)), Decision::Continue);
+        assert_eq!(draft.choose(EditTiming(17)), Decision::Continue);
+        let selected = |draft: &Draft| {
+            let (_, rows, row) = draft.options();
+            rows[row].0
+        };
+        assert_eq!(selected(&draft), ChooseTiming(1500));
+        let mut frame = |draft: &mut Draft, focused, events, face_pressed| {
+            let mut allowed = false;
+            let pad_neutral = face_neutral([(if face_pressed { 0x1000 } else { 0 }, 0)]);
+            let mut output = ctx.run_ui(RawInput { focused, events, ..Default::default() }, |ui| {
+                let (neutral, pass) = raw_neutral(ui, pad_neutral);
+                allowed = draft.allow_pass(
+                    ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard(),
+                    neutral, pass,
+                );
+            });
+            output.textures_delta.clear();
+            allowed
+        };
+        assert!(!frame(&mut draft, true, vec![], false)); // first neutral arms
+        assert!(frame(&mut draft, true, vec![], false));
+        assert!(!frame(&mut draft, false, vec![Event::WindowFocused(false)], true));
+        assert!(!frame(&mut draft, true, vec![Event::WindowFocused(true)], true));
+        assert!(!frame(&mut draft, true, vec![], true)); // old hold still down
+        assert_eq!(selected(&draft), ChooseTiming(1500));
+        assert!(!draft.changed());
+        assert!(!frame(&mut draft, true, vec![], false)); // drain released frame
+        assert!(frame(&mut draft, true, vec![], true)); // only fresh A
+        assert_eq!(draft.choose(ChooseTiming(2000)), Decision::Continue);
+        assert!(draft.back());
+        assert_eq!(draft.choose(Cancel), Decision::Cancel);
+        assert_eq!(program.commands[0].activator, NativeActivator::LongPress { hold_ms: 1500 });
+        assert_eq!(program.commands[0].subcommands, [NativeTarget::Y]);
+    }
+
+    #[test]
     fn w52_native_command_nested_return_selects_surviving_exact_target_and_drains_hold(){
         use Row::*;
         let mut d=Draft::new(Some(NativeTarget::X),None).unwrap();
         let selected=|d:&Draft|{let (_,rows,i)=d.options();rows[i].0};
-        assert!(!d.allow_pass(true,false,false));
-        assert!(!d.allow_pass(true,false,true));
-        assert!(!d.allow_pass(false,true,false));
-        assert!(!d.allow_pass(true,true,false),"real neutral frame is drained");
-        assert!(d.allow_pass(true,false,false));
+        assert!(!d.allow_pass(true,false,InputPass::Live));
+        assert!(!d.allow_pass(true,false,InputPass::Repeated));
+        assert!(!d.allow_pass(false,true,InputPass::Live));
+        assert!(!d.allow_pass(true,true,InputPass::Live),"real neutral frame is drained");
+        assert!(d.allow_pass(true,false,InputPass::Live));
         assert_eq!(d.choose(AddMain),Decision::Continue);
-        assert!(!d.allow_pass(true,false,false),"held cannot activate next page");
-        assert!(!d.allow_pass(true,false,true));
-        assert!(!d.allow_pass(true,true,false));
-        assert!(!d.allow_pass(true,false,true),"repeated keyboard edge rejected");
-        assert!(d.allow_pass(true,false,false));
+        assert!(!d.allow_pass(true,false,InputPass::Live),"held cannot activate next page");
+        assert!(!d.allow_pass(true,false,InputPass::Repeated));
+        assert!(!d.allow_pass(true,true,InputPass::Live));
+        assert!(!d.allow_pass(true,false,InputPass::Repeated),"repeated keyboard edge rejected");
+        assert!(d.allow_pass(true,false,InputPass::Live));
         assert_eq!(d.choose(ChooseTarget(NativeTarget::B)),Decision::Continue);
         assert_eq!(d.choose(AddSub(2)),Decision::Continue);
         assert_eq!(d.choose(ChooseTarget(NativeTarget::Y)),Decision::Continue);

@@ -3574,6 +3574,11 @@ impl ConfigReview {
             (controller_config(scope.game), DeadzoneReadback::Unavailable, false)
         };
         let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
+        if matches!(kind, ReviewKind::Stick(_) | ReviewKind::TriggerAnalog(..))
+            && expected.action_set_scope.is_some()
+            && native_scope.as_ref().is_none_or(|scope| scope.get("set").is_none()) {
+            return None;
+        }
         if (kind.menu().is_some() || matches!(kind,ReviewKind::Native(source,_) if source.is_stick_ring()))
             && (endpoint.is_none() || native_scope.as_ref()?.get("scope_version")?.as_u64()!=Some(2)){return None;}
         let virtual_pref=if matches!(kind,ReviewKind::Target|ReviewKind::Face) {
@@ -4541,6 +4546,11 @@ fn axis_review_surface_ready(bp:&BigPicture,ui:&Ui)->bool{
 
 fn axis_quick_presentation(display:&DisplayState,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig,
     endpoint:Option<&NativeEndpoint>,busy:bool)->ControllerQuickAxes{
+    axis_presentation(display,visit,saved,cfg,endpoint,busy,false)
+}
+
+fn axis_presentation(display:&DisplayState,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig,
+    endpoint:Option<&NativeEndpoint>,busy:bool,stick_or_trigger_editor:bool)->ControllerQuickAxes{
     if !client::STANDALONE_ARM || !editable_key_source(saved){return ControllerQuickAxes::blocked(t!("Read only"));}
     let Some(endpoint)=endpoint else{return ControllerQuickAxes::blocked(t!("Controller unavailable"));};
     if busy{return ControllerQuickAxes::blocked(t!("Game is busy"));}
@@ -4549,7 +4559,11 @@ fn axis_quick_presentation(display:&DisplayState,visit:Visit,saved:&BindingChoic
         return ControllerQuickAxes::blocked(t!("Controller unavailable"));
     }
     if ctx.install.is_none(){return ControllerQuickAxes::blocked(t!("No source layout"));}
-    let identity=ctx.selected(cfg).and_then(|i|ctx.identity(i)).unwrap_or_else(||ctx.scope.clone());
+    let exact_set=ctx.selected(cfg).and_then(|i|ctx.identity(i));
+    let Some(identity)=axis_controls::editor_axis_scope(&ctx.scope,exact_set,
+        stick_or_trigger_editor && cfg.action_set_scope.is_some()) else {
+        return ControllerQuickAxes::blocked(t!("Saved selection unavailable"));
+    };
     let Some(tuning)=NativeAxisGroup::desired(visit.game,&cfg.native_axes,&identity).filter(|t|t.valid())else{
         return ControllerQuickAxes::blocked(t!("Source layout unavailable"));
     };
@@ -7134,8 +7148,8 @@ fn draw_steam_configurator_editor(
     };
     let axis_state=if client::STANDALONE_ARM && matches!(active_tab,Tab::Joysticks|Tab::Trackpads|Tab::Triggers){
         let endpoint=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
-        axis_quick_presentation(&display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()),
-            scope,saved,cfg,endpoint.as_ref(),overview_busy(f,id))
+        axis_presentation(&display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()),
+            scope,saved,cfg,endpoint.as_ref(),overview_busy(f,id),matches!(active_tab,Tab::Joysticks|Tab::Triggers))
     }else{ControllerQuickAxes::blocked(t!("Unavailable"))};
     let axis_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,field:AxisField|{
         let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
@@ -10989,6 +11003,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     && (!matches!(review.kind,ReviewKind::TouchMode(side) if !client::pads::native_touch_capabilities(&ticket.endpoint).is_some_and(|caps|caps.supports_mode(side))))
                     && (!matches!(review.kind,ReviewKind::TriggerAnalog(_,caps) if client::pads::native_trigger_capabilities(&ticket.endpoint)!=Some(caps)))
                     && roster.as_ref()==Some(&review.devices) && !overview_busy(f,id)
+                    && (!matches!(review.kind,ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..))
+                        || controller_config(id)==ticket.expected)
                     && ticket.stamp==(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
                         client::ActionSetSummary::selection_revision(id)));
                 if !current{picker.back();bp.focus.moved=true;ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());}
@@ -11030,6 +11046,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 return Some(f.view.height());
             }
             let (title,mut labels,mut selected)=review.options();
+            let side_title=match review.kind {
+                ReviewKind::Stick(field)=>Some(field.choice_title()),
+                ReviewKind::TriggerAnalog(field,_)=>Some(field.choice_title()),
+                _=>None,
+            };
+            let title=side_title.as_deref().unwrap_or(title);
             let is_axis=matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_));
             let proposed=picker.overview_axis_proposal;
             if let (ReviewKind::Axis(field),Some(index),Some(ticket))=(review.kind,proposed,review.axis_ticket.as_ref()){
