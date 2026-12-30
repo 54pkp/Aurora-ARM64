@@ -474,7 +474,7 @@ pub(super) mod odin_game {
     use super::*;
     use super::super::{Action, Frame, act, controller, toggle_enabled};
     use client::pads::{
-        OdinGyroCalibration as BiasState, OdinGyroCalibrationAction as BiasAction,
+        GyroOutputCapability, OdinGyroCalibration as BiasState, OdinGyroCalibrationAction as BiasAction,
         odin_gyro_game_calibration,
     };
     type Game = (u64, u64, u32, u64);
@@ -857,6 +857,21 @@ pub(super) mod odin_game {
             rows
         }
 
+        fn rows_for_managed_output(self, capability: GyroOutputCapability, bias: BiasCard) -> Vec<Row> {
+            // Do not equate availability of a different native pad or a
+            // saved gyro preference with a writer for this managed reader.
+            let relative=capability==GyroOutputCapability::RelativeOnly;
+            let mut rows=self.rows(relative,bias);
+            // A readout, not a disabled/fake configurable right-stick mode.
+            // The existing explicit mouse toggle retains its original scope.
+            rows.push(Row::Info {
+                label:t!("As Right Stick").into(),
+                value:if relative {t!("Native virtual pad only; saved mode does not confirm game output.")}
+                    else {t!("Input unavailable")}.into(),
+            });
+            rows
+        }
+
         fn dispatch(self, bp: &mut BigPicture, f: &mut Frame, ctx: &Context, edit: Option<GyroConfig>) {
             use client::pads::{gyro_config, odin_gyro_game_available, odin_gyro_game_disable,
                 odin_gyro_game_enable, odin_gyro_game_enabled};
@@ -961,14 +976,14 @@ pub(super) mod odin_game {
         let Some(scoped) = game_motion_rows(route, |generation| {
             let scope = visit.scope(generation);
             let live = client::pads::odin_gyro_game_enabled(scope.generation, scope.game);
-            let available = client::pads::odin_gyro_game_available(scope.generation, scope.game);
+            let capability=client::pads::odin_gyro_game_output_capability(scope.generation,scope.game);
             // Read each render from the exact running game. Never retain an
             // Applied result when reopening settings revokes foreground.
             let card = BiasCard::read(live.is_some(), || game_bias(scope, BiasAction::Inspect));
             let editor = Editor::read(ctx, scope, live, client::pads::gyro_config);
             let visit = BiasVisit { scope, page_epoch: bp.page_focus_epoch };
             editor.retire_tuning_input(bp, ctx, visit, card);
-            let mut scoped = editor.rows(available, card);
+            let mut scoped = editor.rows_for_managed_output(capability, card);
             if let Some(button) = visit.insert_controls(&mut scoped, card)
                 && let Some(key) = visit.focus_successor(bp.focus.current, button)
             {
@@ -1183,6 +1198,33 @@ pub(super) mod odin_game {
         assert!(idle.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == &editor.key("gain"))));
         assert!(BiasCard::Unavailable.tuning_reason().is_none(),
             "unavailable calibration cannot permanently disable normal tuning");
+    }
+
+    #[test]
+    fn w52_odin_managed_game_route_explains_missing_right_stick_without_enabling_it() {
+        use GyroOutputCapability as Cap;
+        let scope=Scope{game:(1,2,3,4),generation:5,epochs:(6,7),wake:8};
+        let cfg=seed(GyroConfig::default());
+        assert!(valid(cfg));
+        let ctx=Context::default();
+        let editor=Editor::read(&ctx,scope,None,||cfg);
+        for (cap,enabled,reason) in [
+            (Cap::RelativeOnly,true,t!("Native virtual pad only; saved mode does not confirm game output.")),
+            (Cap::Unavailable,false,t!("Input unavailable")),
+            // NativePad belongs to a different, independently bound producer.
+            (Cap::NativePad,false,t!("Input unavailable")),
+        ] {
+            let rows=editor.rows_for_managed_output(cap,BiasCard::Disarmed);
+            assert!(matches!(&rows[0],Row::Toggle{enabled:actual,on:false,..} if *actual==enabled));
+            assert!(matches!(rows.last(),Some(Row::Info{label,value})
+                if label==t!("As Right Stick") && value==reason));
+            assert!(!rows.iter().any(|row|matches!(row,Row::Choice{label,..} if label==t!("As Right Stick"))));
+        }
+        let armed=Editor::read(&ctx,scope,Some(cfg),||panic!("live receipt"));
+        let revoked=armed.rows_for_managed_output(Cap::Unavailable,BiasCard::Current(BiasState::Idle));
+        // Explicit disable remains possible when the current route vanishes.
+        assert!(matches!(revoked[0],Row::Toggle{enabled:true,on:true,..}));
+        assert_eq!(editor.config,cfg);
     }
 
     #[test]
