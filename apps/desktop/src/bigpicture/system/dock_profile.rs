@@ -447,12 +447,46 @@ impl DockStateMachine {
         probes: &[ExternalDisplayProbe],
     ) -> Option<ActiveOutputPlan> {
         debug_assert!(!ALLOW_USERLAND_DPMS_TOGGLE);
-        let connected = probes
-            .iter()
-            .find(|p| p.connected && is_external_connector_name(&p.connector_id));
+        let active_external = match &self.active_plan.mode_state {
+            DockMode::Docked { connector_id }
+                if connector_id == &self.active_plan.connector_id
+                    && is_external_connector_name(connector_id) =>
+            {
+                Some(connector_id.as_str())
+            }
+            _ => None,
+        };
+        let connected = active_external
+            .and_then(|current| {
+                probes.iter().find(|p| {
+                    p.connected
+                        && is_external_connector_name(&p.connector_id)
+                        && p.connector_id == current
+                })
+            })
+            .or_else(|| {
+                probes
+                    .iter()
+                    .find(|p| p.connected && is_external_connector_name(&p.connector_id))
+            });
 
         match connected {
             Some(ext) => {
+                if let DockMode::Docked { connector_id } = &self.active_plan.mode_state
+                    && connector_id != &ext.connector_id
+                    && is_external_connector_name(connector_id)
+                {
+                    self.saved_profiles.insert(
+                        connector_id.clone(),
+                        SavedDisplayProfile {
+                            connector_id: connector_id.clone(),
+                            display_mode: self.active_plan.display_mode,
+                            scaling: self.active_plan.scaling,
+                            audio_sink: self.active_plan.audio_sink.clone(),
+                            auto_hdr_preserved: self.active_plan.auto_hdr_preserved,
+                        },
+                    );
+                }
                 let preserved_hdr = (self.active_plan.connector_id == ext.connector_id
                     && self.active_plan.auto_hdr_preserved)
                     || ext.hdr_active;
@@ -474,10 +508,8 @@ impl DockStateMachine {
                 if ext.hdr_active {
                     profile.auto_hdr_preserved = true;
                 }
-                if let Some(m) = ext.mode.filter(|m| m.is_valid())
-                    && !profile.display_mode.is_valid()
-                {
-                    profile.display_mode = m;
+                if !profile.display_mode.is_valid() {
+                    profile.display_mode = detected_mode;
                 }
                 let next = ActiveOutputPlan {
                     mode_state: DockMode::Docked {
@@ -978,6 +1010,20 @@ pub(crate) fn build_wpctl_set_default_cmd(audio_sink: &str) -> Option<Vec<String
     Some(vec!["set-default".into(), trimmed.to_owned()])
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn is_hdmi_sink_name(lower_name: &str) -> bool {
+    lower_name.contains("hdmi")
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_dp_sink_name(lower_name: &str) -> bool {
+    lower_name.contains("displayport")
+        || lower_name.contains("display port")
+        || lower_name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "dp")
+}
+
 /// Select only a live audio sink (never a source or stream). Numeric preferences
 /// keep their existing meaning while present. The symbolic per-mode defaults
 /// are resolved at hotplug time because PipeWire can reassign IDs after resume.
@@ -990,11 +1036,12 @@ fn resolve_audio_sink<'a>(plan: &ActiveOutputPlan, snapshot: &'a super::audio_mi
     if let Some(n) = nodes.iter().find(|n| n.id == preferred || n.friendly_name.eq_ignore_ascii_case(preferred)) {
         return Some(n.id.as_str());
     }
+    let stale_numeric = preferred.parse::<std::num::NonZeroU32>().is_ok()
+        && preferred.bytes().all(|c| c.is_ascii_digit());
     let docked = matches!(&plan.mode_state, DockMode::Docked { .. });
     let candidates: Vec<_> = nodes.into_iter().filter(|n| {
         let name = n.friendly_name.to_lowercase();
-        let dp = name.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "dp");
-        let external = name.contains("hdmi") || name.contains("displayport") || name.contains("display port") || dp;
+        let external = is_hdmi_sink_name(&name) || is_dp_sink_name(&name);
         if docked {
             external
         } else {
@@ -1008,11 +1055,35 @@ fn resolve_audio_sink<'a>(plan: &ActiveOutputPlan, snapshot: &'a super::audio_mi
             n.friendly_name.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
                 .any(|word| word == connector));
         if let (Some(node), None) = (exact.next(), exact.next()) { return Some(node.id.as_str()); }
+        if stale_numeric && candidates.len() > 1 {
+            let wants_hdmi = connector.starts_with("hdmi");
+            let wants_dp = connector.starts_with("dp");
+            let mut family_matches: Vec<_> = candidates.iter().copied().filter(|n| {
+                let name = n.friendly_name.to_lowercase();
+                let hdmi = is_hdmi_sink_name(&name);
+                let dp = is_dp_sink_name(&name);
+                (wants_hdmi && hdmi && !dp) || (wants_dp && dp && !hdmi)
+            }).collect();
+            if family_matches.is_empty() {
+                family_matches = candidates.iter().copied().filter(|n| {
+                    let name = n.friendly_name.to_lowercase();
+                    (wants_hdmi && is_hdmi_sink_name(&name)) || (wants_dp && is_dp_sink_name(&name))
+                }).collect();
+            }
+            let pool = if family_matches.is_empty() { &candidates } else { &family_matches };
+            return pool.iter().copied().find(|n| n.is_default)
+                .or_else(|| pool.iter().copied().min_by_key(|n| n.id.parse::<u32>().unwrap_or(u32::MAX)))
+                .map(|n| n.id.as_str());
+        }
     }
     // Do not arbitrarily route to the first of several different displays.
     let default = candidates.iter().find(|n| n.is_default);
     default.map(|n| n.id.as_str()).or_else(|| match candidates.as_slice() {
-        [only] => Some(only.id.as_str()), _ => None,
+        [only] => Some(only.id.as_str()),
+        _ if stale_numeric => candidates.iter().copied()
+            .min_by_key(|n| n.id.parse::<u32>().unwrap_or(u32::MAX))
+            .map(|n| n.id.as_str()),
+        _ => None,
     })
 }
 
@@ -2579,5 +2650,195 @@ mod tests {
         let loaded = DockStateMachine::load_from_path(&path);
         assert_eq!(loaded, machine);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w53_multi_external_hotplug_preserves_active_connector_across_order_jitter() {
+        let mut machine = DockStateMachine::with_defaults();
+        let dp = ExternalDisplayProbe {
+            connector_id: "DP-1".into(),
+            connected: true,
+            mode: Some(DisplayMode::new(2560, 1440, 120)),
+            hdr_active: true,
+        };
+        let hdmi = ExternalDisplayProbe {
+            connector_id: "HDMI-A-1".into(),
+            connected: true,
+            mode: Some(DisplayMode::new(1920, 1080, 60)),
+            hdr_active: false,
+        };
+
+        let docked = machine.reconcile_hotplug(&[dp.clone()]).expect("dock on DP-1");
+        assert_eq!(docked.connector_id, "DP-1");
+        machine.set_active_scaling(ScalingMode::Fit);
+        machine.set_preferred_audio_sink("52");
+
+        // Second external screen appears ahead of DP-1 in DRM/Sway enumeration order.
+        assert!(machine.reconcile_hotplug(&[hdmi.clone(), dp.clone()]).is_none());
+        assert_eq!(
+            machine.active_plan().mode_state,
+            DockMode::Docked { connector_id: "DP-1".into() }
+        );
+        assert_eq!(machine.active_plan().connector_id, "DP-1");
+        assert_eq!(machine.active_plan().display_mode, DisplayMode::new(2560, 1440, 120));
+        assert_eq!(machine.active_plan().scaling, ScalingMode::Fit);
+        assert_eq!(machine.active_plan().audio_sink, "52");
+        assert!(machine.active_plan().auto_hdr_preserved);
+
+        // Order flips again -> stays pinned to DP-1 without spurious plan change.
+        assert!(machine.reconcile_hotplug(&[dp, hdmi]).is_none());
+        assert_eq!(machine.active_plan().connector_id, "DP-1");
+    }
+
+    #[test]
+    fn w53_external_loss_switch_preserves_dirty_active_plan_and_updates_surviving_mode() {
+        let mut machine = DockStateMachine::with_defaults();
+        let dp = ExternalDisplayProbe {
+            connector_id: "DP-1".into(),
+            connected: true,
+            mode: Some(DisplayMode::new(2560, 1440, 120)),
+            hdr_active: false,
+        };
+        let _ = machine.reconcile_hotplug(&[dp]).expect("dock on DP-1");
+
+        // Pre-seed surviving HDMI-A-1 with an invalid saved mode to verify repair on switch-in.
+        machine.saved_profiles.insert(
+            "HDMI-A-1".into(),
+            SavedDisplayProfile {
+                connector_id: "HDMI-A-1".into(),
+                display_mode: DisplayMode::new(0, 0, 0),
+                scaling: ScalingMode::Integer,
+                audio_sink: "hdmi-dp-hdmi-a-1".into(),
+                auto_hdr_preserved: false,
+            },
+        );
+
+        // Mutate active_plan directly (simulating runtime edits not yet flushed to saved_profiles).
+        machine.active_plan.display_mode = DisplayMode::new(3840, 2160, 60);
+        machine.active_plan.scaling = ScalingMode::Fill;
+        machine.active_plan.audio_sink = "64".into();
+        machine.active_plan.auto_hdr_preserved = true;
+
+        // DP-1 disconnects while HDMI-A-1 remains connected.
+        let switched = machine
+            .reconcile_hotplug(&[
+                ExternalDisplayProbe {
+                    connector_id: "DP-1".into(),
+                    connected: false,
+                    mode: None,
+                    hdr_active: false,
+                },
+                ExternalDisplayProbe {
+                    connector_id: "HDMI-A-1".into(),
+                    connected: true,
+                    mode: Some(DisplayMode::new(1920, 1080, 60)),
+                    hdr_active: false,
+                },
+            ])
+            .expect("switch to surviving HDMI-A-1");
+        assert_eq!(
+            switched.mode_state,
+            DockMode::Docked { connector_id: "HDMI-A-1".into() }
+        );
+        assert_eq!(switched.display_mode, DisplayMode::new(1920, 1080, 60));
+        assert_eq!(switched.scaling, ScalingMode::Integer);
+        assert!(!switched.auto_hdr_preserved);
+
+        // Lost DP-1 dirty runtime configuration must be saved back before switching away.
+        let saved_dp = machine.saved_profiles.get("DP-1").expect("saved DP-1 profile");
+        assert_eq!(saved_dp.display_mode, DisplayMode::new(3840, 2160, 60));
+        assert_eq!(saved_dp.scaling, ScalingMode::Fill);
+        assert_eq!(saved_dp.audio_sink, "64");
+        assert!(saved_dp.auto_hdr_preserved);
+
+        // Reconnecting DP-1 alone restores all dirty fields cleanly.
+        let restored = machine
+            .reconcile_hotplug(&[ExternalDisplayProbe {
+                connector_id: "DP-1".into(),
+                connected: true,
+                mode: Some(DisplayMode::new(1920, 1080, 60)),
+                hdr_active: false,
+            }])
+            .expect("restore DP-1");
+        assert_eq!(restored.display_mode, DisplayMode::new(3840, 2160, 60));
+        assert_eq!(restored.scaling, ScalingMode::Fill);
+        assert_eq!(restored.audio_sink, "64");
+        assert!(restored.auto_hdr_preserved);
+    }
+
+    #[test]
+    fn w53_stale_numeric_audio_sink_resolves_deterministically_across_generic_external_sinks() {
+        use super::super::audio_mixer::{WpctlNodeEntry, WpctlStatusSnapshot};
+        let node = |id: &str, name: &str, default| WpctlNodeEntry {
+            id: id.into(),
+            friendly_name: name.into(),
+            volume_pct: None,
+            muted: false,
+            is_default: default,
+        };
+
+        let mut plan = ActiveOutputPlan::default_handheld();
+        plan.mode_state = DockMode::Docked { connector_id: "HDMI-A-1".into() };
+        plan.connector_id = "HDMI-A-1".into();
+        plan.audio_sink = "52".into(); // stale numeric PipeWire node ID
+
+        // Generic PipeWire names without literal connector tokens ("hdmi-a-1"):
+        // deterministic lowest-ID selection regardless of enumeration order.
+        let snap_a = WpctlStatusSnapshot {
+            sinks: vec![
+                node("11", "Built-in Audio Analog Stereo", true),
+                node("91", "USB Headphones", false),
+                node("42", "HDMI / DisplayPort 2 Stereo", false),
+                node("41", "HDMI / DisplayPort Stereo", false),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(resolve_audio_sink(&plan, &snap_a), Some("41"));
+
+        let snap_b = WpctlStatusSnapshot {
+            sinks: vec![
+                node("11", "Built-in Audio Analog Stereo", true),
+                node("41", "HDMI / DisplayPort Stereo", false),
+                node("42", "HDMI / DisplayPort 2 Stereo", false),
+                node("91", "USB Headphones", false),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(resolve_audio_sink(&plan, &snap_b), Some("41"));
+
+        // Transport-family match beats a stale default from the other external transport.
+        let snap_family = WpctlStatusSnapshot {
+            sinks: vec![
+                node("11", "Built-in Audio Analog Stereo", false),
+                node("41", "DisplayPort Stereo", true),
+                node("42", "HDMI Stereo", false),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(resolve_audio_sink(&plan, &snap_family), Some("42"));
+        plan.mode_state = DockMode::Docked { connector_id: "DP-1".into() };
+        plan.connector_id = "DP-1".into();
+        assert_eq!(resolve_audio_sink(&plan, &snap_family), Some("41"));
+
+        // Never misroute to wrong-mode sinks when no matching mode candidates exist.
+        let internal_only = WpctlStatusSnapshot {
+            sinks: vec![
+                node("11", "Built-in Audio Analog Stereo", true),
+                node("91", "USB Headphones", false),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(resolve_audio_sink(&plan, &internal_only), None);
+
+        let mut handheld = ActiveOutputPlan::default_handheld();
+        handheld.audio_sink = "52".into();
+        let external_only = WpctlStatusSnapshot {
+            sinks: vec![
+                node("41", "HDMI / DisplayPort Stereo", true),
+                node("42", "DisplayPort Stereo", false),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(resolve_audio_sink(&handheld, &external_only), None);
     }
 }
