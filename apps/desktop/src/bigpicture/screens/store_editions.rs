@@ -263,7 +263,13 @@ fn recover_edition(bp:&mut BigPicture,ui:&Ui,scope:Option<&Scope>,choices:&[(u32
             bp.focus.current,fresh_browse_input(bp,ui),choices),
         _=>(None,None),
     };
-    ui.ctx().data_mut(|d|if let Some(next)=next{d.insert_temp(key,next)}else{d.remove::<EditionReturn>(key)});
+    ui.ctx().data_mut(|d| {
+        if let Some(next) = next {
+            d.insert_temp(key, next);
+        } else {
+            d.remove::<EditionReturn>(key);
+        }
+    });
     if let Some(focus)=focus{reveal_browse_focus(bp,ui,focus);}
     next
 }

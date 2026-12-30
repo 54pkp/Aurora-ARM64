@@ -212,7 +212,13 @@ pub(super) fn recover_home(bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Option<&Nati
     let deliberate=super::store_editions::fresh_browse_input(bp,ui)
         || ui.input(|i|i.pointer.delta()!=egui::Vec2::ZERO);
     let (next,focus)=resolve_home(ticket,domain,bp.page_focus_epoch,bp.focus.current,deliberate,found,complete);
-    ui.ctx().data_mut(|d|if let Some(next)=next{d.insert_temp(key,next)}else{d.remove::<HomeReturn>(key)});
+    ui.ctx().data_mut(|d| {
+        if let Some(next) = next {
+            d.insert_temp(key, next);
+        } else {
+            d.remove::<HomeReturn>(key);
+        }
+    });
     if let Some(focus)=focus{super::store_editions::reveal_browse_focus(bp,ui,focus);}
 }
 
@@ -236,7 +242,13 @@ fn recover_return(bp:&mut BigPicture,ui:&Ui,snap:&NativeShelfPage,kind:NativeShe
     }
     let (next,focus)=resolve_return(ticket,kind,visit,domain,snap.page,snap.limit,
         bp.page_focus_epoch,bp.focus.current,deliberate,found,complete,control_id(&snap.stamp,"any"));
-    ui.ctx().data_mut(|d|if let Some(next)=next{d.insert_temp(key,next)}else{d.remove::<ShelfReturn>(key)});
+    ui.ctx().data_mut(|d| {
+        if let Some(next) = next {
+            d.insert_temp(key, next);
+        } else {
+            d.remove::<ShelfReturn>(key);
+        }
+    });
     if let Some(focus)=focus {super::store_editions::reveal_browse_focus(bp,ui,focus);}
 }
 
