@@ -357,10 +357,6 @@ pub struct State {
     pub achievements: HashMap<AppId, (u32, u32)>,
     /// Game server details asked for with "View server info".
     pub servers: HashMap<String, Result<crate::a2s::ServerInfo, String>>,
-    /// Cached A2S_PLAYER lists keyed by `"ip:port"`.
-    pub server_players: HashMap<String, Result<Vec<crate::a2s::ServerPlayer>, String>>,
-    /// Cached A2S_RULES key/value lists keyed by `"ip:port"`.
-    pub server_rules: HashMap<String, Result<Vec<(String, String)>, String>>,
     /// Steam Community "Recently Played With" coplay list.
     pub recent_players: Option<Result<Vec<model::RecentPlayer>, String>>,
     /// Players seen in-session via `ISteamFriends::SetPlayedWith`.
@@ -3055,13 +3051,8 @@ impl State {
             | Event::ControllerLayoutDownloaded { .. }
             | Event::ControllerLayoutRoute { .. }
             | Event::ControllerLayoutApplied { .. } => {}
-            Event::GameServerList { .. } | Event::LanServerList { .. } => {}
-            Event::ServerPlayers { addr, result } => {
-                self.server_players.insert(addr.clone(), result.clone());
-            }
-            Event::ServerRules { addr, result } => {
-                self.server_rules.insert(addr.clone(), result.clone());
-            }
+            // The browser consumes these against its own request/visit identity.
+            Event::GameServerList { .. } | Event::LanServerList { .. } | Event::BrowserServerPart { .. } => {}
             Event::RecentPlayers(r) => {
                 self.recent_players = Some(r.clone());
             }

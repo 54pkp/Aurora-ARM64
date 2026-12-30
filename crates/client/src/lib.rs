@@ -1423,8 +1423,8 @@ pub enum Command {
     BrowseGameServers { request_id: u64, filter: String, max: u32 },
     /// Discover game servers on the LAN via UDP A2S_INFO broadcast.
     DiscoverLanServers { request_id: u64 },
-    /// Query A2S info, player list, and server rules/convars for `"ip:port"`.
-    QueryServerDetails { addr: String },
+    /// Read A2S info and optionally players/rules for a single browser visit.
+    QueryBrowserServer { request_id: u64, addr: String, details: bool },
     /// Load Steam Community's "Recently Played With" coplay list.
     LoadRecentPlayers,
     /// Tell a friend you're typing.
@@ -2030,7 +2030,7 @@ impl std::fmt::Debug for Command {
             Command::QueryServer { addr } => f.debug_struct("QueryServer").field("addr", addr).finish(),
             Command::BrowseGameServers { request_id, filter, max } => f.debug_struct("BrowseGameServers").field("request_id", request_id).field("filter", filter).field("max", max).finish(),
             Command::DiscoverLanServers { request_id } => f.debug_struct("DiscoverLanServers").field("request_id", request_id).finish(),
-            Command::QueryServerDetails { addr } => f.debug_struct("QueryServerDetails").field("addr", addr).finish(),
+            Command::QueryBrowserServer { request_id, addr, details } => f.debug_struct("QueryBrowserServer").field("request_id", request_id).field("addr", addr).field("details", details).finish(),
             Command::LoadRecentPlayers => f.write_str("LoadRecentPlayers"),
             Command::Typing { to } => f.debug_struct("Typing").field("to", to).finish(),
             Command::ReadOlderDirectHistory(_) => f.write_str("ReadOlderDirectHistory"),
@@ -2941,8 +2941,7 @@ pub enum Event {
     ServerInfo { addr: String, result: Result<crate::a2s::ServerInfo, String> },
     GameServerList { request_id: u64, result: Result<Vec<model::GameServerEntry>, String> },
     LanServerList { request_id: u64, servers: Vec<model::GameServerEntry> },
-    ServerPlayers { addr: String, result: Result<Vec<crate::a2s::ServerPlayer>, String> },
-    ServerRules { addr: String, result: Result<Vec<(String, String)>, String> },
+    BrowserServerPart { request_id: u64, addr: String, part: game_servers::BrowserServerPart },
     RecentPlayers(Result<Vec<model::RecentPlayer>, String>),
     CoplayRecorded { steam_id: SteamId, app_id: AppId, time: u64 },
     Blocked { steam_id: SteamId, result: Result<bool, String> },
