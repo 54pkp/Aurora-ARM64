@@ -7121,12 +7121,38 @@ mod tests {
                     } else {
                         assert!(selected.iter().any(|(t, _)| t.is_download_complete()));
                     }
-                    // Elapsed=100ms for shot-4 (until=14.9) stays inside the original 300ms phase.
+                    // Entering screenshots (shot-4/shot-3, elapsed < 300ms) stay on the
+                    // original 300ms phase's 120Hz refresh grid, while reduced/blocked
+                    // views keep the earliest original expiry without extending timers.
+                    let wait = native_notice_wait(&selected, true, false, true)
+                        .expect("entering screenshot receipt schedules a 120Hz phase sample");
+                    let cadence = super::super::frame_pacer::NATIVE_120HZ_INTERVAL;
+                    let expected_wait = selected.iter().filter_map(|(_, elapsed)| {
+                        super::super::frame_pacer::native_notice_slot_wait(*elapsed, NOTICE_MS, true, false, true)
+                    }).min().unwrap();
+                    assert_eq!(wait, expected_wait);
+                    assert!(wait >= cadence / 2 && wait < cadence * 2);
+                    assert!(selected.iter().any(|(t, elapsed)| {
+                        t.is_screenshot() && *elapsed < 300
+                            && (Duration::from_millis(u64::from(*elapsed)) + wait).as_nanos()
+                                % cadence.as_nanos() == 0
+                    }));
+                    let earliest_left = selected.iter().map(|(_, elapsed)| NOTICE_MS - *elapsed).min().unwrap();
                     assert_eq!(
-                        native_notice_wait(&selected, true, false, true),
-                        Some(super::super::frame_pacer::NATIVE_120HZ_INTERVAL),
+                        native_notice_wait(&selected, true, true, true),
+                        Some(Duration::from_millis(u64::from(earliest_left))),
+                    );
+                    assert_eq!(
+                        native_notice_wait(&selected, true, false, false),
+                        Some(Duration::from_millis(u64::from(earliest_left))),
                     );
                 }
+                let settled: Vec<_> = visible_notices(&toasts, 10.35, true).collect();
+                assert!(
+                    native_notice_wait(&settled, true, false, true)
+                        .is_some_and(|d| d > Duration::from_secs(3)),
+                    "settled notices must wait for the original 4700ms fade-out boundary",
+                );
 
                 // Narrow/150% viewport that fits only 2 cards vertically reselects
                 // so both the newest screenshot and the settled replay receipt fit.
