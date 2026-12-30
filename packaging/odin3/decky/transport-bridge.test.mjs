@@ -6,7 +6,7 @@ import {installTransport, installLoopbackFetch} from "./transport.js";
 // host-side URL, authorization, backend ownership, protocol and limits are
 // tested in Rust; these tests cover the page-facing socket contract and the
 // "only the declared URL may reach the host" rule.
-function fixture(local = {url: "ws://localhost:8887/", readOnly: true}) {
+function fixture(local = {url: "ws://localhost:8887/", readOnly: true}, trackSockets = false) {
   let now = 0, serial = 0;
   const tasks = new Map();
   const scope = {
@@ -25,7 +25,25 @@ function fixture(local = {url: "ws://localhost:8887/", readOnly: true}) {
     send: (id, data) => calls.send.push([id, data]),
     close: id => calls.close.push(id),
   };
-  const controller = installTransport(scope, () => { calls.warn++; }, bridge);
+  let sockets, controller;
+  if (trackSockets) {
+    // Observe the actual private registry without exposing any test API in
+    // production. Scope the constructor substitution to this synchronous
+    // install only; no asynchronous work runs with the global patched.
+    const Original = globalThis.Map, maps = [];
+    try {
+      globalThis.Map = class extends Original {
+        constructor(...args) { super(...args); maps.push(this); }
+      };
+      controller = installTransport(scope, () => { calls.warn++; }, bridge);
+    } finally {
+      globalThis.Map = Original;
+    }
+    assert.equal(maps.length, 1, "expected actual socket registry only");
+    [sockets] = maps;
+  } else {
+    controller = installTransport(scope, () => { calls.warn++; }, bridge);
+  }
   function takeDue() {
     const first = [...tasks].filter(([, task]) => task.at <= now)
       .sort(([a, x], [b, y]) => x.at - y.at || a - b)[0];
@@ -41,7 +59,7 @@ function fixture(local = {url: "ws://localhost:8887/", readOnly: true}) {
       fn();
     }
   }
-  return {scope, bridge, calls, controller, drain, advance(ms) { now += ms; }};
+  return {scope, bridge, calls, controller, sockets, drain, advance(ms) { now += ms; }};
 }
 
 function observe(socket) {
@@ -175,6 +193,68 @@ test("two sockets get distinct handles, local close wins and late frames are dro
   controller.receive({id: id2, event: "close", code: 1006, clean: false});
   assert.deepEqual(b, ["open", "error", ["close", 1006, second.CLOSED]]);
   assert.deepEqual(calls.close, [id1]);
+});
+
+test("terminal local close and throwing open release actual socket registry without host echo", () => {
+  const {scope, bridge, calls, controller, sockets, drain} = fixture(undefined, true);
+  const keep = new scope.WebSocket("ws://localhost:8887/");
+  const [keepId] = calls.open[0];
+  controller.receive({id: keepId, event: "open"});
+  for (let i = 0; i < 12; i++) {
+    const socket = new scope.WebSocket("ws://localhost:8887/");
+    const [id] = calls.open.at(-1);
+    const events = observe(socket);
+    controller.receive({id, event: "open"});
+    assert.equal(sockets.size, 2);
+    socket.close();
+    drain();
+    assert.deepEqual(events, ["open", ["close", 1000, socket.CLOSED]]);
+    assert.equal(sockets.size, 1, "no host close echo is required to release a terminal closure");
+    assert.ok(sockets.has(keepId));
+    controller.receive({id, event: "open"});
+    controller.receive({id, event: "message", data: "late"});
+    assert.equal(events.length, 2);
+  }
+  bridge.open = id => { calls.open.push([id]); throw Error("mock channel failed"); };
+  for (let i = 0; i < 12; i++) {
+    const socket = new scope.WebSocket("ws://localhost:8887/");
+    const [id] = calls.open.at(-1);
+    const events = observe(socket);
+    assert.equal(sockets.size, 1, "throw must release the registry immediately, before asynchronous failure");
+    controller.receive({id, event: "open"});
+    controller.receive({id, event: "message", data: "late"});
+    assert.deepEqual(events, []);
+    drain();
+    assert.deepEqual(events, ["error", ["close", 1006, socket.CLOSED]]);
+    assert.equal(sockets.size, 1);
+  }
+  keep.close();
+  drain();
+  assert.equal(sockets.size, 0);
+});
+
+test("host clean close has no error and reports exact wasClean; nonboolean clean stays failed", () => {
+  const {scope, calls, controller, sockets, drain} = fixture(undefined, true);
+  for (const clean of [true, false, "true", undefined]) {
+    const socket = new scope.WebSocket("ws://localhost:8887/");
+    const [id] = calls.open.at(-1);
+    const events = observe(socket);
+    const cleanFlags = [];
+    socket.addEventListener("close", e => {
+      cleanFlags.push(e.wasClean);
+      assert.equal(sockets.has(id), false, "registry retired before callback/reentry");
+      controller.receive({id, event: "open"});
+    });
+    controller.receive({id, event: "open"});
+    controller.receive({id, event: "close", code: 1001, clean});
+    controller.receive({id, event: "close", code: 1006, clean: false});
+    drain();
+    assert.deepEqual(events, clean === true
+      ? ["open", ["close", 1001, socket.CLOSED]]
+      : ["open", "error", ["close", 1001, socket.CLOSED]]);
+    assert.deepEqual(cleanFlags, [clean === true]);
+    assert.equal(sockets.size, 0);
+  }
 });
 
 test("page dispose closes sockets without events and drops late frames and timers", () => {

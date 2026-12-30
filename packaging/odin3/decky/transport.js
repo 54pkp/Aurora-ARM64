@@ -50,7 +50,7 @@ export function installTransport(global, warn, bridge = null) {
       if (!["ws:", "wss:"].includes(parsed.protocol) || parsed.hash || parsed.username || parsed.password)
         throw new DOMException("Invalid socket address", "SyntaxError");
       this.#address = parsed.href;
-      if (installed.get(global) !== Socket) {
+      if (disposed || installed.get(global) !== Socket) {
         this.#status = 3;
         return;
       }
@@ -77,7 +77,11 @@ export function installTransport(global, warn, bridge = null) {
         try {
           bridge.open(this.#id, exactLocalMatch ? localUrl : parsed.href);
         } catch {
-          this.#timer = global.setTimeout(() => this.#fail(1006), 0);
+          // A failed dispatch has no host close echo. Retire its handle
+          // immediately, while keeping the browser-style asynchronous error.
+          sockets.delete(this.#id);
+          if (this.#status < 2 && !this.#disposed)
+            this.#timer = global.setTimeout(() => this.#fail(1006), 0);
         }
         return;
       }
@@ -96,14 +100,18 @@ export function installTransport(global, warn, bridge = null) {
     get extensions() { return ""; }
     get bufferedAmount() { return 0; }
     #emit(e) {
-      if (installed.get(global) !== Socket || this.#disposed) return;
+      if (disposed || installed.get(global) !== Socket || this.#disposed) return;
       this.dispatchEvent(e);
-      if (installed.get(global) !== Socket || this.#disposed) return;
+      if (disposed || installed.get(global) !== Socket || this.#disposed) return;
       this["on" + e.type]?.call(this, e);
     }
     #finish(code, clean, failed) {
       if (this.#status === 3 || this.#disposed) return;
       this.#status = 3;
+      // Retire before callbacks: local close and failed open need no host
+      // echo, and a reentrant receive must never see a terminal socket.
+      if (this.#mode === "bridge") sockets.delete(this.#id);
+      global.clearTimeout?.(this.#timer);
       try {
         if (failed) this.#emit(new Event("error"));
       } finally {
@@ -116,7 +124,6 @@ export function installTransport(global, warn, bridge = null) {
     }
     #fail(code = 1006) {
       if (this.#status === 2 || this.#status === 3 || this.#disposed) return;
-      global.clearTimeout?.(this.#timer);
       this.#finish(code, false, true);
     }
     #open() {
@@ -129,9 +136,12 @@ export function installTransport(global, warn, bridge = null) {
       this.#emit(event("message", {data}));
     }
     #closeFromHost(data) {
-      if (this.#mode !== "bridge") return;
+      // Local close wins, even if a host echo arrives before its queued
+      // finish. Keep that socket registered until finish or view disposal.
+      if (this.#mode !== "bridge" || this.#status >= 2 || this.#disposed) return;
       const code = Number.isInteger(data?.code) ? data.code : 1006;
-      this.#fail(code);
+      if (data?.clean === true) this.#finish(code, true, false);
+      else this.#fail(code);
     }
     #dispose() {
       if (this.#disposed) return;
@@ -170,10 +180,7 @@ export function installTransport(global, warn, bridge = null) {
       if (!socket) return;
       if (data.event === "open") socket.open();
       else if (data.event === "message") socket.message(typeof data.data === "string" ? data.data : "");
-      else if (data.event === "close") {
-        sockets.delete(data.id);
-        socket.hostClose(data);
-      }
+      else if (data.event === "close") socket.hostClose(data);
     },
     dispose() {
       if (disposed) return;
