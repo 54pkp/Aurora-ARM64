@@ -28,12 +28,28 @@ enum CropEdge {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CropDrag {
+struct CropSurface {
     canvas: Rect,
+    hit: Rect,
     pixels_per_point: f32,
+    layer: egui::LayerId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CropPointer {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CropDrag {
+    surface: CropSurface,
+    pointer: CropPointer,
     start: egui::Pos2,
     before: crop::CropRect,
 }
+
+const CROP_DRAG_MIN_POINTS: f32 = 4.0;
 
 enum CropUi {
     Editing {
@@ -44,6 +60,7 @@ enum CropUi {
         rect: crop::CropRect,
         drag: Option<CropDrag>,
         drag_drained: bool,
+        painted_surface: Option<CropSurface>,
     },
     Reviewing {
         review: crop::CropReview,
@@ -183,98 +200,98 @@ fn apply_crop_drag(
     rect: &mut crop::CropRect,
     drag: &mut Option<CropDrag>,
     drained: &mut bool,
-    surface: Option<(Rect, f32)>,
+    surface: Option<CropSurface>,
     events: &[egui::Event],
     primary_down: bool,
+    touches_down: bool,
     zoomed: bool,
-) {
-    let invalidated = zoomed
-        || events.iter().any(|event| {
-            matches!(event, egui::Event::Zoom(factor) if *factor != 1.0)
-                || matches!(
-                    event,
-                    egui::Event::WindowFocused(false)
-                        | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }
-                )
-        });
+    top_layer_at: impl Fn(egui::Pos2) -> Option<egui::LayerId>,
+) -> bool {
+    use egui::{Event, PointerButton::Primary, TouchPhase};
+    let touch_batch = touches_down || events.iter().any(|event| matches!(event, Event::Touch { .. }))
+        || drag.is_some_and(|active| matches!(active.pointer, CropPointer::Touch(..)));
+    // One batch can deliver an old Up before the pinch/loss that invalidates it.
+    let invalidated = zoomed || events.iter().any(|event| matches!(event,
+        Event::Zoom(factor) if *factor != 1.0
+    ) || matches!(event, Event::WindowFocused(false))
+        || (!touch_batch && matches!(event, Event::PointerGone)));
     let surface = surface.filter(|_| !invalidated);
+    let owns_hit = |s: CropSurface, p: egui::Pos2| {
+        s.hit.contains(p) && top_layer_at(p) == Some(s.layer)
+    };
     let cancel = |drag: &mut Option<CropDrag>, drained: &mut bool, rect: &mut crop::CropRect| {
         if let Some(active) = drag.take() {
             *rect = active.before;
             *drained = true;
         }
     };
-    if drag.is_some_and(|active| Some((active.canvas, active.pixels_per_point)) != surface) {
+    if drag.is_some_and(|active| Some(active.surface) != surface
+        || !owns_hit(active.surface, active.start)
+        || (touch_batch && active.pointer == CropPointer::Mouse)
+        || events.iter().any(|event| matches!(event,
+            Event::Touch { device_id, id, phase, .. }
+                if (*phase == TouchPhase::Cancel && active.pointer == CropPointer::Touch(*device_id, *id))
+                    || (*phase == TouchPhase::Start && active.pointer != CropPointer::Touch(*device_id, *id))
+        )))
+    {
         cancel(drag, drained, rect);
     }
+    let mut owned = invalidated || drag.is_some() || *drained;
     for event in events {
-        match *event {
-            egui::Event::PointerButton {
+        let (source, phase, pos) = match *event {
+            Event::PointerButton { pos, button: Primary, pressed, .. } if !touch_batch => (
+                CropPointer::Mouse,
+                if pressed { TouchPhase::Start } else { TouchPhase::End },
                 pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                ..
-            } => {
-                if !*drained && drag.is_none() {
-                    if let Some((canvas, pixels_per_point)) = surface {
-                        if crop_rect_from_drag(size, canvas, pos, pos).is_some() {
-                            *drag = Some(CropDrag {
-                                canvas,
-                                pixels_per_point,
-                                start: pos,
-                                before: *rect,
-                            });
-                        }
-                    }
-                }
-            }
-            egui::Event::PointerMoved(pos) => {
-                if let Some(active) = *drag {
-                    let updated = surface.and_then(|(canvas, pixels_per_point)| {
-                        (active.canvas == canvas && active.pixels_per_point == pixels_per_point)
-                            .then(|| crop_rect_from_drag(size, canvas, active.start, pos))
-                            .flatten()
-                    });
-                    if let Some(next) = updated {
-                        *rect = next;
-                    } else {
-                        cancel(drag, drained, rect);
-                    }
-                }
-            }
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                ..
-            } => {
-                if let Some(active) = *drag {
-                    let updated = surface.and_then(|(canvas, pixels_per_point)| {
-                        (active.canvas == canvas && active.pixels_per_point == pixels_per_point)
-                            .then(|| crop_rect_from_drag(size, canvas, active.start, pos))
-                            .flatten()
-                    });
-                    if let Some(next) = updated {
-                        *rect = next;
-                    } else {
-                        cancel(drag, drained, rect);
-                    }
-                }
-                *drag = None;
-                *drained = false;
-            }
-            egui::Event::PointerGone
-            | egui::Event::WindowFocused(false)
-            | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
+            ),
+            Event::PointerMoved(pos) if !touch_batch => (CropPointer::Mouse, TouchPhase::Move, pos),
+            Event::Touch { device_id, id, phase, pos, .. } => (CropPointer::Touch(device_id, id), phase, pos),
+            Event::PointerGone if !touch_batch => {
                 cancel(drag, drained, rect);
+                continue;
             }
-            _ => {}
+            _ => continue,
+        };
+        match phase {
+            TouchPhase::Start => {
+                if drag.is_some() {
+                    // Concurrent or repeated down cannot take over an owned gesture.
+                    cancel(drag, drained, rect);
+                } else if !*drained && let Some(surface) = surface
+                    && owns_hit(surface, pos) && crop_rect_from_drag(size, surface.canvas, pos, pos).is_some()
+                {
+                    *drag = Some(CropDrag { surface, pointer: source, start: pos, before: *rect });
+                    owned = true;
+                }
+            }
+            TouchPhase::Move | TouchPhase::End => {
+                if let Some(active) = *drag && active.pointer == source {
+                    if !pos.x.is_finite() || !pos.y.is_finite() {
+                        cancel(drag, drained, rect);
+                    } else if active.start.distance(pos) < CROP_DRAG_MIN_POINTS {
+                        // A tap, small jitter, or drag returned to its origin
+                        // cannot replace the existing crop with a one-pixel box.
+                        *rect = active.before;
+                    } else if let Some(next) = crop_rect_from_drag(size, active.surface.canvas, active.start, pos) {
+                        *rect = next;
+                    }
+                    if phase == TouchPhase::End {
+                        *drag = None;
+                    }
+                }
+            }
+            TouchPhase::Cancel => {
+                if drag.is_some_and(|active| active.pointer == source) {
+                    cancel(drag, drained, rect);
+                }
+            }
         }
     }
-    if !primary_down && (drag.is_some() || *drained) {
+    if !primary_down && !touches_down && (drag.is_some() || *drained) {
         cancel(drag, drained, rect);
         *drained = false;
     }
+    owned
 }
 
 fn refresh_edit_preview(
@@ -789,6 +806,7 @@ impl Screenshots {
             rect,
             drag: None,
             drag_drained: false,
+            painted_surface: None,
         });
         Ok(())
     }
@@ -1551,6 +1569,7 @@ impl Extension for Screenshots {
                         rect,
                         drag,
                         drag_drained,
+                        painted_surface,
                     }) => {
                         let src_dims = draft.dimensions();
                         ui.horizontal_wrapped(|ui| {
@@ -1567,26 +1586,33 @@ impl Extension for Screenshots {
                                             stage_h: f32,
                                             rect: &mut crop::CropRect,
                                             drag: &mut Option<CropDrag>,
-                                            drag_drained: &mut bool| {
+                                            drag_drained: &mut bool,
+                                            painted_surface: &mut Option<CropSurface>| {
                             let (stage_rect, stage_resp) = ui.allocate_exact_size(vec2(canvas_w, stage_h), Sense::drag());
                             ui.painter().rect_filled(stage_rect, CornerRadius::same(4), t.raised);
-                            if let Some(canvas) = fit_crop_canvas(stage_rect, src_dims) {
-                                if input_pass {
-                                    let ppp = ui.ctx().pixels_per_point();
-                                    let (events, primary_down, zoomed) = ui.input(|i| {
-                                        (i.events.clone(), i.pointer.primary_down(), i.zoom_delta() != 1.0)
-                                    });
-                                    apply_crop_drag(
-                                        src_dims,
-                                        rect,
-                                        drag,
-                                        drag_drained,
-                                        Some((canvas, ppp)),
-                                        &events,
-                                        primary_down,
-                                        zoomed,
-                                    );
-                                }
+                            let canvas = fit_crop_canvas(stage_rect, src_dims);
+                            let mut crop_owned = false;
+                            if input_pass {
+                                let (events, primary_down, touches_down, zoomed, focused) = ui.input(|i| (
+                                    i.events.clone(), i.pointer.primary_down(), i.any_touches(), i.zoom_delta() != 1.0,
+                                    i.raw.focused && i.viewport().focused != Some(false)
+                                        && i.viewport().minimized != Some(true),
+                                ));
+                                let surface = canvas.and_then(|canvas| {
+                                    let hit = canvas.intersect(stage_resp.interact_rect).intersect(ui.clip_rect());
+                                    (focused && ui.is_enabled() && ui.is_visible() && hit.is_positive()).then_some(CropSurface {
+                                        canvas, hit, pixels_per_point: ui.ctx().pixels_per_point(), layer: ui.layer_id(),
+                                    })
+                                });
+                                // An onset belongs only to a surface painted
+                                // in the previous layout, not to a new crop or
+                                // a canvas after scrolling/reflow.
+                                let stable_surface = surface.filter(|s| Some(*s) == *painted_surface);
+                                *painted_surface = surface;
+                                crop_owned = apply_crop_drag(src_dims, rect, drag, drag_drained, stable_surface,
+                                    &events, primary_down, touches_down, zoomed, |pos| ui.ctx().layer_id_at(pos));
+                            }
+                            if let Some(canvas) = canvas {
                                 ui.painter().image(
                                     source_tex.id(),
                                     canvas,
@@ -1619,6 +1645,7 @@ impl Extension for Screenshots {
                                 );
                             }
                             let _ = stage_resp.on_hover_cursor(egui::CursorIcon::Crosshair);
+                            crop_owned
                         };
                         let paint_preview = |ui: &mut Ui,
                                              preview_w: f32,
@@ -1637,12 +1664,12 @@ impl Extension for Screenshots {
                                 );
                             }
                         };
-                        if width >= 520.0 {
+                        let crop_owned = if width >= 520.0 {
                             let stage_h = (height - 124.0).clamp(110.0, 320.0);
                             let canvas_w = ((width - 12.0) * 0.68).max(1.0);
                             let preview_w = (width - 12.0 - canvas_w).max(1.0);
                             ui.horizontal(|ui| {
-                                paint_canvas(ui, canvas_w, stage_h, rect, drag, drag_drained);
+                                let crop_owned = paint_canvas(ui, canvas_w, stage_h, rect, drag, drag_drained, painted_surface);
                                 if drag.is_none() {
                                     refresh_edit_preview(
                                         ui.ctx(),
@@ -1657,10 +1684,11 @@ impl Extension for Screenshots {
                                 ui.vertical(|ui| {
                                     paint_preview(ui, preview_w, (stage_h - 22.0).max(60.0), *rect, preview_tex);
                                 });
-                            });
+                                crop_owned
+                            }).inner
                         } else {
                             let stage_h = (height - 180.0).clamp(90.0, 220.0);
-                            paint_canvas(ui, width, stage_h, rect, drag, drag_drained);
+                            let crop_owned = paint_canvas(ui, width, stage_h, rect, drag, drag_drained, painted_surface);
                             if drag.is_none() {
                                 refresh_edit_preview(
                                     ui.ctx(),
@@ -1673,7 +1701,8 @@ impl Extension for Screenshots {
                             }
                             ui.add_space(6.0);
                             paint_preview(ui, width, 84.0, *rect, preview_tex);
-                        }
+                            crop_owned
+                        };
                         ui.add_space(8.0);
                         let coarse = ui.input(|i| i.modifiers.shift);
                         let mut nudged = false;
@@ -1689,6 +1718,7 @@ impl Extension for Screenshots {
                                     ui.label(w::text(label, 12.0, t.text_dim));
                                     if w::button(ui, &t, None, "\u{2212}", w::Kind::Secondary, w::Size::Sm).clicked()
                                         && input_pass
+                                    && !crop_owned
                                     {
                                         *rect = nudge_crop_rect(src_dims, *rect, edge, -step);
                                         *drag = None;
@@ -1697,6 +1727,7 @@ impl Extension for Screenshots {
                                     }
                                     if w::button(ui, &t, None, "+", w::Kind::Secondary, w::Size::Sm).clicked()
                                         && input_pass
+                                    && !crop_owned
                                     {
                                         *rect = nudge_crop_rect(src_dims, *rect, edge, step);
                                         *drag = None;
@@ -1716,11 +1747,13 @@ impl Extension for Screenshots {
                             ui.horizontal_wrapped(|ui| {
                                 if w::button(ui, &t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Sm).clicked()
                                     && input_pass
+                                    && !crop_owned
                                 {
                                     crop_action = CropAction::CancelCrop;
                                 }
                                 if w::button(ui, &t, Some(icons::RESTORE), t!("Reset"), w::Kind::Secondary, w::Size::Sm).clicked()
                                     && input_pass
+                                    && !crop_owned
                                 {
                                     *rect = full_crop_rect(src_dims);
                                     *drag = None;
@@ -1737,6 +1770,7 @@ impl Extension for Screenshots {
                                 }
                                 if w::button(ui, &t, Some(icons::EYE), t!("Preview"), w::Kind::Primary, w::Size::Sm).clicked()
                                     && input_pass
+                                    && !crop_owned
                                     && drag.is_none()
                                     && !*drag_drained
                                 {
@@ -2754,6 +2788,172 @@ mod screenshot_scope_tests {
         assert!(cmd_rx.try_recv().is_err(), "local crop save must never trigger upload commands");
         assert!(!client::ingame::AUTO_UPLOAD_SCREENSHOTS);
         assert!(!client::ingame::may_upload_screenshot(client::ingame::ScreenshotUploadPolicy::LocalOnly));
+    }
+
+    #[test]
+    fn w53_m30h_desktop_crop_tap_and_stale_release_keep_reviewed_pixels() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        fn texture_rect(shape: &egui::Shape, id: egui::TextureId) -> Option<Rect> {
+            match shape {
+                egui::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id == id) => Some(r.rect),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| texture_rect(shape, id)),
+                _ => None,
+            }
+        }
+        let mouse = |pos, pressed| Event::PointerButton { pos, pressed,
+            button: PointerButton::Primary, modifiers: Modifiers::NONE };
+        let touch = |id, phase, pos| Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let raw = test_asymmetric_rgba(1200, 600);
+        let png = encode_test_png(&raw, None);
+        let prior = crop::CropRect { x: 302, y: 149, width: 600, height: 300 };
+        let theme = ui::Theme::default();
+        struct LanguageGuard(i18n::Lang);
+        impl Drop for LanguageGuard {
+            fn drop(&mut self) { i18n::set_language(self.0); }
+        }
+        let _lang = LanguageGuard(i18n::language());
+        for (locale, ppp, screen) in [
+            (i18n::Lang::English, 1.0, vec2(1310.0, 768.0)),
+            (i18n::Lang::SimplifiedChinese, 1.42, vec2(830.0, 455.0)),
+            (i18n::Lang::English, 1.5, vec2(960.0, 650.0)),
+        ] {
+            i18n::set_language(locale);
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let (_tmp, path, state, local, mut gallery, _) =
+                setup_owned_viewer_fixture(&rt, &ctx, &png);
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+            let client = client::Client::from_sender(cmd_tx);
+            let mut registry = extensions::Registry::default();
+            let page = |gallery: &mut Screenshots, input, registry: &mut extensions::Registry,
+                        textures: &mut crate::test_textures::FrameTextures| {
+                let mut actions = Vec::new();
+                let mut output = ctx.run_ui(input, |ui| {
+                    let mut ext = Ctx::new(&state, &local, &theme, 1.0, &client, registry, &mut actions);
+                    gallery.page("screenshots", ui, &mut ext);
+                });
+                textures.with_frame(&mut output, |cache, output| {
+                    assert!(actions.is_empty());
+                    match gallery.crop_ui.as_ref() {
+                        Some(CropUi::Editing { source_tex, preview_tex, rect, .. }) => {
+                            let painted = output.shapes.iter().find_map(|shape| {
+                                texture_rect(&shape.shape, source_tex.id()).map(|r| (r, r.intersect(shape.clip_rect)))
+                            });
+                            let image = cache.image(preview_tex.id()).expect("production preview pixels resident");
+                            assert_eq!(image.size, [rect.width as usize, rect.height as usize]);
+                            for (x,y) in [(0,0),(rect.width-1,0),(0,rect.height-1),(rect.width-1,rect.height-1)] {
+                                let src = raw.get_pixel(rect.x+x, rect.y+y).0;
+                                assert_eq!(image.pixels[(y*rect.width+x) as usize],
+                                    Color32::from_rgba_unmultiplied(src[0], src[1], src[2], src[3]));
+                            }
+                            (painted, Some(*rect), output.shapes.clone())
+                        }
+                        Some(CropUi::Reviewing { review, preview_tex, .. }) => {
+                            let image = cache.image(preview_tex.id()).expect("frozen preview pixels resident");
+                            let rect = review.rect();
+                            assert_eq!(image.size, [rect.width as usize, rect.height as usize]);
+                            for (x,y) in [(0,0),(rect.width-1,0),(0,rect.height-1),(rect.width-1,rect.height-1)] {
+                                let src = raw.get_pixel(rect.x+x, rect.y+y).0;
+                                assert_eq!(image.pixels[(y*rect.width+x) as usize],
+                                    Color32::from_rgba_unmultiplied(src[0], src[1], src[2], src[3]));
+                            }
+                            (None, Some(rect), output.shapes.clone())
+                        }
+                        _ => (None, None, output.shapes.clone()),
+                    }
+                })
+            };
+            let input = |events| test_focused_input(screen, ppp, events);
+            page(&mut gallery, input(vec![]), &mut registry, &mut textures);
+            let start_edit = |gallery: &mut Screenshots, registry: &mut extensions::Registry| {
+                let mut actions = Vec::new();
+                let ext = Ctx::new(&state, &local, &theme, 1.0, &client, registry, &mut actions);
+                #[cfg(target_os = "linux")]
+                let draft = gallery.begin_crop_copy(&ext).unwrap();
+                #[cfg(not(target_os = "linux"))]
+                let draft = gallery.test_draft_for_current_viewer(&ext, raw.clone()).unwrap();
+                gallery.start_crop_ui_from_draft(&ctx, draft, Some(prior)).unwrap();
+            };
+            start_edit(&mut gallery, &mut registry);
+            page(&mut gallery, input(vec![]), &mut registry, &mut textures);
+            let (painted, current, _) = page(&mut gallery, input(vec![]), &mut registry, &mut textures);
+            let (canvas, hit) = painted.expect("visible gallery edit actually paints the crop source");
+            assert!(hit.is_positive());
+            assert_eq!(current, Some(prior));
+            let inside = hit.center();
+            let delta = vec2(1.0, -0.75);
+            let outside = egui::pos2(hit.left() - 3.0, inside.y);
+            let finish = canvas.right_bottom() + vec2(16.0, 14.0);
+            for frames in [
+                [vec![Event::PointerMoved(inside), mouse(inside, true)], vec![mouse(inside, false)]],
+                [vec![touch(10, TouchPhase::Start, inside)],
+                    vec![touch(10, TouchPhase::Move, inside + delta), touch(10, TouchPhase::End, inside + delta)]],
+                [vec![Event::PointerMoved(outside), mouse(outside, true)],
+                    vec![Event::PointerMoved(inside), mouse(inside, false)]],
+                [vec![touch(11, TouchPhase::Start, inside)],
+                    vec![touch(12, TouchPhase::End, finish), touch(11, TouchPhase::End, inside)]],
+            ] {
+                for events in frames {
+                    let (_, actual, _) = page(&mut gallery, input(events), &mut registry, &mut textures);
+                    assert_eq!(actual, Some(prior), "stale, outside and under-threshold input must not change crop");
+                }
+            }
+
+            // A real drag changes preview pixels. Focus loss and an old Up in the
+            // same batch restore the previous crop instead of arming review.
+            page(&mut gallery, input(vec![Event::PointerMoved(inside), mouse(inside, true)]),
+                &mut registry, &mut textures);
+            let (_, changed, _) = page(&mut gallery, input(vec![Event::PointerMoved(finish)]),
+                &mut registry, &mut textures);
+            let changed = changed.expect("current gallery drag updates production preview");
+            assert_ne!(changed, prior);
+            assert_eq!(changed.x + changed.width, 1200);
+            assert_eq!(changed.y + changed.height, 600);
+            let mut blurred = input(vec![mouse(finish, false), Event::WindowFocused(false)]);
+            blurred.focused = false;
+            blurred.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().focused = Some(false);
+            let (_, after_blur, _) = page(&mut gallery, blurred, &mut registry, &mut textures);
+            assert_eq!(after_blur, Some(prior));
+            let (_, _, shapes) = page(&mut gallery, input(vec![]), &mut registry, &mut textures);
+            let preview = find_painted_text_center(&shapes, &format!("{}  {}", icons::EYE, t!("Preview")))
+                .expect("gallery review entry rendered");
+            page(&mut gallery, input(vec![Event::PointerMoved(preview), mouse(preview, true)]),
+                &mut registry, &mut textures);
+            page(&mut gallery, input(vec![mouse(preview, false)]), &mut registry, &mut textures);
+            assert!(matches!(gallery.crop_ui, Some(CropUi::Reviewing { shown_frame: None, .. })));
+            let (_, reviewed, _) = page(&mut gallery, input(vec![]), &mut registry, &mut textures);
+            assert_eq!(reviewed, Some(prior));
+            let (_, still_reviewed, _shapes) =
+                page(&mut gallery, input(vec![mouse(finish, false)]), &mut registry, &mut textures);
+            assert_eq!(still_reviewed, Some(prior));
+            assert!(matches!(gallery.crop_ui, Some(CropUi::Reviewing { .. })));
+            #[cfg(target_os = "linux")]
+            {
+                let adjust = find_painted_text_center(&_shapes, &format!("{}  {}", icons::SLIDERS, t!("Adjust")))
+                    .expect("frozen gallery review adjust entry rendered");
+                page(&mut gallery, input(vec![Event::PointerMoved(adjust), mouse(adjust, true)]),
+                    &mut registry, &mut textures);
+                page(&mut gallery, input(vec![mouse(adjust, false)]), &mut registry, &mut textures);
+            }
+            #[cfg(not(target_os = "linux"))]
+            start_edit(&mut gallery, &mut registry); // backend opening a fresh draft is Linux-only
+            assert!(matches!(gallery.crop_ui, Some(CropUi::Editing { drag: None, .. })));
+            let (_, adjusted, _) = page(&mut gallery, input(vec![mouse(finish, false)]), &mut registry, &mut textures);
+            assert_eq!(adjusted, Some(prior));
+            page(&mut gallery, input(vec![]), &mut registry, &mut textures);
+
+            page(&mut gallery, input(vec![Event::PointerMoved(inside), mouse(inside, true)]),
+                &mut registry, &mut textures);
+            let raw_changed = test_focused_input(screen, ppp + 0.15, vec![mouse(finish, false)]);
+            let (_, after_dpi, _) = page(&mut gallery, raw_changed, &mut registry, &mut textures);
+            assert_eq!(after_dpi, None, "existing layout guard must retire the pending crop");
+            assert!(gallery.viewer.is_none());
+            assert!(cmd_rx.try_recv().is_err(), "no upload or command may leave the crop UI");
+            assert_eq!(std::fs::read(path).unwrap(), png, "the original file is unchanged");
+        }
     }
 
     #[test]
