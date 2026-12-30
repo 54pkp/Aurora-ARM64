@@ -194,11 +194,18 @@ impl NewsSession {
         ((o,a)==(owner,app) && target==post_row_id(owner,app,gid)).then(||f32::from_bits(gap))
     }
 
-    fn resolve_return(&mut self, owner: SteamId, app: AppId, visit:u64, gids:&[u64]) -> Option<Id> {
+    fn resolve_return(&mut self, owner: SteamId, app: AppId, visit:u64, gids:&[u64], refreshing:bool) -> Option<Id> {
         let (o,a,v,gid,neighbor)=self.post_return?;
         if (o,a,v)!=(owner,app,visit) {
             self.post_return=None;
             self.post_position=None;
+            return None;
+        }
+        // A scoped reread can still expose the prior list. An exact opener
+        // can be restored immediately, but a provisional absence is not
+        // evidence to spend the receipt on another row. Offline the cache
+        // is the only available answer, so it can use the normal fallback.
+        if refreshing && !gids.contains(&gid) {
             return None;
         }
         let target=resolve_post_focus(owner, app, gids, Some((o,a,gid,neighbor)))?;
@@ -1808,10 +1815,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     });
                     // A covered/sizing pass cannot consume the remembered
                     // return before the exact row is actually registered.
-                    let returning=active.then(||session.resolve_return(owner,app,visit,&gids)).flatten();
+                    let returning=active.then(||session.resolve_return(owner,app,visit,&gids,wait.is_some())).flatten();
                     let return_gap=returning.and_then(|target|session.take_return_position(owner,app,target));
                     if let Some(target)=returning.or_else(||{
-                        (active && (reveal_return || focused_vanished))
+                        (active && !abandon && session.post_return.is_none() && (reveal_return || focused_vanished))
                             .then(||resolve_post_focus(owner,app,&gids,session.post_anchor)).flatten()
                     }) {
                         reveal_news_anchor(bp, target);
@@ -1866,7 +1873,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
         _ => unreachable!(),
     }
-    if active && let Some((app, gid, neighbor)) = focused_post {
+    // Default focus in the cached draw is not a new opener. An explicit
+    // selection (or manual navigation, which abandons the receipt above)
+    // can still replace it.
+    if active && (session.post_return.is_none() || next.is_some())
+        && let Some((app, gid, neighbor)) = focused_post
+    {
         session.post_anchor = Some((owner, app, gid, neighbor));
     }
     if let Some(back_app) = go_back_for {
@@ -2198,17 +2210,17 @@ mod tests {
         let anchor = post_row_id(owner, app, gid);
         session.post_anchor = Some((owner, app, gid, Some(32)));
         session.retain_post_return(owner, app, 11, Some(anchor), false, true);
-        assert_eq!(session.resolve_return(owner, app, 11, &[]), None);
+        assert_eq!(session.resolve_return(owner, app, 11, &[], false), None);
         assert!(session.post_return.is_some());
         // A loading placeholder has displaced focus, but not the return receipt.
         session.retain_post_return(owner, app, 11, None, false, true);
-        assert_eq!(session.resolve_return(owner, app, 11, &[32, 34, 31]), Some(anchor));
+        assert_eq!(session.resolve_return(owner, app, 11, &[32, 34, 31], false), Some(anchor));
         session.retain_post_return(owner, app, 11, Some(anchor), false, true);
         assert!(session.post_return.is_none());
         session.retain_post_return(owner, app, 12, Some(anchor), false, true);
-        assert_eq!(session.resolve_return(owner, app, 12, &[34, 32]), Some(post_row_id(owner, app, 32)));
+        assert_eq!(session.resolve_return(owner, app, 12, &[34, 32], false), Some(post_row_id(owner, app, 32)));
         session.retain_post_return(owner, app, 13, Some(anchor), false, true);
-        assert_eq!(session.resolve_return(owner + 1, app, 13, &[31]), None);
+        assert_eq!(session.resolve_return(owner + 1, app, 13, &[31], false), None);
         session.retain_post_return(owner, app, 14, Some(anchor), false, true);
         session.retain_post_return(owner, app, 14, Some(anchor), true, true);
         assert!(session.post_return.is_none());
@@ -2227,9 +2239,9 @@ mod tests {
         assert!(session.list_visit.is_none());
         assert!(session.post_position.is_some());
         session.retain_post_return(owner, app, 11, Some(opener), false, true);
-        assert_eq!(session.resolve_return(owner, app, 11, &[]), None);
+        assert_eq!(session.resolve_return(owner, app, 11, &[], false), None);
         session.retain_post_return(owner, app, 11, None, true, false);
-        let target = session.resolve_return(owner, app, 11, &[32, 31]).unwrap();
+        let target = session.resolve_return(owner, app, 11, &[32, 31], false).unwrap();
         assert_eq!(target, opener);
         assert_eq!(session.take_return_position(owner, app, target), Some(82.0));
     }
@@ -2283,6 +2295,33 @@ mod tests {
     }
 
     #[test]
+    fn w52_news_reread_holds_the_missing_opener_until_authoritative_rows() {
+        let (owner, app, gid, visit) = (7, 570, 31, 11);
+        let opener = post_row_id(owner, app, gid);
+        let mut session = NewsSession::default();
+        session.post_anchor = Some((owner, app, gid, Some(32)));
+        session.remember_post_position(owner, app, gid, 82.0);
+        session.retain_post_return(owner, app, visit, Some(opener), false, true);
+
+        // Refreshing with real, but provisional, rows: don't spend the
+        // one-shot semantic and pixel anchors on the cached neighbor.
+        assert_eq!(session.resolve_return(owner, app, visit, &[34, 32], true), None);
+        assert!(session.post_return.is_some());
+        let target = session.resolve_return(owner, app, visit, &[34, 32, 31], false).unwrap();
+        assert_eq!(target, opener);
+        assert_eq!(session.take_return_position(owner, app, target), Some(82.0));
+        assert_eq!(session.resolve_return(owner, app, visit, &[34, 32, 31], false), None);
+
+        // Only a settled (or offline) list can fall back without the opener.
+        session.remember_post_position(owner, app, gid, 82.0);
+        session.retain_post_return(owner, app, visit + 1, Some(opener), false, true);
+        assert_eq!(session.resolve_return(owner, app, visit + 1, &[34, 32], true), None);
+        let fallback = session.resolve_return(owner, app, visit + 1, &[34, 32], false).unwrap();
+        assert_eq!(fallback, post_row_id(owner, app, 32));
+        assert_eq!(session.take_return_position(owner, app, fallback), None);
+    }
+
+    #[test]
     fn w52_news_return_keeps_exact_opened_card_viewport_offset_after_reorder() {
         let (owner,app,gid)=(7,570,31);
         let anchor=post_row_id(owner,app,gid);
@@ -2290,8 +2329,8 @@ mod tests {
         session.post_anchor=Some((owner,app,gid,Some(32)));
         session.remember_post_position(owner,app,gid,82.0);
         session.retain_post_return(owner,app,11,Some(anchor),false,true);
-        assert_eq!(session.resolve_return(owner,app,11,&[]),None);
-        let target=session.resolve_return(owner,app,11,&[32,34,31]).unwrap();
+        assert_eq!(session.resolve_return(owner,app,11,&[],false),None);
+        let target=session.resolve_return(owner,app,11,&[32,34,31],false).unwrap();
         assert_eq!(target,anchor);
         let gap=session.take_return_position(owner,app,target).unwrap();
         let view=Rect::from_min_size(pos2(0.0,100.0),vec2(600.0,360.0));
@@ -2306,7 +2345,7 @@ mod tests {
         assert_eq!(return_scroll(f32::NAN,row,view,200.0),None);
         session.remember_post_position(owner,app,gid,82.0);
         session.retain_post_return(owner,app,12,Some(anchor),false,true);
-        let replacement=session.resolve_return(owner,app,12,&[32,34]).unwrap();
+        let replacement=session.resolve_return(owner,app,12,&[32,34],false).unwrap();
         assert_ne!(replacement,anchor);
         assert_eq!(session.take_return_position(owner,app,replacement),None);
         session.remember_post_position(owner,app,gid,82.0);
