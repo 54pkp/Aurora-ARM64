@@ -3819,17 +3819,21 @@ mod tests {
             ..Default::default()
         };
         let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(raw(), |ui| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut web_out = ctx.run_ui(raw(), |ui| {
             assert_eq!(keyboard_for_web_draft(ui.ctx()), [Press::QuickAccess]);
             assert!(ui.input(|i| i.events.contains(&edge(Key::Enter))));
             assert!(ui.input(|i| i.events.contains(&Event::Text("a".into()))));
         });
-        out.textures_delta.clear();
-        let mut out = egui::Context::default().run_ui(raw(), |ui| {
+        textures.finish(&mut web_out);
+
+        let native_ctx = egui::Context::default();
+        let mut native_textures = crate::test_textures::FrameTextures::default();
+        let mut native_out = native_ctx.run_ui(raw(), |ui| {
             assert!(keyboard(ui.ctx(), false).contains(&Press::A));
             assert!(!ui.input(|i| i.events.contains(&edge(Key::Enter))));
         });
-        out.textures_delta.clear();
+        native_textures.finish(&mut native_out);
     }
 
     #[test]
@@ -5870,6 +5874,7 @@ fn m4_root_voice_batch_uses_held_and_actual_modifier_events() {
     assert!(!voice_modifiers_in_batch(Modifiers::NONE, &[released]));
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let ctx = ui.ctx();
         let mut raw = egui::RawInput::default();
@@ -5884,9 +5889,7 @@ fn m4_root_voice_batch_uses_held_and_actual_modifier_events() {
         raw.viewport_id = egui::ViewportId::from_hash_of("other-modifier-window");
         assert!(super::BigPicture::root_voice_batch_blocked(&raw, root_voice_held_modifiers(ctx, &raw)));
     });
-    // Input-only headless fixture: there is no painter. Explicitly consume
-    // the frame's texture deltas, as the other synthetic input frame does.
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[cfg(test)]

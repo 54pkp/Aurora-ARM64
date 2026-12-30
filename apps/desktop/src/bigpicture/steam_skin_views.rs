@@ -3015,6 +3015,7 @@ pub(crate) fn paint_search_landscape_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     fn assert_non_negative(rect: Rect, label: &str) {
         assert!(
@@ -3137,6 +3138,7 @@ mod tests {
         // Render and assert strictly 3 legend stats, zero "TOTAL" / "Current", zero text Pause/Cancel buttons.
         crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
             let data = ActiveTopSectionData {
                 net_rate_text: "24.5 MB/s".into(),
@@ -3165,7 +3167,7 @@ mod tests {
                 paint_downloads_active_right_column(p, &layout, &data, true, s, None);
                 paint_downloads_top_section_shadow(p, top_rect, s);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let texts: Vec<&str> = out.shapes.iter().filter_map(|sh| match &sh.shape {
                 Shape::Text(t) => Some(t.galley.job.text.as_str()),
                 _ => None,
@@ -3204,6 +3206,7 @@ mod tests {
 
         crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
             let s = STEAMOS_VIEWS_DPR;
             let top_rect = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
@@ -3224,7 +3227,7 @@ mod tests {
                     paint_download_action_icon(p, r, icon, Color32::WHITE);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
 
             // Idle glow + bottom shadow emit vertex-colored meshes (at least 2 meshes: glow + shadow).
             let meshes = out.shapes.iter().filter(|sh| matches!(&sh.shape, Shape::Mesh(_))).count();
@@ -3247,6 +3250,7 @@ mod tests {
     #[test]
     fn w50_download_graph_keeps_the_latest_measured_samples_at_narrow_scales() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0));
         for s in [1.0, 1.25, 1.42, 1.5] {
             for width in [320.0, 420.0, 540.0] {
@@ -3257,7 +3261,7 @@ mod tests {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     paint_downloads_active_graph(ui.painter(), &layout, &measured, &measured, s);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let mut bars = 0;
                 let mut lines = 0;
                 for clipped in &out.shapes {
@@ -3282,6 +3286,7 @@ mod tests {
     #[test]
     fn w115_re8_downloads_graph_wrapper_owns_mask_and_svg_units() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let s = STEAMOS_VIEWS_DPR;
         let top = Rect::from_min_size(pos2(23.0, 70.0), vec2(1850.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
@@ -3295,7 +3300,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_downloads_active_graph(ui.painter(), &layout, &net, &disk, s);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut bars = 0;
         let mut has_fade = false;
         let mut has_solid = false;
@@ -3329,6 +3334,7 @@ mod tests {
     #[test]
     fn w47_downloads_graph_distinguishes_missing_slots_from_measured_zero() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let s = STEAMOS_VIEWS_DPR;
         let top = Rect::from_min_size(pos2(23.0, 70.0), vec2(1850.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
@@ -3339,7 +3345,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_downloads_active_graph(ui.painter(), &layout, &rates, &rates, s);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let start = DOWNLOADS_GRAPH_SAMPLES - rates.len();
         let x = |i: usize| plot.left() + (start as f32 + i as f32 + 0.5) * svg_w;
         let mut bars = Vec::new();
@@ -3369,17 +3375,18 @@ mod tests {
         use crate::builtin::downloads::NativeDiskThroughput;
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let s = STEAMOS_VIEWS_DPR;
         let top = Rect::from_min_size(pos2(23.0, 70.0), vec2(1850.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
         let layout = layout_downloads_active_top_section(top, true, true, false, true, s);
         let plot = layout.graph_rect;
         let svg_w = plot.width() / 120.5;
-        let paint = |disk: &NativeDiskThroughput| {
+        let mut paint = |disk: &NativeDiskThroughput| {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_downloads_active_graph(ui.painter(), &layout, &[], disk, s);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let mut points = Vec::new();
             let mut lines = Vec::new();
             for clipped in out.shapes {
@@ -3423,6 +3430,7 @@ mod tests {
     #[test]
     fn w127_paused_header_draws_one_label_one_compact_track_and_no_active_fills() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let top = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 240.0));
         let layout = layout_downloads_active_top_section(top, false, false, false, true, 1.0);
         let data = ActiveTopSectionData { net_rate_text: "0".into(), peak_rate_text: "2".into(),
@@ -3431,7 +3439,7 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(top), ..Default::default() }, |ui| {
             paint_downloads_top_progress(ui.painter(), &layout, &data, true, 1.0, None, Some(21));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let status = layout.fallback_status_rect;
         assert_eq!(output.shapes.iter().filter(|x| matches!(&x.shape, Shape::Text(t)
             if t.galley.job.text == "Paused")).count(), 1);
@@ -3445,6 +3453,7 @@ mod tests {
     #[test]
     fn w115_re8_downloads_paused_hero_uses_same_button_with_play_vector() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let s = STEAMOS_VIEWS_DPR;
         let top = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
@@ -3463,7 +3472,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_downloads_active_right_column(ui.painter(), &layout, &data, true, s, None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!((layout.action_btn.width() / s - 36.0).abs() < 0.01);
         assert_eq!(out.shapes.iter().filter(|clipped| matches!(&clipped.shape,
             Shape::Rect(r) if r.rect == layout.action_btn && r.fill == SpPalette::FOCUS_BG)).count(), 1);
@@ -3682,6 +3691,7 @@ mod tests {
     #[test]
     fn re5_media_grid_only_clips_paint_a_caption_and_pending_is_not_black() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 760.0));
         let tiles = layout_media_grid_direct(bounds, 4, 1.0);
         let tex = egui::TextureId::User(37);
@@ -3692,7 +3702,7 @@ mod tests {
             paint_media_grid_tile(p, &tiles[2], MediaGridPreview::Texture(tex, [384, 216]), None, false, 1.0);
             paint_media_grid_tile(p, &tiles[3], MediaGridPreview::Texture(tex, [384, 216]), Some("2:59"), true, 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let captions: Vec<_> = out.shapes.iter().filter_map(|sh| match &sh.shape {
             Shape::Text(t) => Some(t.galley.job.text.as_str()),
             _ => None,
@@ -3708,12 +3718,13 @@ mod tests {
     #[test]
     fn re5_media_loading_field_paints_inert_nondark_bays_and_one_focus_frame() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let bounds = Rect::from_min_size(pos2(0.0, 40.0), vec2(1353.5, 400.0));
         let clip = Rect::from_min_max(pos2(0.0, 56.0), pos2(1353.5, 280.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(0.0), ..Default::default() }, |ui| {
             paint_media_loading_grid(&ui.painter().with_clip_rect(clip), bounds, true, 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
             Shape::Rect(r) if r.fill == MEDIA_GRID_MATTE)).count(), 8);
         assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
@@ -3901,13 +3912,14 @@ mod tests {
         let band = Rect::from_min_size(pos2(16.0, 16.0), vec2(104.0, 82.0));
         for dpi in [1.0, 1.5] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             ctx.set_pixels_per_point(dpi);
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 fit_label(ui.painter(), band, Align2::CENTER_CENTER, text,
                           egui::FontId::proportional(15.0), Color32::WHITE);
                 paint_focus_glow_ring(ui.painter(), band, 8.0, 1.0);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let label = output.shapes.iter().find_map(|shape| match &shape.shape {
                 Shape::Text(t) if t.galley.job.text == text => Some(t), _ => None,
             }).expect("localized copy");
@@ -3923,6 +3935,7 @@ mod tests {
     fn w36_friends_300_clip_has_bounded_mesh_and_real_total() {
         crate::builtin::with_language(i18n::Lang::English, || {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         // Use deterministic egui fonts without reading system fonts or a user profile.
         let mut defs = egui::FontDefinitions::default();
         let base = defs.families[&egui::FontFamily::Proportional].clone();
@@ -3931,7 +3944,7 @@ mod tests {
         }
         ctx.set_fonts(defs);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
-        let render = |top: f32, supply: usize, collapsed: bool| {
+        let mut render = |top: f32, supply: usize, collapsed: bool| {
             let rr = |x, y, w, h| Rect::from_min_size(pos2(x, y), vec2(w, h));
             let layout = FriendSectionLayout {
                 status: FriendStatus::Online, collapsed, header_rect: rr(32.0, top, 1200.0, 48.0),
@@ -3951,7 +3964,7 @@ mod tests {
                 paint_friend_section_window(&ui.painter().with_clip_rect(screen), &layout, &entries,
                                             300, false, Some(1), 1.0);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let count = out.shapes.iter().filter(|s| !matches!(s.shape, egui::Shape::Noop)).count();
             let header = out.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Text(t) if t.galley.job.text.ends_with("(300)")));
@@ -3973,6 +3986,7 @@ mod tests {
     #[test]
     fn friend_section_and_filter_pill_paint_vector_chevrons_without_tofu_glyphs() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 400.0));
         let collapsed_sec = FriendSectionLayout {
             status: FriendStatus::Online,
@@ -4003,7 +4017,7 @@ mod tests {
             paint_filter_dropdown_pill(ui.painter(), pill_rect, &closed_filter, false, 1.0);
             paint_filter_dropdown_pill(ui.painter(), pill_rect, &open_filter, true, 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         let triangles = out
             .shapes
@@ -4178,6 +4192,7 @@ mod tests {
     #[test]
     fn sh5_views_focus_uses_white_inversion_and_sharp_frame_without_cyan_glow() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
@@ -4220,7 +4235,7 @@ mod tests {
             let grid = layout_search_results_grid(20.0, 420.0, 900.0, 1, 1.0);
             paint_search_landscape_card(p, &grid.cards[0], "Portal 2", None, "Library", true, 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         // Zero legacy Aurora cyan glow strokes (`#66C0F4` / `#1A9FFF` outline) across all four surfaces.
         let cyan_strokes = out.shapes.iter().filter(|s| matches!(&s.shape,
@@ -4271,6 +4286,7 @@ mod tests {
         assert!((tiles[0].rect.height() / s - MEDIA_TILE_REF_H_CSS).abs() < 0.5);
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
@@ -4279,7 +4295,7 @@ mod tests {
             paint_media_list_date_header(p, date_r, "3 days ago", 1.0);
             paint_media_list_game_subheader(ui, p, game_r, Some(70300), "VVVVVV", 1.0);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Text(t) if t.galley.job.text == "3 days ago")));
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Text(t) if t.galley.job.text == "VVVVVV")));
     }
@@ -4296,6 +4312,7 @@ mod tests {
         assert!(((lb.left() + rb.right()) * 0.5 - bounds.center().x).abs() < 1e-2);
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_collapsable_friend_group_row(
@@ -4317,7 +4334,7 @@ mod tests {
                 1.0,
             );
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG)));
         let triangles = out.shapes.iter().filter(|sh| matches!(&sh.shape, Shape::Path(p) if p.closed && p.points.len() == 3)).count();
         assert_eq!(triangles, 2);

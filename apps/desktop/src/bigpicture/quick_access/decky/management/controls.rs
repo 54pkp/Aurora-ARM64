@@ -1644,8 +1644,10 @@ fn review_focus_live(now: Instant, until: Instant, focus: Option<Id>, cancel: Id
 fn refresh_landing_registers_focus_geometry_without_pointer_or_pad_activation() {
     use crate::bigpicture::focus::{Focus, Place};
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use crate::test_textures::FrameTextures;
 
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     let mut fonts = egui::FontDefinitions::default();
     let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
     for font in [w::font(16.0), w::font_medium(16.0), w::font_semibold(16.0)] {
@@ -1677,7 +1679,7 @@ fn refresh_landing_registers_focus_geometry_without_pointer_or_pad_activation() 
             activated = action_button(&mut rows, target, icons::REFRESH, "Refresh", "", false);
             assert!(rows.focus.focused().is_some());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         (activated, ctx.read_response(target).is_some())
     };
     // No clickable/touch rect is registered on the transition despite focus;
@@ -2010,6 +2012,7 @@ impl GrantReview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     use client::perf_profile::{FpsLimit, PerformanceProfile, PluginConflictKind};
 
     fn entry(name: &str, disabled: bool) -> Entry {
@@ -2026,6 +2029,7 @@ mod tests {
         use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1600.0, 1200.0));
@@ -2045,6 +2049,7 @@ mod tests {
                     bottom = rows.y;
                 },
             );
+            textures.finish(&mut out);
             let (shape, rendered) = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.job.text == text => Some((shape, t)),
                 _ => None,
@@ -2053,7 +2058,6 @@ mod tests {
             assert!(!rendered.galley.elided && rendered.galley.rows.len() > 1);
             assert!(shape.clip_rect.expand(0.01).contains_rect(bounds));
             assert!(bottom > bounds.bottom());
-            out.textures_delta.clear();
         }
     }
 
@@ -2061,6 +2065,7 @@ mod tests {
     fn w52_decky_plugin_long_name_state_and_action_use_measured_real_focus_row() {
         use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = Rect::from_min_size(pos2(0., 0.), egui::vec2(1600., 1200.));
@@ -2079,7 +2084,7 @@ mod tests {
                 let plugin_id = qa_id("fixture-plugin");
                 let action_id = qa_id("fixture-action");
                 let target = if focus_action { action_id } else { plugin_id };
-                let paint_rows = |offset: f32| {
+                let paint_rows = |textures: &mut FrameTextures, offset: f32| {
                     let mut focus = Focus::default();
                     focus.current = Some(target);
                     let mut focused_row = Rect::NOTHING;
@@ -2098,12 +2103,10 @@ mod tests {
                         action_row = Rect::from_min_max(pos2(span.min, top), pos2(span.max, rows.y - 10.0 * scale));
                         if focus_action { focused_row = rows.focus.focused().map_or(Rect::NOTHING, |row| row.0); }
                     });
-                    // No texture is rendered by this synthetic geometry test.
-                    // Clear before assertions so a failure retains its real cause.
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     (out, focused_row, plugin_row, action_row)
                 };
-                let (_, measured_focus, measured_plugin, measured_action) = paint_rows(0.0);
+                let (_, measured_focus, measured_plugin, measured_action) = paint_rows(&mut textures, 0.0);
                 assert!(measured_plugin.bottom() < measured_action.top());
                 let measured = if focus_action { measured_action } else { measured_plugin };
                 assert!(measured_focus.expand(0.01).contains_rect(measured)
@@ -2114,7 +2117,7 @@ mod tests {
                 // Instead reveal this exact measured row, then verify every
                 // character and actual focus geometry without widening the drawer.
                 let offset = (measured_focus.bottom() - screen.bottom() + 1.0).max(0.0);
-                let (out, focused_row, plugin_row, action_row) = paint_rows(offset);
+                let (out, focused_row, plugin_row, action_row) = paint_rows(&mut textures, offset);
                 let expected_row = if focus_action { action_row } else { plugin_row };
                 assert!(screen.contains_rect(expected_row));
                 assert!(focused_row.expand(0.01).contains_rect(expected_row)

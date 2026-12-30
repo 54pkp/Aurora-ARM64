@@ -379,6 +379,7 @@ pub(super) fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     use egui::{Context, RawInput, pos2, vec2};
 
     fn button(x: f32, y: f32, pressed: bool) -> Event {
@@ -390,50 +391,57 @@ mod tests {
         }
     }
 
-    fn pass(ctx: &Context, contact: &mut Option<Contact>, events: Vec<Event>) -> Batch {
-        let rect = Rect::from_min_size(pos2(10., 10.), vec2(400., 320.));
-        let clip = Rect::from_min_max(pos2(20., 20.), pos2(400., 320.));
-        pass_at(ctx, contact, events, rect, clip, [401, 321], 1.)
+    #[derive(Default)]
+    struct TestUi {
+        ctx: Context,
+        textures: FrameTextures,
     }
 
-    fn pass_at(
-        ctx: &Context,
-        contact: &mut Option<Contact>,
-        events: Vec<Event>,
-        rect: Rect,
-        clip: Rect,
-        size: [u32; 2],
-        scale: f32,
-    ) -> Batch {
-        pass_surface(ctx, contact, events, Surface { rect, clip, cover: None, size, scale })
-    }
+    impl TestUi {
+        fn pass(&mut self, contact: &mut Option<Contact>, events: Vec<Event>) -> Batch {
+            let rect = Rect::from_min_size(pos2(10., 10.), vec2(400., 320.));
+            let clip = Rect::from_min_max(pos2(20., 20.), pos2(400., 320.));
+            self.pass_at(contact, events, rect, clip, [401, 321], 1.)
+        }
 
-    fn pass_surface(
-        ctx: &Context,
-        contact: &mut Option<Contact>,
-        events: Vec<Event>,
-        surface: Surface,
-    ) -> Batch {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900., 800.));
-        let raw = RawInput {
-            events,
-            screen_rect: Some(screen),
-            ..Default::default()
-        };
-        let mut batch = Batch::default();
-        ctx.run_ui(raw, |ui| {
-            let frame = ui.ctx().cumulative_frame_nr();
-            batch = ui.input(|i| collect(contact, &mut None, frame, i, surface));
-        })
-        .textures_delta
-        .clear();
-        batch
+        fn pass_at(
+            &mut self,
+            contact: &mut Option<Contact>,
+            events: Vec<Event>,
+            rect: Rect,
+            clip: Rect,
+            size: [u32; 2],
+            scale: f32,
+        ) -> Batch {
+            self.pass_surface(contact, events, Surface { rect, clip, cover: None, size, scale })
+        }
+
+        fn pass_surface(
+            &mut self,
+            contact: &mut Option<Contact>,
+            events: Vec<Event>,
+            surface: Surface,
+        ) -> Batch {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(900., 800.));
+            let raw = RawInput {
+                events,
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut batch = Batch::default();
+            let mut frame_output = self.ctx.run_ui(raw, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                batch = ui.input(|i| collect(contact, &mut None, frame, i, surface));
+            });
+            self.textures.finish(&mut frame_output);
+            batch
+        }
     }
 
     #[test]
     fn scrolled_texture_maps_visible_rows_and_dropdown_edges_at_all_scales() {
         for scale in [1.0, 1.25, 1.5] {
-            let ctx = Context::default();
+            let mut fixture = TestUi::default();
             let mut contact = None;
             let rect = Rect::from_min_size(pos2(28., -35. * scale), vec2(400., 320.) * scale);
             let screen = |x, y| rect.min + vec2(x, y) * scale;
@@ -447,8 +455,8 @@ mod tests {
                 (screen(388., 250.25), None), // non-visible right edge
                 (screen(300.25, 282.), None), // non-visible bottom edge
             ] {
-                let out = pass_at(
-                    &ctx, &mut contact,
+                let out = fixture.pass_at(
+                    &mut contact,
                     vec![button(pos.x, pos.y, true), button(pos.x, pos.y, false), Event::PointerGone],
                     rect, clip, [400, 320], scale,
                 );
@@ -479,16 +487,16 @@ mod tests {
 
     #[test]
     fn w52_decky_secondary_touch_and_mouse_cannot_finish_the_captured_finger() {
-        let ctx = Context::default();
+        let mut fixture = TestUi::default();
         let mut contact = None;
         let a = pos2(50., 50.);
         let b = pos2(180., 150.);
-        assert_eq!(pass(&ctx, &mut contact, projected_touch_start(1, 7, a)).events,
+        assert_eq!(fixture.pass(&mut contact, projected_touch_start(1, 7, a)).events,
             [("down", [40, 40])]);
 
         // A different finger on the same device isn't projected; even a
         // matching numeric ID on a different device isn't the captured one.
-        let other = pass(&ctx, &mut contact, vec![
+        let other = fixture.pass(&mut contact, vec![
             touch(1, 8, TouchPhase::Start, b),
             touch(1, 8, TouchPhase::Cancel, b),
             touch(2, 7, TouchPhase::Cancel, b), Event::PointerGone,
@@ -498,7 +506,7 @@ mod tests {
         assert_eq!(other.tap, None);
         assert!(contact.is_some());
 
-        let end = pass(&ctx, &mut contact, projected_touch_end(1, 7, a, b));
+        let end = fixture.pass(&mut contact, projected_touch_end(1, 7, a, b));
         assert_eq!(end.events, [("up", [40, 40])]);
         assert_eq!(end.tap, Some(true));
         assert!(contact.is_none());
@@ -506,13 +514,13 @@ mod tests {
 
     #[test]
     fn w52_decky_real_end_must_be_inside_the_current_clip() {
-        let ctx = Context::default();
+        let mut fixture = TestUi::default();
         let mut contact = None;
         let inside = pos2(50., 50.);
         let outside = pos2(15., 50.);
         let mut events = projected_touch_start(1, 7, inside);
         events.extend(projected_touch_end(1, 7, outside, inside));
-        let out = pass(&ctx, &mut contact, events);
+        let out = fixture.pass(&mut contact, events);
         assert_eq!(out.events, [("down", [40, 40]), ("cancel", [40, 40])]);
         assert_eq!(out.tap, Some(false));
         assert!(contact.is_none());
@@ -525,7 +533,7 @@ mod tests {
         events.extend(projected_touch_end(1, 8, inside, inside));
         events.extend(projected_touch_start(1, 9, inside));
         events.extend(projected_touch_end(1, 9, inside, inside));
-        let out = pass(&ctx, &mut contact, events);
+        let out = fixture.pass(&mut contact, events);
         assert_eq!(out.events, [
             ("down", [40, 40]), ("cancel", [40, 40]), ("down", [40, 40]), ("up", [40, 40]),
         ]);
@@ -534,20 +542,20 @@ mod tests {
 
     #[test]
     fn w52_decky_old_finger_cannot_click_a_repainted_surface() {
-        let ctx = Context::default();
+        let mut fixture = TestUi::default();
         let mut contact = None;
         let rect = Rect::from_min_size(pos2(10., 10.), vec2(400., 320.));
         let surface = Surface { rect, clip: rect, cover: None, size: [400, 320], scale: 1. };
         let p = pos2(50., 50.);
-        assert_eq!(pass_surface(&ctx, &mut contact, projected_touch_start(1, 7, p), surface).events,
+        assert_eq!(fixture.pass_surface(&mut contact, projected_touch_start(1, 7, p), surface).events,
             [("down", [40, 40])]);
         let changed = Surface { clip: rect.shrink(4.), ..surface };
-        let old = pass_surface(&ctx, &mut contact, projected_touch_end(1, 7, p, p), changed);
+        let old = fixture.pass_surface(&mut contact, projected_touch_end(1, 7, p, p), changed);
         assert_eq!(old.events, [("cancel", [40, 40])]);
         assert_eq!(old.tap, Some(false));
         let mut events = projected_touch_start(1, 8, p);
         events.extend(projected_touch_end(1, 8, p, p));
-        let next = pass_surface(&ctx, &mut contact, events, changed);
+        let next = fixture.pass_surface(&mut contact, events, changed);
         assert_eq!(next.events, [("down", [40, 40]), ("up", [40, 40])]);
         assert_eq!(next.tap, Some(true));
     }
@@ -555,15 +563,14 @@ mod tests {
     #[test]
     fn w52_decky_chord_overlap_cancels_the_press_even_if_the_page_repaints() {
         for clip_top in [20.0, 30.0] {
-            let ctx = Context::default();
+            let mut fixture = TestUi::default();
             let mut contact = None;
-            let original = pass(&ctx, &mut contact, vec![button(70.0, 70.0, true)]);
+            let original = fixture.pass(&mut contact, vec![button(70.0, 70.0, true)]);
             assert_eq!(original.events, vec![("down", [60, 60])]);
             // Odin's native stream: the touch adds a second anonymous down
             // before the mouse's up. Its projected move already exceeds
             // slop, but must not drag the first control before cancellation.
-            let overlap = pass_at(
-                &ctx,
+            let overlap = fixture.pass_at(
                 &mut contact,
                 vec![
                     Event::PointerMoved(pos2(120.0, 70.0)),
@@ -583,11 +590,10 @@ mod tests {
             // The old plugin's host may have gone away; no isolated up can
             // create a click or keyboard gesture in the replacement Host.
             let mut replacement = None;
-            let stale = pass(&ctx, &mut replacement, vec![button(75.0, 75.0, false)]);
+            let stale = fixture.pass(&mut replacement, vec![button(75.0, 75.0, false)]);
             assert!(stale.events.is_empty());
             assert_eq!(stale.tap, None);
-            let fresh = pass(
-                &ctx,
+            let fresh = fixture.pass(
                 &mut replacement,
                 vec![button(90.0, 90.0, true), button(90.0, 90.0, false)],
             );
@@ -598,7 +604,7 @@ mod tests {
 
     #[test]
     fn w52_decky_unowned_scroll_tail_does_not_consume_a_fresh_tap() {
-        let ctx = Context::default();
+        let mut fixture = TestUi::default();
         let rect = Rect::from_min_size(pos2(10., 10.), vec2(400., 320.));
         let surface = Surface { rect, clip: rect.shrink(10.), cover: None, size: [400, 320], scale: 1. };
         let inside = pos2(50., 50.);
@@ -608,10 +614,11 @@ mod tests {
         let mut step = |frame, events, delta| {
             let mut out = Batch::default();
             let raw = RawInput { events, screen_rect: Some(rect.expand(30.)), ..Default::default() };
-            ctx.run_ui(raw, |ui| {
+            let mut frame_output = fixture.ctx.run_ui(raw, |ui| {
                 ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0.0, delta));
                 out = ui.input(|i| collect(&mut contact, &mut wheel, frame, i, surface));
-            }).textures_delta.clear();
+            });
+            fixture.textures.finish(&mut frame_output);
             out
         };
         assert!(step(1, vec![Event::PointerMoved(outside), wheel_event(16.)], 16.).wheel.is_none());
@@ -635,7 +642,7 @@ mod tests {
 
     #[test]
     fn wheel_tail_needs_continuous_same_paint_and_notice_cancels_existing_capture() {
-        let ctx = Context::default();
+        let mut fixture = TestUi::default();
         let rect = Rect::from_min_size(pos2(40., 30.), vec2(440., 350.));
         let surface = Surface { rect, clip: rect.shrink(4.), cover: None, size: [440, 350], scale: 1.0 };
         let pos = rect.center();
@@ -644,10 +651,11 @@ mod tests {
         let mut step = |frame, surface, events, delta| {
             let mut out = Batch::default();
             let raw = RawInput { events, screen_rect: Some(rect.expand(30.0)), ..Default::default() };
-            ctx.run_ui(raw, |ui| {
+            let mut frame_output = fixture.ctx.run_ui(raw, |ui| {
                 ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0.0, delta));
                 out = ui.input(|i| collect(&mut contact, &mut wheel, frame, i, surface));
-            }).textures_delta.clear();
+            });
+            fixture.textures.finish(&mut frame_output);
             out
         };
         assert!(step(1, surface, vec![Event::PointerMoved(pos), wheel_event(10.)], 10.).wheel.is_some());
@@ -671,7 +679,7 @@ mod tests {
     #[test]
     fn wheel_batch_does_not_follow_a_later_pointer_into_another_column() {
         for scale in [1.0, 1.25, 1.42, 1.5] {
-            let ctx = Context::default();
+            let mut fixture = TestUi::default();
             let rect = Rect::from_min_size(pos2(28., 44.), vec2(320., 380.) * scale);
             let to_panel = |x, y| rect.min + vec2(x, y) * scale;
             let surface = Surface {
@@ -689,10 +697,11 @@ mod tests {
             let mut step = |frame, events, delta| {
                 let mut out = Batch::default();
                 let raw = RawInput { events, screen_rect: Some(rect.expand(30.)), ..Default::default() };
-                ctx.run_ui(raw, |ui| {
+                let mut frame_output = fixture.ctx.run_ui(raw, |ui| {
                     ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0., delta * scale));
                     out = ui.input(|i| collect(&mut contact, &mut wheel, frame, i, surface));
-                }).textures_delta.clear();
+                });
+                fixture.textures.finish(&mut frame_output);
                 out
             };
 
@@ -746,14 +755,14 @@ mod tests {
     fn wheel_retires_a_held_release_and_cannot_arm_tap_at_any_drawer_scale() {
         for scale in [1.0, 1.25, 1.5, 1.42] {
             for (width, height) in [(476.0, 520.0), (546.0, 380.0)] {
-                let ctx = Context::default();
+                let mut fixture = TestUi::default();
                 let mut contact = None;
                 let rect = Rect::from_min_size(pos2(28., 44.), vec2(width, height) * scale);
                 let clip = rect.shrink(10. * scale);
                 let pos = rect.center();
                 let size = [400, 320];
                 let target = TextureHitMap::new(rect, clip, size).unwrap().page_pixel(pos).unwrap();
-                assert_eq!(pass_at(&ctx, &mut contact, vec![button(pos.x, pos.y, true)], rect, clip, size, scale).events,
+                assert_eq!(fixture.pass_at(&mut contact, vec![button(pos.x, pos.y, true)], rect, clip, size, scale).events,
                     [("down", target)]);
                 let mut out = Batch::default();
                 let raw = RawInput {
@@ -762,11 +771,12 @@ mod tests {
                     ..Default::default()
                 };
                 let surface = Surface { rect, clip, cover: None, size, scale };
-                ctx.run_ui(raw, |ui| {
+                let mut frame_output = fixture.ctx.run_ui(raw, |ui| {
                     ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0., 14. * scale));
                     let frame = ui.ctx().cumulative_frame_nr();
                     out = ui.input(|i| collect(&mut contact, &mut None, frame, i, surface));
-                }).textures_delta.clear();
+                });
+                fixture.textures.finish(&mut frame_output);
                 assert_eq!(out.events, [("cancel", target)]);
                 assert_eq!(out.tap, Some(false));
                 let (point, delta) = out.wheel.unwrap();
@@ -780,7 +790,7 @@ mod tests {
                 if let Event::MouseWheel { phase, .. } = &mut end {
                     *phase = TouchPhase::End;
                 }
-                let fresh = pass_at(&ctx, &mut contact,
+                let fresh = fixture.pass_at(&mut contact,
                     vec![end, button(pos.x, pos.y, true), button(pos.x, pos.y, false)], rect, clip, size, scale);
                 assert_eq!(fresh.events, [("down", target), ("up", target)]);
                 assert_eq!(fresh.tap, Some(true));
@@ -792,7 +802,7 @@ mod tests {
     fn fitted_drawer_resize_and_overlay_cannot_transfer_a_held_button() {
         use super::super::super::renderer::presentation::{DrawerEdges, fit_in_drawer};
 
-        let ctx = Context::default();
+        let mut fixture = TestUi::default();
         let mut contact = None;
         let surface = |height, scale| {
             let clip = Rect::from_min_size(pos2(20., 20.), vec2(400., height));
@@ -805,30 +815,30 @@ mod tests {
         let y = 100.25;
         let down = || button(x, y, true);
         let up = || button(x, y, false);
-        let press = pass_surface(&ctx, &mut contact, vec![down()], wide);
+        let press = fixture.pass_surface(&mut contact, vec![down()], wide);
         assert_eq!(press.events, [("down", [250, 80])]);
-        let stale = pass_surface(&ctx, &mut contact, vec![up()], short);
+        let stale = fixture.pass_surface(&mut contact, vec![up()], short);
         assert_eq!(stale.events, [("cancel", [250, 80])]);
         assert_eq!(stale.tap, Some(false));
 
         // Same physical position is over a different CSS button now. Only a
         // fresh pair may activate it. The pill neither stretches nor shifts it.
-        let fresh = pass_surface(&ctx, &mut contact, vec![down(), up()], short);
+        let fresh = fixture.pass_surface(&mut contact, vec![down(), up()], short);
         assert_eq!(fresh.events, [("down", [300, 160]), ("up", [300, 160])]);
         assert_eq!(fresh.tap, Some(true));
         let covered = Surface {
             cover: Some(Rect::from_center_size(pos2(x, y), vec2(40., 20.))), ..short
         };
-        assert_eq!(pass_surface(&ctx, &mut contact, vec![down()], short).events, [("down", [300, 160])]);
-        let blocked = pass_surface(&ctx, &mut contact, vec![up()], covered);
+        assert_eq!(fixture.pass_surface(&mut contact, vec![down()], short).events, [("down", [300, 160])]);
+        let blocked = fixture.pass_surface(&mut contact, vec![up()], covered);
         assert_eq!(blocked.events, [("cancel", [300, 160])]);
         assert_eq!(blocked.tap, Some(false));
-        assert!(pass_surface(&ctx, &mut contact, vec![down(), up()], covered).events.is_empty());
+        assert!(fixture.pass_surface(&mut contact, vec![down(), up()], covered).events.is_empty());
 
         // Collapsed drawer: no invisible CSS target; reopening alone is not a press.
         let collapsed = surface(0., 1.5);
-        assert!(pass_surface(&ctx, &mut contact, vec![down()], collapsed).events.is_empty());
-        assert!(pass_surface(&ctx, &mut contact, vec![up()], short).events.is_empty());
+        assert!(fixture.pass_surface(&mut contact, vec![down()], collapsed).events.is_empty());
+        assert!(fixture.pass_surface(&mut contact, vec![up()], short).events.is_empty());
     }
 
     #[test]
@@ -846,17 +856,18 @@ mod tests {
                 Some(Surface { rect: rect.translate(vec2(1., 0.)), ..surface }),
                 Some(Surface { size: [441, 350], ..surface }),
             ] {
-                let ctx = Context::default();
+                let mut fixture = TestUi::default();
                 let mut contact = None;
-                let down = pass_surface(&ctx, &mut contact, vec![press(true)], surface);
+                let down = fixture.pass_surface(&mut contact, vec![press(true)], surface);
                 assert_eq!(down.events, [("down", [220, 175])]);
-                assert!(pass_surface(&ctx, &mut contact, vec![], surface).events.is_empty());
+                assert!(fixture.pass_surface(&mut contact, vec![], surface).events.is_empty());
                 if change.is_none() {
                     // egui rendered another route without painting this surface.
-                    ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+                    let mut frame_output = fixture.ctx.run_ui(RawInput::default(), |_| {});
+                    fixture.textures.finish(&mut frame_output);
                 }
                 let current = change.unwrap_or(surface);
-                let cancelled = pass_surface(&ctx, &mut contact, vec![press(false)], current);
+                let cancelled = fixture.pass_surface(&mut contact, vec![press(false)], current);
                 assert_eq!(cancelled.events, [("cancel", [220, 175])]);
                 assert_eq!(cancelled.tap, Some(false));
                 assert!(contact.is_none());
@@ -865,9 +876,9 @@ mod tests {
                 // frames and uses that surface's hit map, not the old one.
                 let now = TextureHitMap::new(current.rect, current.clip, current.size)
                     .unwrap().excluding(current.cover).page_pixel(pos).unwrap();
-                let fresh = pass_surface(&ctx, &mut contact, vec![press(true)], current);
+                let fresh = fixture.pass_surface(&mut contact, vec![press(true)], current);
                 assert_eq!(fresh.events, [("down", now)]);
-                let fresh = pass_surface(&ctx, &mut contact, vec![press(false)], current);
+                let fresh = fixture.pass_surface(&mut contact, vec![press(false)], current);
                 assert_eq!(fresh.events, [("up", now)]);
                 assert_eq!(fresh.tap, Some(true));
             }
@@ -877,7 +888,7 @@ mod tests {
     #[test]
     fn clipping_a_stationary_or_subpixel_moved_finger_cannot_rearm_it() {
         for scale in [1.0, 1.25, 1.5] {
-            let ctx = Context::default();
+            let mut fixture = TestUi::default();
             let mut contact = None;
             let rect = Rect::from_min_size(pos2(28., 44.), vec2(400., 320.) * scale);
             let screen = |x, y| rect.min + vec2(x, y) * scale;
@@ -887,7 +898,7 @@ mod tests {
             let drag_to = screen(330.25, 250.25);
             let mut clipped = clip;
             clipped.max.x = screen(308.5, 250.25).x;
-            let mut run = |clip, events| pass_at(&ctx, &mut contact, events, rect, clip, [400, 320], scale);
+            let mut run = |clip, events| fixture.pass_at(&mut contact, events, rect, clip, [400, 320], scale);
             assert_eq!(run(clip, vec![button(start.x, start.y, true)]).events, [("down", [308, 250])]);
             // The last native coordinate changed even though it quantized to
             // the same CSS pixel. The next clip excludes only that last point.
@@ -920,7 +931,7 @@ mod tests {
             button(50., 50., false),
             Event::PointerGone,
         ]);
-        let out = pass(&Context::default(), &mut None, events);
+        let out = TestUi::default().pass(&mut None, events);
         assert_eq!(
             out.events,
             [("down", [40, 40]), ("move", [40, 49]), ("move", [41, 41]), ("up", [40, 40])]
@@ -930,10 +941,9 @@ mod tests {
 
     #[test]
     fn a_finger_that_starts_outside_the_clip_or_leaves_it_cannot_click_inside() {
-        let ctx = Context::default();
+        let mut fixture = TestUi::default();
         let mut contact = None;
-        let out = pass(
-            &ctx,
+        let out = fixture.pass(
             &mut contact,
             vec![
                 button(15., 50., true),
@@ -943,8 +953,7 @@ mod tests {
         );
         assert!(out.events.is_empty());
         assert_eq!(out.tap, Some(false));
-        let out = pass(
-            &ctx,
+        let out = fixture.pass(
             &mut contact,
             vec![
                 button(50., 50., true),
@@ -959,21 +968,20 @@ mod tests {
 
     #[test]
     fn release_and_cross_frame_motion_can_each_disqualify_a_tap() {
-        let ctx = Context::default();
+        let mut fixture = TestUi::default();
         let mut contact = None;
-        let tap = pass(
-            &ctx,
+        let tap = fixture.pass(
             &mut contact,
             vec![button(30., 30., true), button(38., 30., false), Event::PointerGone],
         );
         assert_eq!(tap.tap, Some(true));
-        let swipe = pass(&ctx, &mut contact, vec![button(30., 30., true), button(39., 30., false)]);
+        let swipe = fixture.pass(&mut contact, vec![button(30., 30., true), button(39., 30., false)]);
         assert_eq!(swipe.events, [("down", [20, 20]), ("up", [29, 20])]);
         assert_eq!(swipe.tap, Some(false));
-        pass(&ctx, &mut contact, vec![button(50., 50., true)]);
-        let drag = pass(&ctx, &mut contact, vec![Event::PointerMoved(pos2(150., 150.))]);
+        fixture.pass(&mut contact, vec![button(50., 50., true)]);
+        let drag = fixture.pass(&mut contact, vec![Event::PointerMoved(pos2(150., 150.))]);
         assert_eq!(drag.events, [("move", [140, 140])]);
-        let up = pass(&ctx, &mut contact, vec![button(50., 50., false), Event::PointerGone]);
+        let up = fixture.pass(&mut contact, vec![button(50., 50., false), Event::PointerGone]);
         assert_eq!(up.tap, Some(false));
     }
 
@@ -987,20 +995,19 @@ mod tests {
             ],
             vec![Event::PointerGone, button(-100., -100., false), Event::PointerGone],
         ] {
-            let ctx = Context::default();
+            let mut fixture = TestUi::default();
             let mut contact = None;
-            pass(&ctx, &mut contact, vec![button(50., 50., true)]);
-            let out = pass(&ctx, &mut contact, cancel);
+            fixture.pass(&mut contact, vec![button(50., 50., true)]);
+            let out = fixture.pass(&mut contact, cancel);
             assert_eq!(out.events, [("cancel", [40, 40])]);
             assert_eq!(out.tap, Some(false));
-            assert!(pass(&ctx, &mut contact, vec![button(50., 50., false)]).events.is_empty());
+            assert!(fixture.pass(&mut contact, vec![button(50., 50., false)]).events.is_empty());
         }
     }
 
     #[test]
     fn cancelling_after_a_drag_preserves_the_last_valid_move() {
-        let out = pass(
-            &Context::default(),
+        let out = TestUi::default().pass(
             &mut None,
             vec![
                 button(50., 50., true),
@@ -1028,7 +1035,7 @@ mod tests {
             .flat_map(|x| [button(x as f32, 40., true), button(x as f32, 40., false)])
             .collect();
         let mut contact = None;
-        let out = pass(&Context::default(), &mut contact, events);
+        let out = TestUi::default().pass(&mut contact, events);
         assert_eq!(out.events.len(), 2 * MAX_STARTS);
         assert_eq!(
             &out.events[..4],

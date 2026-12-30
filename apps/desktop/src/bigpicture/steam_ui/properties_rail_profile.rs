@@ -335,13 +335,14 @@ mod tests {
             50.0, 75.0, 150.0));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let tab = Id::new("beta-fixture-tab");
         let opener = Id::new("beta-fixture-old-opener");
         let option = Id::new("beta-fixture-option");
         for scale in [1.0, 1.5] {
             let viewport = Rect::from_min_size(pos2(10.0, 20.0), vec2(220.0, 110.0 * scale));
             let input = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
-            ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 let mut job = egui::text::LayoutJob::simple(description.to_string(),
                     FontId::proportional(15.0 * scale), Color32::WHITE, 110.0);
                 job.wrap.break_anywhere = true;
@@ -370,7 +371,8 @@ mod tests {
                 let offset = vec2(0.0, -scroll.target);
                 assert!(complete_row_clip(target.translate(offset), viewport));
                 assert!(!complete_row_clip(row.translate(offset), viewport));
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 

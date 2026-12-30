@@ -613,6 +613,7 @@ fn show_catalog_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     fn test_context() -> egui::Context {
         let ctx = egui::Context::default();
@@ -630,6 +631,7 @@ mod tests {
         let body = Rect::from_min_max(pos2(0.0, 40.0), pos2(1353.5, 719.5));
         for (s, ppp) in [(1.0, 1.0), (1.25, 1.0), (1.42, 1.42), (1.5, 1.42)] {
             let ctx = test_context();
+            let mut textures = FrameTextures::default();
             let mut focus = Focus::default();
             let key = Id::unique("settings-short-fixture");
             let mut raw = egui::RawInput { screen_rect: Some(full), focused: true, ..Default::default() };
@@ -665,7 +667,7 @@ mod tests {
             }
             assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                 if t.galley.job.text == icons::CHECK)), "no independent selection check glyph");
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
@@ -675,6 +677,7 @@ mod tests {
         let full=Rect::from_min_size(Pos2::ZERO,vec2(1600.,1050.));
         for (s,ppp,text_pct) in [(1.,1.,100),(1.25,1.,125),(1.42,1.42,100),(1.5,1.42,150)] {
             let ctx=test_context();
+            let mut textures=FrameTextures::default();
             ctx.options_mut(|opts| opts.max_passes=1.try_into().unwrap());
             super::super::settings_paint::publish_native_text_scale(&ctx,text_pct);
             let key=Id::unique("settings-game-catalogue");
@@ -717,7 +720,7 @@ mod tests {
                     && g.pos.x+g.galley.size().x<arrow_box.left())));
             assert!(!output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
                 if t.galley.job.text==icons::CHECK)));
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             let mut output=ctx.run_ui(raw(),|ui|{
                 focus.begin_drawer(ui,None,true,|_|false,false);
                 assert_eq!(show_settings_catalog(ui,&mut focus,full,key,&rows,Some(7),s,s,Some(7),Some(8)),
@@ -727,13 +730,14 @@ mod tests {
                 assert_eq!(show_settings_catalog(ui,&mut focus,full,key,&rows,Some(7),s,s,Some(7),Some(8)),
                     SpDropdownOutcome::Open);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
     #[test]
     fn w194_picker_opens_on_saved_tool_and_accepts_only_explicit_input() {
         let ctx=test_context();
+        let mut textures=FrameTextures::default();
         let mut focus=Focus::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1920.,1080.));
         let key=Id::unique(("fixture-picker",7u32));
@@ -745,7 +749,7 @@ mod tests {
                 focus.begin(ui,None,press);
                 result=show(ui,&mut focus,screen,key,Menu::Proton,&rows,Some(1),1.,1.8);
             });
-            frame_output.textures_delta.clear();
+            textures.finish(&mut frame_output);
             (result,focus.current)
         };
         assert_eq!(frame(None,false,vec![]),(SpDropdownOutcome::Open,Some(key.with(1usize))));
@@ -757,22 +761,23 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn picker_frame(
-        ctx: &egui::Context, focus: &mut Focus, screen: Rect, key: Id, menu: Menu, rows: &[&str],
-        dir: Option<crate::bigpicture::focus::Dir>, a: bool, events: Vec<egui::Event>,
+        ctx: &egui::Context, textures: &mut FrameTextures, focus: &mut Focus, screen: Rect, key: Id,
+        menu: Menu, rows: &[&str], dir: Option<crate::bigpicture::focus::Dir>, a: bool,
+        events: Vec<egui::Event>,
     ) -> SpDropdownOutcome {
         let mut result = SpDropdownOutcome::Cancelled;
         let mut frame_output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
             focus.begin_drawer(ui, dir, a, |_| false, false);
             result = show(ui, focus, screen, key, menu, rows, Some(0), 1.0, 1.42);
         });
-        // This fixture inspects the UI results, but has no texture renderer.
-        frame_output.textures_delta.clear();
+        textures.finish(&mut frame_output);
         result
     }
 
     #[test]
     fn w07_picker_large_contrast_wraps_labels_and_distinguishes_focus() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.data_mut(|data| {
             data.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true);
             data.insert_temp(Id::unique(super::super::settings_paint::NATIVE_TEXT_SCALE_KEY), 150u8);
@@ -791,7 +796,7 @@ mod tests {
             assert!(galley.size().x <= 146.0);
             assert!(galley.rows.len() <= 4);
         });
-        frame_output.textures_delta.clear();
+        textures.finish(&mut frame_output);
     }
 
     #[test]
@@ -802,30 +807,31 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(285.0, 198.0));
         for menu in [Menu::Gyro, Menu::Proton, Menu::Language, Menu::Resolution] {
             let ctx = test_context();
+            let mut textures = FrameTextures::default();
             super::super::settings_paint::publish_native_text_scale(&ctx, 150);
             let mut focus = Focus::default();
             let origin = Id::unique("source control");
             let key = origin.with("option sheet");
             focus.current = Some(origin);
-            assert_eq!(picker_frame(&ctx, &mut focus, screen, key, menu, &rows, None, false, vec![]), SpDropdownOutcome::Open);
+            assert_eq!(picker_frame(&ctx, &mut textures, &mut focus, screen, key, menu, &rows, None, false, vec![]), SpDropdownOutcome::Open);
             assert_eq!(focus.current, Some(key.with(0usize)));
             for i in 1..rows.len() - 1 {
-                assert_eq!(picker_frame(&ctx, &mut focus, screen, key, menu, &rows, Some(Dir::Down), false, vec![]), SpDropdownOutcome::Open);
+                assert_eq!(picker_frame(&ctx, &mut textures, &mut focus, screen, key, menu, &rows, Some(Dir::Down), false, vec![]), SpDropdownOutcome::Open);
                 assert_eq!(focus.current, Some(key.with(i)));
             }
             let scrolled: PickerState = ctx.data(|d| d.get_temp(key.with("picker-state"))).unwrap();
             assert!(scrolled.offset > 0.0);
-            assert_eq!(picker_frame(&ctx, &mut focus, screen, key, menu, &rows, None, true, vec![]),
+            assert_eq!(picker_frame(&ctx, &mut textures, &mut focus, screen, key, menu, &rows, None, true, vec![]),
                 SpDropdownOutcome::Selected(rows.len() - 2));
             assert!(ctx.data(|d| d.get_temp::<PickerState>(key.with("picker-state"))).is_none());
             // Parent routes restore the real row. Re-entering from that row
             // must not keep the prior menu focus or scroll offset.
             focus.current = Some(origin);
-            assert_eq!(picker_frame(&ctx, &mut focus, screen, key, menu, &rows, None, false, vec![]), SpDropdownOutcome::Open);
+            assert_eq!(picker_frame(&ctx, &mut textures, &mut focus, screen, key, menu, &rows, None, false, vec![]), SpDropdownOutcome::Open);
             assert_eq!(focus.current, Some(key.with(0usize)));
             let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None,
                 pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-            assert_eq!(picker_frame(&ctx, &mut focus, screen, key, menu, &rows, None, true, vec![escape]), SpDropdownOutcome::Cancelled);
+            assert_eq!(picker_frame(&ctx, &mut textures, &mut focus, screen, key, menu, &rows, None, true, vec![escape]), SpDropdownOutcome::Cancelled);
         }
     }
 
@@ -858,6 +864,7 @@ mod tests {
     fn w52_picker_shifted_live_clip_drains_old_release_and_emits_one_escape() {
         use egui::{Event, Modifiers, PointerButton};
         let ctx = test_context();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(580.0, 410.0));
         let old = Rect::from_min_size(pos2(37.0, 29.0), vec2(295.0, 178.0));
@@ -877,7 +884,7 @@ mod tests {
                     result.push(show(ui, &mut focus, screen, key, Menu::Language, &rows, Some(0), 1.0, 1.42));
                 }
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             result
         };
         assert_eq!(draw(old, vec![], false), vec![SpDropdownOutcome::Open]);
@@ -909,6 +916,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton};
         let rows = ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight"];
         let ctx = test_context();
+        let mut textures = FrameTextures::default();
         let mut focus = Focus::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(280.0, 192.0));
         let key = Id::unique("touchable menu");
@@ -917,7 +925,7 @@ mod tests {
         let click = |pos, pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary,
             modifiers: Modifiers::NONE };
         let mut draw = |events| picker_frame(
-            &ctx, &mut focus, screen, key, Menu::Language, &rows, None, false, events);
+            &ctx, &mut textures, &mut focus, screen, key, Menu::Language, &rows, None, false, events);
         assert_eq!(draw(vec![]), SpDropdownOutcome::Open);
         assert_eq!(draw(vec![Event::PointerMoved(start), click(start, true)]), SpDropdownOutcome::Open);
         assert_eq!(draw(vec![Event::PointerMoved(end)]), SpDropdownOutcome::Open);

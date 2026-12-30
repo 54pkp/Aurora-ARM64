@@ -85,6 +85,7 @@ mod tests {
         install(&ctx);
         assert_eq!(take(&ctx), None);
         let mut observed = Vec::new();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let c = ui.ctx();
             observed.push(c.cumulative_pass_nr());
@@ -95,6 +96,7 @@ mod tests {
             assert_eq!(c.will_discard(), first);
             assert_eq!(take(c), None);
         });
+        textures.finish(&mut out);
         assert_eq!(out.platform_output.num_completed_passes, 2);
         assert_eq!(observed.len(), 2);
         let colors: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -108,12 +110,13 @@ mod tests {
         let _ = ctx.run_logic(&Default::default(), |_| {});
         assert_eq!(take(&ctx), None);
         // If a paint was never swapped, a later paint replaces, not replays, it.
-        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        let mut unsubmitted = ctx.run_ui(Default::default(), |_| {});
+        textures.finish(&mut unsubmitted);
         let mut next = None;
-        ctx.run_ui(Default::default(), |ui| next = Some(ui.ctx().cumulative_pass_nr())).textures_delta.clear();
+        let mut replacement = ctx.run_ui(Default::default(), |ui| next = Some(ui.ctx().cumulative_pass_nr()));
+        textures.finish(&mut replacement);
         assert!(next.is_some());
         assert_eq!(take(&ctx), next);
-        out.textures_delta.clear();
     }
 
     #[test]

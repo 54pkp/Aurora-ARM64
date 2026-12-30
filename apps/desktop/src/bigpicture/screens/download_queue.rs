@@ -3161,6 +3161,7 @@ mod tests {
     fn review_identity_keeps_exact_app_id_visible_when_title_is_elided() {
         let paint_title = |id: AppId, name: Option<&str>, width: f32, scale: f32| {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut fonts = egui::FontDefinitions::default();
             let default = fonts.families[&egui::FontFamily::Proportional].clone();
             fonts.families.insert(w::font_bold(26.0).family, default);
@@ -3171,7 +3172,7 @@ mod tests {
                 let painter = ui.painter().with_clip_rect(clip);
                 paint_review_identity(&painter, &layout, id, name, scale, egui::Color32::WHITE);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output.shapes.into_iter().filter_map(|shape| {
                 if let egui::Shape::Text(t) = shape.shape {
                     let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
@@ -3254,6 +3255,7 @@ mod tests {
 
         let count_ring_shapes = |steam_skin: bool, focused_btn: Option<usize>| -> usize {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             if steam_skin {
                 ctx.data_mut(|d| {
                     d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
@@ -3284,7 +3286,7 @@ mod tests {
                     focus.paint_ring(ui, &ui::Theme::default(), 1.0, 4.0, screen);
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output
                 .shapes
                 .iter()
@@ -3326,6 +3328,7 @@ mod tests {
     #[test]
     fn w51_cancel_warning_is_measured_in_full_before_destructive_action() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let screen=egui::Rect::from_min_size(pos2(0.0,0.0),egui::vec2(1280.0,720.0));
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()}, |ui| {
             let text="Synthetic notice line one.\nSynthetic notice line two.\nSynthetic notice line three.\nSynthetic notice line four.";
@@ -3344,7 +3347,7 @@ mod tests {
             let tiny=egui::Rect::from_min_size(pos2(0.0,0.0),egui::vec2(90.0,80.0));
             assert!(fitted_cancel_warning(ui.painter(),tiny,1.5,QueueVisualState::Active,text).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]

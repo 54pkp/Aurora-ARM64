@@ -25,14 +25,16 @@ pub(crate) struct FrameTextures {
 #[derive(Clone, Default)]
 struct ContextFrameTextures(Arc<std::sync::Mutex<FrameTextures>>);
 
+fn context_texture_cache_id() -> egui::Id {
+    egui::Id::unique("aurora::test_textures::context_frame_textures")
+}
+
 fn context_frame_textures(ctx: &egui::Context) -> ContextFrameTextures {
     // Only clone the handle while holding egui's data lock. Never validate
     // deltas or acquire the cache lock inside data_mut (nested locks).
     ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<ContextFrameTextures>(egui::Id::unique(
-            "aurora::test_textures::context_frame_textures",
-        ))
-        .clone()
+        data.get_temp_mut_or_default::<ContextFrameTextures>(context_texture_cache_id())
+            .clone()
     })
 }
 
@@ -49,6 +51,18 @@ pub(crate) fn finish_frame(ctx: &egui::Context, output: &mut FullOutput) {
         // rejects and drains it. A subsequent frame may use the intact cache.
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     textures.finish(output);
+}
+
+/// Read a detached snapshot of an already resident image for assertions after
+/// finish_frame. This never initializes another cache or exposes its mutex.
+/// The egui data lock is released before the cache lock is acquired.
+pub(crate) fn context_resident_image(ctx: &egui::Context, id: TextureId) -> Option<ColorImage> {
+    let cache = ctx.data(|data| data.get_temp::<ContextFrameTextures>(context_texture_cache_id()))?;
+    let textures = cache
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    textures.image(id).cloned()
 }
 
 impl FrameTextures {

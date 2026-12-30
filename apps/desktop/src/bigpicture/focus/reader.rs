@@ -439,6 +439,7 @@ pub(crate) fn retire(ctx: &Context) -> Effect {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
     fn stamp(frame: u64, pass: u64) -> Stamp { Stamp { frame, pass } }
     fn scope(layer: Layer) -> Scope { Scope { owner: 1, login: 2, visit: 3, layer } }
@@ -558,11 +559,11 @@ mod tests {
     }
 
     fn ui_frame(
-        ctx: &Context, owner: Option<Scope>, offered: Option<(Id, &str)>,
+        ctx: &Context, textures: &mut FrameTextures, owner: Option<Scope>, offered: Option<(Id, &str)>,
         current: Option<(Scope, Id)>,
     ) -> Effect {
         let mut effect = Effect::None;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             begin(ctx, true);
             begin_layer(ctx, owner);
@@ -571,43 +572,47 @@ mod tests {
             }
             select_with_scope(ctx, current.map(|(scope, _)| scope).or(owner), current.map(|(_, id)| id));
             effect = end(ctx, true);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         effect
     }
 
     #[test]
     fn w52_reader_pickup_reoffers_only_one_fresh_matching_visible_target() {
         let ctx = Context::default();
+        let mut textures = FrameTextures::default();
         let page = scope(Layer::Page);
         let row = Id::new("w52-public-text-size-fixture");
         let first = "UI Text Scale 120%";
         let changed = "UI Text Scale 130%";
-        let visible = |scope, id, label| {
-            ui_frame(&ctx, Some(scope), Some((id, label)), Some((scope, id)))
+        let visible = |textures: &mut FrameTextures, scope, id, label| {
+            ui_frame(&ctx, textures, Some(scope), Some((id, label)), Some((scope, id)))
         };
-        let clipped = |scope| ui_frame(&ctx, Some(scope), None, None);
+        let clipped = |textures: &mut FrameTextures, scope| {
+            ui_frame(&ctx, textures, Some(scope), None, None)
+        };
 
-        assert_eq!(visible(page, row, first), Effect::Speak(first.into()));
-        assert_eq!(clipped(page), Effect::CancelClipped);
-        assert_eq!(visible(page, row, first), Effect::RecoverClipped(first.into()));
-        assert_eq!(visible(page, row, first), Effect::None);
+        assert_eq!(visible(&mut textures, page, row, first), Effect::Speak(first.into()));
+        assert_eq!(clipped(&mut textures, page), Effect::CancelClipped);
+        assert_eq!(visible(&mut textures, page, row, first), Effect::RecoverClipped(first.into()));
+        assert_eq!(visible(&mut textures, page, row, first), Effect::None);
 
-        assert_eq!(clipped(page), Effect::CancelClipped);
-        assert_eq!(visible(page, row, changed), Effect::Speak(changed.into()));
+        assert_eq!(clipped(&mut textures, page), Effect::CancelClipped);
+        assert_eq!(visible(&mut textures, page, row, changed), Effect::Speak(changed.into()));
 
         let other_row = Id::new("w52-public-other-row");
-        assert_eq!(clipped(page), Effect::CancelClipped);
-        assert_eq!(visible(page, other_row, changed), Effect::Speak(changed.into()));
+        assert_eq!(clipped(&mut textures, page), Effect::CancelClipped);
+        assert_eq!(visible(&mut textures, page, other_row, changed), Effect::Speak(changed.into()));
 
         let revisit = Scope { visit: page.visit + 1, ..page };
-        assert_eq!(clipped(page), Effect::CancelClipped);
-        assert_eq!(visible(revisit, other_row, changed), Effect::Speak(changed.into()));
+        assert_eq!(clipped(&mut textures, page), Effect::CancelClipped);
+        assert_eq!(visible(&mut textures, revisit, other_row, changed), Effect::Speak(changed.into()));
 
         let menu = Scope { layer: Layer::Menu, ..revisit };
-        assert_eq!(clipped(menu), Effect::Cancel);
-        assert_eq!(visible(revisit, other_row, changed), Effect::Speak(changed.into()));
-        assert_eq!(visible(menu, other_row, changed), Effect::Speak(changed.into()));
-        assert_eq!(visible(menu, other_row, changed), Effect::None);
+        assert_eq!(clipped(&mut textures, menu), Effect::Cancel);
+        assert_eq!(visible(&mut textures, revisit, other_row, changed), Effect::Speak(changed.into()));
+        assert_eq!(visible(&mut textures, menu, other_row, changed), Effect::Speak(changed.into()));
+        assert_eq!(visible(&mut textures, menu, other_row, changed), Effect::None);
     }
 
     #[test]

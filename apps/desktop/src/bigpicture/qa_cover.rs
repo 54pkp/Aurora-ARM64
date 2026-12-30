@@ -368,6 +368,7 @@ mod pass_trace {
         fn actual_probe_keeps_anonymous_focus_even_when_legacy_id_is_private() {
             use super::super::Probe;
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 super::super::begin();
                 WINDOW.with(|w| w.borrow_mut().begin(true));
@@ -384,7 +385,7 @@ mod pass_trace {
                 assert_eq!((c.kept, c.focus, c.loading, c.resident, c.title), (1, 1, 1, 1, 1));
                 assert!(super::super::FRAME.take().focused_app_id.is_none());
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
 
         pub(in super::super) fn finish(tab: super::super::super::Tab) {
@@ -520,7 +521,8 @@ mod tests {
     #[test]
     fn cover_report_tracks_clipped_text_fallback_and_focus_per_route_without_titles() {
         let ctx = egui::Context::default();
-        let sample = |app: u32, show: bool, tab: Tab| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut sample = |app: u32, show: bool, tab: Tab| {
             begin();
             let mut frame_output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let p = ui.painter();
@@ -541,7 +543,7 @@ mod tests {
                 }
                 probe.record(p, CoverStatus::Loading, !show);
             });
-            frame_output.textures_delta.clear();
+            textures.finish(&mut frame_output);
             finish(tab).unwrap()
         };
         let first = sample(11, false, Tab::Home);

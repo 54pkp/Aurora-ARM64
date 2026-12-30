@@ -570,6 +570,7 @@ fn publish_label_map(ctx:&egui::Context,labels:Vec<(Id,String)>){
 }
 #[cfg(test)]
 mod tests{
+    use crate::test_textures::FrameTextures;
     #[test]
     fn w52_reader_accessibility_layout_uses_manual_or_auto_readback_not_text_or_restore() {
         let view = ViewScalePreference::Manual(1.42);
@@ -615,6 +616,7 @@ mod tests{
     #[test]
     fn w52_reader_view_hint_actual_native_geometry_remains_below_original_toggle(){
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         for scale in [1.0,1.25,1.42,1.5]{
             for room in [110.0,190.0,400.0]{
                 let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
@@ -631,7 +633,7 @@ mod tests{
                     assert!(hint_area.expand(0.05).contains_rect(label));
                     paint_reader_view_hint(&ui.painter().with_clip_rect(hint_area),origin,&hint,scale,SpPalette::GREYNEUTRAL_12);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 assert!(!out.shapes.is_empty());
             }
         }
@@ -741,6 +743,7 @@ mod tests{
     fn w52_reader_preference_boundary_retires_old_output_and_all_same_frame_offers() {
         use crate::bigpicture::focus::reader as arb;
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
         let scope = arb::Scope { owner: 1, login: 2, visit: 3, layer: arb::Layer::Page };
         let id = Id::new("reader-public-control-fixture");
@@ -752,16 +755,17 @@ mod tests{
         };
         let mut pending = None;
         let current = || arb::Effect::Speak("Public control".to_owned());
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             stage(ctx);
             let effect = arb::end(ctx, true);
             assert_eq!(effect, current());
             pending = Some(effect);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         let mut passes = 0;
         let mut revoked = 0;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             passes += 1;
             stage(ctx);
@@ -773,35 +777,41 @@ mod tests{
                 ctx.request_discard("synthetic reader preference change");
             }
             assert_eq!(arb::end(ctx, true), arb::Effect::None);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert_eq!((passes, revoked), (2, 1));
         assert!(pending.is_none());
         for expected in [current(), arb::Effect::None] {
-            ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx();
                 stage(ctx);
                 assert_eq!(arb::end(ctx, true), expected);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_access_speech_drain_panel_known_read_cannot_cross_wake_or_missing_frames(){
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let scope=Scope{viewport:ctx.viewport_id(),visit:9,since:17,in_game:false,wake:0};
-        ctx.run_ui(egui::RawInput::default(),|ui|{
+        let mut out = ctx.run_ui(egui::RawInput::default(),|ui|{
             set_status(ui.ctx(),scope,true);
             assert!(read_known(ui.ctx(),scope));
             assert!(!read_known(ui.ctx(),Scope{wake:1,..scope}));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         // Skip the actual settings paint; the old read must not serve a
         // later frame just because the same logical row/visit reappears.
-        ctx.run_ui(egui::RawInput::default(),|ui|{
+        let mut out = ctx.run_ui(egui::RawInput::default(),|ui|{
             assert!(read_known(ui.ctx(),scope));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(),|ui|{
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(),|ui|{
             assert!(!read_known(ui.ctx(),scope));
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
     #[test]
     fn w50_reader_panel_stamp_and_unknown_preference_revoke_root_permission(){
