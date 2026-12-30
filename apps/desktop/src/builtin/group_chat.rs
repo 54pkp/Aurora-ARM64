@@ -852,7 +852,8 @@ pub fn group_view(
         ui.allocate_ui_with_layout(vec2(feed_w, body_h), Layout::top_down(Align::Min), |ui| {
             ui.set_min_height(body_h);
             ui.set_max_height(body_h);
-            message_feed(ui, t, state, client, &g, active_chat_id, &perms, ui_state, actions, body_h, in_overlay, media_visit);
+            message_feed(ui, t, state, client, &g, active_chat_id, &perms, ui_state, actions, body_h,
+                in_overlay, media_visit, |before| state.group_history_status(g.id, active_chat_id, Some(before)));
         });
         if show_members {
             ui.add_space(6.0);
@@ -943,7 +944,8 @@ fn message_feed(
     height: f32,
     in_overlay: bool,
     media_visit: Option<super::chat_render::GroupPreviewVisit>,
-) {
+    older_receipt: impl FnOnce((u32, u32)) -> Option<(u64, client::GroupHistoryStatus)>,
+) -> egui::Id {
     let history = perms.can_view_history.then(|| state.group_messages.get(&(g.id, chat_id))).flatten();
     let msgs: Vec<_> = history.into_iter().flatten()
         .filter(|m| m.group_id == g.id && m.chat_id == chat_id).collect();
@@ -962,14 +964,12 @@ fn message_feed(
     // Keep a desktop prepend's existing reading position as well as
     // the native page's separate prepend-anchor machinery. Only a real
     // matching successful page can apply the one-shot offset correction.
-    if !group_online(state) || !perms.can_view_history
-        || ui.input(|i| i.smooth_scroll_delta.y != 0.0
-            || (i.pointer.primary_down() && i.pointer.delta().y != 0.0))
-    { ui_state.history_prepend = None; }
+    let current = group_online(state) && perms.can_view_history && ui_state.chat_id == Some(chat_id);
+    if !current { ui_state.history_prepend = None; }
     let prepend_owned_frame = ui_state.history_prepend.is_some();
     let mut restore = None;
     if let Some(anchor) = ui_state.history_prepend {
-        let result = state.group_history_status(g.id, chat_id, Some(anchor.before));
+        let result = older_receipt(anchor.before);
         if let Some((revision, status)) = result && Some(revision) != anchor.previous {
             match status {
                 client::GroupHistoryStatus::Failed => { ui_state.history_prepend = None; }
@@ -986,11 +986,28 @@ fn message_feed(
         }
     }
 
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), list_h), Layout::top_down(Align::Min), |ui| {
+    let feed_id = ui.allocate_ui_with_layout(vec2(ui.available_width(), list_h), Layout::top_down(Align::Min), |ui| {
         ui.set_min_height(list_h);
         ui.set_max_height(list_h);
+        let salt = ("gc-msgs", scope);
+        let id = ui.make_persistent_id(egui::IdSalt::new(salt));
+        let outer = ui.available_rect_before_wrap();
+        let available = current && ui_state.modal.is_none() && !ui_state.attachments.opened()
+            && ui.is_enabled() && ui.is_rect_visible(outer)
+            && ui.memory(|m| m.allows_interaction(ui.layer_id()));
+        // In pinned egui 0.37 these are ScrollArea's actual content and vertical-bar
+        // drag responses. A sibling's drag (even across us) or a click is not ours.
+        let captured = ui.ctx().dragged_id().filter(|_| available
+            && ui.input(|i| i.pointer.press_origin()).is_some_and(|origin|
+                ui.ctx().layer_id_at(origin) == Some(ui.layer_id())));
+        let content_drag = captured == Some(id.with("area"));
+        let dragging = (content_drag || captured == Some(id.with(1_usize)))
+            && ui.input(|i| i.pointer.primary_down() && i.pointer.delta().y != 0.0);
+        // The real scroll area can still consume a wheel outside its rect while
+        // its background owns the drag, including a held-still drag frame.
+        let wheel_over_feed = available && (ui.rect_contains_pointer(outer) || content_drag);
         let feed = egui::ScrollArea::vertical()
-            .id_salt(("gc-msgs", scope))
+            .id_salt(salt)
             .max_height(list_h)
             .min_scrolled_height(list_h)
             .auto_shrink([false, false])
@@ -998,10 +1015,9 @@ fn message_feed(
             .show_viewport(ui, |ui, viewport| {
                 let offset = viewport.top();
                 let clip = ui.clip_rect();
-                let manual_scroll = ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down());
+                let mut correction = None;
                 let mut first_visible = None;
                 let mut tail_bottom = None;
-                let mut restoring = false;
                 let last_ack = g.channel(chat_id).filter(|ch| ch.has_unread()).map(|ch| ch.time_last_ack);
                 let mut unread_shown = false;
                 use client::GroupHistoryStatus as ReadStatus;
@@ -1141,18 +1157,11 @@ fn message_feed(
                         }
                         let accepted_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
                         let prepend_owns_frame = prepend_owned_frame || capture.is_some() || ui_state.history_prepend.is_some();
-                        if let Some((delta, explicit)) = desktop_group_history_delta(
-                            if accepted_pass { restore } else { None },
-                            if manual_scroll { None } else { previous_anchor },
+                        if let Some(delta) = desktop_group_history_delta(
+                            if accepted_pass { restore } else { None }, previous_anchor,
                             prepend_owns_frame, (m.time, m.ordinal, m.from), y, offset,
                         ) {
-                            ui.scroll_with_delta_animation(vec2(0.0, delta), egui::style::ScrollAnimation::none());
-                            restoring = true;
-                            if explicit {
-                                restore = None;
-                                ui_state.history_prepend = None;
-                                ui.ctx().request_repaint();
-                            }
+                            correction = Some(delta);
                         }
                         if top < clip.bottom() && bottom > clip.top()
                             && let Some((before, previous)) = capture.take()
@@ -1167,9 +1176,32 @@ fn message_feed(
                         }
                     }
                 }
-                (offset, first_visible, tail_bottom, restoring)
+                // Sample *after* the children. The enclosing ScrollArea then consumes
+                // its own wheel delta in end(); an inner scroller may have consumed it first.
+                let wheel = ui.input(|i| i.smooth_scroll_delta().y);
+                let defer = wheel_over_feed && wheel != 0.0;
+                let restoring = !dragging && !defer && correction.is_some();
+                if let Some((delta, explicit)) = correction.filter(|_| restoring) {
+                    ui.scroll_with_delta_animation(vec2(0.0, delta), egui::style::ScrollAnimation::none());
+                    if explicit {
+                        restore = None;
+                        ui_state.history_prepend = None;
+                        ui.ctx().request_repaint();
+                    }
+                }
+                (offset, first_visible, tail_bottom, restoring, wheel, defer)
             });
-        let (paint_offset, anchor, tail_bottom, restoring) = feed.inner;
+        debug_assert_eq!(feed.id, id);
+        let (paint_offset, anchor, tail_bottom, restoring, wheel, defer) = feed.inner;
+        let manual = dragging || (wheel_over_feed && wheel != 0.0 && ui.input(|i| i.smooth_scroll_delta().y == 0.0));
+        if manual {
+            ui_state.history_prepend = None;
+            ui_state.reading_anchors.remove(&scope);
+        } else if defer && (restore.is_some() || previous_anchor.is_some()) {
+            // Edge-chained wheel: the feed didn't consume it. Retry the original
+            // anchor on the next paint instead of mistaking it for a manual takeover.
+            ui.ctx().request_repaint();
+        }
         let offset = feed.state.clamped_offset().y;
         let offset_changed = (feed.state.unclamped_offset().y - paint_offset).abs() > 0.5;
         let at_tail = feed.content_size.y - offset - feed.inner_rect.height() <= 1.0;
@@ -1177,13 +1209,13 @@ fn message_feed(
             // Offset updates are applied to geometry on the next paint.
             ui.ctx().request_repaint();
         }
-        if msgs.is_empty() && perms.can_view_history {
+        if !manual && !defer && msgs.is_empty() && perms.can_view_history {
             if let Some(anchor) = ui_state.reading_anchors.get_mut(&scope) {
                 // The scroll area's offset can clamp while the scoped cache
                 // is absent. Recover from the actual row if it returns.
                 anchor.awaiting_history = true;
             }
-        } else {
+        } else if !manual && !defer {
             if let Some(anchor) = anchor.filter(|_| !offset_changed && !at_tail && !restoring) {
                 ui_state.reading_anchors.insert(scope, anchor);
             } else {
@@ -1192,7 +1224,7 @@ fn message_feed(
         }
         // A successful page without the original row cannot grant a later
         // frame authority to move this reader.
-        if restore.is_some() && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+        if !defer && restore.is_some() && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
             ui_state.history_prepend = None;
         }
         // mark_group_read acknowledges the channel summary as well as the local tail.
@@ -1213,11 +1245,12 @@ fn message_feed(
             && last.time <= u64::from(u32::MAX)
             && last.group_id == g.id && last.chat_id == chat_id
             && tail_bottom.is_some_and(|bottom| group_tail_readable(
-                last.time, ch.time_last_message, bottom - visible.bottom()))
+                last.time, last.from, ch.time_last_message, ch.accountid_last_message, bottom - visible.bottom()))
         {
             actions.push(Action::MarkGroupRead { group_id: g.id, chat_id });
         }
-    });
+        feed.id
+    }).inner;
 
     ui.add_space(gap);
     let r = egui::Frame::new()
@@ -1342,6 +1375,7 @@ fn message_feed(
         ui.data_mut(|d| d.insert_temp(composer_id, measured));
         ui.ctx().request_repaint();
     }
+    feed_id
 }
 
 fn settle_group_send(status: SendStatus, draft: &mut String,
@@ -1378,8 +1412,9 @@ fn empty_feed_labels(link: client::Link, cached: bool) -> (&'static str, &'stati
     }
 }
 
-const fn group_tail_readable(last: u64, summary: u32, remaining: f32) -> bool {
-    last >= summary as u64 && remaining <= 1.0
+const fn group_tail_readable(last: u64, from: SteamId, summary: u32, sender: u32, remaining: f32) -> bool {
+    remaining <= 1.0 && (last > summary as u64
+        || (last == summary as u64 && (sender == 0 || steam_id_to_account(from) == sender)))
 }
 
 // A local nickname must not hide the public name or be sent as a mention.
@@ -2652,10 +2687,10 @@ mod tests {
 
     #[test]
     fn reading_older_messages_does_not_acknowledge_the_unseen_tail() {
-        assert!(!group_tail_readable(8, 9, 0.0));
-        assert!(!group_tail_readable(9, 9, 50.0));
-        assert!(group_tail_readable(9, 9, 0.0));
-        assert!(group_tail_readable(9, 9, -20.0));
+        assert!(!group_tail_readable(8, 2, 9, 0, 0.0));
+        assert!(!group_tail_readable(9, 2, 9, 0, 50.0));
+        assert!(group_tail_readable(9, 2, 9, 0, 0.0));
+        assert!(group_tail_readable(9, 2, 9, 0, -20.0));
     }
 
     #[test]
@@ -2701,6 +2736,182 @@ mod tests {
             ui.bind_member_filter(owner, group);
             assert_eq!(ui.member_filter, "玩家");
             assert_eq!(ui.last_search.as_deref(), Some("玩家"));
+        }
+    }
+
+
+    #[test]
+    fn m29zt_group_same_second_ack_requires_summary_sender() {
+        let ctx = egui::Context::default();
+        let client = BanRecorder::default();
+        let theme = Theme::default();
+        let mut state = access_state(true, true);
+        state.group_text_roster.entry(42).or_default().insert(2);
+        state.group_more_history.insert((42, 2), false);
+        let mut view = GroupUiState { show_members: false, ..Default::default() };
+        let peer = steam_id_to_account(group_feed_row(2, 1, "fixture").from);
+        let mut check = |sender: u32, time: u64, visible: bool, focused: bool| {
+            state.chat_groups.get_mut(&42).unwrap().rooms[0].accountid_last_message = sender;
+            state.group_messages.insert((42, 2), vec![group_feed_row(time, 1, "synthetic tail")]);
+            let mut actions = Vec::new();
+            for _ in 0..3 {
+                let mut raw = egui::RawInput { focused,
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                    ..Default::default() };
+                raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo {
+                    focused: Some(focused), minimized: Some(false), ..Default::default() });
+                let mut out = ctx.run_ui(raw, |ui| {
+                    actions.clear();
+                    if !visible { ui.set_clip_rect(Rect::from_min_size(ui.min_rect().min, vec2(800.0, 1.0))); }
+                    group_view(ui, &theme, &state, &client, 42, &mut view, &mut actions, false, 400.0);
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            }
+            actions
+        };
+        assert!(check(peer + 1, 2, true, true).is_empty());
+        for (sender, time) in [(peer, 2), (0, 2), (peer + 1, 3)] {
+            assert!(matches!(check(sender, time, true, true).as_slice(),
+                [Action::MarkGroupRead { group_id: 42, chat_id: 2 }]));
+        }
+        assert!(check(peer, 1, true, true).is_empty());
+        assert!(check(peer, 2, false, true).is_empty());
+        assert!(check(peer, 2, true, false).is_empty());
+    }
+
+    #[test]
+    fn m29zt_group_prepend_respects_transcript_input_owner() {
+        use egui::{Event, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase};
+        #[derive(Clone, Copy, Debug)]
+        enum Input { MemberWheel, MemberDrag, ComposerClick, FeedClick, CoveredWheel, DisabledWheel, FeedWheel, ContentDragOut, BarDragOut }
+        use Input::*;
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE };
+        let touch = |pos, phase| Event::Touch { device_id: egui::TouchDeviceId(7), id: egui::TouchId(1),
+            phase, pos, force: None };
+        let wheel = || Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -6.0),
+            phase: TouchPhase::Move, source: MouseWheelSource::Trackpad, modifiers: egui::Modifiers::NONE };
+
+        for input in [MemberWheel, MemberDrag, ComposerClick, FeedClick, CoveredWheel, DisabledWheel, FeedWheel, ContentDragOut, BarDragOut] {
+            let ctx = egui::Context::default();
+            let client = BanRecorder::default();
+            let theme = Theme::default();
+            let mut state = access_state(true, true);
+            let room = (42, 2);
+            let before = (100u32, 1u32);
+            state.group_text_roster.entry(42).or_default().insert(2);
+            state.group_more_history.insert(room, false);
+            state.group_history_frontiers.insert(room, (100, 1));
+            state.group_messages.insert(room, (100..170).map(|n| group_feed_row(n, 1, "fixture row")).collect());
+            state.chat_groups.get_mut(&42).unwrap().members = (10..45u32).map(|a|
+                ChatGroupMember { steam_id: account_to_steam_id(a), rank: 10, state: 2, ..Default::default() }).collect();
+            let mut view = GroupUiState { chat_id: Some(2), ..Default::default() };
+            let mut frame_nr = 0u32;
+            let disabled = std::cell::Cell::new(false);
+            let cover = std::cell::Cell::new(None::<egui::Pos2>);
+            let cover_id = egui::Id::new("fixture-transcript-cover");
+            // Exercise the real feed/composer and member list. Only the actor's
+            // scoped Ready receipt is injected; the actual frontier must advance.
+            let mut paint = |state: &State, view: &mut GroupUiState, ready: bool, events: Vec<Event>| {
+                frame_nr += 1;
+                let raw = egui::RawInput { time: Some(f64::from(frame_nr) / 60.0), events,
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(860.0, 600.0))),
+                    ..Default::default() };
+                let mut feed_id = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let g = &state.chat_groups[&42];
+                    let perms = group_permissions(state, g);
+                    let mut actions = Vec::new();
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(vec2(420., 370.), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(420.);
+                            if disabled.get() { ui.disable(); }
+                            feed_id = Some(message_feed(ui, &theme, state, &client, g, 2, &perms, view,
+                                &mut actions, 370., false, None, |cursor| {
+                                    assert_eq!(cursor, before);
+                                    ready.then_some((7, client::GroupHistoryStatus::Ready))
+                                }));
+                        });
+                        ui.allocate_ui_with_layout(vec2(195., 370.), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(195.);
+                            member_list(ui, &theme, state, &client, g, &perms, view, &mut actions, 370.);
+                        });
+                    });
+                    if let Some(at) = cover.get() {
+                        egui::Area::new(cover_id).order(egui::Order::Foreground).movable(false)
+                            .fixed_pos(at - vec2(24., 24.)).show(ui.ctx(), |ui| {
+                                ui.allocate_exact_size(vec2(48., 48.), Sense::click_and_drag());
+                            });
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+                feed_id.unwrap()
+            };
+            // Advertise an actual touch source so egui's default touch-only
+            // content drag is registered on the warm-up frames, without forcing capture.
+            let seed = pos2(820., 540.);
+            paint(&state, &mut view, false, vec![touch(seed, TouchPhase::Start)]);
+            paint(&state, &mut view, false, vec![touch(seed, TouchPhase::End)]);
+            let id = paint(&state, &mut view, false, vec![]);
+            let bar = ctx.read_response(id.with(1_usize)).expect("visible vertical scrollbar").rect;
+            let handle = bar.center();
+            paint(&state, &mut view, false, vec![Event::PointerMoved(handle), button(handle, true)]);
+            paint(&state, &mut view, false, vec![button(handle, false)]);
+            for _ in 0..3 { paint(&state, &mut view, false, vec![]); }
+            let saved = *view.reading_anchors.values().next().expect("settled mid-feed row");
+            let peer = state.group_messages[&room][0].from;
+            assert!(saved.offset > 100. && saved.row.0 > 100, "{input:?}");
+            view.history_prepend = Some(DesktopPrependAnchor { before, previous: None,
+                row: (saved.row.0, saved.row.1, peer), inset: saved.y, requested: std::time::Instant::now() });
+            let feed_pos = pos2(bar.left() - 36., bar.center().y);
+            let member = pos2(bar.right() + 95., bar.center().y);
+            let composer = pos2(feed_pos.x - 150., bar.bottom() + 26.);
+            let origin = match input {
+                MemberWheel | MemberDrag => member, ComposerClick => composer, BarDragOut => handle, _ => feed_pos,
+            };
+            if matches!(input, CoveredWheel) {
+                cover.set(Some(origin));
+                for _ in 0..2 { paint(&state, &mut view, false, vec![]); }
+                assert_eq!(ctx.layer_id_at(origin).map(|layer| layer.id), Some(cover_id));
+            }
+            disabled.set(matches!(input, DisabledWheel));
+            paint(&state, &mut view, false, vec![Event::PointerMoved(origin)]);
+            if matches!(input, MemberDrag | ContentDragOut | BarDragOut | ComposerClick | FeedClick) {
+                paint(&state, &mut view, false, vec![button(origin, true)]);
+                assert!(view.history_prepend.is_some(), "press without vertical movement: {input:?}");
+            }
+            let manual = matches!(input, FeedWheel | ContentDragOut | BarDragOut);
+            let mut earlier: Vec<_> = (70..100).map(|n| group_feed_row(n, 1, "fixture row")).collect();
+            earlier.append(state.group_messages.get_mut(&room).unwrap());
+            state.group_messages.insert(room, earlier);
+            state.group_history_frontiers.insert(room, (70, 1));
+            let events = match input {
+                FeedWheel | MemberWheel | CoveredWheel | DisabledWheel => vec![wheel()],
+                MemberDrag => vec![Event::PointerMoved(pos2(feed_pos.x, origin.y - 18.))],
+                ContentDragOut | BarDragOut => vec![Event::PointerMoved(pos2(member.x, origin.y - 18.))],
+                ComposerClick | FeedClick => vec![button(origin, false)],
+            };
+            paint(&state, &mut view, true, events);
+            assert!(view.history_prepend.is_none(), "consume receipt or cede to feed: {input:?}");
+            if matches!(input, ContentDragOut | BarDragOut) {
+                let captured = if matches!(input, BarDragOut) { id.with(1_usize) } else { id.with("area") };
+                assert_eq!(ctx.dragged_id(), Some(captured), "real capture across sidebar: {input:?}");
+            }
+            let offset = || egui::scroll_area::State::load(&ctx, id).unwrap().clamped_offset().y;
+            let once = offset();
+            // Keep the held drag still; this isolates any second correction from
+            // release velocity. The same actor receipt must never scroll twice.
+            for _ in 0..3 { paint(&state, &mut view, true, vec![]); }
+            let settled = *view.reading_anchors.values().next().expect("stable visible row");
+            if manual {
+                assert!((once - saved.offset).abs() > 0.5, "real user scroll was applied: {input:?}");
+                assert!(settled.row.0 < saved.row.0, "must not jump to the old page anchor: {input:?}");
+            } else {
+                assert_eq!(settled.row, saved.row, "{input:?}");
+                assert!((settled.y - saved.y).abs() <= 1., "old row inset: {input:?}");
+                assert!(once > saved.offset + 50., "one real prepend compensation: {input:?}");
+            }
+            assert!((offset() - once).abs() <= 1., "no second correction: {input:?}");
         }
     }
 
