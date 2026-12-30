@@ -952,7 +952,7 @@ struct TextureUse {
 
 #[derive(Default)]
 struct TextureLru {
-    used: HashMap<String, TextureUse>,
+    used: crate::sized_images::CoverEntries<TextureUse>,
     current_pass: u64,
     touch_seq: u64,
 }
@@ -1031,7 +1031,7 @@ impl TextureLru {
         let mut seen = HashSet::new();
         let mut costs = HashMap::with_capacity(self.used.len());
         let mut sum = 0usize;
-        for (uri, entry) in &self.used {
+        for (uri, entry) in self.used.iter() {
             let mut group = 0usize;
             for &id in &entry.handles {
                 if !seen.insert(id) {
@@ -1380,7 +1380,7 @@ impl UnloadUnused {
             return lru.lend_linear(uri, id, std::time::Instant::now())
                 .then_some(egui::load::SizedTexture::new(id, size));
         }
-        let (owner, id, size) = lru.used.iter().filter_map(|(owner, entry)| {
+        let (owner, id, size) = lru.used.candidates(cover.source).filter_map(|(owner, entry)| {
             let bucket = cover.nearby(owner)?;
             let id = entry.linear_id?;
             let meta = manager.meta(id)?;
@@ -2777,6 +2777,94 @@ mod tests {
         ctx.forget_all_images();
         assert!(!retain_linear_still_for_pass(&ctx, &smaller, id));
         assert_eq!(cache.byte_size(), 0);
+    }
+
+    #[test]
+    fn m29i_cover_texture_queries_are_source_bounded_and_retire_real_owners() {
+        let ctx = egui::Context::default();
+        let calls = Arc::new(ScrollPixels(Default::default()));
+        ctx.add_image_loader(calls.clone());
+        install_bounded_texture_loader(&ctx);
+        let cache = ctx.data(|d| d.get_temp::<Arc<UnloadUnused>>(bounded_texture_loader_key())).unwrap();
+        let url = |source: &str, w, h| ui::widgets::sized_url(source, egui::vec2(w, h), true);
+        let old = url(SCROLL_ART, 96.0, 160.0);
+        let smaller = url(SCROLL_ART, 64.0, 128.0);
+        let larger = url(SCROLL_ART, 128.0, 192.0);
+        let animated = url(SCROLL_ART, 192.0, 256.0);
+        let foreign = url("https://fixture.invalid/game/cover.webp?owner=two", 64.0, 128.0);
+        let load = |uri: &str| cache.load(&ctx, uri, egui::TextureOptions::LINEAR, Default::default());
+        let ready_id = |result: egui::load::TextureLoadResult| match result.unwrap() {
+            egui::load::TexturePoll::Ready { texture } => texture.id,
+            _ => panic!("expected a live texture"),
+        };
+        // Real texture-manager metadata, entirely synthetic 1-pixel images.
+        let mut handles = Vec::new();
+        let now = std::time::Instant::now();
+        for n in 0..256 {
+            let source = format!("https://fixture.invalid/unrelated/{n}.png");
+            let uri = url(&source, 64.0, 128.0);
+            let handle = ctx.load_texture(uri.clone(), egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR);
+            lock_unpoisoned(&cache.lru).touch_ready(&uri, now, egui::TextureOptions::LINEAR, handle.id());
+            handles.push(handle);
+        }
+        let id = ready_id(load(&old));
+        let visits = || lock_unpoisoned(&cache.lru).used.take_candidate_visits();
+        assert_eq!(visits(), 0);
+        assert_eq!(ready_id(load(&old)), id);
+        assert_eq!(visits(), 0);
+        assert_eq!(ready_id(load(&smaller)), id);
+        assert_eq!(visits(), 1);
+        assert_eq!(ready_id(load(&larger)), id, "Pending bridges from old bucket");
+        assert_eq!(visits(), 2, "sufficient lookup and Pending fallback each visit one real owner");
+        assert!(matches!(load(&animated), Err(LoadError::Loading(reason)) if reason == ui::widgets::USE_ORIGINAL_IMAGE));
+        assert_eq!(visits(), 1);
+        assert!(matches!(load(&foreign), Err(LoadError::Loading(reason)) if reason.starts_with("HTTP 404")));
+        assert_eq!(visits(), 0);
+        assert_eq!(calls.0.load(Ordering::Relaxed), 4);
+
+        // Competing owner of a genuinely different size. Confirm both smallest
+        // sufficient and largest Pending-fallback rankings are unchanged.
+        let newer = ctx.load_texture(larger.clone(),
+            egui::ColorImage::filled([128, 192], egui::Color32::WHITE), egui::TextureOptions::LINEAR);
+        lock_unpoisoned(&cache.lru).touch_ready(&larger, now, egui::TextureOptions::LINEAR, newer.id());
+        let cover = crate::sized_images::scroll_cover(&smaller).unwrap();
+        assert_eq!(cache.borrow_scroll_cover(&ctx, &smaller, cover, true).unwrap().id, id);
+        assert_eq!(visits(), 2);
+        assert_eq!(cache.borrow_scroll_cover(&ctx, &smaller, cover, false).unwrap().id, newer.id());
+        assert_eq!(visits(), 2);
+        cache.forget(&larger);
+        assert!(ctx.tex_manager().read().meta(newer.id()).is_some(), "external handle intentionally remains");
+        assert_eq!(cache.borrow_scroll_cover(&ctx, &smaller, cover, false).unwrap().id, id);
+        assert_eq!(visits(), 1);
+        cache.forget(&old);
+        assert!(cache.borrow_scroll_cover(&ctx, &smaller, cover, true).is_none());
+        assert_eq!(visits(), 0);
+        let recycle = ctx.load_texture(larger.clone(),
+            egui::ColorImage::filled([128, 192], egui::Color32::WHITE), egui::TextureOptions::LINEAR);
+        lock_unpoisoned(&cache.lru).touch_ready(&larger, now, egui::TextureOptions::LINEAR, recycle.id());
+        let recycle_id = recycle.id();
+        drop(recycle);
+        let manager = ctx.tex_manager();
+        lock_unpoisoned(&cache.lru).prune_released(&manager.read());
+        assert!(manager.read().meta(recycle_id).is_none());
+        assert!(cache.borrow_scroll_cover(&ctx, &smaller, cover, true).is_none());
+        assert_eq!(visits(), 0);
+
+        // An index hit must not grant a retired opaque registration access.
+        let retired = "file:///aurora-local-art/ff00ef00ff00ef00ff00ef00ff00ef00.png";
+        assert!(!crate::local_art::is_registered_uri(retired));
+        let retired_big = url(retired, 96.0, 192.0);
+        let retired_small = url(retired, 64.0, 128.0);
+        let opaque = ctx.load_texture(retired_big.clone(),
+            egui::ColorImage::filled([96, 192], egui::Color32::WHITE), egui::TextureOptions::LINEAR);
+        lock_unpoisoned(&cache.lru).touch_ready(&retired_big, now, egui::TextureOptions::LINEAR, opaque.id());
+        assert!(matches!(load(&retired_small), Err(LoadError::Loading(reason)) if reason == "local artwork registration retired"));
+        assert_eq!(visits(), 0);
+        cache.forget_all();
+        assert_eq!(lock_unpoisoned(&cache.lru).used.len(), 0);
+        assert!(cache.borrow_scroll_cover(&ctx, &smaller, cover, true).is_none());
+        assert_eq!(visits(), 0);
     }
 
     // Share one CPU raster across five synthetic texture references. egui
