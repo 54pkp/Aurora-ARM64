@@ -618,6 +618,7 @@ fn chooser_evidence(bp: &BigPicture, ui: &Ui, f: &Frame, picker: &mut Picker,
 struct PersonalEdit {
     proof: PersonalProof,
     record: PersonalTemplate,
+    retry: bool,
 }
 fn personal_title(record: &PersonalTemplate) -> String {
     match &record.content {
@@ -880,6 +881,7 @@ fn private_set_receipt_index(ctx: &ActionSetContext, revision: u64, digest: &str
 }
 
 struct PrivateSetEdit {
+    save_owner: std::sync::Arc<()>,
     op: PrivateSetOperation,
     source: ActionSetContext,
     proof: DisplayKey,
@@ -3869,6 +3871,7 @@ enum Notice {
     Kept,
     ControllerSaveFailed,
     TemplateApplied,
+    PersonalRenamed(u64, u64),
     TemplateReverted,
     TemplateSnapshotFailed(TemplateSnapshotFailure),
 }
@@ -4271,6 +4274,8 @@ pub(in crate::bigpicture) struct Picker {
     personal_delete: bool,
     personal_confirm: bool,
     personal_edit: Option<PersonalEdit>,
+    personal_rename: Option<personal_save::PersonalRename>,
+    personal_rename_return: bool,
     personal_catalog_opener: Option<PersonalCatalogOpener>,
     return_personal_catalog: Option<PersonalCatalogOpener>,
     personal_record_opener: Option<PersonalRecordOpener>,
@@ -4565,6 +4570,7 @@ impl Picker {
             keyboard
         });
         self.private_set_edit = Some(PrivateSetEdit {
+            save_owner: std::sync::Arc::new(()),
             op, source, proof, draft, startup_choice, field, keyboard,
             confirm_after: ui.ctx().cumulative_frame_nr(), failure: None,
         });
@@ -4939,6 +4945,8 @@ impl Picker {
         self.return_personal_record = None;
         self.return_personal_detail = None;
         self.personal_review = None;
+        self.personal_rename = None;
+        self.personal_rename_return = false;
     }
 
     fn cancel_personal_review(&mut self) {
@@ -4989,6 +4997,8 @@ impl Picker {
             self.personal_confirm = false;
         }
         if !matches!(view, View::KeyBinding(..)) { self.personal_edit = None; }
+        self.personal_rename = None;
+        self.personal_rename_return = false;
         if matches!(view, View::Closed | View::Browse) { self.retire_personal_navigation(); }
         if view != View::Templates {
             self.catalog_search.finish(false);
@@ -5192,7 +5202,11 @@ impl Picker {
             return true;
         }
         if self.view == View::PersonalTemplates {
-            if self.personal_delete || self.personal_confirm {
+            if matches!(self.notice, Some(Notice::PersonalRenamed(..))) { self.notice = None; }
+            if self.personal_rename.take().is_some() {
+                self.personal_rename_return = true;
+                self.displayed = None;
+            } else if self.personal_delete || self.personal_confirm {
                 self.cancel_personal_review();
             } else if self.personal_record.take().is_some() {
                 let opener = self.personal_record_opener.take();
@@ -10027,8 +10041,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     // A worker may own the original bindings/config CAS lock during slow
     // disk staging. Resolve/paint this one private pending view before any
     // app_binding, config, display or native selection read on the UI.
-    if picker.private_save.is_some() {
-        let pending=picker.private_save.take().expect("pending private action");
+    // Drop an old reply before touching the new editor, even if it has the
+    // same action, field, controller and visible draft.
+    if let Some(pending) = picker.private_save.take().filter(|pending| pending.owns_editor(&picker)) {
         let input=ui.ctx().data(|d|d.get_temp::<Input>(Id::NULL));
         let wake=input.as_ref().map(Input::stamp);
         let active=visit(bp,f,id).is_some_and(|scope|pending.current(bp,ui,f,scope,&picker))
@@ -10046,7 +10061,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let mut finish=true;
                 match result{
                     PrivateSetResult::Rejected=>{
-                        edit.failure=Some(t!("Settings changed or could not be saved. Go back and reopen."));
+                        edit.failure=Some(t!("Action set change not confirmed."));
                         edit.confirm_after=ui.ctx().cumulative_frame_nr();finish=false;
                     }
                     PrivateSetResult::Unconfirmed=>picker.private_set_status=Some(t!("Action set change not confirmed.")),
@@ -10080,7 +10095,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     // A retired job may still be inside an already-entered system call.
     // Do not re-enter the same controller read while it holds the old CAS,
     // and do not claim that it saved or can be repeated.
-    if personal_save::busy(){
+    if personal_save::busy() && !picker.personal_rename.as_ref().is_some_and(personal_save::PersonalRename::pending) {
         let mut y=top+12.0*f.s;heading(ui,f,&mut y,t!("Checking layout"));
         bp.focus.take_press();bp.focus.moved=true;
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
@@ -11476,12 +11491,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         save = personal_action_ready(ui, f, ready, &hit, rect(y - step));
                     }
                 } else { note(ui, f, &mut y, t!("Source layout unavailable. No changes can be saved.")); }
-                if picker.key_failed { note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout.")); }
+                if picker.key_failed {
+                    note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout."));
+                } else if picker.personal_edit.as_ref().is_some_and(|edit| edit.retry) {
+                    note(ui, f, &mut y, t!("Could not save layout snapshots. You can retry."));
+                }
                 if save && !picker.key_failed {
+                    use personal_save::CopySave;
                     let result = personal_guard(input.as_ref(), wake, || {
                         let proof = picker.personal_proof.as_ref()?;
                         if let Some(edit) = picker.personal_edit.as_ref() {
-                            if &edit.proof != proof.as_ref() || !proof.current(bp, f, picker.native_endpoint.as_ref())
+                            if &edit.proof != proof.as_ref()
+                                || !personal_template_surface(bp, ui, f, scope)
+                                || !proof.current(bp, f, picker.native_endpoint.as_ref())
                                 || !BUTTON_KEYS[..4].contains(&control) || gear
                                 || edit.record.document().as_ref() != picker.key_base.as_ref() {
                                 return None;
@@ -11491,8 +11513,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             if !draft.native_actions().is_empty() || LayoutDocument::parse(&raw).ok().as_ref() != Some(draft) {
                                 return None;
                             }
-                            return templates::save_personal_template(&proof.scope, Some(&edit.record),
-                                edit.record.origin.clone(), PersonalContent::Document(raw)).ok();
+                            return Some(personal_save::save_copy(
+                                || templates::save_personal_template(&proof.scope, Some(&edit.record),
+                                    edit.record.origin.clone(), PersonalContent::Document(raw)),
+                                || templates::personal_templates(&proof.scope).is_ok_and(|rows|
+                                    rows.iter().any(|record| record == &edit.record)),
+                            ));
                         }
                         if !proof.current(bp, f, picker.native_endpoint.as_ref())
                             || picker.key_base.as_ref() != Some(&proof.document)
@@ -11502,17 +11528,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         let draft = picker.key_draft.as_ref()?;
                         let raw = draft.write();
                         if LayoutDocument::parse(&raw).ok().as_ref() != Some(draft) { return None; }
-                        templates::save_personal_template(&proof.scope, None, proof.origin(), PersonalContent::Document(raw)).ok()
+                        templates::save_personal_template(&proof.scope, None, proof.origin(), PersonalContent::Document(raw))
+                            .ok().map(CopySave::Saved)
                     });
-                    if let Some(record) = result {
-                        picker.key_base = None;
-                        picker.key_draft = None;
-                        picker.catalog_opener = None;
-                        picker.switch(View::PersonalTemplates);
-                        picker.notice = Some(Notice::TemplateApplied);
-                        picker.personal_record = Some(record);
-                        ui.ctx().request_repaint();
-                    } else { picker.reject_key_save(); }
+                    match result {
+                        Some(CopySave::Saved(record)) => {
+                            picker.key_base = None;
+                            picker.key_draft = None;
+                            picker.catalog_opener = None;
+                            picker.switch(View::PersonalTemplates);
+                            picker.notice = Some(Notice::TemplateApplied);
+                            picker.personal_record = Some(record);
+                        }
+                        Some(CopySave::Retry) => {
+                            if let Some(edit) = picker.personal_edit.as_mut() { edit.retry = true; }
+                        }
+                        Some(CopySave::Retire) | None => picker.reject_key_save(),
+                    }
+                    bp.focus.take_press();
+                    bp.focus.moved = true;
+                    ui.ctx().request_repaint();
                 }
             }
             View::Failed => {
@@ -11713,6 +11748,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         Notice::Kept => t!("Current layout kept."),
                         Notice::ControllerSaveFailed => t!("Could not save controller settings."),
                         Notice::TemplateApplied => t!("Layout snapshot saved. The game's current controller bindings were not changed."),
+                        Notice::PersonalRenamed(..) => t!("Saved"),
                         Notice::TemplateReverted => t!("Reverted to previous controller template snapshot."),
                         Notice::TemplateSnapshotFailed(error) => error.message(),
                     });
@@ -12639,7 +12675,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             }
             View::PersonalTemplates => {
                 note(ui, f, &mut y, t!("Saving this snapshot does not change the game's current controller bindings."));
-                if matches!(picker.notice, Some(Notice::TemplateApplied)) {
+                if matches!(picker.notice, Some(Notice::PersonalRenamed(id, revision))
+                    if picker.personal_record.as_ref().is_some_and(|r| r.id == id && r.revision == revision))
+                {
+                    note(ui, f, &mut y, t!("Saved"));
+                } else if matches!(picker.notice, Some(Notice::TemplateApplied)) {
                     note(ui, f, &mut y, t!("Layout snapshot saved. The game's current controller bindings were not changed."));
                 } else if matches!(picker.notice, Some(Notice::ControllerSaveFailed)) {
                     note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout."));
@@ -12656,9 +12696,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             picker.personal_rows = templates::personal_templates(&proof.scope).ok();
                         }
                     }
-                    if let Some(rows) = picker.personal_rows.as_ref() {
+                    if picker.personal_rename.is_some() {
+                        personal_save::draw_rename(&mut picker, &proof, bp, ui, f, &mut y, step, &rect, &key,
+                            ready, input.as_ref(), wake);
+                    } else if let Some(rows) = picker.personal_rows.as_ref() {
                         enum Action { New, Select(PersonalTemplate), Edit(PersonalTemplate, client::Control),
-                            AskUse, Use(PersonalTemplate), AskDelete, Delete(PersonalTemplate), CancelConfirm, Refresh }
+                            Rename(PersonalTemplate), AskUse, Use(PersonalTemplate), AskDelete,
+                            Delete(PersonalTemplate), CancelConfirm, Refresh }
                         let mut action = None;
                         if let Some(record) = picker.personal_record.clone() {
                             if !rows.contains(&record) {
@@ -12730,6 +12774,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         let hit = layout_action_row(bp, ui, f, key(1), row, icons::CHECK, t!("Apply"), "");
                                         y += step;
                                         if personal_action_ready(ui, f, ready, &hit, row) { action = Some(Action::AskUse); }
+                                        if record.document().is_some() {
+                                            let row = rect(y);
+                                            let hit = layout_action_row(bp, ui, f, key(90), row, icons::CONTROLLER, t!("Rename"), "");
+                                            y += step;
+                                            if std::mem::take(&mut picker.personal_rename_return) {
+                                                restore_template_focus(bp, key(90));
+                                            }
+                                            if action.is_none() && personal_action_ready(ui, f, ready, &hit, row) {
+                                                action = Some(Action::Rename(record.clone()));
+                                            }
+                                        }
                                         // A real edit of this saved copy, never replacement by the
                                         // active layout. Legacy overrides preserve all other VDF keys.
                                         // Native actions are kept opaque and can only be copied whole.
@@ -12834,8 +12889,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         picker.key_base = Some(doc.clone());
                                         picker.key_draft = Some(doc);
                                         picker.key_failed = false;
-                                        picker.personal_edit = Some(PersonalEdit { proof: proof.as_ref().clone(), record });
+                                        picker.personal_edit = Some(PersonalEdit { proof: proof.as_ref().clone(), record, retry: false });
                                     }
+                                }
+                                Action::Rename(record) => {
+                                    picker.notice = None;
+                                    picker.personal_rename = personal_save::PersonalRename::new(proof.clone(), record,
+                                        key(91), ui.ctx().cumulative_frame_nr());
+                                    bp.focus.take_press();
+                                    bp.focus.moved = true;
                                 }
                                 Action::Refresh => {
                                     picker.personal_rows = templates::personal_templates(&proof.scope).ok();
@@ -13402,7 +13464,11 @@ mod tests {
         assert!(!private_set_title_ok(&rows, &PrivateSetOperation::Add, " "));
         assert!(!private_set_title_ok(&rows, &PrivateSetOperation::Add, "#Token"));
         assert!(!private_set_title_ok(&rows, &PrivateSetOperation::Rename("missing".into()), "Valid"));
-        assert!(private_set_title_ok(&rows, &PrivateSetOperation::Rename(key.clone()), "Drive"));
+        let rename = PrivateSetOperation::Rename(key.clone());
+        assert!(private_set_title_ok(&rows, &rename, "Drive"));
+        assert!(!private_set_title_ok(&rows, &rename, "default"));
+        assert!(private_set_title_ok(&rows, &rename, &"界".repeat(128)));
+        assert!(!private_set_title_ok(&rows, &rename, &"界".repeat(129)));
         let index = private_set_receipt_index(&ctx, 2, &digest, &key, "Drive").unwrap();
         assert_eq!(ctx.sets[index].name, key);
         assert_eq!(private_set_receipt_index(&ctx, 1, &digest, &key, "Drive"), None);
@@ -13424,9 +13490,19 @@ mod tests {
         next.ui_login += 1;
         assert!(!private_set_same_domain(&proof, &next));
         let mut picker = Picker { view: View::PrivateActionSetEdit, ..Default::default() };
-        picker.private_set_edit = Some(PrivateSetEdit { op: PrivateSetOperation::Rename(key.clone()),
+        picker.private_set_edit = Some(PrivateSetEdit {
+            save_owner: std::sync::Arc::new(()), op: PrivateSetOperation::Rename(key.clone()),
             source: ctx, proof, draft: "Never sent".into(), startup_choice: None, field: Id::new("fixture"), keyboard: None,
             confirm_after: 1, failure: None });
+        let edit = picker.private_set_edit.as_mut().unwrap();
+        let receipt_owner = personal_save::ReceiptOwner::capture(edit);
+        assert!(receipt_owner.matches(edit));
+        edit.draft.push('!');
+        assert!(!receipt_owner.matches(edit));
+        edit.draft.pop();
+        assert!(receipt_owner.matches(edit));
+        edit.save_owner = std::sync::Arc::new(());
+        assert!(!receipt_owner.matches(edit)); // identical reopened dialog
         assert!(picker.back());
         assert!(picker.view == View::Browse && picker.private_set_edit.is_none());
         assert_eq!(picker.private_set_return, Some(PrivateSetOperation::Rename(key)));
@@ -13497,7 +13573,8 @@ mod tests {
         assert!(!private_set_same_domain(&proof, &replacement));
 
         let mut picker = Picker { view: View::PrivateActionSetEdit, ..Default::default() };
-        picker.private_set_edit = Some(PrivateSetEdit { op: PrivateSetOperation::LegacyStartup,
+        picker.private_set_edit = Some(PrivateSetEdit {
+            save_owner: std::sync::Arc::new(()), op: PrivateSetOperation::LegacyStartup,
             source: ctx, proof, draft: String::new(), startup_choice: Some(vehicle),
             field: Id::new("fixture"), keyboard: None, confirm_after: 1, failure: None });
         assert!(picker.back());

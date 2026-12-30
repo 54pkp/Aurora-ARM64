@@ -20,6 +20,26 @@ impl Worker {
 impl Drop for Worker { fn drop(&mut self){BUSY.store(false,Ordering::Release);} }
 pub(super) fn busy()->bool{BUSY.load(Ordering::Acquire)}
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CopySave<T> {
+    Saved(T),
+    Retry,
+    Retire,
+}
+
+/// A failed storage call may have published before verification failed.
+/// Never infer that we may repeat unless we can reread the exact old record.
+pub(super) fn save_copy<T>(
+    write: impl FnOnce() -> Result<T, templates::PersonalFailure>,
+    old_record_still_exact: impl FnOnce() -> bool,
+) -> CopySave<T> {
+    match write() {
+        Ok(saved) => CopySave::Saved(saved),
+        Err(templates::PersonalFailure::Unavailable) if old_record_still_exact() => CopySave::Retry,
+        Err(_) => CopySave::Retire,
+    }
+}
+
 struct Lease {
     state:AtomicU8, until:Instant, input:Option<(Input,InputStamp)>,
     // Only the already-qualified native endpoint (if this private document
@@ -277,12 +297,32 @@ fn work(request:&Request,lease:&Lease)->Receipt{
     Receipt{result,revision:Some(revision)}
 }
 
-pub(super) struct Pending {
-    lease:Arc<Lease>, reply:mpsc::Receiver<Receipt>, authorize:mpsc::SyncSender<()>,
-    proof:DisplayKey, epoch:u64, viewport:egui::ViewportId, origin_frame:u64,
-    origin_pass:u64, origin_proven:Cell<bool>, roster:Option<EditorDeviceRoster>,
+pub(super) struct ReceiptOwner {
+    visit: Arc<()>,
+    draft: String,
+    op: PrivateSetOperation,
+    startup: Option<String>,
+    field: Id,
 }
-impl Drop for Pending{
+impl ReceiptOwner {
+    pub(super) fn capture(edit: &PrivateSetEdit) -> Self {
+        Self {
+            visit: edit.save_owner.clone(), draft: edit.draft.clone(), op: edit.op.clone(),
+            startup: edit.startup_choice.clone(), field: edit.field,
+        }
+    }
+    pub(super) fn matches(&self, edit: &PrivateSetEdit) -> bool {
+        Arc::ptr_eq(&self.visit, &edit.save_owner) && self.draft == edit.draft
+            && self.op == edit.op && self.startup == edit.startup_choice && self.field == edit.field
+    }
+}
+
+struct Gate {
+    lease: Arc<Lease>, authorize: mpsc::SyncSender<()>, viewport: egui::ViewportId,
+    origin_frame: u64, origin_pass: u64, origin_proven: Cell<bool>,
+}
+
+impl Drop for Gate {
     fn drop(&mut self){
         self.lease.retire();
         let _=ACTIVE.try_with(|slot|{
@@ -292,6 +332,29 @@ impl Drop for Pending{
             }
         });
     }
+}
+impl Gate {
+    fn new(ctx: &egui::Context, lease: Arc<Lease>, authorize: mpsc::SyncSender<()>) -> Self {
+        let gate = Self {
+            lease, authorize, viewport: ctx.viewport_id(), origin_frame: ctx.cumulative_frame_nr(),
+            origin_pass: ctx.cumulative_pass_nr(), origin_proven: Cell::new(false),
+        };
+        gate.observe(ctx);
+        gate
+    }
+
+    fn retired(&self) -> bool {
+        Instant::now() >= self.lease.until || self.lease.state.load(Ordering::Acquire) == RETIRED
+    }
+}
+
+pub(super) struct Pending {
+    gate: Gate,
+    reply: mpsc::Receiver<Receipt>,
+    proof: DisplayKey,
+    owner: ReceiptOwner,
+    epoch: u64,
+    roster: Option<EditorDeviceRoster>,
 }
 impl Pending {
     pub(super) fn begin(edit:&PrivateSetEdit,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,
@@ -335,11 +398,11 @@ impl Pending {
             })).unwrap_or(Receipt{result:PrivateSetResult::Unconfirmed,revision:None});
             let _=send.try_send(result);drop(worker);
         });
-        let ctx=ui.ctx();let origin_frame=ctx.cumulative_frame_nr();
-        let out=Self{lease,reply,authorize,proof:edit.proof.clone(),epoch,viewport:ctx.viewport_id(),origin_frame,
-            origin_pass:ctx.cumulative_pass_nr(),origin_proven:Cell::new(false),roster};
-        out.observe(ctx);Some(out)
+        let gate = Gate::new(ui.ctx(), lease, authorize);
+        Some(Self { gate, reply, proof: edit.proof.clone(), owner: ReceiptOwner::capture(edit), epoch, roster })
     }
+}
+impl Gate {
     fn observe(&self,ctx:&egui::Context){
         install(ctx);
         if !self.origin_proven.get() && ctx.cumulative_frame_nr()!=self.origin_frame{
@@ -359,9 +422,16 @@ impl Pending {
         });
         ctx.request_repaint_after(Duration::from_millis(50));
     }
+}
+impl Pending {
+    pub(super) fn owns_editor(&self, picker: &Picker) -> bool {
+        picker.view == View::PrivateActionSetEdit && picker.private_set_edit.as_ref()
+            .is_some_and(|edit| self.owner.matches(edit) && self.proof == edit.proof
+                && edit.confirm_after == self.gate.origin_frame)
+    }
     pub(super) fn current(&self,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,picker:&Picker)->bool{
         let p=&self.proof;
-        if picker.epoch!=self.epoch || ui.ctx().viewport_id()!=self.viewport || scope!=p.visit
+        if picker.epoch!=self.epoch || ui.ctx().viewport_id()!=self.gate.viewport || scope!=p.visit
             || !private_set_surface(bp,ui,f,scope) || f.app.state.launch_epoch!=p.actor_login
             || f.app.qam_identity_epochs().0!=p.ui_login || f.app.local.steam_root!=p.root
             || super::super::controller_view::selected_installation(bp,f,scope.game)!=p.copy
@@ -370,13 +440,13 @@ impl Pending {
         snap.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>().as_ref()==Some(&p.roster)
             && editor_input_roster(&snap)==self.roster
             && selected_endpoint(&snap,picker.native_endpoint.as_ref())==p.endpoint
-            && self.lease.input.as_ref().is_none_or(|(input,stamp)|input.accepts(*stamp))
+            && self.gate.lease.input.as_ref().is_none_or(|(input,stamp)|input.accepts(*stamp))
     }
     pub(super) fn poll(&self,ctx:&egui::Context)->Option<Receipt>{
-        if Instant::now()>=self.lease.until || self.lease.state.load(Ordering::Acquire)==RETIRED{
-            self.lease.retire();return Some(Receipt{result:PrivateSetResult::Unconfirmed,revision:None});
+        if self.gate.retired() {
+            self.gate.lease.retire();return Some(Receipt{result:PrivateSetResult::Unconfirmed,revision:None});
         }
-        self.observe(ctx);
+        self.gate.observe(ctx);
         match self.reply.try_recv(){
             Ok(receipt)=>Some(receipt),Err(mpsc::TryRecvError::Empty)=>None,
             Err(mpsc::TryRecvError::Disconnected)=>Some(Receipt{result:PrivateSetResult::Unconfirmed,revision:None}),
@@ -388,9 +458,287 @@ impl Pending {
     }
 }
 
+pub(super) struct PersonalRename {
+    proof: std::sync::Arc<PersonalProof>,
+    record: PersonalTemplate,
+    title: String,
+    field: Id,
+    keyboard: Option<crate::bigpicture::osk::OskState>,
+    confirm_after: u64,
+    failure: Option<&'static str>,
+    retired: bool,
+    pending: Option<RenamePending>,
+}
+impl PersonalRename {
+    pub(super) fn pending(&self) -> bool { self.pending.is_some() }
+    pub(super) fn new(proof: std::sync::Arc<PersonalProof>, record: PersonalTemplate,
+        field: Id, frame: u64,
+    ) -> Option<Self> {
+        let doc = record.document()?;
+        let title = doc.title().unwrap_or_default().to_owned();
+        let mut keyboard = crate::bigpicture::osk::OskState::game_draft();
+        keyboard.sync_target(field, &title);
+        keyboard.reset_focus();
+        Some(Self { proof, record, title, field, keyboard: Some(keyboard),
+            confirm_after: frame, failure: None, retired: false, pending: None })
+    }
+}
+
+pub(super) fn draw_rename(picker: &mut Picker, proof: &std::sync::Arc<PersonalProof>,
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32, step: f32,
+    rect: &impl Fn(f32) -> Rect, key: &impl Fn(usize) -> Id, ready: bool,
+    input: Option<&Input>, stamp: Option<InputStamp>,
+) {
+    use crate::bigpicture::osk;
+
+    let Some(mut edit) = picker.personal_rename.take() else { return; };
+    if edit.proof != *proof || picker.personal_record.as_ref() != Some(&edit.record) {
+        picker.notice = Some(Notice::ControllerSaveFailed);
+        ui.ctx().request_repaint();
+        return;
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    let can_press = ready && frame > edit.confirm_after;
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut close = escape;
+    heading(ui, f, y, t!("Rename"));
+    note(ui, f, y, &edit.title);
+    if let Some(failure) = edit.failure { note(ui, f, y, failure); }
+
+    if !escape {
+        if edit.pending.is_some() {
+            note(ui, f, y, t!("Saving…"));
+            let target = rect(*y);
+            let cancel = layout_action_row(bp, ui, f, key(92), target, icons::CARET_LEFT, t!("Cancel"), "");
+            *y += step;
+            if personal_action_ready(ui, f, can_press, &cancel, target) {
+                close = true;
+            } else if let Some(reply) = edit.pending.as_ref().and_then(|job| job.poll(ui.ctx())) {
+                edit.pending = None;
+                edit.confirm_after = frame;
+                match reply {
+                    RenameReply::Saved(record) if proof.current(bp, f, picker.native_endpoint.as_ref()) => {
+                        // The worker verified publication of this exact record.
+                        // No prior receipt can update an editor that replaced it.
+                        if let Some(opener) = picker.personal_record_opener.as_mut()
+                            .filter(|opener| opener.matches(&edit.record))
+                        {
+                            opener.revision = record.revision;
+                        }
+                        picker.personal_rows_checked = false;
+                        picker.personal_rows = None;
+                        picker.notice = Some(Notice::PersonalRenamed(record.id, record.revision));
+                        picker.personal_record = Some(record);
+                        close = true;
+                    }
+                    RenameReply::InvalidName => edit.failure = Some(t!("Already exists")),
+                    RenameReply::Retry => edit.failure = Some(t!("Could not save layout snapshots. You can retry.")),
+                    RenameReply::Retired | RenameReply::Saved(_) => {
+                        edit.failure = Some(t!("Could not verify the saved copy. Reopen the layout."));
+                        edit.retired = true;
+                    }
+                }
+                bp.focus.take_press();
+                bp.focus.moved = true;
+                ui.ctx().request_repaint();
+            }
+        } else if let Some(mut keyboard) = edit.keyboard.take() {
+            let target = rect(*y);
+            *y += step;
+            cfg_paint::paint_inline_action_row(ui.painter(), target, f.s, false, t!("Name"), &edit.title,
+                cfg_paint::ControlVisualState::Normal);
+            keyboard.field_rect = Some(target);
+            let accept = can_press && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+            if accept {
+                let old_len = edit.title.chars().count();
+                let before = edit.title.clone();
+                osk::edit_template_search_physical(&mut keyboard, &mut edit.title, ui.ctx(),
+                    i18n::language() == i18n::Lang::SimplifiedChinese);
+                let new_len = edit.title.chars().count();
+                if new_len > 128 && new_len > old_len {
+                    edit.title = before;
+                    keyboard.sync_target(edit.field, &edit.title);
+                }
+            }
+            let confirm = bp.focus.take_press();
+            let osk_input = osk::OskInput { dir: bp.focus.last_dir, confirm: accept && confirm,
+                x: accept && f.x, y: accept && f.y, lt: accept && f.lt, rt: accept && f.rt,
+                lb: accept && f.lb, rb: accept && f.rb, ..Default::default() };
+            let actions = osk::draw_overlay(&mut keyboard, ui, &f.t, f.s, ui.ctx().content_rect(), f.now,
+                t!("Rename"), osk_input);
+            let mut submitted = false;
+            if accept {
+                for action in actions {
+                    let out = osk::apply_overlay_action(&mut keyboard, &mut edit.title, action, Some(128), false);
+                    if out.hide { close = true; break; }
+                    if out.submitted { submitted = true; break; }
+                }
+            }
+            if submitted {
+                edit.confirm_after = frame;
+                bp.focus.moved = true;
+                restore_template_focus(bp, key(93));
+                ui.ctx().request_repaint();
+            } else if !close {
+                edit.keyboard = Some(keyboard);
+            }
+        } else {
+            let target = rect(*y);
+            let cancel = layout_action_row(bp, ui, f, key(92), target, icons::CARET_LEFT, t!("Cancel"), "");
+            *y += step;
+            if personal_action_ready(ui, f, can_press, &cancel, target) { close = true; }
+            if !close && !edit.retired {
+                let target = rect(*y);
+                let name = layout_action_row(bp, ui, f, key(91), target, icons::CONTROLLER, t!("Name"), &edit.title);
+                *y += step;
+                let save_target = rect(*y);
+                let save = layout_action_row(bp, ui, f, key(93), save_target, icons::CHECK, t!("Save"), "");
+                *y += step;
+                if personal_action_ready(ui, f, can_press, &name, target) {
+                    let mut keyboard = osk::OskState::game_draft();
+                    keyboard.sync_target(edit.field, &edit.title);
+                    keyboard.reset_focus();
+                    edit.keyboard = Some(keyboard);
+                    edit.failure = None;
+                    edit.confirm_after = frame;
+                    bp.focus.take_press();
+                    bp.focus.moved = true;
+                    ui.ctx().request_repaint();
+                } else if personal_action_ready(ui, f, can_press, &save, save_target) {
+                    edit.failure = None;
+                    edit.confirm_after = frame;
+                    if !templates::personal_template_name_valid(&edit.title) {
+                        edit.failure = Some(t!("Not saved"));
+                    } else if !personal_template_surface(bp, ui, f, proof.visit)
+                        || !proof.current(bp, f, picker.native_endpoint.as_ref())
+                    {
+                        edit.failure = Some(t!("Could not verify the saved copy. Reopen the layout."));
+                        edit.retired = true;
+                    } else {
+                        edit.pending = personal_save::RenamePending::begin(ui, f, proof,
+                            &edit.record, &edit.title, input, stamp);
+                        if edit.pending.is_none() {
+                            edit.failure = Some(t!("Could not save layout snapshots. You can retry."));
+                        }
+                    }
+                    bp.focus.take_press();
+                    bp.focus.moved = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    }
+    if close {
+        // Dropping the pending lease revokes an uncommitted write and drains
+        // its private receiver. It cannot paint or close a replacement draft.
+        picker.personal_rename_return = true;
+        picker.displayed = None;
+        bp.focus.take_press();
+        bp.focus.moved = true;
+        ui.ctx().request_repaint();
+    } else {
+        picker.personal_rename = Some(edit);
+    }
+}
+
+enum RenameReply {
+    Saved(PersonalTemplate),
+    InvalidName,
+    Retry,
+    Retired,
+}
+
+pub(super) struct RenamePending {
+    gate: Gate,
+    reply: mpsc::Receiver<RenameReply>,
+}
+impl RenamePending {
+    pub(super) fn begin(ui: &Ui, f: &Frame, proof: &PersonalProof, record: &PersonalTemplate,
+        title: &str, input: Option<&Input>, stamp: Option<InputStamp>,
+    ) -> Option<Self> {
+        if ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() || proof.scope != record.scope {
+            return None;
+        }
+        let pair = match (input, stamp) {
+            (Some(input), Some(stamp)) if input.accepts(stamp) => Some((input.clone(), stamp)),
+            (None, None) => None,
+            _ => return None,
+        };
+        let worker = Worker::acquire()?;
+        let proof = proof.clone();
+        let record = record.clone();
+        let title = title.to_owned();
+        let native = proof.live_scope.get("device").filter(|device|
+            proof.endpoint.is_some() && device.get("generation").is_some()).cloned();
+        let lease = Arc::new(Lease::new(pair, native));
+        let check = lease.clone();
+        let (send, reply) = mpsc::sync_channel(1);
+        let (authorize, gate) = mpsc::sync_channel(1);
+        let _worker = f.app._rt.spawn_blocking(move || {
+            let current = || check.current() && client::preferences_revision() == proof.preferences
+                && client::ActionSetSummary::personal_copy_selection_current(
+                    proof.visit.owner, proof.actor_login, proof.visit.game, proof.revision, &proof.choice);
+            let result = if gate.recv_timeout(check.until.saturating_duration_since(Instant::now())).is_err() || !current() {
+                RenameReply::Retired
+            } else {
+                match templates::rename_personal_template(&proof.scope, &record, &title, current) {
+                    Ok(saved) => RenameReply::Saved(saved),
+                    Err(templates::PersonalFailure::Invalid) => RenameReply::InvalidName,
+                    Err(templates::PersonalFailure::Unavailable) if current()
+                        && templates::personal_templates(&proof.scope)
+                            .is_ok_and(|rows| rows.contains(&record)) => RenameReply::Retry,
+                    Err(_) => RenameReply::Retired,
+                }
+            };
+            let _ = send.try_send(result);
+            drop(worker);
+        });
+        Some(Self { gate: Gate::new(ui.ctx(), lease, authorize), reply })
+    }
+
+    pub(super) fn poll(&self, ctx: &egui::Context) -> Option<RenameReply> {
+        if self.gate.retired() || self.gate.viewport != ctx.viewport_id() {
+            self.gate.lease.retire();
+            return Some(RenameReply::Retired);
+        }
+        self.gate.observe(ctx);
+        if ctx.current_pass_index() != 0 || ctx.will_discard() {
+            return None;
+        }
+        match self.reply.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(RenameReply::Retired),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_personal_copy_retry_needs_exact_old_record_and_second_press() {
+        use templates::PersonalFailure::{Conflict, Invalid, Unavailable};
+        let mut draft = LayoutDocument::automatic();
+        draft.set_binding(client::Control::LB, &client::Output::Pad(client::Control::X));
+        let before = draft.clone();
+
+        let attempts = Cell::new(0);
+        let save = || {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 { Err(Unavailable) } else { Ok(draft.write()) }
+        };
+        assert_eq!(save_copy(save, || true), CopySave::Retry);
+        assert_eq!(attempts.get(), 1); // no implicit repeat
+        assert_eq!(draft, before);
+        assert_eq!(save_copy(save, || panic!("verified write needs no second read")), CopySave::Saved(before.write()));
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(save_copy(|| Err::<(), _>(Unavailable), || false), CopySave::Retire);
+        assert_eq!(save_copy(|| Err::<(), _>(Conflict), || panic!("stale record")), CopySave::Retire);
+        assert_eq!(save_copy(|| Err::<(), _>(Invalid), || panic!("invalid payload")), CopySave::Retire);
+    }
+
     #[test]
     fn w52_private_action_input_invalidation_does_not_wait_for_fake_storage(){
         use std::sync::Barrier;
