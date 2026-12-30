@@ -124,6 +124,88 @@ enum LibraryFriendFact<'a> {
     Playing(AppId, &'a Persona),
 }
 
+/// A burst invalidates each old observation immediately, but automatic
+/// readback has one earliest deadline and at most one read start per second.
+/// This gate does not hold any preference values or issue network requests.
+#[derive(Debug, Clone, Default)]
+pub struct StorePreferencesRefresh {
+    revision: u64,
+    due: Option<std::time::Instant>,
+    next_allowed: Option<std::time::Instant>,
+}
+impl StorePreferencesRefresh {
+    pub fn with_revision(revision: u64) -> Self { Self { revision, ..Self::default() } }
+
+    pub fn observe(&mut self, revision: u64, now: std::time::Instant) -> bool {
+        if self.revision == revision { return false; }
+        self.revision = revision;
+        if self.due.is_none() {
+            let batch = now + std::time::Duration::from_millis(350);
+            self.due = Some(self.next_allowed.map_or(batch, |next| next.max(batch)));
+        }
+        true
+    }
+
+    pub fn deadline(&self) -> Option<std::time::Instant> { self.due }
+    pub fn sent(&mut self, now: std::time::Instant) {
+        self.due = None;
+        self.next_allowed = Some(now + std::time::Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod store_preferences_refresh_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn m24_store_preference_refresh_coalesces_without_delaying_first_deadline() {
+        let now = Instant::now();
+        let mut gate = StorePreferencesRefresh::with_revision(4);
+        gate.sent(now);
+        assert!(gate.observe(5, now + Duration::from_millis(1)));
+        assert!(!gate.observe(5, now + Duration::from_millis(2)));
+        assert!(gate.observe(6, now + Duration::from_millis(800)));
+        assert_eq!(gate.deadline(), Some(now + Duration::from_secs(1)));
+        gate.sent(now + Duration::from_secs(1));
+        assert!(gate.observe(7, now + Duration::from_millis(1001)));
+        assert_eq!(gate.deadline(), Some(now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn m24_store_preferences_receive_only_on_current_accepted_epoch() {
+        use crate::Link;
+        let mut state = State::default();
+        let owner = 76561197960265735;
+        let changed = |owner, launch_epoch, revision| Event::StoreAccountPreferencesChanged {
+            owner, launch_epoch, revision,
+        };
+        state.apply(&Event::ConnectingScoped { attempt: 7 });
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch: 8 });
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(state.store_preferences_connection(), Some(7));
+        state.apply(&changed(owner + 1, 8, 100));
+        state.apply(&changed(owner, 7, 100));
+        assert_eq!(state.store_preferences_revision, 0);
+        state.apply(&changed(owner, 8, 2));
+        state.apply(&changed(owner, 8, 1));
+        assert_eq!(state.store_preferences_revision, 2);
+        state.apply(&Event::Link(Link::Offline));
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&changed(owner, 8, 3));
+        assert_eq!(state.store_preferences_revision, 0);
+        assert_eq!(state.store_preferences_connection(), None);
+        state.apply(&Event::LaunchEpoch { owner, epoch: 9 });
+        state.apply(&changed(owner, 8, 100));
+        state.apply(&changed(owner, 9, 4));
+        assert_eq!(state.store_preferences_revision, 4);
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&changed(owner, 9, 5));
+        assert_eq!(state.store_preferences_revision, 0);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct State {
     #[doc(hidden)]
@@ -133,6 +215,8 @@ pub struct State {
     pub connection_attempt: Option<u64>,
     #[doc(hidden)]
     pub connection_attempt_floor: u64,
+    /// Last authorized Store preference invalidation on the accepted login epoch.
+    #[doc(hidden)] pub store_preferences_revision: u64,
     /// Voice chat snapshot; never restored from an old authenticated transport.
     pub voice: model::voice::VoiceState,
     pub voice_settings: model::voice::VoiceSettings,
@@ -1236,6 +1320,7 @@ impl State {
 
     fn apply_event(&mut self, e: &Event) {
         self.apply_cloud_pending_readout(e);
+        self.apply_store_preferences_hint(e);
         self.apply_current_catalog_license(e);
         self.apply_store_os_coverage(e);
         self.apply_friend_request_roster(e);
@@ -2477,6 +2562,7 @@ impl State {
             }
             Event::ChatAttachmentFailed(_) | Event::ChatTextUnconfirmed => {}
             Event::Error(msg) => { self.last_error = Some(msg.clone()); }
+            Event::StoreAccountPreferencesChanged { .. } => {} // reduced only by the scoped hint helper
             Event::StoreError(_) => {} // A store operation does not own a launch turn.
             Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } | Event::WorkshopMutationResult { .. } => {}
             Event::WorkshopResults { .. } | Event::WorkshopSubscribed { .. } | Event::WorkshopSync { .. }
@@ -3236,6 +3322,34 @@ impl State {
                     _ => {}
                 }
             }
+            _ => {}
+        }
+    }
+
+    /// A pre-auth attempt is not an authenticated connection. Its accepted
+    /// floor identifies the current transport, including the native unscoped
+    /// zero path once a fresh owner epoch has been accepted.
+    pub fn store_preferences_connection(&self) -> Option<u64> {
+        (self.online() && self.phase == Phase::LoggedIn && self.steam_id != 0
+            && !self.account.is_empty() && self.account != "demo"
+            && self.connection_attempt.is_none() && self.launch_epoch != 0
+            && self.catalog_license_epoch == self.launch_epoch)
+            .then_some(self.connection_attempt_floor)
+    }
+
+    fn apply_store_preferences_hint(&mut self, event: &Event) {
+        match event {
+            Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. } =>
+                self.store_preferences_revision = 0,
+            Event::LaunchEpoch { owner, epoch } if *owner == self.steam_id && *epoch > self.launch_epoch =>
+                self.store_preferences_revision = 0,
+            Event::Link(link) if *link != crate::Link::Online => self.store_preferences_revision = 0,
+            Event::StoreAccountPreferencesChanged { owner, launch_epoch, revision }
+                if self.store_preferences_connection().is_some()
+                    && *owner == self.steam_id && *launch_epoch == self.launch_epoch
+                    && *revision > self.store_preferences_revision =>
+                self.store_preferences_revision = *revision,
             _ => {}
         }
     }

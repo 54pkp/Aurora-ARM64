@@ -2643,6 +2643,8 @@ pub struct OskInventory {
 #[derive(Debug, Clone)]
 pub enum Event {
     OwnedOskAssets { owner: SteamId, epoch: u64, assets: Arc<OwnedOskAssets> },
+    /// Invalidation only: no account preferences are supplied by a CM hint.
+    StoreAccountPreferencesChanged { owner: SteamId, launch_epoch: u64, revision: u64 },
     LaunchEpoch { owner: SteamId, epoch: u64 },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     LaunchCopyReceipt(LaunchCopyReceipt),

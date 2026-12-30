@@ -132,7 +132,7 @@ impl Store {
             }
             // Keep the existing descriptor budget. Never expose unknown art
             // under a filter, or requeue the same missing rating every frame.
-            let allowed = if self.hidden.is_empty() {
+            let descriptor = if self.hidden.is_empty() {
                 Some(true)
             } else if self.suggest.rated.contains(&id) && !self.ratings.lock().unwrap().contains_key(&id) {
                 None
@@ -142,6 +142,11 @@ impl Store {
                     self.suggest.rated.push(id);
                 }
                 allowed
+            };
+            let allowed = match (descriptor, self.recommendation_tag_visible(id)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
             };
             if allowed == Some(false) {
                 filtered = true;
@@ -233,6 +238,7 @@ impl Store {
             self.start_search(q);
             return;
         }
+        self.prepare_recommendation_view(ctx);
         let answer = self.suggestions_for(&q, now);
         let (items, status) = match answer {
             None => (Vec::new(), t!("Searching…")),
@@ -262,6 +268,11 @@ impl Store {
         };
         if let Some(index) = pick {
             if let Some(item) = items.get(index) {
+                self.prepare_recommendation_view(ctx);
+                if self.recommendation_visibility(item.app_id) != Some(true) {
+                    r.request_focus();
+                    return;
+                }
                 self.bar_query.clear();
                 self.open(View::App(item.app_id));
             } else if index == items.len() {
