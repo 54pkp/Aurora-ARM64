@@ -11864,10 +11864,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         source.document.mappings().str("controller_type").is_some()
                             && source.document.mappings().str("controller_type") == preview.document.mappings().str("controller_type"));
                     if compatible {
-                        let row = rect(y);
-                        let hit = layout_action_row(bp, ui, f, key(40), row, icons::CHECK,
-                            t!("Save a local copy"), t!("Current layout stays active"));
-                        y += step;
+                        let title = t!("Save a local copy");
+                        let note = t!("Current layout stays active");
+                        let body = f.view.intersect(ui.clip_rect());
+                        let (row, hit) = if f.is_steam_skin() {
+                            super::controller_templates_preview::preview_action(
+                                bp, ui, key(40), left, y, width, body, icons::CHECK,
+                                title, Some(note), f.s,
+                            )
+                        } else {
+                            let row = rect(y);
+                            (row, layout_action_row(bp, ui, f, key(40), row, icons::CHECK, title, note))
+                        };
+                        y = row.bottom() + 6.0 * s;
+                        if hit.focused && (bp.focus.moved || hit.activated) && !body.contains_rect(row) {
+                            summary_reveal(bp, row, top + (body.top() - f.view.top()), body, s);
+                        }
                         if personal_action_ready(ui, f, ready && !changing, &hit, row) {
                             let result = personal_guard(input.as_ref(), wake, || {
                                 let proof = picker.personal_proof.as_ref()?;
