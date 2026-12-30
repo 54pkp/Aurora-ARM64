@@ -1034,6 +1034,7 @@ impl CalibrationReadbackLayout {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_textures::FrameTextures;
     use super::*;
 
     #[test]
@@ -1056,12 +1057,13 @@ mod tests {
         };
         for (bound, expected, rejected) in [(scope, "Fixture entry", "Stale"), (current, "Stale", "Fixture entry")] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(view), ..Default::default()
             }, |ui| {
                 layout.paint_deep_rows(ui.painter(), page, bound, Some(&snapshot), &labels);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) => Some(text.galley.text()),
                 _ => None,
@@ -1073,6 +1075,7 @@ mod tests {
 
     fn painted_deep_rows<'a>(
         ctx: &egui::Context,
+        textures: &mut FrameTextures,
         page: controller_deep_bridge::DeepPage,
         scope: controller_deep_bridge::ReadbackScope,
         snapshot: Option<&'a controller_deep_bridge::PageReadback<'a>>,
@@ -1095,7 +1098,7 @@ mod tests {
             },
             |ui| height = layout.paint_deep_rows(ui.painter(), page, scope, snapshot, &labels),
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let text = out
             .shapes
             .iter()
@@ -1142,15 +1145,16 @@ mod tests {
                     .map(|p| (DeepPage::Calibration(p), pad, cfg)),
             );
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         for (page, valid, wrong_kind) in pages {
-            let (missing_h, missing) = painted_deep_rows(&ctx, page, valid, None);
+            let (missing_h, missing) = painted_deep_rows(&ctx, &mut textures, page, valid, None);
             assert_eq!(missing, ["Status", "Unavailable"], "{}", page.route_id());
             let rows = [controller_deep_bridge::ReadbackRow {
                 label: "Do not display",
                 value: controller_deep_bridge::ReadbackValue::Observed("not current"),
             }];
             let snapshot = controller_deep_bridge::PageReadback { page, scope: wrong_kind, rows: &rows };
-            let (invalid_h, invalid) = painted_deep_rows(&ctx, page, wrong_kind, Some(&snapshot));
+            let (invalid_h, invalid) = painted_deep_rows(&ctx, &mut textures, page, wrong_kind, Some(&snapshot));
             assert_eq!(invalid, missing, "{}", page.route_id());
             assert_eq!(invalid_h, missing_h);
         }
@@ -1207,7 +1211,8 @@ mod tests {
         ];
         let snap = PageReadback { page, scope, rows: &rows };
         let ctx = egui::Context::default();
-        let (observed_h, observed) = painted_deep_rows(&ctx, page, scope, Some(&snap));
+        let mut textures = FrameTextures::default();
+        let (observed_h, observed) = painted_deep_rows(&ctx, &mut textures, page, scope, Some(&snap));
         assert_eq!(observed, ["Sample", "0.000 dps", "Sensor", "Unknown", "Output", "Unsupported"]);
         for next in [
             ReadbackScope::Device { owner: 2, app: 42, visit: 7, instance: 3, observation: 9 },
@@ -1216,20 +1221,20 @@ mod tests {
             ReadbackScope::Device { owner: 1, app: 42, visit: 7, instance: 4, observation: 9 },
             ReadbackScope::Device { owner: 1, app: 42, visit: 7, instance: 3, observation: 10 },
         ] {
-            let (stale_h, stale) = painted_deep_rows(&ctx, page, next, Some(&snap));
+            let (stale_h, stale) = painted_deep_rows(&ctx, &mut textures, page, next, Some(&snap));
             assert_eq!(stale, ["Status", "Stale"]);
             assert!(stale_h < observed_h);
         }
 
         // Keep the same painter/context through a temporary report gap and a
         // new device/visit. A missing frame is not a zero bias or a replay.
-        let (_, missing) = painted_deep_rows(&ctx, page, scope, None);
+        let (_, missing) = painted_deep_rows(&ctx, &mut textures, page, scope, None);
         assert_eq!(missing, ["Status", "Unavailable"]);
         let replacement = ReadbackScope::Device {
             owner: 1, app: 42, visit: 8, instance: 4, observation: 11,
         };
         assert_eq!(
-            painted_deep_rows(&ctx, page, replacement, Some(&snap)).1,
+            painted_deep_rows(&ctx, &mut textures, page, replacement, Some(&snap)).1,
             ["Status", "Stale"],
         );
         let replacement_rows = [
@@ -1237,7 +1242,7 @@ mod tests {
         ];
         let replacement_snap = PageReadback { page, scope: replacement, rows: &replacement_rows };
         assert_eq!(
-            painted_deep_rows(&ctx, page, replacement, Some(&replacement_snap)).1,
+            painted_deep_rows(&ctx, &mut textures, page, replacement, Some(&replacement_snap)).1,
             ["Sample", "1.250 dps"],
         );
     }
@@ -1254,6 +1259,7 @@ mod tests {
             unknown: "Unknown", missing: "Unavailable", stale: "Stale", unsupported: "Unsupported",
         };
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         for (summary, expected) in [
             (SavedSummary::Ready(SavedSummaryFacts { title: Some("Selected local document"),
                 native_action_pairs: 2, legacy_mapped_controls: 3 }),
@@ -1264,7 +1270,7 @@ mod tests {
         ] {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() },
                 |ui| { layout.paint_saved_summary(ui.painter(), summary, &labels); });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let actual: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) => Some(t.galley.text()),
                 _ => None,
@@ -1292,6 +1298,7 @@ mod tests {
     #[test]
     fn w51_narrow_calibration_title_clears_unavailable_badge_at_each_scale() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         for s in [0.75, 1.0, 1.25, 1.5, 2.0] {
             let view = Rect::from_min_size(pos2(17.0, 11.0), vec2(480.0, 1450.0));
             let card = CalibrationPageLayout::compute(view, s).slider_card;
@@ -1306,7 +1313,7 @@ mod tests {
                 assert!((track.left() - card.left() - 12.0 * s).abs() < 0.01);
                 assert!((track.right() - card.right() + 12.0 * s).abs() < 0.01);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let title = out.shapes.iter().find(|sh| matches!(&sh.shape, Shape::Text(t)
                 if t.galley.text() == "Deadzone heading")).expect("painted heading");
             assert!(!title.clip_rect.intersects(badge));
@@ -1317,6 +1324,7 @@ mod tests {
     #[test]
     fn w52_slider_instruction_ends_on_a_visible_whole_line_when_wrapping_overflows() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let instruction = "Adjust the deadzone, then save. Back discards unsaved changes. ".repeat(24);
         for scale in [0.85, 1.0, 1.5] {
             let view = Rect::from_min_size(pos2(17.0, 11.0), vec2(480.0, 960.0));
@@ -1325,7 +1333,7 @@ mod tests {
                 paint_calibration_slider_card(ui.painter(), card, scale, "Left Joystick Deadzone",
                     &instruction, 16384, 4915, CALIBRATION_SLIDER_MAX_RAW, true);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let (text, clip) = out.shapes.iter().find_map(|s| match &s.shape {
                 Shape::Text(t) if t.galley.text() == instruction.as_str() => Some((t, s.clip_rect)),
                 _ => None,
@@ -1352,6 +1360,7 @@ mod tests {
         for scale in [1.0, 1.25, 1.42, 1.5] {
             for (header, tabs, title, desc, footer, no_sample) in cases {
                 let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
                 let mut fonts = FontDefinitions::default();
                 let mut fallback = fonts.families[&egui::FontFamily::Proportional].clone();
                 fonts.font_data.insert("test-inter".into(), FontData::from_static(include_bytes!(concat!(
@@ -1370,10 +1379,9 @@ mod tests {
                 });
                 let layout = CalibrationPageLayout::compute_for_side(view, StickCalibrationSide::Left, scale);
                 let gauge = StickDeadzoneGaugeLayout::compute(layout.stage, StickCalibrationSide::Left, scale);
-                // Text/geometry test with a disposable context, not a raster oracle.
-                let mut textures = std::mem::take(&mut output.textures_delta);
-                assert!(!textures.set.is_empty());
-                textures.clear();
+                textures.with_frame(&mut output, |_, frame| {
+                    assert!(!frame.textures_delta.set.is_empty());
+                });
                 assert!(!output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
                     if c.fill == CALIBRATION_DOT_FILL && c.center == gauge.center)));
                 let footer_box = Rect::from_min_max(pos2(view.left(),
@@ -1404,7 +1412,7 @@ mod tests {
                 let mut notice = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     paint_missing_stick_notice(ui.painter(), &layout, &gauge, no_sample);
                 });
-                notice.textures_delta.clear();
+                textures.finish(&mut notice);
                 let (shape, clip) = notice.shapes.iter().find_map(|s| match &s.shape {
                     Shape::Text(t) if t.galley.text() == no_sample => Some((t, s.clip_rect)),
                     _ => None,
@@ -1420,12 +1428,13 @@ mod tests {
     #[test]
     fn w51_extreme_finite_diagonal_stays_on_the_outer_ring() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let stage = Rect::from_min_size(Pos2::ZERO, vec2(428.0, 309.0));
         let gauge = StickDeadzoneGaugeLayout::compute(stage, StickCalibrationSide::Left, 1.0);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(stage), ..Default::default() }, |ui| {
             paint_stick_deadzone_gauge(ui.painter(), &gauge, StickCalibrationSide::Left, 0, (f32::MAX, -f32::MAX));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let dot = out.shapes.iter().find_map(|sh| match &sh.shape {
             Shape::Circle(c) if c.fill == CALIBRATION_DOT_FILL => Some(c.center - gauge.center),
             _ => None,
@@ -1437,12 +1446,13 @@ mod tests {
     #[test]
     fn w44_nonfinite_axis_has_rings_but_no_fabricated_center_dot() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let stage=Rect::from_min_size(pos2(0.0,0.0),vec2(428.0,309.0));
         let gauge=StickDeadzoneGaugeLayout::compute(stage,StickCalibrationSide::Left,1.0);
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(stage),..Default::default()},|ui|{
             paint_stick_deadzone_gauge(ui.painter(),&gauge,StickCalibrationSide::Left,10000,(f32::NAN,0.25));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(out.shapes.iter().any(|sh|matches!(&sh.shape,Shape::Circle(c) if c.fill==CALIBRATION_OUTER_FILL)));
         assert!(!out.shapes.iter().any(|sh|matches!(&sh.shape,Shape::Circle(c) if c.fill==CALIBRATION_DOT_FILL)));
     }
@@ -1450,6 +1460,7 @@ mod tests {
     #[test]
     fn w44_localized_slider_instruction_and_readback_have_nonoverlapping_slots() {
         let ctx=egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(720.0,960.0));
         let layout=CalibrationPageLayout::compute(screen,1.5);
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
@@ -1467,7 +1478,7 @@ mod tests {
             paint_calibration_footer_prompts(ui.painter(),screen,1.5,paint::GlyphFamily::SteamDeck,
                 "Localised menu action title","Long translated action for selection","Long translated back action");
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!out.shapes.is_empty());
     }
 
@@ -1518,6 +1529,7 @@ mod tests {
         }
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 480.0));
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut track = None;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             track = Some(paint_calibration_slider_card(
@@ -1527,7 +1539,7 @@ mod tests {
                 CALIBRATION_SLIDER_MAX_RAW, true,
             ));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let track = track.expect("painted track");
         let thumb = out.shapes.iter().find_map(|shape| match &shape.shape {
             Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG => Some(c),
@@ -1560,6 +1572,7 @@ mod tests {
             (StickCalibrationSide::Right, 592.8_f32),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut captured = None;
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -1580,7 +1593,7 @@ mod tests {
                     ));
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let (page, gauge) = captured.expect("calibration layout");
             assert!((page.rail.width() - 270.5 * s).abs() < 0.5);
             assert!((page.slider_card.width() - 1007.0 * s).abs() < 2.0, "got {}", page.slider_card.width());
@@ -1622,8 +1635,8 @@ mod tests {
 
     #[test]
     fn tb1d3_calibration_2page_lane_c_verify() {
-        use egui::epaint::{ClippedPrimitive, ImageData, Primitive, Vertex, WHITE_UV};
-        use egui::{FontData, FontDefinitions, FontFamily, TexturesDelta};
+        use egui::epaint::{ClippedPrimitive, Primitive, Vertex, WHITE_UV};
+        use egui::{FontData, FontDefinitions, FontFamily};
 
         const W: usize = 1920;
         const H: usize = 1080;
@@ -1635,30 +1648,15 @@ mod tests {
             rgba: Vec<u8>,
         }
         impl Atlas {
-            fn from_delta(delta: &mut TexturesDelta) -> Self {
-                let mut a = Self { w: 0, h: 0, rgba: Vec::new() };
-                for (id, imgs) in std::mem::take(&mut delta.set) {
-                    if id != egui::TextureId::Managed(0) {
-                        continue;
-                    }
-                    for img in imgs {
-                        let ImageData::Color(c) = img.image;
-                        let [iw, ih] = c.size;
-                        if let Some([ox, oy]) = img.pos {
-                            for y in 0..ih {
-                                for x in 0..iw {
-                                    let dst = ((oy + y) * a.w + (ox + x)) * 4;
-                                    a.rgba[dst..dst + 4].copy_from_slice(&c.pixels[y * iw + x].to_array());
-                                }
-                            }
-                        } else {
-                            a.w = iw;
-                            a.h = ih;
-                            a.rgba = c.pixels.iter().flat_map(|p| p.to_array()).collect();
-                        }
-                    }
+            fn from_image(image: Option<&egui::ColorImage>) -> Self {
+                let Some(image) = image else {
+                    return Self { w: 0, h: 0, rgba: Vec::new() };
+                };
+                Self {
+                    w: image.size[0],
+                    h: image.size[1],
+                    rgba: image.pixels.iter().flat_map(|p| p.to_array()).collect(),
                 }
-                a
             }
             fn sample(&self, uv: Pos2) -> [f64; 4] {
                 if self.w == 0 || self.h == 0 {
@@ -1774,6 +1772,7 @@ mod tests {
         // Fast CI-safe in-memory pixel check for LInputs outer/inner/dot & rail/pane.
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(W as f32 / DPR, H as f32 / DPR));
         let quick_ctx = egui::Context::default();
+        let mut quick_textures = FrameTextures::default();
         let mut inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
         let mut q_out = quick_ctx.run_ui(inp.clone(), |ui| {
@@ -1792,7 +1791,9 @@ mod tests {
                 "",
             );
         });
-        let q_atlas = Atlas::from_delta(&mut q_out.textures_delta);
+        let q_atlas = quick_textures.with_frame(&mut q_out, |frame, _| {
+            Atlas::from_image(frame.image(egui::TextureId::Managed(0)))
+        });
         let q_prims = quick_ctx.tessellate(q_out.shapes, q_out.pixels_per_point);
         let mut q_rgba = vec![14u8; W * H * 4];
         for p in q_rgba.chunks_exact_mut(4) {
@@ -1844,6 +1845,7 @@ mod tests {
             ("tb1d3.controller.cal.rinputs", StickCalibrationSide::Right, "右摇杆死区"),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             ctx.set_fonts(defs.clone());
             let mut out = ctx.run_ui(inp.clone(), |ui| {
                 paint_calibration_page(
@@ -1870,7 +1872,9 @@ mod tests {
                     "返回",
                 );
             });
-            let atlas = Atlas::from_delta(&mut out.textures_delta);
+            let atlas = textures.with_frame(&mut out, |frame, _| {
+                Atlas::from_image(frame.image(egui::TextureId::Managed(0)))
+            });
             let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
             let mut rgba = vec![26u8; W * H * 4];
             for px in rgba.chunks_exact_mut(4) {
