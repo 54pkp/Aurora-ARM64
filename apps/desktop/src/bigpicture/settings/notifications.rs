@@ -416,7 +416,7 @@ pub(super) fn osk_position_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row 
     choice(
         osk_position_dropdown::ROW_KEY,
         &i18n::steam_loc_or("#Settings_Keyboard_Location_Desktop", t!("Initial Location (Desktop)")),
-        t!("Dock at bottom, top, or automatically avoid the active text field."),
+        "",
         prefs.position.display_name(lang).to_string(),
         pos_idx == 0,
         pos_idx + 1 >= OskPositionMode::ALL.len(),
@@ -2736,7 +2736,7 @@ fn osk_overlay_location_row(
     let before = prefs.clone();
     choice("osk-position-overlay",
         &i18n::steam_loc_or("#Settings_Keyboard_Location_Overlay", t!("Initial Location (Overlay)")),
-        t!("Dock at bottom, top, or automatically avoid the active text field."),
+        "",
         position.display_name(lang).into(), false, false,
         keyed_menu_step(keys, selected, move |bp, f, ctx, change| {
             let ChoiceChange::Pick(index) = change else { return; };
@@ -3189,6 +3189,96 @@ mod theme_points_tests {
     }
 }
 
+fn trigger_clicks_unavailable_reason(
+    bp: &BigPicture,
+    f: &Frame<'_>,
+    ctx: &egui::Context,
+) -> Option<&'static str> {
+    if f.app.demo {
+        Some(t!("Unavailable in demo mode."))
+    } else if f.app.exiting {
+        Some(t!("Unavailable while exiting."))
+    } else if !bp.is_steam_skin() || bp.in_game() {
+        Some(t!("Available only in Big Picture Keyboard settings."))
+    } else if !bp.settings.osk_prefs_loaded
+        || ctx.viewport_id() != egui::ViewportId::ROOT
+        || !quick_chat::surface_live(bp, ctx)
+    {
+        Some(t!("Unavailable while Keyboard settings are inactive or covered."))
+    } else {
+        None
+    }
+}
+
+fn apply_trigger_clicks_with(
+    bp: &mut BigPicture,
+    f: &mut Frame<'_>,
+    ctx: &egui::Context,
+    visit: osk_position_dropdown::KeyboardPrefsVisit,
+    before: &OskPreferences,
+    expected: bool,
+    save: impl FnOnce(&OskPreferences) -> std::io::Result<()>,
+) -> bool {
+    if trigger_clicks_unavailable_reason(bp, f, ctx).is_some()
+        || ctx.will_discard()
+        || ctx.current_pass_index() != 0
+        || osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx) != visit
+        || bp.settings.osk_prefs.clone().sanitized() != *before
+    {
+        return false;
+    }
+    match commit_trigger_clicks(&mut bp.settings.osk_prefs, expected, save) {
+        Ok(true) => {
+            publish_osk_prefs(ctx, &bp.settings.osk_prefs);
+            true
+        }
+        Ok(false) => false,
+        Err(_) => {
+            f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into()));
+            false
+        }
+    }
+}
+
+fn osk_trigger_clicks_row(
+    bp: &BigPicture,
+    f: &Frame<'_>,
+    ctx: &egui::Context,
+    prefs: &OskPreferences,
+    visit: osk_position_dropdown::KeyboardPrefsVisit,
+) -> Row {
+    let expected = prefs.trigger_clicks;
+    let disabled = trigger_clicks_unavailable_reason(bp, f, ctx);
+    let before = prefs.clone();
+    let note = disabled.unwrap_or(t!(
+        "Use Left and Right Triggers to select highlighted keys under left and right cursors."
+    ));
+    let action = if disabled.is_none() {
+        act(move |bp, f, ctx| {
+            apply_trigger_clicks_with(
+                bp,
+                f,
+                ctx,
+                visit,
+                &before,
+                expected,
+                save_trigger_clicks_confirmed,
+            );
+        })
+    } else {
+        // A disabled painted row has no edit, even if its callback is retained.
+        act(|_, _, _| {})
+    };
+    toggle_enabled(
+        "osk-trigger-clicks",
+        t!("Enable Trigger Click"),
+        note,
+        expected,
+        disabled.is_none(),
+        action,
+    )
+}
+
 pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     if !bp.settings.osk_prefs_loaded {
         bp.settings.osk_prefs_loaded = true;
@@ -3221,25 +3311,10 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     if !native { out.append(&mut appearance); }
     let recent = bp.osk.recent_settings_layout(&prefs, lang);
     out.extend(osk_layout_rows(&prefs, lang, visit, native, recent));
-    // Native order: active keyboards, then trackpad input, then quick chat.
+    // Native order: active keyboards, then trackpad input, then quick chat,
+    // followed by Aurora's Odin scale/opacity enhancements.
     out.push(Row::Info { label: t!("Trackpad Input").into(), value: String::new() });
-    let expected = prefs.trigger_clicks;
-    out.push(toggle(
-        "osk-trigger-clicks",
-        t!("Enable Trigger Click"),
-        t!("Use Left and Right Triggers to select highlighted keys under left and right cursors."),
-        expected,
-        act(move |bp, f, ctx| {
-            if !quick_chat::surface_live(bp, ctx) || ctx.will_discard()
-                || ctx.current_pass_index() != 0 || f.app.demo || f.app.exiting
-            { return; }
-            match commit_trigger_clicks(&mut bp.settings.osk_prefs, expected, save_trigger_clicks_confirmed) {
-                Ok(true) => publish_osk_prefs(ctx, &bp.settings.osk_prefs),
-                Ok(false) => {},
-                Err(_) => f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
-            }
-        }),
-    ));
+    out.push(osk_trigger_clicks_row(bp, f, ctx, &prefs, visit));
     let sensitivity_label=if native {
         i18n::steam_loc_or("#Settings_Keyboard_TrackpadingTyping_InputScale",t!("Dual-trackpad sensitivity"))
     }else{t!("Dual-trackpad sensitivity").to_owned()};
@@ -3288,6 +3363,41 @@ fn w52_keyboard_rails_commit_only_one_confirmed_field_and_explain_automatic_layo
     automatic.current_layout=automatic.enabled_languages.first().copied();
     assert!(automatic.current_layout.is_some());
     assert!(osk_layout_automatic_note(&automatic,true).is_empty());
+}
+
+#[test]
+fn w53_m29d_keyboard_location_rows_single_line_and_haptic_key_preserved() {
+    let ctx = egui::Context::default();
+    let mut bp = BigPicture::default();
+    bp.active = true;
+    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+    bp.open_settings_at(KEYBOARD, 1.0);
+    let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx);
+    let prefs = OskPreferences {
+        enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+        current_layout: None,
+        ..Default::default()
+    };
+    let lang = i18n::language();
+    let Row::Choice { key: haptic_key, note: haptic_note, .. } = osk_haptic_strength_row(&prefs, visit) else {
+        panic!("haptic row must remain a choice");
+    };
+    assert_eq!(haptic_key, "osk-haptic-strength");
+    assert!(haptic_note.is_empty());
+    let Row::Choice { key: desktop_key, note: desktop_note, .. } = osk_position_row(&prefs, lang) else {
+        panic!("desktop location row must remain a choice");
+    };
+    assert_eq!(desktop_key, osk_position_dropdown::ROW_KEY);
+    assert!(desktop_note.is_empty(), "desktop initial location must stay single-line");
+    let Row::Choice { key: overlay_key, note: overlay_note, .. } = osk_overlay_location_row(&prefs, lang, visit) else {
+        panic!("overlay location row must remain a choice");
+    };
+    assert_eq!(overlay_key, "osk-position-overlay");
+    assert!(overlay_note.is_empty(), "overlay initial location must stay single-line");
+    let layouts = osk_layout_rows(&prefs, lang, visit, true, None);
+    assert!(matches!(&layouts[0], Row::Info { value, .. } if value == t!("Automatic (language and input field)")));
+    assert!(matches!(&layouts[1], Row::Button { key, .. } if key == dropdowns::keyboard_layout_picker::EDIT_KEY));
+    assert_eq!(layouts.len(), 4);
 }
 
 #[cfg(test)]
@@ -4461,5 +4571,327 @@ mod w52_osk_position_settings_tests {
         });
         assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockTop);
         assert_eq!(bp.settings.osk_prefs.position_for(OskPositionSurface::GameOverlay), before.position);
+    }
+}
+
+#[cfg(test)]
+mod w53_m29i_keyboard_visit_tests {
+    use super::*;
+
+    fn with_isolated_keyboard_host(run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp, &std::path::Path)) {
+        const CHILD: &str = "AURORA_M29I_KEYBOARD_VISIT_FIXTURE";
+        const DONE: &str = "m29i-keyboard-visit-fixture-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().expect("isolated keyboard prefs tempdir");
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
+                "--skip", "--no-auto-login"])
+                .env(CHILD, dir.path());
+            #[cfg(target_os = "windows")]
+            cmd.env("APPDATA", dir.path());
+            #[cfg(not(target_os = "windows"))]
+            cmd.env("XDG_CONFIG_HOME", dir.path());
+            let out = cmd.output().expect("launch isolated keyboard fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private preview profile");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        app.prefs.bigpicture_instant_menus = true;
+        run(&ctx, &mut app, &dir);
+        println!("{DONE}");
+    }
+
+    fn take_trigger_row(rows: Vec<Row>) -> (bool, bool, String, Act) {
+        rows.into_iter()
+            .find_map(|row| match row {
+                Row::Toggle { key, on, enabled, note, act, .. } if key == "osk-trigger-clicks" => {
+                    Some((on, enabled, note, act))
+                }
+                _ => None,
+            })
+            .expect("osk-trigger-clicks row missing")
+    }
+
+    fn invoke_act(action: Act, bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) {
+        let Act::Effect(run) = action else { panic!("osk-trigger-clicks must use Act::Effect"); };
+        run(bp, f, ctx);
+    }
+
+    fn make_frame<'a>(
+        app: &'a mut crate::app::SteamApp,
+        actions: &'a mut Vec<Action>,
+        view: Rect,
+        scale: f32,
+        now: f64,
+    ) -> Frame<'a> {
+        Frame {
+            app,
+            actions,
+            t: ui::Theme::default(),
+            s: scale,
+            view,
+            pad: 24.0,
+            now,
+            x: false,
+            y: false,
+            lt: false,
+            rt: false,
+            lb: false,
+            rb: false,
+            start: false,
+            stick_scroll: 0.0,
+        }
+    }
+
+    #[test]
+    fn w53_m29i_trigger_clicks_real_provider_availability_visit_and_readback() {
+        with_isolated_keyboard_host(|ctx, app, _dir| {
+            let store_path = OskPreferences::default_store_path().expect("isolated store path");
+            let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.open_settings_at(KEYBOARD, 1.0);
+            bp.settings.osk_prefs_loaded = true;
+            bp.settings.osk_prefs = OskPreferences { trigger_clicks: false, ..Default::default() };
+            let initial = bp.settings.osk_prefs.clone();
+            publish_osk_prefs(ctx, &initial);
+
+            let run_focused = |ctx: &egui::Context, focused: bool, body: &mut dyn FnMut(&egui::Context)| {
+                let raw = egui::RawInput { screen_rect: Some(view), focused, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| body(ui.ctx()));
+                out.textures_delta.clear();
+            };
+
+            // Demo mode: real provider exposes truthful disabled toggle and reason; no write.
+            app.demo = true;
+            app.exiting = false;
+            run_focused(ctx, true, &mut |ctx| {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, view, 1.0, 1.0);
+                let rows = SettingsPageLayout::rows(&mut bp, &mut f, ctx, true, false);
+                let (on, enabled, note, act) = take_trigger_row(rows);
+                assert!(!on && !enabled);
+                assert_eq!(note, t!("Unavailable in demo mode."));
+                invoke_act(act, &mut bp, &mut f, ctx);
+                assert!(actions.is_empty());
+            });
+            assert!(!store_path.exists() && bp.settings.osk_prefs == initial);
+
+            // Exiting, non-native skin, in-game drawer, blocked modal, and hidden/unfocused states.
+            app.demo = false;
+            app.exiting = true;
+            run_focused(ctx, true, &mut |ctx| {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, view, 1.0, 1.1);
+                let (_, enabled, note, _) = take_trigger_row(SettingsPageLayout::rows(&mut bp, &mut f, ctx, true, false));
+                assert!(!enabled && note == t!("Unavailable while exiting."));
+            });
+            app.exiting = false;
+
+            bp.skin.set_skin(ActiveSkin::AuroraDefault);
+            run_focused(ctx, true, &mut |ctx| {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, view, 1.0, 1.2);
+                let (_, enabled, note, _) = take_trigger_row(SettingsPageLayout::rows(&mut bp, &mut f, ctx, false, false));
+                assert!(!enabled && note == t!("Available only in Big Picture Keyboard settings."));
+            });
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+
+            let mut ingame = BigPicture::game_drawer();
+            ingame.skin.set_skin(ActiveSkin::SteamGameMode);
+            ingame.open_settings_at(KEYBOARD, 1.3);
+            ingame.settings.osk_prefs_loaded = true;
+            run_focused(ctx, true, &mut |ctx| {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, view, 1.0, 1.3);
+                let (_, enabled, note, _) = take_trigger_row(SettingsPageLayout::rows(&mut ingame, &mut f, ctx, true, false));
+                assert!(!enabled && note == t!("Available only in Big Picture Keyboard settings."));
+            });
+
+            bp.guide_chord_sheet = true;
+            run_focused(ctx, true, &mut |ctx| {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, view, 1.0, 1.4);
+                let (_, enabled, note, _) = take_trigger_row(SettingsPageLayout::rows(&mut bp, &mut f, ctx, true, false));
+                assert!(!enabled && note == t!("Unavailable while Keyboard settings are inactive or covered."));
+            });
+            bp.guide_chord_sheet = false;
+
+            run_focused(ctx, false, &mut |ctx| {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, view, 1.0, 1.5);
+                let (_, enabled, note, _) = take_trigger_row(SettingsPageLayout::rows(&mut bp, &mut f, ctx, true, false));
+                assert!(!enabled && note == t!("Unavailable while Keyboard settings are inactive or covered."));
+            });
+            assert!(!store_path.exists() && bp.settings.osk_prefs == initial);
+
+            // Live native root: stock row order preserved and prior same-bool visit cannot write.
+            let mut prior_act = None;
+            run_focused(ctx, true, &mut |ctx| {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, view, 1.0, 2.0);
+                let rows = SettingsPageLayout::rows(&mut bp, &mut f, ctx, true, false);
+                let trackpad_idx = rows.iter().position(|r| matches!(r, Row::Info { label, .. } if label == t!("Trackpad Input"))).unwrap();
+                let trigger_idx = rows.iter().position(|r| matches!(r, Row::Toggle { key, .. } if key == "osk-trigger-clicks")).unwrap();
+                let sens_key = dropdowns::keyboard_rails::Kind::Sensitivity.key();
+                let sens_idx = rows.iter().position(|r| matches!(r, Row::Choice { key, .. } if key == sens_key)).unwrap();
+                assert_eq!(trigger_idx, trackpad_idx + 1, "M28G stock order: trigger click follows Trackpad Input");
+                assert_eq!(sens_idx, trigger_idx + 1, "M28G stock order: sensitivity follows trigger click");
+                assert!(rows.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "osk-haptic-strength")));
+                assert!(rows.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == osk_position_dropdown::ROW_KEY)));
+                assert!(rows.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "osk-position-overlay")));
+                let (on, enabled, note, act) = take_trigger_row(rows);
+                assert!(!on && enabled);
+                assert_eq!(note, t!("Use Left and Right Triggers to select highlighted keys under left and right cursors."));
+                prior_act = Some(act);
+            });
+
+            // Reopen Settings with the exact same bool: prior visit must not write or consume press.
+            bp.back(2.5);
+            bp.open_settings_at(KEYBOARD, 3.0);
+            assert_eq!(bp.settings.osk_prefs.trigger_clicks, false);
+            run_focused(ctx, true, &mut |ctx| {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, view, 1.0, 3.0);
+                invoke_act(prior_act.take().unwrap(), &mut bp, &mut f, ctx);
+                assert!(actions.is_empty());
+            });
+            assert!(!store_path.exists() && bp.settings.osk_prefs == initial);
+
+            // Readback failure must not mutate live prefs or publish to context.
+            run_focused(ctx, true, &mut |ctx| {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, view, 1.0, 3.1);
+                let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, ctx);
+                let before = bp.settings.osk_prefs.clone().sanitized();
+                assert!(!apply_trigger_clicks_with(&mut bp, &mut f, ctx, visit, &before, false, |_| {
+                    Err(std::io::ErrorKind::InvalidData.into())
+                }));
+                assert!(matches!(actions.as_slice(), [Action::Toast(msg)]
+                    if msg == t!("Keyboard setting save could not be confirmed.")));
+            });
+            assert_eq!(bp.settings.osk_prefs, initial);
+            assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(initial.clone()));
+
+            // Current visit genuine activation writes, passes explicit readback, and publishes.
+            run_focused(ctx, true, &mut |ctx| {
+                let mut actions = Vec::new();
+                let mut f = make_frame(app, &mut actions, view, 1.0, 3.2);
+                let (_, enabled, _, act) = take_trigger_row(SettingsPageLayout::rows(&mut bp, &mut f, ctx, true, false));
+                assert!(enabled);
+                invoke_act(act, &mut bp, &mut f, ctx);
+                assert!(actions.is_empty());
+            });
+            assert!(bp.settings.osk_prefs.trigger_clicks);
+            let saved_raw = std::fs::read_to_string(&store_path).expect("confirmed trigger_clicks file");
+            assert!(confirms_trigger_readback(&saved_raw, &bp.settings.osk_prefs));
+            assert_eq!(
+                ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),
+                Some(bp.settings.osk_prefs.clone())
+            );
+        });
+    }
+
+    #[test]
+    fn w53_m29i_trigger_clicks_real_paint_activation_and_back_preserves_root() {
+        use crate::bigpicture::Press;
+        with_isolated_keyboard_host(|_, app, _dir| {
+            let store_path = OskPreferences::default_store_path().expect("isolated store path");
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+            let trigger_id = Id::unique(("bp-set-row", KEYBOARD, "osk-trigger-clicks"));
+
+            for (scale, dpr) in [(1.0_f32, 1.0_f32), (1.42, 1.42)] {
+                let _ = std::fs::remove_file(&store_path);
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.open_settings_at(KEYBOARD, 1.0);
+                bp.settings.osk_prefs_loaded = true;
+                bp.settings.osk_prefs = OskPreferences { trigger_clicks: false, ..Default::default() };
+                publish_osk_prefs(&ctx, &bp.settings.osk_prefs);
+                bp.focus.current = Some(trigger_id);
+                bp.settings.last_focus = Some(trigger_id);
+
+                let mut now = 1.0;
+                let mut paint = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, focused: bool, a: bool| {
+                    now += 0.1;
+                    bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
+                    let mut raw = egui::RawInput {
+                        focused,
+                        screen_rect: Some(screen),
+                        time: Some(now),
+                        ..Default::default()
+                    };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                    let mut presses: Vec<_> = a.then_some((Press::A, false)).into_iter().collect();
+                    let mut actions = Vec::new();
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let input = capture_settings_dropdown(bp, ui.ctx(), &mut presses, true, focused);
+                        if input.blocks_background {
+                            bp.focus.pause_frame();
+                        } else {
+                            bp.focus.begin(ui, None, presses.iter().any(|(p, _)| *p == Press::A));
+                        }
+                        presses.clear();
+                        let mut f = make_frame(app, &mut actions, screen, scale, now);
+                        page(bp, ui, &mut f);
+                        draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
+                        bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
+                    });
+                    out.textures_delta.clear();
+                    actions
+                };
+
+                // Settle the real scroll aperture onto the trigger-clicks row before testing activation.
+                app.demo = true;
+                let _ = paint(&mut bp, app, true, false);
+                let settled = bp.scroller("rows").target;
+                bp.scroller("rows").pos = settled;
+                bp.focus.current = Some(trigger_id);
+                let _ = paint(&mut bp, app, true, false);
+
+                // Demo paint + press must not write or consume the first genuine live press.
+                bp.focus.current = Some(trigger_id);
+                let demo_actions = paint(&mut bp, app, true, true);
+                assert!(!bp.settings.osk_prefs.trigger_clicks && !store_path.exists());
+                assert!(demo_actions.iter().any(|a| matches!(a, Action::Toast(_))));
+
+                // Blocked/unfocused paint + press must not write.
+                app.demo = false;
+                bp.focus.current = Some(trigger_id);
+                let _ = paint(&mut bp, app, false, true);
+                assert!(!bp.settings.osk_prefs.trigger_clicks && !store_path.exists());
+
+                // First genuine press on the live native root toggles and persists.
+                bp.focus.current = Some(trigger_id);
+                let _ = paint(&mut bp, app, true, false);
+                bp.focus.current = Some(trigger_id);
+                let live_actions = paint(&mut bp, app, true, true);
+                assert!(live_actions.is_empty());
+                assert!(bp.settings.osk_prefs.trigger_clicks);
+                let raw_saved = std::fs::read_to_string(&store_path).expect("confirmed save after live paint press");
+                assert!(confirms_trigger_readback(&raw_saved, &bp.settings.osk_prefs));
+
+                // B from the focused trigger row returns cleanly to the Keyboard rail and preserves exact root.
+                bp.focus.current = Some(trigger_id);
+                assert!(consume_active_settings_back(&mut bp));
+                assert_eq!(bp.page(), Page::Settings);
+                assert_eq!(bp.settings.section, KEYBOARD);
+                assert_eq!(bp.focus.current, Some(nav_id(KEYBOARD)));
+                assert!(!bp.osk_open());
+            }
+        });
     }
 }
