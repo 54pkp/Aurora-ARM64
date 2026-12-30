@@ -2,9 +2,10 @@
 use super::*;
 use serde::{Deserialize,Serialize};
 use std::io::{self,Read};
+use std::time::{Duration, Instant};
 use std::sync::{
-    Arc, Mutex, TryLockError,
-    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, OnceLock, TryLockError,
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 
@@ -98,6 +99,62 @@ impl PendingWrite {
     }
 }
 
+pub(super) const READ_WINDOW: Duration = Duration::from_secs(2);
+
+impl Receipt {
+    // Historical geometry only. Never return a live choice or a mode intent.
+    pub(super) fn saved_panel(&self, identity: [u8; 32], rotation: &str) -> Option<PanelMode> {
+        if self.version != 1 || self.output != identity || self.rotation != rotation
+            || matches!(self.choice, ModeChoice::Override(size) if size != self.confirmed.into())
+        {
+            return None;
+        }
+        PanelMode::new(self.confirmed, rotation)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PendingRead(Arc<OnceLock<Option<Receipt>>>);
+
+impl PendingRead {
+    pub(super) fn start(deadline: Instant, ctx: egui::Context) -> io::Result<Self> {
+        Self::start_with(deadline, ctx, || read(&client::store::config_dir_for_read().join(BASENAME)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn at_path(deadline: Instant, ctx: egui::Context, path: std::path::PathBuf) -> io::Result<Self> {
+        Self::start_with(deadline, ctx, move || read(&path))
+    }
+
+    fn start_with(deadline: Instant, ctx: egui::Context,
+        load: impl FnOnce() -> io::Result<Option<Receipt>> + Send + 'static) -> io::Result<Self> {
+        // A blocked filesystem must not accumulate threads when the page is
+        // reopened or the guardian reconnects. There is no queued read.
+        static READING: AtomicBool = AtomicBool::new(false);
+        struct Flight;
+        impl Drop for Flight {
+            fn drop(&mut self) { READING.store(false, Ordering::Release); }
+        }
+        READING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        let flight = Flight;
+        let viewport = ctx.viewport_id();
+        let result = Arc::new(OnceLock::new());
+        let inbox = result.clone();
+        std::thread::Builder::new().name("internal-resolution-history".into()).spawn(move || {
+            let record = if Instant::now() < deadline {
+                load().ok().flatten()
+            } else { None };
+            let _ = inbox.set(if Instant::now() < deadline { record } else { None });
+            drop(flight);
+            ctx.request_repaint_of(viewport);
+        })?;
+        Ok(Self(result))
+    }
+
+    pub(super) fn result(&self) -> Option<&Option<Receipt>> { self.0.get() }
+}
+
 fn read(path:&std::path::Path)->io::Result<Option<Receipt>> {
     let meta=match std::fs::symlink_metadata(path) {
         Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e),
@@ -128,11 +185,14 @@ pub(super) fn persist(record:&Receipt,current:impl Fn()->bool)->io::Result<()> {
     static SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
     let _serial=SERIAL.lock().map_err(|_|io::Error::other("internal preference lock unavailable"))?;
     if !current(){return Err(io::ErrorKind::WouldBlock.into());}
-    let path=client::store::config_dir().join(BASENAME);
-    persist_with(record,||read(&path),|new|{
+    persist_at(record, &client::store::config_dir().join(BASENAME), current)
+}
+
+pub(super) fn persist_at(record: &Receipt, path: &std::path::Path, current: impl Fn() -> bool) -> io::Result<()> {
+    persist_with(record,||read(path),|new|{
         if !current(){return Err(io::ErrorKind::WouldBlock.into());}
         let json=serde_json::to_string_pretty(new).map_err(|_|io::ErrorKind::InvalidData)?;
-        display_ergonomics::save_json_atomic_private(&path,&json)
+        display_ergonomics::save_json_atomic_private(path,&json)
     })?;
     if !current(){return Err(io::ErrorKind::WouldBlock.into());}
     Ok(())
@@ -165,7 +225,42 @@ mod tests {
         s=final_state(&r);s.rotation="270".into();assert!(confirmed(&r,&s).is_none());
         s=final_state(&r);s.preferred=Some(Resolution {width:1920,height:1080});
         assert!(confirmed(&r,&s).is_none());
-        assert!(confirmed(&ReviewUi{decision:Some(false),..r},&final_state(&r)).is_none());
+        for unconfirmed in [
+            ReviewUi { decision: Some(false), ..r },
+            ReviewUi { decision: None, ..r },
+            ReviewUi { preview_frame: None, ..r },
+        ] {
+            assert!(confirmed(&unconfirmed, &final_state(&r)).is_none());
+        }
+        for phase in [Phase::Reverted, Phase::Failed] {
+            let mut reverted = final_state(&r);
+            reverted.phase = phase;
+            assert!(confirmed(&r, &reverted).is_none());
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(BASENAME);
+        assert_eq!(read(&path).unwrap(), None);
+        let record = confirmed(&r, &final_state(&r)).unwrap();
+        persist_at(&record, &path, || true).unwrap();
+        let actual = read(&path).unwrap().unwrap();
+        assert_eq!(actual, record);
+        assert_eq!(actual.saved_panel(r.identity, "90").unwrap().label(), "1920 × 1080 @ 120.000 Hz");
+        assert!(actual.saved_panel([4; 32], "90").is_none());
+        assert!(actual.saved_panel(r.identity, "270").is_none());
+        let mut invalid = actual.clone();
+        invalid.version += 1;
+        assert!(invalid.saved_panel(r.identity, "90").is_none());
+        invalid = actual.clone();
+        invalid.choice = ModeChoice::Override(Resolution { width: 720, height: 1280 });
+        assert!(invalid.saved_panel(r.identity, "90").is_none());
+        invalid = actual;
+        invalid.confirmed.mhz = 0;
+        assert!(invalid.saved_panel(r.identity, "90").is_none());
+        for invalid in [b"{".to_vec(), vec![b' '; LIMIT as usize + 1]] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(read(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
     }
     #[test]
     fn w52_internal_resolution_preference_conflict_or_wrong_readback_not_success() {

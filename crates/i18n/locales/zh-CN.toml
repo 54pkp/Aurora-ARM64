@@ -4450,6 +4450,7 @@
 "Connect to hidden network" = "连接到隐藏网络"
 "Disconnect Wi-Fi" = "断开 Wi-Fi"
 "Saved" = "已保存"
+"Last saved" = "上次保存"
 "Auto-sleep on AC" = "接通电源时自动休眠"
 "Automatically sleep after inactivity while plugged in." = "接通电源且无操作一段时间后自动进入休眠。"
 "Auto-sleep on battery" = "使用电池时自动休眠"
