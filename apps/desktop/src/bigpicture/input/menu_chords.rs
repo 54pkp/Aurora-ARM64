@@ -177,6 +177,130 @@ pub(crate) fn take_press(ctx: &Context, pair: &MenuChords, allowed: bool) -> Opt
     })
 }
 
+// A ROOT route must see the frames with no candidate as well: the settings
+// modal, a game, a changed binding, or focus loss can retire a held modifier.
+// Keep only its scoped binding values and state, never raw keyboard contents.
+#[derive(Clone, Default)]
+struct RuntimeHold {
+    route: Option<(ScreenshotUiScope, MenuChords)>,
+    retired_pair: Option<MenuChords>,
+    retire_legacy_tab: bool,
+    frame: Option<u64>,
+    held: bool,
+    waiting: bool,
+    await_modifier_release: bool,
+}
+
+fn modified_batch(held: Modifiers, events: &[Event]) -> bool {
+    held != Modifiers::NONE || events.iter().any(|event| match event {
+        Event::ModifiersChanged(mods) | Event::Key { modifiers: mods, .. }
+        | Event::PointerButton { modifiers: mods, .. }
+        | Event::MouseWheel { modifiers: mods, .. } => *mods != Modifiers::NONE,
+        _ => false,
+    })
+}
+
+impl RuntimeHold {
+    fn retire(&mut self, pair: Option<&MenuChords>) {
+        self.waiting = true;
+        if let Some(pair) = pair {
+            self.retire_legacy_tab |= pair.matches(Key::Tab, Modifiers::SHIFT).is_some();
+            if self.retired_pair.is_none() {
+                self.retired_pair = Some(pair.clone());
+            }
+        }
+    }
+
+    fn clear_hold(&mut self) {
+        self.waiting = false;
+        self.await_modifier_release = false;
+        self.retired_pair = None;
+        self.retire_legacy_tab = false;
+    }
+}
+
+/// Observe the exact ROOT owner and committed configuration on every
+/// first pass. Ineligible surfaces are observed only; their events stay
+/// with their original owner. If a modifier hold has been retired, even
+/// another mapped key cannot dispatch until an eligible quiet frame.
+pub(crate) fn take_scoped_press(ctx: &Context,
+    route: Option<(ScreenshotUiScope, &MenuChords)>) -> Option<Press>
+{
+    if ctx.viewport_id() != ViewportId::ROOT || ctx.current_pass_index() != 0
+        || ctx.will_discard()
+    { return None; }
+    let route = route.filter(|(_, pair)| pair.valid());
+    let id = Id::unique("w52-menu-chord-runtime-hold-root");
+    let frame = ctx.cumulative_frame_nr();
+    let mut state = ctx.data(|d| d.get_temp::<RuntimeHold>(id)).unwrap_or_default();
+    if state.frame == Some(frame) { return None; }
+    let changed = state.route.as_ref().map(|(owner, pair)| (*owner, pair)) != route;
+    let gap = state.frame.is_none_or(|old| old.checked_add(1) != Some(frame));
+    let (held, modified, key_down, lost, released) = ctx.input(|i| (
+        i.modifiers != Modifiers::NONE,
+        modified_batch(i.modifiers, &i.events),
+        i.events.iter().any(|event| matches!(event, Event::Key { pressed: true, .. })),
+        !i.raw.focused || i.viewport().focused == Some(false) || i.viewport().minimized == Some(true)
+            || i.raw.events.iter().any(|event| matches!(event, Event::WindowFocused(false)))
+            || i.events.iter().any(|event| matches!(event, Event::WindowFocused(false))),
+        i.events.iter().any(|event| matches!(event, Event::ModifiersChanged(mods) if *mods == Modifiers::NONE)),
+    ));
+    if lost && (state.held || modified) || gap && state.held {
+        // egui can clear its held snapshot on focus loss without receiving
+        // a release. Do not mistake that synthetic neutral value for a
+        // physical release across a missing or disconnected ROOT frame.
+        state.await_modifier_release = true;
+    }
+    if !lost && released && !held {
+        state.await_modifier_release = false;
+    }
+    if lost || ((changed || gap || route.is_none()) && (state.held || modified)) {
+        let previous = state.route.as_ref().map(|(_, pair)| pair.clone());
+        state.retire(previous.as_ref());
+        state.retire(route.map(|(_, pair)| pair));
+    }
+    if changed {
+        state.route = route.map(|(owner, pair)| (owner, pair.clone()));
+    }
+    state.frame = Some(frame);
+    state.held = held;
+
+    let press = if let Some((_, pair)) = route {
+        if state.waiting {
+            // Retire only the configured chord(s) and any old Shift+Tab
+            // binding that could otherwise turn into the legacy shoulder.
+            // Never suppress fixed, text/private, or unmodified owners.
+            ctx.input_mut(|i| i.events.retain(|event| {
+                let Event::Key { key, pressed: true, modifiers, .. } = event else { return true; };
+                !(pair.matches(*key, *modifiers).is_some()
+                    || state.retired_pair.as_ref().is_some_and(|p| p.matches(*key, *modifiers).is_some())
+                    || state.retire_legacy_tab && *key == Key::Tab && *modifiers == Modifiers::SHIFT)
+            }));
+            if !lost && !modified && !key_down && !state.await_modifier_release {
+                state.clear_hold();
+            }
+            None
+        } else {
+            // A matching edge spends the hold even if a competing menu
+            // edge, or the caller's real pad/pointer batch, wins this frame.
+            let matched = ctx.input(|i| i.events.iter().any(|event| matches!(event,
+                Event::Key { key, pressed: true, modifiers, .. }
+                    if pair.matches(*key, *modifiers).is_some())));
+            let action = take_press(ctx, pair, true);
+            if matched { state.retire(Some(pair)); }
+            action
+        }
+    } else { None };
+    if route.is_some() && state.waiting && !held && !lost
+        && !state.await_modifier_release {
+        // Ensure an idle launcher paints the quiet frame after a mixed
+        // press/release batch, instead of waiting for a new candidate.
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    press
+}
+
 fn take_events(events: &mut Vec<Event>, pair: &MenuChords) -> Option<Press> {
     let mut accepted = None;
     let mut count = 0;
@@ -388,6 +512,119 @@ mod tests {
         Event::Key { key, physical_key: None, pressed: true, repeat,
             modifiers: Modifiers { shift, ctrl, command: ctrl, ..Modifiers::NONE } }
     }
+    fn runtime_key(key: Key, mods: Modifiers, pressed: bool) -> Event {
+        Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods }
+    }
+
+    fn runtime_frame(ctx: &Context, route: Option<(ScreenshotUiScope, &MenuChords)>,
+        events: Vec<Event>, focused: bool, competing: bool) -> (Option<Press>, Vec<Event>)
+    {
+        let mut result = (None, Vec::new());
+        ctx.run_ui(egui::RawInput { events, focused, ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            // Mirrors the actual ROOT pad/pointer gate, but the only target
+            // is a fake dispatcher returning its action and remaining keys.
+            result.0 = take_scoped_press(ctx, route).filter(|_| !competing);
+            result.1 = ctx.input(|i| i.events.clone());
+            assert_eq!(take_scoped_press(ctx, route), None);
+        }).textures_delta.clear();
+        result
+    }
+
+    #[test]
+    fn w52_runtime_hold_modal_and_binding_change_retire_old_and_new_keys() {
+        let ctx = Context::default();
+        let owner = ScreenshotUiScope::synthetic(42, 1, Some(2));
+        let pair = MenuChords::default();
+        let mut changed = pair.clone();
+        changed.set(Which::Guide, Chord::new(Key::J, true, false, false));
+        let old = |key| runtime_key(key, Modifiers::SHIFT, true);
+        let release = || Event::ModifiersChanged(Modifiers::NONE);
+        let route = Some((owner, &pair));
+        let new = Some((owner, &changed));
+
+        runtime_frame(&ctx, route, vec![], true, false);
+        runtime_frame(&ctx, route, vec![Event::ModifiersChanged(Modifiers::SHIFT)], true, false);
+        let blocked = runtime_frame(&ctx, None, vec![old(Key::J)], true, false);
+        assert!(blocked.1.contains(&old(Key::J))); // the editor/game still owns its input
+        // A new committed binding and a retired old Tab cannot become
+        // either a menu press or the legacy shoulder when the editor closes.
+        let (sent, remaining) = runtime_frame(&ctx, new, vec![old(Key::Tab), old(Key::J)], true, false);
+        assert_eq!(sent, None);
+        assert!(!remaining.iter().any(|event| matches!(event,
+            Event::Key { key: Key::Tab | Key::J, pressed: true, .. })));
+        runtime_frame(&ctx, new, vec![
+            runtime_key(Key::Tab, Modifiers::SHIFT, false),
+            runtime_key(Key::J, Modifiers::SHIFT, false), release()], true, false);
+        runtime_frame(&ctx, new, vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, new, vec![
+            Event::ModifiersChanged(Modifiers::SHIFT), old(Key::J)], true, false).0, Some(Press::Guide));
+    }
+
+    #[test]
+    fn w52_runtime_hold_focus_loss_without_release_waits_for_explicit_neutral() {
+        let ctx = Context::default();
+        let owner = ScreenshotUiScope::synthetic(42, 1, Some(2));
+        let pair = MenuChords::default();
+        let route = Some((owner, &pair));
+        let tab = || runtime_key(Key::Tab, Modifiers::SHIFT, true);
+        runtime_frame(&ctx, route, vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, route, vec![
+            Event::ModifiersChanged(Modifiers::SHIFT), tab()], true, false).0, Some(Press::Guide));
+        // The focus transition clears egui's held snapshot, but the hardware
+        // release never made it to ROOT. A regained idle pass is not proof.
+        let (sent, remaining) = runtime_frame(&ctx, route,
+            vec![Event::WindowFocused(false), tab()], false, false);
+        assert_eq!(sent, None);
+        assert!(!remaining.iter().any(|event| matches!(event,
+            Event::Key { key: Key::Tab, pressed: true, .. })));
+        runtime_frame(&ctx, route, vec![Event::WindowFocused(true)], true, false);
+        runtime_frame(&ctx, route, vec![], true, false);
+        let (sent, remaining) = runtime_frame(&ctx, route, vec![tab()], true, false);
+        assert_eq!(sent, None);
+        assert!(!remaining.iter().any(|event| matches!(event,
+            Event::Key { key: Key::Tab, pressed: true, .. })));
+        runtime_frame(&ctx, route, vec![runtime_key(Key::Tab, Modifiers::SHIFT, false),
+            Event::ModifiersChanged(Modifiers::NONE)], true, false);
+        runtime_frame(&ctx, route, vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, route, vec![
+            Event::ModifiersChanged(Modifiers::SHIFT), tab()], true, false).0, Some(Press::Guide));
+    }
+
+    #[test]
+    fn w52_runtime_hold_guide_qam_and_competing_pad_spend_only_their_own_hold() {
+        let ctx = Context::default();
+        let owner = ScreenshotUiScope::synthetic(42, 1, Some(2));
+        let base = MenuChords::default();
+        let pair = base.replaced(Which::Guide, Chord::new(Key::J, true, false, false)).unwrap()
+            .replaced(Which::Quick, Chord::new(Key::K, true, false, false)).unwrap();
+        let route = Some((owner, &pair));
+        let down = |key| runtime_key(key, Modifiers::SHIFT, true);
+        let up = |key| runtime_key(key, Modifiers::SHIFT, false);
+        runtime_frame(&ctx, route, vec![], true, false);
+        // Real legacy QAM has precedence over the configured candidate and
+        // still sees its key; a second configured candidate cannot reuse it.
+        let (sent, remaining) = runtime_frame(&ctx, route, vec![
+            Event::ModifiersChanged(Modifiers::SHIFT), down(Key::J),
+            runtime_key(Key::F2, Modifiers::NONE, true)], true, false);
+        assert_eq!(sent, None);
+        assert!(remaining.iter().any(|event| matches!(event, Event::Key { key: Key::F2, .. })));
+        assert_eq!(runtime_frame(&ctx, route, vec![down(Key::K)], true, false).0, None);
+        runtime_frame(&ctx, route, vec![up(Key::J), up(Key::K), Event::ModifiersChanged(Modifiers::NONE)], true, false);
+        runtime_frame(&ctx, route, vec![], true, false);
+        // A real pad/pointer batch defeats mapped Guide; reusing its hold to
+        // trigger QAM later is also disallowed. A fresh hold may route QAM.
+        assert_eq!(runtime_frame(&ctx, route, vec![
+            Event::ModifiersChanged(Modifiers::SHIFT), down(Key::J)], true, true).0, None);
+        assert_eq!(runtime_frame(&ctx, route, vec![down(Key::K)], true, false).0, None);
+        runtime_frame(&ctx, route, vec![up(Key::J), up(Key::K), Event::ModifiersChanged(Modifiers::NONE)], true, false);
+        runtime_frame(&ctx, route, vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, route, vec![
+            Event::ModifiersChanged(Modifiers::SHIFT), down(Key::K)], true, false).0, Some(Press::QuickAccess));
+        assert_eq!(runtime_frame(&ctx, route, vec![down(Key::J)], true, false).0, None);
+    }
+
     #[test]
     fn w52_fixed_action_chords_preserve_legacy_pair_and_contextual_overlay_share() {
         let defaults=MenuChords::default();
