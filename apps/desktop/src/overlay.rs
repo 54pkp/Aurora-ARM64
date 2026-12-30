@@ -3826,6 +3826,17 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
             && app.state.launching.is_none()
             && !app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching));
         let launcher_shot = same_account && idle && origin_app == 0 && launch.is_none();
+        if let ShotOrigin::NativeGameFrame { ticket } = source {
+            // A successful result from the sealed native publisher is bound
+            // to the original full owner, login and game ticket. Do this
+            // BEFORE receipt log/debounce/gallery/toast, not just at paint.
+            let (login_generation,game_instance)=app.qam_identity_epochs();
+            if app.demo || app.state.phase!=client::state::Phase::LoggedIn
+                || !key.native_receipt_context(ticket.identity,app.state.steam_id,
+                    app.state.launch_epoch,login_generation,current,idle,
+                    app.state.playing,app.state.playing_revision,game_instance)
+            {continue;}
+        }
         let receipt_now = Instant::now();
         let ended = app.overlay.post_game_shots.accepts_ended(origin_app, origin_account, launch,
             current_account, idle, receipt_now);
@@ -4822,14 +4833,27 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
             && shot_route::allowed(ticket, &scope, Instant::now());
         let res = (|| {
             if !allowed() { return Err(t!("Screenshot save worker stopped.").into()); }
-            screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, true, false)
+            let expected=screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, true, false)
                 .map_err(|e| e.detail())?;
-            let png = screenshot_receipts::capture_game_only_png(&scope, &allowed)?;
-            // The native function revalidates its own scene around every frame
-            // and encode. Revalidate ROOT/parent/request again before any save.
-            if !allowed() { return Err(t!("Screenshot save worker stopped.").into()); }
-            screenshot_receipts::save_local_screenshot_png(&steam_root, account_id, app_id, true, false, &png)
-                .map_err(|e| e.detail())
+            let mut captured=screenshot_receipts::capture_game_only_png(&scope,&allowed)?;
+            let png=captured.take_png().ok_or_else(||t!("Screenshot save worker stopped.").to_owned())?;
+            // Preserve the same lossless game PNG. The original live
+            // compositor snapshot owns the frame through preparation and
+            // final publication; never re-acquire from a newer window.
+            let prepared=client::ingame::prepare_native_shot_png(png)
+                .map_err(|_|t!("Screenshot save worker stopped.").to_owned())?;
+            if !allowed()||!captured.is_live(){return Err(t!("Screenshot save worker stopped.").into());}
+            shot_route::commit_native_save(ticket,&scope,|scope_allowed|{
+                let final_allowed=||!tx.is_closed()&&Instant::now()<deadline
+                    && client::ingame::parent_screenshot_allowed()
+                    && captured.is_live()&&scope_allowed();
+                if !final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+                let target=screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false)
+                    .map_err(|e|e.detail())?;
+                if target!=expected||!final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+                client::ingame::publish_prepared_native_shot_png(&target,prepared,&final_allowed)
+                    .map_err(|_|t!("Screenshot save worker stopped.").to_owned())
+            })
         })();
         shot_route::finish(ticket);
         let _ = tx.send(res);
