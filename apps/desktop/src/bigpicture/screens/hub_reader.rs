@@ -497,6 +497,7 @@ fn reader_input(
     // return anchor on an early A or stale pointer edge. A new move or a
     // fresh contact on a witnessed parent row can take over.
     if reader.requested_focus.is_some()
+        && !reader.view.reader_list_return_pending()
         && presses.iter().any(|&(p,_)|matches!(p,Press::Move(_)))
         && reader.actions.as_ref().is_some_and(|paint|
             paint.frame.checked_add(1)==Some(frame) && !paint.rows.is_empty())
@@ -702,6 +703,12 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         scroll_delta, body_input, uninterrupted, held || release || pointer_down.is_some(),
         bp.focus.moved, &mut reader.requested_focus,
     );
+    let manual_scroll = body_input && uninterrupted
+        && (scroll_delta != 0.0 || ctx.input(|i| i.smooth_scroll_delta.y != 0.0
+            || (i.pointer.primary_down() && i.pointer.delta() != egui::Vec2::ZERO)));
+    if reader.view.discard_reader_list_return(visit.key(), &f.app.state, manual_scroll) {
+        reader.requested_focus = None;
+    }
     if !body_input {child.disable();}
     let physical_search_key=body_input && editing && uninterrupted && ctx.input(|i|i.events.iter().any(|e|
         matches!(e,egui::Event::Key{key:egui::Key::Enter|egui::Key::Escape,pressed:true,repeat:false,modifiers,..} if modifiers.is_none())));
@@ -716,6 +723,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     // a different row cannot enqueue an early retry before that A resolves.
     let controller_confirm_pending = confirm.is_some();
     let desired = reader.requested_focus;
+    let return_pending = reader.view.reader_list_return_waiting(visit.key(), &f.app.state);
     let mut recovered = false;
     let mut pointer_replaced_anchor = false;
     let mut controller_admitted=false;
@@ -751,7 +759,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
                 desired, response.id, response.rect, stable, pointer_down,
             );
             pointer_replaced_anchor |= replaces;
-            if desired == Some(response.id) && !recovered && !pointer_replaced_anchor {
+            if !return_pending && desired == Some(response.id) && !recovered && !pointer_replaced_anchor {
                 restore_focus(bp, desired);
                 if !fully_shown {response.scroll_to_me(Some(egui::Align::Center));}
                 recovered=fully_shown;
@@ -827,6 +835,9 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     reader.actions=Some(painted);
     if recovered || pointer_replaced_anchor {
         reader.requested_focus = None;
+    }
+    if pointer_replaced_anchor {
+        reader.view.discard_reader_list_return(visit.key(), &f.app.state, true);
     }
 
     let out = if let Some(mut keyboard) = reader.keyboard.take() {
