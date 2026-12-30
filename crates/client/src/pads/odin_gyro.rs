@@ -739,10 +739,18 @@ pub(super) mod evidence {
 
         pub(super) fn discard_same_report(&mut self) { self.same_report = None; }
 
-        pub(super) fn take(&mut self, generation: u64, now: Instant) -> Option<OdinGyroSample> {
-            let (event, expires) = self.sample.take()?;
+        // Inspect exactly the same, still-live IMU observation as take(),
+        // without consuming a game sample or granting an output capability.
+        pub(super) fn current_sample(&self, generation: u64, now: Instant) -> Option<OdinGyroSample> {
+            let (event, expires) = self.sample?;
             (event.generation == generation && event.received_at <= now && now < expires)
                 .then_some(event)
+        }
+
+        pub(super) fn take(&mut self, generation: u64, now: Instant) -> Option<OdinGyroSample> {
+            let event = self.current_sample(generation, now);
+            self.sample = None;
+            event
         }
     }
 
@@ -1787,6 +1795,38 @@ mod tests {
             Waiting
         );
         assert_eq!(t.action(Cancel), Idle);
+    }
+
+    #[test]
+    fn m27a_odin_game_repeated_transport_cannot_renew_bias_or_consume_motion() {
+        use super::{OdinGyroCalibration::*, OdinGyroCalibrationAction::*, game::GameBias};
+        let mut t = Trial::new();
+        let mut bias = GameBias::default();
+        assert_eq!(bias.control(Start, Some(77), t.now), Waiting);
+        bias.reconcile(Some(77), t.now, true);
+        for _ in 0..121 {
+            let d = if t.seq % 2 == 0 { 1 } else { -1 };
+            assert!(t.next_game(&mut bias, [3 + d, 4, 5], [d, 0, 16384], 16));
+        }
+        assert!(matches!(bias.state(), Applied { .. }));
+        // The renewal check does not take the consumer's sole sample.
+        assert!(t.events.current_sample(7, t.now).is_some());
+        assert!(t.events.take(7, t.now).is_some());
+        assert!(t.events.take(7, t.now).is_none());
+        let held = if t.seq % 2 == 1 { [4, 4, 5] } else { [2, 4, 5] };
+        for _ in 0..14 {
+            assert!(t.next_game(&mut bias, held, [0; 3], 10));
+            assert!(t.events.current_sample(7, t.now).is_none());
+        }
+        assert!(matches!(bias.state(), Applied { .. }));
+        assert!(t.next_game(&mut bias, held, [0; 3], 10));
+        assert_eq!(bias.state(), Idle, "transport repeats must not extend the last real sample");
+        assert!(t.next_game(&mut bias, [9, 4, 5], [0; 3], 10));
+        assert_eq!(bias.state(), Idle, "new motion is not a new calibration request");
+        let scale = 2000. / 32768.;
+        assert_eq!(t.events.take(7, t.now).unwrap().degrees_per_second,
+            [9. * scale, 5. * scale, -4. * scale]);
+        assert!(!bias.bias().calibrated);
     }
 
     #[test]
