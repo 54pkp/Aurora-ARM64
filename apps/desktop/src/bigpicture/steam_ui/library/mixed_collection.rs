@@ -32,11 +32,14 @@ pub(crate) struct Plan<K> {
     pub rows: Vec<Candidate<K>>,
     pub ranked: usize,
     index: HashMap<Id, usize>,
+    // Immutable identity-only order. A focus bookmark shares this allocation
+    // across paints, retaining no catalogue, art or mutable member data.
+    order: std::sync::Arc<[Id]>,
 }
 
 impl<K> Default for Plan<K> {
     fn default() -> Self {
-        Self { rows: Vec::new(), ranked: 0, index: HashMap::new() }
+        Self { rows: Vec::new(), ranked: 0, index: HashMap::new(), order: Default::default() }
     }
 }
 impl<K: Clone + Eq + Ord + Hash> Plan<K> {
@@ -65,7 +68,15 @@ impl<K: Clone + Eq + Ord + Hash> Plan<K> {
         });
         let ranked=rows.partition_point(|r|r.rank!=Rank::Unknown);
         let index=rows.iter().enumerate().map(|(i,r)|(r.focus,i)).collect();
-        Self { rows, ranked, index }
+        let order = rows.iter().map(|r| r.focus).collect::<std::sync::Arc<[Id]>>();
+        Self { rows, ranked, index, order }
+    }
+    fn retained_focus(&self, previous: &[Id], wanted: Id) -> Option<Id> {
+        // All rows are already unique by key, source and focus. Only an
+        // actually retained member can replace the old member, never a new
+        // card with the same ordinal or title.
+        crate::bigpicture::screens::library_search::Gap16Facets::retained_neighbor(
+            previous, wanted, self.order.iter().copied())
     }
     pub(crate) fn index(&self,id:Id)->Option<usize>{self.index.get(&id).copied()}
     pub(crate) fn by_focus(&self,id:Id)->Option<&Candidate<K>>{self.rows.get(self.index(id)?)}
@@ -154,6 +165,14 @@ mod native {
     }
 
     #[derive(Clone)]
+    struct FocusOrder {
+        scope: LibraryGridFocusScope,
+        collection: CollectionKey,
+        selected: Id,
+        ids: std::sync::Arc<[Id]>,
+    }
+
+    #[derive(Clone)]
     struct ReturnRoute {
         scope:LibraryGridFocusScope,
         collection:CollectionKey,
@@ -170,7 +189,9 @@ mod native {
         let plan=&model.typed_members.plan;
         let body=clip.intersect(input.view);
         let observation_key=Id::unique(("bp-steam-library-repacked-focus",bp.in_game()));
-        let return_key=Id::unique(("bp-mixed-collection-return",ui.ctx().viewport_id(),bp.in_game()));
+        let viewport=ui.ctx().viewport_id();
+        let order_key=Id::unique(("bp-mixed-collection-focus-order",viewport,bp.in_game()));
+        let return_key=Id::unique(("bp-mixed-collection-return",viewport,bp.in_game()));
         let interactive=bp.library_filter_drawer.is_none()&&grid_focus_interactive(ui,model,body);
         let old_return=ui.data(|d|d.get_temp::<ReturnRoute>(return_key));
         let mut restored=false;
@@ -181,12 +202,19 @@ mod native {
             {
                 ui.data_mut(|d|d.remove::<ReturnRoute>(return_key));
                 bp.focus.take_press();bp.focus.suppress_drawer_pointer();
-                // Only the still-present exact member and same raw route can
-                // rebind the host's return. Removed/replaced members go Back.
-                let current=plan.by_focus(ticket.typed).filter(|r|r.key==ticket.member && r.return_route==Some(ticket.raw));
-                bp.focus.current=Some(current.map_or_else(||collection_back_id(collection,Some(scope)),|r|r.focus));
+                // Rebind the old *typed* opener before checking the previous
+                // observation. A missing member may return to its old stable
+                // neighbor, but an inconsistent surviving route goes Back.
+                let current=plan.by_focus(ticket.typed);
+                bp.focus.current=Some(match current {
+                    Some(r) if r.key!=ticket.member || r.return_route!=Some(ticket.raw) =>
+                        collection_back_id(collection,Some(scope)),
+                    _ => ticket.typed,
+                });
                 bp.focus.by_pointer=false;bp.focus.moved=false;restored=true;
-            } else {
+            } else if interactive || ticket.scope.login!=scope.login
+                || ticket.scope.parent.owner!=scope.parent.owner || ticket.collection!=*collection
+                || ticket.scope.parent.epoch.wrapping_add(2)!=scope.parent.epoch {
                 // If still on the same parent at its next paint, dispatch
                 // never opened this detail. Do not keep a speculative ticket.
                 ui.data_mut(|d|d.remove::<ReturnRoute>(return_key));
@@ -196,15 +224,23 @@ mod native {
         let returning=interactive&&cached.as_ref().is_some_and(|old|
             old.is_detail_return(Some(scope),model.active_tab,Some(collection),bp.focus.current));
         let old=cached.filter(|old|returning||old.matches(Some(scope),model.active_tab,Some(collection)));
+        let previous_order=ui.data(|d|d.get_temp::<FocusOrder>(order_key))
+            .filter(|order|old.as_ref().is_some_and(|old|
+                old.scope==Some(order.scope) && order.collection==*collection
+                && old.focused.is_some_and(|(id,_)|id==order.selected)));
         if returning {bp.focus.take_press();bp.focus.suppress_drawer_pointer();}
         if plan.rows.is_empty() {
             if interactive {
-                bp.focus.take_press();
-                if bp.focus.current.is_some_and(|id|old.as_ref().is_some_and(|old|old.focused.is_some_and(|(prior,_)|prior==id))) {
-                    bp.focus.current=Some(collection_back_id(collection,Some(scope)));
-                    bp.focus.by_pointer=false;
+                // Keep the last genuine identity-only order through an actual
+                // empty filter result, not loading/offline/another visit.
+                if let Some(mut order)=previous_order.as_ref().filter(|_|
+                    !model.loading_library&&!model.offline_library_empty).cloned() {
+                    order.scope=scope;
+                    ui.data_mut(|d|d.insert_temp(order_key,order));
+                } else {
+                    ui.data_mut(|d|d.remove::<FocusOrder>(order_key));
                 }
-                ui.data_mut(|d|d.remove::<LibraryGridFocusObservation>(observation_key));
+                observe_empty_grid(bp,ui,model,Some(scope),observation_key,old);
             }
             let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-empty",false);
             let result=draw_empty_state(bp,ui,left,top,width,body,model,s,&mut activation);
@@ -230,20 +266,37 @@ mod native {
         let manual_tail=!bp.focus.moved&&old.as_ref().is_some_and(|old|old.manual_owner.is_some())
             &&{let sc=bp.scroller("page");(sc.pos-sc.target).abs()>0.5};
         let manual=reported_scroll||manual_tail;
-        let mut focused=bp.focus.current.and_then(|id|plan.index(id).map(|i|(id,i)));
-        let old_removed=interactive&&focused.is_none()&&old.as_ref().and_then(|old|old.focused)
-            .is_some_and(|(id,_)|bp.focus.current==Some(id));
-        if old_removed {
+        // A typed row may return at a different ordinal. Only recover its
+        // original member identity; a new occupant is never an opener.
+        let empty_return=if interactive && quiet_grid_refill(bp,ui,input) {
+            old.as_ref().and_then(|old|old.after_empty(bp.focus.current,bp.focus.by_pointer))
+        } else {None};
+        let recover_member=|id| {
+            if plan.index(id).is_some() { Some(id) }
+            else { previous_order.as_ref().and_then(|order|plan.retained_focus(&order.ids,id)) }
+        };
+        if let Some(id)=empty_return {
             bp.focus.take_press();bp.focus.suppress_drawer_pointer();
-            bp.focus.current=Some(collection_back_id(collection,Some(scope)));
+            bp.focus.current=Some(recover_member(id).unwrap_or_else(||collection_back_id(collection,Some(scope))));
             bp.focus.by_pointer=false;bp.focus.moved=false;
-            focused=None;
         }
-        let jump=if !model.search_open&&input.lt!=input.rt&&!restored&&!returning {
+        let mut focused=bp.focus.current.and_then(|id|plan.index(id).map(|i|(id,i)));
+        let pointer_gesture=ui.input(|i|i.pointer.any_down()||i.pointer.any_pressed()||i.pointer.any_released());
+        let removed_id=old.as_ref().and_then(|old|old.focused).map(|(id,_)|id)
+            .filter(|id|bp.focus.current==Some(*id));
+        let old_removed=interactive&&focused.is_none()&&removed_id.is_some();
+        if old_removed && (!pointer_gesture||returning||restored) {
+            bp.focus.take_press();bp.focus.suppress_drawer_pointer();
+            bp.focus.current=Some(removed_id.and_then(recover_member)
+                .unwrap_or_else(||collection_back_id(collection,Some(scope))));
+            bp.focus.by_pointer=false;bp.focus.moved=false;
+            focused=bp.focus.current.and_then(|id|plan.index(id).map(|i|(id,i)));
+        }
+        let jump=if !model.search_open&&input.lt!=input.rt&&!restored&&!returning&&empty_return.is_none()&&!old_removed {
             packed.jump(focused.map(|(_,i)|i),input.rt,(body.height()/stride).floor().max(1.0) as usize)
         }else{None};
         let (recovering,manual_owner)=if interactive {
-            recover_repacked_game_focus(bp,ui,old.as_ref(),focused,tile,top,body,manual,jump.is_some(),returning||restored)
+            recover_repacked_game_focus(bp,ui,old.as_ref(),focused,tile,top,body,manual,jump.is_some(),returning||restored||empty_return.is_some()||old_removed)
         }else{(None,None)};
         if !model.search_open&&bp.focus.current.is_none(){bp.preferred=Some(plan.rows[0].focus);}
         let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-collection-mixed",jump.is_some());
@@ -257,7 +310,7 @@ mod native {
             if qa.is_positive(){crate::bigpicture::qa_state::record_focus_label(r.focus,qa,name);}
             if recovering==Some(r.focus)&&manual&&hit.focused{bp.focus.moved=false;}
             let allowed=activation.allow(bp,ui,r.focus.with((&r.key,r.return_route)),hit_rect,body,&hit);
-            if allowed&&!restored&&!returning&&!old_removed&&recovering!=Some(r.focus)&&action.is_none()&&r.key.valid(collection.owner()){
+            if allowed&&!restored&&!returning&&empty_return.is_none()&&!old_removed&&recovering!=Some(r.focus)&&action.is_none()&&r.key.valid(collection.owner()){
                 action=Some(LibraryAction::OpenCollectionMember{collection:collection.clone(),member:r.key.clone()});
                 if let Some(raw)=r.return_route {
                     ui.data_mut(|d|d.insert_temp(return_key,ReturnRoute{scope,collection:collection.clone(),typed:r.focus,member:r.key.clone(),raw}));
@@ -271,13 +324,20 @@ mod native {
         let focus=bp.focus.current;
         if interactive {
             let index=focus.and_then(|id|plan.index(id));
-            ui.data_mut(|d|d.insert_temp(observation_key,LibraryGridFocusObservation{
+            let bookmark=focus.zip(index).map(|(selected,_)|FocusOrder{
+                scope,collection:collection.clone(),selected,ids:plan.order.clone(),
+            });
+            ui.data_mut(|d| {
+                if let Some(bookmark)=bookmark {d.insert_temp(order_key,bookmark);}
+                else {d.remove::<FocusOrder>(order_key);}
+                d.insert_temp(observation_key,LibraryGridFocusObservation{
                 scope:Some(scope),tab:model.active_tab,collection:Some(collection.clone()),
                 focused:focus.zip(index.map(|i|tile(i).top()-top)),geometry:index.map(|i|(tile(i),body)),
                 anchor:index.and_then(|i|crate::bigpicture::screens::library_search::GridAnchor::at(i,plan.rows.len(),|n|plan.rows[n].focus)),
                 revealing:recovering.filter(|id|Some(*id)==focus),manual_owner:manual_owner.filter(|id|Some(*id)==focus),
                 opened_detail:action.is_some(),empty:false,
-            }));
+                });
+            });
         }
         activation.finish(ui);
         visible.sort_by_key(|(i,_,_)|Some(plan.rows[*i].focus)==focus);
@@ -355,6 +415,33 @@ mod tests{
         let mut same_source=row(Source::Shortcut(2),2,"Different entity",Rank::Title);
         same_source.return_route=Some(Id::new("route"));
         assert!(Plan::build(vec![after.rows[0].clone(),same_source]).rows.is_empty());
+    }
+    #[test]
+    fn w52_mixed_focus_repack_uses_retained_typed_identity_not_name_or_ordinal() {
+        let long="同じタイトル — Очень длинное имя — très longue";
+        let before=Plan::build(vec![
+            row(Source::Steam(0),1,long,Rank::Recent(30)),
+            row(Source::Shortcut(0),1,long,Rank::Recent(20)),
+            row(Source::Steam(1),2,long,Rank::Recent(10)),
+            row(Source::Steam(2),3,long,Rank::Unknown),
+        ]);
+        let wanted=before.rows[1].focus;
+        let after=Plan::build(vec![
+            row(Source::Steam(0),99,long,Rank::SteamOrder(0)),
+            row(Source::Steam(1),2,long,Rank::SteamOrder(1)),
+            row(Source::Shortcut(0),1,long,Rank::Unknown),
+            row(Source::Steam(2),1,long,Rank::Unknown),
+        ]);
+        assert_eq!(after.retained_focus(&before.order,wanted),Some(wanted));
+        let after=Plan::build(vec![
+            row(Source::Steam(0),99,long,Rank::SteamOrder(0)),
+            row(Source::Steam(1),2,long,Rank::SteamOrder(1)),
+            row(Source::Steam(2),1,long,Rank::Unknown),
+        ]);
+        assert_eq!(after.retained_focus(&before.order,wanted),Some(before.rows[2].focus));
+        let unrelated=Plan::build(vec![row(Source::Steam(0),99,long,Rank::Title)]);
+        assert_eq!(unrelated.retained_focus(&before.order,wanted),None);
+        assert_eq!(Plan::<(u8,u32)>::default().retained_focus(&before.order,wanted),None);
     }
     #[test]
     fn w52_mixed_plan_sparse_pack_exact_last_row_and_unranked_heading(){
