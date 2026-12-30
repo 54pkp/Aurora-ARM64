@@ -561,6 +561,7 @@ pub(crate) struct StopReadbackIdentity<T>(T);
 pub(crate) enum GameStopReview<T = client::StopReviewTicket> {
     Legacy,
     Reviewed(T),
+    ForceReviewed(client::ForceExitReviewTicket),
     /// An informational native Exit prompt never carries command authority.
     Informational { submitted: bool, receipt: Option<StopReadbackIdentity<T>> },
 }
@@ -578,6 +579,7 @@ impl<T: Copy + Eq> GameStopReview<T> {
         match self {
             Self::Legacy => !required && live.is_none(),
             Self::Reviewed(original) => live == Some(original),
+            Self::ForceReviewed(_) => false, // specialised comparison below
             Self::Informational { .. } => required,
         }
     }
@@ -595,7 +597,7 @@ impl<T: Copy + Eq> GameStopReview<T> {
                 *self = Self::Informational { submitted: true, receipt: Some(StopReadbackIdentity(ticket)) };
                 Some(original)
             }
-            Self::Informational { .. } => None,
+            Self::ForceReviewed(_) | Self::Informational { .. } => None,
         }
     }
 }
@@ -660,14 +662,33 @@ impl GameStopReview {
     }
 
     pub(crate) fn capture_with_info(state: &client::State, app: AppId) -> Option<Self> {
-        Self::capture(state, app).or_else(|| (Self::native_ticket_required(state, app)
+        Self::capture(state, app)
+            .or_else(|| Self::native_ticket_required(state, app)
+                .then(|| state.force_exit_review_ticket(app).map(Self::ForceReviewed)).flatten())
+            .or_else(|| (Self::native_ticket_required(state, app)
             && state.playing == Some(app)).then(|| Self::Informational {
                 submitted: false, receipt: Self::current_exit_outcome(state, app).map(|(ticket, _)| StopReadbackIdentity(ticket)),
             }))
     }
 
     pub(crate) fn is_current(self, state: &client::State, app: AppId) -> bool {
+        if let Self::ForceReviewed(ticket) = self {
+            return Self::native_ticket_required(state, app) && state.force_exit_review_ticket(app) == Some(ticket);
+        }
         self.matches_route(Self::native_ticket_required(state, app), state.stop_review_ticket(app))
+    }
+
+    pub(crate) fn force_review(self) -> bool { matches!(self, Self::ForceReviewed(_)) }
+
+    pub(crate) fn force_ticket(self) -> Option<client::ForceExitReviewTicket> {
+        match self { Self::ForceReviewed(ticket) => Some(ticket), _ => None }
+    }
+
+    pub(crate) fn cancel_command(self) -> Option<Command> {
+        match self {
+            Self::ForceReviewed(ticket) => Some(Command::CancelForceExitReview { ticket }),
+            _ => None,
+        }
     }
 
     // Quick Access already consumes its route by value. Preserve its API and
@@ -679,11 +700,19 @@ impl GameStopReview {
     pub(crate) fn consume_command(&mut self, state: &client::State, app: AppId) -> Option<Command> {
         // The live lookup is a comparison only. Never submit the live ticket
         // in place of the one that was presented to the user.
+        if let Self::ForceReviewed(ticket) = *self {
+            if !self.is_current(state, app) { return None; }
+            *self = Self::Informational {
+                submitted: true,
+                receipt: Self::current_exit_outcome(state, app).map(|(ordinary, _)| StopReadbackIdentity(ordinary)),
+            };
+            return Some(Command::ForceExitReviewed { ticket });
+        }
         let original = self.take_dispatch(Self::native_ticket_required(state, app), state.stop_review_ticket(app))?;
         Some(match original {
             Self::Legacy => Command::StopGame { app_id: app },
             Self::Reviewed(ticket) => Command::StopGameReviewed { ticket },
-            Self::Informational { .. } => return None,
+            Self::ForceReviewed(_) | Self::Informational { .. } => return None,
         })
     }
 }
@@ -2301,6 +2330,7 @@ pub struct Overlay {
     /// Focused item in the Steam in-game left overlay drawer.
     steam_drawer_focus: crate::bigpicture::steam_skin_overlay::OverlayFocusTarget,
     confirm_stop: Option<ConfirmStopPrompt>,
+    force_cancel_pending: Option<client::ForceExitReviewTicket>,
     /// Cached list of local screenshots for the running game.
     screenshots: Vec<client::ingame::LocalScreenshot>,
     screenshots_dirty: bool,
@@ -2454,6 +2484,7 @@ impl Overlay {
             show_chord_sheet: false,
             steam_drawer_focus: crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame,
             confirm_stop: None,
+            force_cancel_pending: None,
             screenshots: Vec::new(),
             screenshots_dirty: true,
             screenshot_saves: Vec::new(),
@@ -2596,7 +2627,7 @@ impl Overlay {
         self.managed_game_hud = ManagedGameHud::default();
         self.managed_shortcut_hud = Default::default();
         self.standalone_sample.hide();
-        self.confirm_stop = None;
+        self.retire_confirm_stop();
         self.flush_notes();
         // GameStarted creates a fresh launch identity even if AppId is unchanged.
         if let Some(old) = self.ingame.as_mut() { let _ = old.sync_wayland_tearing(None); }
@@ -2748,7 +2779,7 @@ impl Overlay {
         self.managed_game_hud = ManagedGameHud::default();
         self.managed_shortcut_hud = Default::default();
         self.standalone_sample.hide();
-        self.confirm_stop = None;
+        self.retire_confirm_stop();
         if self.ingame.is_none() && (self.open || self.passthrough.is_some()) {
             repaint_fallback(ctx);
         }
@@ -2890,7 +2921,7 @@ impl Overlay {
             }
             session_isolation::ToggleDecision::Allow => {
                 revoke_pending_screenshot();
-                self.confirm_stop = None;
+                self.retire_confirm_stop();
                 self.open = true;
                 self.suspended = false;
                 self.focused = false;
@@ -2915,7 +2946,7 @@ impl Overlay {
     }
 
     fn close_with_restore(&mut self, restore_game_focus: bool) {
-        self.confirm_stop = None;
+        self.retire_confirm_stop();
         self.show_chord_sheet = false;
         if !self.open {
             return;
@@ -2975,7 +3006,7 @@ impl Overlay {
                     return false;
                 }
                 // Alt+Tab already selected another window. Hide until the game returns.
-                self.confirm_stop = None;
+                self.retire_confirm_stop();
                 self.suspended = true;
                 self.game_front = false;
                 self.checked = None;
@@ -3065,6 +3096,12 @@ impl Overlay {
         }
     }
 
+    fn retire_confirm_stop(&mut self) {
+        if let Some(ticket) = self.confirm_stop.take().and_then(|prompt| prompt.route.force_ticket()) {
+            self.force_cancel_pending = Some(ticket);
+        }
+    }
+
     fn open_stop_review(&mut self, app_id: AppId, stamp: OverlayStopStamp, route: GameStopReview) {
         let Some(game) = self.game.filter(|(id, _)| *id == app_id && *id != 0) else { return; };
         if !self.open || self.confirm_stop.is_some() { return; }
@@ -3080,8 +3117,7 @@ impl Overlay {
     /// `None` means no client command, including both ways to dismiss.
     fn handle_confirm_stop(&mut self, input: ConfirmStopInput, stamp: OverlayStopStamp, state: &client::State) -> Option<Command> {
         if !self.stop_review_current(stamp, state) {
-            self.confirm_stop = None;
-            return None;
+            return self.confirm_stop.take().and_then(|prompt| prompt.route.cancel_command());
         }
         let prompt = self.confirm_stop.as_mut()?;
         let button = if prompt.route.information().is_some() {
@@ -3108,9 +3144,9 @@ impl Overlay {
         let mut prompt = self.confirm_stop.take()?;
         use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
         self.steam_drawer_focus = OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame);
-        if button != ConfirmStopChoice::Stop { return None; }
+        if button != ConfirmStopChoice::Stop { return prompt.route.cancel_command(); }
         let command = prompt.route.consume_command(state, prompt.game.0)?;
-        if matches!(&command, Command::StopGameReviewed { .. }) {
+        if matches!(&command, Command::StopGameReviewed { .. } | Command::ForceExitReviewed { .. }) {
             // The real actor receipt, not dispatch, controls the closing display.
             self.confirm_stop = Some(ConfirmStopPrompt {
                 // consume_command() already consumed the exact reviewed authority.
@@ -3338,7 +3374,7 @@ impl Overlay {
         self.post_game_shots = Default::default();
         self.panels.clear_for_account();
         self.editor_epoch = self.editor_epoch.wrapping_add(1);
-        self.confirm_stop = None;
+        self.retire_confirm_stop();
         self.open = false;
         self.suspended = false;
         self.pressed.store(false, Ordering::Release);
@@ -3372,7 +3408,7 @@ impl Overlay {
     }
 
     pub(crate) fn clear_account_ui(&mut self) {
-        self.confirm_stop = None;
+        self.retire_confirm_stop();
         self.flush_notes();
         self.next_renderer = None;
         self.open = false;
@@ -4115,7 +4151,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     if let Some(open) = res.opened {
         match session_isolation::evaluate_renderer_toggle(current, origin_app, enabled, open) {
             session_isolation::ToggleDecision::Allow => {
-                if !app.overlay.open { app.overlay.confirm_stop = None; }
+                if !app.overlay.open { app.overlay.retire_confirm_stop(); }
                 app.overlay.open = true;
                 // No window to focus: the game keeps focus.
                 app.overlay.focused = true;
@@ -5436,6 +5472,9 @@ fn repaint_fallback(ctx: &egui::Context) {
 }
 
 pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    if let Some(ticket) = app.overlay.force_cancel_pending.take() {
+        app.client.send(Command::CancelForceExitReview { ticket });
+    }
     actions.append(&mut app.overlay.pending);
     if app.overlay.suspended {
         return;
@@ -5797,7 +5836,7 @@ fn take_confirm_stop_key(events: &mut Vec<egui::Event>) -> Option<ConfirmStopInp
 /// Only native ordinary Exit uses this complete, visible disclosure.
 /// The other platform's original confirm component remains unchanged.
 fn draw_native_exit_confirmation(ctx: &egui::Context, theme: &Theme,
-    focus: ConfirmStopChoice, move_focus: bool) -> (Option<ConfirmStopChoice>, bool) {
+    focus: ConfirmStopChoice, move_focus: bool, force: bool) -> (Option<ConfirmStopChoice>, bool) {
     let viewport = ctx.content_rect();
     let outer = (viewport.width() * 0.90).clamp(1.0, 480.0);
     let pad = (outer * 0.055).min(20.0).round() as i8;
@@ -5810,7 +5849,8 @@ fn draw_native_exit_confirmation(ctx: &egui::Context, theme: &Theme,
             .inner_margin(egui::Margin::same(pad)))
         .show(ctx, |ui| {
             ui.set_width(width);
-            let title = ui.add(egui::Label::new(w::text_bold(t!("Stop this game?"), 21.0, theme.text)).wrap());
+            let title = ui.add(egui::Label::new(w::text_bold(
+                if force { t!("Force quit current game") } else { t!("Stop this game?") }, 21.0, theme.text)).wrap());
             ui.add_space(6.0);
             let body = ui.add(egui::Label::new(w::text(t!("Unsaved game progress may be lost."), 15.0, theme.text_dim)).wrap());
             ui.add_space(12.0);
@@ -5827,7 +5867,7 @@ fn draw_native_exit_confirmation(ctx: &egui::Context, theme: &Theme,
                     response
                 };
                 (button(ConfirmStopChoice::Cancel, t!("Cancel"), theme.text),
-                 button(ConfirmStopChoice::Stop, t!("Stop game"), theme.danger))
+                 button(ConfirmStopChoice::Stop, if force { t!("Force quit current game") } else { t!("Stop game") }, theme.danger))
             }).inner;
             let shown = [title.rect, body.rect, cancel.rect, stop.rect].into_iter().all(|rect|
                 rect.is_positive() && viewport.contains_rect(rect) && ui.clip_rect().contains_rect(rect));
@@ -5852,7 +5892,9 @@ fn confirm_stop_frame(
     if app.exiting || !crate::bigpicture::handoff::focused(ctx)
         || !app.overlay.stop_review_current(stamp, &app.state)
     {
-        app.overlay.confirm_stop = None;
+        if let Some(command) = app.overlay.confirm_stop.take().and_then(|prompt| prompt.route.cancel_command()) {
+            app.client.send(command);
+        }
         let id = confirm_stop_dismiss_id(ctx);
         ctx.data_mut(|d| d.insert_temp(id, frame));
         ctx.request_repaint();
@@ -5903,7 +5945,7 @@ fn confirm_stop_frame(
     let move_focus = first || matches!(key, Some(ConfirmStopInput::Select(_)));
     let native = GameStopReview::native_ticket_required(&app.state, prompt.game.0);
     let (click, complete) = if native {
-        draw_native_exit_confirmation(ctx, theme, focus, move_focus)
+        draw_native_exit_confirmation(ctx, theme, focus, move_focus, prompt.route.force_review())
     } else {
         (crate::bigpicture::steam_skin_overlay::draw_confirm_stop(ctx, theme, focus, move_focus), true)
     };
@@ -5932,7 +5974,8 @@ fn confirm_stop_frame(
             ctx.data_mut(|d| d.insert_temp(id, frame));
         }
         if let Some(command) = command {
-            let native = matches!(&command, Command::StopGameReviewed { .. });
+            let native = matches!(&command, Command::StopGameReviewed { .. } | Command::ForceExitReviewed { .. }
+                | Command::CancelForceExitReview { .. });
             app.client.send(command);
             // A native game stays visible until the actual GameStopped event.
             return !native;

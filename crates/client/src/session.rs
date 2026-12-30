@@ -1465,6 +1465,16 @@ impl StopReviewRegistry {
         self.ready = None; // before calling the original one-shot Gate
         true
     }
+    fn force_current(&self, ticket: crate::StopReviewTicket, owner: SteamId, epoch: u64,
+        run: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> bool {
+        use std::sync::atomic::Ordering;
+        ticket.matches(owner, epoch, ticket.app_id) && self.ready != Some(ticket)
+            && self.routes.get(&ticket.app_id).is_some_and(|binding| binding.started
+                && binding.route_nonce == ticket.route_nonce && binding.worker_nonce == ticket.worker_nonce
+                && run.is_some_and(|worker| binding.run.ptr_eq(&std::sync::Arc::downgrade(worker))
+                    && worker.load(Ordering::Acquire)))
+    }
+
     fn revoke(&mut self, app: AppId) -> Option<crate::StopReviewTicket> {
         self.ready.take_if(|ticket| ticket.app_id == app)
     }
@@ -1531,6 +1541,24 @@ mod w32_stop_review_registry_tests {
         assert!(registry.rebind(7, 10, &HashMap::from([(42, worker.clone())])).is_none());
         registry.install(42, &worker);
         assert!(registry.observe_start(7, 10, 42, Some(&worker), true).flatten().is_some());
+    }
+    #[test]
+    fn controlled_exit_current_requires_original_consumed_review_and_same_worker() {
+        let mut r = StopReviewRegistry::default();
+        let a = Arc::new(AtomicBool::new(false));
+        let other = Arc::new(AtomicBool::new(false));
+        r.install(42, &a);
+        let ordinary = r.ready(7, 9, 42, Some(&a)).unwrap();
+        assert!(!r.force_current(ordinary, 7, 9, Some(&a)));
+        assert!(r.claim(ordinary, 7, 9, odin_stop::order(), Some(&a)));
+        assert!(!r.force_current(ordinary, 7, 9, Some(&a)));
+        a.store(true, Ordering::Release);
+        assert!(r.force_current(ordinary, 7, 9, Some(&a)));
+        assert!(!r.force_current(ordinary, 7, 9, Some(&other)));
+        assert!(!r.force_current(ordinary, 8, 9, Some(&a)));
+        assert!(!r.force_current(ordinary, 7, 10, Some(&a)));
+        r.retire(42);
+        assert!(!r.force_current(ordinary, 7, 9, Some(&a)));
     }
     #[test]
     fn w32_stop_review_epoch_rebind_requires_same_live_worker() {
@@ -3206,6 +3234,7 @@ impl Queued {
             Command::LaunchSelected { .. } | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
                 | Command::ReviewCloudChoice { then_launch: Some(_), .. } | Command::PlayWithoutCloudChoice { .. }
             | Command::CancelLaunch { .. } | Command::AbortPendingLaunch { .. } | Command::StopGame { .. } | Command::StopGameReviewed { .. }
+             | Command::ForceExitReviewed { .. } | Command::CancelForceExitReview { .. }
         ) { odin_stop::order() } else { 0 };
         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
         let issued = 0u64;
@@ -3585,6 +3614,8 @@ enum LaunchUpdate {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     StopFailed(u64),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    ForceCandidate(odin_stop::ForceRequest<StopScope>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     AbortExpired(std::sync::Weak<std::sync::atomic::AtomicBool>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Observed(odin_observer::Receipt),
@@ -3842,10 +3873,16 @@ fn send_verified_stop(app_id: AppId, job: odin_stop::Request<StopScope>,
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>, tx: LaunchTx, report_no_action: bool) {
     tokio::task::spawn_blocking(move || {
         let serial = job.serial;
-        match job.send() {
-            Ok(true) => flag.store(true, std::sync::atomic::Ordering::Release),
-            Ok(false) if report_no_action => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
-            Ok(false) => {}
+        let result = if report_no_action { job.send_reviewed() } else { job.send().map(|sent| (sent, None)) };
+        match result {
+            Ok((true, force)) => {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(force) = force {
+                    let _ = tx.send((app_id, LaunchUpdate::ForceCandidate(force)));
+                }
+            }
+            Ok((false, _)) if report_no_action => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
+            Ok((false, _)) => {}
             Err(()) => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
         }
     });
@@ -7363,6 +7400,26 @@ fn w52_nickname_list_observation_requires_current_friend_scope_value_and_deadlin
     assert!(pending.observes(false,&target,&HashMap::new()));
     assert!(pending.observes(true,&other,&HashMap::new()));
 }
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct ForceOffer {
+    ticket: crate::ForceExitReviewTicket,
+    job: odin_stop::ForceRequest<StopScope>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl ForceOffer {
+    fn current(&self, state: &Online, closing: &HashMap<AppId, (u64, crate::StopReviewTicket)>) -> bool {
+        let app = self.ticket.ordinary.app_id;
+        self.ticket.matches(state.me, state.launch_epoch, app) && state.account != "demo"
+            && !matches!(state.link, Link::Reconnecting { .. })
+            && state.playing == Some(app) && state.running.len() == 1 && state.running.contains_key(&app)
+            && closing.get(&app) == Some(&(self.job.serial, self.ticket.ordinary))
+            && state.stop_reviews.force_current(self.ticket.ordinary, state.me, state.launch_epoch, state.stop_flags.get(&app))
+            && state.stop_routes.get(&app).is_some_and(|gate| gate.current(self.job.serial))
+            && self.job.ready()
+    }
+}
+
 struct Online {
     osk_read: OskListRead,
     home_thread_family: HomeThreadFamily,
@@ -10140,6 +10197,8 @@ async fn online(
     let mut native_stop_intents = HashMap::<AppId, std::sync::Weak<std::sync::atomic::AtomicBool>>::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut normal_stop_receipts = HashMap::<AppId, (u64, crate::StopReviewTicket)>::new();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut force_review: Option<ForceOffer> = None;
     // Installers, Workshop and shaders keep independent worker identities.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<StepMessage<()>>();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10748,6 +10807,12 @@ async fn online(
             if let Some(job) = home_thread_action.take() { job.request.finish(None, None); }
         }
         let deferred_due = st.next_deferred_deadline();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if force_review.as_ref().is_some_and(|offer| !offer.current(&st, &normal_stop_receipts)) {
+            if let Some(offer) = force_review.take() {
+                sink(Event::ForceExitReviewRevoked { ticket: offer.ticket });
+            }
+        }
         tokio::select! {
             result = next_home_thread_action(&mut home_thread_action) => {
                 if let Some(job) = home_thread_action.take() {
@@ -12078,6 +12143,31 @@ async fn online(
                     }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     let _ = ticket; // No reviewed Odin ticket is issued here.
+                }
+                Some(Command::ForceExitReviewed { ticket }) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        if let Some(offer) = force_review.take_if(|offer| offer.ticket == ticket && issued > ticket.nonce) {
+                            // Consume the unique approval before checking again
+                            // or attempting the single already-pinned syscall.
+                            sink(Event::ForceExitReviewRevoked { ticket });
+                            if offer.current(&st, &normal_stop_receipts) {
+                                if offer.job.send() != Ok(true) {
+                                    sink(Event::StopReviewOutcome { ticket: ticket.ordinary, status: crate::GameExitStatus::Failed });
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let _ = ticket;
+                }
+                Some(Command::CancelForceExitReview { ticket }) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if force_review.take_if(|offer| offer.ticket == ticket && issued > ticket.nonce).is_some() {
+                        sink(Event::ForceExitReviewRevoked { ticket });
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let _ = ticket;
                 }
                 Some(Command::ForgetAccount { account }) => forget_account_storage(&account),
                 Some(Command::SendMessage { to, text }) => {
@@ -14049,6 +14139,20 @@ async fn online(
                             && st.stop_flags.get(&app_id).is_some_and(|w| run.ptr_eq(&std::sync::Arc::downgrade(w))) {
                             abort = None;
                             sink(Event::LaunchAbortStatus { app_id, status: crate::LaunchAbortStatus::Unavailable });
+                        }
+                        continue;
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    LaunchUpdate::ForceCandidate(job) => {
+                        if let Some(&(serial, ordinary)) = normal_stop_receipts.get(&app_id)
+                            && serial == job.serial && force_review.is_none()
+                        {
+                            let ticket = crate::ForceExitReviewTicket { ordinary, nonce: odin_stop::order() };
+                            let offer = ForceOffer { ticket, job };
+                            if offer.current(&st, &normal_stop_receipts) {
+                                force_review = Some(offer);
+                                sink(Event::ForceExitReviewReady { ticket });
+                            }
                         }
                         continue;
                     }
