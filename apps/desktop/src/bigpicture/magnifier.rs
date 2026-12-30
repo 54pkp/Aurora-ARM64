@@ -502,6 +502,7 @@ mod tests {
         use egui::plugin::Plugin;
         let screen = viewport();
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut plugin = LauncherLens {
             pending: Lens::new(screen, screen.center(), 1.5)
                 .map(|lens|Offer{lens,frame:0,pass:0,ppp:1.0}),
@@ -511,7 +512,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()}, |ui| {
             ui.painter().rect_filled(screen,0.0,Color32::BLACK);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         // A completely clipped callback, now permitted on public pages,
         // must not bypass the prior private-output gate.
         out.shapes.push(ClippedShape::new(
@@ -536,6 +537,7 @@ mod tests {
     fn w52_lens_pointer_motion_yields_to_directional_focus_without_rewriting_input() {
         use super::super::focus::{Dir, Place};
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = viewport();
         let pointer = pos2(100.0, 110.0);
         let row = Rect::from_center_size(pos2(300.0, 360.0), vec2(80.0, 20.0));
@@ -556,8 +558,7 @@ mod tests {
                 ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
                 present(&ctx, screen, &focus, 1.5, fixture_page());
             });
-            // The headless fixture checks shapes without a texture backend.
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let wanted = if use_pointer { pointer } else { row.center() };
             let lens = Lens::new(screen, wanted, 1.5).unwrap();
             assert!(out.shapes.iter().any(|s| s.transform_after_tessellation == lens.transform));
@@ -569,13 +570,15 @@ mod tests {
     fn w52_lens_actual_public_reentry_uses_fresh_focus_not_old_hover() {
         use super::super::focus::Place;
         let ctx=Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts|opts.max_passes=1.try_into().unwrap());
         let screen=viewport();
         let id=egui::Id::new("magnifier-current-focus");
         let row=Rect::from_center_size(screen.max-vec2(65.0,22.0),vec2(80.0,20.0));
         let pointer=screen.min+vec2(120.0,100.0);
         let mut focus=Focus::default();
-        let run=|focus:&mut Focus,page:Option<PublicPage>,events:Vec<egui::Event>| {
+        let run = |textures: &mut crate::test_textures::FrameTextures, focus: &mut Focus,
+                   page: Option<PublicPage>, events: Vec<egui::Event>| {
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
                 focus.begin(ui,None,false);
                 focus.current=Some(id);
@@ -583,7 +586,7 @@ mod tests {
                 ui.painter().rect_filled(screen,0.0,Color32::BLACK);
                 if let Some(page)=page {present(&ctx,screen,focus,1.5,page);}
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(focus.current,Some(id));
             out.shapes
         };
@@ -592,18 +595,18 @@ mod tests {
             shapes.iter().any(|shape|shape.transform_after_tessellation==lens.transform)
         };
         let page=fixture_page();
-        let first=run(&mut focus,Some(page),vec![egui::Event::PointerMoved(pointer)]);
+        let first=run(&mut textures, &mut focus,Some(page),vec![egui::Event::PointerMoved(pointer)]);
         assert!(has(&first,pointer));
-        let continuous=run(&mut focus,Some(page),vec![]);
+        let continuous=run(&mut textures, &mut focus,Some(page),vec![]);
         assert!(has(&continuous,pointer));
-        let hidden=run(&mut focus,None,vec![]);
+        let hidden=run(&mut textures, &mut focus,None,vec![]);
         assert!(!has(&hidden,pointer) && !has(&hidden,row.center()));
-        let returned=run(&mut focus,Some(page),vec![]);
+        let returned=run(&mut textures, &mut focus,Some(page),vec![]);
         assert!(has(&returned,row.center()) && !has(&returned,pointer));
-        let fresh=run(&mut focus,Some(page),vec![egui::Event::PointerMoved(pointer)]);
+        let fresh=run(&mut textures, &mut focus,Some(page),vec![egui::Event::PointerMoved(pointer)]);
         assert!(has(&fresh,pointer));
         let next_page=PublicPage{route:PublicRoute::Game(17),visit:4,..page};
-        let changed=run(&mut focus,Some(next_page),vec![egui::Event::PointerMoved(pointer)]);
+        let changed=run(&mut textures, &mut focus,Some(next_page),vec![egui::Event::PointerMoved(pointer)]);
         assert!(has(&changed,row.center()) && !has(&changed,pointer));
         assert_eq!(focus.current,Some(id));
     }
@@ -612,11 +615,12 @@ mod tests {
     fn w52_launcher_lens_reaches_the_final_pass_once_and_does_not_change_zoom_or_focus() {
         use super::super::focus::Place;
         let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = viewport();
         let id = egui::Id::new("fixture-lens");
         let row = Rect::from_center_size(screen.center(), vec2(80.0, 20.0));
         let mut focus = Focus::default();
-        let run = |focus: &mut Focus, enabled: bool| {
+        let run = |textures: &mut crate::test_textures::FrameTextures, focus: &mut Focus, enabled: bool| {
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
                 focus.current = Some(id);
@@ -626,18 +630,17 @@ mod tests {
                 if enabled { present(&ctx, screen, focus, 2.0, fixture_page()); }
                 ui.painter().rect_filled(row, 0.0, Color32::BLUE);
             });
-            // Discard texture updates, but keep the final shapes for tessellation.
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output
         };
         let zoom = ctx.zoom_factor();
-        let output = run(&mut focus, true);
+        let output = run(&mut textures, &mut focus, true);
         let lens = Lens::new(screen, screen.center(), 2.0).unwrap();
         assert!(output.shapes.iter().any(|s| s.transform_after_tessellation == lens.transform
             && matches!(&s.shape, Shape::Rect(rect) if rect.fill == Color32::BLUE)));
         let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
         assert!(meshes.iter().any(|p| p.clip_rect == lens.target));
-        let plain = run(&mut focus, false);
+        let plain = run(&mut textures, &mut focus, false);
         assert!(!plain.shapes.iter().any(|s| s.transform_after_tessellation == lens.transform));
         assert_eq!(ctx.zoom_factor(), zoom);
         assert_eq!(focus.current, Some(id));

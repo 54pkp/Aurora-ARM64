@@ -281,6 +281,7 @@ impl ShotSlides {
 fn w52_saver_owned_same_app_frames_use_visit_textures_only_until_revoked(){
     use super::super::screens::media::saver_shots::{SaverShot,ShotId};
     let ctx=Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let rect=Rect::from_min_size(pos2(0.0,0.0),egui::vec2(200.0,100.0));
     let images=[SaverShot{id:ShotId::synthetic(1),app:42,
         pixels:egui::ColorImage::filled([2,2],Color32::RED)},
@@ -290,18 +291,18 @@ fn w52_saver_owned_same_app_frames_use_visit_textures_only_until_revoked(){
     let mut first=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
         assert!(slides.update_and_paint(ui,rect,now,&images,true));
     });
-    first.textures_delta.clear();
+    textures.finish(&mut first);
     assert!(slides.current.as_ref().is_some_and(|(id,_)|*id==images[0].id));
     let mut next=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
         assert!(slides.update_and_paint(ui,rect,now+HOLD,&images,true));
     });
-    next.textures_delta.clear();
+    textures.finish(&mut next);
     assert!(slides.current.as_ref().is_some_and(|(id,_)|*id==images[1].id));
     slides.clear_pixels();assert!(slides.current.is_none());
     let mut pending=ctx.run_ui(egui::RawInput{screen_rect:Some(rect),..Default::default()},|ui|{
         assert!(!slides.update_and_paint(ui,rect,now+HOLD,&images,false));
     });
-    pending.textures_delta.clear();
+    textures.finish(&mut pending);
     assert!(slides.current.is_none());
 }
 

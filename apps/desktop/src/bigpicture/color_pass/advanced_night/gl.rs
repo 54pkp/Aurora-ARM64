@@ -112,6 +112,7 @@ fn w52_night_orders_gpu_copy_before_legacy_fallback_and_replacement_only_once() 
     }
     let (_, grade, fallback) = offer.0.take().unwrap();
     assert!(offer.0.is_none());
+    // This synthetic output exercises callback ordering without running an egui frame.
     let mut output = egui::FullOutput::default();
     scope.offer(&ctx).append(&ctx, &mut output, grade, fallback, Some(60));
     let kinds = |out: &egui::FullOutput| out.shapes.iter().map(|s| match s.shape {
@@ -133,7 +134,6 @@ fn w52_night_orders_gpu_copy_before_legacy_fallback_and_replacement_only_once() 
     offer.output_hook(&ctx, &mut output);
     assert!(output.shapes.is_empty());
     assert!(offer.0.is_none());
-    output.textures_delta.clear();
 }
 
 #[derive(Clone, Copy, PartialEq)]
