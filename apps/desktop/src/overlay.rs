@@ -4014,8 +4014,16 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
         let receipt_now = Instant::now();
         let ended = app.overlay.post_game_shots.accepts_ended(origin_app, origin_account, launch,
             current_account, idle, receipt_now);
+        if !(current || launcher_shot || ended) { continue; }
+        // Worker success is only a candidate. A current/ended route may
+        // observe its own generated path, but a missing, empty or replaced
+        // non-regular result must not consume late-success/gallery effects.
+        // Keep one file witness for logging, feedback and the Media refresh.
+        let saved=saved.and_then(|path| screenshot_receipts::PersistedShot::observe(path)
+            .ok_or_else(||t!("Capture unavailable.").to_owned()));
         match saved {
-            Ok(path) => {
+            Ok(saved) => {
+                let path=saved.path();
                 if current || launcher_shot { app.overlay.capture_gate.settled(key, receipt_now); }
                 tracing::debug!("screenshot worker completed for app {origin_app}");
                 let late = if ended {
@@ -4033,7 +4041,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                 // repopulate the retired in-game receipt log. A known duplicate
                 // named success must not replay a toast or overwrite newer feedback.
                 let newly_saved=(current||launcher_shot)
-                    && app.overlay.screenshot_receipts.record_saved(origin_app,origin_account,Some(path.clone()));
+                    && app.overlay.screenshot_receipts.record_persisted(origin_app,origin_account,&saved);
                 if newly_saved {
                     app.overlay.last_shot_origin=Some((key,source));
                     if current && let Some(start)=launch {
@@ -4044,7 +4052,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                     && app.state.phase == client::state::Phase::LoggedIn {
                     app.bigpicture.open_post_game_screenshots(origin_app, now);
                 }
-                app.overlay.screenshots_dirty |= current;
+                app.overlay.screenshots_dirty |= current && newly_saved;
                 let detail = if current {
                     String::new()
                 } else if origin_app == 0 {
@@ -4053,7 +4061,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
                 if newly_saved || late.open_gallery || native_late_saved {
-                    present_saved_screenshot(app, key, source, now, &detail, Some(&path));
+                    present_saved_screenshot(app, key, source, now, &detail, Some(path));
                 }
             }
             Err(e) => {
@@ -4453,7 +4461,6 @@ fn present_saved_screenshot(app: &mut SteamApp, key: screenshot_receipts::Captur
                 ScreenshotNoticeReceipt::Ticket(serial)
             }
             ShotOrigin::RendererFrame | ShotOrigin::ComposedOutput => ScreenshotNoticeReceipt::AdmittedNamed,
-            ShotOrigin::RendererReceipt => ScreenshotNoticeReceipt::Anonymous,
         };
         #[cfg(target_os = "linux")]
         if let Some(path) = _saved_path
@@ -4506,14 +4513,16 @@ fn deliver_capture_owned(
     if let Some(ok) = res.screenshot_saved {
         let now = ctx.input(|i| i.time);
         if ok {
-            if !app.overlay.claim_capture(key, Instant::now()) { return; }
-            if !app.overlay.screenshot_receipts.record_saved(origin_app,account_id,None){return;}
-            app.overlay.screenshots_dirty = true;
-            if let Some((_, since)) = app.overlay.game {
-                app.overlay.post_game_shots.record(origin_app, account_id, since);
+            // The anonymous renderer acknowledgement has no local persisted
+            // receipt or stable save identity. Do not claim success, mark
+            // Media dirty, or arm post-game gallery on that bool alone.
+            // If the same poll supplies real RGB, let its ordinary local
+            // writer path establish the result instead.
+            if res.screenshot_rgb.is_none() && app.overlay.claim_capture(key, Instant::now()) {
+                let reason=t!("Capture unavailable.");
+                app.overlay.screenshot_receipts.record_failed(origin_app,account_id,reason.clone());
+                app.toast_screenshot_result(now,false,reason);
             }
-            app.overlay.last_shot_origin = Some((key, ShotOrigin::RendererReceipt));
-            present_saved_screenshot(app, key, ShotOrigin::RendererReceipt, now, "", None);
         } else {
             #[cfg(target_os = "linux")]
             let fell_back = spawn_wayland_screenshot_capture(app, ctx, origin_app);
@@ -8304,7 +8313,7 @@ fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
 /// that the renderer excluded every UI layer. Never show source from a prior launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShotOrigin {
-    RendererReceipt, RendererFrame, ComposedOutput,
+    RendererFrame, ComposedOutput,
     NativeGameFrame { ticket: shot_route::Ticket },
     PublicPerformanceHud { ticket: shot_route::Ticket, proof: shot_route::PublicProof },
 }
@@ -8318,7 +8327,6 @@ impl ShotOrigin {
             Self::NativeGameFrame { .. } => t!("Game-only screenshot."),
             Self::PublicPerformanceHud { .. } => t!("Game frame with public performance overlay."),
             Self::RendererFrame => t!("Game renderer frame: overlay inclusion was not reported."),
-            Self::RendererReceipt => t!("Game renderer confirmed a save; included layers were not reported."),
         }
     }
 }

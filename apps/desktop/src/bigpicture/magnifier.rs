@@ -175,6 +175,29 @@ struct Offer {
     ppp: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointerActivity {
+    Steady,
+    Edge,
+    Retired,
+}
+
+fn pointer_activity(events: &[egui::Event], moved_or_pressed: bool) -> PointerActivity {
+    use egui::{Event, TouchPhase};
+    // Native touch retirement takes priority over a projected pointer move
+    // in the same batch. The position can still be present on touch release.
+    if events.iter().any(|event| matches!(event,
+        Event::PointerGone | Event::WindowFocused(false)
+        | Event::Touch { phase: TouchPhase::End | TouchPhase::Cancel, .. }))
+    {
+        PointerActivity::Retired
+    } else if moved_or_pressed || events.iter().any(|event| matches!(event, Event::PointerMoved(_))) {
+        PointerActivity::Edge
+    } else {
+        PointerActivity::Steady
+    }
+}
+
 #[derive(Default)]
 struct LauncherLens {
     pending: Option<Offer>,
@@ -185,9 +208,9 @@ struct LauncherLens {
 
 impl LauncherLens {
     fn anchor(&mut self, surface: Surface, focused: Option<Pos2>, pointer: Option<Pos2>,
-        pointer_edge: bool, directional: bool) -> Option<Pos2>
+        activity: PointerActivity, directional: bool) -> Option<Pos2>
     {
-        if self.last_surface.is_some_and(|old|
+        if activity == PointerActivity::Retired || self.last_surface.is_some_and(|old|
             old.page != surface.page || old.screen != surface.screen
             || old.ppp != surface.ppp || old.zoom != surface.zoom
             || (old.frame != surface.frame && old.frame.checked_add(1) != Some(surface.frame)))
@@ -199,7 +222,7 @@ impl LauncherLens {
         let retired = self.retired_pointer_frame == Some(surface.frame);
         if directional || pointer.is_none() || retired {
             self.using_pointer = false;
-        } else if pointer_edge {
+        } else if activity == PointerActivity::Edge {
             self.using_pointer = true;
         }
         // Never fall back to an unarmed, cached hover position. The same
@@ -246,15 +269,14 @@ pub(super) fn present(ctx: &Context, screen: Rect, focus: &Focus, zoom: f32, pag
         .map(|(rect, _)| rect.center()).filter(|&pos| pos.is_finite() && screen.contains(pos));
     // Existing edges only. A held button or old Focus::by_pointer cannot
     // grant the lens a pointer anchor after a different public surface.
-    let (pointer, pointer_edge) = ctx.input(|i| (i.pointer.hover_pos(),
-        i.pointer.primary_pressed() || i.pointer.delta() != egui::Vec2::ZERO
-            || i.events.iter().any(|event| matches!(event,egui::Event::PointerMoved(_)))));
+    let (pointer, activity) = ctx.input(|i| (i.pointer.hover_pos(),
+        pointer_activity(&i.events, i.pointer.primary_pressed() || i.pointer.delta() != egui::Vec2::ZERO)));
     let pointer = pointer.filter(|&pos| pos.is_finite() && screen.contains(pos));
     let surface = Surface {page,screen,ppp:ctx.pixels_per_point(),zoom,frame:ctx.cumulative_frame_nr()};
     let pass=ctx.cumulative_pass_nr();
     let plugin = ctx.plugin_or_default::<LauncherLens>();
     let mut plugin = plugin.lock();
-    let anchor=plugin.anchor(surface,focused,pointer,pointer_edge,focus.last_dir.is_some());
+    let anchor=plugin.anchor(surface,focused,pointer,activity,focus.last_dir.is_some());
     plugin.pending = anchor.and_then(|pos| Lens::new(screen, pos, zoom))
         .map(|lens|Offer{lens,frame:surface.frame,pass,ppp:surface.ppp});
 }
@@ -328,35 +350,69 @@ mod tests {
         let pointer=Some(screen.min+vec2(10.0,10.0));
         let first=Surface{page,screen,ppp:1.25,zoom:2.0,frame:0};
         let mut lens=LauncherLens::default();
-        assert_eq!(lens.anchor(first,focus,pointer,true,false),pointer);
-        assert_eq!(lens.anchor(Surface{frame:1,..first},focus,pointer,false,false),pointer);
+        assert_eq!(lens.anchor(first,focus,pointer,PointerActivity::Edge,false),pointer);
+        assert_eq!(lens.anchor(Surface{frame:1,..first},focus,pointer,PointerActivity::Steady,false),pointer);
         // Same-geometry new public page can never inherit the old pointer.
         let other=Surface{page:PublicPage{route:PublicRoute::Downloads,visit:4,..page},frame:2,..first};
-        assert_eq!(lens.anchor(other,focus,pointer,true,false),focus);
-        assert_eq!(lens.anchor(other,focus,pointer,true,false),focus);
-        assert_eq!(lens.anchor(Surface{frame:3,..other},focus,pointer,false,false),focus);
-        assert_eq!(lens.anchor(Surface{frame:4,..other},focus,pointer,true,false),pointer);
+        assert_eq!(lens.anchor(other,focus,pointer,PointerActivity::Edge,false),focus);
+        assert_eq!(lens.anchor(other,focus,pointer,PointerActivity::Edge,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:3,..other},focus,pointer,PointerActivity::Steady,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:4,..other},focus,pointer,PointerActivity::Edge,false),pointer);
         let next_owner=Surface{page:PublicPage{owner:12,..other.page},frame:5,..other};
-        assert_eq!(lens.anchor(next_owner,focus,pointer,true,false),focus);
-        assert_eq!(lens.anchor(Surface{frame:6,..next_owner},focus,pointer,true,false),pointer);
+        assert_eq!(lens.anchor(next_owner,focus,pointer,PointerActivity::Edge,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:6,..next_owner},focus,pointer,PointerActivity::Edge,false),pointer);
         let rotated=Surface{screen:Rect::from_min_size(pos2(13.0,19.0),vec2(500.0,800.0)),
             ppp:1.42,frame:7,..next_owner};
         let focus=Some(rotated.screen.max-vec2(4.0,4.0));
         let pointer=Some(rotated.screen.min+vec2(10.0,10.0));
-        assert_eq!(lens.anchor(rotated,focus,pointer,true,false),focus);
-        assert_eq!(lens.anchor(Surface{frame:8,..rotated},focus,pointer,true,false),pointer);
+        assert_eq!(lens.anchor(rotated,focus,pointer,PointerActivity::Edge,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:8,..rotated},focus,pointer,PointerActivity::Edge,false),pointer);
         let new_scale=Surface{ppp:1.5,frame:9,..rotated};
-        assert_eq!(lens.anchor(new_scale,focus,pointer,true,false),focus);
-        assert_eq!(lens.anchor(Surface{frame:10,..new_scale},focus,pointer,true,false),pointer);
+        assert_eq!(lens.anchor(new_scale,focus,pointer,PointerActivity::Edge,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:10,..new_scale},focus,pointer,PointerActivity::Edge,false),pointer);
         let zoomed=Surface{zoom:3.0,frame:11,..new_scale};
-        assert_eq!(lens.anchor(zoomed,focus,pointer,true,false),focus);
-        assert_eq!(lens.anchor(Surface{frame:12,..zoomed},focus,pointer,true,false),pointer);
+        assert_eq!(lens.anchor(zoomed,focus,pointer,PointerActivity::Edge,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:12,..zoomed},focus,pointer,PointerActivity::Edge,false),pointer);
         // OSK/private/no-offer frames retire modality. A stationary old
         // hover alone after that gap cannot render even without a focus.
-        assert_eq!(lens.anchor(Surface{frame:15,..zoomed},None,pointer,false,false),None);
-        assert_eq!(lens.anchor(Surface{frame:16,..zoomed},focus,pointer,false,false),focus);
-        assert_eq!(lens.anchor(Surface{frame:17,..zoomed},focus,pointer,true,false),pointer);
-        assert_eq!(lens.anchor(Surface{frame:18,..zoomed},focus,pointer,true,true),focus);
+        assert_eq!(lens.anchor(Surface{frame:15,..zoomed},None,pointer,PointerActivity::Steady,false),None);
+        assert_eq!(lens.anchor(Surface{frame:16,..zoomed},focus,pointer,PointerActivity::Steady,false),focus);
+        assert_eq!(lens.anchor(Surface{frame:17,..zoomed},focus,pointer,PointerActivity::Edge,false),pointer);
+        assert_eq!(lens.anchor(Surface{frame:18,..zoomed},focus,pointer,PointerActivity::Edge,true),focus);
+    }
+
+    #[test]
+    fn m26b_lens_retires_touch_before_projected_pointer_and_restores_focus() {
+        use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
+        let screen = viewport();
+        let first = Surface { page: fixture_page(), screen, ppp: 1.25, zoom: 2.0, frame: 0 };
+        let focus = Some(pos2(620.0, 340.0));
+        let pointer = Some(pos2(23.0, 42.0));
+        let touch = |phase| Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(2), phase,
+            pos: pointer.unwrap(), force: None,
+        };
+        let motion = Event::PointerMoved(pointer.unwrap());
+        let frame = |surface_frame| Surface { frame: surface_frame, ..first };
+        for retirement in [
+            touch(TouchPhase::End), touch(TouchPhase::Cancel),
+            Event::PointerGone, Event::WindowFocused(false),
+        ] {
+            let mut lens = LauncherLens::default();
+            let start = pointer_activity(&[touch(TouchPhase::Start), motion.clone()], true);
+            assert_eq!(lens.anchor(first, focus, pointer, start, false), pointer);
+            let invalid = pointer_activity(&[retirement.clone(), motion.clone()], true);
+            assert_eq!(lens.anchor(frame(1), focus, pointer, invalid, false), focus);
+            // Layout's second pass in the invalidating frame cannot re-arm.
+            let edge = pointer_activity(std::slice::from_ref(&motion), false);
+            assert_eq!(lens.anchor(frame(1), focus, pointer, edge, false), focus);
+            let still = pointer_activity(&[], false);
+            assert_eq!(lens.anchor(frame(2), None, pointer, still, false), None);
+            assert_eq!(lens.anchor(frame(3), focus, pointer, still, false), focus);
+            assert_eq!(lens.anchor(frame(4), focus, pointer, start, false), pointer);
+            // Outside an invalidation the normal direction wins as before.
+            assert_eq!(lens.anchor(frame(5), focus, pointer, edge, true), focus);
+        }
     }
 
     #[test]

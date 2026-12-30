@@ -159,6 +159,13 @@ enum Outcome {
 }
 
 impl Outcome {
+    fn retryable(self) -> bool {
+        // A post-publication verification failure can leave a real output.
+        // Do not offer retry until the user has checked that destination.
+        matches!(self, Self::BadTarget | Self::TargetExists | Self::UnsupportedTarget
+            | Self::NoSpace | Self::CopyFailed)
+    }
+
     fn message(self) -> &'static str {
         match self {
             Self::Saved => t!("Full clip copy saved"),
@@ -492,6 +499,32 @@ impl Stage {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ModalAction { Stay, Back, FreshPicker }
+
+fn modal_action(back: bool, retry: bool, result: Option<Outcome>) -> ModalAction {
+    if back { ModalAction::Back }
+    else if retry && result.is_some_and(Outcome::retryable) { ModalAction::FreshPicker }
+    else { ModalAction::Stay }
+}
+
+fn changed_source_receipt(same_scope: bool, same_selected_clip: bool, claimed: bool) -> Option<Outcome> {
+    (same_scope && same_selected_clip).then_some(
+        if claimed { Outcome::Unconfirmed } else { Outcome::SourceChanged },
+    )
+}
+
+fn status_offset(visible_height: f32, text_height: f32, previous: f32, delta: f32) -> (f32, f32) {
+    if !visible_height.is_finite() || visible_height <= 0.0
+        || !text_height.is_finite() || text_height <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let overflow = (text_height - visible_height).max(0.0);
+    let previous = if previous.is_finite() { previous.clamp(0.0, overflow) } else { 0.0 };
+    let delta = if delta.is_finite() { delta } else { 0.0 };
+    ((previous + delta).clamp(0.0, overflow), overflow)
+}
+
 pub(super) struct Modal {
     source: Source,
     origin: Id,
@@ -501,6 +534,7 @@ pub(super) struct Modal {
     selection: Option<Selection>,
     fence: MediaD01KeyFence,
     leaving: bool,
+    status_scroll: Option<(Id, f32)>,
 }
 
 impl Drop for Modal {
@@ -578,7 +612,8 @@ pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId) -> b
     };
     let (selection, rx) = Selection::start(&f.app._rt, slot, window, choose, ui.ctx().clone());
     let modal = Modal { source, origin, instance, stage: Stage::Picking(rx), permit,
-        selection: Some(selection), fence: MediaD01KeyFence::default(), leaving: false };
+        selection: Some(selection), fence: MediaD01KeyFence::default(), leaving: false,
+        status_scroll: None };
     bp.media.pending_focus = None;
     bp.focus.take_press();
     restore_focus(&mut bp.focus, modal.button());
@@ -619,17 +654,22 @@ fn poll_pick(rx: &mut oneshot::Receiver<PickReply>, window: Option<PickWindow>,
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect) -> bool {
     let Some(mut modal) = bp.media.clip_export.take() else { return false };
     if !modal.current(&bp.media, f.app, id, bp.page_focus_epoch) {
-        // A replacement of the selected file during the original visible
-        // visit is a real failure, not a quiet close. Never project that
-        // receipt on another owner or on another visit.
-        if window_live(ui) && bp.media.same_scope(f.app, id)
+        // A same-clip replacement can report failure to the original visit.
+        // A different selection must not inherit the old toast or focus.
+        let same_scope = window_live(ui) && bp.media.same_scope(f.app, id)
             && modal.source.key.scope == scope(f.app, id, bp.page_focus_epoch)
-            && modal.source.key.steam_root == f.app.local.steam_root {
-            let outcome = if modal.permit.state.load(Ordering::Acquire) == Permit::CLAIMED
-                { Outcome::Unconfirmed } else { Outcome::SourceChanged };
+            && modal.source.key.steam_root == f.app.local.steam_root;
+        let same_selected_clip = bp.media.album.as_ref()
+            .and_then(|album| album.entry_path(album.at)).as_deref() == Some(modal.source.key.path.as_path());
+        let claimed = modal.permit.state.load(Ordering::Acquire) == Permit::CLAIMED;
+        if let Some(outcome) = changed_source_receipt(same_scope, same_selected_clip, claimed) {
             f.app.toast(f.now, outcome.message(), "");
+            finish(bp, ui, shot_focus_id());
+        } else {
+            bp.media.trim_child_return_edge = true;
+            bp.focus.take_press();
+            ui.ctx().request_repaint();
         }
-        finish(bp, ui, shot_focus_id());
         return true;
     }
     bp.media.step = 0;
@@ -663,8 +703,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
                     let result = if window.accepts(selected_at, Instant::now()) {
                         run_copy(source, path, &permit, permission, &wake).err().unwrap_or(Outcome::Saved)
                     } else { Outcome::Cancelled };
-                    let _ = tx.send(result);
+                    // Advertise the terminal result only once the old
+                    // worker is finished and its exclusive slot is released.
                     drop(worker_slot);
+                    let _ = tx.send(result);
                     wake.request_repaint();
                 });
                 Some(Stage::Copying { outcome: rx, allow_link: Some(grant) })
@@ -711,7 +753,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
     }
     let target = Rect::from_center_size(area.center(), vec2(566.0, 230.0) * scale);
     let clip = area.intersect(ui.clip_rect());
-    let identity = media_d01_identity(modal.instance, modal.button(), target, clip);
+    let terminal_result = match &modal.stage {
+        Stage::Finished(result) => Some(*result),
+        _ => None,
+    };
+    let text_scale = bp.settings.ensure_accessibility_loaded().ui_text_scale_factor();
+    let identity = media_d01_identity(modal.instance, modal.button().with((
+        terminal_result.map(|result| result as u8), text_scale.to_bits(),
+        ui.ctx().pixels_per_point().to_bits(),
+    )), target, clip);
     let (card, chrome, entrance) =
         zoo::paint_d01_entrance_gated(ui, area, target, scale, has_window, identity, true, 1.0);
     let ready = modal.fence.ready(ui, identity, entrance.confirmation_allowed()) && has_window && pass;
@@ -731,16 +781,62 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
         }
         Stage::Finished(result) => result.message().to_owned(),
     };
-    paint::wrapped(&painter, pos2(card.left() + 24.0 * scale, card.top() + 70.0 * scale),
-        &status, w::font(19.0 * scale), steam_skin_views::STEAM_TEXT_SECONDARY, card.width() - 48.0 * scale, 3);
     let button = Rect::from_center_size(pos2(card.center().x, card.bottom() - 38.0 * scale),
         vec2(230.0, 43.0) * scale);
-    let terminal = matches!(&modal.stage, Stage::Finished(_));
+    // Reserve the footer even for long translations at 150%, and measure
+    // overflow against the actual visible body rather than the nominal card.
+    let status_area = Rect::from_min_max(
+        pos2(card.left() + 24.0 * scale, card.top() + 70.0 * scale),
+        pos2(card.right() - 24.0 * scale, button.top() - 8.0 * scale),
+    ).intersect(painter.clip_rect());
+    if status_area.is_positive() {
+        let ink = steam_skin_views::STEAM_TEXT_SECONDARY;
+        let galley = painter.layout(status, w::font(19.0 * scale * text_scale),
+            ink, (status_area.width() - 6.0 * scale).max(1.0));
+        let previous = modal.status_scroll
+            .filter(|(key, _)| *key == identity).map_or(0.0, |(_, offset)| offset);
+        let (_, overflow) = status_offset(status_area.height(), galley.size().y, previous, 0.0);
+        let delta = if overflow > 0.0 && ready {
+            let drag = ui.interact(status_area, identity.with("status-scroll"), egui::Sense::drag());
+            let wheel = if drag.hovered() {
+                ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta.y))
+            } else { 0.0 };
+            f.stick_scroll - wheel - drag.drag_delta().y
+        } else { 0.0 };
+        let (offset, overflow) = status_offset(status_area.height(), galley.size().y, previous, delta);
+        modal.status_scroll = Some((identity, offset));
+        let status_painter = painter.with_clip_rect(status_area);
+        status_painter.galley(status_area.min - vec2(0.0, offset), galley, ink);
+        if overflow > 0.0 {
+            let height = status_area.height() * (status_area.height() / (status_area.height() + overflow));
+            let top = status_area.top() + (offset / overflow) * (status_area.height() - height);
+            status_painter.rect_filled(Rect::from_min_size(
+                pos2(status_area.right() - 2.0 * scale, top), vec2(2.0 * scale, height)),
+                egui::CornerRadius::ZERO, ink);
+        }
+    } else {
+        modal.status_scroll = None;
+    }
+
+    let terminal = terminal_result.is_some();
+    let offset = vec2(121.0 * scale, 0.0);
+    let retry_rect = button.translate(offset);
+    let input_clip = clip.intersect(card);
+    let show_retry = terminal_result.is_some_and(Outcome::retryable)
+        && media_d01_visible(ui, retry_rect, input_clip)
+        && media_d01_visible(ui, button.translate(-offset), input_clip);
+    let button = if show_retry { button.translate(-offset) } else { button };
+    let retry_id = modal.button().with(("retry", identity));
     let label = if terminal { t!("Close") } else if claimed { t!("Verifying the saved copy") } else { t!("Cancel") };
     bp.preferred = (!claimed || terminal).then(|| modal.button());
     let hit = ui.add_enabled_ui(!claimed || terminal, |ui| sp_button(ui, &mut bp.focus, modal.button(),
-        button, clip, None, label, SpButtonKind::Neutral, None, scale)).inner;
-    let click = media_d01_affirmative(ui, ready, button, clip, hit.activated, bp.focus.moved);
+        button, input_clip, None, label, SpButtonKind::Neutral, None, scale)).inner;
+    let click = media_d01_affirmative(ui, ready, button, input_clip, hit.activated, bp.focus.moved);
+    let retry = if show_retry {
+        let hit = sp_button(ui, &mut bp.focus, retry_id, retry_rect, input_clip, None,
+            t!("Retry"), SpButtonKind::Neutral, None, scale);
+        media_d01_affirmative(ui, ready, retry_rect, input_clip, hit.activated, bp.focus.moved)
+    } else { false };
     let outside = chrome.dismissed_outside && ready;
     drop(entrance);
     let back_key = if has_window && pass { ui.input_mut(|i| {
@@ -751,8 +847,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
         let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
         fresh
     }) } else { false };
-    if click || outside || back_key {
+    let action = modal_action(click || outside || back_key, retry, terminal_result);
+    if action == ModalAction::Back {
         modal.request_back();
+    } else if action == ModalAction::FreshPicker {
+        // begin projects the current exact clip again and opens a fresh
+        // chooser/slot/permit. No previous path or confirmation is reused.
+        if begin(bp, ui, f, id) { return true; }
     } else if ready && modal.permit.open() && modal.permit.staged.load(Ordering::Acquire)
         && media_d01_visible(ui, card, clip)
         && let Stage::Copying { allow_link, .. } = &mut modal.stage
@@ -783,6 +884,52 @@ mod tests {
             steam_root: "/steam".into(), media_root: "/managed/recordings".into(),
             path: "/managed/recordings/source.mp4".into(), stamp: FileStamp(1, 2, 3, 4, 5, (6, 7)), app: 42,
         }
+    }
+
+    #[test]
+    fn full_clip_export_retry_requires_known_failure_and_fresh_activation() {
+        for (outcome, retries) in [
+            (Outcome::Saved, false), (Outcome::Cancelled, false), (Outcome::Busy, false),
+            (Outcome::SourceChanged, false), (Outcome::BadTarget, true),
+            (Outcome::TargetExists, true), (Outcome::UnsupportedTarget, true),
+            (Outcome::NoSpace, true), (Outcome::CopyFailed, true),
+            (Outcome::TooLarge, false), (Outcome::Unconfirmed, false),
+        ] {
+            assert_eq!(modal_action(false, false, Some(outcome)), ModalAction::Stay);
+            assert_eq!(modal_action(false, true, Some(outcome)),
+                if retries { ModalAction::FreshPicker } else { ModalAction::Stay });
+            assert_eq!(modal_action(true, true, Some(outcome)), ModalAction::Back);
+        }
+        assert_eq!(modal_action(false, true, None), ModalAction::Stay);
+    }
+
+    #[test]
+    fn full_clip_export_retired_selection_cannot_report_to_another_clip() {
+        for scope in [false, true] {
+            for selection in [false, true] {
+                for claimed in [false, true] {
+                    assert_eq!(changed_source_receipt(scope, selection, claimed), match (scope, selection, claimed) {
+                        (true, true, true) => Some(Outcome::Unconfirmed),
+                        (true, true, false) => Some(Outcome::SourceChanged),
+                        _ => None,
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_clip_export_status_scroll_uses_actual_visible_height() {
+        for visible in [12.0_f32, 40.0, 72.0, 100.0] {
+            for text in [0.0, 10.0, 50.0, 95.0, 175.0, 480.0] {
+                let overflow = (text - visible).max(0.0_f32);
+                assert_eq!(status_offset(visible, text, 0.0, 1_000.0), (overflow, overflow));
+                assert_eq!(status_offset(visible, text, overflow, -1_000.0), (0.0, overflow));
+                assert_eq!(status_offset(visible, text, f32::NAN, f32::INFINITY), (0.0, overflow));
+            }
+        }
+        assert_eq!(status_offset(f32::NAN, 120.0, 30.0, 20.0), (0.0, 0.0));
+        assert_eq!(status_offset(0.0, 120.0, 30.0, 20.0), (0.0, 0.0));
     }
 
     #[test]

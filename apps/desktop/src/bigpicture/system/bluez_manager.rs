@@ -245,6 +245,58 @@ mod w52_bound_device_state_tests {
     }
 
     #[test]
+    fn m26a_pair_post_readback_does_not_revive_terminal_session() {
+        use BtNativeFailure::*;
+        let original = witness(false);
+        let session = BtPairSession::new(original.mac, "Synthetic twin".into());
+        let now = session.locked().visible_at;
+        assert_eq!(session.accept_live_sample(Some(false), now), Ok(()));
+        assert_eq!(session.accept_live_sample(Some(true), now), Ok(()));
+        assert_eq!(session.accept_live_sample(Some(false), now), Err(TargetChanged));
+        assert_eq!(session.accept_live_sample(Some(true), now), Err(TargetChanged));
+        assert!(!session.target_retired()); // Same-device fallback still owns its row.
+
+        let pending = BtPairSession::new(witness(false).mac, "Synthetic twin".into());
+        let _waiter = pending.request(BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        let deadline = {
+            let state = pending.locked();
+            state.pending.as_ref().unwrap().0.requested_at + PAIR_PROMPT_TIMEOUT
+        };
+        pending.locked().visible_at = deadline;
+        assert_eq!(pending.accept_live_sample(Some(true), deadline), Err(PromptExpired));
+        pending.retire_target();
+        assert!(pending.target_retired());
+        assert_eq!(pending.accept_live_sample(Some(true), deadline), Err(PromptExpired));
+
+        let cancelled = BtPairSession::new(witness(false).mac, "Synthetic twin".into());
+        cancelled.cancel();
+        assert_eq!(cancelled.accept_live_sample(Some(true), Instant::now()), Err(Cancelled));
+    }
+
+    #[tokio::test]
+    async fn m26a_pair_connect_drains_previous_scope_before_ready_reply() {
+        use BtDeviceScopeEvent::Removed;
+        let original = witness(false);
+        let mut twin = original.clone();
+        twin.mac = "02:00:00:00:00:03".into();
+        twin.path = "/org/bluez/hci0/dev_02_00_00_00_00_03".into();
+        fn removed(path: &str) -> BtDeviceScopeEvent<'_> {
+            Removed { path, adapter: false, device: true }
+        }
+        assert!(!ends_bt_device_scope(&original, "/org/bluez/hci0", removed(&twin.path)));
+
+        let ready_old_reply = Cell::new(0);
+        let receipt = while_bt_device_scope(async {
+            assert!(ends_bt_device_scope(&original, "/org/bluez/hci0", removed(&original.path)));
+        }, async {
+            ready_old_reply.set(1);
+            original.clone() // A replacement can look identical in a new snapshot.
+        }).await;
+        assert!(receipt.is_none());
+        assert_eq!(ready_old_reply.get(), 0);
+    }
+
+    #[test]
     fn w52_lifecycle_events_follow_the_exact_object_not_the_display_name() {
         use BtDeviceScopeEvent::*;
         let selected = witness(false);
@@ -1345,6 +1397,19 @@ struct PairState {
 }
 
 impl PairState {
+    #[cfg(any(test, target_os = "linux"))]
+    fn record_connection(&mut self, connected: Option<bool>) {
+        match connected {
+            Some(true) => self.saw_connection = true,
+            Some(false) if !self.saw_connection => {}
+            Some(false) => self.cancel_with(BtNativeFailure::TargetChanged),
+            None => {
+                self.target_retired = true;
+                self.cancel_with(BtNativeFailure::TargetChanged);
+            }
+        }
+    }
+
     fn cancel_with(&mut self, reason: BtNativeFailure) {
         self.terminal.get_or_insert(reason);
         self.active = false;
@@ -1357,16 +1422,25 @@ pub(crate) struct BtPairSession {
     pub mac: String,
     device_name: String,
     state: std::sync::Mutex<PairState>,
+    // Keep the original signal subscription alive between Pair and Connect.
+    // It uses a different sender from the private pairing agent.
+    #[cfg(target_os = "linux")]
+    scope_for_connect: std::sync::Mutex<Option<(BtDeviceWitness, native::DeviceScopeMonitor)>>,
 }
 
 const PAIR_PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
 const PAIR_VIEW_LEASE: Duration = Duration::from_secs(2);
 impl BtPairSession {
     pub(crate) fn new(mac: String, device_name: String) -> Arc<Self> {
-        Arc::new(Self { mac, device_name, state: std::sync::Mutex::new(PairState {
-            active: true, saw_connection: false, target_retired: false, terminal: None,
-            visible_at: Instant::now(), phase: PairPhase::Ready, entry: None, pending: None,
-        }) })
+        Arc::new(Self {
+            mac, device_name,
+            state: std::sync::Mutex::new(PairState {
+                active: true, saw_connection: false, target_retired: false, terminal: None,
+                visible_at: Instant::now(), phase: PairPhase::Ready, entry: None, pending: None,
+            }),
+            #[cfg(target_os = "linux")]
+            scope_for_connect: std::sync::Mutex::new(None),
+        })
     }
 
     fn locked(&self) -> std::sync::MutexGuard<'_, PairState> {
@@ -1516,16 +1590,19 @@ impl BtPairSession {
     // edge (or loss of this specific BlueZ object) invalidates its UI and waiter.
     #[cfg(any(test, target_os = "linux"))]
     fn observe_connection(&self, connected: Option<bool>) {
+        self.locked().record_connection(connected);
+    }
+
+    // A remote reply is not permission to revive a timed-out or cancelled
+    // session. Also carry the observed Connected falling edge across stages.
+    #[cfg(any(test, target_os = "linux"))]
+    fn accept_live_sample(&self, connected: Option<bool>, now: Instant) -> Result<(), BtNativeFailure> {
         let mut s = self.locked();
-        match connected {
-            Some(true) => s.saw_connection = true,
-            Some(false) if !s.saw_connection => {}
-            Some(false) => s.cancel_with(BtNativeFailure::TargetChanged),
-            None => {
-                s.target_retired = true;
-                s.cancel_with(BtNativeFailure::TargetChanged);
-            }
+        Self::expire(&mut s, now);
+        if s.active && connected.is_some() {
+            s.record_connection(connected);
         }
+        if s.active { Ok(()) } else { Err(s.terminal.unwrap_or(BtNativeFailure::Cancelled)) }
     }
 
     /// Terminal focus information only. An identical new Device1 path does
@@ -2227,11 +2304,12 @@ pub(crate) mod native {
         }
     }
 
-    struct DeviceScopeMonitor {
+    pub(super) struct DeviceScopeMonitor {
         adapter: String,
         removed: zbus::proxy::SignalStream<'static>,
         power: zbus::proxy::SignalStream<'static>,
         owners: zbus::proxy::SignalStream<'static>,
+        _connection: Connection,
     }
 
     impl DeviceScopeMonitor {
@@ -2253,7 +2331,7 @@ pub(crate) mod native {
             let (removed, power, owners) = subscribe.await
                 .map_err(|e| native_failure(&e))?;
             // The first require_device observation happens after subscriptions.
-            Ok(Self { adapter, removed, power, owners })
+            Ok(Self { adapter, removed, power, owners, _connection: bus.clone() })
         }
 
         async fn lost(&mut self, expected: &BtDeviceWitness) {
@@ -2319,7 +2397,11 @@ pub(crate) mod native {
             session.retire_target();
             return Err(BtNativeFailure::TargetChanged);
         }
-        let mut scope = DeviceScopeMonitor::arm(&bus, name, expected).await
+        // Do not keep the dedicated Agent1 sender's object server alive through
+        // the session it serves. Its scope watcher has a separate read-only sender.
+        let watch_bus = Connection::system().await.map_err(|e| native_failure(&e))
+            .inspect_err(|reason| session.retire_target_with(*reason))?;
+        let mut scope = DeviceScopeMonitor::arm(&watch_bus, name, expected).await
             .inspect_err(|reason| session.retire_target_with(*reason))?;
         let notifier = ctx.clone();
         let result = while_bt_device_scope(scope.lost(expected), async {
@@ -2384,12 +2466,9 @@ pub(crate) mod native {
                 Some(MGR), "UnregisterAgent", &(&path,))).await;
             result?;
             unregister.map_err(|_| BtNativeFailure::TimedOut)?.map_err(|e| native_failure(&e))?;
-            let current = confirm_bound_device_state(expected, BtDeviceReadback::Pair, || async {
-                if !session.active() { return Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)); }
-                require_action_target(&bus, name, expected, false, Some(session.as_ref())).await
-            }).await?;
-            if !session.active() { return Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)); }
-            Ok::<_, BtNativeFailure>(current)
+            confirm_bound_device_state(expected, BtDeviceReadback::Pair, ||
+                require_live_action_target(&bus, name, expected, false, Some(session.as_ref()))
+            ).await
         }).await;
         let Some(current) = result else {
             // On lifecycle loss, release only our dedicated connection.
@@ -2399,7 +2478,11 @@ pub(crate) mod native {
             return Err(session.failure().unwrap_or(BtNativeFailure::TargetChanged));
         };
         let current = current?;
-        if !session.active() { return Err(session.failure().unwrap_or(BtNativeFailure::Cancelled)); }
+        session.accept_live_sample(Some(current.connected), Instant::now())?;
+        // Retain the armed streams, including loss signals queued before the
+        // next command. A new observation cannot resurrect the old lifetime.
+        *session.scope_for_connect.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((current.clone(), scope));
         cleanup.armed = false;
         Ok(current)
     }
@@ -2419,6 +2502,18 @@ pub(crate) mod native {
         })
     }
 
+    async fn require_live_action_target(bus: &Connection, name: &str, expected: &BtDeviceWitness,
+        exact_state: bool, pair: Option<&BtPairSession>) -> Result<BtDeviceWitness, BtNativeFailure> {
+        if let Some(session) = pair {
+            session.accept_live_sample(None, Instant::now())?;
+        }
+        let observed = require_action_target(bus, name, expected, exact_state, pair).await?;
+        if let Some(session) = pair {
+            session.accept_live_sample(Some(observed.connected), Instant::now())?;
+        }
+        Ok(observed)
+    }
+
     /// One write and its readback pinned to the observed daemon and object.
     pub(crate) async fn bound_device_action(bus: &Connection, name: &str,
         cmd: &ArgvCommand, expected: &BtDeviceWitness, pair: Option<&BtPairSession>) -> Result<(), BtNativeFailure> {
@@ -2426,16 +2521,24 @@ pub(crate) mod native {
         if cmd.program != "bluetoothctl" || cmd.args.len() != 2 || cmd.args[1] != expected.mac {
             return Err(BtNativeFailure::TargetChanged);
         }
-        let retire_pair_target = |reason| {
-            if let Some(session) = pair { session.retire_target_with(reason); }
+        let mut scope = if let Some(session) = pair {
+            session.accept_live_sample(None, Instant::now())?;
+            let prior = session.scope_for_connect.lock().unwrap_or_else(|e| e.into_inner()).take();
+            match prior {
+                Some((target, scope)) if cmd.args[0] == "connect" && target == *expected => scope,
+                _ => {
+                    session.retire_target();
+                    return Err(session.failure().unwrap_or(BtNativeFailure::TargetChanged));
+                }
+            }
+        } else {
+            DeviceScopeMonitor::arm(bus, name, expected).await?
         };
-        let mut scope = DeviceScopeMonitor::arm(bus, name, expected).await
-            .inspect_err(|reason| retire_pair_target(*reason))?;
         while_bt_device_scope(scope.lost(expected), async {
             // Pairing may have established the connection already; confirm the
             // exact returned object once more rather than issue a redundant write.
             if cmd.args[0] == "connect" && expected.paired && expected.connected {
-                require_action_target(bus, name, expected, true, pair).await?;
+                require_live_action_target(bus, name, expected, true, pair).await?;
                 return Ok(());
             }
             let (method, want) = match cmd.args[0].as_str() {
@@ -2443,19 +2546,17 @@ pub(crate) mod native {
                 "disconnect" if expected.connected => ("Disconnect", false),
                 _ => return Err(BtNativeFailure::TargetChanged),
             };
-            require_action_target(bus, name, expected, true, pair).await?;
-            // The user can cancel while the arm / exact observation is in
-            // flight. That old gesture must not dispatch a later Connect.
-            if pair.is_some_and(|session| !session.active()) {
-                return Err(pair.and_then(BtPairSession::failure).unwrap_or(BtNativeFailure::Cancelled));
-            }
+            require_live_action_target(bus, name, expected, true, pair).await?;
             bus.call_method(Some(expected.owner.as_str()), expected.path.as_str(), Some(DEVICE), method, &())
-                .await.map_err(|e| native_failure(&e))?;
+                .await.map_err(|e| pair.and_then(BtPairSession::failure).unwrap_or_else(|| native_failure(&e)))?;
             confirm_bound_device_state(expected, BtDeviceReadback::Connection(want),
-                || require_action_target(bus, name, expected, false, pair)).await.map(|_| ())
+                || require_live_action_target(bus, name, expected, false, pair)).await?;
+            Ok(())
         }).await.ok_or_else(|| {
-            retire_pair_target(BtNativeFailure::TargetChanged);
-            BtNativeFailure::TargetChanged
+            if let Some(session) = pair {
+                session.retire_target();
+                session.failure().unwrap_or(BtNativeFailure::TargetChanged)
+            } else { BtNativeFailure::TargetChanged }
         })?
     }
 

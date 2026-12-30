@@ -1841,6 +1841,9 @@ use local::storage_breakdown::{VolumeAccountSnapshot, VolumeStorageUsage};
 struct AccountedVolume {
     mount: storage_details::MountInstance,
     usage: VolumeStorageUsage,
+    // Display evidence for every exact member of this accounted volume;
+    // distinct from the legacy free-space/action gate on one root.
+    app_usage_complete: bool,
 }
 type VolumeReadouts = Arc<std::collections::BTreeMap<PathBuf, AccountedVolume>>;
 
@@ -1864,17 +1867,32 @@ fn bind_volume_readouts(
         }
         for root in &volume.roots {
             let Some(current) = after.get(root) else { continue; };
-            readouts.insert(root.clone(), AccountedVolume { mount: current.clone(), usage: volume.usage });
+            readouts.insert(root.clone(), AccountedVolume {
+                mount: current.clone(), usage: volume.usage,
+                app_usage_complete: volume.app_usage_complete && volume.usage.categories.is_some(),
+            });
         }
     }
     Arc::new(readouts)
 }
 
+fn sampled_volume_readout<'a>(
+    readouts: &'a VolumeReadouts, receipt: Instant, selected: &storage_details::VolumeKey,
+) -> Option<&'a AccountedVolume> {
+    if receipt != selected.receipt { return None; }
+    readouts.get(&selected.root).filter(|row| row.mount == selected.mount)
+}
+
 fn sampled_volume(
     readouts: &VolumeReadouts, receipt: Instant, selected: &storage_details::VolumeKey,
 ) -> Option<VolumeStorageUsage> {
-    if receipt != selected.receipt { return None; }
-    readouts.get(&selected.root).filter(|row| row.mount == selected.mount).map(|row| row.usage)
+    sampled_volume_readout(readouts, receipt, selected).map(|row| row.usage)
+}
+
+fn retain_measured_storage_copies(
+    legacy_free: Option<u64>, readout: Option<&AccountedVolume>,
+) -> bool {
+    legacy_free.is_some() || readout.is_some_and(|row| row.app_usage_complete)
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 type InstallDriveIdentity = local::odin_storage::LibraryId;
@@ -3081,11 +3099,16 @@ fn append_storage_volume(
         || storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path),
         storage_details::ReadOnlyLibrarySelection::from_volume,
     );
-    let usage = if let Some(key) = key.as_ref() {
-        sampled_volume(&readouts, receipt, key)
-    } else { legacy_usage(index) };
-    let snapshot = usage.map_or(storage_details::VolumeSnapshot::Unavailable, |usage|
-        storage_details::VolumeSnapshot::Accounted { receipt, entries, usage });
+    let sample = if let Some(key) = key.as_ref() {
+        sampled_volume_readout(&readouts, receipt, key)
+    } else {
+        indexed.iter().find(|(candidate, _)| *candidate == index)
+            .and_then(|(_, key)| sampled_volume_readout(&readouts, receipt, key))
+    };
+    let snapshot = sample.map_or(storage_details::VolumeSnapshot::Unavailable, |sample|
+        storage_details::VolumeSnapshot::Accounted {
+            receipt, entries, usage: sample.usage, app_usage_complete: sample.app_usage_complete,
+        });
     // Media navigation keeps its independent owner and legacy action proof.
     let media = if retained.is_none() && bp.is_steam_skin() {
         storage_media_rows(bp, f, ctx, &selected)
@@ -4476,7 +4499,13 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Optio
                 };
                 entries.push(StorageEntry {
                     path, free_bytes, summary, breakdown, per_game: detailed.per_game,
-                    cached_copies: if free_bytes.is_some() { cached_copies } else { Vec::new() },
+                    // Complete paint-only copies may be retained for a secondary root.
+                    // Every Action/Manage/Install caller still needs the original proof.
+                    cached_copies: if retain_measured_storage_copies(free_bytes, sample) {
+                        cached_copies
+                    } else {
+                        Vec::new()
+                    },
                     orphaned: detailed.orphaned, mount_summary, verified_removable_mount,
                 });
             }
@@ -6609,6 +6638,38 @@ mod volume_snapshot_tests {
     }
 
     #[test]
+    fn shared_volume_copy_inventory_requires_the_exact_complete_accounting_receipt() {
+        let first = PathBuf::from("/fixture/a/Games");
+        let second = PathBuf::from("/fixture/b/Games");
+        let mount = |path: &PathBuf, inode| storage_details::MountInstance {
+            canonical: path.clone(), dev: 11, inode, mount: "fixture-volume".into(),
+        };
+        let identities = VolumeIdentities::from([
+            (first.clone(), mount(&first, 1)), (second.clone(), mount(&second, 2)),
+        ]);
+        let mut usage = sample_volume_fixture(120, 0);
+        usage.categories = Some(local::storage_breakdown::VolumeCategoryTotals::default());
+        let receipt = Instant::now();
+        let selected = storage_details::VolumeKey { root: second.clone(),
+            mount: identities[&second].clone(), receipt };
+        let bind = |usage, app_usage_complete| bind_volume_readouts(vec![VolumeAccountSnapshot {
+            roots: vec![first.clone(), second.clone()], usage, app_usage_complete,
+        }], &identities, &identities);
+        let complete = bind(usage, true);
+        assert!(retain_measured_storage_copies(None, sampled_volume_readout(&complete, receipt, &selected)));
+        for readouts in [bind(usage, false), bind(sample_volume_fixture(120, 0), true)] {
+            let sample = sampled_volume_readout(&readouts, receipt, &selected);
+            assert!(sample.is_some(), "valid capacity independently remains readable");
+            assert!(!retain_measured_storage_copies(None, sample));
+        }
+        let changed = storage_details::VolumeKey { mount: mount(&second, 3), ..selected.clone() };
+        assert!(sampled_volume_readout(&complete, receipt, &changed).is_none());
+        assert!(sampled_volume_readout(&complete, receipt + Duration::from_nanos(1), &selected).is_none());
+        assert!(!retain_measured_storage_copies(None, None));
+        assert!(retain_measured_storage_copies(Some(0), None), "measured zero remains a valid legacy sentinel");
+    }
+
+    #[test]
     fn m24s_storage_summary_tracks_current_receipt_mount_and_library_once() {
         let a = PathBuf::from("/fixture/drive/shared-1");
         let b = PathBuf::from("/fixture/drive/shared-2");
@@ -6769,7 +6830,8 @@ mod volume_snapshot_tests {
         let mut scan = StorageProbe { scope: scope.clone(), ticket: now, retained: None,
             first: FirstVolumeProbe::new(now), phase: ProbePhase::Ready { cache_size: None,
                 readouts: Arc::new(identities.iter().map(|(root, mount)| (root.clone(),
-                    AccountedVolume { mount: mount.clone(), usage: VolumeStorageUsage::default() })).collect()),
+                    AccountedVolume { mount: mount.clone(), usage: VolumeStorageUsage::default(),
+                        app_usage_complete: false })).collect()),
                 identities, installable: Default::default() } };
         let refresh = now + STORAGE_REFRESH_AGE;
         retire_volume_authority(&mut scan, &mut cache, scope.clone(), refresh);
@@ -7116,7 +7178,7 @@ pub(super) fn draw_cached_storage_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     current_roots: &[PathBuf], now: Instant,
 ) {
-    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true, &[]);
+    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true, &[], 0.0);
 }
 
 pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
@@ -7134,7 +7196,7 @@ pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Fr
     let media = selected.as_ref().filter(|_| requested.is_none() && valid_scope)
         .map(|selection| storage_media_rows(bp, f, ui.ctx(), selection)).unwrap_or_default();
     let (manage, media_action) = draw_storage_details_body(bp, ui, f.view, f.pad, f.s,
-        &f.app.local.libraries, now, can_manage, valid_scope, &media);
+        &f.app.local.libraries, now, can_manage, valid_scope, &media, f.stick_scroll);
     if let Some(action) = media_action && let Some(selected) = selected {
         activate_storage_media(bp, f, ui.ctx(), &selected, action, true);
         return;
@@ -7159,10 +7221,76 @@ pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Fr
     }
 }
 
+fn storage_detail_drag_delta(ui: &Ui, body: Rect, id: Id) -> f32 {
+    if !ui.is_enabled() {
+        return 0.0;
+    }
+    // Register before the click-only detail rows, as with an egui ScrollArea.
+    // A tap still belongs to its row; a drag belongs to this viewport.
+    let response = ui.interact(body, id, egui::Sense::drag());
+    if !response.dragged_by(egui::PointerButton::Primary) {
+        return 0.0;
+    }
+    let delta = response.drag_delta().y;
+    if !delta.is_finite() || delta == 0.0 {
+        return 0.0;
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|data| {
+        if data.get_temp::<u64>(id) == Some(frame) {
+            0.0
+        } else {
+            data.insert_temp(id, frame);
+            delta
+        }
+    })
+}
+
+#[test]
+fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
+    use egui::{Event, Modifiers, PointerButton, pos2};
+
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
+    let body = Rect::from_min_max(pos2(80.0, 100.0), pos2(710.0, 550.0));
+    let row = Rect::from_min_max(pos2(80.0, 200.0), pos2(710.0, 340.0));
+    let id = Id::unique("storage-detail-touch-fixture");
+    let start = pos2(200.0, 300.0);
+    let end = pos2(200.0, 250.0);
+    let edge = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let draw = |events| {
+        let mut motion = 0.0;
+        let mut clicked = false;
+        let _ = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            |ui| {
+                motion += storage_detail_drag_delta(ui, body, id);
+                clicked |= ui.interact(row, id.with("row"), egui::Sense::click()).clicked();
+            },
+        );
+        (motion, clicked)
+    };
+
+    draw(vec![]);
+    assert_eq!(draw(vec![Event::PointerMoved(start), edge(start, true)]), (0.0, false));
+    let (motion, clicked) = draw(vec![Event::PointerMoved(end)]);
+    assert!(motion < 0.0, "a swipe moves the read-only viewport toward lower rows");
+    assert!(!clicked);
+    assert!(!draw(vec![edge(end, false)]).1, "a swipe release is not a row tap");
+    assert_eq!(draw(vec![edge(end, true)]), (0.0, false));
+    assert_eq!(draw(vec![edge(end, false)]), (0.0, true));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_storage_details_body(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     current_roots: &[PathBuf], now: Instant, can_manage: bool, valid_scope: bool, media: &[StorageMediaRow],
+    stick_scroll: f32,
 ) -> (bool, Option<StorageMediaAction>) {
     let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return (false, None) };
     let selection = parent.selected.clone();
@@ -7187,6 +7315,13 @@ fn draw_storage_details_body(
     ).intersect(clip);
     if !body.is_positive() { return (false, None); }
     bp.preferred = Some(storage_details::back_id());
+    let drag_id = selection.row_id().with((
+        "storage-detail-scroll",
+        selection.receipt(),
+        copy.as_ref().map(storage_details::StorageCopyRow::row_id),
+        bp.page_focus_epoch,
+    ));
+    let drag = storage_detail_drag_delta(ui, body, drag_id);
     let pos = bp.scroller("storage-details").pos;
     let origin = body.top() - pos;
     let mut snapshot = storage_volume_snapshot(&bp.settings, current_roots, now, &selection);
@@ -7199,13 +7334,15 @@ fn draw_storage_details_body(
             {
                 snapshot = storage_details::VolumeSnapshot::Expired;
             } else {
-                let usage = match (&scan.phase, selection.volume()) {
+                let sample = match (&scan.phase, selection.volume()) {
                     (ProbePhase::Ready { readouts, .. }, Some(key)) if valid_scope && scan.ticket == receipt =>
-                        sampled_volume(readouts, receipt, key),
+                        sampled_volume_readout(readouts, receipt, key),
                     _ => None,
                 };
-                snapshot = usage.map_or(storage_details::VolumeSnapshot::Unavailable, |usage|
-                    storage_details::VolumeSnapshot::Accounted { receipt, entries, usage });
+                snapshot = sample.map_or(storage_details::VolumeSnapshot::Unavailable, |sample|
+                    storage_details::VolumeSnapshot::Accounted {
+                        receipt, entries, usage: sample.usage, app_usage_complete: sample.app_usage_complete,
+                    });
             }
         }
         ui.ctx().request_repaint_after(MOUNT_CHECK_INTERVAL);
@@ -7233,11 +7370,25 @@ fn draw_storage_details_body(
     let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
         .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
     let scroll = bp.scroller("storage-details");
-    if ui.rect_contains_pointer(body) {
-        scroll.target -= ui.input(|input| input.smooth_scroll_delta.y);
-    }
-    if let Some((start, end)) = reveal {
-        scroll.reveal(start, end, body.height(), 16.0 * s);
+    if drag != 0.0 {
+        // Direct manipulation starts from the painted position, not a
+        // wheel/focus target still waiting to animate.
+        scroll.pos -= drag;
+        scroll.target = scroll.pos;
+        ui.ctx().request_repaint();
+    } else {
+        let wheel = if ui.rect_contains_pointer(body) {
+            ui.input(|input| input.smooth_scroll_delta.y)
+        } else {
+            0.0
+        };
+        let manual = stick_scroll - wheel;
+        if manual.is_finite() {
+            scroll.target += manual;
+        }
+        if let Some((start, end)) = reveal {
+            scroll.reveal(start, end, body.height(), 16.0 * s);
+        }
     }
     scroll.clamp(result.next_y - origin, body.height());
     scroll.step(ui);

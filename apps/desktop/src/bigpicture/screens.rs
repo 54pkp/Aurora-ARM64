@@ -238,7 +238,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Cart => cart_page(bp, ui, f, top),
         Page::Wishlist => wishlist_page(bp, ui, f, top),
         Page::Market(tab) => market_page(bp, ui, f, top, tab),
-        Page::Review(id, review) => review_page(ui, f, top, id, &review),
+        Page::Review(id, review) => review_page(bp, ui, f, top, id, &review),
         Page::News(id, index) => news_page(bp, ui, f, top, id, index),
         Page::Search => search(bp, ui, f, top),
         Page::Shots(id, i) => shots(bp, ui, f, id, i),
@@ -295,6 +295,9 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Embedded(page, arg) if page == super::shortcuts::DETAIL_ROUTE => super::shortcuts::shortcut_detail_page(bp, ui, f, top, arg.as_deref()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::Embedded(page, arg) if page == hub_reader::ROUTE => hub_reader::draw(bp, ui, f, arg.as_deref()),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::Embedded(page, None) if page == super::steam_ui::detail::DETAIL_ENTRY_ROUTE =>
+            super::steam_ui::detail::entry_page(bp,ui,f,top),
         Page::Embedded(page, arg) => embedded(bp, ui, f, &page, arg.as_deref()),
         Page::Video(id, i) => video_page(bp, ui, f, id, i),
         Page::Install(id) => install_page(bp, ui, f, top, id),
@@ -1559,11 +1562,61 @@ fn game_button(in_game: bool, playing: Option<AppId>, id: AppId, action: MainAct
 #[test]
 fn w29_detail_busy_view_is_not_pause_or_resume_and_unknown_has_no_fraction() {
     let (label, _, _, bar) = detail_transfer_button(
-        MainAction::Busy { fraction: 0.5, verifying: false, paused: true }, GameButton::Normal, None, false);
+        MainAction::Busy { fraction: 0.5, verifying: false, paused: true }, GameButton::Normal, None, false, true);
     assert!(label.contains(t!("View Downloads")));
     assert!(label.contains(t!("Paused")));
     assert_eq!(bar, None);
     assert!(!label.contains(t!("Resume")));
+}
+
+#[test]
+fn w52_detail_and_download_bars_do_not_claim_false_completion() {
+    use model::{DownloadPhase as Phase, DownloadStatus};
+    let id = 42;
+    let mut d = DownloadStatus { app_id: id, phase: Phase::Downloading,
+        downloaded: u64::MAX - 1, download_total: u64::MAX,
+        disk_done: 999, disk_total: 1000, ..Default::default() };
+    let detail = |d: &DownloadStatus, online| {
+        let action = MainAction::Busy { fraction: d.fraction(), verifying: d.verifying(), paused: d.paused };
+        let (label, _, _, fraction) = detail_transfer_button(action, GameButton::Normal, Some(d), false, online);
+        (label, fraction)
+    };
+    let (label, fraction) = detail(&d, true);
+    assert!(label.ends_with("99%") && fraction.unwrap() < 1.0);
+    let (net, disk, _) = re5_download_active_bars(&d);
+    assert!(net.unwrap().fraction < 1.0);
+    let disk = disk.unwrap();
+    assert_eq!(disk.percent, 99);
+    assert!(disk.fraction < 1.0);
+    for phase in [client::download::TransferActivity::Waiting, client::download::TransferActivity::Offline] {
+        let (net, disk, _) = re5_download_observed_bars(&d, Some(phase));
+        assert!(net.unwrap().fraction < 1.0);
+        let disk = disk.unwrap();
+        assert!(disk.fraction < 1.0 && disk.percent == 99);
+    }
+
+    d.paused = true;
+    assert_eq!(re5_paused_head_percent(&d), Some(99));
+    assert!(detail(&d, true).0.contains(t!("Paused")));
+    d.paused = false;
+    assert!(detail(&d, false).0.contains(t!("Offline")));
+
+    d.downloaded = 4;
+    d.download_total = 0;
+    assert_eq!(detail(&d, true).1, None);
+    assert_eq!(re5_mini_transfer_percent(&d), None);
+    assert!(re5_download_active_bars(&d).0.is_none());
+
+    d.phase = Phase::Checking;
+    assert_eq!(detail(&d, true).1, None);
+    d.phase = Phase::Verifying;
+    assert!(detail(&d, true).0.ends_with("99%"));
+    d.disk_done = d.disk_total;
+    assert_eq!(detail(&d, true).1, None);
+    assert_eq!(re5_mini_transfer_percent(&d), None);
+    assert_eq!(re5_download_active_bars(&d).1.unwrap().percent, 100,
+        "an actual disk axis can finish without claiming the game is ready");
+    assert_eq!(d.app_id, id);
 }
 
 #[test]
@@ -1627,23 +1680,38 @@ fn cancel_press_cannot_retry_or_stop_a_game_on_the_exit_frame() {
 /// Resume. Preserve the actual operation label without promising a false action.
 fn detail_transfer_button(
     a: MainAction, target: GameButton, status: Option<&model::DownloadStatus>,
-    waiting_for_steam: bool,
+    waiting_for_steam: bool, online: bool,
 ) -> (String, &'static str, Kind, Option<f32>) {
     if target == GameButton::Normal {
-        if let MainAction::Busy { fraction, verifying, paused } = a {
+        if let MainAction::Busy { verifying, paused, .. } = a {
             let phase = if paused { t!("Paused") }
                 else if verifying { t!("Verifying") }
                 else { match status.map(|d| &d.phase) {
                     Some(model::DownloadPhase::Preparing) => t!("Preparing"),
                     Some(model::DownloadPhase::Checking) => t!("Checking"),
                     Some(model::DownloadPhase::Finishing) => t!("Finishing"),
+                    Some(model::DownloadPhase::Downloading) if !online => t!("Offline"),
                     _ => t!("Downloading"),
                 }};
-            let measured = status.is_some_and(|d| d.shown().1 > 0);
-            let label = if fraction.is_finite() && measured {
-                format!("{} · {} {}%", t!("View Downloads"), phase, (fraction.clamp(0.0,1.0)*100.0).round() as u32)
-            } else { format!("{} · {}", t!("View Downloads"), phase) };
-            return (label, icons::DOWNLOAD, Kind::Secondary, measured.then_some(fraction.clamp(0.0,1.0)).filter(|v| v.is_finite()));
+            // The legacy fraction falls back to disk bytes for unknown wire
+            // totals and rounds float values. Use only the phase's own
+            // real byte denominator; equality is not a ready receipt.
+            let measured = status.and_then(|d| {
+                use model::DownloadPhase::*;
+                let (done, total) = match d.phase {
+                    Downloading => (d.downloaded, d.download_total),
+                    Verifying => (d.disk_done, d.disk_total),
+                    _ => return None,
+                };
+                download_rate::measured_transfer_progress(done, total)
+                    .filter(|&(_, percent)| percent < 100)
+            });
+            let command = t!("View Downloads");
+            let mut label = format!("{command} · {phase}");
+            if let Some((_, percent)) = measured {
+                label.push_str(&format!(" {percent}%"));
+            }
+            return (label, icons::DOWNLOAD, Kind::Secondary, measured.map(|(fraction, _)| fraction));
         }
     }
     main_button(a, target, waiting_for_steam)
@@ -7869,8 +7937,14 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
         use super::steam_ui::library::ShortcutStop;
         with_library(f.app, f.actions, |lib, _| {
             shortcut_rows.iter().filter(|row| row.running).filter_map(|row| {
-                let stop = if lib.lepton_stop_pending(row.key, owner) {
-                    ShortcutStop::Pending
+                let stop = if let Some((launch_id, wait)) = lib.lepton_stop_confirmation_wait(row.key, owner) {
+                    if wait.is_zero() {
+                        ShortcutStop::Unconfirmed { launch_id }
+                    } else {
+                        // One deadline repaint, not polling a process or spinning frames.
+                        ui.ctx().request_repaint_after(wait);
+                        ShortcutStop::Pending { launch_id }
+                    }
                 } else {
                     let launch_id = lib.lepton_stop_target(row.key, owner)?;
                     ShortcutStop::Ready { owner, launch_id }
@@ -8058,17 +8132,17 @@ fn actual_ready_apps(bp:&BigPicture,ui:&Ui,f:&mut Frame,folders:&FolderCheck)->s
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let all_copies:&[model::InstalledGame]=&[];
         let stamp=library_ready_projection::Stamp {
-            frame:ui.ctx().cumulative_frame_nr(),owner,login,local_rev,apps_rev:f.app.apps_rev,
-            games:games.len(),rows:rows.len(),
+            owner,login,local_rev,apps_rev:f.app.apps_rev,games:games.len(),rows:rows.len(),
         };
-        // The context lock never covers app iteration or another context API.
-        // Only raw, order-preserving data indexes are reused within this frame.
+        // These indexes describe raw local/PICS data only. Owner/login and
+        // inventory/catalog revisions invalidate them even for same-size updates.
+        // Folder, family, worker and launch authorization stay live below.
         let key=Id::unique(("bp-ready-raw-index",ui.ctx().viewport_id()));
         let cached=ui.ctx().data(|d|d.get_temp::<library_ready_projection::Cached>(key));
-        let index=cached.filter(|c|c.stamp==stamp).map(|c|c.index).unwrap_or_else(||{
+        let index=cached.and_then(|c|c.into_matching_index(stamp)).unwrap_or_else(||{
             let index=std::sync::Arc::new(library_ready_projection::Index::new(games,all_copies,rows,|id|
                 f.app.state.apps.as_ref().and_then(|apps|apps.get(&id)).is_some_and(|app|local::is_music_kind(&app.kind))));
-            ui.ctx().data_mut(|d|d.insert_temp(key,library_ready_projection::Cached{stamp,index:index.clone()}));
+            ui.ctx().data_mut(|d|d.insert_temp(key,library_ready_projection::Cached::new(stamp,index.clone())));
             index
         });
         let mut candidates=Vec::new();
@@ -8293,6 +8367,28 @@ pub(crate) fn build_library_model_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Fra
     build_steam_library_projection(bp, ui, f, collect_languages, inputs)
 }
 
+/// Membership determines the collection query lane; both lanes use the same
+/// subsequent compatibility, category, title and history predicates. An
+/// explicitly included Steam collection member need not be a game-tab row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteamCollectionQueryTarget {
+    RootCount,
+    DrillGrid,
+}
+
+fn steam_collection_query_target(
+    drilled: Option<&std::collections::BTreeSet<AppId>>,
+    filtered_root: Option<&std::collections::BTreeSet<AppId>>,
+    app: AppId,
+) -> Option<SteamCollectionQueryTarget> {
+    if let Some(members) = drilled {
+        return members.contains(&app).then_some(SteamCollectionQueryTarget::DrillGrid);
+    }
+    filtered_root?
+        .contains(&app)
+        .then_some(SteamCollectionQueryTarget::RootCount)
+}
+
 fn project_collection_cards(
     cards:&mut Vec<super::steam_ui::library::LibraryCollectionCard>,
     memberships:&std::collections::HashMap<super::steam_ui::library::CollectionKey,std::collections::BTreeSet<AppId>>,
@@ -8327,6 +8423,86 @@ fn w12_collection_root_filters_count_collage_and_membership() {
     assert_eq!(idx.cards[0].count,3);
     assert_eq!(idx.cards[0].collage_apps,vec![2,3,5]);
     assert_eq!(idx.members[&a].len(),5);
+}
+
+#[cfg(test)]
+#[test]
+fn m25n_filtered_dynamic_root_and_drill_share_candidate_membership() {
+    use super::steam_ui::library::{CollectionIndex, CollectionKey};
+    use library_search::{LibraryFilterState, SteamOsFilter};
+    use std::collections::BTreeSet;
+
+    let key = CollectionKey::AccountDynamic { owner: 41, id: "fixture".into() };
+    let members = BTreeSet::from([10, 10, 20, 30, 50, 99]);
+    let make = |app_id, kind: &str, deck, steamos_compat, categories| model::OwnedApp {
+        app_id,
+        name: "Synthetic twin".into(),
+        kind: kind.into(),
+        deck,
+        steamos_compat,
+        categories,
+        ..Default::default()
+    };
+    let rows = [
+        make(10, "tool", 3, 2, vec![2, 28, 29]),
+        make(20, "game", 2, 255, vec![2, 28, 29]),
+        make(30, "game", 3, 2, vec![2, 28]),
+        make(40, "game", 3, 2, vec![2, 28, 29]), // not a member
+        make(50, "game", 255, 2, vec![2, 28, 29]),
+    ];
+    assert!(!game_kind(Some(rows[0].kind.as_str())));
+    let known = BTreeSet::from([20, 30, 40, 50]);
+    let mut filter = LibraryFilterState {
+        controller_full: true,
+        deck_verified_only: true,
+        deck_playable_or_verified: true,
+        steamos: SteamOsFilter::Compatible,
+        ..Default::default()
+    };
+    filter.extra.categories = vec![2, 29, 2];
+
+    // Exercise both production membership lanes and the real matcher/card
+    // projection for the same snapshot across successive compatibility changes.
+    let check = |filter: &LibraryFilterState, expected: &[AppId]| {
+        let mut index = CollectionIndex::default();
+        index.insert(key.clone(), "Synthetic dynamic".into(), members.clone(), false);
+        let root_members = index.members.values().flatten().copied().collect();
+        let drill_members = index.members.get(&key);
+        let matches = |drilled, root, target| {
+            rows.iter()
+                .filter(|app| {
+                    steam_collection_query_target(drilled, root, app.app_id) == Some(target)
+                        && matches_steam_library_filter(filter, false, Some(app), false, false)
+                })
+                .map(|app| app.app_id)
+                .collect::<BTreeSet<_>>()
+        };
+        let root = matches(None, Some(&root_members), SteamCollectionQueryTarget::RootCount);
+        let drill = matches(drill_members, None, SteamCollectionQueryTarget::DrillGrid);
+        assert_eq!(drill, expected.iter().copied().collect());
+        assert_eq!(root, drill);
+        project_collection_cards(&mut index.cards, &index.members, &root, Some((41, &known)));
+        if expected.is_empty() {
+            assert!(index.cards.is_empty());
+        } else {
+            assert_eq!(index.cards.len(), 1);
+            assert_eq!(index.cards[0].count, drill.len());
+            assert_eq!(index.cards[0].collage_apps, expected);
+            // A matching non-game member is outside the known game population;
+            // show its real count without manufacturing a ratio.
+            if expected.contains(&10) {
+                assert_eq!(index.cards[0].eligible_total, None);
+            }
+        }
+        assert_eq!(index.members[&key], members);
+    };
+    check(&filter, &[10]);
+    filter.deck_verified_only = false;
+    filter.steamos = SteamOsFilter::CompatibleOrUntested;
+    check(&filter, &[10, 20]);
+    filter.extra.categories.push(999);
+    check(&filter, &[]);
+    assert_eq!(steam_collection_query_target(None, None, 10), None);
 }
 
 #[cfg(test)]
@@ -8747,6 +8923,20 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             }
         }
 
+        // A collection query selects one lane on the same membership
+        // snapshot. Do not apply the unrelated game-tab kind predicate to
+        // just one of the lanes.
+        let collection_target = if active_tab == LibraryTab::Collections {
+            steam_collection_query_target(
+                drilled_members,
+                root_facet_members.as_ref().filter(|_| filtered_collection_root),
+                e.app_id,
+            )
+        } else {
+            None
+        };
+        let count_collection_match = collection_target == Some(SteamCollectionQueryTarget::RootCount);
+
         // Determine tab membership.
         let in_tab = match active_tab {
             LibraryTab::GreatOnDeck => {
@@ -8756,11 +8946,11 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             LibraryTab::Installed => game && game_installed,
             LibraryTab::Favorites => game && favorites.contains(&e.app_id),
             LibraryTab::RemotePlay => game && remote_apps.contains(&e.app_id),
-            LibraryTab::Collections => drilled_members.is_some_and(|members| members.contains(&e.app_id)),
+            LibraryTab::Collections => collection_target == Some(SteamCollectionQueryTarget::DrillGrid),
             LibraryTab::NonSteam => false,
             LibraryTab::Soundtracks => soundtrack,
         };
-        if !in_tab && !filtered_collection_root { continue; }
+        if !in_tab && !count_collection_match { continue; }
         if !steam_filter.allows_ready(ready_apps.contains(&e.app_id)) {continue;}
 
         if !matches_steam_library_filter(
@@ -8790,7 +8980,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             account.copied(),
         );
         if !steam_filter.extra.history_matches(played.minutes, played.last, played.never) { continue; }
-        if filtered_collection_root && game { eligible_collection_members.insert(e.app_id); }
+        if count_collection_match { eligible_collection_members.insert(e.app_id); }
         if !in_tab { continue; }
         let minutes = played.minutes.unwrap_or(0).min(u64::from(u32::MAX)) as u32;
         let size_fact = library_search::LibrarySizeFact::from_observation(installed_local, valid.map(|g| g.size_on_disk));
@@ -11044,7 +11234,7 @@ pub(crate) fn build_game_detail_model(
         } else {
             detail_transfer_button(
                 action, target, download_status_for_copy(&f.app.state, id, installed.as_ref()),
-                preparation == crate::launch_popup::Preparation::Steam,
+                preparation == crate::launch_popup::Preparation::Steam, f.app.state.online(),
             )
         };
         if let Some(face) = detail_running_face(f.app.state.playing, id, target, None) {
@@ -11053,7 +11243,7 @@ pub(crate) fn build_game_detail_model(
             match action {
                 MainAction::Play | MainAction::Install | MainAction::Update
                     if !detail_catalog_license(&f.app.state,id) =>
-                        PrimaryCtaKind::Status{label:t!("License unavailable").into(),icon:icons::LOCK},
+                        PrimaryCtaKind::Status{label:crate::offline_ui::blocked_play_access_label(&f.app.state,id).into(),icon:icons::LOCK},
                 MainAction::Play => PrimaryCtaKind::Play,
                 MainAction::Update => PrimaryCtaKind::Update,
                 MainAction::Install => PrimaryCtaKind::Install,
@@ -11114,6 +11304,9 @@ pub(crate) fn build_game_detail_model(
     }
     let ach_failed = matches!(cached_ach, Some(Err(_)))
         || (cached_ach.is_some() && f.app.state.achievement_refresh_failed.contains(&id));
+    let ach_freshness = crate::builtin::achievement_summary::SyncFreshness::from_read_state(
+        online, ach_failed,
+    );
     let mut ach_entries: Vec<crate::builtin::achievement_summary::AchievementEntry> = Vec::new();
     let mut ach_list: Vec<DetailAchievementItem> = match cached_ach {
         Some(Ok(rows)) => {
@@ -11129,26 +11322,21 @@ pub(crate) fn build_game_detail_model(
                 .collect();
             // The full cache above still drives counts and read state. Only
             // disclosed rows can spend one of the twelve teaser slots.
-            crate::builtin::achievement_summary::achievement_teaser(rows)
+            crate::builtin::achievement_summary::achievement_teaser(rows, ach_freshness)
                 .map(|a| DetailAchievementItem::from_cached(id, a, online))
                 .collect()
         }
         _ => Vec::new(),
     };
-    let ach_freshness = if f.app.state.online() && !ach_failed {
-        crate::builtin::achievement_summary::SyncFreshness::LiveSynced
-    } else {
-        crate::builtin::achievement_summary::SyncFreshness::CachedOffline
-    };
     let ach_summary =
         crate::builtin::achievement_summary::summarize_achievements(&ach_entries, ach_freshness);
-    let (achievements_unlocked, achievements_total) = if ach_summary.total_count > 0 {
-        (ach_summary.unlocked_count, ach_summary.total_count)
-    } else {
-        personal.then(|| f.app.state.achievements.get(&id)).flatten()
-            .map(|&(g, tot)| (g as usize, tot as usize))
-            .unwrap_or((0, 0))
-    };
+    let (achievements_unlocked, achievements_total) =
+        crate::builtin::achievement_summary::resolved_achievement_progress(
+            matches!(cached_ach, Some(Ok(_))).then_some((
+                ach_summary.unlocked_count, ach_summary.total_count,
+            )),
+            personal.then(|| f.app.state.achievements.get(&id).copied()).flatten(),
+        ).unwrap_or((0, 0));
     let mut ach_activity_highlights: Vec<DetailActivityItem> = Vec::new();
     if !soundtrack && ach_summary.total_count > 0 {
         if let Some(badge) = ach_summary.perfect_game_badge() {
@@ -11651,8 +11839,46 @@ pub(crate) fn apply_game_detail_action(
         }
         current.cancel_scope
     } else { None };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if action == GameDetailAction::PrimaryCta && original_cancel.is_none()
+        && let Some((copy, _)) = native_detail_play_copy(bp,ui,f,id)
+        && let Some(Ok(rows)) = with_library(f.app,f.actions,|lib,cx| lib.launch_args_for(id).detail_entry_choices(cx.state,&copy))
+        && rows.len() > 1 {
+        super::steam_ui::detail::open_entry_page(bp,ui,f,id,rows);
+        return;
+    }
     dispatch_game_detail_action(bp, ui, f, id, action, original_cancel);
 }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn native_detail_play_copy(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, id: AppId)
+    -> Option<(model::InstalledGame, Option<local::odin_storage::LibraryId>)> {
+    if bp.page() != Page::Game(id) || !bp.is_steam_skin() || bp.in_game() || f.app.demo || f.app.exiting
+        || !detail_catalog_license(&f.app.state, id) || is_soundtrack_app(&f.app.state, &f.app.local, id)
+        || !super::steam_ui::detail::family_primary_release_current(bp,ui,f,id,false) { return None; }
+    let copy = bp.installation(f.app,id)?.clone();
+    let action = with_library(f.app,f.actions,|lib,cx| lib.detail_action_for_copy(cx,id,Some(&copy)))?;
+    let action = reconcile_detail_download_action(action,&f.app.state,id,Some(&copy));
+    if action != MainAction::Play || detail_game_button(bp.in_game(),f.app.state.playing,id,action) != GameButton::Normal {
+        return None;
+    }
+    let volume = bp.slot.volume_for_action(f.app,id,action).ok()?;
+    Some((copy,volume))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::bigpicture) fn submit_detail_entry(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, id: AppId, entry: client::LaunchArgs,
+) {
+    let Some((copy,volume)) = native_detail_play_copy(bp,ui,f,id) else {
+        f.actions.push(extensions::Action::Toast(t!("Game is unavailable").into()));
+        return;
+    };
+    with_library(f.app,f.actions,|lib,cx| {
+        lib.run_copy_action_with_entry(cx,id,Some(copy),volume,Some(entry));
+    });
+}
+
 
 fn dispatch_game_detail_action(
     bp: &mut BigPicture,
@@ -11694,7 +11920,7 @@ fn dispatch_game_detail_action(
             let target = detail_game_button(bp.in_game(), f.app.state.playing, id, main_act);
             if target==GameButton::Normal && matches!(main_act,MainAction::Play|MainAction::Install|MainAction::Update)
                 && !detail_catalog_license(&f.app.state,id){
-                f.actions.push(Action::Toast(t!("License unavailable").into()));return;
+                f.actions.push(Action::Toast(crate::offline_ui::blocked_play_access_advice(&f.app.state,id).into()));return;
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let shared_job = bp.slot.active(id)
@@ -18298,44 +18524,254 @@ fn reviews<'a>(f: &'a Frame<'_>, id: AppId) -> Option<&'a Result<model::AppRevie
     f.app.state.app_reviews.get(&(id, filter))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StoreReviewOwner {
+    app: AppId,
+    owner: model::SteamId,
+    login: u64,
+    language: i18n::Lang,
+    demo: bool,
+}
+
+fn store_review_owner(f: &Frame, app: AppId) -> StoreReviewOwner {
+    StoreReviewOwner {
+        app, owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+        language: i18n::language(), demo: f.app.demo,
+    }
+}
+
+fn store_review_slot(ctx: &egui::Context) -> Id {
+    Id::new(("bp-store-review-history", ctx.viewport_id()))
+}
+
+// Legacy AppReviews aggregates do not carry exact request receipts. This is
+// a presentation snapshot, not authorization or a proof of request identity.
+#[derive(Clone, PartialEq, Eq)]
+enum StoreReviewStamp {
+    Missing,
+    Failed(String),
+    Page(Option<String>, usize, u32, Option<String>, Option<String>),
+}
+
+fn store_review_stamp(observed: Option<&Result<model::AppReviews, String>>) -> StoreReviewStamp {
+    match observed {
+        None => StoreReviewStamp::Missing,
+        Some(Err(error)) => StoreReviewStamp::Failed(error.clone()),
+        Some(Ok(page)) => StoreReviewStamp::Page(
+            page.cursor.clone(), page.items.len(), page.total,
+            page.items.first().map(|row| row.id.clone()),
+            page.items.last().map(|row| row.id.clone()),
+        ),
+    }
+}
+
+#[derive(Clone)]
+struct StoreReviewRead {
+    cursor: Option<String>,
+    before: StoreReviewStamp,
+    started: f64,
+}
+
+#[derive(Clone)]
+struct StoreReviewHistory {
+    owner: StoreReviewOwner,
+    visit: u64,
+    depth: usize,
+    // Only the child actually opened from the signed snapshot can restore it.
+    opened: Option<(u64, std::sync::Arc<model::AppReview>)>,
+    saved: Option<std::sync::Arc<model::AppReviews>>,
+    read: Option<StoreReviewRead>,
+    requested: bool,
+    seen_cursors: std::sync::Arc<std::collections::HashSet<String>>,
+}
+
+impl StoreReviewHistory {
+    fn new(owner: StoreReviewOwner, visit: u64, depth: usize) -> Self {
+        Self { owner, visit, depth, opened: None, saved: None, read: None,
+            requested: false, seen_cursors: Default::default() }
+    }
+
+    fn can_restore(&self, owner: StoreReviewOwner, visit: u64, depth: usize) -> bool {
+        self.owner == owner && self.depth == depth
+            && (self.visit == visit || self.opened.as_ref()
+                .is_some_and(|(child, _)| child.wrapping_add(1) == visit))
+    }
+
+    fn begin(&mut self, cursor: Option<String>, before: StoreReviewStamp, now: f64) {
+        self.requested = true;
+        self.read = Some(StoreReviewRead { cursor, before, started: now });
+    }
+
+    fn observe(&mut self, observed: Option<&Result<model::AppReviews, String>>) {
+        let Some(Ok(page)) = observed else { return };
+        if let Some(read) = self.read.as_ref() {
+            if read.before == store_review_stamp(observed) {
+                return;
+            }
+            let read = self.read.take().expect("observed a pending review read");
+            if let Some(cursor) = read.cursor {
+                let Some(prior) = self.saved.as_deref() else { return };
+                let mut merged = prior.clone();
+                let mut ids: std::collections::HashSet<_> =
+                    merged.items.iter().map(|row| row.id.clone()).collect();
+                merged.items.extend(page.items.iter()
+                    .filter(|row| !row.id.is_empty() && ids.insert(row.id.clone())).cloned());
+                std::sync::Arc::make_mut(&mut self.seen_cursors).insert(cursor);
+                merged.cursor = page.cursor.as_ref()
+                    .filter(|cursor| !self.seen_cursors.contains(*cursor)).cloned();
+                self.saved = Some(std::sync::Arc::new(merged));
+                return;
+            }
+            self.seen_cursors = Default::default();
+            self.saved = Some(std::sync::Arc::new(page.clone()));
+        } else if self.saved.is_none() {
+            // Demo and the existing initial public snapshot need no pagination.
+            self.saved = Some(std::sync::Arc::new(page.clone()));
+        }
+    }
+
+    fn retry(&self, stamp: &StoreReviewStamp, now: f64) -> bool {
+        self.read.as_ref().is_some_and(|read| {
+            // A first observed failure is actionable immediately. If retrying
+            // left the same reducer error in place, don't queue a write/read
+            // on every paint; one explicit retry after a bounded wait suffices.
+            let failed = matches!(stamp, StoreReviewStamp::Failed(_)) && read.before != *stamp;
+            failed || now - read.started >= 12.0
+        })
+    }
+}
+
+#[cfg(test)]
+mod store_review_paging_tests {
+    use super::*;
+
+    fn subject() -> StoreReviewOwner {
+        StoreReviewOwner { app: 41, owner: 7, login: 3, language: i18n::language(), demo: false }
+    }
+
+    fn page(ids: &[&str], cursor: Option<&str>) -> Result<model::AppReviews, String> {
+        Ok(model::AppReviews { total: 5, cursor: cursor.map(str::to_owned),
+            items: ids.iter().map(|id| model::AppReview { id: (*id).into(), ..Default::default() }).collect(),
+            ..Default::default() })
+    }
+
+    #[test]
+    fn continuation_error_keeps_rows_and_retry_merges_a_suffix_without_duplicates() {
+        let first = page(&["one", "two"], Some("opaque"));
+        let failed = Err("offline fixture".into());
+        let suffix = page(&["two", "three"], Some("opaque"));
+        let mut history = StoreReviewHistory::new(subject(), 10, 2);
+        history.observe(Some(&first));
+        history.begin(Some("opaque".into()), store_review_stamp(Some(&first)), 5.0);
+        history.observe(Some(&first));
+        assert!(history.read.is_some());
+        history.observe(Some(&failed));
+        assert_eq!(history.saved.as_ref().unwrap().items.len(), 2);
+        assert!(history.retry(&store_review_stamp(Some(&failed)), 5.1));
+        assert_eq!(history.read.as_ref().unwrap().cursor.as_deref(), Some("opaque"));
+        history.begin(Some("opaque".into()), store_review_stamp(Some(&failed)), 6.0);
+        assert!(!history.retry(&store_review_stamp(Some(&failed)), 6.1));
+        history.observe(Some(&suffix));
+        let snapshot = history.saved.as_ref().unwrap();
+        assert_eq!(snapshot.items.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["one","two","three"]);
+        assert!(snapshot.cursor.is_none());
+        assert!(history.read.is_none());
+    }
+
+    #[test]
+    fn review_restore_needs_same_owner_epoch_app_depth_and_adjacent_return() {
+        let owner = subject();
+        let mut history = StoreReviewHistory::new(owner, 10, 2);
+        assert!(history.can_restore(owner, 10, 2));
+        assert!(!history.can_restore(owner, 12, 2));
+        history.opened = Some((11, std::sync::Arc::new(model::AppReview::default())));
+        assert!(history.can_restore(owner, 12, 2));
+        assert!(!history.can_restore(owner, 13, 2));
+        assert!(!history.can_restore(owner, 12, 3));
+        assert!(!history.can_restore(StoreReviewOwner { login: 4, ..owner }, 12, 2));
+        assert!(!history.can_restore(StoreReviewOwner { owner: 8, ..owner }, 12, 2));
+        assert!(!history.can_restore(StoreReviewOwner { app: 42, ..owner }, 12, 2));
+    }
+}
+
 fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: &mut f32) {
     let s = f.s;
     let left = f.view.left() + f.pad;
-    let language = i18n::language();
-    let load = |f: &Frame, cursor| f.app.client.send(Command::LoadAppReviews {
-        app_id: id, language: language.steam_name().into(), cursor, filter: review_filter(),
-    });
-    if bp.reviews_requested != Some((id, language)) && !f.app.demo && f.app.state.online() {
-        bp.reviews_requested = Some((id, language));
-        bp.review_cursor = None;
-        load(f, None);
+    let owner = store_review_owner(f, id);
+    let live = !owner.demo && owner.owner != 0 && owner.login != 0 && f.app.state.online();
+    let slot = store_review_slot(ui.ctx());
+    let visit = bp.page_focus_epoch;
+    let depth = bp.stack.len();
+    let previous = ui.ctx().data(|d| d.get_temp::<StoreReviewHistory>(slot));
+    let mut history = previous.filter(|h| h.can_restore(owner, visit, depth))
+        .unwrap_or_else(|| StoreReviewHistory::new(owner, visit, depth));
+    if history.visit != visit {
+        history.visit = visit;
+        history.opened = None;
+    }
+    let observed = reviews(f, id);
+    let load = |history: &mut StoreReviewHistory, cursor: Option<String>, f: &Frame| {
+        debug_assert!(live);
+        let before = store_review_stamp(reviews(f, id));
+        history.begin(cursor.clone(), before, f.now);
+        f.app.client.send(Command::LoadAppReviews {
+            app_id: id, language: owner.language.steam_name().into(), cursor, filter: review_filter(),
+        });
+    };
+    if owner.demo || history.requested || live {
+        history.observe(observed);
+    }
+    if live && !history.requested {
+        // The shared seed is the public all-languages result for this App ID.
+        // Use it as a starting display (not an exact receipt). Otherwise an
+        // identical fresh first page is indistinguishable from the old seed.
+        if bp.reviews_requested != Some((id, owner.language)) {
+            bp.reviews_requested = Some((id, owner.language));
+        }
+        if history.saved.is_some() {
+            history.requested = true;
+        } else {
+            bp.review_cursor = None;
+            load(&mut history, None, f);
+        }
     }
     let rating = with_store(f.app, f.actions, |store, _| store.ratings_for(id)).flatten();
-    let result = reviews(f, id);
+    let summary = history.saved.clone();
     let all = rating.or_else(|| {
-        let summary = result?.as_ref().ok()?;
+        let summary = summary.as_ref()?;
         let (positive, total) = (u64::from(summary.positive), u64::from(summary.total));
         (total > 0).then(|| ((positive * 100 / total).min(100) as u32, total))
     });
-    if all.is_none() && result.is_none() {
+    let stamp = store_review_stamp(reviews(f, id));
+    ui.ctx().data_mut(|d| d.insert_temp(slot, history.clone()));
+    if all.is_none() && summary.is_none() && owner.demo {
         return;
     }
     heading(ui, f, y, t!("Reviews"));
     show_review_rating(ui, f, y, all);
-    let summary = match result {
-        None => return,
-        Some(Ok(summary)) => summary,
-        Some(Err(error)) => {
+    let retry = live && history.retry(&stamp, f.now);
+    let error = match &stamp {
+        StoreReviewStamp::Failed(error) => Some(error),
+        _ => None,
+    };
+    let Some(summary) = summary else {
+        if let Some(error) = error {
             paint::line(ui.painter(), pos2(left, *y), Align2::LEFT_TOP, &i18n::tr_dyn(error.as_str()), w::font(20.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
             *y += 36.0 * s;
+        }
+        if retry {
             let (_, hit) = button(bp, ui, f, Id::unique("bp-reviews-retry"), pos2(left, *y), 0.0, Some(icons::REFRESH), t!("Try again"), Kind::Secondary, None);
             if hit.activated {
-                bp.review_cursor = None;
-                load(f, None);
+                load(&mut history, None, f);
+                ui.ctx().data_mut(|d| d.insert_temp(slot, history));
             }
-            *y += 90.0 * s;
-            return;
+        } else if !owner.demo {
+            let label = if live { t!("Loading reviews…") } else { t!("Offline") };
+            paint::line(ui.painter(), pos2(left, *y), Align2::LEFT_TOP, label,
+                w::font(20.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
         }
+        *y += 90.0 * s;
+        return;
     };
     if !summary.items.is_empty() {
         let steam_skin = is_steam_skin(ui.ctx());
@@ -18376,18 +18812,46 @@ fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: 
             }
             if hit.activated {
                 bp.open(Page::Review(id, review.id.clone()), f.now);
+                if bp.page() == Page::Review(id, review.id.clone()) {
+                    history.opened = Some((bp.page_focus_epoch, std::sync::Arc::new(review.clone())));
+                    ui.ctx().data_mut(|d| d.insert_temp(slot, history.clone()));
+                    return;
+                }
             }
         }
         *y += 22.0 * s;
     }
-    if let Some(cursor) = summary.cursor.as_ref().filter(|_| !f.app.demo && f.app.state.online() && summary.items.len() < summary.total as usize) {
-        // Retain a stable focus target while this page is loading.
-        let pending = bp.review_cursor.as_ref() == Some(cursor);
-        let label = if pending { t!("Loading…") } else { t!("More reviews") };
+    // Preserve the last successful rows and exact continuation on failure.
+    // Keep the same widget ID through retry so Back and controller focus
+    // still refer to what was painted, not to a retry on some other game.
+    let status = if !live && !owner.demo { Some(t!("Offline").to_string()) }
+        else { error.map(|error| i18n::tr_dyn(error.as_str()).to_string()) };
+    if let Some(status) = status {
+        paint::line(ui.painter(), pos2(left, *y), Align2::LEFT_TOP, &status,
+            w::font(20.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
+        *y += 36.0 * s;
+    }
+    if live && retry && history.read.as_ref().is_some_and(|read| read.cursor.is_none()) {
+        let (_, hit) = button(bp, ui, f, Id::unique("bp-reviews-retry"), pos2(left, *y), 0.0, Some(icons::REFRESH), t!("Try again"), Kind::Secondary, None);
+        if hit.activated {
+            load(&mut history, None, f);
+            ui.ctx().data_mut(|d| d.insert_temp(slot, history));
+        }
+        *y += 92.0 * s;
+        return;
+    }
+    let next = match &history.read {
+        Some(read) => read.cursor.as_ref(),
+        None => summary.cursor.as_ref().filter(|_| summary.items.len() < summary.total as usize),
+    };
+    if live && let Some(cursor) = next.cloned() {
+        let pending = history.read.is_some() && !retry;
+        let label = if pending { t!("Loading…") } else if retry { t!("Try again") } else { t!("More reviews") };
         let (_, hit) = button(bp, ui, f, Id::unique("bp-more-reviews"), pos2(left, *y), 0.0, Some(icons::CARET_DOWN), label, Kind::Secondary, None);
         if hit.activated && !pending {
             bp.review_cursor = Some(cursor.clone());
-            load(f, Some(cursor.clone()));
+            load(&mut history, Some(cursor), f);
+            ui.ctx().data_mut(|d| d.insert_temp(slot, history));
         }
         *y += 92.0 * s;
     }
@@ -18417,11 +18881,19 @@ fn review_heading(ui: &Ui, f: &Frame, origin: egui::Pos2, review: &model::AppRev
     ui.painter().text(origin + vec2(0.0, 32.0 * f.s), Align2::LEFT_TOP, t!("{h} hrs played", h = format!("{:.1}", review.minutes_played as f32 / 60.0)), w::font(16.0 * f.s), f.t.text_faint);
 }
 
-fn review_page(ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, review_id: &str) -> f32 {
-    let Some(review) = reviews(f, id).and_then(|result| result.as_ref().ok()).and_then(|summary| summary.items.iter().find(|review| review.id == review_id)) else {
-        return 0.0;
-    };
+fn review_page(bp: &BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, review_id: &str) -> f32 {
+    let history = ui.ctx().data(|d| d.get_temp::<StoreReviewHistory>(store_review_slot(ui.ctx())));
+    let opened = history.as_ref()
+        .filter(|h| h.owner == store_review_owner(f, id) && h.depth + 1 == bp.stack.len())
+        .and_then(|h| h.opened.as_ref())
+        .filter(|(visit, row)| *visit == bp.page_focus_epoch && row.id == review_id)
+        .map(|(_, row)| row.as_ref());
     let origin = pos2(f.view.left() + f.pad, top + 26.0 * f.s);
+    let Some(review) = opened else {
+        paint::line(ui.painter(), origin, Align2::LEFT_TOP, t!("Review unavailable"),
+            w::font(22.0 * f.s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
+        return 64.0 * f.s;
+    };
     review_heading(ui, f, origin, review);
     let rect = paint::wrapped(ui.painter(), origin + vec2(0.0, 70.0 * f.s), &review.text, w::font(22.0 * f.s), f.t.text, f.view.width() - 2.0 * f.pad, usize::MAX);
     rect.bottom() - top + 30.0 * f.s
@@ -20009,6 +20481,7 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[path = "download_rate.rs"]
 mod download_rate;
+pub(super) use download_rate::measured_transfer_progress;
 
 // Shared download selection and fresh-input helpers are used by every skin/platform.
 // The module itself fences the native ARM queue/review implementation.
@@ -20737,9 +21210,25 @@ fn re5_download_preallocating(d: &model::DownloadStatus) -> bool {
     d.phase == model::DownloadPhase::Preparing && !d.paused && d.error.is_none()
 }
 
+// Active local validation and a still-enumerating depot check do not
+// share the wire denominator. A positive wire count with unknown total
+// cannot silently borrow the disk percentage.
+fn re5_mini_transfer_percent(d: &model::DownloadStatus) -> Option<u8> {
+    use model::DownloadPhase::*;
+    let (done, total) = match d.phase {
+        Checking => return None,
+        Verifying => (d.disk_done, d.disk_total),
+        Downloading if d.downloaded > 0 || d.download_total > 0 =>
+            (d.downloaded, d.download_total),
+        _ if d.download_total > 0 => (d.downloaded, d.download_total),
+        _ => (d.disk_done, d.disk_total),
+    };
+    download_rate::measured_transfer_progress(done, total)
+        .and_then(|(_, percent)| (percent < 100).then_some(percent))
+}
+
 fn re5_paused_head_percent(d: &model::DownloadStatus) -> Option<u8> {
-    (re5_paused_transfer(d) && d.phase != model::DownloadPhase::Checking && d.shown().1 != 0)
-        .then(|| (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8)
+    re5_paused_transfer(d).then(|| re5_mini_transfer_percent(d)).flatten()
 }
 
 fn re5_download_wait_status(activity: Option<client::download::TransferActivity>) -> Option<&'static str> {
@@ -20887,23 +21376,21 @@ fn re5_download_observed_bars(
     // The legacy phase projection is Preparing for Waiting/Offline. This is
     // not a real preallocation operation. Keep exact known counters and the
     // explicit state, without an invented indeterminate sweep/percentage.
-    let net = (d.download_total > 0).then(|| {
-        let done = d.downloaded.min(d.download_total);
-        let bytes = i18n::steam_loc_args(
-            "#Downloads_DownloadedBytesInProgress_Short", "%1$s / %2$s",
-            &[&ui::bytes(done), &ui::bytes(d.download_total)],
-        );
-        ActiveNetBarData { label: status.to_owned(), bytes_text: bytes,
-            fraction: (done as f32 / d.download_total as f32).clamp(0.0, 1.0) }
-    });
-    let disk = (d.disk_total > 0).then(|| {
-        let fraction = (d.disk_done.min(d.disk_total) as f32 / d.disk_total as f32).clamp(0.0, 1.0);
-        // If the network lane already shows the wait reason, the disk can
-        // independently display actual local work. Never claim a pause.
-        let label = if net.is_some() && d.disk_speed > 0 { t!("Writing to disk") } else { status };
-        ActiveDiskBarData { label: label.to_owned(), percent: (fraction * 100.0).round() as u8,
-            fraction, indeterminate: false }
-    });
+    let net = download_rate::measured_transfer_progress(d.downloaded, d.download_total)
+        .map(|(fraction, _)| {
+            let bytes_text = i18n::steam_loc_args(
+                "#Downloads_DownloadedBytesInProgress_Short", "%1$s / %2$s",
+                &[&ui::bytes(d.downloaded), &ui::bytes(d.download_total)],
+            );
+            ActiveNetBarData { label: status.to_owned(), bytes_text, fraction }
+        });
+    let disk = download_rate::measured_transfer_progress(d.disk_done, d.disk_total)
+        .map(|(fraction, percent)| {
+            // If the network lane already shows the wait reason, the disk can
+            // independently display actual local work. Never claim a pause.
+            let label = if net.is_some() && d.disk_speed > 0 { t!("Writing to disk") } else { status };
+            ActiveDiskBarData { label: label.to_owned(), percent, fraction, indeterminate: false }
+        });
     let fallback = (net.is_none() && disk.is_none()).then(|| status.to_owned());
     (net, disk, fallback)
 }
@@ -20931,9 +21418,10 @@ fn re5_download_active_bars(
     if re5_paused_transfer(d) {
         return (None, None, Some(i18n::steam_loc_or("#Downloads_State_Paused", "Paused")));
     }
-    let net_bar = if d.download_total > 0 && matches!(d.phase, Preparing | Downloading | Finishing) {
-        let clamped = d.downloaded.min(d.download_total);
-        let complete = clamped >= d.download_total;
+    let net_progress = download_rate::measured_transfer_progress(d.downloaded, d.download_total);
+    let net_bar = if let Some((fraction, percent)) = net_progress
+        .filter(|_| matches!(d.phase, Preparing | Downloading | Finishing)) {
+        let complete = percent == 100;
         let label = if d.paused {
             i18n::steam_loc_or("#Downloads_State_Paused", "Paused")
         } else if complete {
@@ -20946,9 +21434,8 @@ fn re5_download_active_bars(
         let bytes_text = i18n::steam_loc_args(
             "#Downloads_DownloadedBytesInProgress_Short",
             "%1$s / %2$s",
-            &[&ui::bytes(clamped), &ui::bytes(d.download_total)],
+            &[&ui::bytes(d.downloaded), &ui::bytes(d.download_total)],
         );
-        let fraction = (clamped as f32 / d.download_total as f32).clamp(0.0, 1.0);
         Some(ActiveNetBarData { label, bytes_text, fraction })
     } else {
         None
@@ -20958,10 +21445,9 @@ fn re5_download_active_bars(
     let disk_active = preallocating || (d.disk_total > 0
         && (matches!(d.phase, Verifying | Finishing)
             || (d.phase == Downloading && (d.disk_done > 0 || d.disk_speed > 0))));
-    let disk_bar = if disk_active {
-        let clamped = d.disk_done.min(d.disk_total);
-        let fraction = if d.disk_total > 0 { (clamped as f32 / d.disk_total as f32).clamp(0.0, 1.0) } else { 0.0 };
-        let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
+    let disk_progress = download_rate::measured_transfer_progress(d.disk_done, d.disk_total)
+        .or_else(|| preallocating.then_some((0.0, 0)));
+    let disk_bar = if let Some((fraction, percent)) = disk_progress.filter(|_| disk_active) {
         let label = match d.phase {
             _ if d.paused => i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
             Verifying => i18n::steam_loc_or("#Downloads_DetailedState_Verifying", "Verifying files"),
@@ -22628,21 +23114,18 @@ fn steam_downloads(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let worker_key = Id::unique(("bp-re5-dl-worker", owner, id, d.paused, d.verifying()));
         let mut row = Re5DownloadRow::new(worker_key, Some(id), re5_download_title(f, id), meta);
-        let pct = (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8;
+        let mini_status = |label: String| match re5_mini_transfer_percent(d) {
+            Some(percent) => Re5DownloadRightStatus::PausedBar { label, percent },
+            None => Re5DownloadRightStatus::Text { text: label, error: false },
+        };
         if re5_paused_transfer(d) {
             // This row did not match the active worker. Paused metadata alone
             // cannot grant a Resume action or imply a global queue pause.
             row.icon = ssv::DownloadActionIcon::Inspect;
-            row.right_status = Re5DownloadRightStatus::PausedBar {
-                label: i18n::steam_loc_or("#Downloads_State_Paused", "Paused"),
-                percent: pct,
-            };
+            row.right_status = mini_status(i18n::steam_loc_or("#Downloads_State_Paused", "Paused"));
         } else if d.verifying() {
             row.icon = ssv::DownloadActionIcon::DownloadTray;
-            row.right_status = Re5DownloadRightStatus::PausedBar {
-                label: i18n::steam_loc_or("#Downloads_DetailedState_Verifying", "Verifying files"),
-                percent: pct,
-            };
+            row.right_status = mini_status(i18n::steam_loc_or("#Downloads_DetailedState_Verifying", "Verifying files"));
         } else {
             row.icon = ssv::DownloadActionIcon::DownloadTray;
             row.right_status = Re5DownloadRightStatus::Text {
@@ -24209,7 +24692,7 @@ mod re5_download_tests {
             let (net, disk, status) = re5_download_active_bars(&paused);
             assert!(net.is_none() && disk.is_none() && status.is_some());
             assert_eq!(re5_paused_head_percent(&paused), (phase != Checking).then_some(21));
-            assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, ..paused.clone() }), (phase != Checking).then_some(2));
+            assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, ..paused.clone() }), (phase == Preparing).then_some(2));
             assert_eq!(re5_paused_head_percent(&DownloadStatus { download_total: 0, disk_total: 0, ..paused.clone() }), None);
             for ineligible in [DownloadStatus { paused: false, ..paused.clone() },
                 DownloadStatus { phase: Verifying, ..paused.clone() }, DownloadStatus { phase: Queued, ..paused.clone() },
@@ -25855,8 +26338,10 @@ fn friend_roster(
 fn current_friend_category_snapshot(state:&client::State,owner:Option<u64>)->Option<&client::FriendGroupsSnapshot>{
     let owner=owner.filter(|id|*id!=0)?;
     let snapshot=state.friend_groups_snapshot()?;
-    let (current,login,connection,revision)=snapshot.revision_key();
-    (owner==current&&state.steam_id==owner&&state.launch_epoch==login&&login!=0&&connection!=0&&revision!=0)
+    let revision=snapshot.revision_key();
+    let (current,login,_,_)=revision;
+    (owner==current&&state.steam_id==owner&&state.launch_epoch==login
+        &&friend_categories::valid_revision(revision))
         .then_some(snapshot)
 }
 
@@ -31966,12 +32451,12 @@ mod steam_skin_screens_tests {
         use crate::bigpicture::steam_ui::game_menus::{GearHostAction as A, GearHostState as S};
         let pending = MainAction::ViewPendingDownloads;
         let verifying = MainAction::IntegrityVerification;
-        let (label, icon, _, progress) = detail_transfer_button(pending, GameButton::Normal, None, false);
+        let (label, icon, _, progress) = detail_transfer_button(pending, GameButton::Normal, None, false, true);
         assert_eq!(label, t!("View Downloads"));
         assert_eq!(icon, icons::DOWNLOAD);
         assert_eq!(progress, None);
         assert_eq!(detail_download_issue_subtitle(pending), None);
-        let (label, icon, _, progress) = detail_transfer_button(verifying, GameButton::Normal, None, false);
+        let (label, icon, _, progress) = detail_transfer_button(verifying, GameButton::Normal, None, false, true);
         assert_eq!(label, t!("File integrity verification"));
         assert_eq!(icon, icons::CLOCK);
         assert_eq!(progress, None);

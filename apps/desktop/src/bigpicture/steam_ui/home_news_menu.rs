@@ -329,15 +329,23 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
     let Some(live) = live else { return false; };
     let Some((home, session, active, manual)) = article_frame(ui, live) else { return false; };
     if !r.sealed || home.visit != r.home_visit.wrapping_add(2) || bp.page() != Page::Tab(Tab::Home)
-        || session != r.session || bp.focus.last_dir.is_some() || manual
+        || session != r.session
         || !model.show_whats_new || model.active_tab != HomeTab::WhatsNew { return false; }
     let frame = ctx.cumulative_frame_nr();
     let delayed = r.first_back.is_some();
     let first = *r.first_back.get_or_insert(frame);
+    if frame.saturating_sub(first) > 120 { return false; }
+    // A Home paint under a drawer can observe the drawer's focus and input.
+    // They cannot abandon the article return of this exact Home visit.
+    if !active || !ui.is_enabled() || !ui.is_visible() {
+        ctx.data_mut(|d| d.insert_temp(key, r));
+        return false;
+    }
     let old_focus = Some(r.old_focus);
     // sync_news_focus legitimately retires a missing card to the tab.
     // Don't take focus back from a subsequent manual selection.
-    if frame.saturating_sub(first) > 120 || (bp.focus.current != old_focus && bp.focus.current != Some(HomeTab::WhatsNew.id()))
+    if manual || bp.focus.last_dir.is_some()
+        || (bp.focus.current != old_focus && bp.focus.current != Some(HomeTab::WhatsNew.id()))
         || bp.recording_fresh_a
         || delayed && ui.input(|i| i.pointer.any_released()
             || i.events.iter().any(|event| matches!(event, egui::Event::Touch { .. })))
@@ -348,8 +356,7 @@ pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNe
     let origin_ready = r.old.get(r.order).copied().flatten().is_some_and(|origin| {
         ids.iter().filter(|id| **id == Some(origin)).count() == 1
     });
-    let inactive = !active || !ui.is_enabled() || !ui.is_visible();
-    if inactive || !live.scope_valid || ((live.pending || model.news_loading) && !origin_ready) {
+    if !live.scope_valid || ((live.pending || model.news_loading) && !origin_ready) {
         // A not-yet-bound localized read can report no pending work on
         // its first frame. Hold this same-session receipt, never issue a
         // speculative substitute before the real scope is observable.
@@ -463,6 +470,21 @@ mod article_return_tests {
             bp.page_focus_epoch = 22; // B visits the immediate original Home tab.
             bp.focus.current = Some(HomeTab::WhatsNew.id());
             model.news = vec![card(0, "replacement"), card(3, "neighbor")];
+            // A drawer can temporarily own focus and generate motion while
+            // the return visit paints beneath it. Neither is Home intent.
+            let covered_focus = Id::new("synthetic-drawer-focus");
+            bp.focus.current = Some(covered_focus);
+            let covered = observation(&model.news, "french", true);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(close_view), focused: true, ..Default::default()
+            }, |ui| {
+                ui.disable();
+                begin_home_open_frame(&bp, ui, close_view, HomeTab::WhatsNew, Some((42, 7)), 1.5, true, false);
+                assert!(!restore_article(&mut bp, ui, Some(&covered), &model, close_rail, 180.0, close_view));
+                assert_eq!(bp.focus.current, Some(covered_focus));
+            });
+            out.textures_delta.clear();
+            bp.focus.current = Some(HomeTab::WhatsNew.id());
             for bound in [false, true] {
                 let mut pending = observation(&model.news, "french", bound);
                 pending.scope_valid = bound;

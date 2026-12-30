@@ -420,7 +420,45 @@ impl CollectionIndex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ShortcutStop {
     Ready { owner: u64, launch_id: u64 },
-    Pending,
+    Pending { launch_id: u64 },
+    Unconfirmed { launch_id: u64 },
+}
+
+impl ShortcutStop {
+    fn receipt_serial(self) -> Option<u64> {
+        match self {
+            Self::Pending { launch_id } | Self::Unconfirmed { launch_id } => Some(launch_id),
+            Self::Ready { .. } => None,
+        }
+    }
+
+    fn notice(self) -> Option<&'static str> {
+        match self {
+            Self::Pending { .. } => Some(t!("Stopping…")),
+            Self::Unconfirmed { .. } => Some(t!("Not confirmed")),
+            Self::Ready { .. } => None,
+        }
+    }
+}
+
+fn same_shortcut_options_stop(shown: Option<ShortcutStop>, current: Option<ShortcutStop>) -> bool {
+    shown == current || shown.and_then(ShortcutStop::receipt_serial).is_some_and(|serial| {
+        current == Some(ShortcutStop::Unconfirmed { launch_id: serial })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn lepton_unconfirmed_options_keeps_only_the_original_disabled_receipt() {
+    let pending = Some(ShortcutStop::Pending { launch_id: 42 });
+    let unconfirmed = Some(ShortcutStop::Unconfirmed { launch_id: 42 });
+    assert!(same_shortcut_options_stop(pending, unconfirmed));
+    assert!(same_shortcut_options_stop(unconfirmed, unconfirmed));
+    assert!(!same_shortcut_options_stop(pending, None));
+    assert!(!same_shortcut_options_stop(pending, Some(ShortcutStop::Unconfirmed { launch_id: 43 })));
+    assert!(!same_shortcut_options_stop(pending, Some(ShortcutStop::Ready { owner: 7, launch_id: 42 })));
+    assert!(!same_shortcut_options_stop(unconfirmed, pending));
+    assert_ne!(pending.unwrap().notice(), unconfirmed.unwrap().notice());
 }
 
 /// Read-only `2:3` card for the `Non-Steam` tab.
@@ -4984,13 +5022,6 @@ fn draw_capsule_grid(
     let art_scope=library_warm_art_scope(scope,input.game_art)
         .filter(|_| interactive && !ui.ctx().will_discard());
     let focus_art_slot=library_focus_art_slot(ui,bp.in_game());
-    // Retire old decoded-material receipts even on a frame with no measured
-    // focused cover. A same-account re-login is a different source owner.
-    ui.data_mut(|d| {
-        if let Some(owner)=art_scope {
-            d.get_temp_mut_or_default::<FocusArtCache>(focus_art_slot).bind(owner);
-        } else { d.remove::<FocusArtCache>(focus_art_slot); }
-    });
     let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
     // Steam (including compact/fallback layouts) always submits one sharp
     // body under the dialog. Spatially offset capsule copies must never stand
@@ -5007,8 +5038,9 @@ fn draw_capsule_grid(
         || (model.active_tab == LibraryTab::AllGames && cols == 6
             && super::gap5_picker::unit(bp,ui,ui.ctx().content_rect(),s).is_some()));
     // Draw the focused portrait's material behind all cards. At most one
-    // private cache job is outstanding; missing/unsafe assets keep old paint.
+    // private cache job is outstanding; absent or revoked art uses ordinary paint.
     let mut focused_portrait = None;
+    let mut observing_material = false;
     let material = measured.zip(paint_focus_index).and_then(|(unit,index)| {
         let entry = visible_cells.iter().find(|(i, _, hit)| *i == index && hit.focused)?;
         let resting = entry.1;
@@ -5018,12 +5050,27 @@ fn draw_capsule_grid(
         // The focused fallback and its material use the same frame-local
         // resolver result, including Loading/Failed and the exact base size.
         let lookup = gap15::portrait_art(ui, Some(art), game.app_id, resting);
-        let textures = art_scope.and_then(|owner| recent_focus_textures(ui,art,owner,focus_art_slot,game.app_id,resting,&lookup));
+        let textures = art_scope.and_then(|owner| {
+            let uri = lookup.urls.first()?.as_str();
+            if !uri.starts_with("file://") || !library_cover_uri_live(uri) { return None; }
+            let source_key = Id::new((owner, game.app_id, uri));
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.data_mut(|d| d.get_temp_mut_or_default::<FocusArtCache>(focus_art_slot)
+                .observe(owner, source_key, frame));
+            observing_material = true;
+            recent_focus_textures(ui, art, owner, focus_art_slot, source_key, resting, uri)
+        });
         focused_portrait = Some((index, lookup));
         let (capsule, glow) = textures?;
         let owner = Id::unique((art.2, bp.page_since.to_bits(), model.active_tab, game.app_id, glow.id()));
         Some((index, unit, capsule, owner, glow, resting))
     });
+    if !observing_material {
+        ui.data_mut(|d| d.remove::<FocusArtCache>(focus_art_slot));
+    }
+    let material = material.filter(|_| focused_portrait.as_ref()
+        .and_then(|(_, lookup)| lookup.urls.first())
+        .is_some_and(|uri| library_cover_uri_live(uri)));
     // MT-12: fade only resolved local art. Neither its arrival nor its timer
     // changes the card's input rectangle, focus clock or 550 ms capsule settle.
     let ready = material.as_ref().map(|(_, unit, _, owner, glow, rect)| (*owner, glow.id(), *rect, *unit));
@@ -5498,17 +5545,15 @@ fn recent_focus_textures(
     art: gap15::PortraitArt<'_>,
     owner_key: Id,
     slot: Id,
-    app: AppId,
+    source_key: Id,
     rect: Rect,
-    lookup: &gap15::CardArtLookup,
+    uri: &str,
 ) -> Option<(egui::TextureHandle, egui::TextureHandle)> {
     use std::sync::Arc;
-    let (root, runtime, owner) = art;
-    if owner == 0 || app == 0 || !root.is_absolute() { return None; }
-    let uri = lookup.urls.first()?.as_str();
-    // Only the earlier account-scoped resolver's validated file may supply
-    // the material. The ordinary CDN fallback retains its existing path.
-    if !uri.starts_with("file://") { return None; }
+    let (_, runtime, _) = art;
+    // Only the current resolver's verified local candidate can reach here.
+    // Check it again before reusing/uploading any cached derivative.
+    if !library_cover_uri_live(uri) { return None; }
     let ctx = ui.ctx();
     let egui::load::ImagePoll::Ready { image } = ctx.try_load_image(uri, Default::default()).ok()?
         else { return None; };
@@ -5520,11 +5565,10 @@ fn recent_focus_textures(
     { return None; }
     // Stable resting physical size; movement/focus zoom does not mint keys.
     let px = [dim.x.round() as u32, dim.y.round() as u32];
-    let key = Id::new((owner_key, app, uri, px));
+    let key = Id::new((source_key, px));
     // The generated surfaces are source-resolution filters, not a resize to
     // the destination rect. Reuse only the identical decoded Arc and URI
     // within the same owner/app; its pending job keeps its original size key.
-    let source_key = Id::new((owner_key, app, uri));
     let source = Arc::downgrade(&image);
     let cached = ctx.data_mut(|d| {
         let cache = d.get_temp_mut_or_insert_with(slot, FocusArtCache::default);
@@ -5536,7 +5580,9 @@ fn recent_focus_textures(
             result
         })
     });
-    if let Some(handles) = cached { return handles; }
+    if let Some(handles) = cached {
+        return handles.filter(|_| library_cover_uri_live(uri));
+    }
 
     let worker = ctx.data_mut(|d| {
         d.get_temp_mut_or_insert_with(Id::new("steam-library-recent-focus-worker"), || {
@@ -5552,11 +5598,15 @@ fn recent_focus_textures(
         cache.entries.push_back(FocusArtEntry { key, source_key, source: source.clone(), handles: None });
     });
     let ctx = ctx.clone();
+    let uri = uri.to_owned();
     runtime.spawn_blocking(move || {
-        let current = || ctx.data(|d| {
-            d.get_temp::<FocusArtCache>(slot).is_some_and(|cache|
-                cache.accepts(owner_key, key, &source))
-        });
+        let current = || {
+            let frame = ctx.cumulative_frame_nr();
+            library_cover_uri_live(&uri) && ctx.data(|d| {
+                d.get_temp::<FocusArtCache>(slot).is_some_and(|cache|
+                    cache.accepts_focused(owner_key, source_key, key, &source, frame))
+            })
+        };
         // A retired owner/source entry must not keep warming the obsolete
         // image. Recheck after rasterization as well, before texture upload.
         let surfaces = current().then(|| gallery_paint::focus_surfaces(image.size, &image.pixels)).flatten();
@@ -5565,15 +5615,19 @@ fn recent_focus_textures(
             ctx.load_texture("library-focus-capsule", capsule, egui::TextureOptions::LINEAR),
             ctx.load_texture("library-focus-glow", glow, egui::TextureOptions::LINEAR),
         ));
-        ctx.data_mut(|d| {
-            if let Some(mut cache)=d.get_temp::<FocusArtCache>(slot)
-                && cache.owner == Some(owner_key)
-                && let Some(entry) = cache.entries.iter_mut().find(|entry| entry.key == key && entry.source.ptr_eq(&source))
-            {
-                entry.handles = painted;
-                d.insert_temp(slot,cache);
-            }
-        });
+        let frame = ctx.cumulative_frame_nr();
+        if library_cover_uri_live(&uri) {
+            ctx.data_mut(|d| {
+                if let Some(mut cache) = d.get_temp::<FocusArtCache>(slot)
+                    && cache.accepts_focused(owner_key, source_key, key, &source, frame)
+                    && let Some(entry) = cache.entries.iter_mut()
+                        .find(|entry| entry.key == key && entry.source.ptr_eq(&source))
+                {
+                    entry.handles = painted;
+                    d.insert_temp(slot, cache);
+                }
+            });
+        }
         drop(permit);
         ctx.request_repaint();
     });
@@ -5591,6 +5645,7 @@ struct FocusArtEntry {
 #[derive(Clone, Default)]
 struct FocusArtCache {
     owner: Option<Id>,
+    focus: Option<(Id, u64)>,
     entries: std::collections::VecDeque<FocusArtEntry>,
 }
 
@@ -5599,8 +5654,29 @@ impl FocusArtCache {
         if self.owner != Some(owner) {
             self.entries.clear();
             self.owner = Some(owner);
+            self.focus = None;
         }
         self.entries.retain(|entry| entry.source.strong_count() != 0);
+    }
+
+    fn observe(&mut self, owner: Id, source_key: Id, frame: u64) {
+        self.bind(owner);
+        if !self.focus.is_some_and(|(active, last)| active == source_key
+            && frame >= last && frame.saturating_sub(last) <= 1)
+        {
+            // Reuse completed textures when A → B → A, but a pending A
+            // job has no right to publish after leaving A or the gallery.
+            self.entries.retain(|entry| entry.handles.is_some());
+        }
+        self.focus = Some((source_key, frame));
+    }
+
+    fn accepts_focused(&self, owner: Id, source_key: Id, key: Id,
+        source: &std::sync::Weak<egui::ColorImage>, frame: u64) -> bool
+    {
+        self.focus.is_some_and(|(active, last)| active == source_key
+            && frame >= last && frame.saturating_sub(last) <= 1)
+            && self.accepts(owner, key, source)
     }
 
     fn take_matching(&mut self, key: Id, source: &std::sync::Weak<egui::ColorImage>) -> Option<FocusArtEntry> {
@@ -5753,20 +5829,43 @@ fn paint_game_capsule_with_base(
     paint_game_capsule_with_lookup(ui, base_rect, paint_rect, item, hit, poster, style, s, gap5_idle, game_art, &lookup)
 }
 
+const LIBRARY_CUSTOM_ART_PREFIX: &str = "file:///aurora-local-art/";
+
+fn library_cover_uri_live(uri: &str) -> bool {
+    !uri.starts_with(LIBRARY_CUSTOM_ART_PREFIX) || crate::local_art::is_registered_uri(uri)
+}
+
+fn library_portrait_probe(
+    probe: gap15::CardArtProbe,
+    custom: Option<&str>,
+) -> gap15::CardArtProbe {
+    let Some(custom) = custom else { return probe; };
+    // Only the exact registered custom revision may supply a retained
+    // texture across size buckets. Reset uses the original stock key;
+    // sized aliases of the retired custom URI cannot supply that entry.
+    let source = Id::new(("library-custom-portrait", probe.source(), custom));
+    if probe.is_pending() { gap15::CardArtProbe::Pending(source) }
+    else { gap15::CardArtProbe::Checked(source) }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_game_capsule_with_lookup(
     ui: &Ui, base_rect: Rect, paint_rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
     poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, gap5_idle: bool,
     game_art: Option<gap15::PortraitArt<'_>>, lookup: &gap15::CardArtLookup,
 ) -> Rect {
-    let chain: Vec<_> = lookup.urls.iter().map(String::as_str).collect();
+    // A source can retire between lookup and paint. Drop that exact URI
+    // rather than asking the texture loader to return a cached alias of it.
+    let chain: Vec<_> = lookup.urls.iter().map(String::as_str)
+        .filter(|uri| library_cover_uri_live(uri)).collect();
+    let custom = chain.first().copied().filter(|uri| uri.starts_with(LIBRARY_CUSTOM_ART_PREFIX));
     let account = game_art.map_or(0, |(_, _, acc)| acc);
     let meta = primitives::CapsuleCoverMeta {
         account,
         app_id: item.app_id,
         kind: primitives::CapsuleCoverKind::Portrait,
         request_size: base_rect.size(),
-        upstream_pending: lookup.pending,
+        upstream_pending: library_portrait_probe(lookup.pending, custom),
     };
     let quiet_portrait_edge = poster.quiet_portrait_edge && poster.spread == 0.0;
     let placeholder = |p: &Painter, shown: Rect| {
@@ -6420,7 +6519,7 @@ fn shortcut_footer_ids(row: &LibraryShortcutItem) -> [Option<Id>; 2] {
         Some(ShortcutStop::Ready { owner, launch_id }) => [
             Some(shortcut_stop_id(row, owner, launch_id)), None,
         ],
-        Some(ShortcutStop::Pending) => [None, None],
+        Some(ShortcutStop::Pending { .. } | ShortcutStop::Unconfirmed { .. }) => [None, None],
         None => [Some(shortcut_cover_id(row)),
             row.has_custom_cover.then(|| shortcut_clear_cover_id(row))],
     }
@@ -6753,8 +6852,8 @@ fn draw_non_steam_grid(
         let compact_status = if compact {
             match sc.stop {
                 Some(ShortcutStop::Ready { owner, .. }) if activation.accepts_owner(owner) => Some(t!("Options")),
-                Some(ShortcutStop::Pending) => Some(t!("Stopping…")),
-                _ => None,
+                Some(stop) => stop.notice(),
+                None => None,
             }
         } else { None };
         if let Some(resp) = &hit.response {
@@ -6771,10 +6870,7 @@ fn draw_non_steam_grid(
             super::super::qa_state::record_focus_label(sc.focus_id, qa_rect, &sc.name);
         }
         let owner = activation.accepts_owner(sc.owner);
-        let show = sc.stop.map(|stop| match stop {
-            ShortcutStop::Ready { owner, launch_id } => (owner, Some(launch_id)),
-            ShortcutStop::Pending => (sc.owner, None),
-        });
+        let show = sc.stop;
         let select_card = owner && activation.allow(bp, ui, sc.focus_id.with((sc.owner, show)),
             cover_rect, body_clip, &hit) && action.is_none();
         if compact && select_card && matches!(sc.stop,
@@ -6810,12 +6906,11 @@ fn draw_non_steam_grid(
                     SpPalette::HIGH_EMPHASIS,
                     card_w,
                 );
-                let caption = if compact && matches!(sc.stop, Some(ShortcutStop::Pending)) {
-                    Some(std::borrow::Cow::Borrowed(t!("Stopping…")))
-                } else {
-                    tile.dated_fact.unwrap_or_else(|| ShortcutHistoryFact::for_card(sc, history_owner, input.wall_unix))
-                        .caption(today)
-                };
+                let caption = (compact.then(|| sc.stop.and_then(ShortcutStop::notice)).flatten())
+                    .map(std::borrow::Cow::Borrowed)
+                    .or_else(|| tile.dated_fact
+                        .unwrap_or_else(|| ShortcutHistoryFact::for_card(sc, history_owner, input.wall_unix))
+                        .caption(today));
                 if show_history && let Some(caption) = caption {
                     paint::line(ui.painter(), pos2(cover_rect.left(), label_y + 19.0 * s),
                         Align2::LEFT_TOP, caption.as_ref(), w::font(SpTypography::ACTIVITY_META * s),
@@ -6856,8 +6951,9 @@ fn draw_non_steam_grid(
                             bp.focus.redirect_direction(key);
                         }
                     }
-                    ShortcutStop::Pending => {
-                        paint::line(ui.painter(), rect.center(), Align2::CENTER_CENTER, t!("Stopping…"),
+                    ShortcutStop::Pending { .. } | ShortcutStop::Unconfirmed { .. } => {
+                        let label = stop.notice().unwrap_or_else(|| t!("Unavailable"));
+                        paint::line(ui.painter(), rect.center(), Align2::CENTER_CENTER, label,
                             w::font_semibold(SpTypography::ACTIVITY_META * s), SpPalette::HIGH_EMPHASIS, card_w);
                     }
                 }
@@ -8222,7 +8318,7 @@ fn draw_w08_nonsteam(
     // every paint may hide a retired action, never follow a later launch.
     let target = state.shortcut_options_anchor.and_then(|(key, stop)| {
         shortcut_options_target(&model.shortcuts, W08View { shortcut_opener: Some(key), ..view })
-            .filter(|row| row.stop == stop)
+            .filter(|row| same_shortcut_options_stop(stop, row.stop))
     });
     let mut entries = Vec::with_capacity(7);
     if let Some(item) = target {
@@ -8232,8 +8328,10 @@ fn draw_w08_nonsteam(
                 entries.push((Row::Stop { owner, key, launch_id }, t!("Stop"),
                     Some(LibraryAction::StopShortcut { owner, key, launch_id }), true, SpButtonKind::Danger));
             }
-            Some(ShortcutStop::Pending) => entries.push((Row::Stopping { owner, key }, t!("Stopping…"),
-                None, false, SpButtonKind::Neutral)),
+            Some(stop @ (ShortcutStop::Pending { .. } | ShortcutStop::Unconfirmed { .. })) => {
+                let label = stop.notice().unwrap_or_else(|| t!("Unavailable"));
+                entries.push((Row::Stopping { owner, key }, label, None, false, SpButtonKind::Neutral));
+            }
             Some(ShortcutStop::Ready { .. }) => {}
             None => {
                 let custom = item.has_custom_cover;
@@ -12847,7 +12945,7 @@ mod tests {
 
         let mut replacement = (*model).clone();
         replacement.shortcut_revision += 1;
-        replacement.shortcuts[1199].stop = Some(ShortcutStop::Pending);
+        replacement.shortcuts[1199].stop = Some(ShortcutStop::Pending { launch_id: 42 });
         let replacement = Arc::new(replacement);
         bp.focus.current = Some(stop);
         assert_eq!(frame(&mut bp, &replacement, revealed, None, true), None);
@@ -12981,7 +13079,7 @@ mod tests {
             assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
             assert!(bp.focus.focused().is_none());
         }
-        model.shortcuts[0].stop = Some(ShortcutStop::Pending);
+        model.shortcuts[0].stop = Some(ShortcutStop::Pending { launch_id: 42 });
         bp.focus.current = Some(key);
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
         model.shortcuts[0].stop = None;
@@ -17303,6 +17401,108 @@ fn w50_focus_raster_reuses_exact_source_across_scale_without_readmitting_stale_j
     cache.bind(other_owner);
     assert!(!cache.accepts(owner, key, &source));
     assert!(cache.take_reusable_source(source_key, &source).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_library_custom_cover_resize_replace_neighbor_and_reset_keep_exact_pixels() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+    const STOCK: &str = "https://cover-fixture.invalid/library_600x900.jpg";
+    const OLD: &str = "file:///aurora-local-art/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png";
+    const NEW: &str = "file:///aurora-local-art/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png";
+    struct Loader(AtomicU8);
+    impl egui::load::TextureLoader for Loader {
+        fn id(&self) -> &str { "w52-library-custom-cover-fixture" }
+        fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions,
+            _: egui::load::SizeHint) -> egui::load::TextureLoadResult
+        {
+            use egui::load::{LoadError, TexturePoll, SizedTexture};
+            let url = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
+            let id = match (url, self.0.load(Relaxed)) {
+                (STOCK, 5) | (OLD, 2) | (NEW, 3) => return Ok(TexturePoll::Pending { size: None }),
+                (STOCK, _) => 101,
+                (OLD, _) => 102,
+                (NEW, _) => 103,
+                _ => return Err(LoadError::NotSupported),
+            };
+            Ok(TexturePoll::Ready { texture: SizedTexture { id: egui::TextureId::User(id),
+                size: vec2(280.0, 420.0) } })
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    fn records(shape: &egui::Shape, id: egui::TextureId) -> bool {
+        match shape {
+            egui::Shape::Mesh(m) => m.texture_id == id,
+            egui::Shape::Rect(r) => r.brush.as_ref().is_some_and(|r| r.fill_texture_id == id),
+            egui::Shape::Vec(nested) => nested.iter().any(|s| records(s, id)),
+            _ => false,
+        }
+    }
+    let ctx = egui::Context::default();
+    let loader = Arc::new(Loader(AtomicU8::new(0)));
+    ctx.add_texture_loader(loader.clone());
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 900.0));
+    let upstream = Id::new("same checked Steam root");
+    for (stage, app, width, upstream_pending, revision, urls, expected) in [
+        (0, 701, 230., false, None, &[STOCK][..], Some(101)),
+        (1, 701, 230., false, Some(OLD), &[OLD, STOCK][..], Some(102)),
+        (2, 701, 460., true, Some(OLD), &[OLD][..], Some(102)), // Same revision, resized and loading.
+        (3, 701, 460., false, Some(NEW), &[NEW, STOCK][..], Some(101)), // New pending revision: stock, never OLD.
+        (4, 701, 460., false, Some(NEW), &[NEW, STOCK][..], Some(103)),
+        (4, 702, 460., true, None, &[][..], None), // Same-named adjacent app cannot borrow the art.
+        (5, 701, 230., true, None, &[][..], Some(101)), // Reset/Back: retain only prior stock.
+    ] {
+        loader.0.store(stage, Relaxed);
+        let probe = if upstream_pending { gap15::CardArtProbe::Pending(upstream) }
+            else { gap15::CardArtProbe::Checked(upstream) };
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, width * 1.5));
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint::set_reduced_motion_ctx(ui.ctx(), true);
+            let hit = Hit { focused: true, glow: 1.0, activated: false, response: None };
+            primitives::sp_capsule_card_with_meta(ui, rect, urls,
+                primitives::CapsuleCoverMeta {
+                    account: 7, app_id: app, kind: primitives::CapsuleCoverKind::Portrait,
+                    request_size: rect.size(), upstream_pending: library_portrait_probe(probe, revision),
+                }, &hit, SpCapsuleStyle::default(), 1.0, 0.0,
+                primitives::CapsuleArtTreatment::Standard, |_, _| {});
+        });
+        for id in [101, 102, 103] {
+            assert_eq!(out.shapes.iter().any(|layer| records(&layer.shape, egui::TextureId::User(id))),
+                expected == Some(id), "stage={stage}, app={app}, texture={id}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_library_focused_material_rejects_late_same_name_and_unpainted_visit() {
+    let owner = Id::new("owner");
+    let art = std::sync::Arc::new(egui::ColorImage::filled([2, 3], Color32::WHITE));
+    let weak = std::sync::Arc::downgrade(&art);
+    let a = Id::new((701, "same filename", "revision1"));
+    let b = Id::new((702, "same filename", "revision1"));
+    let a2 = Id::new((701, "same filename", "revision2"));
+    let request = Id::new((a, [256, 384]));
+    let old_job = || FocusArtEntry { key: request, source_key: a, source: weak.clone(), handles: None };
+    let mut cache = FocusArtCache::default();
+    cache.observe(owner, a, 10);
+    cache.entries.push_back(old_job());
+    cache.observe(owner, a, 11); // Same exact decoded source across zoom.
+    assert!(cache.accepts_focused(owner, a, request, &weak, 11));
+    cache.observe(owner, b, 11);
+    cache.observe(owner, a, 12);
+    assert!(!cache.accepts_focused(owner, a, request, &weak, 12));
+    cache.entries.push_back(old_job());
+    assert!(!cache.accepts_focused(owner, a, request, &weak, 14)); // The gallery was not painted.
+    cache.observe(owner, a2, 14);
+    assert!(!cache.accepts_focused(owner, a, request, &weak, 14));
+    cache.observe(owner, a, 15); // A reset cannot revive the earlier custom job.
+    assert!(!cache.accepts_focused(owner, a, request, &weak, 15));
 }
 
 #[cfg(test)]

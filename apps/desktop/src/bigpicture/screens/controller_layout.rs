@@ -5285,6 +5285,7 @@ impl Picker {
         }
         if self.template_copy_return.is_some() && self.displayed != Some(self.epoch) { return true; }
         if self.r5_editor_transition || self.r5_editor_return.is_some() || self.return_template_opener.is_some()
+            || (self.return_catalog.is_some() && self.view == View::Templates)
             || self.return_personal_catalog.is_some() || self.return_personal_record.is_some()
             || self.return_personal_detail.is_some()
             || (self.action_set_focus_return.is_some() && (self.return_to_entry || self.displayed != Some(self.epoch)))
@@ -5496,7 +5497,7 @@ impl Picker {
         self.return_keep = None;
         let root = root.to_path_buf();
         self.community_state = game_input::CommunityCache::NotLoaded;
-        self.load(ctx, move || scoped_items(&root, scope));
+        self.reload_return_catalog(|picker| picker.load(ctx, move || scoped_items(&root, scope)));
     }
 
     // Each request has a private receiver. Closing or replacing the picker
@@ -8508,7 +8509,8 @@ fn draw_steam_choose_config(
         }
     } else {
         // Current is a description, not a selectable layout.
-        let selected = evidence.selected.as_ref() == Some(saved);
+        let selected = community_browse::current_catalog_index(
+            &picker.selection.items, saved, evidence).is_some();
         let current_lbl = if selected { describe_saved(&picker.selection, saved) }
             else { t!("Current selection unavailable").to_owned() };
         if catalog_matches(query, &[&current_lbl, t!("Current")]) {

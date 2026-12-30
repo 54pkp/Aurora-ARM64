@@ -1254,12 +1254,16 @@ impl Editor {
             ui.ctx().request_repaint();
         }
 
+        // Retired raw edges cannot cancel any more than they can submit,
+        // even if another layout pass has usable geometry.
+        let frame_retired = native && self.retired_native_frame == Some(frame);
+
         // B dismisses the game-owned request, even during preedit, opening
         // animation or a transient empty layer configure. Do this before
         // candidate selection (RT may arrive in the same controller batch).
         // Manual Guide+X and recovered drafts use the same real game-layer
         // policy. Only an unbound editor keeps the local preedit behavior.
-        if !refocus && self.osk.game_layer_back_cancels()
+        if !frame_retired && self.osk.game_layer_back_cancels()
             && (keys.iter().any(|key| matches!(key, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk))
                 || ui.input(|i| i.events.iter().any(osk::draft_escape_edge)))
         {
@@ -1286,8 +1290,7 @@ impl Editor {
         }
         let composing_before_refresh = native && self.osk.composing();
         let input_geometry_changed = self.sync_osk_preferences(ui.ctx());
-        let retired = native && (input_geometry_changed
-            || self.retired_native_frame == Some(ui.ctx().cumulative_frame_nr()));
+        let retired = frame_retired || (native && input_geometry_changed);
         if retired {
             // Removing Pinyin can cancel "choose a word" before an old RT
             // or Enter is dispatched. It is NOT then permission to submit
@@ -3167,16 +3170,70 @@ mod tests {
             let mut old = vec![Press::Rt];
             editor.frame(ui, Rect::NOTHING, 1.0, &Theme::default(), 1.4, &mut old);
             assert!(old.is_empty());
-            ui.ctx().input_mut(|i| i.events.push(w47_enter(true)));
-            let mut replay = vec![Press::Rt];
-            editor.frame(ui, screen, 1.0, &Theme::default(), 1.4, &mut replay);
-            assert!(replay.is_empty());
-            assert!(editor.osk.composing());
-            assert_eq!(editor.draft, "seed");
-            assert!(!editor.closed);
+            // Replay the retired shortcut/dismiss and confirmation edges
+            // separately: neither source may close a paint-only pass.
+            for (mut replay, key) in [
+                (vec![Press::B, Press::Rt], egui::Key::Enter),
+                (vec![Press::Rt], egui::Key::Escape),
+            ] {
+                ui.ctx().input_mut(|i| i.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }));
+                editor.frame(ui, screen, 1.0, &Theme::default(), 1.4, &mut replay);
+                assert!(replay.is_empty());
+                assert!(editor.osk.composing());
+                assert_eq!(editor.draft, "seed");
+                assert!(!editor.closed && editor.take_submission().is_none());
+            }
         });
         w07_g11_draw(&ctx, &mut editor, screen, 1.6, vec![Press::B]);
         assert!(editor.closed && editor.draft.is_empty() && editor.take_submission().is_none());
+    }
+
+    #[test]
+    fn m26g_native_pending_confirmation_dies_with_old_field_then_reopens() {
+        use osk::OverlayAction::Char;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let open = || {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+                ..Default::default()
+            }));
+            let mut editor = Editor::for_game_layer();
+            editor.osk.instant_menus = true;
+            editor.osk.nav_sounds = false;
+            assert!(editor.change(Status::Active));
+            w07_g11_draw(&ctx, &mut editor, screen, 1.0, vec![]);
+            (ctx, editor)
+        };
+
+        let (old_ctx, mut old) = open();
+        assert!(old.apply_actions(&[Char('o')]));
+        g11_frame_with_events(&old_ctx, &mut old, screen, 1.2, vec![], vec![w47_enter(true)]);
+        assert!(old.closed && old.submit);
+        // The native field is revoked after the UI confirms but before the
+        // submission is taken. The old confirmation cannot leave this owner.
+        assert!(old.change(Status::Lost));
+        assert!(old.draft.is_empty() && old.take_submission().is_none());
+        assert!(!old.change(Status::Active));
+
+        let (new_ctx, mut new) = open();
+        assert!(new.apply_actions(&[Char('n')]));
+        g11_frame_with_events(&new_ctx, &mut new, screen, 1.2, vec![], vec![w47_enter(false)]);
+        assert_eq!(new.draft, "n");
+        assert!(!new.closed && new.take_submission().is_none());
+        // Only a fresh edge in the reopened editor may send its own draft.
+        w07_g11_draw(&new_ctx, &mut new, screen, 1.4, vec![Press::Rt]);
+        let submission = new.take_submission().expect("fresh confirmation on new field");
+        assert_eq!(submission.wayland_commit.as_deref(), Some("n"));
+        assert!(submission.virtual_keyboard_commit.is_none() && submission.steamworks_reply.is_none());
+        assert!(new.take_submission().is_none() && old.take_submission().is_none());
     }
 
     #[test]

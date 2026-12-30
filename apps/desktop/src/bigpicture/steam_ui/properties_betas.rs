@@ -1028,6 +1028,20 @@
         signature: Id,
         opened_frame: u64,
         opener: Id,
+        presented_frame: u64,
+        presentation: Id,
+    }
+
+    impl PublicBetaReview {
+        fn follows_presentation(self, frame: u64) -> bool {
+            frame.checked_sub(self.presented_frame).is_some_and(|age| age <= 1)
+        }
+
+        fn accepts_new_input(self, frame: u64, presentation: Id) -> bool {
+            frame > self.opened_frame
+                && self.presented_frame.checked_add(1) == Some(frame)
+                && self.presentation == presentation
+        }
     }
 
     fn beta_focus_return(receipt: Option<PublicBetaReview>, live_switch: Option<(Id, Id)>,
@@ -1047,10 +1061,31 @@
         frozen: &manage::BetaSwitchPreview,
         receipt: Option<PublicBetaReview>,
         live: Option<(&manage::BetaSwitchPreview, Id)>,
+        frame: u64,
     ) -> bool {
         receipt.zip(live).is_some_and(|(receipt, (preview, scope))| {
-            receipt.signature == scope && frozen == preview
+            receipt.signature == scope && frozen == preview && receipt.follows_presentation(frame)
         })
+    }
+
+    #[cfg(test)]
+    fn w52_m26a_beta_review_requires_a_continuously_presented_current_surface() {
+        let scope = Id::new(("fixture-connection-floor", 1_u64));
+        let first = Id::new(("fixture-scale", 100_u16, 100_u16));
+        let changed = Id::new(("fixture-scale", 142_u16, 150_u16));
+        let opened = PublicBetaReview { signature: scope, opened_frame: 20,
+            opener: Id::new("fixture-opener"), presented_frame: 20, presentation: first };
+        assert!(!opened.accepts_new_input(20, first)); // Opening A is not consent.
+        assert!(opened.accepts_new_input(21, first));
+        assert!(!opened.accepts_new_input(21, changed)); // Same footprint is not enough.
+        assert!(!opened.follows_presentation(22)); // The review disappeared.
+        assert!(!opened.follows_presentation(19));
+        let redrawn = PublicBetaReview { presented_frame: 21, presentation: changed, ..opened };
+        assert!(!redrawn.accepts_new_input(21, changed)); // Same-frame rerender.
+        assert!(redrawn.accepts_new_input(22, changed));
+        assert!(!redrawn.accepts_new_input(22, first));
+        assert_eq!(beta_focus_return(Some(redrawn), Some((opened.opener, scope)),
+            None, Id::new("fixture-rail")), opened.opener); // Reflow did not replace its opener.
     }
 
     // Match the platform of Library's real preference and install-plan handlers.
@@ -1317,6 +1352,7 @@
             }
             w52_beta_manual_scale_missing_readbacks();
             w52_beta_manual_scale_footer_reflow();
+            w52_m26a_beta_review_requires_a_continuously_presented_current_surface();
             w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible();
             w52_m24f_beta_readback_retires_unbound_same_app();
             let mut depot = model::DepotInfo {
@@ -1502,7 +1538,9 @@
             let opener = Id::new("fixture-beta-opener");
             let tab = Id::new("fixture-beta-rail");
             let selected = Id::new("fixture-beta-selected");
-            let ticket = Some(PublicBetaReview { signature: scope, opened_frame: 1, opener });
+            let ticket = Some(PublicBetaReview {
+                signature: scope, opened_frame: 1, opener, presented_frame: 1, presentation: scope,
+            });
             for scale in [1.0, 1.5] {
                 let table = beta_table_layout(true, false, false, true, 40.0 * scale, scale).unwrap();
                 assert!((table.versions_start() - 231.5 * scale).abs() < 0.01);
@@ -1536,17 +1574,18 @@
             assert_ne!(beta_branch_input_scope(scope, &default), beta_branch_input_scope(scope, &another));
             let replaced = model::Branch { build_id: 101, ..another.clone() };
             assert_ne!(beta_branch_input_scope(scope, &another), beta_branch_input_scope(scope, &replaced));
-            assert!(!public_beta_still_current(&first, None, Some((&first, scope))));
-            assert!(public_beta_still_current(&first, ticket, Some((&first, scope))));
+            assert!(!public_beta_still_current(&first, None, Some((&first, scope)), 2));
+            assert!(public_beta_still_current(&first, ticket, Some((&first, scope)), 2));
+            assert!(!public_beta_still_current(&first, ticket, Some((&first, scope)), 3));
             owned.branches[0].build_id = 101;
             let mut latest = first.clone();
             latest.to_build = public_beta_manifest(&owned, 7, "preview").unwrap().0.build_id;
-            assert!(!public_beta_still_current(&first, ticket, Some((&latest, scope))));
+            assert!(!public_beta_still_current(&first, ticket, Some((&latest, scope)), 2));
             latest.to_build = first.to_build;
             latest.target_path = "fixture/replaced-path/game".into();
-            assert!(!public_beta_still_current(&first, ticket, Some((&latest, scope))));
-            assert!(!public_beta_still_current(&first, ticket, Some((&first, Id::new("fixture-copy-2")))));
-            assert!(!public_beta_still_current(&first, ticket, None)); // Offline, missing branch, gone copy.
+            assert!(!public_beta_still_current(&first, ticket, Some((&latest, scope)), 2));
+            assert!(!public_beta_still_current(&first, ticket, Some((&first, Id::new("fixture-copy-2"))), 2));
+            assert!(!public_beta_still_current(&first, ticket, None, 2)); // Offline, missing branch, gone copy.
             owned.branches[0].password = true;
             assert!(matches!(public_beta_manifest(&owned, 7, "preview"), Err(PublicBetaHold::Metadata)));
             // A valid synthetic owner grants no public row/review on a build
@@ -1723,6 +1762,12 @@
     let viewport_id = ui.ctx().viewport_id();
     let ui_locale = i18n::language().code();
     let beta_presentation = Id::new((ui_locale, snap.language.as_str()));
+    let beta_connection = (state.connection_attempt, state.connection_attempt_floor);
+    // Layout scale and device scale may change without moving a compact
+    // row in points. They still change which presentation owns old input.
+    let public_beta_presentation = beta_presentation.with((
+        s.to_bits(), props_rail_scale.to_bits(), ui.ctx().pixels_per_point().to_bits(),
+    ));
     let volatile_key = Id::new(("w13-private-beta-volatile", viewport_id));
     let install_hook_key = volatile_key.with("retire-hook");
     let (volatile, install_hook) = ui.ctx().data_mut(|d| {
@@ -1906,7 +1951,8 @@
             .fold(0u64, |sum, (_, _, bytes)| sum.saturating_add(*bytes));
         let signature = Id::new((owner, login_epoch, visit, id, &g.library, &g.install_dir,
             (g.last_updated, g.last_update_bytes, g.size_on_disk), &bp.manage.installed_build,
-            &snap.branch, target.build_id, target.updated, exact)).with((beta_presentation, &target.description));
+            &snap.branch, target.build_id, target.updated, exact))
+            .with((beta_connection, beta_presentation, &target.description));
         Ok((preview, signature))
     };
     let candidate = switch_id.map(|_| current_review(bp));
@@ -1917,7 +1963,7 @@
         && !bp.in_game() && !f.app.demo && !exiting)
         .map(|owner| Id::new((owner, login_epoch, visit, id,
             installed.as_ref().map(|g|(&g.library,&g.install_dir,g.last_updated,g.last_update_bytes,g.size_on_disk)),
-            &bp.manage.installed_build, beta_presentation)));
+            &bp.manage.installed_build, beta_connection, public_beta_presentation)));
     let selection_scope = presentation_scope.filter(|_|public_switch_allowed);
     let pick_signature = |branch: &model::Branch| selection_scope.and_then(|scope|
         owned.as_ref().and_then(|o| public_beta_pick_signature(o,id,&branch.name,scope,&snap.branch)));
@@ -1934,7 +1980,7 @@
         if frozen_volume != live_volume {
             return false;
         }
-        public_beta_still_current(preview, receipt, live.map(|(preview, scope)| (preview, *scope)))
+        public_beta_still_current(preview, receipt, live.map(|(preview, scope)| (preview, *scope)), frame)
     });
     let invalid = frozen.is_some() && !review_current;
     let retire_preview = (frozen.is_some() && (invalid || touch_cancel))
@@ -2114,6 +2160,7 @@
                 if issued.branch != snap.branch || issued.language != snap.language
                     || i18n::language().code() != ui_locale || lib.is_app_busy(cx,id)
                     || cx.state.steam_id!=live_owner.unwrap_or_default() || cx.state.launch_epoch!=login_epoch
+                    || (cx.state.connection_attempt, cx.state.connection_attempt_floor) != beta_connection
                     || !cx.state.online() || cx.state.playing==Some(id) || cx.state.launching==Some(id)
                 {return false;}
                 let current=cx.state.apps.as_ref().and_then(|apps|apps.get(&id));
@@ -2199,32 +2246,41 @@
             // use exactly the measured, translated action rectangle.
             let cancel_rect = cancel_layout.rect;
             let confirm_rect = confirm_layout.rect;
-            let fresh = frame > receipt.opened_frame && ui.ctx().current_pass_index() == 0
+            let navigable = frame > receipt.opened_frame && ui.ctx().current_pass_index() == 0
                 && !ui.ctx().will_discard() && !no_reuse && public_switch_allowed;
+            let fresh = navigable && receipt.accepts_new_input(frame, public_beta_presentation);
+            if ui.is_visible() && !ui.ctx().will_discard() {
+                // Keep the review and its exact Back target during reflow, but
+                // a different presentation first needs to draw before acting.
+                ui.ctx().data_mut(|d| d.insert_temp(review_key, PublicBetaReview {
+                    presented_frame: frame, presentation: public_beta_presentation, ..receipt
+                }));
+            }
             let confirm_id = switch.with("confirm");
             // The actions sit side by side when there is room, but the
             // review still owns vertical gamepad navigation. A direction
             // edge may never double as confirmation.
-            if fresh && let Some(target) = beta_review_vertical_target(
+            if navigable && let Some(target) = beta_review_vertical_target(
                 bp.focus.last_dir, cancel_id, confirm_id,
             ) {
                 bp.focus.take_press();
                 bp.focus.redirect_direction(target);
             }
-            let review_scope = Some(scope.with(receipt.opened_frame));
+            let action_scope = scope.with((receipt.opened_frame, public_beta_presentation));
+            let placement_scope = Some(scope.with(receipt.opened_frame));
             beta_reveal_changed_placement(ui, &mut bp.focus, cancel_id, cancel_rect, clip,
-                review_scope, scroll_pos, scrolling, fresh);
+                placement_scope, scroll_pos, scrolling, navigable);
             beta_reveal_changed_placement(ui, &mut bp.focus, confirm_id, confirm_rect, clip,
-                review_scope, scroll_pos, scrolling, fresh && !picked);
-            beta_reveal_clipped_press(ui,&mut bp.focus,cancel_id,cancel_rect,clip,fresh);
-            beta_reveal_clipped_press(ui,&mut bp.focus,confirm_id,confirm_rect,clip,fresh && !picked);
+                placement_scope, scroll_pos, scrolling, navigable && !picked);
+            beta_reveal_clipped_press(ui,&mut bp.focus,cancel_id,cancel_rect,clip,navigable);
+            beta_reveal_clipped_press(ui,&mut bp.focus,confirm_id,confirm_rect,clip,navigable && !picked);
             let cancel = beta_guarded_public_row(ui, &mut bp.focus, cancel_id, cancel_rect, clip,
-                fresh.then_some(scope.with(receipt.opened_frame)),
+                fresh.then_some(action_scope),
                 |ui, focus| paint_beta_action(ui, focus, cancel_id, clip, &cancel_layout,
                     cancel_label, icons::X, SpButtonKind::Neutral, s, true));
             let confirmed = beta_guarded_public_row(
                 ui, &mut bp.focus, confirm_id, confirm_rect, clip,
-                (fresh && !cancel && !picked).then_some(scope.with(receipt.opened_frame)),
+                (fresh && !cancel && !picked).then_some(action_scope),
                 |ui, focus| paint_beta_action(ui, focus, confirm_id, clip, &confirm_layout,
                     action_label, icons::DOWNLOAD, SpButtonKind::InstallBlue, s, true),
             );
@@ -2236,7 +2292,7 @@
                 let latest = confirmed.then(|| current_review(bp)).and_then(Result::ok);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let matches = public_beta_still_current(
-                    preview, Some(receipt), latest.as_ref().map(|(p, scope)| (p, *scope)),
+                    preview, Some(receipt), latest.as_ref().map(|(p, scope)| (p, *scope)), frame,
                 );
                 bp.manage.cancel_inline_confirm(&mut bp.focus);
                 bp.focus.take_press();
@@ -2257,7 +2313,9 @@
                     // that the worker accepted it or that files changed.
                     dispatched = with_library(f.app, f.actions, |lib, cx| {
                         let live = lib.game_manage_snapshot(id);
-                        if i18n::language().code() != ui_locale || live.language != snap.language {
+                        if i18n::language().code() != ui_locale || live.language != snap.language
+                            || (cx.state.connection_attempt, cx.state.connection_attempt_floor) != beta_connection
+                        {
                             return false;
                         }
                         lib.submit_public_beta_switch(cx, owner, login_epoch, g,
@@ -2292,7 +2350,8 @@
                     Some(*scope), scroll_pos, scrolling, can_open);
                 beta_reveal_clipped_press(ui,&mut bp.focus,switch,rect,clip,can_open);
                 let activated = beta_guarded_public_row(
-                    ui, &mut bp.focus, switch, rect, clip, can_open.then_some(*scope),
+                    ui, &mut bp.focus, switch, rect, clip,
+                    can_open.then_some(scope.with(public_beta_presentation)),
                     |ui, focus| paint_beta_action(ui, focus, switch, clip, &layout,
                         action_label, icons::DOWNLOAD, SpButtonKind::InstallBlue, s, true),
                 );
@@ -2301,7 +2360,10 @@
                     pending_focus = Some(cancel_id);
                     ui.ctx().data_mut(|d| {
                         d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(note_key);
-                        d.insert_temp(review_key, PublicBetaReview { signature, opened_frame: frame, opener: switch });
+                        d.insert_temp(review_key, PublicBetaReview {
+                            signature, opened_frame: frame, opener: switch, presented_frame: frame,
+                            presentation: public_beta_presentation,
+                        });
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         d.insert_temp(volume_key, live_volume.clone());
                         d.insert_temp(fence_key, frame);

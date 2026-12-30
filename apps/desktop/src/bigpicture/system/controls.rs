@@ -4577,12 +4577,14 @@ impl State {
         self.report.light = latest;
     }
 
-    fn admit_light_readback(&mut self, seen: super::display_ergonomics::BacklightReadback<&Backlight>,
-        percent: u8) -> bool
+    fn manual_light_blocked(&self) -> bool {
+        self.active.light.is_some() || self.active_fast.light.is_some()
+            || (self.queued.light.is_some() && self.queued.adaptive_light.is_none())
+    }
+
+    fn light_readback_target(&mut self, seen: super::display_ergonomics::BacklightReadback<&Backlight>,
+        percent: u8) -> Option<u8>
     {
-        if self.queued.light.is_some() || self.active.light.is_some() || self.active_fast.light.is_some() {
-            return false;
-        }
         // A read/authorize/queue transaction against the same observed raw
         // sample. Equal rounded percentages are not proof of continuity.
         if self.shutdown || self.unavailable || !self.current() || seen.revision != self.light_observation_revision
@@ -4590,15 +4592,50 @@ impl State {
                 && l.matches_write(seen.key, Some(seen.raw)) && l.percent() == seen.percent)
         {
             self.report.light_error = true;
-            return false;
+            return None;
         }
         let requested = percent.clamp(5, 100);
-        if seen.key.raw_target(requested) == seen.raw {
-            return false; // one coarse hardware step can cover several UI picks
+        // One coarse hardware step can cover several UI picks.
+        (seen.key.raw_target(requested) != seen.raw).then_some(requested)
+    }
+
+    fn queue_observed_light(&mut self, key: &Backlight, raw: u32, requested: u8) {
+        self.queued.light = Some((key.clone(), requested));
+        self.queued.light_seen_raw = Some(raw);
+    }
+
+    fn admit_light_readback(&mut self, seen: super::display_ergonomics::BacklightReadback<&Backlight>,
+        percent: u8) -> bool
+    {
+        if self.has_light_work() {
+            return false;
         }
-        self.queued.light = Some((seen.key.clone(), requested));
-        self.queued.light_seen_raw = Some(seen.raw);
+        let Some(requested) = self.light_readback_target(seen, percent) else { return false; };
+        self.queue_observed_light(seen.key, seen.raw, requested);
         true
+    }
+
+    fn admit_manual_light_readback(&mut self, seen: super::display_ergonomics::BacklightReadback<&Backlight>,
+        percent: u8) -> bool
+    {
+        if self.manual_light_blocked() {
+            return false;
+        }
+        let Some(requested) = self.light_readback_target(seen, percent) else { return false; };
+        // A delayed gesture, duplicate physical level, or in-flight job
+        // must not turn adaptive mode off. Only a validated new manual
+        // write can displace an adaptive write that hasn't started yet.
+        let replacing = self.queued.adaptive_light.is_some();
+        self.revoke_adaptive();
+        self.queue_observed_light(seen.key, seen.raw, requested);
+        if replacing { self.queued.light_queued_at = Some(Instant::now()); }
+        true
+    }
+
+    fn invalidate_light_input(&mut self) {
+        // A mode gesture changes which intent owns this readback, even
+        // when it doesn't change the actual raw value or the panel route.
+        self.light_observation_revision = self.light_observation_revision.wrapping_add(1);
     }
 
     fn cached(&self) -> SystemStatus {
@@ -5309,10 +5346,23 @@ impl SystemMonitor {
     pub(in crate::bigpicture) fn set_ambient_session(&mut self,owner:adaptive::AmbientOwner,
         output:Option<u64>,was_on:bool,ctx:&egui::Context)->bool
     {
+        self.set_ambient_session_checked(owner, output, was_on, None, ctx)
+    }
+
+    pub(in crate::bigpicture) fn set_qam_ambient_session(&mut self, owner: adaptive::AmbientOwner,
+        output: Option<u64>, mode_token: (u64, bool), ctx: &egui::Context) -> bool
+    {
+        self.set_ambient_session_checked(owner, output, mode_token.1, Some(mode_token), ctx)
+    }
+
+    fn set_ambient_session_checked(&mut self, owner: adaptive::AmbientOwner, output: Option<u64>,
+        was_on: bool, expected: Option<(u64, bool)>, ctx: &egui::Context) -> bool
+    {
         let mut changed=false;
         self.update(Some(ctx),|s|{
             let now=Instant::now();
-            if !s.adaptive.owner_live(owner,now){return;}
+            if !s.adaptive.owner_live(owner,now)
+                || expected.is_some_and(|token| token != s.adaptive.mode_token()) {return;}
             if was_on {
                 if s.adaptive.has_session(){
                     s.revoke_adaptive();
@@ -5330,6 +5380,7 @@ impl SystemMonitor {
                     s.queued.ambient_permit=None;
                 }
             }
+            if changed { s.invalidate_light_input(); }
         });
         if changed{ctx.request_repaint();}
         changed
@@ -6110,10 +6161,7 @@ impl SystemMonitor {
     {
         let mut admitted = false;
         self.update(Some(ctx), |s| {
-            let replacing=s.queued.adaptive_light.is_some();
-            s.revoke_adaptive();
-            admitted=s.admit_light_readback(seen, percent);
-            if admitted && replacing {s.queued.light_queued_at=Some(Instant::now());}
+            admitted = s.admit_manual_light_readback(seen, percent);
         });
         admitted
     }
@@ -6121,17 +6169,21 @@ impl SystemMonitor {
     pub fn set_light(&mut self, key: &Backlight, percent: u8, ctx: &egui::Context) {
         let shown = self.shown_brightness;
         self.update(Some(ctx), |s| {
-            let replacing=s.queued.adaptive_light.is_some();
-            s.revoke_adaptive();
-            if s.queued.light.is_some() || s.active.light.is_some() || s.active_fast.light.is_some() {
+            if s.manual_light_blocked() {
                 return; // wait for actual readback; never replay a held step
             }
-            if s.report.light.as_ref().is_some_and(|l| l.writable && l.id.max > 0 && l.id == *key) {
+            let requested = percent.clamp(5, 100);
+            if let Some(light) = s.report.light.as_ref().filter(|l| l.writable && l.id.max > 0 && l.id == *key) {
                 if shown.is_some() && s.cached().brightness_percent != shown {
                     s.report.light_error = true;
                     return;
                 }
-                s.queued.light = Some((key.clone(), percent.clamp(5, 100)));
+                if key.raw_target(requested) == light.raw {
+                    return;
+                }
+                let replacing = s.queued.adaptive_light.is_some();
+                s.revoke_adaptive();
+                s.queued.light = Some((key.clone(), requested));
                 s.queued.light_seen_raw = None; // existing physical-key path
                 if replacing {s.queued.light_queued_at=Some(Instant::now());}
             } else {

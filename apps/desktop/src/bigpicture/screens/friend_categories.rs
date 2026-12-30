@@ -9,6 +9,12 @@ pub(super) mod return_focus;
 
 pub(super) type Revision = (u64,u64,u64,u64);
 
+// The authenticated actor's first transport uses generation 0. Unknown is
+// represented by no snapshot, not by the transport's first generation.
+pub(super) fn valid_revision((owner, login, _, revision): Revision) -> bool {
+    owner != 0 && login != 0 && revision != 0
+}
+
 #[derive(Clone,PartialEq,Eq)]
 pub(super) struct Group {
     pub id:i32,
@@ -37,7 +43,7 @@ pub(super) fn project(
 )->Projection {
     let roster:BTreeMap<_,_>=members.iter().filter(|m|m.sid!=0).map(|m|(m.sid,*m)).collect();
     let fallback=||Projection {groups:Vec::new(),ordinary:roster.keys().copied().collect()};
-    if searching || revision.is_none_or(|(o,l,c,r)|o==0||l==0||c==0||r==0) {return fallback();}
+    if searching || !revision.is_some_and(valid_revision) {return fallback();}
     let mut group_ids=BTreeSet::new();
     if groups.iter().any(|group|!group_ids.insert(group.id)) {return fallback();}
     let mut classified=BTreeSet::new();

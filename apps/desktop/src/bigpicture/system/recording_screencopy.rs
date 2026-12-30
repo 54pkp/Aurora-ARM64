@@ -338,15 +338,24 @@ impl GameStream {
         self.0.lock().map_err(|_|io::Error::other("game stream unavailable"))?.next_frame(TICK)
     }
 }
-fn input_current(game:&GameStream,grant:&CaptureGrant,stop:&AtomicBool,pts:u64)->Result<()>{
+fn input_lease_current(game:&GameStream,grant:&CaptureGrant,stop:&AtomicBool)->Result<()>{
     let status = game.status();
     if status == StreamStatus::Lost { return Err(status.frame_error()); }
     if stop.load(Ordering::Acquire)||!grant.valid(){return Err(cancelled());}
-    stream_end(false,false,status)?;
-    if !now_monotonic_ns()?.checked_sub(pts).is_some_and(|age|age<=FRESH_NS) {
+    stream_end(false,false,status)
+}
+fn input_current(game:&GameStream,grant:&CaptureGrant,stop:&AtomicBool,pts:u64)->Result<()>{
+    input_lease_current(game,grant,stop)?;
+    with_fresh_video(pts, now_monotonic_ns, || Ok(()))
+}
+// Test the original compositor PTS at the actual nonblocking write, after any
+// grant/stream lock wait. Retrying or draining one private frame on cover
+// neither renews the source clock nor authorizes another frame.
+fn with_fresh_video<T>(pts:u64, now:impl FnOnce()->Result<u64>, admit:impl FnOnce()->Result<T>)->Result<T>{
+    if !now()?.checked_sub(pts).is_some_and(|age|age<=FRESH_NS) {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    Ok(())
+    admit()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1548,6 +1557,14 @@ fn source_gap_valid(previous:u64,next:u64)->bool {
     next!=0 && (previous==0 || next.checked_sub(previous).is_some_and(|gap|gap>0&&gap<=FRESH_NS))
 }
 
+// A later descriptor can be fresh in isolation but too far beyond the last
+// completed video packet. Reject a broken recording timeline before reading
+// its snapshot, not after copying an entire frame.
+fn read_continuous_surface(previous:u64, pts:u64, read:impl FnOnce()->Result<()>)->Result<()> {
+    if !source_gap_valid(previous,pts) { return Err(io::Error::other("source video timeline interrupted")); }
+    read()
+}
+
 fn stream_end(requested: bool, allow_occluded_end: bool, status: StreamStatus) -> Result<()> {
     match status {
         StreamStatus::Live => Ok(()),
@@ -1745,7 +1762,8 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 result=>result?,
             }
             wake.ensure_current()?;
-            frame.file().read_exact_at(&mut pixels,0)?; // exact immutable read-only snapshot supplied by 02
+            read_continuous_surface(clock.completed(), frame.pts_ns, ||
+                frame.file().read_exact_at(&mut pixels,0))?; // exact immutable read-only snapshot
             wake.ensure_current()?;
             match input_current(&game,grant,&stop,frame.pts_ns){
                 Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant, || game.can_recycle(&stop, wake)); continue; }
@@ -1754,10 +1772,6 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             let captured_at=Instant::now();
             let start=match clock.origin(){0=>frame.pts_ns,v=>v};
             let ms=relative_pts(start,frame.pts_ns,prior_ms)?;
-            let prior_ns=clock.completed();
-            if !source_gap_valid(prior_ns,frame.pts_ns) {
-                return Err(io::Error::other("source video timeline interrupted"));
-            }
             let header=if frames==0{packet_header(Some(spec))?}else{Vec::new()};
             let row=spec.row()?;
             let prefix=packet_prefix(ms,row.checked_mul(spec.height as usize).ok_or(io::ErrorKind::InvalidData)?);
@@ -1780,15 +1794,18 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                         "recording source crossed wake during video write"));
                 }
                 let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
+                let mut write_fresh=|| with_fresh_video(frame.pts_ns, now_monotonic_ns,
+                    || pipe_write_once(|| out.write(bytes)));
                 let wrote=if drain {
                     if game.status() == StreamStatus::Lost { return Err(StreamStatus::Lost.frame_error()); }
-                    pipe_write_once(|| out.write(bytes))
+                    write_fresh()
                 } else {
-                    input_current(&game,grant,&stop,frame.pts_ns).and_then(|()|
+                    input_lease_current(&game,grant,&stop).and_then(|()|
                         grant.submit_if_current(||{
                             if !game.is_live(){return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
                                 "game capture disconnected during write"));}
-                            pipe_write_once(|| out.write(bytes))
+                            if stop.load(Ordering::Acquire) { return Err(cancelled()); }
+                            write_fresh()
                         }))
                 };
                 match wrote{
@@ -2148,6 +2165,91 @@ mod tests{
         assert!(clock.validate_pcm_episode(resume+40_000_000,resume+60_000_000,1).is_err());
         clock.note_pcm_episode(resume+20_000_000,resume+40_000_000,1).unwrap();
         assert!(clock.audio_tail_proven());
+    }
+
+    #[test]
+    fn w52_replay_rejoined_audio_and_video_do_not_cross_a_late_surface() -> Result<()> {
+        let base=9_000_000_000;
+        let layout=Spec{format:XR24,width:2,height:2,stride:8};
+        let rotated=Spec{width:1,height:4,stride:4,..layout};
+        let surface=[0u8;16];
+        let mut order=FrameOrder::default();
+        let clock=PcmVideoClock::default();
+        clock.publish(base,base,||{});
+        let mut previous_ms=None;
+        let window=|| super::super::ReplayAudioWindow {
+            generation:clock.pcm_generation.load(Ordering::Acquire),
+            origin_ns:clock.origin(),
+            start_ns:clock.pcm_episode_start.load(Ordering::Acquire),
+            end_ns:clock.pcm_end.load(Ordering::Acquire),
+        };
+        // Thirty-second replay on a longer original timeline. Audio is absent for 100 ms:
+        // positive proof starts a new episode; there are no synthetic samples
+        // inserted into that gap.
+        for i in 0u64..=2255 {
+            let pts=base+i*PCM_PRIME_NS;
+            assert_eq!(order.admitted_size(Some(layout),layout,(7,i+1,i+1,pts))?,surface.len());
+            read_continuous_surface(clock.completed(),pts,||Ok(()))?;
+            clock.complete(pts);
+            if i==0 || (751..=755).contains(&i) {continue;}
+            let start=pts-PCM_PRIME_NS;
+            let generation=if i>=756 {1} else {0};
+            let PcmPlacement::Packet(ms)=clock.pcm_placement(start,pts,previous_ms,false)? else {panic!("ready video");};
+            assert_eq!(ms,(i-1)*20);
+            clock.note_pcm_episode(start,pts,generation)?;
+            previous_ms=Some(ms);
+            if i==1500 {
+                assert!(!window().covers(base,0,30_000,30_000,false)); // spans the gap
+            }
+            if i==2254 {
+                assert!(!window().covers(base,15_100,45_100,30_000,false)); // last block absent
+            }
+        }
+        let end=base+45_100_000_000;
+        assert!(window().covers(base,15_100,45_100,30_000,false));
+        assert_eq!(clock.origin(),base);
+        assert_eq!(clock.completed(),end);
+        assert_eq!(clock.pcm_episode_start.load(Ordering::Acquire),base+755*PCM_PRIME_NS);
+        assert_eq!(clock.pcm_end.load(Ordering::Acquire),end);
+        // A changed resolution with the very same byte count is not admitted;
+        // the next same-sized frame after a long video gap is not read either.
+        assert_eq!(rotated.size()?,surface.len());
+        let mut reads=0;
+        for (spec,pts) in [(rotated,end+PCM_PRIME_NS),(layout,end+FRESH_NS+1)] {
+            let mut branch=FrameOrder(order.0); // independent terminal outcomes from the same good tail
+            let result=branch.admitted_size(Some(layout),spec,(7,2257,2257,pts)).and_then(|_|
+                read_continuous_surface(clock.completed(),pts,||{reads+=1; Ok(())}));
+            assert!(result.is_err());
+            assert_eq!(clock.completed(),end);
+        }
+        assert_eq!(reads,0);
+        assert!(clock.audio_tail_proven()); // previously admitted tail only
+        Ok(())
+    }
+
+    #[test]
+    fn w52_video_write_retry_never_renews_the_compositor_timestamp() -> Result<()> {
+        let pts=40_000_000_000;
+        let blank=[0u8;4];
+        for accepted_first_byte in [false,true] {
+            let mut partial=false;
+            let mut writes=0;
+            let mut times=[pts+FRESH_NS,pts+FRESH_NS+1].into_iter();
+            let err=write_packet_chunks([blank.as_slice()],&mut partial,|_,accepted| {
+                let now=times.next().unwrap();
+                with_fresh_video(pts,||Ok(now),||{
+                    writes+=1;
+                    assert!(!accepted);
+                    Ok(if accepted_first_byte {PipeWriteAttempt::Written(1)} else {PipeWriteAttempt::Retry})
+                })
+            }).unwrap_err();
+            assert_eq!(err.kind(),io::ErrorKind::TimedOut);
+            assert_eq!(partial,accepted_first_byte);
+            assert_eq!(writes,1);
+        }
+        // Future compositor PTS must also fail without touching the writer.
+        assert!(with_fresh_video(pts,||Ok(pts-1),||->Result<()> {panic!("future frame")}).is_err());
+        Ok(())
     }
 
     #[test]

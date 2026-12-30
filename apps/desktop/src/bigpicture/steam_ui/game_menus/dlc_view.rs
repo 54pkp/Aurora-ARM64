@@ -19,6 +19,9 @@ struct View{
     query:String,
     sort:Sort,
     anchor:Option<AppId>,
+    focused_child:Option<AppId>,
+    suspended_child:Option<AppId>,
+    drawn_frame:Option<u64>,
     editor:Option<Editor>,
 }
 struct Editor{
@@ -120,7 +123,8 @@ fn restore_focus(bp:&mut BigPicture,ctx:&egui::Context,at:Id){
 
 pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
     owner:Option<model::SteamId>,loaded:bool,rows:&[(AppId,String)],sizes:&[Option<u64>],
-    review:bool,clear:bool,rows_actionable:bool,clip:Rect,left:f32,y:&mut f32,width:f32,s:f32)->Projection{
+    review:bool,clear:bool,rows_actionable:bool,transient_lock:bool,
+    clip:Rect,left:f32,y:&mut f32,width:f32,s:f32)->Projection{
     let ctx=ui.ctx().clone();let frame=ctx.cumulative_frame_nr();
     let scope=binding(bp,owner,f.app.state.launch_epoch);
     let h=handle(&ctx);let mut v=h.lock().unwrap_or_else(|e|e.into_inner());
@@ -129,7 +133,17 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
         let indices=dlc_filter::project(rows,sizes,"",Sort::NameAsc);
         return Projection{status:dlc_filter::status(loaded,rows.len(),indices.len()),indices,blocked:true,identity:Id::new("dlc-unowned")};
     };
-    for (child,_) in rows{if bp.focus.current==Some(dlc_payload_row_id(app,*child)){v.anchor=Some(*child);}}
+    if !v.drawn_frame.is_some_and(|last| frame.checked_sub(last).is_some_and(|gap| gap <= 1)) {
+        v.focused_child = None;
+        v.suspended_child = None;
+    }
+    v.drawn_frame = Some(frame);
+    // The previous genuine focus is also evidence when the catalog has just
+    // removed that child. Never decode another app/row or use a list index.
+    let focused = rows.iter().map(|row| row.0).chain(v.focused_child)
+        .find(|&child| bp.focus.current == Some(dlc_payload_row_id(app, child)));
+    v.focused_child = focused;
+    if focused.is_some() { v.anchor = focused; }
     let mut blocked=private_beta_input_fenced(&ctx);
     let mut changed=false;
     let l=controls(left,*y,width,s);
@@ -146,7 +160,7 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
     if ready {
         let opened_now;
         if v.editor.is_none(){
-            let sig=Id::new((scope,&v.query,v.sort,rows));
+            let sig=Id::new((scope,&v.query,v.sort,rows,s.to_bits(),ctx.pixels_per_point().to_bits()));
             opened_now=guarded_complete_property_row(ui,&mut bp.focus,field,l.field,clip,
                 (stable&&!blocked).then_some(sig),|ui,focus|{
                     let hit=focus.item(ui,field,l.field,clip,Place::Page);
@@ -177,7 +191,7 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
         let sort_label=match v.sort{Sort::NameAsc=>format!("{} \u{2191}",t!("Name")),
             Sort::NameDesc=>format!("{} \u{2193}",t!("Name")),Sort::DiskDesc=>format!("{} \u{2193}",t!("Size on disk"))};
         if !editing {
-            let sig=Id::new((scope,&v.query,v.sort,rows));
+            let sig=Id::new((scope,&v.query,v.sort,rows,s.to_bits(),ctx.pixels_per_point().to_bits()));
             let clear_hit=guarded_complete_property_row(ui,&mut bp.focus,clear_id,l.clear,clip,
                 (stable&&!blocked).then_some(sig.with("clear")),|ui,focus|primitives::sp_button(
                 ui,focus,clear_id,l.clear,clip,None,t!("Clear"),SpButtonKind::Neutral,None,s).activated);
@@ -230,19 +244,65 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
     }
     let indices=dlc_filter::project(rows,sizes,&v.query,v.sort);
     let status=dlc_filter::status(loaded,rows.len(),indices.len());
-    if changed{
-        blocked=true;
-        let target=rows_actionable.then(||dlc_filter::restore_anchor(v.anchor,rows,&indices)).flatten()
-            .map(|id|dlc_payload_row_id(app,id)).unwrap_or(field);
-        restore_focus(bp,&ctx,target);
-    }else if bp.focus.current.is_some_and(|focus|rows.iter().any(|(id,_)|dlc_payload_row_id(app,*id)==focus)
-        && !indices.iter().any(|&idx|dlc_payload_row_id(app,rows[idx].0)==focus)){
-        restore_focus(bp,&ctx,field);blocked=true;
+    let mut next_focus = None;
+    if changed {
+        // A deliberate filter/sort command owns this transition over any
+        // suspended selection. Display-only changes never edit the draft.
+        v.suspended_child = None;
+        next_focus = Some(rows_actionable.then(|| dlc_filter::restore_anchor(v.anchor, rows, &indices))
+            .flatten().map(|child| dlc_payload_row_id(app, child)).unwrap_or(field));
+    } else if !stable {
+        // Discarded/repeated layout passes cannot acquire a restoration.
+    } else if !clear || review || v.editor.is_some() {
+        v.suspended_child = None;
+    } else if let Some(child) = focused {
+        let visible_child = dlc_filter::restore_anchor(Some(child), rows, &indices);
+        if !rows_actionable || visible_child.is_none() {
+            // Only a known, still-present child behind a temporary busy gate
+            // can be restored. Removal, an unverified copy, and complete loss
+            // of the catalog go to a real control or the tab.
+            v.suspended_child = transient_lock.then_some(visible_child).flatten();
+            next_focus = Some(if ready { field } else { GamePropertiesTab::Dlc.id() });
+        }
+    } else if let Some(child) = v.suspended_child {
+        let (new_pointer, contact) = ui.input(|i| (
+            i.pointer.primary_pressed() || i.smooth_scroll_delta != Vec2::ZERO,
+            i.pointer.primary_down() || i.pointer.primary_released(),
+        ));
+        let keep = ready && (transient_lock || rows_actionable)
+            && bp.focus.current == Some(field) && !bp.focus.moved
+            && bp.focus.last_dir.is_none() && !new_pointer
+            && dlc_filter::restore_anchor(Some(child), rows, &indices).is_some();
+        // The old finger may still be down when work finishes. Do not use its
+        // release for the restored row, and do not discard the selection on
+        // that release: wait for a neutral frame instead.
+        if !keep { v.suspended_child = None; }
+        if keep && rows_actionable && !blocked && !contact {
+            v.suspended_child = None;
+            next_focus = Some(dlc_payload_row_id(app, child));
+        }
     }
-    let identity=Id::new((scope,&v.query,v.sort,&indices,loaded));
+    if let Some(target) = next_focus {
+        restore_focus(bp,&ctx,target);
+        blocked = true;
+    }
+    let identity=Id::new((scope,&v.query,v.sort,&indices,loaded,s.to_bits(),ctx.pixels_per_point().to_bits()));
     Projection{indices,status,blocked,identity}
 }
 
+
+// Observe the actual row after painting: a touch can change focus during
+// registration, after the projection was built.
+pub(super) fn remember_painted_child(ctx:&egui::Context,bp:&BigPicture,app:AppId,
+    owner:Option<model::SteamId>,epoch:u64,rows:&[(AppId,String)],indices:&[usize]){
+    let Some(scope) = binding(bp,owner,epoch) else { return; };
+    let h = handle(ctx);
+    let mut v = h.lock().unwrap_or_else(|e| e.into_inner());
+    if v.scope != Some(scope) { return; }
+    v.focused_child = indices.iter().filter_map(|&i| rows.get(i)).map(|row| row.0)
+        .find(|&child| bp.focus.current == Some(dlc_payload_row_id(app,child)));
+    if v.focused_child.is_some() { v.anchor = v.focused_child; }
+}
 
 #[cfg(test)]
 pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:AppId,sibling:AppId){
@@ -325,6 +385,21 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         assert_eq!(handle(&ctx).lock().unwrap().sort,Sort::NameDesc);
         assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
         assert!(bp.manage.dlc_plan.is_none());
+
+        // A real owned-row refresh can remove the focused child. Current
+        // corpus membership alone cannot identify the previous focus.
+        let old_row = dlc_payload_row_id(parent, child);
+        bp.focus.current = Some(old_row);
+        tick(app,&mut bp,false,false,vec![]);
+        let removed = app.state.apps.as_mut().unwrap().remove(&child).unwrap();
+        tick(app,&mut bp,true,false,vec![]);
+        assert!(!bp.focus.exists(old_row));
+        assert_eq!(bp.focus.current,Some(field));
+        assert!(bp.focus.exists(dlc_payload_row_id(parent,sibling)));
+        assert!(bp.manage.dlc_plan.is_none());
+        app.state.apps.as_mut().unwrap().insert(child,removed);
+        tick(app,&mut bp,false,false,vec![]);
+        assert_eq!(bp.focus.current,Some(field), "the removed child must not re-steal focus");
     }
 }
 

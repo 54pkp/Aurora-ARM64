@@ -6,7 +6,7 @@ use model::{AppId, SteamId};
 use std::{
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -20,6 +20,7 @@ pub(crate) struct Scope {
     pub(crate) owner: SteamId,
     pub(crate) login: u64,
     ui_revision: u64,
+    connection: u64,
     pub(crate) app: AppId,
     pub(crate) lobby: u64,
     pub(crate) friend: SteamId,
@@ -34,6 +35,7 @@ impl Scope {
             owner: state.steam_id,
             login: state.launch_epoch,
             ui_revision: state.playing_revision,
+            connection: state.connection_attempt_floor,
             app,
             lobby,
             friend,
@@ -49,6 +51,7 @@ impl Scope {
             && self.owner == state.steam_id
             && self.login == state.launch_epoch
             && self.ui_revision == state.playing_revision
+            && self.connection == state.connection_attempt_floor
             && state.playing == Some(self.app)
             && state.game_lobby == Some(self.lobby)
             && state.stop_review_ticket(self.app) == Some(self.launch)
@@ -308,6 +311,31 @@ impl InviteLane {
     }
 }
 
+// The UI may retire up to the single actor transport handoff. After
+// handoff it may stop displaying the receipt, but cannot undo submission.
+// A shared CAS closes the gap between the old final load and transport.
+#[derive(Default)]
+struct Admission(AtomicU8);
+impl Admission {
+    const QUEUED: u8 = 0;
+    const RETIRED: u8 = 1;
+    const HANDED_OFF: u8 = 2;
+
+    fn queued(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::QUEUED
+    }
+    fn retire_before_handoff(&self) -> bool {
+        !matches!(
+            self.0.compare_exchange(Self::QUEUED, Self::RETIRED, Ordering::AcqRel, Ordering::Acquire),
+            Err(Self::HANDED_OFF),
+        )
+    }
+    fn handoff(&self) -> bool {
+        self.0.compare_exchange(Self::QUEUED, Self::HANDED_OFF, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
 pub(crate) enum Phase {
     Prepare,
     Confirm(LobbyInviteOffer),
@@ -318,7 +346,7 @@ pub(crate) struct Work {
     pub(crate) scope: Scope,
     pub(crate) phase: Phase,
     expires: Instant,
-    cancelled: Arc<AtomicBool>,
+    admission: Arc<Admission>,
     _permit: Arc<Permit>,
     reply: oneshot::Sender<LobbyInviteResult>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -331,13 +359,13 @@ impl LobbyInviteRequest {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<(Self, LobbyInvitePending), LobbyInviteStatus> {
         let permit = lane.acquire().ok_or(LobbyInviteStatus::QueueRejected)?;
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let admission = Arc::new(Admission::default());
         let (reply, recv) = oneshot::channel();
         let expires = Instant::now() + COMMAND_TTL;
         let pending = LobbyInvitePending {
             scope,
             expires,
-            cancelled: cancelled.clone(),
+            admission: admission.clone(),
             permit: Some(permit.clone()),
             recv,
             finished: false,
@@ -346,7 +374,7 @@ impl LobbyInviteRequest {
             scope,
             phase,
             expires,
-            cancelled,
+            admission,
             _permit: permit,
             reply,
             wake: Arc::new(wake),
@@ -359,7 +387,10 @@ impl LobbyInviteRequest {
 }
 impl Work {
     pub(crate) fn current(&self) -> bool {
-        !self.cancelled.load(Ordering::Acquire) && Instant::now() < self.expires
+        self.admission.queued() && Instant::now() < self.expires
+    }
+    pub(crate) fn commit_submission(&self) -> bool {
+        Instant::now() < self.expires && self.admission.handoff()
     }
     pub(crate) fn finish(self, result: LobbyInviteResult) {
         if self.reply.send(result).is_ok() {
@@ -371,16 +402,25 @@ impl Work {
 pub struct LobbyInvitePending {
     scope: Scope,
     expires: Instant,
-    cancelled: Arc<AtomicBool>,
+    admission: Arc<Admission>,
     permit: Option<Arc<Permit>>,
     recv: oneshot::Receiver<LobbyInviteResult>,
     finished: bool,
 }
 impl LobbyInvitePending {
     fn retire(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.admission.retire_before_handoff();
         self.finished = true;
         self.permit.take();
+    }
+    /// True means this request never crossed the local transport handoff.
+    /// False leaves the receiver available for the actual actor result.
+    pub fn cancel_before_submission(&mut self) -> bool {
+        if !self.admission.retire_before_handoff() {
+            return false;
+        }
+        self.retire();
+        true
     }
     pub fn is_finished(&self) -> bool {
         self.finished
@@ -425,14 +465,14 @@ pub(crate) fn submit_once(
     review: &mut Option<ActorReview>,
     offer: &LobbyInviteOffer,
     proof: &LobbyWitness,
-    current: impl FnOnce() -> bool,
+    commit_submission: impl FnOnce() -> bool,
     submit: impl FnOnce() -> bool,
 ) -> LobbyInviteStatus {
     if !review.as_ref().is_some_and(|r| r.admits(offer, proof)) {
         return LobbyInviteStatus::Expired;
     }
     *review = None;
-    if !current() {
+    if !commit_submission() {
         return LobbyInviteStatus::Expired;
     }
     if submit() {
@@ -533,7 +573,7 @@ mod tests {
         let original = state();
         let scope = Scope::from_state(&original, 8).unwrap();
         assert!(scope.current(&original));
-        for mode in 0..7 {
+        for mode in 0..8 {
             let mut changed = state();
             match mode {
                 0 => changed.game_lobby = Some(56),
@@ -548,6 +588,7 @@ mod tests {
                 }
                 5 => changed.playing = Some(43),
                 6 => changed.link = crate::Link::Offline,
+                7 => changed.connection_attempt_floor += 1,
                 _ => unreachable!(),
             }
             assert!(!scope.current(&changed), "mode {mode}");
@@ -711,6 +752,44 @@ mod tests {
         let (req, pending) = LobbyInviteRequest::new(&lane, scope, Phase::Prepare, || {}).unwrap();
         drop(pending);
         assert!(!req.claim().unwrap().current());
+    }
+
+    #[test]
+    fn m26e_invite_cancel_or_transport_handoff_is_single_winner() {
+        let seat = LobbySeat::default();
+        let proof = proof(&seat);
+        let scope = Scope::from_state(&state(), 8).unwrap();
+        let lane = InviteLane::default();
+        for cancel_first in [true, false] {
+            let (review, offer) = ActorReview::new(scope, proof.clone());
+            let mut review = Some(review);
+            let (request, mut pending) =
+                LobbyInviteRequest::new(&lane, scope, Phase::Confirm(offer), || {}).unwrap();
+            let work = request.claim().unwrap();
+            let Phase::Confirm(offer) = &work.phase else { panic!("wrong phase") };
+            let sends = Cell::new(0);
+            if cancel_first {
+                assert!(pending.cancel_before_submission());
+            }
+            let result = submit_once(&mut review, offer, &proof, || work.commit_submission(), || {
+                assert!(!pending.cancel_before_submission());
+                sends.set(sends.get() + 1);
+                true
+            });
+            assert!(!work.commit_submission());
+            if cancel_first {
+                assert_eq!(result, LobbyInviteStatus::Expired);
+                assert!(pending.is_finished());
+                assert_eq!(sends.get(), 0);
+            } else {
+                assert_eq!(result, LobbyInviteStatus::TransportSubmitted);
+                assert_eq!(sends.get(), 1);
+                assert!(!pending.is_finished());
+                work.finish(LobbyInviteResult::Finished(result));
+                assert!(matches!(pending.poll_current(&state()),
+                    Some(LobbyInviteResult::Finished(LobbyInviteStatus::TransportSubmitted))));
+            }
+        }
     }
 
     #[test]

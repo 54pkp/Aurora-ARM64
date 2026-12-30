@@ -559,7 +559,7 @@ fn match_title(
     None
 }
 
-/// Compose adjacent canonical kana marks, fold full-width ASCII (`！..=～`) to ASCII, lowercase via Unicode case
+/// Compose canonical Hangul and adjacent kana marks, fold full-width ASCII (`！..=～`) to ASCII, lowercase via Unicode case
 /// mapping, and collapse all whitespace runs to a single ASCII space into `out`.
 fn normalize_into(text: &str, out: &mut String) {
     out.clear();
@@ -615,6 +615,9 @@ pub(crate) fn fold_keyboard_char(ch: char) -> char {
 #[inline]
 pub(crate) fn next_keyboard_char(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
     let ch = chars.next()?;
+    if let Some(hangul) = compose_hangul(ch, chars) {
+        return Some(hangul);
+    }
     if matches!(ch, 'う'..='ゝ' | 'ウ'..='ヽ')
         && let Some(&mark) = chars.peek()
         && let Some(composed) = compose_kana_mark(ch, mark)
@@ -623,6 +626,44 @@ pub(crate) fn next_keyboard_char(chars: &mut std::iter::Peekable<std::str::Chars
         return Some(composed);
     }
     Some(fold_keyboard_char(ch))
+}
+
+/// Compose only Unicode's modern Hangul L+V+[T] and LV+T sequences.
+/// Isolated Jamo, compatibility letters and nonadjacent syllables stay distinct.
+#[inline]
+fn compose_hangul(
+    first: char,
+    tail: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<char> {
+    const L_BASE: u32 = 0x1100;
+    const V_BASE: u32 = 0x1161;
+    const T_BASE: u32 = 0x11a7;
+    const S_BASE: u32 = 0xac00;
+    const V_COUNT: u32 = 21;
+    const T_COUNT: u32 = 28;
+    const N_COUNT: u32 = V_COUNT * T_COUNT;
+    let first = first as u32;
+    let mut syllable = if (L_BASE..L_BASE + 19).contains(&first) {
+        let vowel = *tail.peek()? as u32;
+        if !(V_BASE..V_BASE + V_COUNT).contains(&vowel) {
+            return None;
+        }
+        tail.next();
+        S_BASE + (first - L_BASE) * N_COUNT + (vowel - V_BASE) * T_COUNT
+    } else if (S_BASE..S_BASE + 19 * N_COUNT).contains(&first)
+        && (first - S_BASE) % T_COUNT == 0
+    {
+        first
+    } else {
+        return None;
+    };
+    if let Some(final_jamo) = tail.peek().map(|&c| c as u32)
+        && (T_BASE + 1..T_BASE + T_COUNT).contains(&final_jamo)
+    {
+        tail.next();
+        syllable += final_jamo - T_BASE;
+    }
+    char::from_u32(syllable)
 }
 
 #[inline]
@@ -1193,5 +1234,40 @@ mod w27b_search {
         assert_eq!(CompiledQuery::new("龙's half-life").match_candidate(title, None, &mut scratch),
                    Some(MatchTier::Exact));
         assert_eq!(cmp_normalized(title, "龙's Half-Life"), Ordering::Equal);
+    }
+}
+
+#[cfg(test)]
+mod canonical_hangul_search {
+    use super::*;
+    use crate::bigpicture::screens::library_search::Query;
+
+    #[test]
+    fn mixed_ime_hangul_uses_the_same_admission_and_rank_as_catalog_titles() {
+        const TITLE: &str = "\u{d55c}\u{ad6d} Blue \u{30ac} \u{661f}";
+        let decomposed = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{116e}\u{11a8} \u{ff22}LUE \u{30ab}\u{3099} \u{661f}";
+        let short = "\u{1112}\u{1161}\u{11ab} b";
+        let mut scratch = SearchScratch::default();
+        assert_eq!(cmp_normalized(TITLE, decomposed), Ordering::Equal);
+        assert!(Query::new(decomposed).matches(TITLE));
+        assert!(Query::new(TITLE).matches(decomposed));
+        assert!(Query::new(short).matches(TITLE));
+        assert_eq!(CompiledQuery::new(decomposed).match_candidate(TITLE, None, &mut scratch),
+            Some(MatchTier::Exact));
+        assert_eq!(CompiledQuery::new("\u{1112}\u{1161}\u{11ab}").match_candidate(TITLE, None, &mut scratch),
+            Some(MatchTier::Prefix));
+        assert!(!Query::new("\u{1112}\u{1161}\u{11af}").matches(TITLE));
+    }
+
+    #[test]
+    fn hangul_composition_leaves_nonadjacent_and_compatibility_letters_distinct() {
+        let chars = |s: &str| {
+            let mut input = s.chars().peekable();
+            std::iter::from_fn(|| next_keyboard_char(&mut input)).collect::<String>()
+        };
+        assert_eq!(chars("\u{d558}\u{11ab}\u{1112}\u{1175}\u{11c2}"), "\u{d55c}\u{d7a3}");
+        assert_eq!(chars("\u{1112} \u{1161}\u{11ab}\u{314e}"), "\u{1112} \u{1161}\u{11ab}\u{314e}");
+        assert_eq!(chars("\u{d55c}\u{11ab}"), "\u{d55c}\u{11ab}");
+        assert_eq!(chars("\u{1100}\u{1161}\u{1100}\u{1161}"), "\u{ac00}\u{ac00}");
     }
 }

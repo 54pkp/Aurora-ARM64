@@ -264,6 +264,137 @@ fn pending_saves_survive_a_missing_catalog_without_exposing_other_logins() {
     assert!(rows(&s).is_empty());
 }
 
+/// Fixed, already reported launch failures. This is feedback, never launch,
+/// sign-in, or ownership authority. A missing app/cache entry proves neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfflinePlayRecovery {
+    ConnectionUnavailable,
+    RememberedSteamSignInRequired,
+}
+
+impl OfflinePlayRecovery {
+    pub(crate) fn from_reason(reason: &str) -> Option<Self> {
+        match reason {
+            // The worker's Prepare path can lose the current workshop source
+            // before launching. It never uses this value for a license denial.
+            "Offline" => Some(Self::ConnectionUnavailable),
+            // Exact run_through_steam preflight: no remembered account, NOT
+            // proof the game itself needs activation or lacks a license.
+            "This game runs through the official Steam client. Steam can only start offline for an account it remembers: sign in to Steam once with \"Remember me\" while online." =>
+                Some(Self::RememberedSteamSignInRequired),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn matches_phase(self, phase: client::LaunchPhase) -> bool {
+        matches!((self, phase),
+            (Self::ConnectionUnavailable, client::LaunchPhase::Prepare)
+            | (Self::RememberedSteamSignInRequired, client::LaunchPhase::Spawn))
+    }
+
+    pub(crate) fn advice(self) -> &'static str {
+        match self {
+            Self::ConnectionUnavailable =>
+                t!("The game could not start offline. Reconnect to Steam before trying again."),
+            Self::RememberedSteamSignInRequired =>
+                t!("Steam needs a remembered sign-in to start offline. Sign in to Steam online with \"Remember me\" first."),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockedPlayAccess {
+    Reconnect,
+    NoPersonalLicenseInCatalog,
+    Unconfirmed,
+}
+
+fn blocked_play_access(state: &client::State, app: model::AppId) -> BlockedPlayAccess {
+    use BlockedPlayAccess::*;
+    if app == 0 || state.phase != client::state::Phase::LoggedIn || state.steam_id == 0
+        || state.account.is_empty() || state.account == "demo"
+    {
+        return Unconfirmed;
+    }
+    if !state.online() {
+        return Reconnect;
+    }
+    let Some(publication) = state.current_catalog_license.as_ref().filter(|p|
+        p.owner == state.steam_id && p.epoch != 0 && p.epoch == state.launch_epoch
+            && p.epoch == state.catalog_license_epoch && p.turn != 0
+            && p.turn != state.catalog_license_retired_turn)
+    else {
+        return Unconfirmed;
+    };
+    match publication.apps.as_deref() {
+        // This is the actor's accepted personal inventory, not proof of the
+        // wider Steam/family entitlement or of future availability.
+        Some(apps) if !apps.contains(&app) => NoPersonalLicenseInCatalog,
+        _ => Unconfirmed,
+    }
+}
+
+/// Compact status for the already blocked primary button.
+pub(crate) fn blocked_play_access_label(state: &client::State, app: model::AppId) -> &'static str {
+    match blocked_play_access(state, app) {
+        BlockedPlayAccess::Reconnect => t!("Reconnect to Steam"),
+        BlockedPlayAccess::NoPersonalLicenseInCatalog => t!("No personal license"),
+        BlockedPlayAccess::Unconfirmed => t!("Access unconfirmed"),
+    }
+}
+
+/// Display-only reason after the existing game action has already been
+/// blocked. Never use it to admit, initiate, or retry an operation.
+pub(crate) fn blocked_play_access_advice(state: &client::State, app: model::AppId) -> &'static str {
+    match blocked_play_access(state, app) {
+        BlockedPlayAccess::Reconnect => t!("Reconnect to Steam to verify game access."),
+        BlockedPlayAccess::NoPersonalLicenseInCatalog => t!("No personal license was found in the current Steam catalog."),
+        BlockedPlayAccess::Unconfirmed => t!("Game access could not be verified."),
+    }
+}
+
+#[test]
+fn blocked_game_access_distinguishes_reconnect_loading_and_current_personal_inventory() {
+    use BlockedPlayAccess::*;
+    use client::{CurrentCatalogLicense, Event, Link};
+    use std::sync::Arc;
+    let mut s = client::State::default();
+    let login = Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+    let epoch = |epoch| Event::LaunchEpoch { owner: 7, epoch };
+    let report = |owner, epoch, turn, apps| Event::CurrentCatalogLicense(
+        CurrentCatalogLicense { owner, epoch, turn, apps });
+    s.apply(&Event::Link(Link::Online));
+    s.apply(&login);
+    s.apply(&epoch(1));
+    assert_eq!(blocked_play_access(&s, 42), Unconfirmed);
+    s.apply(&report(7, 1, 1, None));
+    assert_eq!(blocked_play_access(&s, 42), Unconfirmed);
+    let owned = Some(Arc::new([7, 99].into_iter().collect()));
+    s.apply(&report(8, 1, 1, owned.clone()));
+    s.apply(&report(7, 99, 1, owned.clone()));
+    assert_eq!(blocked_play_access(&s, 42), Unconfirmed);
+    s.apply(&report(7, 1, 1, owned.clone()));
+    assert_eq!(blocked_play_access(&s, 42), NoPersonalLicenseInCatalog);
+    assert_eq!(blocked_play_access(&s, 7), Unconfirmed);
+    assert_eq!(blocked_play_access(&s, 0), Unconfirmed);
+    s.apply(&report(7, 1, 2, None)); // refresh revokes negatives from turn 1
+    s.apply(&report(7, 1, 1, owned.clone()));
+    assert_eq!(blocked_play_access(&s, 42), Unconfirmed);
+    s.apply(&report(7, 1, 2, owned.clone()));
+    assert_eq!(blocked_play_access(&s, 42), NoPersonalLicenseInCatalog);
+    s.apply(&report(7, 1, 2, None)); // producer retired the accepted turn
+    s.apply(&report(7, 1, 2, owned.clone()));
+    assert_eq!(blocked_play_access(&s, 42), Unconfirmed);
+    s.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 2 }));
+    assert_eq!(blocked_play_access(&s, 42), Reconnect);
+    s.apply(&Event::Link(Link::Offline));
+    assert_eq!(blocked_play_access(&s, 42), Reconnect);
+    s.apply(&epoch(2));
+    s.apply(&Event::Link(Link::Online));
+    s.apply(&report(7, 1, 3, owned));
+    assert_eq!(blocked_play_access(&s, 42), Unconfirmed);
+}
+
 /// A saved login couldn't reach Steam.
 #[derive(Clone, Debug)]
 pub struct ConnectionError {

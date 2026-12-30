@@ -1,12 +1,12 @@
 //! The undocked "Friends & Chat" window, like Steam's. It keeps working while
 //! the main window is hidden in the tray.
 
-use crate::app::SteamApp;
+use crate::app::{SteamApp, chat_tab_restore::{Session, Target, Witness}};
 use crate::builtin::group_chat::{self, ChatTarget, GroupUiState};
 use egui::{Align, Layout, Margin, Ui};
 use extensions::Action;
 use i18n::t;
-use model::{GroupChatId, PersonaState, SteamId, art};
+use model::{ChatRoomId, GroupChatId, PersonaState, SteamId, art};
 use ui::{icons, widgets as w};
 
 #[derive(Default)]
@@ -18,10 +18,31 @@ pub struct FriendsWindow {
     notice_viewport: Option<egui::ViewportId>,
     notice_visit: u64,
     input: crate::builtin::community::ChatInputs<model::SteamId>,
+    room_returns: Vec<Witness>,
     pending: Vec<Action>,
 }
 
 impl FriendsWindow {
+    fn room_for_group(&self, group: GroupChatId) -> Option<ChatRoomId> {
+        self.room_returns.iter().find_map(|witness| match witness.target {
+            Target::Group(id, room) if id == group => Some(room),
+            _ => None,
+        })
+    }
+
+    fn remember_room(&mut self, group: GroupChatId, witness: Witness) {
+        self.room_returns.retain(|old| !matches!(old.target, Target::Group(id, _) if id == group));
+        self.room_returns.push(witness);
+        if self.room_returns.len() > 16 { self.room_returns.remove(0); }
+    }
+
+    fn prune_rooms(&mut self, state: &client::State, session: &Session) {
+        self.room_returns.retain(|witness| match witness.target {
+            Target::Group(group, room) => session.window_room_witness(state, group, room) == Some(*witness),
+            Target::Friend(_) => false,
+        });
+    }
+
     pub(crate) fn retire_notice(&mut self) {
         self.notice_direct = None;
         self.notice_viewport = None;
@@ -192,6 +213,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
 }
 
 fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    app.friends_window.prune_rooms(&app.state, &app.chat_tab_restore_session);
     crate::builtin::chat_render::sync_inline_policy(ui.ctx(), app.prefs.chat_inline_policy());
     app.friends_window.retire_notice();
     app.friends_window.notice_visit = ui.ctx().cumulative_frame_nr();
@@ -220,6 +242,13 @@ fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 crate::chrome::drag_area(ui, top, true);
                 ui.allocate_ui_with_layout(top.size(), Layout::right_to_left(Align::Min), |ui| crate::chrome::window_buttons(ui, &t, 30.0, true));
                 ui.add_space(4.0);
+                // The list above may already have activated a different typed
+                // target. Neither the old composer nor its read/notice path
+                // may run in this input pass; draw the new panel next pass.
+                if app.friends_window.chat != Some(target) {
+                    ui.ctx().request_repaint();
+                    return;
+                }
                 egui::Frame::new().inner_margin(Margin { left: 0, right: 16, top: 0, bottom: 0 }).show(ui, |ui| match target {
                     ChatTarget::Friend(id) => chat(app, ui, actions, id),
                     ChatTarget::Group(gid) => group_panel(app, ui, actions, gid),
@@ -288,8 +317,11 @@ fn list(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         _ => None,
     };
     if let Some(gid) = group_chat::group_list_section(ui, &t, &app.state, &app.friend_filter, sel_group, &mut app.friends_window.group_ui, &app.client, actions) {
-        app.friends_window.chat = Some(ChatTarget::Group(gid));
-        app.friends_window.group_ui.chat_id = None;
+        if sel_group != Some(gid) {
+            let room = app.friends_window.room_for_group(gid);
+            app.friends_window.group_ui.chat_id = room;
+            app.friends_window.chat = Some(ChatTarget::Group(gid));
+        }
     }
     ui.add_space(6.0);
     let friends = app.state.friend_list();
@@ -310,9 +342,6 @@ fn list(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
 fn chat(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, id: SteamId) {
     let t = app.prefs.theme.clone();
     let p = app.state.persona(id);
-    if app.state.unread.contains_key(&id) {
-        actions.push(Action::MarkRead(id));
-    }
     ui.horizontal(|ui| {
         // The close button is placed first (right side), so long game
         // statuses get cut off instead of covering it.
@@ -321,14 +350,15 @@ fn chat(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, id: SteamId)
                 app.friends_window.chat = None;
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                w::avatar(ui, &t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(crate::shell::status_color(&t, &p)));
+                let presence = crate::shell::remote_friend_presence(&app.state, &p);
+                w::avatar(ui, &t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(presence.color(&t)));
                 let text_max_w = clamp_finite_extent(ui.available_width(), 64.0, MAX_LAYOUT_EXTENT);
                 ui.vertical(|ui| {
                     ui.set_max_width(text_max_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add(egui::Label::new(w::text_semibold(p.display_name(), 15.0, t.text)).truncate());
-                    let status = crate::shell::status_text(&app.state, &p);
-                    let status_resp = ui.add(egui::Label::new(w::text(&status, 12.5, crate::shell::status_color(&t, &p))).truncate());
+                    let status = presence.text(&app.state, &p);
+                    let status_resp = ui.add(egui::Label::new(w::text(&status, 12.5, presence.color(&t))).truncate());
                     if status_resp.hovered() {
                         status_resp.on_hover_text(&status);
                     }
@@ -336,6 +366,10 @@ fn chat(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, id: SteamId)
             });
         });
     });
+    if app.friends_window.chat != Some(ChatTarget::Friend(id)) { return; }
+    if app.state.unread.contains_key(&id) {
+        actions.push(Action::MarkRead(id));
+    }
     ui.separator();
     let h = clamp_finite_extent(ui.available_height(), 0.0, MAX_LAYOUT_EXTENT);
     let (action, proof) = crate::builtin::community::chat_body_visible(ui, &t, &app.state, &app.client,
@@ -356,6 +390,7 @@ fn group_panel(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, group
             if w::icon_button(ui, &t, icons::X, t!("Close"), false, 0).clicked() {
                 app.friends_window.chat = None;
             }
+            if app.friends_window.chat != Some(ChatTarget::Group(group_id)) { return; }
             group_chat::header_actions(ui, &t, &app.state, &app.client, &g, &mut app.friends_window.group_ui, false);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 group_chat::group_avatar(ui, &t, &g, &name, 36.0);
@@ -370,11 +405,16 @@ fn group_panel(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, group
             });
         });
     });
+    if app.friends_window.chat != Some(ChatTarget::Group(group_id)) { return; }
     ui.separator();
     let h = clamp_finite_extent(ui.available_height(), 0.0, MAX_LAYOUT_EXTENT);
     group_chat::group_view(ui, &t, &app.state, &app.client, group_id, &mut app.friends_window.group_ui, actions, false, h);
     if app.friends_window.chat != Some(ChatTarget::Group(group_id)) {
         app.friends_window.group_ui.retire_notice();
+    } else if let Some(room) = app.friends_window.group_ui.chat_id
+        && let Some(witness) = app.chat_tab_restore_session.window_room_witness(&app.state, group_id, room)
+    {
+        app.friends_window.remember_room(group_id, witness);
     }
 }
 

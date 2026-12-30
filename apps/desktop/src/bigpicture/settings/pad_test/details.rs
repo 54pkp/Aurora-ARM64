@@ -38,7 +38,7 @@ impl Section {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Side {
     pub(super) raw: [Option<f32>; 2],
     pub(super) calibrated: [Option<f32>; 2],
@@ -48,6 +48,13 @@ pub(super) struct Side {
 impl Side {
     pub(super) fn complete(&self) -> bool {
         self.raw.iter().chain(&self.calibrated).chain(&self.trigger).all(Option::is_some)
+    }
+
+    pub(super) fn pair_from_live(live: &LiveInput) -> [Self; 2] {
+        [
+            Self::from_axes([live.raw_lx, live.raw_ly], [live.lx, live.ly], [live.raw_lt, live.lt]),
+            Self::from_axes([live.raw_rx, live.raw_ry], [live.rx, live.ry], [live.raw_rt, live.rt]),
+        ]
     }
 
     fn from_axes(raw: [f32; 2], calibrated: [f32; 2], trigger: [f32; 2]) -> Self {
@@ -77,9 +84,10 @@ impl Sample {
     fn from_live(live: &LiveInput, motion_capable: bool) -> Self {
         let motion_available = motion_capable && live.has_motion;
         let motion = |axes: [f32; 3]| axes.map(|v| numeric(v, -999.0, 999.0, 10.0));
+        let [left, right] = Side::pair_from_live(live);
         Self {
-            left: Side::from_axes([live.raw_lx, live.raw_ly], [live.lx, live.ly], [live.raw_lt, live.lt]),
-            right: Side::from_axes([live.raw_rx, live.raw_ry], [live.rx, live.ry], [live.raw_rt, live.rt]),
+            left,
+            right,
             raw_gyro: motion_available.then(|| motion(live.raw_gyro)),
             gyro_rad_s: motion_available.then(|| motion(live.gyro)),
             // The existing provider can report gyro success while replacing an

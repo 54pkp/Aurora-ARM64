@@ -471,6 +471,21 @@ pub(super) fn nearest_fps_limit(limits: &[FpsLimit], fps: f32) -> Option<FpsLimi
     }).min_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(value, _)| value)
 }
 
+// The paired rail is a bounded preference, not a wrapping choice. A reader
+// that no longer matches a supported finite stop cannot create a new edit.
+fn step_finite_fps_limit(limits: &[FpsLimit], selected: FpsLimit, delta: i32) -> Option<FpsLimit> {
+    selected.as_u32()?;
+    let index = limits.iter().position(|&cap| cap == selected)?;
+    let next = match delta.signum() {
+        -1 => index.checked_sub(1)?,
+        1 => index.checked_add(1)?,
+        _ => return None,
+    };
+    let cap = *limits.get(next)?;
+    cap.as_u32()?;
+    (cap != selected).then_some(cap)
+}
+
 /// One authoritative, representable QAM cap. Panel Hz, launch receipts and
 /// transient UI history cannot supply a remembered preference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -736,7 +751,7 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
                 let x = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
                 nearest_fps_limit(limits, min as f32 + x * (max - min) as f32)?
             }
-            super::QamPerfFpsInput::Step(delta) => stepped(limits, selected, delta),
+            super::QamPerfFpsInput::Step(delta) => step_finite_fps_limit(limits, selected, delta)?,
         };
         if next == selected { return None; }
         let center = (next.as_u32()?.checked_sub(min)? as f32) / (max - min) as f32;
@@ -1545,7 +1560,9 @@ fn probe_armada_telemetry_blocking(ticket: ArmadaReadTicket) -> Option<ArmadaSam
         String::from_utf8(out.stdout).ok()
     }
 
-    if !ticket.view.in_wake(super::current_wake_epoch()) {
+    if !ticket.view.in_wake(super::current_wake_epoch())
+        || ticket.view.ac != armada_power::observed_profile_ac_source()
+    {
         return None;
     }
     let read_at = Instant::now();
@@ -1584,7 +1601,9 @@ fn probe_armada_telemetry_blocking(ticket: ArmadaReadTicket) -> Option<ArmadaSam
         armada_power::probe_verified_charge_threshold_pct,
     );
     let finished_at = Instant::now();
-    (ticket.view.in_wake(super::current_wake_epoch()) && telemetry != ArmadaPowerTelemetry::default())
+    (ticket.view.in_wake(super::current_wake_epoch())
+        && ticket.view.ac == armada_power::observed_profile_ac_source()
+        && telemetry != ArmadaPowerTelemetry::default())
         .then_some(ArmadaSample { ticket, read_at, finished_at, power, cpu, telemetry })
 }
 
@@ -3438,6 +3457,7 @@ struct ArmadaView {
     login: u64,
     visit: Option<u64>,
     wake: u64,
+    ac: Option<bool>,
 }
 
 impl ArmadaView {
@@ -5144,10 +5164,18 @@ impl Panel {
         // Re-resolve after the per-game checkbox; a scope switch takes effect this frame.
         let scope = self.store.active_scope(active_app);
         let configured_armada = profile.armada_power_profile.or(self.store.global.armada_power_profile);
-        let displayed_armada = if scope_changed || pre_launch_target(active_app, state.playing).is_some() {
+        let projected_armada = if scope_changed || pre_launch_target(active_app, state.playing).is_some() {
             configured_armada.map(armada_from_preset).unwrap_or_default()
         } else {
             self.displayed_armada(configured_armada, scope, state.playing)
+        };
+        // Advanced edits the selected profile, not the daemon's current mode.
+        // A fresh but different readback belongs in telemetry, not under the
+        // dropdown cursor or at the origin of the next left/right step.
+        let displayed_armada = if steam_skin && !self.steam_basic_view {
+            configured_armada.map(armada_from_preset).unwrap_or(projected_armada)
+        } else {
+            projected_armada
         };
         let owner = self.armada_owner(state, active_app);
         let pending = self.preset_preview.take_selection(owner);
@@ -5194,7 +5222,9 @@ impl Panel {
             scope_changed |= edited;
             let owns_live = self.store.scope_applies_live(scope, state.playing)
                 && pre_launch_target(active_app, state.playing).is_none();
-            let request_live = edited || next != displayed_armada;
+            // A deliberate selection may retry a saved setting the device
+            // has not applied. Merely painting or switching scope is no retry.
+            let request_live = edited || next != projected_armada;
             live_edit |= request_live && owns_live && state.playing.is_some();
             if request_live && owns_live && state.playing.is_none() {
                 apply = Some(next);
@@ -5264,6 +5294,7 @@ impl Panel {
             login: f.app.state.launch_epoch,
             visit: native_perf_state(rows.ui.ctx()).drawer_visit,
             wake: super::current_wake_epoch(),
+            ac: armada_power::observed_profile_ac_source(),
         });
         if self.armada.bind_view(armada_view, rows.ui.ctx().cumulative_frame_nr(), self.preset_preview.owned_pending()) {
             self.gpu_target_picker.clear();
@@ -6212,11 +6243,17 @@ impl Panel {
                 && let Some(r) = armada_power::game_power_readout(active_app)
             {
                 let label = |p: Option<ArmadaPowerProfile>| p.map_or_else(|| t!("Unknown"), |v| v.label(i18n::language()));
-                let readings = [
-                    t!("Transition reason: {reason}", reason = r.reason),
-                    t!("Active power profile: {profile}", profile = label(r.active_profile)),
-                    t!("Baseline power profile: {profile}", profile = label(r.baseline_profile)),
-                ];
+                let mut readings = Vec::new();
+                if let Some(requested) = r.requested_profile {
+                    readings.push(format!("{}: {}", t!("Requested"), label(Some(requested))));
+                    if r.active_profile != Some(requested) {
+                        // A mismatch is not proof of a thermal clamp, a watt
+                        // limit, or a successfully applied request.
+                        readings.push(t!("Hardware did not confirm the requested performance settings.").to_owned());
+                    }
+                }
+                readings.push(t!("Active power profile: {profile}", profile = label(r.active_profile)));
+                readings.push(t!("Baseline power profile: {profile}", profile = label(r.baseline_profile)));
                 telemetry_note(rows, &readings);
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
@@ -7205,7 +7242,7 @@ fn armada_fixture_sample(
 
 #[cfg(test)]
 fn armada_fixture_view(owner: PresetOwner) -> ArmadaView {
-    ArmadaView { owner, login: 1, visit: Some(1), wake: super::current_wake_epoch() }
+    ArmadaView { owner, login: 1, visit: Some(1), wake: super::current_wake_epoch(), ac: None }
 }
 
 #[cfg(test)]
@@ -7280,6 +7317,30 @@ mod w22_armada_freshness_tests {
         assert!(sample.gpu_admits_generation(&cap.generation, 501));
         assert!(!sample.gpu_admits_generation(&cap.generation, 502));
         assert!(!sample.gpu_admits_generation(&new_cap.generation, 501));
+    }
+
+    #[test]
+    fn qam_armada_power_source_change_retires_same_owner_readback_and_old_ticket() {
+        let now = Instant::now();
+        for before in [None, Some(false), Some(true)] {
+            for after in [None, Some(false), Some(true)] {
+                let mut readback = ArmadaReadback::default();
+                let first = ArmadaView { ac: before, ..view(42) };
+                readback.bind_view(Some(first), 1, false);
+                let ticket = readback.ticket(now).unwrap();
+                let sample = || armada_fixture_sample(ticket, now, now, observed(ArmadaPowerProfile::Eco, 11));
+                assert!(readback.accept(ticket, Some(sample()), now));
+                let next = ArmadaView { ac: after, ..first };
+                assert_eq!(readback.bind_view(Some(next), 2, false), before != after);
+                let policy = readback.observed_power_policy_at(first.owner, now, first.wake);
+                assert_eq!(policy, (before == after).then_some(ArmadaPowerProfile::Eco));
+                assert!(!readback.accept(ticket, Some(sample()), now));
+                if before != after {
+                    assert!(readback.bind_view(Some(first), 3, false));
+                    assert!(readback.observed_power_policy_at(first.owner, now, first.wake).is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -8016,6 +8077,86 @@ mod uiw07_native_performance_tests {
     }
 
     #[test]
+    fn m26h_manual_fps_steps_stop_at_both_bounds_and_never_select_off_or_wrap() {
+        use FpsLimit::*;
+        let limits = finite_fps_limits();
+        assert_eq!(limits, vec![Fps24, Fps30, Fps40, Fps45, Fps60, Fps90, Fps120]);
+        assert_eq!(step_finite_fps_limit(&limits, Fps24, -1), None);
+        assert_eq!(step_finite_fps_limit(&limits, Fps120, 1), None);
+        assert_eq!(step_finite_fps_limit(&limits, Fps120, i32::MAX), None);
+        assert_eq!(step_finite_fps_limit(&limits, Fps24, i32::MIN), None);
+        assert_eq!(step_finite_fps_limit(&limits, Off, 1), None);
+        assert_eq!(step_finite_fps_limit(&limits, Fps60, 0), None);
+        assert_eq!(step_finite_fps_limit(&[Fps24, Fps120], Fps60, 1), None);
+        for pair in limits.windows(2) {
+            assert_eq!(step_finite_fps_limit(&limits, pair[0], 1), Some(pair[1]));
+            assert_eq!(step_finite_fps_limit(&limits, pair[1], -1), Some(pair[0]));
+        }
+        assert_eq!(step_finite_fps_limit(&[Off, Fps24], Fps24, -1), None);
+        assert_eq!(nearest_fps_limit(&limits, 24.0), Some(Fps24));
+        assert_eq!(nearest_fps_limit(&limits, 120.0), Some(Fps120));
+        assert_eq!(nearest_fps_limit(&limits, 60.0), Some(Fps60));
+    }
+
+    #[test]
+    fn m26h_fps_refresh_fallback_and_reentry_preserve_saved_scope() {
+        use FpsLimit::*;
+        let limits = finite_fps_limits();
+        let mut store = ProfileStore::default();
+        let a = Some(43);
+        let b = Some(44);
+        let view = |s: &ProfileStore, app| FpsSelection::new(
+            s.active_profile(app).fps_limit, s.remembered_fps(app), &limits).unwrap();
+        let select = |s: &mut ProfileStore, app, cap| s.update_active(app, |p| p.fps_limit = cap);
+        assert!(select(&mut store, None, Fps60));
+        assert!(store.update_active(None, |p| p.refresh_target = RefreshTarget::Hz120));
+        assert!(store.set_per_game_enabled(43, true));
+        assert!(select(&mut store, a, Fps120));
+        assert!(store.update_active(a, |p| p.refresh_target = RefreshTarget::Hz60));
+        assert_eq!(view(&store, a).selected, Fps120);
+        let before = store.clone();
+        assert_ne!(fps_and_observed_refresh(Fps120, true, Some(60_000)),
+            fps_and_observed_refresh(Fps120, true, Some(120_000)));
+        assert_eq!(store, before, "an observed lower ceiling cannot edit the preference");
+        assert!(select(&mut store, a, view(&before, a).edit(None, Some(true), &limits).unwrap()));
+        assert_eq!(store.remembered_fps(a), Some(Fps120));
+        assert!(store.update_active(a, |p| p.refresh_target = RefreshTarget::Auto));
+        let plan = plan_refresh_target_sync_for_running(ProfileScope::PerGame(43),
+            RefreshTarget::Auto, a, running_game_has_refresh_override(&store, a));
+        assert_eq!(plan.request, PanelRefreshRequest::Auto);
+        assert!(plan.apply_hardware);
+        assert!(!running_game_has_refresh_override(&store, a));
+
+        assert!(store.set_per_game_enabled(44, true));
+        assert_eq!(view(&store, b).selected, Fps60);
+        assert!(select(&mut store, b, Fps24));
+        // A 60 cap at a 120-Hz display is a finite cap, not an output-mode
+        // switch, and no adaptive policy may replace it with another number.
+        assert_eq!(fps_and_observed_refresh(Fps60, true, Some(120_000)), "60 FPS (120 Hz)");
+        let restored = view(&store, a).edit(None, Some(false), &limits).unwrap();
+        assert_eq!(restored, Fps120);
+        assert!(select(&mut store, a, restored));
+        assert_eq!(view(&store, a).selected, Fps120);
+        assert_eq!(view(&store, b).selected, Fps24);
+        assert_eq!(view(&store, None).selected, Fps60);
+        assert_eq!(store.launch_profile(a, None).fps_limit, Fps120);
+        assert_eq!(store.launch_profile(b, None).fps_limit, Fps24);
+        assert_eq!(store.launch_profile(a, None).refresh_target, RefreshTarget::Auto);
+
+        // A closed/reopened drawer uses the persistent store, not earlier UI
+        // state. A real V1 serialization roundtrip is exercised here.
+        let mut reopened: ProfileStore = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        reopened.sanitize();
+        assert_eq!(view(&reopened, a).selected, Fps120);
+        assert_eq!(view(&reopened, b).selected, Fps24);
+        assert!(reopened.set_per_game_enabled(43, false));
+        assert_eq!(view(&reopened, a).selected, Fps60);
+        assert!(reopened.set_per_game_enabled(43, true));
+        assert_eq!(view(&reopened, a).selected, Fps120);
+        assert_eq!(reopened.active_profile(a).refresh_target, RefreshTarget::Auto);
+    }
+
+    #[test]
     fn w52_fps_toggle_contact_cannot_cross_a_changed_choice_refresh_view_or_game() {
         use FpsLimit::*;
         let limits=finite_fps_limits();
@@ -8312,6 +8453,56 @@ mod uiw07_native_performance_tests {
         assert_eq!(read(FpsLimit::Off, now + NATIVE_RENDER_FRESH), Unavailable);
         retire_native_perf_drawer(&ui, context, 9);
         assert_eq!(native_perf_state(&ui).frame_limit_at(FpsLimit::Off, later), (None, Unavailable, None));
+    }
+
+    #[test]
+    fn m26h_native_fps_same_cap_requires_current_output_and_reopened_visit_receipts() {
+        use LaunchFrameLimitSource::NoKnownProcessRequest;
+        use NativePerfPhase::{Applied, Restored, Unavailable};
+        let (context, old) = w35_frame_limit_scope();
+        let new = crate::overlay::ManagedRenderScope { output_generation: old.output_generation + 1, ..old };
+        let ui = egui::Context::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let selected = |cap| PerformanceProfile { fps_limit: cap, ..Default::default() };
+        let source = Some(NoKnownProcessRequest);
+        let cap = FpsLimit::Fps60;
+        let send = |scope, visit, feedback, ms| publish_native_frame_limit_with(
+            &ui, scope, 77, Some(visit), feedback, at(ms), || source);
+        let state = |target, ms| native_perf_state(&ui).frame_limit_at(target, at(ms)).1;
+        let receipt = |generation, request, desired, phase| NativePerfFeedback {
+            ticket: w18_ticket(context, generation, request), desired, phase,
+        };
+
+        begin_native_perf_drawer(&ui, 9);
+        select_native_perf_scoped(&ui, Some(context), Some(77), Some(selected(cap)));
+        let applied_old = receipt(old.output_generation, 1, cap, Applied { sequence: 4 });
+        send(old, 9, Some((applied_old, at(1))), 1);
+        assert_eq!(state(cap, 1), applied_old.phase);
+
+        // The unchanged 60 cap must not make the old output rendering lease
+        // prove anything on a separately confirmed new output generation.
+        send(new, 9, Some((applied_old, at(1))), 2);
+        assert_eq!(state(cap, 2), Unavailable);
+        let applied_new = receipt(new.output_generation, 2, cap, Applied { sequence: 5 });
+        send(new, 9, Some((applied_new, at(3))), 3);
+        assert_eq!(state(cap, 3), applied_new.phase);
+
+        select_native_perf_scoped(&ui, Some(context), Some(77), Some(selected(FpsLimit::Off)));
+        send(new, 9, Some((applied_new, at(3))), 4);
+        assert_eq!(state(FpsLimit::Off, 4), Unavailable);
+        let released = receipt(new.output_generation, 3, FpsLimit::Off, Restored);
+        send(new, 9, Some((released, at(5))), 5);
+        assert_eq!(state(FpsLimit::Off, 5), Restored);
+
+        retire_native_perf_drawer(&ui, context, 9);
+        begin_native_perf_drawer(&ui, 10);
+        select_native_perf_scoped(&ui, Some(context), Some(77), Some(selected(cap)));
+        send(new, 9, Some((applied_new, at(3))), 6);
+        assert_eq!(state(cap, 6), Unavailable);
+        let reopened = receipt(new.output_generation, 4, cap, Applied { sequence: 6 });
+        send(new, 10, Some((reopened, at(7))), 7);
+        assert_eq!(state(cap, 7), reopened.phase);
     }
 
     #[test]
@@ -10157,6 +10348,7 @@ mod tests {
         state.playing = game;
         let mut drawer = qa::QuickAccess::new(0.0, qa::Section::Performance);
         let mut panel = Panel::default();
+        panel.store.global.armada_power_profile = Some(PowerProfilePreset::Eco);
         let global = panel.store.global.clone();
         let mut focus = Focus::default();
         let tab = qa::SteamRailTab::Performance.tab_id();
@@ -10294,6 +10486,55 @@ mod tests {
         assert!(panel.store.per_game[&553420].enabled);
         assert!(panel.store.per_game[&553420].profile.armada_power_profile.is_some());
         assert_ne!(panel.store.per_game[&553420].profile.armada_power_profile, global.armada_power_profile);
+        assert_eq!(panel.store.per_game[&553420].profile.armada_power_profile,
+            Some(preset_from_armada(stepped(&ArmadaPowerProfile::ALL, ArmadaPowerProfile::Eco, 1))),
+            "Right steps the inherited Eco selection, not the fresh Balanced device readback");
+    }
+
+    #[test]
+    fn w52_advanced_power_scope_round_trip_keeps_saved_choices_and_real_readback_separate() {
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let mut panel = Panel::default();
+        panel.steam_basic_view = false;
+        let game = Some(42);
+        let mut state = client::State::default();
+        state.playing = game;
+        panel.store.global.armada_power_profile = Some(PowerProfilePreset::Performance);
+        assert!(edit_scope(&mut panel.store, game, game, ScopeEdit::PerGame(true)).0);
+        assert!(store_armada_choice(&mut panel.store, game, ArmadaPowerProfile::Eco));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let theme = ui::Theme::daylight();
+
+        for (per_game, selected) in [(false, ArmadaPowerProfile::Performance),
+            (true, ArmadaPowerProfile::Eco), (false, ArmadaPowerProfile::Performance)]
+        {
+            assert!(edit_scope(&mut panel.store, game, game, ScopeEdit::PerGame(per_game)).0);
+            let owner = panel.armada_owner(&state, game);
+            armada_fixture_panel_sample(&mut panel, owner, ArmadaPowerTelemetry {
+                profile: Some(ArmadaPowerProfile::Balanced), ..Default::default()
+            });
+            // Paint settled frames after the handoff, not just the checkbox frame.
+            for _ in 0..2 {
+                let mut focus = Focus::default();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, false);
+                    let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                        span: egui::Rangef::new(30.0, 800.0), y: 20.0, s: 1.0, active: true,
+                        place: Place::Page, open_style: true };
+                    let edit = panel.profile_header(&mut rows, Step { item: None, delta: 0 }, game, &state, true, false);
+                    assert_eq!(edit.displayed_armada, selected);
+                    assert!(!edit.changed && !edit.live_edit && edit.apply.is_none());
+                });
+                out.textures_delta.clear();
+                assert_eq!(panel.armada.observed_power_policy_at(owner, Instant::now(), super::super::current_wake_epoch()),
+                    Some(ArmadaPowerProfile::Balanced));
+                assert_eq!(panel.store.global.armada_power_profile, Some(PowerProfilePreset::Performance));
+                assert_eq!(panel.store.per_game[&42].profile.armada_power_profile, Some(PowerProfilePreset::Eco));
+            }
+        }
     }
 
     #[test]

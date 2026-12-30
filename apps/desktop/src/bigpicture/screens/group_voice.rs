@@ -185,6 +185,10 @@ fn party_roster_scope_current(
 }
 
 impl CallMedia {
+    /// Actor speech alone is not current PTT evidence. Both the call page and
+    /// QAM consume the same call/route/capture/key-epoch projection.
+    pub(in crate::bigpicture) fn local_talking(&self) -> bool { self.talking }
+
     /// The QAM caller first validates the live room lease via current_call_media.
     /// Recheck the call scope/phase before deriving any private roster readout.
     pub(in crate::bigpicture) fn party_roster(

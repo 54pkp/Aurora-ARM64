@@ -42,13 +42,31 @@ pub fn data_attr(body: &str, name: &str) -> Option<Value> {
     serde_json::from_str(&raw).ok()
 }
 
+/// Zeroes represent an unknown panel, not any preset to send to Steam.
+pub fn complete_privacy(p: ProfilePrivacy) -> bool {
+    [p.profile, p.games, p.playtime, p.friends, p.inventory, p.gifts]
+        .into_iter().all(|v| (1..=3).contains(&v)) && p.comments <= 2
+}
+
+fn read_privacy(privacy: &Value) -> Option<ProfilePrivacy> {
+    let levels = privacy.get("PrivacySettings")?;
+    let level = |name| num(levels, name).filter(|v| (1..=3).contains(v)).map(|v| v as u8);
+    Some(ProfilePrivacy {
+        profile: level("PrivacyProfile")?,
+        inventory: level("PrivacyInventory")?,
+        gifts: level("PrivacyInventoryGifts")?,
+        games: level("PrivacyOwnedGames")?,
+        playtime: level("PrivacyPlaytime")?,
+        friends: level("PrivacyFriendsList")?,
+        comments: num(privacy, "eCommentPermission").filter(|v| (0..=2).contains(v))? as u8,
+    })
+}
+
 /// Read the edit page's data (`data-profile-edit`).
 pub fn parse(body: &str) -> Result<ProfileEdit, String> {
     let d = data_attr(body, "data-profile-edit").ok_or("Steam's edit page didn't have the profile's details")?;
     let loc = d.get("LocationData").cloned().unwrap_or(Value::Null);
-    let privacy = d.get("Privacy").cloned().unwrap_or(Value::Null);
-    let p = privacy.get("PrivacySettings").cloned().unwrap_or(Value::Null);
-    let level = |k: &str| num(&p, k).unwrap_or(3) as u8;
+    let privacy = d.get("Privacy").and_then(read_privacy).unwrap_or_default();
     Ok(ProfileEdit {
         persona_name: text(&d, "strPersonaName"),
         real_name: text(&d, "strRealName"),
@@ -62,15 +80,7 @@ pub fn parse(body: &str) -> Result<ProfileEdit, String> {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(", "),
-        privacy: ProfilePrivacy {
-            profile: level("PrivacyProfile"),
-            inventory: level("PrivacyInventory"),
-            gifts: level("PrivacyInventoryGifts"),
-            games: level("PrivacyOwnedGames"),
-            playtime: level("PrivacyPlaytime"),
-            friends: level("PrivacyFriendsList"),
-            comments: num(&privacy, "eCommentPermission").unwrap_or(1) as u8,
-        },
+        privacy,
         hide_awards: d.get("ProfilePreferences").and_then(|x| num(x, "hide_profile_awards")).unwrap_or(0) == 1,
         theme: d.get("ActiveTheme").map(|t| text(t, "theme_id")).unwrap_or_default(),
         themes: d
@@ -269,6 +279,7 @@ fn strip_tags(s: &str) -> String {
 /// Save privacy settings (1 private, 2 friends only, 3 public; comments:
 /// 0 friends only, 1 public, 2 private).
 pub async fn save_privacy(web: &Web, p: &ProfilePrivacy) -> Result<(), String> {
+    if !complete_privacy(*p) { return Err("Steam returned no verified profile privacy settings.".into()); }
     let privacy = serde_json::json!({
         "PrivacyProfile": p.profile,
         "PrivacyInventory": p.inventory,
@@ -561,6 +572,31 @@ mod tests {
         assert_eq!(e.themes, vec![("Summer".into(), "Summer".into())]);
         let l: serde_json::Value = serde_json::from_str(r#"[{"countrycode":"KZ","hasstates":1,"countryname":"Kazakhstan"},{"statecode":"02","statename":"Almaty"},{"cityid":1234,"cityname":"Almaty"}]"#).unwrap();
         assert_eq!(super::parse_locations(&l), vec![("KZ".into(), "Kazakhstan".into()), ("02".into(), "Almaty".into()), ("1234".into(), "Almaty".into())]);
+    }
+
+    #[test]
+    fn privacy_requires_every_valid_value_and_never_defaults_to_public() {
+        let mut privacy = serde_json::json!({
+            "PrivacySettings": {
+                "PrivacyProfile": "3", "PrivacyInventory": 2, "PrivacyInventoryGifts": 1,
+                "PrivacyOwnedGames": 2, "PrivacyPlaytime": 1, "PrivacyFriendsList": 2
+            },
+            "eCommentPermission": 0
+        });
+        let valid = super::read_privacy(&privacy).expect("complete privacy receipt");
+        assert!(super::complete_privacy(valid));
+        assert_eq!((valid.gifts, valid.comments), (1, 0));
+        privacy["PrivacySettings"]["PrivacyInventoryGifts"] = serde_json::json!(257);
+        assert!(super::read_privacy(&privacy).is_none());
+        privacy["PrivacySettings"]["PrivacyInventoryGifts"] = serde_json::Value::Null;
+        assert!(super::read_privacy(&privacy).is_none());
+        privacy["PrivacySettings"]["PrivacyInventoryGifts"] = serde_json::json!(1);
+        privacy["eCommentPermission"] = serde_json::Value::Null;
+        assert!(super::read_privacy(&privacy).is_none());
+        assert!(!super::complete_privacy(model::ProfilePrivacy::default()));
+        let missing = super::parse(r#"<div data-profile-edit="{&quot;strPersonaName&quot;:&quot;Fixture&quot;}"></div>"#).unwrap();
+        assert_eq!(missing.persona_name, "Fixture");
+        assert!(!super::complete_privacy(missing.privacy));
     }
 
     #[test]

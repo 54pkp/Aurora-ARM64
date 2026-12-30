@@ -22,11 +22,12 @@ enum FailureKind {
     TransientNetwork,
     TransientDisk,
     StorageFatal,
+    InterruptedTransfer,
     Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StorageRecovery { Mount, WriteAccess, Prefix, Capacity, Check }
+enum StorageRecovery { Mount, WriteAccess, Prefix, Capacity, RequiredSizeUnknown, Check }
 
 impl StorageRecovery {
     fn detail(lower: &str) -> Option<Self> {
@@ -39,6 +40,7 @@ impl StorageRecovery {
                 "source library is missing", "original library is unavailable",
                 "selected library is unavailable", "library is offline", "library or mount changed",
                 "storage changed", "no such device", "enodev", "stale file handle", "estale"][..]),
+            (Self::RequiredSizeUnknown, &["the required space is unknown"][..]),
             (Self::Capacity, &["insufficient space", "no space", "enospc", "disk full", "drive is full",
                 "not enough free space", "not enough space"][..]),
         ].into_iter().find_map(|(kind, terms)| terms.iter().any(|s| lower.contains(*s)).then_some(kind))
@@ -50,6 +52,7 @@ impl StorageRecovery {
             Self::WriteAccess => t!("Check that the original library is writable and that Aurora has permission to use it. Rescan it in Storage before retrying."),
             Self::Prefix => t!("Check both libraries in Storage. Keep the existing Proton prefixes and saves; do not delete or overwrite them to retry the move."),
             Self::Capacity => t!("There isn't enough free space on this drive."),
+            Self::RequiredSizeUnknown => t!("The required space is unknown"),
             Self::Check => t!("Check the library and installation folder before trying again."),
         }
     }
@@ -193,6 +196,11 @@ fn classify_failure(error: Option<&str>) -> FailureKind {
     let Some(raw) = error.map(str::trim).filter(|s| !s.is_empty()) else {
         return FailureKind::Other;
     };
+    // A paused worker notice does not confer authority to start a fresh
+    // install or update. Downloads owns verification of the original request.
+    if raw == client::download::PAUSED_FAILURE_NOTICE {
+        return FailureKind::InterruptedTransfer;
+    }
     let lower = raw.to_ascii_lowercase();
 
     // Check storage/mount/capacity failures first so disk errors on a full,
@@ -245,7 +253,8 @@ fn backoff_seconds(kind: FailureKind, attempt: u32) -> Option<u64> {
     let base = match kind {
         FailureKind::TransientNetwork => 2u64,
         FailureKind::TransientDisk => 3u64,
-        FailureKind::Cancelled | FailureKind::StorageFatal | FailureKind::Other => return None,
+        FailureKind::Cancelled | FailureKind::StorageFatal | FailureKind::InterruptedTransfer
+        | FailureKind::Other => return None,
     };
     let shift = attempt.saturating_sub(1).min(5);
     Some(base.saturating_mul(1u64 << shift).min(MAX_BACKOFF_SECS))
@@ -255,7 +264,7 @@ fn transient_notice(kind: FailureKind) -> Option<&'static str> {
     match kind {
         FailureKind::TransientNetwork => Some(t!("Temporary network error. You can retry shortly.")),
         FailureKind::TransientDisk => Some(t!("Storage was temporarily busy. You can retry shortly.")),
-        FailureKind::Cancelled | FailureKind::StorageFatal | FailureKind::Other => None,
+        FailureKind::Cancelled | FailureKind::StorageFatal | FailureKind::InterruptedTransfer | FailureKind::Other => None,
     }
 }
 
@@ -469,12 +478,21 @@ fn settled_failure(
 
 /// A real capacity failure may offer an explicitly new first-install review.
 /// It is never a retarget of an installed, held, missing or unverified copy.
+fn capacity_review_library<'a>(destination: Option<&Path>, libraries: &'a [PathBuf]) -> Option<&'a Path> {
+    let destination = destination?;
+    destination.file_name()?;
+    let parent = destination.parent()?;
+    let mut candidates = libraries.iter().filter(|root| root.join("steamapps/common") == parent);
+    let root = candidates.next()?;
+    candidates.next().is_none().then_some(root.as_path())
+}
+
 fn can_reselect_after_capacity(
     reason: Option<StorageRecovery>, has_copy_or_slot: bool, destination: Option<&Path>,
-    libraries: &[PathBuf], incomplete: &[PathBuf],
+    libraries: &[PathBuf], incomplete: &[PathBuf], original_volume_verified: bool,
 ) -> bool {
     reason == Some(StorageRecovery::Capacity) && !has_copy_or_slot && incomplete.is_empty()
-        && !missing_library(destination, libraries)
+        && original_volume_verified && capacity_review_library(destination, libraries).is_some()
 }
 
 fn retry_row_id(
@@ -569,9 +587,7 @@ pub(super) fn show(
     // A fresh-install error also owns an exact target; use only its matching
     // discovery root, never infer a different mounted volume or probe live.
     let target_volume = volume.clone().or_else(|| {
-        let parent = target.as_deref()?.parent()?;
-        let library = f.app.local.libraries.iter().find(|root|
-            root.join("steamapps/common") == parent)?;
+        let library = capacity_review_library(target.as_deref(), &f.app.local.libraries)?;
         local::odin_storage::scanned_library(library).ok()
     });
     let input_volume = target_volume.clone();
@@ -598,8 +614,15 @@ pub(super) fn show(
         return false;
     }
     let focus_key = Id::unique(("bp-manage-retry-row", st.steam_id, st.launch_epoch, id, bp.page_focus_epoch));
-    if !st.online() || queued || held || transfer_worker {
+    let interrupted = lifecycle == TransferLifecycle::Failed && observed.is_some_and(|status|
+        classify_failure(status.error.as_deref()) == FailureKind::InterruptedTransfer);
+    if !st.online() || queued || held || transfer_worker || interrupted {
         focus_downloads_after_retry(bp, ui, focus_key, downloads_recovery_id(st.steam_id, st.launch_epoch, id));
+    }
+    if interrupted {
+        // The progress section already presents the interrupted notice and
+        // a navigation-only Open Downloads action; do not advertise Retry.
+        return false;
     }
 
     let (c_text, c_away) = if f.is_steam_skin() {
@@ -619,7 +642,8 @@ pub(super) fn show(
     let has_copy_or_slot = bp.slot.active(id) || f.app.local.installations.iter().any(|g| g.app_id == id)
         || f.app.local.games.iter().any(|g| g.app_id == id);
     let fresh_capacity_review = st.online() && can_reselect_after_capacity(
-        storage_reason, has_copy_or_slot, old_target, &f.app.local.libraries, &f.app.local.incomplete_scans,
+        storage_reason, has_copy_or_slot, old_target, &f.app.local.libraries,
+        &f.app.local.incomplete_scans, input_volume.is_some(),
     );
     // Inspecting a local disk does not require network connectivity. A known
     // fatal storage error must not be masked by an offline/network retry hint.
@@ -847,6 +871,14 @@ pub(super) fn show(
             false
         }
         Choice::InstallOptions => {
+            if fresh_capacity_review && !input_volume.as_ref().is_some_and(|expected|
+                capacity_review_library(old_target, &f.app.local.libraries)
+                    .is_some_and(|library| local::odin_storage::scanned_library(library).as_ref() == Ok(expected)))
+            {
+                f.actions.push(extensions::Action::Toast(t!("Install folder unavailable").into()));
+                ui.ctx().request_repaint();
+                return true;
+            }
             bp.install = None;
             bp.open(Page::Install(id), f.now);
             true
@@ -933,11 +965,15 @@ mod tests {
         let dirs = [old.library.clone()];
         let target = Some(old.install_dir.as_path());
         let capacity = StorageRecovery::detail("insufficient space: need 20 bytes, 19 available");
-        assert!(can_reselect_after_capacity(capacity, false, target, &dirs, &[]));
-        assert!(!can_reselect_after_capacity(capacity, true, target, &dirs, &[]));
-        assert!(!can_reselect_after_capacity(capacity, false, target, &[], &[]));
-        assert!(!can_reselect_after_capacity(capacity, false, target, &dirs, &dirs));
-        assert!(!can_reselect_after_capacity(Some(StorageRecovery::Mount), false, target, &dirs, &[]));
+        assert!(can_reselect_after_capacity(capacity, false, target, &dirs, &[], true));
+        assert!(!can_reselect_after_capacity(capacity, true, target, &dirs, &[], true));
+        assert!(!can_reselect_after_capacity(capacity, false, target, &[], &[], true));
+        assert!(!can_reselect_after_capacity(capacity, false, target, &dirs, &dirs, true));
+        assert!(!can_reselect_after_capacity(Some(StorageRecovery::Mount), false, target, &dirs, &[], true));
+        assert!(!can_reselect_after_capacity(capacity, false, None, &dirs, &[], true));
+        assert!(!can_reselect_after_capacity(capacity, false, target, &dirs, &[], false));
+        let duplicate = [old.library.clone(), old.library.clone()];
+        assert!(!can_reselect_after_capacity(capacity, false, target, &duplicate, &[], true));
         assert_eq!(StorageRecovery::detail("no space: library is offline"), Some(StorageRecovery::Mount));
     }
 
@@ -1076,6 +1112,7 @@ fn failure_classification_separates_cancelled_transient_and_fatal_storage() {
         "The selected library or mount changed. Select it again",
         "No space available on the selected drive",
         "EROFS: read-only filesystem",
+        "The required space is unknown",
     ] {
         assert_eq!(classify_failure(Some(raw)), FailureKind::StorageFatal, "{raw}");
     }
@@ -1099,6 +1136,15 @@ fn failure_classification_separates_cancelled_transient_and_fatal_storage() {
     for raw in [None, Some(""), Some("   "), Some("Depot manifest identity mismatch")] {
         assert_eq!(classify_failure(raw), FailureKind::Other);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn interrupted_install_is_a_downloads_review_not_a_retry() {
+    let kind = classify_failure(Some(client::download::PAUSED_FAILURE_NOTICE));
+    assert_eq!(kind, FailureKind::InterruptedTransfer);
+    assert_eq!(backoff_seconds(kind, 1), None);
+    assert_eq!(transient_notice(kind), None);
 }
 
 #[cfg(test)]

@@ -116,6 +116,10 @@ impl Stage {
         }
     }
 }
+enum ReturnedSubmission {
+    Awaiting(LobbyInvitePending),
+    Finished(LobbyInviteStatus),
+}
 #[derive(Clone, Copy)]
 pub(super) struct Navigation { pub focus: Id, pub scroll: f32 }
 #[derive(Clone, Copy)]
@@ -141,6 +145,7 @@ pub(super) struct Picker {
     pending_nav: Option<Navigation>,
     lost_room: Option<Scope>, // display-only, never a review or authority
     choice_focus: Option<ChoiceFocus>,
+    returned_submission: Option<(SteamId, ReturnedSubmission)>,
 }
 impl Picker {
     pub(super) fn is_open(&self) -> bool { !matches!(self.stage, Stage::Closed) }
@@ -155,6 +160,7 @@ impl Picker {
         self.stage = Stage::Closed; // drop the actual pending/offer
         self.scope = None;
         self.lost_room = None;
+        self.returned_submission = None;
         self.filter = Filter::Online;
         self.change();
         was
@@ -162,7 +168,20 @@ impl Picker {
     pub(super) fn back(&mut self) -> Option<Navigation> {
         if !self.is_open() { return None; }
         let nav=if let Some(id)=self.stage.recipient() {
-            self.stage=Stage::Choose;
+            match std::mem::replace(&mut self.stage, Stage::Choose) {
+                Stage::Submitting(_, mut pending) => {
+                    let returned = if pending.cancel_before_submission() {
+                        ReturnedSubmission::Finished(LobbyInviteStatus::Expired)
+                    } else {
+                        ReturnedSubmission::Awaiting(pending)
+                    };
+                    self.returned_submission = Some((id, returned));
+                }
+                Stage::Result(_, status) => {
+                    self.returned_submission = Some((id, ReturnedSubmission::Finished(status)));
+                }
+                _ => {}
+            }
             Navigation { focus: activity::lobby_action_id(Action::Choose(id)), scroll:self.list_scroll }
         } else {
             self.stage=Stage::Closed;
@@ -187,6 +206,39 @@ impl Picker {
     fn valid_offer(&self,state:&State,id:SteamId,offer:&LobbyInviteOffer)->bool {
         self.scope.is_some_and(|s|s.current(state) && offer.recipient()==id
             && offer.app_id()==s.app && offer.lobby_id()==s.lobby && offer.is_live())
+    }
+    fn update_returned_submission(&mut self, state: &State, ctx: &egui::Context) -> bool {
+        let Some((id, prior)) = self.returned_submission.take() else { return false };
+        let was_waiting = matches!(&prior, ReturnedSubmission::Awaiting(_));
+        // Display only, bound to the identical still-current visit and friend.
+        // A lost friend or scope permanently retires the old result.
+        if !allowed_friend(state, id) || !self.scope.is_some_and(|s| s.current(state)) {
+            return true;
+        }
+        let next = match prior {
+            ReturnedSubmission::Awaiting(mut pending) => match pending.poll_current(state) {
+                Some(LobbyInviteResult::Finished(status)) => ReturnedSubmission::Finished(status),
+                None if !pending.is_finished() => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(125));
+                    ReturnedSubmission::Awaiting(pending)
+                }
+                _ => ReturnedSubmission::Finished(LobbyInviteStatus::Unknown),
+            },
+            other => other,
+        };
+        let became_available = was_waiting && matches!(&next, ReturnedSubmission::Finished(_));
+        self.returned_submission = Some((id, next));
+        became_available
+    }
+    fn returned_notice(&self, state: &State, candidates: &[Candidate]) -> Option<LobbyRow> {
+        let (id, result) = self.returned_submission.as_ref()?;
+        let status = match result {
+            ReturnedSubmission::Awaiting(_) => t!("Submitting invitation"),
+            ReturnedSubmission::Finished(status) => status_label(*status),
+        };
+        let label = self.recipient(state, candidates, *id)
+            .map_or_else(|| status.to_owned(), |friend| format!("{}: {status}", friend.name));
+        Some(LobbyRow::note(label))
     }
     fn update(&mut self,state:&State,ctx:&egui::Context,rows:&[Candidate])->Option<Navigation> {
         if let Some(id)=self.stage.recipient() && self.recipient(state,rows,id).is_none()
@@ -244,7 +296,10 @@ impl Picker {
                 self.filter=if action==Action::Online{Filter::Online}else{Filter::Favorites};
                 Navigation{focus:activity::lobby_action_id(action),scroll:0.0}
             }
-            Action::Choose(id) if matches!(self.stage,Stage::Choose) && self.recipient(state,candidates,id).is_some()=>{
+            Action::Choose(id) if matches!(self.stage,Stage::Choose)
+                && !matches!(self.returned_submission.as_ref(), Some((_, ReturnedSubmission::Awaiting(_))))
+                && self.recipient(state,candidates,id).is_some()=>{
+                self.returned_submission = None;
                 self.list_scroll=safe_scroll(scroll);
                 let wake=ctx.clone();
                 // Read-only actor proof, never send.
@@ -275,11 +330,18 @@ impl Picker {
         Some(nav)
     }
     fn model(&self,state:&State,candidates:&[Candidate],game:&str)->Vec<LobbyRow> {
-        if matches!(self.stage,Stage::Closed){return vec![LobbyRow::action(Action::Open,t!("Invite friends to lobby"))];}
+        if matches!(self.stage,Stage::Closed) {
+            let mut rows = vec![LobbyRow::action(Action::Open,t!("Invite friends to lobby"))];
+            rows.extend(self.returned_notice(state, candidates));
+            return rows;
+        }
         let mut rows=vec![LobbyRow::action(Action::Back,t!("Back")),
             LobbyRow::note(format!("{}: {}",t!("Invite friends to lobby"),game))];
         match &self.stage {
             Stage::Choose=>{
+                if let Some(notice) = self.returned_notice(state, candidates) {
+                    rows.push(notice);
+                }
                 for (action,filter,label) in [(Action::Online,Filter::Online,t!("Online friends")),
                     (Action::Favorites,Filter::Favorites,t!("Favorites"))] {
                     let text=if self.filter==filter{format!("{}  ✓",label)}else{label.to_owned()};
@@ -358,6 +420,12 @@ impl Picker {
                 rows.y=painted.end;
             }
             return (self.is_open(),nav);
+        }
+        if real && self.update_returned_submission(state, ctx) {
+            // A gesture begun while the previous receipt was in flight may
+            // not be replayed when a new review becomes available.
+            self.presented = Presented::default();
+            activity::retire_lobby_contact(rows.ui);
         }
         if real&&let Some(changed)=self.update(state,ctx,candidates){
             activity::retire_lobby_contact(rows.ui);nav=Some(changed);
@@ -557,6 +625,10 @@ mod tests{
         assert_eq!(ret.focus,activity::lobby_action_id(Action::Choose(20)));
         assert_eq!(ret.scroll,127.);
         assert!(matches!(picker.stage,Stage::Choose));
+        assert!(matches!(picker.returned_submission,
+            Some((20, ReturnedSubmission::Finished(LobbyInviteStatus::Expired)))));
+        picker.retire();
+        assert!(picker.returned_submission.is_none());
         assert_eq!(safe_scroll(f32::NAN),0.0);
     }
 }

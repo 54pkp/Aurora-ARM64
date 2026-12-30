@@ -357,6 +357,51 @@ pub(super) enum PreviewError {
     DuplicateCollection(String),
 }
 
+/// Native input presentation only. Candidate names are stable model ids, not
+/// interaction identities. Each replacement gets a distinct generation and
+/// the first retained paint (or a paint gap) is never an activation witness.
+#[derive(Default)]
+pub(super) struct ReviewInput {
+    generation: u64,
+    replaced_on: Option<u64>,
+    painted: Option<u64>,
+    drain_contact: bool,
+}
+
+impl ReviewInput {
+    pub(super) fn generation(&self) -> u64 { self.generation }
+
+    pub(super) fn replace(&mut self, frame: u64, down: bool) {
+        self.generation = self.generation.wrapping_add(1);
+        self.replaced_on = Some(frame);
+        self.painted = None;
+        self.drain_contact = down;
+    }
+
+    pub(super) fn replaced_this_frame(&self, frame: u64) -> bool {
+        self.replaced_on == Some(frame)
+    }
+
+    pub(super) fn retire(&mut self) {
+        self.painted = None;
+        // Keep the generation; reopening this view still replaces it.
+        self.drain_contact = true;
+    }
+
+    pub(super) fn presented(
+        &mut self, frame: u64, live_pass: bool, down: bool, pointer_edge: bool,
+    ) -> bool {
+        if !live_pass || self.replaced_this_frame(frame) || self.painted == Some(frame) {
+            return false;
+        }
+        let continuous = self.painted.is_some_and(|p| p.checked_add(1) == Some(frame));
+        let retiring = !continuous || self.drain_contact;
+        self.painted = Some(frame);
+        self.drain_contact = retiring && down;
+        continuous && !(retiring && (down || pointer_edge))
+    }
+}
+
 /// P08 Tech Collections manual preview state machine:
 /// - Default 0 checked (strict manual opt-in per candidate).
 /// - Deterministic normalization, ordering, and filtering against visible apps.
@@ -605,9 +650,13 @@ impl ManualPreview {
             .map(normalize_collection_name)
             .filter(|s| !s.is_empty());
 
-        // The Installed category is available directly in the native picker;
-        // the optional query prefix combines installation with another category.
-        let by_category = category_filter.as_deref() == Some(normalize_collection_name(i18n::t!("Installed")).as_str());
+        // Only a native installed snapshot with games reserves this label.
+        // A source-supplied category with the same name remains an ordinary
+        // category when there is no such suggestion. The explicit query prefix
+        // still requires installed-app evidence in every view.
+        let by_category = self.installed.as_ref().is_some_and(|ids| !ids.is_empty())
+            && category_filter.as_deref()
+                == Some(normalize_collection_name(i18n::t!("Installed")).as_str());
         let stripped = query.strip_prefix("installed:");
         let only_installed = by_category || stripped.is_some();
         let query = stripped.unwrap_or(&query).trim();
@@ -881,6 +930,36 @@ mod tests {
             assert!(!preview.toggle(&id));
             assert_eq!(preview.commit_plan(718,&[]), Err(PreviewError::NothingSelected));
         }
+    }
+
+    #[test]
+    fn m26h_collection_input_requires_new_generation_paint_and_fresh_contact() {
+        let mut gate = ReviewInput::default();
+        gate.replace(10, false);
+        let old = gate.generation();
+        assert!(!gate.presented(10, true, false, true)); // refresh frame A/touch
+        assert!(!gate.presented(11, true, false, false)); // first live paint
+        assert!(!gate.presented(11, true, false, false)); // same-frame pass
+        assert!(gate.presented(12, true, true, true)); // fresh down
+        assert!(gate.presented(13, true, false, true)); // matching release
+        gate.replace(14, true); // same-name replacement while press held
+        assert_ne!(old,gate.generation());
+        assert!(!gate.presented(14, true, true, true));
+        assert!(!gate.presented(15, true, true, false));
+        assert!(!gate.presented(16, false, false, true)); // discarded paint
+        assert!(!gate.presented(17, true, false, true)); // retired release/paint gap
+        assert!(gate.presented(18, true, false, false)); // fresh pad or neutral
+        gate.replace(19, false);
+        assert!(!gate.presented(20, true, true, true));
+        assert!(!gate.presented(21, true, false, true));
+        assert!(gate.presented(22, true, false, false));
+        let generation = gate.generation();
+        gate.retire();
+        assert!(!gate.presented(23, true, false, false));
+        gate.replace(24, false);
+        assert_ne!(generation,gate.generation());
+        assert!(!gate.presented(25, true, false, false));
+        assert!(gate.presented(26, true, false, false));
     }
 
     #[test]
@@ -1261,6 +1340,90 @@ mod tests {
         assert_eq!(view.selected_count(),0);
         view.installed = None;
         assert!(view.filtered_candidates().is_empty());
+    }
+
+    #[test]
+    fn m26h_replacement_keeps_installed_filter_but_not_old_selection_or_identity() {
+        let visible = BTreeSet::from([11,22,33]);
+        let candidate = |ids:&[u32]| CandidateInput {
+            name:"Synthetic API".into(), category:Some("API".into()), appids:ids.to_vec(),
+        };
+        let mut old = ManualPreview::new(718,Some(718),"Tech Collections",&visible,&[],
+            &[candidate(&[11])]).unwrap();
+        old.installed = Some(BTreeSet::from([11]));
+        let filter = PreviewFilter {query:"installed:".into(), category:Some("api".into()), ..Default::default()};
+        old.set_filter(filter.clone());
+        let stable = old.filtered_candidates()[0].id.clone();
+        let mut gate = ReviewInput::default();
+        gate.replace(1,false);
+        assert!(!gate.presented(2,true,false,false));
+        assert!(gate.presented(3,true,false,false));
+        assert!(old.toggle(&stable));
+        let old_generation = gate.generation();
+        let saved_filter = old.filter().clone();
+        old.cancel();
+        let mut next = ManualPreview::new(718,Some(718),"Tech Collections",&visible,&[],
+            &[candidate(&[22,33])]).unwrap();
+        next.installed = Some(BTreeSet::from([22]));
+        next.set_filter(saved_filter);
+        gate.replace(4,true);
+        assert_eq!(next.filtered_candidates()[0].id,stable);
+        assert_eq!(next.filtered_candidates()[0].appids,BTreeSet::from([22,33]));
+        assert_ne!(old_generation,gate.generation());
+        assert_eq!(next.filter(),&filter);
+        assert_eq!(old.selected_count(),0);
+        assert!(old.is_cancelled() && !old.toggle(&stable));
+        assert!(!gate.presented(4,true,true,false));
+        assert!(!gate.presented(5,true,false,true));
+        assert_eq!(next.selected_count(),0);
+        assert!(gate.presented(6,true,false,false));
+        assert!(next.toggle(&stable));
+        assert_eq!(next.selected_count(),1);
+        // Missing native installed evidence fails closed rather than acting on
+        // the prior authorized owner's installed set or selected member.
+        next.installed = None;
+        assert!(next.filtered_candidates().is_empty());
+    }
+
+    #[test]
+    fn installed_category_without_native_suggestion_shows_catalog_cards() {
+        let label = i18n::t!("Installed");
+        let inputs = [
+            CandidateInput {
+                name: "Catalog card".into(),
+                category: Some(label.into()),
+                appids: vec![11],
+            },
+            CandidateInput {
+                name: "Other card".into(),
+                category: Some("Graphics API".into()),
+                appids: vec![22],
+            },
+        ];
+        let visible = BTreeSet::from([11, 22]);
+        let mut view =
+            ManualPreview::new(718, Some(718), "Tech", &visible, &[], &inputs).unwrap();
+        assert!(view.categories().contains(&label));
+        view.set_filter(PreviewFilter {
+            category: Some(label.into()),
+            ..Default::default()
+        });
+
+        for installed in [None, Some(BTreeSet::new())] {
+            view.installed = installed;
+            let rows = view.filtered_candidates();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "Catalog card");
+            assert_eq!(view.selected_count(), 0);
+            let mut explicit = view.filter().clone();
+            explicit.query = "installed:".into();
+            assert!(view.filtered_candidates_for(&explicit).is_empty());
+        }
+
+        view.installed = Some(BTreeSet::from([22]));
+        let rows = view.filtered_candidates();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "Other card");
     }
 
     #[test]

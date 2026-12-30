@@ -2841,6 +2841,7 @@ struct QamSoundtrackPaintKey {
     card: Rect,
     clip: Rect,
     paint_metrics: (u32, u32),
+    settings: Option<(super::soundtrack::PlayerSettings, Option<u64>, bool)>,
     detail: Option<QamSoundtrackBookmark>,
 }
 
@@ -2855,9 +2856,13 @@ impl QamSoundtrackPaintKey {
         self.detail.map(|detail| detail.detail_id(self.scope))
     }
 
+    fn field_id(self, n: usize) -> Id { self.identity().with(("soundtrack-player-field", n)) }
+
     fn has_action_focus(self, id: Id) -> bool {
         let identity = self.identity();
-        self.detail_id() == Some(id) || self.shown.controls().into_iter().any(|(action, available)| {
+        self.detail_id() == Some(id) || self.settings.is_some_and(|(s, dur, seek)| (0..5_usize).any(|n|
+            soundtrack_setting_available(n, s, dur, seek) && self.field_id(n) == id))
+            || self.shown.controls().into_iter().any(|(action, available)| {
             available && identity.with(action) == id
         })
     }
@@ -2931,6 +2936,80 @@ fn qam_soundtrack_command(
     })
 }
 
+fn soundtrack_setting_available(n: usize, settings: super::soundtrack::PlayerSettings, duration: Option<u64>, seekable: bool) -> bool {
+    match n { 0 => seekable && duration.is_some_and(|d| d > 1), 1 => settings.mix.volume.is_some(),
+        2 => settings.mix.muted.is_some(), 3 => true, 4 => settings.can_shuffle, _ => false }
+}
+
+// Only the visible row accepts a pad/touch commit. Nothing locally mirrors a
+// requested value: each frame paints the worker's independently verified result.
+fn soundtrack_settings_rows(
+    rows: &mut DrawerRows<'_>, rects: [Rect; 5], key: QamSoundtrackPaintKey,
+    clock: &super::soundtrack::TrackClockView, state: super::soundtrack::PlayerSettings,
+    step: Step, armed: bool,
+) -> (Option<super::soundtrack::Transport>, bool) {
+    use super::soundtrack::{RepeatMode as R, SettingChange as C, Transport as T};
+    let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
+    let mut chosen = None;
+    let mut pressed = false;
+    let labels = [t!("Playback position"), t!("Player volume"), t!("Mute"), t!("Repeat"), t!("Shuffle")];
+    let time = |ms:u64| format!("{}:{:02}",ms/60_000,(ms/1000)%60);
+    let on = |v| if v {t!("On")} else {t!("Off")};
+    for (n, rect) in rects.into_iter().enumerate() {
+        let available = soundtrack_setting_available(n,state,clock.duration_ms,clock.seekable);
+        let value = match n {
+            0 => clock.position_ms.zip(clock.duration_ms).map(|(a,b)| format!("{} / {}",time(a),time(b))),
+            1 => state.mix.volume.map(|v| format!("{v}%")), 2 => state.mix.muted.map(|v|on(v).to_owned()),
+            3 => Some(match state.repeat { R::Off => t!("Off"), R::All => t!("Album"), R::One => t!("Track") }.to_owned()),
+            _ => Some(if state.can_shuffle {on(state.shuffle)} else {t!("Album playback required")}.to_owned()),
+        }.unwrap_or_else(||t!("Unavailable").to_owned());
+        let id = key.field_id(n);
+        let full = qam::rail::complete_activity_row(rect,clip).is_some();
+        let live = armed && full && available && rows.active && rows.ui.is_visible() && rows.ui.is_enabled() && !rows.ui.ctx().will_discard();
+        if available && n < 2 { rows.focus.mark_steppable(id); }
+        let hit = available.then(|| rows.focus.item(rows.ui,id,rect,if live {rect} else {Rect::NOTHING},rows.place));
+        let focused = full && hit.as_ref().is_some_and(|h|h.focused);
+        if focused { rows.focus.hide_ring(); }
+        let response = hit.as_ref().and_then(|h|h.response.as_ref());
+        let activated = hit.as_ref().is_some_and(|h|h.activated);
+        if let Some(r) = response {
+            let label = format!("{}: {}",labels[n],value);
+            r.widget_info(|| egui::WidgetInfo::labeled(if n < 2 {egui::Role::Slider} else {egui::Role::Button},available,&label));
+        }
+        let mut painter = rows.ui.painter().with_clip_rect(clip.intersect(rect));
+        if !available {painter.set_opacity(0.55 * rows.ui.opacity());}
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let command = if n < 2 {
+            let fraction = if n == 1 {state.mix.volume.map(|v|f32::from(v)/100.0).unwrap_or(0.0)}
+                else {clock.position_ms.zip(clock.duration_ms).map_or(0.0,|(p,d)|p as f32/d.max(1) as f32)};
+            let bar = paint_steam_sp_slider_row(&painter,rect,None,None,labels[n],&value,fraction,focused,rows.s,&palette,QamSliderRail::Standard);
+            let fraction = qam::activity::soundtrack_rail_release(rows.ui,id,rect,bar,rows.s,live,response);
+            let delta = if live && focused {step.for_item(id,false).signum()} else {0};
+            if n == 1 {
+                state.mix.volume.and_then(|from|{
+                    let to = fraction.map(|f| ((f * 50.0).round() as u8)*2)
+                        .or_else(||(delta!=0).then(||(i32::from(from)+2*delta).clamp(0,100) as u8))?;
+                    (from!=to).then_some(T::Player(C::Volume{from,to}))
+                })
+            } else {
+                let pointer = fraction.zip(clock.duration_ms).map(|(f,d)| ((f * (d-1) as f64).round() as u64).min(d-1));
+                pointer.or_else(||(delta!=0).then(||clock.seek_target(delta>0)).flatten()).map(T::Seek)
+            }
+        } else {
+            steam_skin_panels::paint_qam_action_row(&painter,rect,"",labels[n],&value,focused,false,rows.s,&palette);
+            let contact = qam::activity::soundtrack_toggle_allows(rows.ui,id,rect,live,response);
+            if live && activated && contact {
+                match n {2 => state.mix.muted.map(|from|T::Player(C::Mute{from})),
+                    3 => Some(T::Player(C::Repeat{from:state.repeat})),
+                    4 => Some(T::Player(C::Shuffle{from:state.shuffle})), _ => None}
+            } else {None}
+        };
+        pressed |= activated || command.is_some();
+        if live && chosen.is_none() { chosen = command; }
+    }
+    (chosen,pressed)
+}
+
 fn draw_qam_soundtrack(
     rows: &mut DrawerRows<'_>,
     app: &crate::app::SteamApp,
@@ -2940,6 +3019,7 @@ fn draw_qam_soundtrack(
     admit_input: bool,
     detail_admit: bool,
     input_neutral: bool,
+    step: Step,
 ) -> Option<QamSoundtrackBookmark> {
     use qam::activity::SoundtrackCardIntent as Intent;
     let ctx = rows.ui.ctx().clone();
@@ -2956,6 +3036,7 @@ fn draw_qam_soundtrack(
     let Some(snapshot) = super::soundtrack::snapshot(app) else {
         settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
         retire_qam_soundtrack_source(rows, gate, frame, admit_input, false);
+        if super::soundtrack::qam_output_unconfirmed(app) { rows.caption(t!("Player output not confirmed")); }
         return None;
     };
     let shown = QamSoundtrackWitness::from_snapshot(&snapshot);
@@ -2968,20 +3049,27 @@ fn draw_qam_soundtrack(
         return None;
     };
     let clip = rows.clip.intersect(rows.ui.clip_rect());
+    let extra = super::soundtrack::qam_controls(app, snapshot.generation);
+    let fields = extra.as_ref().map(|_| std::array::from_fn::<_,5,_>(|n| rows.next_rect(if n<2{64.0}else{44.0})));
+    let field_full = fields.is_some_and(|rects|rects.into_iter().any(|r|qam::rail::complete_activity_row(r,clip).is_some()));
     let transport_full = layout.controls.into_iter().all(|rect|
         qam::rail::complete_activity_row(rect, clip).is_some());
     let detail_full = detail.is_some() && qam::rail::complete_activity_row(layout.title, clip).is_some();
-    let visible = admit_input && (transport_full || detail_full) && rows.active && rows.ui.is_enabled()
+    let visible = admit_input && (transport_full || detail_full || field_full) && rows.active && rows.ui.is_enabled()
         && rows.ui.is_visible() && !ctx.will_discard();
     let key = QamSoundtrackPaintKey {
         scope, shown, card, clip, detail,
+        settings: extra.as_ref().map(|(c,s)|(*s,c.duration_ms,c.seekable)),
         paint_metrics: (rows.s.to_bits(), ctx.pixels_per_point().to_bits()),
     };
     let candidate = layout.cover_rect(rows.s)
         .filter(|rect| rect.intersect(clip).is_positive())
         .and_then(|rect| qam_soundtrack_cover_for(&app.state, Some(scope), Some(&snapshot), |current|
             qam::activity::soundtrack_cover(rows.ui, app, current, rect)));
-    let Some(cover) = qam_soundtrack_confirm_paint(&snapshot, candidate, super::soundtrack::snapshot(app)) else {
+    // Recheck the static settings, not the advancing position, before painting.
+    let confirmed = (key.settings == super::soundtrack::qam_controls(app, snapshot.generation)
+        .map(|(c,s)|(s,c.duration_ms,c.seekable))).then(||super::soundtrack::snapshot(app)).flatten();
+    let Some(cover) = qam_soundtrack_confirm_paint(&snapshot, candidate, confirmed) else {
         settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
         retire_qam_soundtrack_source(rows, gate, frame, admit_input, true);
         // Discard the speculative card layout before registering idle Browse.
@@ -2997,6 +3085,18 @@ fn draw_qam_soundtrack(
         key.identity(), key.detail_id(), shown.controls(),
         armed && detail_full && detail_admit, armed && transport_full,
     );
+    let (change, field_pressed) = if let (Some(rects), Some((clock,settings)))=(fields,extra.as_ref()) {
+        soundtrack_settings_rows(rows,rects,key,clock,*settings,step,armed)
+    } else {(None,false)};
+    if let Some(change) = change.filter(|_| intent.is_none()) {
+        gate.spend(frame);
+        ctx.request_repaint();
+        if key.settings == super::soundtrack::qam_controls(app, snapshot.generation).map(|(c,s)|(s,c.duration_ms,c.seekable))
+            && super::soundtrack::snapshot(app).as_ref() == Some(&snapshot) {
+            let _accepted = super::soundtrack::transport(app, snapshot.generation, change);
+        }
+        return None;
+    }
     if let Some(intent) = intent {
         gate.spend(frame);
         ctx.request_repaint();
@@ -3019,7 +3119,7 @@ fn draw_qam_soundtrack(
         let pointer_neutral = rows.ui.input(|i| {
             !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
         });
-        if gate.presented(frame, visible, pointer_neutral && input_neutral && !pressed) {
+        if gate.presented(frame, visible, pointer_neutral && input_neutral && !pressed && !field_pressed) {
             ctx.request_repaint();
         }
         None
@@ -3344,7 +3444,7 @@ fn w52_qam_soundtrack_only_retires_focus_from_the_obsolete_card_action() {
     };
     let key = QamSoundtrackPaintKey {
         scope, shown, card: Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0)),
-        clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None,
+        clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None, settings: None,
     };
     let focused = Some(key.identity().with(A::Pause));
     let reflow = QamSoundtrackPaintKey { card: key.card.translate(vec2(10.0, 0.0)), ..key };
@@ -3394,7 +3494,7 @@ fn w44_qam_soundtrack_requires_current_neutral_paint_and_retires_covered_input()
         app_id: 1, generation: 7, paused: false, can_previous: true, can_next: true,
     };
     let card = Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0));
-    let key = QamSoundtrackPaintKey { scope, shown, card, clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None };
+    let key = QamSoundtrackPaintKey { scope, shown, card, clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None, settings: None };
     let mut gate = QamPresentedGate::default();
     assert!(!gate.observe(Some(key), 30));
     assert!(!gate.presented(30, true, false));
@@ -3626,6 +3726,9 @@ fn w52_qam_audio_recall_keeps_direction_and_exact_identity() {
         assert!(drawer.reopening_input);
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn ambient_qam_frame_key() -> Id { Id::unique("ambient-qam-settings-presented") }
 
 pub struct QuickAccess {
     pub section: Section,
@@ -4005,6 +4108,29 @@ impl QuickAccess {
         }
         self.close(now);
         true
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn ambient_settings_presented(&self, ctx: &egui::Context, allow_previous: bool) -> bool {
+        let (current_frame, current_pass) = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
+        self.section == Section::System && self.steam_mode && self.closing.is_none() && !self.help_active
+            && ctx.data(|d| d.get_temp::<(u64, u64, u64, u64)>(ambient_qam_frame_key()))
+                .is_some_and(|(frame, pass, instance, visit)| {
+                    instance == self.instance && visit == self.visit
+                        && if allow_previous {
+                            current_frame.checked_sub(frame).is_some_and(|age| age <= 1)
+                        } else {
+                            frame == current_frame && pass == current_pass
+                        }
+                })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn ambient_settings_in_motion(&self, ctx: &egui::Context) -> bool {
+        let begin = self.closing.unwrap_or(self.opened);
+        let elapsed = ctx.input(|i| i.time) - begin;
+        self.section == Section::System && !self.help_active
+            && (0.0..=f64::from(OPEN_SECS) + 0.05).contains(&elapsed)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6824,7 +6950,7 @@ fn group_local_access(bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context,
         kiosk: normal, remote_lock: LocalGate::Unknown }, revision)
 }
 
-fn native_qam_uncovered(bp: &BigPicture, ctx: &egui::Context) -> bool {
+pub(super) fn native_qam_uncovered(bp: &BigPicture, ctx: &egui::Context) -> bool {
     !bp.osk_open() && super::osk::painted_keyboard_rect(ctx).is_none()
         && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
@@ -7858,10 +7984,13 @@ fn show_with_geometry(
             false
     } else if help_active {
         help_nav = if matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
-            let group_entry=group_entry_scope.filter(|_|!input.help_back&&!input.block_activate
-                && input.dir.is_none()&&!manual_scroll).map(|entry|(entry,!input.press
-                && rows.ui.input(|i|!i.key_down(egui::Key::Enter)
-                    && !i.key_down(egui::Key::Space)&&!i.key_down(egui::Key::Escape))));
+            let group_entry=group_entry_scope.and_then(|entry| {
+                let gesture=!input.help_back&&!input.block_activate
+                    && input.dir.is_none()&&!manual_scroll;
+                let neutral=!input.press && rows.ui.input(|i|!i.key_down(egui::Key::Enter)
+                    && !i.key_down(egui::Key::Space)&&!i.key_down(egui::Key::Escape));
+                help_discussions::EntryPresentation::new(entry,gesture,neutral)
+            });
             draw_scoped_help_report(
                 &mut rows,
                 gap12,
@@ -8148,7 +8277,7 @@ fn show_with_geometry(
                 let neutral = !input.press && input.dir.is_none() && input.stick == 0.0;
                 let detail = draw_qam_soundtrack(
                     &mut rows, f.app, &mut section.soundtrack_presented, &mut section.soundtrack_return_seed,
-                    scope, admit, detail_admit, neutral,
+                    scope, admit, detail_admit, neutral, step,
                 );
                 if let Some(detail) = detail
                     && open_qam_soundtrack_detail(bp, f.app, rows.ui.ctx(), detail, section.scroll.pos, f.now)
@@ -9736,6 +9865,8 @@ struct QamPerfEditFrame {
     fps_pad_scope: Option<Id>,
     fps_pad_hold: Option<QamFpsPadHold>,
     color_revision: Option<u64>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    color_output: Option<color::EditOutput>,
     // Two independent color rails, not just their clipped grab rectangles.
     color_rails: [Option<(Id, Rect, Rect)>; 2],
     gpu_proof: Option<perf_profile::GpuEditProof>,
@@ -9766,7 +9897,10 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
             fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
-            color_revision: None, color_rails: [None; 2], gpu_proof: None, gpu_rail: None, profile_rails: [None; 2],
+            color_revision: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            color_output: None,
+            color_rails: [None; 2], gpu_proof: None, gpu_rail: None, profile_rails: [None; 2],
             half_rate_proof: None, boundary: None,
         });
     });
@@ -9938,6 +10072,27 @@ fn qam_color_edit_revision(ui: &Ui, revision: Option<u64>) {
             ui, owner, Rect::NOTHING, Rect::NOTHING, false, false, false,
         );
     }
+}
+
+// The preference revision scopes the selected values, not the physical
+// output. Retire only the color evidence on an output edge, even when the
+// new output is also SDR and the preference's bytes are unchanged.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn qam_color_live_revision(ui: &Ui, revision: Option<u64>, output: Option<color::EditOutput>) {
+    let output_changed = ui.ctx().data(|data| {
+        data.get_temp::<QamPerfEditGate>(qam_perf_edit_key())
+            .and_then(|gate| gate.previous)
+            .is_some_and(|prior| prior.color_revision.is_some()
+                && color::matching_edit_output(prior.color_output, output).is_none())
+    });
+    if output_changed { qam_color_edit_revision(ui, None); }
+    qam_color_edit_revision(ui, revision.filter(|_| output.is_some()));
+    ui.ctx().data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if let Some(frame) = &mut gate.current {
+            frame.color_output = frame.color_revision.and(output);
+        }
+    });
 }
 
 fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
@@ -11422,6 +11577,66 @@ fn w52_qam_color_return_retires_same_revision_late_pointer_and_back() {
     assert_eq!(run(true, true, vec![button(false)]), None, "Back cannot apply a buffered release");
     assert_eq!(run(true, true, vec![button(true)]), None);
     assert_eq!(run(true, true, vec![button(false)]), Some(3), "fresh restored drag still works");
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w52_qam_color_same_revision_output_switch_retires_capture() {
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    let theme = Theme::daylight();
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 180.0));
+    let bar = Rect::from_min_max(pos2(70.0, 75.0), pos2(310.0, 85.0));
+    let visible = Rect::from_min_max(pos2(45.0, 48.0), pos2(335.0, 112.0));
+    let point = pos2(250.0, 80.0);
+    let item = qa_id("display-color-vibrancy");
+    let other = qa_id("perf-profile-half-rate-shading");
+    let unrelated = Id::new("unchanged-reference");
+    let run = |observation: Option<color::EditOutput>, events: Vec<Event>| {
+        let mut focus = Focus::default();
+        let mut selected = None;
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+            begin_qam_perf_edits(ui.ctx(), Id::new("same-display-row-owner"), bounds,
+                QamPerfEditInput { eligible: true, focus: Some(item), touch: true, ..Default::default() });
+            ui.ctx().data_mut(|data| {
+                let frame = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key()).current.as_mut().unwrap();
+                frame.rows.push((other, visible));
+                frame.half_rate_proof = Some(unrelated);
+            });
+            qam_color_live_revision(ui, Some(17), observation);
+            let rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: Rangef::new(45.0, 335.0), y: 48.0, s: 1.0,
+                active: true, place: Place::Page, open_style: true,
+            };
+            selected = qam_color_rail_edit(&rows, Step { item: None, delta: 0 },
+                item, visible, bar, true, 17, 5, 1);
+            ui.ctx().data(|data| {
+                let gate = data.get_temp::<QamPerfEditGate>(qam_perf_edit_key()).unwrap();
+                let frame = gate.current.as_ref().unwrap();
+                assert!(frame.rows.contains(&(other, visible)));
+                assert_eq!(frame.half_rate_proof, Some(unrelated));
+            });
+            let _ = end_qam_perf_edits(ui.ctx());
+        });
+        output.textures_delta.clear();
+        selected
+    };
+    let button = |pressed| Event::PointerButton {
+        pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    let a = Some(color::EditOutput::Sdr { wake: 7, identity: (23, 5) });
+    let b = Some(color::EditOutput::Sdr { wake: 7, identity: (24, 6) });
+    assert_eq!(run(a, vec![Event::PointerMoved(point)]), None);
+    assert_eq!(run(a, vec![button(true)]), None);
+    assert_eq!(run(b, vec![]), None);
+    assert_eq!(run(b, vec![button(false)]), None, "old A release does not change B at same preference revision");
+    assert_eq!(run(b, vec![button(true)]), None);
+    assert_eq!(run(b, vec![button(false)]), Some(3), "fresh B capture works");
+    assert_eq!(run(b, vec![button(true)]), None);
+    assert_eq!(run(None, vec![]), None);
+    assert_eq!(run(b, vec![]), None);
+    assert_eq!(run(b, vec![button(false)]), None, "lost receipt cannot resurrect the old capture");
 }
 
 fn toggle_value(on: bool) -> &'static str {
@@ -13580,6 +13795,18 @@ fn steam_quick_settings_rows(
     let _ = bp.settings.ensure_accessibility_loaded();
     let accepts_quick_writes = rows.active && input_clear && !f.app.demo && !f.app.exiting
         && super::handoff::focused(&ctx) && !ctx.will_discard();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let ambient = (accepts_quick_writes && !navigation_only && ctx.current_pass_index() == 0
+        && rows.ui.is_visible() && rows.ui.is_enabled() && viewport.intersect(rows.ui.clip_rect()).is_positive()
+        && native_qam_uncovered(bp, &ctx))
+        .then(|| bp.ambient_owner(f.app, &ctx)).flatten().map(|owner| {
+            // This evidence is consumed only by the normal retained ROOT pass.
+            // The drawer never starts a sensor probe or a hardware writer.
+            let stamp = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr(), drawer_instance, drawer_visit);
+            ctx.data_mut(|d| d.insert_temp(ambient_qam_frame_key(), stamp));
+            let output = bp.ambient_output_generation(&ctx);
+            (owner, output, bp.system.ambient_view(owner, output))
+        });
     #[cfg(target_os = "linux")]
     let view_scale_visit = (drawer_instance, drawer_visit);
     #[cfg(target_os = "linux")]
@@ -13812,6 +14039,21 @@ fn steam_quick_settings_rows(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         microphone_muted: None,
         night_mode_disabled, night_interaction, auto_scale_disabled,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        adaptive: ambient.map(|(_, output, view)| quick_settings::AdaptiveBrightnessControl {
+            on: (view.on || view.enabled).then_some(view.on),
+            token: view.mode_token,
+            output,
+            disabled: (!view.enabled).then_some(if sys.controls.pending_light {
+                t!("Brightness change pending.")
+            } else if matches!(view.sample, super::system::display_ergonomics::AmbientLightView::Pending) {
+                t!("Checking ambient light…")
+            } else {
+                t!("Readback unavailable")
+            }),
+        }),
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        adaptive: None,
     };
     let model = QuickSettingsSectionsModel {
         brightness_pct,
@@ -13850,7 +14092,8 @@ fn steam_quick_settings_rows(
     let drag = QuickSettingsDragTargets {
         scope: drag_scope,
         brightness: observe_qam_endpoint(&ctx, "backlight",
-            super::system::display_ergonomics::handheld_backlight_endpoint(sys).as_ref()),
+            super::system::display_ergonomics::handheld_backlight_endpoint(sys)
+                .map(|key| (key, ambient.map(|(_, _, view)| view.mode_token))).as_ref()),
         volume: observe_qam_endpoint(&ctx, "output", sys.controls.qam_audio_endpoint()),
         microphone: observe_qam_endpoint(&ctx, "microphone", mic_drag_endpoint.as_ref()),
     };
@@ -13875,8 +14118,12 @@ fn steam_quick_settings_rows(
     rows.y = end_y;
     // The authoritative model above is the one actually painted. Require
     // that registration, not a reconstructed row or provider/plug-in text.
+    let adaptive_reader = |id| availability.adaptive
+        .filter(|_| id == qa_id("adaptive-brightness"))
+        .and_then(|view| view.on)
+        .map(|on| format!("{}, {}", t!("Enable Adaptive Brightness"), toggle_value(on)));
     if let Some(id) = rows.focus.current
-        && let Some(label) = [AudioDirection::Output, AudioDirection::Input].into_iter()
+        && let Some(label) = adaptive_reader(id).or_else(|| [AudioDirection::Output, AudioDirection::Input].into_iter()
             .find(|direction| audio_navigation_available && direction.row_id() == id)
             .map(|direction| {
                 let readback = reader_quick_settings_label(id, &model).unwrap_or_else(||
@@ -13887,7 +14134,7 @@ fn steam_quick_settings_rows(
                     format!("{readback} · {} > {}", t!("Settings"), t!("Audio"))
                 }
             })
-            .or_else(|| reader_quick_settings_label(id, &model)).or_else(||
+            .or_else(|| reader_quick_settings_label(id, &model))).or_else(||
             quick_settings::bluetooth_navigation_visible(&model, availability)
                 .then(|| BluetoothSettingsEntry::from_id(id).map(|entry| entry.label().to_owned())).flatten())
     {
@@ -14211,6 +14458,22 @@ fn steam_quick_settings_rows(
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let _ = entry;
+        }
+        QuickSettingsSectionIntent::ToggleAdaptiveBrightness => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some((owner, shown_output, view)) = ambient
+                && view.enabled && !revealing && native_qam_uncovered(bp, &ctx)
+                && ctx.current_pass_index() == 0 && bp.ambient_owner(f.app, &ctx) == Some(owner)
+            {
+                let output = bp.ambient_output_generation(&ctx);
+                if (view.on || output.is_some() && output == shown_output)
+                    && bp.system.set_qam_ambient_session(owner, output, view.mode_token, &ctx)
+                {
+                    play_sound(&ctx, bp, f, Cue::Confirm);
+                } else {
+                    ctx.request_repaint();
+                }
+            }
         }
         QuickSettingsSectionIntent::ToggleNightMode => {
             let live = bp.settings.color_edit_witness();
@@ -17121,15 +17384,25 @@ fn performance_rows(
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
     let ctx = rows.ui.ctx();
+    let input_active = !f.app.demo && !f.app.exiting && !ctx.will_discard()
+        && super::handoff::focused(ctx);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let prior_output = input_active.then(color::edit_output).flatten();
     let (painted_color, hdr_notice) = bp.settings.qam_color_preference(ctx);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let painted_output = prior_output.and_then(|prior| color::matching_edit_output(Some(prior), color::edit_output()));
     let color_revision = painted_color.revision();
     // Only a confirmed unavailable/HDR-protected receipt changes the row's
     // presentation. Transient paint/input fences still gate writes but do not
     // turn supported controls into permanently grey placeholders.
     let color_available = hdr_notice.is_none();
-    let accepts_color = !f.app.demo && !f.app.exiting && !ctx.will_discard()
-        && super::handoff::focused(ctx) && color_available;
+    let accepts_color = input_active && color_available;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let accepts_color = accepts_color && painted_output.is_some();
     if steam_skin {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        qam_color_live_revision(rows.ui, accepts_color.then_some(color_revision), painted_output);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         qam_color_edit_revision(rows.ui, accepts_color.then_some(color_revision));
     }
     let s_cfg = painted_color.settings;
@@ -17158,19 +17431,29 @@ fn performance_rows(
     );
     // Ambiguous input cannot create a second writer; there is no optimistic
     // engine copy or deferred result that can be replayed after a handoff.
-    if accepts_color {
-        match ((next_preset != s_cfg.preset).then_some(next_preset), next_vib, next_temp) {
-            (Some(preset), None, None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
-                |color| color.apply_preset(preset)) => play_sound(ctx, bp, f, Cue::Confirm),
-            (None, Some(idx), None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
-                |color| color.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
-            (None, None, Some(idx)) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
-                |color| color.set_temperature_k(DISPLAY_TEMP_STEPS_K[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
-            _ => {}
+    let changed = next_preset != s_cfg.preset || next_vib.is_some() || next_temp.is_some();
+    if accepts_color && changed {
+        // No queued edit or guessed mapping: update only when the exact
+        // current output still owns the paint. The existing broker then
+        // rechecks HDR protection and the confirmed preference revision.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let settled = color::matching_edit_output(painted_output, color::edit_output()).is_some();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let settled = true;
+        if settled {
+            match ((next_preset != s_cfg.preset).then_some(next_preset), next_vib, next_temp) {
+                (Some(preset), None, None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
+                    |color| color.apply_preset(preset)) => play_sound(ctx, bp, f, Cue::Confirm),
+                (None, Some(idx), None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
+                    |color| color.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
+                (None, None, Some(idx)) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
+                    |color| color.set_temperature_k(DISPLAY_TEMP_STEPS_K[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
+                _ => {}
+            }
+        } else if steam_skin {
+            qam_color_edit_revision(rows.ui, None);
         }
-        if next_preset != s_cfg.preset || next_vib.is_some() || next_temp.is_some() {
-            ctx.request_repaint();
-        }
+        ctx.request_repaint();
     }
     if let Some(notice) = hdr_notice {
         rows.note(notice);
@@ -18694,7 +18977,7 @@ fn draw_scoped_help_report(
     logged_in: bool,
     foreground: bool,
     pending_back: bool,
-    discussion_entry: Option<(help_discussions::EntryScope,bool)>,
+    discussion_entry: Option<help_discussions::EntryPresentation>,
 ) -> Option<HelpNav> {
     use help_report::Stage;
     let before = rows.active;
@@ -18736,7 +19019,11 @@ fn draw_scoped_help_report(
         Stage::Home => {
             copy = draw_link(rows, report, "help-report-copy");
             let start=rows.y;
-            let (accepted, full) = action(rows, "help-report-discussions", t!("Open discussions"), report.scope().is_some());
+            // Eligibility is the very same current native entry stamp that
+            // can reach present_entry. A local draft scope alone is not a
+            // discussion credential. Keep the row focusable while a
+            // controller move/scroll reveals it, but never arm that gesture.
+            let (accepted, full) = action(rows, "help-report-discussions", t!("Open discussions"), discussion_entry.is_some());
             let gap=style.map_or(20.0*rows.s,|s|s.px(30.0));
             let rect=Rect::from_min_max(pos2(rows.span.min,start),pos2(rows.span.max,rows.y-gap));
             let (pointer,released)=rows.ui.input(|i|(i.pointer.any_down()||i.pointer.any_pressed()
@@ -18744,8 +19031,15 @@ fn draw_scoped_help_report(
             let focused=rows.focus.current==Some(qa_id("help-report-discussions"));
             let live=rows.active&&full&&!(released&&!accepted);
             open_discussions=help_discussions::present_entry(rows.ui.ctx(),
-                discussion_entry.map(|(scope,_)|scope),live.then_some(rect),
-                focused,pointer,neutral&&discussion_entry.is_some_and(|(_,ready)|ready),accepted&&full);
+                discussion_entry.and_then(|entry|entry.scope_for_gesture()),live.then_some(rect),
+                focused,pointer,neutral&&discussion_entry.is_some_and(|entry|entry.is_neutral()),accepted&&full);
+            if discussion_entry.is_none() {
+                draw_qam_recording_note(rows, if logged_in { t!("Discussion unavailable") } else { t!("Sign in") });
+            } else if discussion_entry.is_some_and(|entry|!entry.online()) {
+                // Opening the local reader is still possible for this login.
+                // Its independent Load action retains the offline/read gates.
+                draw_qam_recording_note(rows, t!("You're offline"));
+            }
             if report.scope().is_some() {
                 draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
                 if action(rows, "help-report-open", t!("Edit local draft"), true).0 {
@@ -18919,6 +19213,69 @@ fn w37_qam_feedback_back_restores_the_control_that_opened_each_stage() {
     assert_eq!(state.focus.current, Some(HelpEntry::Report.id()));
     assert!(matches!(visit, HelpVisit::Root));
     assert_eq!(report.draft(), draft);
+}
+
+#[test]
+fn m26a_qam_open_discussions_paints_exact_credential_and_preserves_local_draft() {
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(900.0,1080.0));
+    let theme=Theme::daylight();
+    let owner=(7,2);
+    let visit=help_discussions::Visit {
+        owner:Some(owner),transport:1,drawer:3,visit:4,page:5,
+        viewport:egui::ViewportId::ROOT,online:false,
+    };
+    let scope=help_discussions::EntryScope {
+        visit,connection:1,wake:0,game:None,playing_revision:0,game_instance:0,
+        language:client::hub::big_picture_topics::Language::from_steam("english").unwrap(),
+    };
+    let id=qa_id("help-report-discussions");
+    let local=qa_id("help-report-open");
+    let copy=qa_id("help-report-copy");
+    for scale in [1.0,1.5] {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut state=SectionState::default();
+        let mut report=help_report::Flow::default();
+        report.observe(Some(help_report::Scope{account:owner.0,login:owner.1,drawer:3,visit:4}),true);
+        report.observe_discussions(Some(visit));
+        report.restore_draft("synthetic local draft".to_owned());
+        let paint=|state:&mut SectionState,report:&mut help_report::Flow,entry,press,enabled| {
+            state.focus.current=Some(id);
+            state.focus.by_pointer=false;
+            let mut nav=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+                let child=clipped_child(ui,screen,screen);
+                state.focus.begin(&child,None,press);
+                let mut rows=DrawerRows {
+                    ui:&child,theme:&theme,focus:&mut state.focus,clip:screen,
+                    span:Rangef::new(40.0,420.0),y:30.0,s:1.495*scale,
+                    active:true,place:Place::Page,open_style:true,
+                };
+                nav=draw_scoped_help_report(&mut rows,None,report,true,true,false,entry);
+                assert_eq!(rows.focus.exists(id),enabled);
+                assert!(rows.focus.exists(local) && rows.focus.exists(copy));
+                rows.focus.end(&[id,copy,local],copy);
+            });
+            assert!(!out.platform_output.commands.iter().any(|c|matches!(c,egui::OutputCommand::CopyText(_))));
+            out.textures_delta.clear();
+            assert_eq!(report.draft(),"synthetic local draft");
+            nav
+        };
+        // Valid local report scope alone must not expose the native entry.
+        assert_eq!(paint(&mut state,&mut report,None,false,false),None);
+        assert_eq!(paint(&mut state,&mut report,None,true,false),None);
+        let no_login=help_discussions::EntryScope {
+            visit:help_discussions::Visit{owner:Some((7,0)),..visit},..scope
+        };
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(no_login,true,true),true,false),None);
+        // Reveal while moving/scrolling: available row but not authority.
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(scope,false,true),true,true),None);
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(scope,true,false),true,true),None);
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(scope,true,true),false,true),None);
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(scope,true,false),true,true),Some(HelpNav::OpenDiscussions));
+        // Navigation only (no URL/clipboard/submit effect), including offline.
+        assert_eq!(paint(&mut state,&mut report,help_discussions::EntryPresentation::new(scope,true,false),true,true),None);
+    }
 }
 
 #[test]

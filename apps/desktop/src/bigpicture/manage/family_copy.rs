@@ -1126,6 +1126,20 @@ impl BlockWitness {
             owners, preferred, pool }, deadline))
     }
 
+    /// A missing activity report does not revoke a still-current catalogue.
+    /// Never carry the old occupancy into that gap or cross a scope change.
+    fn same_copy_context(&self, state: &State, key: Key) -> bool {
+        self.epoch == state.launch_epoch && self.authority.get(state).is_some()
+            && identity::viewer(state) == Some(key.0)
+            && matches!(
+                family::inspect(state, key.1).ownership,
+                family::Ownership::Borrowed { owners, lender, preferred_selected }
+                    if owners == self.owners
+                        && preferred_selected == self.preferred.is_some()
+                        && (!preferred_selected || lender == self.preferred)
+            )
+    }
+
     fn available(&self) -> usize {
         self.owners.len().saturating_sub(self.pool.in_use_by_others())
     }
@@ -1218,6 +1232,7 @@ pub(super) struct BlockSheet {
     visit: u64,
     opened: u64,
     witness: Option<BlockWitness>,
+    awaiting_report: bool,
     closing: bool,
     open_chooser: bool,
     origin_scroll: Scroller,
@@ -1228,11 +1243,14 @@ pub(super) struct BlockSheet {
 impl BlockSheet {
     fn open(state: &State, key: Key, visit: u64, frame: u64) -> Option<Self> {
         let (witness, _) = BlockWitness::read(state, key)?;
-        Some(Self { key, visit, opened: frame, witness: Some(witness), closing: false,
+        Some(Self { key, visit, opened: frame, witness: Some(witness), awaiting_report: false, closing: false,
             open_chooser: false, origin_scroll: Scroller::default(), offset: 0.0, last_buttons: None })
     }
 
     fn presentation(&self, state: &State) -> (&'static str, Vec<String>, bool) {
+        if self.awaiting_report && self.witness.is_some() {
+            return (t!("Copy availability unknown"), vec![wait_for_copy_note().to_owned()], false);
+        }
         self.witness.as_ref().map_or_else(
             || (t!("Copy availability unknown"), vec![t!("Family details changed. Review the copies again.").to_owned()], false),
             |w| w.presentation(state, self.key),
@@ -1241,21 +1259,34 @@ impl BlockSheet {
 
     fn observe(&mut self, state: &State) -> Option<Instant> {
         let presented = self.witness.as_ref()?;
-        if let Some((current, deadline)) = BlockWitness::current(state, self.key)
-            && current.authority == presented.authority && current.epoch == presented.epoch
-            && current.owners == presented.owners && current.preferred == presented.preferred
-        {
-            if &current != presented {
-                // A report replacement changes the action surface even when
-                // the same row is still under the original A/touch.
-                self.witness = Some(current);
-                self.last_buttons = None;
-                self.offset = 0.0;
+        match BlockWitness::current(state, self.key) {
+            Some((current, deadline))
+                if current.authority == presented.authority && current.epoch == presented.epoch
+                    && current.owners == presented.owners && current.preferred == presented.preferred =>
+            {
+                if self.awaiting_report || &current != presented {
+                    // Never allow a held input from before (or during) an
+                    // unknown report to trigger an action on restored evidence.
+                    self.witness = Some(current);
+                    self.last_buttons = None;
+                    self.offset = 0.0;
+                }
+                self.awaiting_report = false;
+                return Some(deadline);
             }
-            return Some(deadline);
+            None if presented.same_copy_context(state, self.key) => {
+                if !self.awaiting_report {
+                    self.awaiting_report = true;
+                    self.last_buttons = None;
+                    self.offset = 0.0;
+                }
+                return None;
+            }
+            _ => {}
         }
         // A later account/rejoin/roster replacement cannot revive this sheet.
         self.witness = None;
+        self.awaiting_report = false;
         self.last_buttons = None;
         self.offset = 0.0;
         None
@@ -1389,7 +1420,7 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
     if !same_visit || sheet.closing {
         bp.focus.pause_frame();
         if same_visit {
-            if sheet.open_chooser && sheet.witness.as_ref().is_some_and(|w| {
+            if sheet.open_chooser && !sheet.awaiting_report && sheet.witness.as_ref().is_some_and(|w| {
                 w.authority.get(&f.app.state).is_some() && w.epoch == f.app.state.launch_epoch
                     && BlockWitness::current(&f.app.state, sheet.key)
                         .is_some_and(|(current, _)| current == *w && current.can_review(&f.app.state, sheet.key))
@@ -3067,6 +3098,46 @@ mod tests {
         state.apply(&Event::LoggedIn { steam_id: 10, account: "replacement fixture".into() });
         assert!(sheet.observe(&state).is_none() && sheet.witness.is_none());
         assert!(sheet.last_buttons.is_none());
+    }
+
+    #[test]
+    fn family_block_recovers_only_on_fresh_same_context_occupancy() {
+        let key = (7, 91);
+        let (mut state, _) = w47_copy_fixture(&[8, 9]);
+        let a = model::FamilyPlayingMember { member: 8, owner: 8 };
+        let b = model::FamilyPlayingMember { member: 9, owner: 9 };
+        w47_copy_running(&mut state, 91, vec![a, b]);
+        let mut sheet = BlockSheet::open(&state, key, 11, 20).unwrap();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 50.0));
+        let buttons = BlockButtons { frame: 20, scale_bits: 1.0_f32.to_bits(),
+            viewport: egui::ViewportId::ROOT, wake: None, close: rect, review: None,
+            held: Some(BlockAction::Close) };
+        sheet.last_buttons = Some(buttons);
+
+        // A contradictory same-game update retires the actual report.
+        w47_copy_running(&mut state, 91, vec![a, a]);
+        assert!(sheet.observe(&state).is_none());
+        let (title, lines, can_review) = sheet.presentation(&state);
+        assert_eq!(title, t!("Copy availability unknown"));
+        assert_eq!(lines, vec![wait_for_copy_note().to_owned()]);
+        assert!(!can_review && sheet.last_buttons.is_none());
+        w47_copy_running(&mut state, 92, vec![]);
+        assert!(sheet.observe(&state).is_none(), "an unrelated update is not release");
+        sheet.last_buttons = Some(buttons);
+
+        w47_copy_running(&mut state, 91, vec![a]);
+        assert!(sheet.observe(&state).is_some());
+        assert_eq!(sheet.witness.as_ref().unwrap().available(), 1);
+        assert!(sheet.presentation(&state).2, "new exact availability is review only");
+        assert!(sheet.last_buttons.is_none() && !sheet.open_chooser);
+        assert_eq!(family::copy_source(&state, 91), family::CopySource::Preferred(8));
+
+        w47_copy_running(&mut state, 91, vec![a, a]);
+        assert!(sheet.observe(&state).is_none());
+        state.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+        assert!(sheet.observe(&state).is_none() && sheet.witness.is_none());
+        w47_copy_running(&mut state, 91, vec![]);
+        assert!(sheet.observe(&state).is_none(), "reconnect cannot resurrect the old sheet");
     }
 
     #[test]

@@ -375,6 +375,13 @@ impl Session {
         let proof = VisibleChatScope::current(state, target.visible())?;
         Some(Witness { target, proof })
     }
+    /// Current proof for an explicitly revisited Friends-window room. This
+    /// transient selection is not a saved tab and cannot grant transcript access.
+    pub(crate) fn window_room_witness(&self, state: &State, group: model::GroupChatId,
+        room: model::ChatRoomId) -> Option<Witness> {
+        self.witness(state, self.current(state)?, Target::Group(group, room))
+    }
+
     fn reader_cleanup(&self, saved: &Saved, owner: SteamId) {
         self.readers.borrow_mut().retain(|entry| entry.owner == owner
             && Some(entry.generation) == saved.generation(owner)
@@ -589,6 +596,31 @@ mod tests {
         assert!(revoked.contains(&a) && revoked.contains(&b));
         assert!(!session.has_dormant_reader(&state,&saved,b));
         assert!(saved.entries(11).contains(&dm));
+    }
+
+    #[test]
+    fn w52_window_room_witness_tracks_typed_room_and_live_membership_without_saving_a_tab() {
+        let (mut state, mut session, mut saved) = (State::default(), Session::default(), Saved::default());
+        login(&mut session, &mut state, &mut saved, 11, 7);
+        assert!(session.window_room_witness(&state, 50, 52).is_none());
+        step(&mut session, &mut state, &mut saved, Event::ChatGroups(vec![group(9, &[51, 52])]));
+        let original = session.window_room_witness(&state, 50, 52).unwrap();
+        assert_eq!(original.target, Target::Group(50, 52));
+        assert!(session.window_room_witness(&state, 50, 51) != Some(original));
+        assert!(session.window_room_witness(&state, 51, 52).is_none());
+        assert!(!saved.enabled(11));
+
+        let mut renamed = group(9, &[52, 51]);
+        renamed.name = "Renamed synthetic group".into();
+        step(&mut session, &mut state, &mut saved, Event::ChatGroups(vec![renamed]));
+        assert!(session.window_room_witness(&state, 50, 52) == Some(original));
+        step(&mut session, &mut state, &mut saved, Event::ChatGroups(vec![group(9, &[51])]));
+        assert!(session.window_room_witness(&state, 50, 52).is_none());
+        step(&mut session, &mut state, &mut saved, Event::Link(Link::Offline));
+        login(&mut session, &mut state, &mut saved, 11, 8);
+        step(&mut session, &mut state, &mut saved, Event::ChatGroups(vec![group(9, &[51, 52])]));
+        assert!(session.window_room_witness(&state, 50, 52).is_some());
+        assert!(session.window_room_witness(&state, 50, 52) != Some(original));
     }
 
     #[test]

@@ -5601,6 +5601,14 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             PadEvent::CancelTouchpads => bp.osk.update_touchpads(Default::default(), false),
             PadEvent::CancelOskXHold => bp.osk.set_launcher_osk_x_down(false),
             PadEvent::ConfirmDown(down, tap, _) => {
+                if focused && bp.active && signed_in && !app.exiting && !playing
+                    && screen_saver::consume_pad_confirm_wake(ctx, down || tap.is_some())
+                {
+                    settings::quick_chat_host::observe_confirm_down(ctx, false);
+                    bp.handoff_tap = None;
+                    bp.osk.cancel_confirm();
+                    continue;
+                }
                 settings::quick_chat_host::observe_confirm_down(ctx,down);
                 if settings::quick_chat_host::fenced(ctx) && bp.active && !playing {
                     bp.handoff_tap=None;
@@ -5678,6 +5686,14 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 }
             }
             PadEvent::Press(press) if signed_in || bp.active => {
+                // A painted ROOT cover or its drain fence owns ordinary wake
+                // input before a newly opened local overlay can consume it.
+                // Native/background branches and system presses are unchanged.
+                if focused && bp.active && signed_in && !app.exiting && !playing
+                    && screen_saver::consume_pad_wake(ctx, press)
+                {
+                    continue;
+                }
                 if focused && bp.active && !playing && settings::quick_chat_host::fenced(ctx) {
                     // The root's local editor is the only current recipient.
                     // System/native branches above retain their existing gates.
@@ -5691,11 +5707,6 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 if physical_osk_x && focused && bp.active && signed_in && bp.is_steam_skin() && bp.osk_open() {
                     bp.osk.set_launcher_osk_x_down(true);
                 }
-                // A visible saver may consume a normal focused ROOT wake
-                // before it queues an old press. Native/background/system
-                // branches and pad activity accounting stay exactly as before.
-                if focused && bp.active && signed_in && !app.exiting && !playing
-                    && screen_saver::consume_pad_wake(ctx,press) { continue; }
                 // handle_pad_press queues only focused active ROOT. Native
                 // drawer, menu capture and background branches above have
                 // already returned and may not certify a ROOT FPS step.
@@ -9876,12 +9887,22 @@ fn ambient_frame_key()->Id{Id::unique("ambient-root-foreground-frame")}
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 impl BigPicture {
     pub(crate) fn ambient_owner(&self,app:&SteamApp,ctx:&egui::Context)->Option<(u64,u64,u64,u64)>{
-        self.ambient_owner_view(app,ctx).ok()
+        let qam = self.quick_access.as_ref().is_some_and(|drawer| {
+            drawer.ambient_settings_presented(ctx, true)
+                || (drawer.ambient_settings_in_motion(ctx) && self.system.ambient_session_enabled())
+        });
+        self.ambient_owner_on_surface(app, ctx, qam).ok()
     }
 
     /// Same foreground/identity authority as ambient_owner, but expose why
     /// the surface cannot use its session. Never probe a disabled QA session.
     pub(in crate::bigpicture) fn ambient_owner_view(&self,app:&SteamApp,ctx:&egui::Context)
+        ->Result<(u64,u64,u64,u64),system::display_ergonomics::AmbientOwnerIssue>
+    {
+        self.ambient_owner_on_surface(app, ctx, false)
+    }
+
+    fn ambient_owner_on_surface(&self, app: &SteamApp, ctx: &egui::Context, quick_settings: bool)
         ->Result<(u64,u64,u64,u64),system::display_ergonomics::AmbientOwnerIssue>
     {
         use system::display_ergonomics::AmbientOwnerIssue as Issue;
@@ -9891,7 +9912,9 @@ impl BigPicture {
         if !app.ambient_root_foreground(ctx) || login==0 || !self.active || !self.is_steam_skin()
             || self.in_game() || self.playback!=Playback::Idle || app.state.playing.is_some()
             || app.state.launching.is_some() || self.is_shortcut_running() || self.magnifier_active
-            || self.menu.is_some() || self.quick_access.is_some() || self.reader_private_owner(ctx,app)
+            || self.menu.is_some() || (self.quick_access.is_some() && !quick_settings)
+            || (quick_settings && !quick_access::native_qam_uncovered(self, ctx))
+            || self.reader_private_owner(ctx,app)
             || app.recording_private_surface()
         {return Err(Issue::ForegroundRequired);}
         if qa_state::ui_enabled(ctx) {return Err(Issue::TestSession);}
@@ -9921,6 +9944,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let saver_pin_scope=system::family_pin::PinSessionScope::new(
         crate::offline_ui::session_owner(&app.state),app.state.launch_epoch);
     if app.bigpicture.pin_session_scope!=saver_pin_scope{
+        screen_saver::retire_replaced_root(app, ui);
         retire_saver_shots(ui.ctx());
     }
     if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
@@ -10023,12 +10047,25 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         let stamp=(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
         let retained=ui.is_visible() && ctx.current_pass_index()==0 && !ctx.will_discard()
             && ctx.data(|d|d.get_temp::<(u64,u64)>(ambient_frame_key()))==Some(stamp);
-        let owner=if retained {bp.ambient_owner(app,ctx)} else {None};
-        let display_page=matches!(bp.page(),Page::Settings) && bp.settings.is_section(settings::DISPLAY);
-        let (output,refreshing)=if owner.is_some() && (display_page || bp.system.ambient_session_enabled()){
+        let quick_settings = retained && bp.quick_access.as_ref()
+            .is_some_and(|drawer| drawer.ambient_settings_presented(ctx, false));
+        let transitioning = retained && !quick_settings && bp.system.ambient_session_enabled()
+            && bp.quick_access.as_ref().is_some_and(|drawer| drawer.ambient_settings_in_motion(ctx));
+        let owner = if retained {
+            bp.ambient_owner_on_surface(app, ctx, quick_settings || transitioning).ok()
+        } else { None };
+        let show_controls = quick_settings
+            || (bp.quick_access.is_none() && matches!(bp.page(),Page::Settings) && bp.settings.is_section(settings::DISPLAY));
+        let (output,refreshing)=if owner.is_some() && (show_controls || bp.system.ambient_session_enabled()){
             bp.ambient_output_status(ctx)
         }else{(None,false)};
-        bp.system.ambient_frame(owner,output,refreshing,display_page,ctx);
+        // Only a briefly moving launcher Quick Settings drawer can carry
+        // an already opted-in session without presenting its control. Pause
+        // writes until it settles; a definitively vetoed output still retires.
+        let (output, refreshing) = if transitioning && output.is_some() {
+            (None, true)
+        } else { (output, refreshing) };
+        bp.system.ambient_frame(owner,output,refreshing,show_controls,ctx);
     }
     // Keep anything that arrived meanwhile (it's empty unless Guide re-entered).
     bp.queued.append(&mut app.bigpicture.queued);
@@ -11378,12 +11415,19 @@ impl BigPicture {
         let movie_safe=self.startup_movie_surface_safe(app,ui,screen);
         let preview_visit=(self.page()==Page::Settings && self.settings.is_section(settings::APPEARANCE))
             .then_some(self.page_focus_epoch);
+        let mut movie_guide = None;
         if self.startup_movie.prepare(app,&ctx,movie_safe,preview_visit) {
             dispatch_accessibility_reader(focus::reader::revoke_frame(&ctx));
             settings::quick_chat_host::retire_for_cover(self,&ctx);
             let mut cancel=false;
+            let mut cover_guide = None;
             if ctx.current_pass_index()==0 && !ctx.will_discard() {
+                let native_guide = self.queued.contains(&Press::Guide);
+                let fresh_home = ctx.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Key {
+                    key: egui::Key::Home, pressed: true, repeat: false, modifiers, ..
+                } if *modifiers == egui::Modifiers::NONE)));
                 let presses=self.drain_pad_and_keys(&ctx,false);
+                cover_guide = self.startup_movie.guide_handoff(&presses, native_guide, fresh_home);
                 cancel=startup_movie::route_cover_presses(&presses, |press| {
                     self.apply_level_press(press, &ctx, now, false);
                 });
@@ -11404,6 +11448,7 @@ impl BigPicture {
                     });
                     self.queued.clear();self.pointer_hint=None;
                     self.focus.take_press();
+                    if result == startup_movie::FrameResult::Completed { movie_guide = cover_guide; }
                     if result==startup_movie::FrameResult::RestartIntro {self.entered_at=now;}
                     if result==startup_movie::FrameResult::PreviewFailed {
                         actions.push(Action::Toast(t!("Could not play startup movie.").to_owned()));
@@ -11721,6 +11766,9 @@ impl BigPicture {
         // chord on the focus-loss frame; it can never dispatch on that frame.
         let menu_route = menu_surface.filter(|_| !menu_fenced && !ctx.egui_wants_keyboard_input())
             .map(|owner| (owner, app.prefs.menu_chord_view(Some(owner))));
+        let movie_guide_safe = menu_route.is_some() && !root_return_replay && !self.launch_modal_owns_input();
+        let movie_guide = movie_guide.filter(|_| movie_guide_safe);
+        self.startup_movie.route_handed_off_home(app, &ctx, movie_guide_safe, movie_guide == Some(true));
         let menu_shortcut = menu_keys::take_scoped_press(&ctx,
             menu_route.as_ref().map(|(owner, view)| (*owner, &view.pair)))
             .filter(|_|self.queued.is_empty() && self.pointer_hint.is_none());
@@ -11799,6 +11847,15 @@ impl BigPicture {
             presses.insert(0,(shortcut,true));
             self.device=Device::Keyboard;
             self.flash=Some((shortcut,now));
+        }
+        if let Some(keyboard) = movie_guide {
+            // Same live ROOT frame only. The cover already retired the entire
+            // raw batch; pass just the qualified Guide to ordinary routing.
+            presses.retain(|(press, _)| *press != Press::Guide);
+            presses.insert(0, (Press::Guide, keyboard));
+            if !keyboard { self.gap6_keyboard_active = false; }
+            self.device = if keyboard { Device::Keyboard } else { Device::Pad };
+            self.flash = Some((Press::Guide, now));
         }
         if root_return_replay {
             // The previous pass of this frame already spent the navigation

@@ -2463,9 +2463,10 @@ fn draw_inner_with_open_scope(
     let anchor_key = Id::unique(("steam-home-recent-view-anchor", ui.ctx().viewport_id()));
     let carousel_pos = bp.scroller("steam-home-carousel").pos;
     let calibrated_layout = calibrated_css.filter(|_| input.odin_recents);
-    let layout = if let Some(css) = calibrated_layout {
+    let content_rect = ui.ctx().content_rect();
+    let layout_at = |carousel_pos| if let Some(css) = calibrated_layout {
         compute_home_carousel_layout_calibrated(
-            ui.ctx().content_rect(),
+            content_rect,
             view,
             top,
             model.carousel.len(),
@@ -2475,6 +2476,7 @@ fn draw_inner_with_open_scope(
     } else {
         compute_home_carousel_layout(view, top, model.carousel.len(), carousel_pos, s)
     };
+    let layout = layout_at(carousel_pos);
     let strip_avail_w = (view.width() - 2.0 * layout.gutter).max(1.0);
 
     // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
@@ -2517,16 +2519,17 @@ fn draw_inner_with_open_scope(
     let rail = layout.strip_rect.intersect(view).intersect(clip);
     // The fixed page viewport remains a valid vertical reveal target even when
     // the entire (content-relative) strip has scrolled outside it.
-    let card_view = Rect::from_min_max(
+    let card_view_for = |layout: &HomeCarouselLayout| Rect::from_min_max(
         pos2(layout.strip_rect.left().max(view.left()).max(clip.left()), view.top()),
         pos2(layout.strip_rect.right().min(view.right()).min(clip.right()), view.bottom()),
     );
+    let card_view = card_view_for(&layout);
     let focus_id_for = |card: &HomeCarouselCardLayout| if card.is_go_to_library {
         go_to_library_id()
     } else {
         model.carousel[card.index].focus_id
     };
-    let touch_id_for = |card: &HomeCarouselCardLayout| {
+    let touch_id_for = |card: &HomeCarouselCardLayout, rail: Rect| {
         let key = if card.is_go_to_library {
             focus_id_for(card)
         } else {
@@ -2537,7 +2540,9 @@ fn draw_inner_with_open_scope(
             bounds.right().to_bits(), bounds.bottom().to_bits()))
     };
     let card_at = |p| {
-        if rail.contains(p) { layout.cards.iter().find(|c| c.rect.contains(p)).map(touch_id_for) }
+        if rail.contains(p) {
+            layout.cards.iter().find(|c| c.rect.contains(p)).map(|card| touch_id_for(card, rail))
+        }
         else { None }
     };
     let tap_or_move_from_pad = other_pad_input || input.lb || input.rb || input.start
@@ -2573,31 +2578,62 @@ fn draw_inner_with_open_scope(
         ui.ctx().request_repaint();
     }
 
-    let sample = |index: usize| {
+    let visit = bp.page_focus_epoch;
+    let sample = |layout: &HomeCarouselLayout, card_view: Rect, index: usize| {
         let card = &model.carousel[index];
         let rect = layout.cards[index].rect;
         RecentRailAnchor {
-            owner: account, app: card.app_id, head: model.carousel[0].app_id, rank: index,
+            owner: account, app: card.app_id, focus: card.focus_id,
+            visit, covered: false, head: model.carousel[0].app_id, rank: index,
             left: rect.left() - card_view.left(), width: rect.width(), view: card_view.width(),
         }
     };
     let real_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
     let manual_rail = wheel_x != 0.0 || touch.block_click || touch.repaint;
     let can_anchor = enabled && real_pass && rail.is_positive() && !manual_rail && !bp.focus.by_pointer;
-    let restore_x = if can_anchor && bp.focus.last_dir.is_none()
-        && bp.scroller("steam-home-carousel").target == carousel_scroll_x
-    {
-        let saved = ui.ctx().data(|d| d.get_temp::<RecentRailAnchor>(anchor_key));
-        bp.focus.current.and_then(|id| model.carousel.iter().position(|card| card.focus_id == id))
-            .and_then(|index| saved?.restore(sample(index), carousel_scroll_x,
-                layout.content_width - strip_avail_w))
+    let entry_focus = bp.focus.current;
+    let entry_index = entry_focus.and_then(|id| model.carousel.iter().position(|card| card.focus_id == id));
+    let saved = ui.ctx().data(|d| d.get_temp::<RecentRailAnchor>(anchor_key));
+    let saved_in_scope = saved.filter(|a| a.owner == account).and_then(|anchor| {
+        model.carousel.iter().position(|card| card.app_id == anchor.app && card.focus_id == anchor.focus)
+            .map(|index| (anchor, index))
+    });
+    // News keeps its own page-stack focus. The last presented game can restore the
+    // rail and Hero as a visual owner, without claiming controller or pointer focus.
+    let passive_return = saved_in_scope
+        .filter(|(anchor, _)| anchor.returning(visit) && entry_index.is_none()
+            && entry_focus.is_some_and(|id| id != go_to_library_id()))
+        .map(|(_, index)| index);
+    let can_restore = enabled && real_pass && card_view.is_positive() && !manual_rail
+        && !bp.focus.by_pointer && bp.focus.last_dir.is_none()
+        && bp.scroller("steam-home-carousel").target == carousel_scroll_x;
+    let restore_x = if can_restore && (rail.is_positive() || passive_return.is_some()) {
+        entry_index.or(passive_return).and_then(|index| {
+            let (anchor, _) = saved_in_scope?;
+            let target = anchor.restore(sample(&layout, card_view, index), carousel_scroll_x,
+                layout.content_width - strip_avail_w)?;
+            Some((target, anchor.returning(visit)))
+        })
     } else { None };
-    if let Some(target) = restore_x {
-        // Keep the current draw's true geometry. Existing motion/presentation gates consume
-        // any simultaneous A or stale pointer release; no reveal synthesizes an activation.
-        bp.scroller("steam-home-carousel").target = target;
+    let relocated = restore_x.is_some_and(|(_, returning)| returning);
+    if let Some((target, _)) = restore_x {
+        let scroller = bp.scroller("steam-home-carousel");
+        scroller.target = target;
+        // A true return already has a trusted focus ID. Reflow before registration and
+        // paint rather than showing one frame at the old rank or waiting for easing.
+        if relocated {
+            scroller.pos = target;
+        }
         ui.ctx().request_repaint();
     }
+    let carousel_scroll_x = if relocated {
+        bp.scroller("steam-home-carousel").pos
+    } else {
+        carousel_scroll_x
+    };
+    let layout = if relocated { layout_at(carousel_scroll_x) } else { layout };
+    let rail = layout.strip_rect.intersect(view).intersect(clip);
+    let card_view = card_view_for(&layout);
 
     // Registration pass in reading order (`0..=game_count`).
     let mut registered: Vec<(HomeCarouselCardLayout, Id, Hit)> =
@@ -2613,10 +2649,11 @@ fn draw_inner_with_open_scope(
             else { HomeOpenTarget::Recent(model.carousel[card_layout.index].app_id) };
         let moving = {
             let sc = bp.scroller("steam-home-carousel");
-            sc.pos != sc.target || touch.x != 0.0 || touch.y != 0.0 || touch.repaint
+            relocated || sc.pos != sc.target || touch.x != 0.0 || touch.y != 0.0 || touch.repaint
         };
         let checked = home_open_item(bp, ui, focus_id, target, card_layout.rect, card_view, moving,
-            touch.block_click, touch.block_click, touch.tap == Some(touch_id_for(card_layout)));
+            touch.block_click, touch.block_click,
+            !relocated && touch.tap == Some(touch_id_for(card_layout, rail)));
         let mut hit = checked.hit;
         if checked.native_tap && action.is_none() {
             bp.focus.current = Some(focus_id);
@@ -2965,19 +3002,32 @@ fn draw_inner_with_open_scope(
     // prefetch and Hero must use the final card focus (not registration order).
     let focused_index = bp.focus.current.and_then(|focus|
         model.carousel.iter().position(|card| card.focus_id == focus && card.app_id != 0));
+    let returned_hero = passive_return.filter(|_| can_restore && entry_focus == bp.focus.current);
     if real_pass && enabled {
         let sc = bp.scroller("steam-home-carousel");
         let settled = sc.pos == carousel_scroll_x && sc.target == sc.pos;
-        if can_anchor && settled {
-            let seen = focused_index.map(sample).filter(|a| a.fully_visible());
+        let presented_owner = focused_index.or(returned_hero.filter(|_| hero_slot.is_some()));
+        if (can_anchor || returned_hero.is_some()) && settled && presented_owner.is_some() {
+            let seen = presented_owner.map(|index| sample(&layout, card_view, index))
+                .filter(|a| a.fully_visible());
             ui.ctx().data_mut(|d| {
                 if let Some(seen) = seen { d.insert_temp(anchor_key, seen); }
                 else { d.remove::<RecentRailAnchor>(anchor_key); }
             });
-        } else if manual_rail || bp.focus.by_pointer || focused_index.is_none() {
-            // A manual scroll owns the viewport, even after its wheel/touch comes to rest.
+        } else if manual_rail || bp.focus.by_pointer || saved_in_scope.is_none()
+            || focused_index.is_some_and(|index| saved_in_scope.is_some_and(|(_, old)| index != old))
+        {
+            // Manual scrolling or a different active game invalidates the former visual owner.
             ui.ctx().data_mut(|d| d.remove::<RecentRailAnchor>(anchor_key));
         }
+    } else if real_pass && home_under_drawer(bp) {
+        // Side drawers suspend Home without changing its page visit or owning its anchor.
+        ui.ctx().data_mut(|d| {
+            if let Some(mut anchor) = d.get_temp::<RecentRailAnchor>(anchor_key) {
+                anchor.covered = true;
+                d.insert_temp(anchor_key, anchor);
+            }
+        });
     }
     let art_interactive = home_art_interaction_allowed(bp, ui);
     if warm_home_art && real_pass && action != Some(HomeAction::OpenLibrary)
@@ -3039,7 +3089,8 @@ fn draw_inner_with_open_scope(
         let selected_focus = focused_index.filter(|_| art_interactive && visible);
         let animate = !input.reduced_motion && !hero_motion::power_saver();
         let mut shapes = Vec::with_capacity(3);
-        let uri = hero_motion::paint(ui, hero, &model.carousel, selected_focus, portrait_art,
+        let hero_focus = selected_focus.or(returned_hero.filter(|_| art_interactive && visible));
+        let uri = hero_motion::paint(ui, hero, &model.carousel, hero_focus, portrait_art,
             input.now, layout_css, visible, art_interactive, animate, bp.page_since.to_bits(), &mut shapes);
         if let Some((painter, slot)) = hero_slot {
             // Capsule glow remains a card-focus affordance, independent of the
@@ -6845,16 +6896,17 @@ mod tests {
         assert_eq!(bp.focus.current, Some(key));
         assert_eq!(draw(&mut bp, &model, 1.4, 1.5, true, false, false,
             vec![pointer(touch, false)]), None, "old release or held A must not open the new head");
-        for t in [1.5, 1.6, 1.7] {
-            assert_eq!(draw(&mut bp, &model, t, 1.5, false, false, false, vec![]), None);
-        }
         assert_eq!(bp.focus.current, Some(key));
         let pos = bp.scroller("steam-home-carousel").pos;
         let layout = compute_home_carousel_layout(view, view.top(), model.carousel.len(), pos, 1.5);
         let current = bp.focus.focused().unwrap().0;
-        assert_eq!(current, layout.cards[1].rect, "actual registered card is the original AppID");
+        assert_eq!(current, layout.cards[1].rect, "first returned paint registers the original AppID");
         assert!(layout.strip_rect.expand(0.005).contains_rect(current), "{current:?}");
         assert!(pos > 0.0, "inserting a new first card did not leave the old viewport stranded");
+        for t in [1.5, 1.6, 1.7] {
+            assert_eq!(draw(&mut bp, &model, t, 1.5, false, false, false, vec![]), None);
+            assert_eq!(bp.scroller("steam-home-carousel").pos, pos);
+        }
         assert_eq!(draw(&mut bp, &model, 1.8, 1.5, true, true, false, vec![]),
             Some(HomeAction::OpenGame(original)));
         model.carousel[1].status_label = "Refreshed status".into();
@@ -6863,6 +6915,27 @@ mod tests {
         assert_eq!(bp.scroller("steam-home-carousel").pos, pos);
         model.carousel[1].options_available = false;
         assert_eq!(draw(&mut bp, &model, 2.0, 1.5, false, false, true, vec![]), None);
+
+        // The news page returns to the article card, not to a recent-game card.
+        // Its parent should still keep the last carousel owner and placement.
+        let article = &model.news[0];
+        let news_focus = news_card_id(None, article);
+        let news_page = Page::News(article.app_id, article.post_index);
+        bp.focus.current = Some(news_focus);
+        assert_eq!(draw(&mut bp, &model, 2.1, 1.5, false, false, false, vec![]), None);
+        assert_eq!(bp.focus.current, Some(news_focus));
+        bp.open(news_page, 2.2);
+        let moved = model.carousel.remove(1);
+        model.carousel.insert(4, moved);
+        bp.back(2.3);
+        assert_eq!(bp.focus.current, Some(news_focus));
+        assert_eq!(draw(&mut bp, &model, 2.4, 1.5, false, false, false, vec![]), None);
+        assert_eq!(bp.focus.current, Some(news_focus), "visual restore never steals News focus");
+        let news_pos = bp.scroller("steam-home-carousel").pos;
+        let returned = compute_home_carousel_layout(view, view.top(), model.carousel.len(), news_pos, 1.5);
+        assert_eq!(model.carousel[4].app_id, original);
+        assert!(returned.strip_rect.expand(0.005).contains_rect(returned.cards[4].rect));
+        assert!((returned.cards[4].rect.left() - current.left()).abs() <= 0.005);
     }
 
     #[test]

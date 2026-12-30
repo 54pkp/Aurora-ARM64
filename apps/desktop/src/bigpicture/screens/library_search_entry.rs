@@ -775,7 +775,7 @@ impl<'a> AllProjection<'a> {
             cache.order(query, &ids, &rows,
                 || crate::bigpicture::search_rank::ranked_admitted_indices(query, &rows))
         };
-        reorder_admitted(&mut self.cards, order.iter().copied());
+        order.apply(&mut self.cards);
     }
 }
 
@@ -3808,7 +3808,10 @@ impl Entry {
             let mut cards: Vec<UnifiedCard<'_>> = Vec::new();
             let lib_games = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.games));
             let lib_tools = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.tools));
-            if self.ext.tab != SearchTab::All || query_empty {
+            // An unchanged visit may return from another tab without sorting
+            // All again. prepare clears on edits/owner changes; the memo still
+            // requires exact live identities and rank inputs before applying.
+            if query_empty {
                 self.ext.all_rank.clear();
             }
             match self.ext.tab {

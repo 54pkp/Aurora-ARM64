@@ -1005,6 +1005,7 @@ pub(super) fn open_detail_stop(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
     bp.open_menu(f.now);
     if let Some(menu) = &mut bp.menu {
         menu.capture_parent_focus(origin);
+        menu.stop_parent_scope = Some(scope);
         menu.set_view(View::ConfirmStop(id));
         menu.stop_review = Some(StopReview { scope, route, from_detail: true, force_quit: None, opened: f.now,
             opened_frame: ui.ctx().cumulative_frame_nr(), presented: None });
@@ -1037,6 +1038,7 @@ pub(super) fn open_force_quit(bp: &mut BigPicture, ui: &Ui, app: &super::SteamAp
     bp.force_quit = Some(admission);
     if let Some(menu) = &mut bp.menu {
         menu.capture_parent_focus(origin);
+        menu.stop_parent_scope = Some(admission.scope);
         menu.set_view(View::ConfirmStop(id));
         menu.stop_review = Some(StopReview { scope: admission.scope, route, from_detail: false,
             force_quit: Some(admission.ticket), opened: now,
@@ -1436,6 +1438,8 @@ pub struct Menu {
     running_recorder: RunningRecorder,
     running_notes: Option<RunningNotesEditor>,
     stop_review: Option<StopReview>,
+    // Focus restoration outlives the destructive review, but still belongs to its exact opener.
+    stop_parent_scope: Option<StopScope>,
     force_cancel_pending: Option<client::ForceExitReviewTicket>,
     desktop_switch: Option<DesktopSwitchReview>,
     pad_target: Option<Id>,
@@ -1499,6 +1503,10 @@ impl Menu {
         }
     }
 
+    fn take_force_cancel_command(&mut self) -> Option<Command> {
+        self.force_cancel_pending.take().map(|ticket| Command::CancelForceExitReview { ticket })
+    }
+
     pub fn new(now: f64) -> Self {
         let mut focus = Focus::default();
         focus.current = Some(View::Main.default_item());
@@ -1506,6 +1514,7 @@ impl Menu {
             view: View::Main,
             guide_pin_fence: None,
             stop_review: None,
+            stop_parent_scope: None,
             force_cancel_pending: None,
             stop_from_running_menu: false,
             running_notes: None,
@@ -1566,10 +1575,13 @@ impl Menu {
         let mut next = Self::new(now);
         if let Some(previous) = previous && let Some(closed_at) = previous.closing {
             next.slide = previous.slide.reverse_close(now, closed_at, Self::slide_secs(steam_skin));
+            // A rapid reopen must not discard a pending, one-shot revocation.
+            next.force_cancel_pending = previous.force_cancel_pending;
             // Reopen the Main view, not a dismissed review/child. The covered
             // page still owns its original restore anchor until a real close.
             if !previous.navigated && previous.settings_power_origin.is_none() {
                 next.parent_focus = previous.parent_focus;
+                next.stop_parent_scope = previous.stop_parent_scope;
                 next.parent_scope = previous.parent_scope;
                 next.parent_retired = previous.parent_retired;
                 // A rapid reverse-close is still the same root menu. Keep
@@ -1606,6 +1618,16 @@ impl Menu {
     fn capture_parent_focus(&mut self, current: Option<Id>) {
         if !self.parent_retired && self.parent_focus.is_none() && self.settings_power_origin.is_none() {
             self.parent_focus = current;
+        }
+    }
+
+    fn observe_stop_parent_scope(&mut self, live: Option<StopScope>, current: &mut Option<Id>) {
+        let Some(expected) = self.stop_parent_scope else { return; };
+        if live == Some(expected) { return; }
+        self.stop_parent_scope = None;
+        self.parent_retired = true;
+        if let Some(opener) = self.parent_focus.take() && *current == Some(opener) {
+            *current = None;
         }
     }
 
@@ -3749,8 +3771,8 @@ pub(super) fn show_with_picture_scale(
     let Some(mut menu) = bp.menu.take() else {
         return;
     };
-    if let Some(ticket) = menu.force_cancel_pending.take() {
-        f.app.client.send(client::Command::CancelForceExitReview { ticket });
+    if let Some(command) = menu.take_force_cancel_command() {
+        f.app.client.send(command);
     }
     if let Some(fence) = &menu.guide_pin_fence {
         use super::focus_arbitrator::ForegroundLayer;
@@ -3788,6 +3810,10 @@ pub(super) fn show_with_picture_scale(
         // No refocus on a different page/account; dropping the open review revokes.
         menu.navigated=true;ui.ctx().request_repaint();return;
     }
+    // B can retire the command before this draw. Recheck the separate
+    // focus anchor even if this is the first paint or a reverse-close.
+    let live_stop_parent = menu.stop_parent_scope.and_then(|scope| StopScope::current(bp, f, scope.app));
+    menu.observe_stop_parent_scope(live_stop_parent, &mut bp.focus.current);
     let parent_scope = menu_parent_scope(bp, f, ui.ctx());
     menu.observe_parent_scope(parent_scope, &mut bp.focus.current);
     let steam_skin = is_steam_skin(ui.ctx());
@@ -3894,11 +3920,13 @@ pub(super) fn show_with_picture_scale(
         i.viewport().focused != Some(false) && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
     });
     if !focused {
-        if let Some(command) = menu.stop_review.and_then(|review| review.route.cancel_command()) {
-            f.app.client.send(command);
+        if menu.is_force_quit() {
             menu.retire_stale_stop_review(false, false);
         }
         menu.blur();
+        if let Some(command) = menu.take_force_cancel_command() {
+            f.app.client.send(command);
+        }
         if menu.view == View::Power && menu.guide_power_scope.is_some() {
             // A held pointer from the unfocused visit cannot cancel the
             // fresh presentation when the window becomes focused again.
@@ -3966,12 +3994,10 @@ pub(super) fn show_with_picture_scale(
         let live = StopScope::current(bp, f, id);
         let scope_current = menu.stop_review.is_some_and(|r| live == Some(r.scope) && r.source_current(bp));
         let route_current = menu.stop_review.is_some_and(|r| r.route.is_current(&f.app.state, id));
-        if !scope_current || !route_current {
-            if let Some(command) = menu.stop_review.and_then(|review| review.route.cancel_command()) {
-                f.app.client.send(command);
-            }
-        }
         menu.retire_stale_stop_review(scope_current, route_current);
+        if let Some(command) = menu.take_force_cancel_command() {
+            f.app.client.send(command);
+        }
     }
     let was_power_review=matches!(menu.view,View::ConfirmSystem(_));
     let mut ready=!retired&&menu.review(&review_state,bp.in_game());
@@ -4488,10 +4514,10 @@ pub(super) fn show_with_picture_scale(
             ui.ctx().request_repaint();
         }
         Some(MenuAction::Cancel) => {
-            if let Some(command) = menu.stop_review.and_then(|review| review.route.cancel_command()) {
+            menu.leave_to_parent();
+            if let Some(command) = menu.take_force_cancel_command() {
                 f.app.client.send(command);
             }
-            menu.leave_to_parent();
             ui.ctx().request_repaint();
         }
         Some(MenuAction::System(action)) => {
@@ -4764,8 +4790,8 @@ pub(super) fn show_with_picture_scale(
     if active && menu.closing.is_some() {
         ui.ctx().request_repaint();
     }
-    if let Some(ticket) = menu.force_cancel_pending.take() {
-        f.app.client.send(client::Command::CancelForceExitReview { ticket });
+    if let Some(command) = menu.take_force_cancel_command() {
+        f.app.client.send(command);
     }
     bp.menu = Some(menu);
 }
@@ -6383,9 +6409,10 @@ fn show_steam_modal(
     };
 
     if focused && dismissed_outside {
-        let cancel = menu.stop_review.and_then(|review| review.route.cancel_command());
         if menu.dismiss_outside(now) {
-            if let Some(command) = cancel { f.app.client.send(command); }
+            if let Some(command) = menu.take_force_cancel_command() {
+                f.app.client.send(command);
+            }
             ui.ctx().request_repaint();
         }
     }
@@ -7546,6 +7573,50 @@ mod power_tests {
             assert_eq!(menu.parent_focus, same_scope.then_some(opener));
             assert!(menu.confirmed_stop(42, &state, 120.0, true).is_none());
         }
+    }
+
+    #[test]
+    fn w52_exit_back_before_paint_retains_only_exact_return_owner() {
+        let scope = StopScope { owner: 7, login: 9, instance: 2, app: 42,
+            playing_revision: 3, visit: 4, page: 5 };
+        let opener = menu_id("synthetic-detail-exit-opener");
+        let unrelated = menu_id("new-owner-focus");
+        for (live, survives) in [
+            (None, false),
+            (Some(StopScope { app: 43, ..scope }), false),
+            (Some(StopScope { playing_revision: 4, ..scope }), false),
+            (Some(StopScope { instance: 6, ..scope }), false),
+            (Some(scope), true),
+        ] {
+            let mut m = Menu::new(0.0);
+            m.capture_parent_focus(Some(opener));
+            m.stop_parent_scope = Some(scope);
+            m.set_view(View::ConfirmStop(42));
+            m.stop_review = Some(StopReview { scope, route: GameStopReview::Legacy,
+                from_detail: true, force_quit: None, opened: 0.0, opened_frame: 0, presented: None });
+            m.input(&[(Press::A, false), (Press::B, false)], 0.1);
+            assert!(m.stop_review.is_none() && m.closing.is_some());
+            assert!(m.parent_scope.is_none(), "Back preceded the first paint");
+            let mut current = Some(opener);
+            m.observe_stop_parent_scope(live, &mut current);
+            assert_eq!(current, survives.then_some(opener));
+            let mut current = Some(unrelated);
+            m.restore_parent_focus(&mut current);
+            assert_eq!(current, Some(if survives { opener } else { unrelated }));
+        }
+
+        // A Guide reverse-close borrows the old bookmark but cannot transfer
+        // it to a replacement launch, and an old confirm edge is fenced.
+        let mut m = Menu::new(0.0);
+        m.capture_parent_focus(Some(opener));
+        m.stop_parent_scope = Some(scope);
+        m.closing = Some(0.1);
+        let mut reopened = Menu::open_from(Some(m), 0.11, true);
+        let mut current = Some(opener);
+        reopened.observe_stop_parent_scope(None, &mut current);
+        reopened.restore_parent_focus(&mut current);
+        assert_eq!(current, None);
+        assert!(reopened.running_back_wait_for_draw && reopened.wait_pointer_up);
     }
 
     #[test]

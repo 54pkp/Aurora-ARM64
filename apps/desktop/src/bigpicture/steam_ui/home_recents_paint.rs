@@ -655,6 +655,9 @@ fn paint_home_library_tail(p: &Painter, shown: Rect, focused: bool, s: f32, labe
 struct RecentRailAnchor {
     owner: Option<(SteamId, u64)>,
     app: AppId,
+    focus: Id,
+    visit: u64,
+    covered: bool,
     head: AppId,
     rank: usize,
     left: f32,
@@ -663,6 +666,10 @@ struct RecentRailAnchor {
 }
 
 impl RecentRailAnchor {
+    fn returning(self, visit: u64) -> bool {
+        self.visit != visit || self.covered
+    }
+
     fn fully_visible(self) -> bool {
         self.view.is_finite() && self.width.is_finite() && self.width > 0.0
             && self.left.is_finite() && self.left >= -0.005
@@ -670,7 +677,8 @@ impl RecentRailAnchor {
     }
 
     fn restore(self, next: Self, pos: f32, max: f32) -> Option<f32> {
-        if self.app == 0 || self.app != next.app || self.owner != next.owner || !self.fully_visible()
+        if self.app == 0 || self.app != next.app || self.focus != next.focus
+            || self.owner != next.owner || !self.fully_visible()
             || !next.left.is_finite() || !next.width.is_finite() || next.width <= 0.0
             || !next.view.is_finite() || next.view <= 0.0 || !pos.is_finite() || !max.is_finite()
         {
@@ -679,7 +687,8 @@ impl RecentRailAnchor {
         // A cover upgrade and a reorder between already-visible portraits do not move the view.
         // A changed leading card or scale does: keep the same fractional leading margin of
         // the focused game. Also rescue a card that moved outside the view at unchanged count.
-        if self.head == next.head && (self.width - next.width).abs() <= 0.005 && (self.view - next.view).abs() <= 0.005
+        if !self.returning(next.visit) && self.head == next.head
+            && (self.width - next.width).abs() <= 0.005 && (self.view - next.view).abs() <= 0.005
             && (self.rank == next.rank || next.fully_visible())
         {
             return None;
@@ -699,7 +708,8 @@ mod home_recents_paint_tests {
     #[test]
     fn w52_recent_viewport_preserves_position_only_for_the_same_selected_game() {
         let old = RecentRailAnchor {
-            owner: Some((7, 3)), app: 42, head: 42, rank: 0, left: 0.0, width: 460.0, view: 800.0,
+            owner: Some((7, 3)), app: 42, focus: Id::new(42), visit: 10, covered: false,
+            head: 42, rank: 0, left: 0.0, width: 460.0, view: 800.0,
         };
         let portrait = RecentRailAnchor { head: 99, rank: 1, left: 472.0, width: 146.0, ..old };
         assert_eq!(old.restore(portrait, 0.0, 1300.0), Some(472.0));
@@ -716,6 +726,26 @@ mod home_recents_paint_tests {
         assert_eq!(center.restore(RecentRailAnchor { owner: Some((7, 4)), ..gone_right }, 100.0, 1350.0), None);
         assert_eq!(RecentRailAnchor { left: -40.0, ..center }.restore(gone_right, 100.0, 1350.0),
             None, "do not undo a deliberately clipped manual position");
+    }
+
+    #[test]
+    fn w52_recent_return_preserves_origin_only_for_the_original_shortcut() {
+        let key = Id::new(("shortcut", 0x8000_002au32));
+        let saved = RecentRailAnchor {
+            owner: Some((7, 3)), app: 0x8000_002a, focus: key, visit: 10, covered: false,
+            head: 99, rank: 2, left: 260.0, width: 180.0, view: 700.0,
+        };
+        let current = RecentRailAnchor { left: 640.0, ..saved };
+        assert_eq!(saved.restore(current, 0.0, 1300.0), None, "ordinary same-rank draw");
+        assert_eq!(saved.restore(RecentRailAnchor { visit: 12, ..current }, 0.0, 1300.0),
+            Some(380.0), "the child page can reset the scroller without changing the order");
+        let drawer = RecentRailAnchor { covered: true, ..saved };
+        let visible_reorder = RecentRailAnchor { rank: 3, left: 440.0, ..saved };
+        assert_eq!(drawer.restore(visible_reorder, 0.0, 1300.0), Some(180.0));
+        assert_eq!(drawer.restore(saved, 100.0, 1300.0), None, "unchanged return does not move");
+        assert_eq!(drawer.restore(RecentRailAnchor { focus: Id::new("replacement"), ..current },
+            0.0, 1300.0), None);
+        assert_eq!(drawer.restore(RecentRailAnchor { app: 42, ..current }, 0.0, 1300.0), None);
     }
 
     #[test]
