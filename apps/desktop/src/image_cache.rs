@@ -63,8 +63,39 @@ const OVERSIZE_ERROR: &str = "image exceeds 32 MiB Ready byte budget";
 static WRITES_SINCE_TRIM: AtomicUsize = AtomicUsize::new(0);
 static TRIM_RUNNING: AtomicBool = AtomicBool::new(false);
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
-static DISK_LOADS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Weak<()>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct DiskLoads {
+    owners: HashMap<PathBuf, Weak<()>>,
+    clearing: HashSet<PathBuf>,
+}
+
+impl DiskLoads {
+    fn clearing_path(&self, path: &Path) -> bool {
+        self.clearing.iter().any(|dir| path.starts_with(dir))
+    }
+
+    fn overlapping_clear(&self, dir: &Path) -> bool {
+        self.clearing.iter().any(|other| dir.starts_with(other) || other.starts_with(dir))
+    }
+}
+
+static DISK_LOADS: std::sync::LazyLock<Mutex<DiskLoads>> =
+    std::sync::LazyLock::new(|| Mutex::new(DiskLoads::default()));
+static DISK_LOADS_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn wait_for_disk_change(state: MutexGuard<'_, DiskLoads>) -> MutexGuard<'_, DiskLoads> {
+    DISK_LOADS_CHANGED.wait(state).unwrap_or_else(|e| e.into_inner())
+}
+
+/// Read probes are already on the blocking pool. A post-fence cold read
+/// must not see files which the clear has not finished removing. No UI
+/// admission or independent directory waits on the clearing directory.
+fn wait_for_disk_read(path: &Path) {
+    let mut state = lock_unpoisoned(&DISK_LOADS);
+    while state.clearing_path(path) {
+        state = wait_for_disk_change(state);
+    }
+}
 
 type LiveLoads = Arc<Mutex<HashMap<String, Weak<()>>>>;
 
@@ -87,7 +118,7 @@ impl FetchTicket {
         let mut map = lock_unpoisoned(live);
         map.insert(uri.to_owned(), Arc::downgrade(&token));
         if let Some(path) = &disk {
-            lock_unpoisoned(&DISK_LOADS).insert(path.clone(), Arc::downgrade(&token));
+            lock_unpoisoned(&DISK_LOADS).owners.insert(path.clone(), Arc::downgrade(&token));
         }
         Arc::new(Self { uri: uri.into(), disk, live: Arc::clone(live), token })
     }
@@ -96,13 +127,38 @@ impl FetchTicket {
         owns_fetch(&lock_unpoisoned(&self.live), self.uri.as_str(), &self.token)
     }
 
+    /// Called only by blocking workers. A new generation may register while
+    /// deletion is paused, but it cannot stage or commit into that directory
+    /// until the fence is complete. An already-retired owner rejects immediately.
+    fn wait_for_disk_write(&self, path: &Path) -> bool {
+        if self.disk.as_deref() != Some(path) {
+            return false;
+        }
+        let mut disk = lock_unpoisoned(&DISK_LOADS);
+        loop {
+            if !owns_fetch(&disk.owners, path, &self.token) {
+                return false;
+            }
+            if !disk.clearing_path(path) {
+                return true;
+            }
+            // Never hold the context's live/entries locks across this wait.
+            disk = wait_for_disk_change(disk);
+        }
+    }
+
     fn commit_disk<T>(&self, path: &Path, commit: impl FnOnce() -> T) -> Option<T> {
+        if !self.wait_for_disk_write(path) {
+            return None;
+        }
         let live = lock_unpoisoned(&self.live);
         if !owns_fetch(&live, self.uri.as_str(), &self.token) {
             return None;
         }
         let disk = lock_unpoisoned(&DISK_LOADS);
-        if self.disk.as_deref() != Some(path) || !owns_fetch(&disk, path, &self.token) {
+        // A subsequent clear retires this owner before releasing the state
+        // lock, so an intervening clear or replacement cannot resurrect it.
+        if disk.clearing_path(path) || !owns_fetch(&disk.owners, path, &self.token) {
             return None;
         }
         // Release both guards only after publication; forget and a replacement
@@ -122,8 +178,8 @@ impl Drop for FetchTicket {
         }
         if let Some(path) = &self.disk {
             let mut disk = lock_unpoisoned(&DISK_LOADS);
-            if owns_fetch(&disk, path.as_path(), &self.token) {
-                disk.remove(path);
+            if owns_fetch(&disk.owners, path.as_path(), &self.token) {
+                disk.owners.remove(path);
             }
         }
     }
@@ -264,14 +320,37 @@ pub fn clear(ctx: &egui::Context) {
     });
 }
 
-/// Multiple contexts share cache paths. No old ticket may commit during or
-/// after a clear; a newly registered ticket waits for the disk boundary.
+/// Keep the directory fence active until recursive I/O finishes, including
+/// unwinding, while permitting synchronous registration in all contexts.
+struct DiskClearFence(PathBuf);
+
+impl DiskClearFence {
+    fn begin(dir: &Path) -> Self {
+        let mut disk = lock_unpoisoned(&DISK_LOADS);
+        // Overlapping recursive clears are serialized; disjoint directories
+        // need no shared I/O exclusion. This wait is on the clear worker only.
+        while disk.overlapping_clear(dir) {
+            disk = wait_for_disk_change(disk);
+        }
+        disk.owners.retain(|path, _| !path.starts_with(dir));
+        disk.clearing.insert(dir.to_owned());
+        Self(dir.to_owned())
+    }
+}
+
+impl Drop for DiskClearFence {
+    fn drop(&mut self) {
+        lock_unpoisoned(&DISK_LOADS).clearing.remove(&self.0);
+        DISK_LOADS_CHANGED.notify_all();
+    }
+}
+
+/// Multiple contexts share cache paths. Old owners are retired at the
+/// fence's start. New owners can register immediately; only their blocking
+/// disk work waits for the end of their own directory's clear.
 fn with_retired_disk_loads<T>(dir: &Path, clear: impl FnOnce() -> T) -> T {
-    let mut disk = lock_unpoisoned(&DISK_LOADS);
-    disk.retain(|path, _| !path.starts_with(dir));
-    let output = clear();
-    drop(disk);
-    output
+    let _fence = DiskClearFence::begin(dir);
+    clear()
 }
 
 /// Release in-memory GPU textures, decoded images, and cached bytes before
@@ -689,10 +768,14 @@ impl BytesLoader for ImageCache {
             let disk = tokio::task::spawn_blocking(move || {
                 let _disk_slot = disk_slot;
                 // The blocking pool can queue even after admission. A retired
-                // card's probe need not reopen the disk cache when dequeued.
-                if disk_generation.load(Ordering::Acquire) != load_epoch || !disk_ticket.upgrade().is_some_and(|ticket| ticket.active()) {
-                    return DiskHit::Retired;
-                }
+                // card's probe need not wait for clearing or reopen the disk.
+                let active = || disk_generation.load(Ordering::Acquire) == load_epoch
+                    && disk_ticket.upgrade().is_some_and(|ticket| ticket.active());
+                if !active() { return DiskHit::Retired; }
+                // A cold registration never waits on the UI thread. Any
+                // same-directory clear delays the actual blocking read here.
+                wait_for_disk_read(&probe_path);
+                if !active() { return DiskHit::Retired; }
                 use std::io::Read as _;
                 if let Ok(mut file) = std::fs::File::open(&probe_path) {
                     // Check freshness on the open image, not a second lookup
@@ -839,6 +922,13 @@ impl BytesLoader for ImageCache {
                             let publication = tokio::task::spawn_blocking(move || {
                                 if !permit.active() { return None; }
                                 let header = ArtworkHeader::inspect(&disk_bytes);
+                                // Staging must not happen inside a clear that
+                                // the new owner registered during. A retired
+                                // disk owner still may serve its own live RAM.
+                                if !permit.wait_for_disk_write(&write_path) {
+                                    return Some((false, header));
+                                }
+                                if !permit.active() { return None; }
                                 if let Some(parent) = write_path.parent() {
                                     let _ = std::fs::create_dir_all(parent);
                                 }
@@ -952,7 +1042,7 @@ struct TextureUse {
 
 #[derive(Default)]
 struct TextureLru {
-    used: HashMap<String, TextureUse>,
+    used: crate::sized_images::CoverEntries<TextureUse>,
     current_pass: u64,
     touch_seq: u64,
 }
@@ -1031,7 +1121,7 @@ impl TextureLru {
         let mut seen = HashSet::new();
         let mut costs = HashMap::with_capacity(self.used.len());
         let mut sum = 0usize;
-        for (uri, entry) in &self.used {
+        for (uri, entry) in self.used.iter() {
             let mut group = 0usize;
             for &id in &entry.handles {
                 if !seen.insert(id) {
@@ -1380,7 +1470,7 @@ impl UnloadUnused {
             return lru.lend_linear(uri, id, std::time::Instant::now())
                 .then_some(egui::load::SizedTexture::new(id, size));
         }
-        let (owner, id, size) = lru.used.iter().filter_map(|(owner, entry)| {
+        let (owner, id, size) = lru.used.candidates(cover.source).filter_map(|(owner, entry)| {
             let bucket = cover.nearby(owner)?;
             let id = entry.linear_id?;
             let meta = manager.meta(id)?;
@@ -2173,13 +2263,13 @@ mod tests {
         assert!(matches!(cache.load(&ctx, saved), Ok(BytesPoll::Pending {..})));
         // No write ticket for the suppressed remote path: only disk read may start.
         let path = cache.dir.join(ImageCache::key(saved));
-        assert!(!lock_unpoisoned(&DISK_LOADS).contains_key(&path));
+        assert!(!lock_unpoisoned(&DISK_LOADS).owners.contains_key(&path));
         // Explicit failed-source forget allows a new probe/request.
         cache.forget(miss);
         assert_eq!(lock_unpoisoned(&cache.oversize).lookup(miss, now), None);
         assert!(matches!(cache.load(&ctx, miss), Ok(BytesPoll::Pending {..})));
         let path = cache.dir.join(ImageCache::key(miss));
-        assert!(lock_unpoisoned(&DISK_LOADS).contains_key(&path));
+        assert!(lock_unpoisoned(&DISK_LOADS).owners.contains_key(&path));
         cache.forget_all();
         assert!(lock_unpoisoned(&cache.entries).is_empty());
         assert!(lock_unpoisoned(&cache.oversize).entries.is_empty());
@@ -2470,6 +2560,156 @@ mod tests {
         let fresh=FetchTicket::register(&two,"synthetic:new",Some(removed.clone()));
         assert_eq!(fresh.commit_disk(&removed,||2),Some(2));
         assert_eq!(old.commit_disk(&removed,||3),None);
+    }
+
+    #[test]
+    fn clear_fence_does_not_block_unrelated_ui_load() {
+        // No filesystem access: the clear body is a paused synthetic gate.
+        // The actual unrelated ImageCache::load uses an undriven runtime and
+        // absent HTTP clients, so its synchronous registration is exercised
+        // but its disk/network task can never run.
+        use std::sync::mpsc;
+        let root = PathBuf::from("m29k-clear-fence-fixture");
+        let other_dir = PathBuf::from("m29k-unrelated-cache-fixture");
+        let uri = "https://example.invalid/m29k/cover.png";
+        let path = root.join(ImageCache::key(uri));
+        let old_live: LiveLoads = Default::default();
+        let new_live: LiveLoads = Default::default();
+        let old = FetchTicket::register(&old_live, uri, Some(path.clone()));
+        let published = AtomicUsize::new(1); // fake pre-clear disk generation
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (unrelated_tx, unrelated_rx) = mpsc::channel();
+        let (retired_tx, retired_rx) = mpsc::channel();
+        let (registered_tx, registered_rx) = mpsc::channel();
+        let (committed_tx, committed_rx) = mpsc::channel();
+        let (read_started_tx, read_started_rx) = mpsc::channel();
+        let (read_done_tx, read_done_rx) = mpsc::channel();
+        let (stage_started_tx, stage_started_rx) = mpsc::channel();
+        let (stage_done_tx, stage_done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let clear_root = root.clone();
+            let publication = &published;
+            let clearing = scope.spawn(move || with_retired_disk_loads(&clear_root, || {
+                entered_tx.send(()).unwrap();
+                // Bounded even if an assertion or the old global-lock bug
+                // would otherwise prevent the test from releasing the gate.
+                release_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+                publication.store(0, Ordering::Release); // synthetic deletion
+            }));
+            entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+            let unrelated = scope.spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let ctx = egui::Context::default();
+                let cache = ImageCache {
+                    dir: other_dir,
+                    rt: rt.handle().clone(), http: None,
+                    trusted_http: TrustedHttpsClient { client: None, proxy: None },
+                    slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
+                    disk_slots: Arc::new(tokio::sync::Semaphore::new(DISK_PARALLEL)),
+                    admitted: Arc::new(tokio::sync::Semaphore::new(MAX_LOAD_JOBS)),
+                    entries: Default::default(), oversize: Default::default(),
+                    generation: Arc::new(AtomicU64::new(0)), live_loads: Default::default(),
+                };
+                let returned = matches!(cache.load(&ctx, uri), Ok(BytesPoll::Pending { .. }))
+                    && matches!(lock_unpoisoned(&cache.entries).get(uri), Some(Entry::Pending))
+                    && lock_unpoisoned(&DISK_LOADS).owners.contains_key(&cache.dir.join(ImageCache::key(uri)));
+                unrelated_tx.send(returned).unwrap();
+                cache.forget_all();
+                drop(rt);
+            });
+            let old_path = path.clone();
+            let retired = scope.spawn(move || {
+                let result = old.commit_disk(&old_path, || panic!("retired owner must not write"));
+                retired_tx.send(result == None::<()>).unwrap();
+                old
+            });
+            let fresh_path = path.clone();
+            let publication = &published;
+            let fresh_writer = scope.spawn(move || {
+                let fresh = FetchTicket::register(&new_live, uri, Some(fresh_path.clone()));
+                registered_tx.send(()).unwrap();
+                // Direct publication (also used for missing markers and
+                // revalidation touches) must wait without a staging call.
+                let result = fresh.commit_disk(&fresh_path, || {
+                    assert_eq!(publication.load(Ordering::Acquire), 0);
+                    publication.store(2, Ordering::Release);
+                }).is_some();
+                committed_tx.send(result).unwrap();
+                fresh
+            });
+            let read_path = path.clone();
+            let reader = scope.spawn(move || {
+                read_started_tx.send(()).unwrap();
+                wait_for_disk_read(&read_path);
+                read_done_tx.send(()).unwrap();
+            });
+
+            let stage_path = root.join("synthetic-stage");
+            let stager = scope.spawn(move || {
+                let live: LiveLoads = Default::default();
+                let ticket = FetchTicket::register(&live, "synthetic:stage", Some(stage_path.clone()));
+                stage_started_tx.send(()).unwrap();
+                stage_done_tx.send(ticket.wait_for_disk_write(&stage_path)).unwrap();
+            });
+
+            // Capture all observations before releasing the pause. Always
+            // release before asserting, even if the old implementation stalls.
+            let early_ui = unrelated_rx.recv_timeout(Duration::from_secs(2));
+            let early_old = retired_rx.recv_timeout(Duration::from_secs(2));
+            let early_registered = registered_rx.recv_timeout(Duration::from_secs(2));
+            let early_read_started = read_started_rx.recv_timeout(Duration::from_secs(2));
+            let early_stage_started = stage_started_rx.recv_timeout(Duration::from_secs(2));
+            let early_commit = committed_rx.recv_timeout(Duration::from_millis(100));
+            let early_read_done = read_done_rx.recv_timeout(Duration::from_millis(100));
+            let early_stage_done = stage_done_rx.recv_timeout(Duration::from_millis(100));
+            let before_clear = published.load(Ordering::Acquire);
+            release_tx.send(()).unwrap();
+
+            clearing.join().unwrap();
+            unrelated.join().unwrap();
+            let old = retired.join().unwrap();
+            let fresh = fresh_writer.join().unwrap();
+            reader.join().unwrap();
+            stager.join().unwrap();
+            assert!(matches!(early_ui, Ok(true)), "cold unrelated UI load blocked behind recursive clear");
+            assert!(matches!(early_old, Ok(true)), "retired disk ticket did not reject before clear finished");
+            assert!(early_registered.is_ok(), "new same-path registration blocked UI");
+            assert!(early_read_started.is_ok());
+            assert!(early_stage_started.is_ok());
+            assert!(matches!(early_commit, Err(mpsc::RecvTimeoutError::Timeout)), "new generation committed inside clear");
+            assert!(matches!(early_read_done, Err(mpsc::RecvTimeoutError::Timeout)), "post-fence read crossed active clear");
+            assert!(matches!(early_stage_done, Err(mpsc::RecvTimeoutError::Timeout)), "new generation staged inside clear");
+            assert_eq!(before_clear, 1);
+            assert_eq!(committed_rx.recv_timeout(Duration::from_secs(1)).unwrap(), true);
+            assert!(read_done_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+            assert_eq!(stage_done_rx.recv_timeout(Duration::from_secs(1)).unwrap(), true);
+            assert_eq!(published.load(Ordering::Acquire), 2, "clear must not delete the new generation");
+            assert_eq!(old.commit_disk(&path, || panic!("old owner resurrected")), None::<()>);
+            drop(old);
+            assert_eq!(fresh.commit_disk(&path, || 3), Some(3), "old ticket drop cannot retire replacement");
+        });
+    }
+
+    #[test]
+    fn clear_fence_unwind_releases_directory_without_reviving_old_owner() {
+        let root = PathBuf::from("m29k-clear-unwind-fixture");
+        let uri = "synthetic:unwind";
+        let path = root.join("cover");
+        let live: LiveLoads = Default::default();
+        let old = FetchTicket::register(&live, uri, Some(path.clone()));
+        let was_active = AtomicBool::new(false);
+        let result = std::panic::catch_unwind(|| with_retired_disk_loads(&root, || {
+            was_active.store(lock_unpoisoned(&DISK_LOADS).clearing_path(&path), Ordering::Release);
+            panic!("synthetic clear failure");
+        }));
+        assert!(result.is_err());
+        assert!(was_active.load(Ordering::Acquire));
+        assert!(!lock_unpoisoned(&DISK_LOADS).clearing_path(&path));
+        assert_eq!(old.commit_disk(&path, || panic!("old owner revived")), None::<()>);
+        let fresh = FetchTicket::register(&live, uri, Some(path.clone()));
+        assert_eq!(fresh.commit_disk(&path, || 7), Some(7));
     }
 
     #[test]
@@ -2777,6 +3017,94 @@ mod tests {
         ctx.forget_all_images();
         assert!(!retain_linear_still_for_pass(&ctx, &smaller, id));
         assert_eq!(cache.byte_size(), 0);
+    }
+
+    #[test]
+    fn m29i_cover_texture_queries_are_source_bounded_and_retire_real_owners() {
+        let ctx = egui::Context::default();
+        let calls = Arc::new(ScrollPixels(Default::default()));
+        ctx.add_image_loader(calls.clone());
+        install_bounded_texture_loader(&ctx);
+        let cache = ctx.data(|d| d.get_temp::<Arc<UnloadUnused>>(bounded_texture_loader_key())).unwrap();
+        let url = |source: &str, w, h| ui::widgets::sized_url(source, egui::vec2(w, h), true);
+        let old = url(SCROLL_ART, 96.0, 160.0);
+        let smaller = url(SCROLL_ART, 64.0, 128.0);
+        let larger = url(SCROLL_ART, 128.0, 192.0);
+        let animated = url(SCROLL_ART, 192.0, 256.0);
+        let foreign = url("https://fixture.invalid/game/cover.webp?owner=two", 64.0, 128.0);
+        let load = |uri: &str| cache.load(&ctx, uri, egui::TextureOptions::LINEAR, Default::default());
+        let ready_id = |result: egui::load::TextureLoadResult| match result.unwrap() {
+            egui::load::TexturePoll::Ready { texture } => texture.id,
+            _ => panic!("expected a live texture"),
+        };
+        // Real texture-manager metadata, entirely synthetic 1-pixel images.
+        let mut handles = Vec::new();
+        let now = std::time::Instant::now();
+        for n in 0..256 {
+            let source = format!("https://fixture.invalid/unrelated/{n}.png");
+            let uri = url(&source, 64.0, 128.0);
+            let handle = ctx.load_texture(uri.clone(), egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR);
+            lock_unpoisoned(&cache.lru).touch_ready(&uri, now, egui::TextureOptions::LINEAR, handle.id());
+            handles.push(handle);
+        }
+        let id = ready_id(load(&old));
+        let visits = || lock_unpoisoned(&cache.lru).used.take_candidate_visits();
+        assert_eq!(visits(), 0);
+        assert_eq!(ready_id(load(&old)), id);
+        assert_eq!(visits(), 0);
+        assert_eq!(ready_id(load(&smaller)), id);
+        assert_eq!(visits(), 1);
+        assert_eq!(ready_id(load(&larger)), id, "Pending bridges from old bucket");
+        assert_eq!(visits(), 2, "sufficient lookup and Pending fallback each visit one real owner");
+        assert!(matches!(load(&animated), Err(LoadError::Loading(reason)) if reason == ui::widgets::USE_ORIGINAL_IMAGE));
+        assert_eq!(visits(), 1);
+        assert!(matches!(load(&foreign), Err(LoadError::Loading(reason)) if reason.starts_with("HTTP 404")));
+        assert_eq!(visits(), 0);
+        assert_eq!(calls.0.load(Ordering::Relaxed), 4);
+
+        // Competing owner of a genuinely different size. Confirm both smallest
+        // sufficient and largest Pending-fallback rankings are unchanged.
+        let newer = ctx.load_texture(larger.clone(),
+            egui::ColorImage::filled([128, 192], egui::Color32::WHITE), egui::TextureOptions::LINEAR);
+        lock_unpoisoned(&cache.lru).touch_ready(&larger, now, egui::TextureOptions::LINEAR, newer.id());
+        let cover = crate::sized_images::scroll_cover(&smaller).unwrap();
+        assert_eq!(cache.borrow_scroll_cover(&ctx, &smaller, cover, true).unwrap().id, id);
+        assert_eq!(visits(), 2);
+        assert_eq!(cache.borrow_scroll_cover(&ctx, &smaller, cover, false).unwrap().id, newer.id());
+        assert_eq!(visits(), 2);
+        cache.forget(&larger);
+        assert!(ctx.tex_manager().read().meta(newer.id()).is_some(), "external handle intentionally remains");
+        assert_eq!(cache.borrow_scroll_cover(&ctx, &smaller, cover, false).unwrap().id, id);
+        assert_eq!(visits(), 1);
+        cache.forget(&old);
+        assert!(cache.borrow_scroll_cover(&ctx, &smaller, cover, true).is_none());
+        assert_eq!(visits(), 0);
+        let recycle = ctx.load_texture(larger.clone(),
+            egui::ColorImage::filled([128, 192], egui::Color32::WHITE), egui::TextureOptions::LINEAR);
+        lock_unpoisoned(&cache.lru).touch_ready(&larger, now, egui::TextureOptions::LINEAR, recycle.id());
+        let recycle_id = recycle.id();
+        drop(recycle);
+        let manager = ctx.tex_manager();
+        lock_unpoisoned(&cache.lru).prune_released(&manager.read());
+        assert!(manager.read().meta(recycle_id).is_none());
+        assert!(cache.borrow_scroll_cover(&ctx, &smaller, cover, true).is_none());
+        assert_eq!(visits(), 0);
+
+        // An index hit must not grant a retired opaque registration access.
+        let retired = "file:///aurora-local-art/ff00ef00ff00ef00ff00ef00ff00ef00.png";
+        assert!(!crate::local_art::is_registered_uri(retired));
+        let retired_big = url(retired, 96.0, 192.0);
+        let retired_small = url(retired, 64.0, 128.0);
+        let opaque = ctx.load_texture(retired_big.clone(),
+            egui::ColorImage::filled([96, 192], egui::Color32::WHITE), egui::TextureOptions::LINEAR);
+        lock_unpoisoned(&cache.lru).touch_ready(&retired_big, now, egui::TextureOptions::LINEAR, opaque.id());
+        assert!(matches!(load(&retired_small), Err(LoadError::Loading(reason)) if reason == "local artwork registration retired"));
+        assert_eq!(visits(), 0);
+        cache.forget_all();
+        assert_eq!(lock_unpoisoned(&cache.lru).used.len(), 0);
+        assert!(cache.borrow_scroll_cover(&ctx, &smaller, cover, true).is_none());
+        assert_eq!(visits(), 0);
     }
 
     // Share one CPU raster across five synthetic texture references. egui
