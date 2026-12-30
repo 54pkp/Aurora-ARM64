@@ -1167,6 +1167,9 @@ pub struct OskState {
     // None preserves the established EN/Pinyin/RU flags and fixtures.
     direct_layout: Option<OskInputLanguage>,
     native_layout_revision: u64,
+    // Process-local public layout only: no field ID, text or composition.
+    last_settings_layout: Option<(i18n::Lang, OskInputLanguage)>,
+    launcher_layout_admitted: bool,
     chinese_layout: bool,
     pinyin_enabled: bool,
     local_draft: bool,
@@ -1306,6 +1309,8 @@ impl Default for OskState {
             cyrillic: false,
             direct_layout: None,
             native_layout_revision: 0,
+            last_settings_layout: None,
+            launcher_layout_admitted: false,
             chinese_layout: false,
             pinyin_enabled: false,
             local_draft: false,
@@ -1832,6 +1837,9 @@ impl OskState {
         // Layout/trackpad remapping invalidates a held key and its old hit map.
         // Cosmetic changes (opacity/haptics) do not interrupt normal holds.
         let layout_selected = !self.prefs_initialized || self.prefs.current_layout != prefs.current_layout;
+        if layout_selected || self.prefs.enabled_languages != prefs.enabled_languages {
+            self.last_settings_layout = None;
+        }
         if self.prefs_initialized
             && (self.position_mode() != prefs.position_for(self.position_surface)
                 || self.prefs.scale_pct != prefs.scale_pct
@@ -1915,6 +1923,30 @@ impl OskState {
             OskInputLanguage::RuRu
         } else {
             self.direct_layout.unwrap_or(OskInputLanguage::EnUsQwerty)
+        }
+    }
+
+    pub(super) fn recent_settings_layout(
+        &mut self, prefs: &OskPreferences, language: i18n::Lang,
+    ) -> Option<OskInputLanguage> {
+        if prefs.current_layout.is_some() || prefs.enabled_languages != self.prefs.enabled_languages {
+            // A closed OSK does not necessarily sync every edit. Retire the
+            // observation here too so A–B–A cannot re-use it after a change.
+            self.last_settings_layout = None;
+            return None;
+        }
+        self.last_settings_layout
+            .filter(|(observed_language, _)| *observed_language == language)
+            .map(|(_, layout)| layout)
+    }
+
+    fn record_settings_layout(&mut self, language: i18n::Lang) {
+        let layout = self.current_language();
+        if self.launcher_layout_admitted && self.prefs_initialized && !self.preview_only
+            && !self.local_draft && !self.cancel_owner && !self.game_layer_back
+            && self.prefs.current_layout.is_none() && self.prefs.enabled_languages.contains(&layout)
+        {
+            self.last_settings_layout = Some((language, layout));
         }
     }
 
@@ -2003,6 +2035,7 @@ impl OskState {
     pub(super) fn allow_pinyin(&mut self, allowed: bool) {
         // Callers such as the login keyboard explicitly disable composition.
         // Do not carry a prior launcher's learning permission into that field.
+        self.launcher_layout_admitted = false;
         if !allowed {
             self.set_emoji_learning(false);
         }
@@ -2013,12 +2046,14 @@ impl OskState {
     /// admits Pinyin. Only opt into it as the initial layout in Chinese UI.
     /// Protected/numeric fields get literal input and never learn from edits.
     pub(super) fn configure_private_field_pinyin(&mut self, allowed: bool, chinese_ui: bool) {
+        self.launcher_layout_admitted = false;
         self.set_emoji_learning(false);
         self.set_pinyin_policy(allowed, allowed && chinese_ui);
     }
 
     /// The UI language chooses the initial layout, not the languages enabled for Search.
     pub(super) fn configure_launcher_pinyin(&mut self, search: bool, protected: bool, chinese_ui: bool) {
+        self.launcher_layout_admitted = !protected;
         self.set_emoji_learning(!protected);
         self.set_pinyin_policy(!protected && (search || chinese_ui), chinese_ui);
     }
@@ -2588,6 +2623,50 @@ impl OskState {
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn m24z_settings_layout_receipt_rejects_private_preview_and_stale_config() {
+    use OskInputLanguage::{EnUsQwerty as En, RuRu as Ru, ZhCnPinyin as Zh};
+    use i18n::Lang::{English, SimplifiedChinese};
+    let mut state = OskState::default();
+    let prefs = OskPreferences {
+        current_layout: None,
+        enabled_languages: vec![Zh, En, Ru],
+        ..Default::default()
+    };
+    state.apply_preferences(prefs.clone());
+    assert_eq!(state.recent_settings_layout(&prefs, English), None);
+    state.configure_launcher_pinyin(true, false, false);
+    state.set_active_layout(Ru);
+    state.record_settings_layout(English);
+    assert_eq!(state.recent_settings_layout(&prefs, English), Some(Ru));
+    assert_eq!(state.recent_settings_layout(&prefs, SimplifiedChinese), None);
+
+    state.configure_launcher_pinyin(false, true, false);
+    state.set_active_layout(En);
+    state.record_settings_layout(English);
+    state.configure_private_field_pinyin(true, true);
+    state.record_settings_layout(English);
+    assert_eq!(state.recent_settings_layout(&prefs, English), Some(Ru));
+    state.configure_launcher_pinyin(true, false, true);
+    state.preview_only = true;
+    state.record_settings_layout(English);
+    assert_eq!(state.recent_settings_layout(&prefs, English), Some(Ru));
+    state.preview_only = false;
+    state.reset_focus();
+    assert_eq!(state.recent_settings_layout(&prefs, English), Some(Ru));
+
+    let mut changed = prefs.clone();
+    changed.enabled_languages.reverse();
+    assert_eq!(state.recent_settings_layout(&changed, English), None);
+    assert_eq!(state.recent_settings_layout(&prefs, English), None, "closed OSK cannot revive A–B–A");
+    state.record_settings_layout(English);
+    assert!(state.recent_settings_layout(&prefs, English).is_some());
+    state.apply_preferences(changed);
+    state.apply_preferences(prefs.clone());
+    assert_eq!(state.recent_settings_layout(&prefs, English), None, "old observation never revives");
+}
 
 #[cfg(test)]
 mod w52_activity_edit_restore_tests {
@@ -6907,6 +6986,15 @@ fn draw_panel(
     // geometry for painting, but the popup's exclusive branch owns input.
     caps.retain(|cap| complete_cap(cap.rect, live_clip)
         && (popup_at_start || modifier_transition || state.focus.exists(cap.id)));
+    // Observe the displayed alphabetic layout, not a post-paint Globe
+    // transition, option preview, or the constructor's default.
+    if steam_skin && !popup_at_start && !modifier_transition && !state.symbols && !state.emoji_mode
+        && state.steam_extra_page == SteamExtraPage::Keyboard && panel_ui.is_enabled()
+        && panel_ui.is_visible() && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
+        && caps.iter().any(|cap| matches!(&cap.op, KeyOp::Action(OverlayAction::Char(c)) if c.is_alphabetic()))
+    {
+        state.record_settings_layout(i18n::language());
+    }
     let live = |id| caps.iter().any(|cap| cap.id == id);
     let previous_caps = &state.last_caps;
     let held_live = |id| caps.iter().find(|cap| cap.id == id).is_some_and(|cap| {
