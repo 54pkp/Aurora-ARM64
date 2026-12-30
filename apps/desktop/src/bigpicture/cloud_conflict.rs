@@ -1060,6 +1060,10 @@ impl ReviewSession {
             }))
             .with((card.left().to_bits(), card.top().to_bits(), card.width().to_bits(),
                 card.height().to_bits(), scale.to_bits()))
+            // Pixels-per-point/text scale can change while logical card
+            // bounds stay identical. Retire the entrance/press proof too,
+            // not just the staged source and its pointer revision.
+            .with(self.last_layout_scope)
     }
 
     fn observe_layout_scope(&mut self, viewport: Rect, s: f32, text_s: f32, ppp: f32, frame: u64) {
@@ -6305,6 +6309,52 @@ mod tests {
         session.replace_presented_report(next, 13);
         assert!(!session.admits_dispatch(KeepLocalUpload, 7, true, Some(&old)));
         assert_eq!(session.click_control(Continue, 14), None);
+    }
+
+    #[test]
+    fn w52_cloud_density_identity_keeps_reading_but_retires_old_source_contact() {
+        use ConflictAction::{Cancel, KeepLocalUpload};
+        use ReviewControl::{Action, Continue};
+        let original = sample_report(true);
+        let mut session = ReviewSession::open(7, original.app_id, PathBuf::from("fixture/copy"),
+            original.clone(), None, DriveLocation::Internal, 10);
+        let viewport = Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,800.0));
+        let card = Rect::from_min_size(pos2(100.0,100.0),vec2(600.0,420.0));
+        let contact = Rect::from_min_size(pos2(150.0,450.0),vec2(180.0,48.0));
+        session.observe_layout_scope(viewport,1.0,1.5,1.0,10);
+        let reading = session.reading_id();
+        assert_eq!(session.click_control(Action(KeepLocalUpload),11),None);
+        assert_eq!(session.selected_source(),Some(KeepLocalUpload));
+        session.set_focus(Continue);
+        let first = session.presentation_identity(4,7,session.login_epoch,card,1.0,true);
+        let pointer = session.pointer_control_id(first,Continue,contact);
+        let revision = session.source_revision;
+        session.observe_layout_scope(viewport,1.0,1.5,1.0,12);
+        assert_eq!(session.source_revision,revision, "same geometry does not retire a live review");
+        assert_eq!(first,session.presentation_identity(4,7,session.login_epoch,card,1.0,true));
+
+        // Density alone at identical logical bounds is a new presentation,
+        // and the exact old affirmative contact can no longer confirm.
+        session.observe_layout_scope(viewport,1.0,1.5,1.25,13);
+        let second = session.presentation_identity(4,7,session.login_epoch,card,1.0,true);
+        assert_ne!(first,second);
+        assert_ne!(pointer,session.pointer_control_id(second,Continue,contact));
+        assert_ne!(revision,session.source_revision);
+        assert_eq!(reading,session.reading_id());
+        assert!(session.selected_source().is_none());
+        assert_eq!(session.click_control(Continue,13),None);
+        assert_eq!(session.handle_press(Press::B,13),Some(Cancel));
+
+        // Keep the same display geometry but change the exact conflict token.
+        // A replacement must own its own identity and cannot dispatch the old.
+        let mut replacement = original.clone();
+        replacement.review = Some(Arc::new(()));
+        session.replace_presented_report(replacement,14);
+        let replaced = session.presentation_identity(4,7,session.login_epoch,card,1.0,true);
+        assert_ne!(second,replaced);
+        assert_eq!(reading,session.reading_id());
+        assert!(!session.admits_dispatch(KeepLocalUpload,7,true,Some(&original)));
+        assert_eq!(session.click_control(Continue,15),None);
     }
 
     #[test]
