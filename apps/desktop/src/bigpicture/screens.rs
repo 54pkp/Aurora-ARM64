@@ -16596,10 +16596,12 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let front = with_store(f.app, f.actions, |st, cx| st.front_for(cx)).flatten();
     match front {
         None if !online => {
+            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),None,true);
             store_link_notice(ui, f, y);
             y += 400.0 * s;
         }
         None => {
+            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),None,false);
             heading(ui, f, &mut y, t!("Featured"));
             for i in 0..3 {
                 let r = Rect::from_min_size(pos2(f.view.left() + f.pad + i as f32 * 586.0 * s, y), vec2(560.0 * s, 320.0 * s));
@@ -16608,6 +16610,7 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             y += 400.0 * s;
         }
         Some(Err(e)) => {
+            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),None,true);
             empty(bp, ui, f, y, icons::WARNING, t!("The store couldn't load"), &i18n::tr_dyn(&e), None);
             y += 400.0 * s;
         }
@@ -16618,6 +16621,7 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 ids.iter().map(|id| (*id, if online { st.shown(*id) }
                     else { st.big_picture_cached_visibility(*id) })).collect()
             }).unwrap_or_default();
+            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),Some((featured,sections,&shown)),false);
             let ok = |id: &AppId| shown.get(id).copied().flatten() == Some(true);
             if !shown.values().any(|&visibility| visibility == Some(true)) {
                 if online && shown.values().any(Option::is_none) {
@@ -16640,15 +16644,14 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let mut order = 0;
             if !featured.is_empty() {
                 heading(ui, f, &mut y, t!("Featured"));
-                let tiles = shelf(bp, ui, f, &mut y, "featured", featured.len(), vec2(560.0 * s, 320.0 * s), |i| Id::unique(("bp-feat", featured[i].app_id)));
+                let tiles = shelf(bp, ui, f, &mut y, "featured", featured.len(), vec2(560.0 * s, 320.0 * s), |i| store_shelf::home_featured_id(featured[i].app_id));
                 for (i, r, hit) in tiles {
                     store_tile(bp, ui, f, r, &hit, order + i, featured[i], shown.get(&featured[i].app_id).copied().flatten(), true);
                 }
                 order += 2;
                 y += 90.0 * s;
             }
-            for sec in sections.iter().filter(|s| !s.items.is_empty()
-                || crate::builtin::store::NativeShelf::from_key(&s.id).is_some()).take(6) {
+            for sec in store_shelf::home_sections(sections) {
                 let mut seen = std::collections::BTreeSet::new();
                 let items: Vec<&store::Item> = sec.items.iter()
                     .filter(|i| ok(&i.app_id) && seen.insert(i.app_id)).collect();
@@ -16661,7 +16664,7 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 }
                 if items.is_empty() {continue;}
                 let key = format!("sec-{}", sec.id);
-                let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| Id::unique(("bp-sec", &sec.id, items[i].app_id)));
+                let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| store_shelf::home_section_id(&sec.id, items[i].app_id));
                 for (i, r, hit) in tiles {
                     store_tile(bp, ui, f, r, &hit, order + i, items[i], shown.get(&items[i].app_id).copied().flatten(), false);
                 }
@@ -16769,7 +16772,9 @@ fn store_tile_with_query_price(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         bp.bg_want = Some(item.app_id);
     }
     if hit.activated {
+        let origin=store_shelf::home_opener(bp,ui,f,hit);
         bp.open(Page::StoreApp(item.app_id), f.now);
+        store_shelf::remember_home(bp,ui,item.app_id,origin);
     }
 }
 
