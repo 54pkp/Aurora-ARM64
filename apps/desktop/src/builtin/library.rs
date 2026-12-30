@@ -509,7 +509,7 @@ mod copy_update_plans {
     ///   update that unique copy.
     /// - If two or more non-preferred copies are due, fail closed (`AmbiguousNonPreferred`).
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug)]
     pub(super) enum AutoCopySelection<'a> {
         None,
         Preferred(&'a InstalledGame),
@@ -9609,7 +9609,11 @@ impl Library {
                     root,
                     true,
                     true,
-                    &|p| local::odin_storage::scanned_library(p).ok().map(copy_update_plans::volume_witness),
+                    &|p| {
+                        local::odin_storage::scanned_library(p)
+                            .ok()
+                            .map(|vol| copy_update_plans::volume_witness(&vol))
+                    },
                 ) {
                     Ok((copy, _)) => Ok(Some(copy)),
                     Err(CopyUpdateReject::IncompleteScan | CopyUpdateReject::DuplicateOrAmbiguousCopy) => {
@@ -16045,6 +16049,25 @@ mod themed_library_tests {
         }
     }
 
+    fn m29d_assert_auto_selection(
+        actual: &copy_update_plans::AutoCopySelection<'_>,
+        expected: copy_update_plans::AutoCopySelection<'_>,
+    ) {
+        use copy_update_plans::AutoCopySelection as Sel;
+        match (actual, expected) {
+            (&Sel::None, Sel::None)
+            | (&Sel::AmbiguousNonPreferred, Sel::AmbiguousNonPreferred) => {}
+            (&Sel::Preferred(got), Sel::Preferred(want))
+            | (&Sel::ExceptionUnique(got), Sel::ExceptionUnique(want)) => {
+                assert!(
+                    std::ptr::eq(got, want) && copy_update_plans::same_copy(got, want),
+                    "expected exact copy {want:?}, got {got:?}",
+                );
+            }
+            (got, want) => panic!("expected AutoCopySelection {want:?}, got {got:?}"),
+        }
+    }
+
     #[test]
     fn m29d_two_libraries_primary_current_secondary_outdated_and_auto_policy() {
         let main_lib = "/fixture/main";
@@ -16118,7 +16141,7 @@ mod themed_library_tests {
             &mut |g| Some(if g.library == std::path::Path::new(main_lib) { (200, "public".into()) } else { (150, "public".into()) }),
             &|_, _| false,
         );
-        assert_eq!(auto_b, copy_update_plans::AutoCopySelection::ExceptionUnique(&all[1]));
+        m29d_assert_auto_selection(&auto_b, copy_update_plans::AutoCopySelection::ExceptionUnique(&all[1]));
 
         // Case 2: Primary A current, secondary B is Installed at older build 150 (not UpdateRequired).
         let all_old = vec![copy_a.clone(), copy_b_old.clone()];
@@ -16170,7 +16193,7 @@ mod themed_library_tests {
             &mut |_| Some((150, "public".into())),
             &|_, _| false,
         );
-        assert_eq!(auto_pref, copy_update_plans::AutoCopySelection::Preferred(&all[0]));
+        m29d_assert_auto_selection(&auto_pref, copy_update_plans::AutoCopySelection::Preferred(&all[0]));
 
         // Case 4: Primary A current, TWO non-preferred copies (B and C) due -> both listed, auto fails closed.
         let all_three = vec![copy_a.clone(), copy_b_req.clone(), copy_c_old.clone()];
@@ -16201,7 +16224,7 @@ mod themed_library_tests {
             &mut |g| Some(if g.library == std::path::Path::new(main_lib) { (200, "public".into()) } else { (150, "public".into()) }),
             &|_, _| false,
         );
-        assert_eq!(auto_ambig, copy_update_plans::AutoCopySelection::AmbiguousNonPreferred);
+        m29d_assert_auto_selection(&auto_ambig, copy_update_plans::AutoCopySelection::AmbiguousNonPreferred);
         assert!(auto_ambig.selected().is_none());
 
         // Same-mount multi-library disambiguation keeps distinct labels.
@@ -16298,7 +16321,7 @@ mod themed_library_tests {
             &mut |g| Some(if g.library == std::path::Path::new(main_lib) { (190, "public".into()) } else { (300, "beta".into()) }),
             &|_, _| false,
         );
-        assert_eq!(auto_beta, copy_update_plans::AutoCopySelection::ExceptionUnique(&all_req_a[1]));
+        m29d_assert_auto_selection(&auto_beta, copy_update_plans::AutoCopySelection::ExceptionUnique(&all_req_a[1]));
 
         // Saved app branch = "beta", A is current on "beta" (305), B is outdated on "public" (190):
         // generic/auto update must NOT silently switch B onto "beta".
@@ -16328,7 +16351,7 @@ mod themed_library_tests {
             &mut |g| Some(if g.library == std::path::Path::new(main_lib) { (190, "public".into()) } else { (300, "beta".into()) }),
             &|branch, build| branch == "public" && build == 200,
         );
-        assert_eq!(auto_skip_branch, copy_update_plans::AutoCopySelection::ExceptionUnique(&all_req_a[1]));
+        m29d_assert_auto_selection(&auto_skip_branch, copy_update_plans::AutoCopySelection::ExceptionUnique(&all_req_a[1]));
     }
 
     #[test]
@@ -16354,20 +16377,20 @@ mod themed_library_tests {
         // 1. Missing from live libraries list.
         let only_main_libs = vec![PathBuf::from(main_lib)];
         assert_eq!(
-            copy_update_plans::resolve_exact_copy(&all, &only_main_libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &both_vols),
-            Err(CopyUpdateReject::MissingMount),
+            copy_update_plans::resolve_exact_copy(&all, &only_main_libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &both_vols).err(),
+            Some(CopyUpdateReject::MissingMount),
         );
         // 2. Present in incomplete_scans.
         let all_libs = vec![PathBuf::from(main_lib), PathBuf::from(sd1_lib)];
         let incomplete = vec![PathBuf::from(sd1_lib)];
         assert_eq!(
-            copy_update_plans::resolve_exact_copy(&all, &all_libs, &incomplete, 42, std::path::Path::new(sd1_lib), true, true, &both_vols),
-            Err(CopyUpdateReject::IncompleteScan),
+            copy_update_plans::resolve_exact_copy(&all, &all_libs, &incomplete, 42, std::path::Path::new(sd1_lib), true, true, &both_vols).err(),
+            Some(CopyUpdateReject::IncompleteScan),
         );
         // 3. Volume witness vanished (mount lost).
         assert_eq!(
-            copy_update_plans::resolve_exact_copy(&all, &all_libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &main_vol),
-            Err(CopyUpdateReject::MissingMount),
+            copy_update_plans::resolve_exact_copy(&all, &all_libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &main_vol).err(),
+            Some(CopyUpdateReject::MissingMount),
         );
 
         // Both online and offline, lost-mount Copy B is excluded while live Copy A survives.
@@ -16414,7 +16437,7 @@ mod themed_library_tests {
             &mut |_| Some((150, "public".into())),
             &|_, _| false,
         );
-        assert_eq!(auto, copy_update_plans::AutoCopySelection::ExceptionUnique(&all[1]));
+        m29d_assert_auto_selection(&auto, copy_update_plans::AutoCopySelection::ExceptionUnique(&all[1]));
     }
 
     #[test]
@@ -16445,8 +16468,8 @@ mod themed_library_tests {
         let dup_paths = vec![copy_main.clone(), copy_sd.clone(), copy_sd_slash.clone()];
         let pref = vec![copy_main.clone()];
         assert_eq!(
-            copy_update_plans::resolve_exact_copy(&dup_paths, &libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &vol),
-            Err(CopyUpdateReject::DuplicateOrAmbiguousCopy),
+            copy_update_plans::resolve_exact_copy(&dup_paths, &libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &vol).err(),
+            Some(CopyUpdateReject::DuplicateOrAmbiguousCopy),
         );
         let input = copy_update_plans::CopyPlanInput {
             all_copies: &dup_paths,
@@ -16474,12 +16497,12 @@ mod themed_library_tests {
         // Symlink/bind-mount alias resolving to identical (canonical_root, mount_point) fails closed for both.
         let alias_only = vec![copy_sd.clone(), copy_sd_alias.clone()];
         assert_eq!(
-            copy_update_plans::resolve_exact_copy(&alias_only, &libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &vol),
-            Err(CopyUpdateReject::DuplicateOrAmbiguousCopy),
+            copy_update_plans::resolve_exact_copy(&alias_only, &libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &vol).err(),
+            Some(CopyUpdateReject::DuplicateOrAmbiguousCopy),
         );
         assert_eq!(
-            copy_update_plans::resolve_exact_copy(&alias_only, &libs, &[], 42, std::path::Path::new(sd1_alias), true, true, &vol),
-            Err(CopyUpdateReject::DuplicateOrAmbiguousCopy),
+            copy_update_plans::resolve_exact_copy(&alias_only, &libs, &[], 42, std::path::Path::new(sd1_alias), true, true, &vol).err(),
+            Some(CopyUpdateReject::DuplicateOrAmbiguousCopy),
         );
         let auto_alias = copy_update_plans::select_automatic_update_copy(
             &alias_only,
@@ -16495,14 +16518,201 @@ mod themed_library_tests {
             &mut |_| Some((100, "public".into())),
             &|_, _| false,
         );
-        assert_eq!(auto_alias, copy_update_plans::AutoCopySelection::None);
+        m29d_assert_auto_selection(&auto_alias, copy_update_plans::AutoCopySelection::None);
 
         // Cross-app install_dir collision rejects both apps.
         let other_app_same_dir = m29d_copy(99, "Other", sd1_lib, "Celeste", model::InstallState::UpdateRequired, 2_000_000_000, None);
         let cross = vec![copy_sd.clone(), other_app_same_dir];
         assert_eq!(
-            copy_update_plans::resolve_exact_copy(&cross, &libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &vol),
-            Err(CopyUpdateReject::DuplicateOrAmbiguousCopy),
+            copy_update_plans::resolve_exact_copy(&cross, &libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &vol).err(),
+            Some(CopyUpdateReject::DuplicateOrAmbiguousCopy),
+        );
+    }
+
+    #[test]
+    fn m29yb_auto_selection_and_resolve_exact_copy_compare_copy_identity_without_installed_game_eq() {
+        let main_lib = "/fixture/main";
+        let sd1_lib = "/run/media/player/SD1/SteamLibrary";
+        let copy_a = m29d_copy(42, "Half-Life 2", main_lib, "Half-Life 2", model::InstallState::Installed, 18_000_000_000, None);
+        let copy_b = m29d_copy(42, "Half-Life 2", sd1_lib, "Half-Life 2", model::InstallState::UpdateRequired, 18_000_000_000, None);
+        let mut copy_b_mutated = copy_b.clone();
+        copy_b_mutated.size_on_disk += 1;
+        let all = vec![copy_a.clone(), copy_b.clone()];
+        let libs = vec![PathBuf::from(main_lib), PathBuf::from(sd1_lib)];
+        let vol = |p: &std::path::Path| -> Option<copy_update_plans::VolumeWitness> {
+            match p.to_str() {
+                Some("/fixture/main") => Some(m29d_witness("/", main_lib)),
+                Some("/run/media/player/SD1/SteamLibrary") => Some(m29d_witness("/run/media/player/SD1", sd1_lib)),
+                _ => None,
+            }
+        };
+
+        let (resolved, witness) = copy_update_plans::resolve_exact_copy(
+            &all,
+            &libs,
+            &[],
+            42,
+            std::path::Path::new(sd1_lib),
+            true,
+            true,
+            &vol,
+        )
+        .expect("mounted unique copy resolves cleanly");
+        assert!(std::ptr::eq(resolved, &all[1]));
+        assert!(copy_update_plans::same_copy(resolved, &copy_b));
+        assert!(!std::ptr::eq(resolved, &copy_b));
+        assert!(!copy_update_plans::same_copy(resolved, &copy_b_mutated));
+        assert_eq!(witness, Some(m29d_witness("/run/media/player/SD1", sd1_lib)));
+
+        assert_eq!(
+            copy_update_plans::resolve_exact_copy(
+                &all,
+                &libs,
+                &[],
+                99,
+                std::path::Path::new(sd1_lib),
+                true,
+                true,
+                &vol,
+            )
+            .err(),
+            Some(CopyUpdateReject::CopyMissing),
+        );
+
+        let pref_sel = copy_update_plans::AutoCopySelection::Preferred(&all[0]);
+        assert!(pref_sel.clone().selected().is_some_and(|g| std::ptr::eq(g, &all[0])));
+        m29d_assert_auto_selection(&pref_sel, copy_update_plans::AutoCopySelection::Preferred(&all[0]));
+
+        let uniq_sel = copy_update_plans::AutoCopySelection::ExceptionUnique(&all[1]);
+        assert!(uniq_sel.clone().selected().is_some_and(|g| std::ptr::eq(g, &all[1])));
+        m29d_assert_auto_selection(&uniq_sel, copy_update_plans::AutoCopySelection::ExceptionUnique(&all[1]));
+
+        assert!(copy_update_plans::AutoCopySelection::None.selected().is_none());
+        assert!(copy_update_plans::AutoCopySelection::AmbiguousNonPreferred.selected().is_none());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m29yb_owned_library_id_maps_to_volume_witness_for_exact_copy_resolution() {
+        let main_lib = "/fixture/main";
+        let sd1_lib = "/run/media/player/SD1/SteamLibrary";
+        let alias_lib = "/mnt/alias_sd1/SteamLibrary";
+        let vol_main: local::odin_storage::LibraryId = serde_json::from_value(serde_json::json!({
+            "root": main_lib,
+            "canonical": main_lib,
+            "boot": "boot-1",
+            "mount": 11,
+            "unique_mount": 101,
+            "mount_point": "/",
+            "device": 1,
+            "root_inode": 2,
+            "apps_inode": 3,
+            "apps_device": 1
+        }))
+        .unwrap();
+        let vol_sd1: local::odin_storage::LibraryId = serde_json::from_value(serde_json::json!({
+            "root": sd1_lib,
+            "canonical": sd1_lib,
+            "boot": "boot-1",
+            "mount": 22,
+            "unique_mount": 202,
+            "mount_point": "/run/media/player/SD1",
+            "device": 9,
+            "root_inode": 4,
+            "apps_inode": 5,
+            "apps_device": 9
+        }))
+        .unwrap();
+        let vol_alias: local::odin_storage::LibraryId = serde_json::from_value(serde_json::json!({
+            "root": alias_lib,
+            "canonical": sd1_lib,
+            "boot": "boot-1",
+            "mount": 22,
+            "unique_mount": 202,
+            "mount_point": "/run/media/player/SD1",
+            "device": 9,
+            "root_inode": 4,
+            "apps_inode": 5,
+            "apps_device": 9
+        }))
+        .unwrap();
+
+        let scanned = |p: &std::path::Path| -> Result<local::odin_storage::LibraryId, local::odin_storage::StorageError> {
+            if p == std::path::Path::new(main_lib) {
+                Ok(vol_main.clone())
+            } else if p == std::path::Path::new(sd1_lib) {
+                Ok(vol_sd1.clone())
+            } else if p == std::path::Path::new(alias_lib) {
+                Ok(vol_alias.clone())
+            } else {
+                Err(local::odin_storage::StorageError::Unavailable)
+            }
+        };
+
+        let mut by_root: std::collections::HashMap<&std::path::Path, local::odin_storage::LibraryId> =
+            std::collections::HashMap::new();
+        by_root.insert(std::path::Path::new(sd1_lib), vol_sd1.clone());
+        let owned_witness = scanned(std::path::Path::new(sd1_lib))
+            .ok()
+            .map(|vol| copy_update_plans::volume_witness(&vol));
+        let borrowed_witness = by_root
+            .get(std::path::Path::new(sd1_lib))
+            .map(copy_update_plans::volume_witness);
+        assert_eq!(owned_witness, borrowed_witness);
+        assert_eq!(owned_witness, Some(m29d_witness("/run/media/player/SD1", sd1_lib)));
+
+        let copy_main = m29d_copy(42, "Hades", main_lib, "Hades", model::InstallState::Installed, 9_000_000_000, None);
+        let copy_sd = m29d_copy(42, "Hades", sd1_lib, "Hades", model::InstallState::UpdateRequired, 9_000_000_000, None);
+        let copy_alias = m29d_copy(42, "Hades", alias_lib, "Hades", model::InstallState::UpdateRequired, 9_000_000_000, None);
+        let all = vec![copy_main.clone(), copy_sd.clone()];
+        let libs = vec![PathBuf::from(main_lib), PathBuf::from(sd1_lib), PathBuf::from(alias_lib)];
+        let (resolved, witness) = copy_update_plans::resolve_exact_copy(
+            &all,
+            &libs,
+            &[],
+            42,
+            std::path::Path::new(sd1_lib),
+            true,
+            true,
+            &|p| scanned(p).ok().map(|vol| copy_update_plans::volume_witness(&vol)),
+        )
+        .expect("owned LibraryId witness resolves valid SD copy");
+        assert!(std::ptr::eq(resolved, &all[1]));
+        assert_eq!(witness, Some(m29d_witness("/run/media/player/SD1", sd1_lib)));
+
+        let missing_lib = "/run/media/player/SD2/SteamLibrary";
+        let copy_missing = m29d_copy(42, "Hades", missing_lib, "Hades", model::InstallState::UpdateRequired, 9_000_000_000, None);
+        let with_missing = vec![copy_main, copy_missing];
+        let libs_with_missing = vec![PathBuf::from(main_lib), PathBuf::from(missing_lib)];
+        assert_eq!(
+            copy_update_plans::resolve_exact_copy(
+                &with_missing,
+                &libs_with_missing,
+                &[],
+                42,
+                std::path::Path::new(missing_lib),
+                true,
+                true,
+                &|p| scanned(p).ok().map(|vol| copy_update_plans::volume_witness(&vol)),
+            )
+            .err(),
+            Some(CopyUpdateReject::MissingMount),
+        );
+
+        let with_alias = vec![copy_sd, copy_alias];
+        assert_eq!(
+            copy_update_plans::resolve_exact_copy(
+                &with_alias,
+                &libs,
+                &[],
+                42,
+                std::path::Path::new(sd1_lib),
+                true,
+                true,
+                &|p| scanned(p).ok().map(|vol| copy_update_plans::volume_witness(&vol)),
+            )
+            .err(),
+            Some(CopyUpdateReject::DuplicateOrAmbiguousCopy),
         );
     }
 
@@ -18041,7 +18251,11 @@ impl Library {
                 &library,
                 true,
                 true,
-                &|p| local::odin_storage::scanned_library(p).ok().map(copy_update_plans::volume_witness),
+                &|p| {
+                    local::odin_storage::scanned_library(p)
+                        .ok()
+                        .map(|vol| copy_update_plans::volume_witness(&vol))
+                },
             ) {
                 Ok((copy, _)) => copy,
                 Err(reason) => {
