@@ -906,7 +906,23 @@ jobs:
             w52_group_read_exact_wire_minimal_projection_never_defaults w52_group_read_envelope_and_parental_hints_are_only_revocation w52_group_read_explicit_one_shot_same_visit_url_and_local_gates \
             w52_group_read_clock_reconnect_and_revoked_receipts_fail_closed w52_store_os_manual_resume_preserves_deadline_budget_projection_and_one_use w52_store_os_manual_resume_denials_expiry_and_exhausted_budget_are_terminal \
             w52_store_os_resume_offer_is_current_and_consumed_once w52_profile_avatar_motion_witness_retires_on_same_account_and_transport_loss w52_media_lost_settles_pending_device_tickets_before_back_and_late_receipts \
-            w52_ready_manifest_exact_copy_uncached_same_shape_and_unknowns)
+            w52_ready_manifest_exact_copy_uncached_same_shape_and_unknowns \
+            w52_family_availability_read_only_offer_requires_live_app_and_independent_report w52_family_availability_stale_busy_report_does_not_clear_negative_gate \
+            w52_odin_managed_output_capability_never_borrows_a_native_pad w52_managed_right_stick_cannot_consume_or_retain_a_relative_lease \
+            w52_owned_analog_receiver_has_no_relative_or_unproven_activation_fallback w52_owned_analog_receiver_preserves_manual_axes_and_gate_boundaries \
+            w52_owned_analog_receiver_rejects_pregrant_replay_and_bad_packets w52_owned_analog_receiver_rejects_stale_replacement_and_missing_physical_read \
+            w52_library_friend_game_delta_uses_actual_type_and_explicit_fields w52_library_friends_playing_requires_current_cm_and_roster_for_sort_and_detail \
+            w52_region_catalog_actor_phase_is_once_ordered_and_expires w52_group_board_exact_url_and_stream_bound \
+            w52_group_board_explicit_client_engine_only_and_no_generic_send w52_group_board_gesture_and_local_loss_are_one_shot \
+            w52_group_board_only_unrestricted_is_permission_candidate w52_group_board_positive_reply_requires_exact_live_policy_and_web_witness \
+            w52_group_board_target_login_change_and_rejection_do_not_replay w52_group_board_web_cache_never_uses_anonymous_or_retired \
+            w52_email_completion_rejects_retired_transport_dropped_reply_and_mismatch w52_email_envelope_one_use_is_separate_from_delivery \
+            w52_email_packet_rejects_wrong_sender_result_method_and_service w52_email_preflight_requires_full_same_snapshot_age_and_exact_requested_value \
+            w52_email_revoke_before_issue_vs_after_issue_never_claims_rollback w52_email_slow_job_does_not_block_delivery_or_reverse \
+            w52_email_visit_readonly_retires_on_drop_identity_epoch_and_ttl w52_email_wire_presence_self_and_unknown_fail_closed \
+            w52_email_wire_preserves_every_unselected_flag_and_global_semantics w52_wishlist_categories_delta_only_real_single_or_all_current_true \
+            w52_wishlist_categories_preflight_readback_cancel_and_no_automatic_repeat w52_wishlist_categories_strict_empty_rows_and_unknown_wire \
+            w52_wishlist_category_gate_retires_exact_scope_and_queued_generation_floor w52_wishlist_category_view_and_command_leases_redact_and_revoke)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
@@ -968,7 +984,8 @@ jobs:
             w52_manual_clip_key_alternate_review_return_holds_original_expiry_and_default_unchanged w52_ready_read_cache_warms_unchanged_scan_and_expires_exactly w52_ready_old_scan_or_owner_receipt_never_publishes_or_starts_second_flight \
             w52_ready_copy_volume_removal_duplicate_and_failed_read_fail_closed w52_ready_reader_is_bounded_and_retires_only_exact_active_rows w52_detail_pending_update_remains_unattributed_until_current_copy_tick \
             w52_detail_integrity_is_independent_read_only_and_running_has_priority w52_micro_scope_accepts_the_real_login_sequence_and_rejects_reconnect_gap w52_micro_real_auth_retirement_clears_autoplay_tags_and_search_lease \
-            w52_theme_entry_real_reconnect_gap_and_late_shelf_reply_are_retired
+            w52_theme_entry_real_reconnect_gap_and_late_shelf_reply_are_retired \
+            w52_gallery_crop_adjust_retains_exact_original_rect_and_rechecks_revocation_and_replacement w52_gallery_crop_cancel_before_claim_vs_after_claim_and_verified_publication
           checked ui -p ui --lib -- w114_ w119_
           checked store -p store --lib -- news_locale_prefers_interface browse::tests::catalog_ partial_and_localized_events \
             reads_localized_incomplete_free_and_unavailable_entries preserves_formatted_headings_list_order_and_unclosed_text
