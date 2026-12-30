@@ -3341,6 +3341,147 @@ fn calibrated_launcher_rail_pointer_and_pad_use_the_painted_row() {
     assert_eq!(frame(vec![], None, true).1, vec![ids[0]]);
 }
 
+
+#[test]
+fn m29yr_accessibility_rails_reject_held_release_after_equal_rect_readback() {
+    with_slim_settings_host(|ctx, app| {
+        ui::install_fonts(ctx);
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(950.0, 500.0));
+        let area = Rect::from_min_max(pos2(38.0, 30.0), pos2(845.0, 470.0));
+        let scale = 1.25;
+        let mut bp = BigPicture::default();
+        apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(ctx);
+        bp.active = true;
+        bp.open_settings_at(ACCESSIBILITY, 1.0);
+        bp.settings.accessibility_loaded = true;
+        let mut now = 1.0;
+        for (language, text_scale) in [(i18n::Lang::SimplifiedChinese, 100), (i18n::Lang::French, 150)] {
+            i18n::set_language(language);
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(ctx, text_scale);
+            for (kind, key, steps, old, new) in [
+                (WideSliderKind::TextScale, "disp-acc-text-scale", TEXT_SCALE_STEPS.len(), 124u8, 130u8),
+                (WideSliderKind::Reader, "disp-reader-volume", 101, 40, 62),
+                (WideSliderKind::Reader, "disp-reader-rate", 101, 40, 62),
+                (WideSliderKind::Reader, "disp-reader-pitch", 101, 40, 62),
+            ] {
+                let id = Id::unique(("bp-set-row", ACCESSIBILITY, key));
+                let slider = WideSlider { kind, steps, enabled: true };
+                let row = Rect::from_min_size(area.min, vec2(area.width(),
+                    settings_wide_slider_row_height(kind, scale, true)));
+                let (track, _) = settings_wide_slider_track(row, kind, scale);
+                let point = pos2(egui::lerp(track.left()..=track.right(), 0.83), track.center().y);
+                let font = w::font(16.0 * scale);
+                let moves = || vec![egui::Event::PointerMoved(point)];
+                let contact = |pressed| vec![
+                    egui::Event::Touch { device_id: egui::TouchDeviceId(7), id: egui::TouchId(1),
+                        phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                        pos: point, force: None },
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary,
+                        pressed, modifiers: egui::Modifiers::NONE },
+                ];
+                let mut frame = |events: Vec<egui::Event>, shown: u8, receipt: u64, clipped: bool, confirm: bool, step: bool| {
+                    now += 0.05;
+                    let label = match key {
+                        "disp-reader-volume" => i18n::steam_loc_or("#Settings_ScreenReader_Volume", "Reader Volume"),
+                        "disp-reader-rate" => i18n::steam_loc_or("#Settings_ScreenReader_Rate", "Reader Rate"),
+                        "disp-reader-pitch" => i18n::steam_loc_or("#Settings_ScreenReader_Pitch", "Reader Pitch"),
+                        _ => t!("UI Text Scale").to_owned(),
+                    };
+                    let clip = if clipped { Rect::from_min_max(area.min, pos2(area.right(), point.y - 2.0)) } else { area };
+                    let mut changes = Vec::new();
+                    let mut revealed = None;
+                    let mut actions = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), events, time: Some(now), focused: true, ..Default::default()
+                    }, |ui| {
+                        let mut cfg = bp.settings.accessibility_cfg.clone();
+                        if kind == WideSliderKind::TextScale {
+                            cfg.ui_text_scale_pct = shown;
+                            bp.settings.accessibility_cfg = cfg;
+                            display::seed_test_text_rail_readback(&bp, ui.ctx(), receipt);
+                        } else {
+                            let mut prefs = cfg.reader_settings();
+                            prefs.enabled = true;
+                            match key {
+                                "disp-reader-volume" => prefs.volume = shown,
+                                "disp-reader-rate" => prefs.rate = shown,
+                                _ => prefs.pitch = shown,
+                            }
+                            cfg.set_reader_settings(prefs);
+                            bp.settings.accessibility_cfg = cfg;
+                            display::seed_test_rail_readback(&bp, ui.ctx(), receipt);
+                        }
+                        let fraction = if kind == WideSliderKind::TextScale {
+                            f32::from(shown - TEXT_SCALE_STEPS[0]) / f32::from(TEXT_SCALE_STEPS[steps-1] - TEXT_SCALE_STEPS[0])
+                        } else {
+                            f32::from(shown) / 100.0
+                        };
+                        let dir = step.then_some(Dir::Right);
+                        bp.settings.pending_step = step.then_some((id, 1));
+                        let body = W21BodyInput {
+                            active: true, native: true, scrolling: false, direction: dir, clip,
+                            reveal: std::cell::Cell::new(None),
+                        };
+                        let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                            s: scale, view: screen, pad: 24.0, now, x: false, y: false, lt: false,
+                            rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                        let times = if step { 2 } else { 1 };
+                        for _ in 0..times {
+                            let witness = seen.clone();
+                            let appearance = ChoicePresentation {
+                                reference: None, gap_style: None, gap2_system: false, skin_overlay: false,
+                                steam_skin: true, steam_launcher: true, section: ACCESSIBILITY, x: row.left(),
+                                width: row.width(), control_scale: scale, row_gap: 2.0, row_clip: clip, s: scale,
+                                dir, field_label_font: &font, field_note_font: &font,
+                            };
+                            let entry = ChoiceEntry {
+                                key: key.to_owned(), label: label.clone(), note: String::new(), value: format!("{shown}%"),
+                                at_start: false, at_end: false, slider_fraction: Some(fraction), wide_slider: Some(slider),
+                                step: StepAct { menu: None, run: Box::new(move |_, _, _, change| witness.borrow_mut().push(change)) },
+                            };
+                            let (_, picked) = draw_choice(&mut bp, &f, ui, row.top(), appearance, entry,
+                                |_, _, _| 0.0, &body, |_, name, actual| {
+                                    assert_eq!(name, key);
+                                    assert_eq!(actual, row, "fixture must keep equal geometry");
+                                    (id, Hit { focused: true, activated: confirm, glow: 1.0, response: None }, actual)
+                                });
+                            if let Some((action, change)) = picked {
+                                (action.run)(&mut bp, &mut f, ui.ctx(), change);
+                            }
+                        }
+                        changes = seen.take();
+                        revealed = body.reveal.get();
+                    });
+                    textures.finish(&mut out);
+                    assert!(actions.is_empty());
+                    (changes, revealed)
+                };
+                // One held input sees the row change while its geometry stays identical.
+                assert!(frame(moves(), old, 7, false, false, false).0.is_empty());
+                assert!(frame(contact(true), old, 7, false, false, false).0.is_empty());
+                assert!(frame(vec![], new, 8, false, false, false).0.is_empty());
+                assert!(frame(contact(false), new, 8, false, false, false).0.is_empty());
+                // A stable fresh contact is admitted exactly once.
+                assert!(frame(contact(true), new, 8, false, false, false).0.is_empty());
+                let (changes, _) = frame(contact(false), new, 8, false, false, false);
+                assert!(matches!(changes.as_slice(), [ChoiceChange::Pick(_)]), "{key}: {changes:?}");
+                assert!(frame(vec![], new, 8, false, false, false).0.is_empty());
+                // A new receipt can keep both the rectangle and the shown value.
+                assert!(frame(contact(true), new, 8, false, false, false).0.is_empty());
+                assert!(frame(contact(false), new, 9, false, false, false).0.is_empty());
+                let (changes, reveal) = frame(vec![], new, 9, true, true, false);
+                assert!(changes.is_empty() && reveal.is_some_and(|(target, _)| target == id));
+                assert!(frame(vec![], new, 9, false, true, false).0.is_empty(), "A gives focus only");
+                assert_eq!(frame(vec![], new, 9, false, false, true).0, [ChoiceChange::Step(1)]);
+            }
+        }
+    });
+}
+
 #[test]
 fn qa109_native_settings_draws_calibrated_rail_at_130_percent() {
     with_slim_settings_host(|ctx, app| {

@@ -6,7 +6,9 @@ use display_ergonomics::{NightControl, NightTint, NightWallTime};
 
 #[path = "reader.rs"]
 mod reader_panel;
-pub(super) use reader_panel::language_picker_reader_known;
+pub(super) use reader_panel::{language_picker_reader_known, rail_readback_scope as reader_rail_scope};
+#[cfg(test)]
+pub(super) use reader_panel::seed_test_rail_readback;
 pub(in crate::bigpicture) use reader_panel::{apply_reader_view,reader_view_snapshot,reader_view_hint_allowed,layout_reader_view_hint,paint_reader_view_hint};
 mod color_editor;
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
@@ -5329,6 +5331,10 @@ fn scale_preview_id(ctx: &egui::Context) -> Id {
     Id::new(("aurora-settings-scale-local-preview", ctx.viewport_id()))
 }
 
+fn accessibility_scale_preview_revision_id(ctx: &egui::Context) -> Id {
+    Id::new(("aurora-accessibility-scale-preview-revision", ctx.viewport_id()))
+}
+
 pub(super) fn scale_preview(ctx: &egui::Context, section: usize) -> Option<SettingsScalePreview> {
     let frame = ctx.cumulative_frame_nr();
     let id = scale_preview_id(ctx);
@@ -5863,8 +5869,13 @@ fn stage_scale(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, edit: Sc
         let id = scale_preview_id(ctx);
         let anchor_id = display_scale_anchor_id(ctx);
         let anchor = DisplayScaleAnchor::advance(prior, stored, scope, scroll, preview);
+        let access_revision = (section == ACCESSIBILITY).then(|| accessibility_scale_preview_revision_id(ctx));
         if deadline.is_some() { ctx.request_repaint_after(DISPLAY_VIEW_SCALE_PREVIEW_TTL); }
         ctx.data_mut(|d| {
+            if let Some(revision_id) = access_revision {
+                let next = d.get_temp::<u64>(revision_id).map_or(1, |old| old.wrapping_add(1));
+                d.insert_temp(revision_id, next);
+            }
             d.insert_temp(id, preview);
             if let Some(anchor) = anchor { d.insert_temp(anchor_id, anchor); }
         });
@@ -6223,6 +6234,29 @@ fn appearance_edit_allowed(
     appearance_input_scope(bp, f, ctx) == Some(ticket.visit)
         && appearance_readback(ctx).is_some_and(|p| p.ticket == ticket
             && p.current(ticket.visit, frame) && p.can_edit(frame))
+}
+
+/// Issue an input witness for the Accessibility rail's retained paint.
+pub(super) fn accessibility_text_rail_scope(bp: &BigPicture, ctx: &egui::Context) -> Option<Id> {
+    let visit = AppearanceVisit::capture(bp, ctx)?;
+    let frame = ctx.cumulative_frame_nr();
+    let receipt = appearance_readback(ctx).filter(|p| p.current(visit, frame) && p.can_edit(frame))?;
+    let preview_id = accessibility_scale_preview_revision_id(ctx);
+    let draft = scale_preview(ctx, ACCESSIBILITY).map(|p| {
+        (ctx.data(|d| d.get_temp::<u64>(preview_id)), p.text())
+    });
+    Some(Id::unique(("accessibility-text-rail", receipt.ticket.sequence,
+        bp.settings.accessibility_cfg.ui_text_scale_pct, draft)))
+}
+
+#[cfg(test)]
+pub(super) fn seed_test_text_rail_readback(bp: &BigPicture, ctx: &egui::Context, revision: u64) {
+    let visit = AppearanceVisit::capture(bp, ctx).expect("synthetic retained appearance scope");
+    let frame = ctx.cumulative_frame_nr();
+    let id = appearance_readback_id(ctx);
+    let current = AppearanceReadback { ticket: AppearanceTicket { visit, sequence: revision },
+        frame, sampled_at: frame, phase: AppearancePhase::Confirmed };
+    ctx.data_mut(|d| d.insert_temp(id, current));
 }
 
 fn recheck_appearance_after_failed_save(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, ticket: Option<AppearanceTicket>) {
