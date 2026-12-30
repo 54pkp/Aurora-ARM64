@@ -11,6 +11,7 @@ use super::KEYBOARD;
 
 pub(super) const ROW_KEY: &str = "osk-position";
 pub(super) const THEME_ROW_KEY: &str = "osk-theme";
+pub(super) const THEME_PREVIEW_ROW_KEY: &str = "osk-theme-preview";
 
 /// Narrow, non-account-specific visit for these device preferences. Neither
 /// reopening Settings nor replacing its viewport can reuse a reviewed choice.
@@ -43,6 +44,10 @@ impl KeyboardPrefsVisit {
     pub(super) fn option_key(self, action: &str) -> String {
         format!("osk-choice:{:?}:{}:{}:{action}", self.viewport, self.page, self.entered_at)
     }
+}
+
+pub(super) fn theme_preview_focus_id() -> Id {
+    Id::unique(("bp-set-row", KEYBOARD, THEME_PREVIEW_ROW_KEY))
 }
 
 pub(super) fn theme_root_focus_id() -> Id {

@@ -1,0 +1,354 @@
+//! Visit-bound Settings theme preview. This child cannot emit keyboard input or
+//! save preferences; the regular OSK renderer supplies only the actual caps.
+use super::*;
+use crate::bigpicture::{Press, osk};
+use egui::{Color32, Stroke, StrokeKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Scope {
+    visit: osk_position_dropdown::KeyboardPrefsVisit,
+    owner: model::SteamId,
+    epoch: u64,
+    wake: u64,
+}
+impl Scope {
+    pub(super) fn pointer_id(self) -> Id { osk_position_dropdown::theme_preview_focus_id().with(self) }
+
+    fn root_matches(self, bp: &BigPicture, ctx: &egui::Context) -> bool {
+        root(bp) && self.visit == osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx)
+            && self.wake == current_wake_epoch()
+    }
+}
+
+fn root(bp: &BigPicture) -> bool {
+    osk_position_dropdown_root(bp) && listed_dropdown_root(bp)
+        && bp.active && !bp.in_game() && !bp.is_lock_screen_active()
+        && !bp.launch_modal_owns_input() && !bp.guide_chord_sheet
+        && bp.shortcut_picker.is_none() && bp.game_gear_menu.is_none()
+        && bp.library_filter_drawer.is_none() && !bp.settings.quick_chat_owned
+}
+
+pub(super) fn scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Scope> {
+    if !root(bp) || !bp.settings.osk_prefs_loaded || f.app.demo || f.app.exiting
+        || !crate::bigpicture::handoff::focused(ctx)
+        || ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))).as_ref()
+            != Some(&bp.settings.osk_prefs) { return None; }
+    let owner = crate::bigpicture::identity::viewer(&f.app.state)?;
+    let epoch = f.app.state.launch_epoch;
+    (epoch != 0).then(|| Scope { visit: osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx),
+        owner, epoch, wake: current_wake_epoch() })
+}
+
+#[derive(Clone, Copy)]
+struct Touch { rect: Rect, frame: u64 }
+
+struct Visit {
+    scope: Scope,
+    prefs: OskPreferences,
+    scroll: (f32, f32),
+    opened: u64,
+    painted: Option<u64>,
+    back: bool,
+    touch: Option<Touch>,
+}
+impl Visit {
+    fn fresh(&self, frame: u64) -> bool {
+        frame > self.opened && self.painted.is_some_and(|p| p == frame || p.checked_add(1) == Some(frame))
+    }
+
+    fn touch_close(&mut self, frame: u64, rect: Rect, pos: Option<egui::Pos2>,
+        pressed: bool, down: bool, released: bool, allowed: bool) -> bool
+    {
+        let inside = allowed && pos.is_some_and(|p| rect.contains(p));
+        if !inside { self.touch = None; return false; }
+        if pressed { self.touch = Some(Touch { rect, frame }); }
+        let close = released && self.touch.take().is_some_and(|t| t.rect == rect && t.frame < frame);
+        if !down && !pressed { self.touch = None; }
+        close
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Preview {
+    visit: Option<Visit>,
+    closed: Option<(egui::ViewportId, u64)>,
+    opener: Option<(Scope, Rect, Rect, u64)>,
+}
+impl Preview {
+    pub(super) fn is_open(&self) -> bool { self.visit.is_some() }
+    pub(super) fn clear(&mut self) { *self = Self::default(); }
+    pub(super) fn closed_this_frame(&self, ctx: &egui::Context) -> bool {
+        self.closed == Some((ctx.viewport_id(), ctx.cumulative_frame_nr()))
+    }
+    /// The previous actual visible button is the opening witness. A new
+    /// account/visit, same-frame repaint, clipping or relayout retires it.
+    pub(super) fn observe_button(&mut self, ctx: &egui::Context, owner: Option<Scope>,
+        rect: Rect, clip: Rect) -> bool {
+        if ctx.will_discard() || ctx.current_pass_index() != 0 { return false; }
+        let frame = ctx.cumulative_frame_nr();
+        let next = owner.filter(|_| rect.is_positive() && clip.contains_rect(rect));
+        let previous = self.opener.take();
+        self.opener = next.map(|s| (s, rect, clip, frame));
+        next.is_some_and(|s| previous.is_some_and(|(old,r,c,seen)|
+            old==s && r==rect && c==clip && seen.checked_add(1)==Some(frame)))
+    }
+
+    fn close(&mut self, ctx: &egui::Context) {
+        self.visit = None;
+        self.opener = None;
+        self.closed = Some((ctx.viewport_id(), ctx.cumulative_frame_nr()));
+        ctx.request_repaint();
+    }
+}
+
+pub(super) fn neighbor(rows: &[Id], source: Option<Id>, dir: Option<Dir>) -> Option<Id> {
+    let theme = osk_position_dropdown::theme_root_focus_id();
+    let preview = osk_position_dropdown::theme_preview_focus_id();
+    if !rows.contains(&theme) || !rows.contains(&preview) { return None; }
+    match (source, dir) {
+        (Some(id), Some(Dir::Right)) if id == theme => Some(preview),
+        (Some(id), Some(Dir::Left)) if id == preview => Some(theme),
+        _ => None,
+    }
+}
+
+pub(super) fn button_rect(row: Rect, layout: SettingsDropdownLayout, gap: f32) -> Rect {
+    settings_keyboard_theme_swatch_rect(row, layout).unwrap_or_else(|| {
+        let side = (steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * layout.paint_scale).min(row.width());
+        let right = row.left() + layout.columns.selector_right;
+        let left = (right - side).clamp(row.left(), (row.right() - side).max(row.left()));
+        Rect::from_min_size(pos2(left, row.bottom() + gap), vec2(side, side))
+    })
+}
+
+/// Official 40 CSS button, 24 CSS grey keyboard/up mark. Pure vector shapes,
+/// no copied artwork or miniature palette pretending to be interactive.
+pub(super) fn paint_button(p: &Painter, r: Rect, focused: bool, eligible: bool) {
+    if !r.is_positive() || !r.is_finite() { return; }
+    let p = p.with_clip_rect(r.intersect(p.clip_rect()));
+    let s = r.width().min(r.height()) / 40.0;
+    let fill = if focused && eligible { Color32::WHITE } else { steam_skin_settings::COLOR_SETTING_SELECTOR };
+    let ink = if focused && eligible { Color32::from_rgb(39, 43, 50) }
+        else if eligible { Color32::from_rgb(220, 222, 223) } else { Color32::GRAY };
+    p.rect_filled(r, paint::radius(2.0 * s), fill);
+    let c = r.center();
+    let pos = |x: f32, y: f32| c + vec2(x*s, y*s);
+    p.add(egui::Shape::convex_polygon(vec![pos(-4.,-6.), pos(0.,-10.), pos(4.,-6.)], ink, Stroke::NONE));
+    let board = Rect::from_min_max(pos(-11.,-4.), pos(11.,8.));
+    p.rect_filled(board, paint::radius(0.8*s), ink);
+    for y in [-1.5, 1.5] {
+        for x in [-8.,-4.,0.,4.,8.] {
+            p.rect_filled(Rect::from_center_size(pos(x,y),vec2(1.6*s,1.5*s)),0.0,fill);
+        }
+    }
+    p.rect_filled(Rect::from_center_size(pos(0.,5.),vec2(12.*s,1.7*s)),0.0,fill);
+}
+
+pub(super) fn open(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    let Some(scope) = scope(bp, f, ctx) else { return false };
+    if settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+        || ctx.will_discard() || ctx.current_pass_index() != 0 { return false; }
+    let scroll = bp.scroller("rows");
+    let scroll = (scroll.pos, scroll.target);
+    bp.settings.keyboard_preview.visit = Some(Visit { scope, prefs: bp.settings.osk_prefs.clone(),
+        scroll, opened: ctx.cumulative_frame_nr(), painted: None, back: false, touch: None });
+    restore_listed_choice(bp, KEYBOARD, osk_position_dropdown::theme_preview_focus_id());
+    ctx.request_repaint();
+    true
+}
+
+/// Context-free B reserves only this child's Back; the real Frame validates
+/// the owner/epoch before restoring any previous geometry.
+pub(super) fn reserve_back(bp: &mut BigPicture) -> bool {
+    if !root(bp) { return false; }
+    let Some(visit) = bp.settings.keyboard_preview.visit.as_mut() else { return false; };
+    visit.back = true;
+    true
+}
+
+pub(super) fn capture(bp: &mut BigPicture, ctx: &egui::Context,
+    presses: &mut Vec<(Press,bool)>, foreground: bool, focused: bool) -> SettingsDropdownFrame {
+    let valid = bp.settings.keyboard_preview.visit.as_ref().is_some_and(|v| {
+        v.scope.root_matches(bp,ctx) && v.prefs == bp.settings.osk_prefs
+    });
+    if !foreground || !focused || !valid {
+        bp.settings.keyboard_preview.close(ctx);
+        if !foreground { return SettingsDropdownFrame::default(); }
+    } else if let Some(visit) = bp.settings.keyboard_preview.visit.as_mut() {
+        let escape = ctx.input(|i|i.events.iter().any(|e|matches!(e,
+            egui::Event::Key { key: egui::Key::Escape, pressed:true, repeat:false,.. })));
+        let back = presses.iter().any(|&(p,repeat)| p==Press::B && !repeat);
+        if escape || back { visit.back = true; }
+    }
+    presses.clear();
+    SettingsDropdownFrame { blocks_background:true, ..Default::default() }
+}
+
+pub(super) fn current_valid(bp: &BigPicture, f: &Frame, ui: &Ui) -> bool {
+    bp.settings.keyboard_preview.visit.as_ref().is_some_and(|v| {
+        scope(bp, f, ui.ctx()) == Some(v.scope) && v.prefs == bp.settings.osk_prefs
+            && ui.is_enabled()
+    })
+}
+
+fn finish(bp: &mut BigPicture, ctx: &egui::Context, visit: Visit, restore: bool) {
+    bp.settings.keyboard_preview.close(ctx);
+    if restore {
+        let scroll = bp.scroller("rows");
+        (scroll.pos,scroll.target) = visit.scroll;
+        restore_listed_choice(bp, KEYBOARD, osk_position_dropdown::theme_preview_focus_id());
+    }
+}
+
+pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, screen: Rect) {
+    let valid = current_valid(bp,f,ui);
+    let Some(mut visit) = bp.settings.keyboard_preview.visit.take() else { return; };
+    let ctx = ui.ctx().clone();
+    if !valid || !screen.is_positive() || !screen.is_finite() { finish(bp,&ctx,visit,false); return; }
+    let frame = ctx.cumulative_frame_nr();
+    let fresh = visit.fresh(frame) && !ctx.will_discard() && ctx.current_pass_index() == 0;
+    let back = std::mem::take(&mut visit.back);
+    if fresh && back { finish(bp,&ctx,visit,true); return; }
+    let s = primitives::sanitize_scale(f.s);
+    let pad = (18.0*s).min(screen.width()*0.06);
+    let card = Rect::from_center_size(screen.center(), vec2(screen.width()*0.94, screen.height()*0.88));
+    let _shell = primitives::sp_modal_shell(ui,screen,card,1.0,None,s);
+    let p = ui.painter().with_clip_rect(card.intersect(ui.clip_rect()));
+    let mut title = format!("{} · {}",t!("Keyboard theme"),visit.prefs.theme.display_name(i18n::language()));
+    let font = w::font_bold((24.0*s).min(card.height()*0.055));
+    let g = p.layout(title.clone(),font,Color32::WHITE,(card.width()-pad*2.).max(1.));
+    let header = card.top()+pad;
+    p.galley(pos2(card.left()+pad, header),g.clone(),Color32::WHITE);
+    // Explicit preview label above the actual keyboard; no editable field.
+    title = t!("Preview").to_owned();
+    let desc = p.layout(title,w::font((16.0*s).min(card.height()*0.035)),Color32::LIGHT_GRAY,
+        (card.width()-pad*2.).max(1.));
+    let label_y=header+g.size().y+pad*0.5;
+    p.galley(pos2(card.left()+pad,label_y),desc.clone(),Color32::LIGHT_GRAY);
+    let footer_h=(44.0*s).min(card.height()*0.15);
+    let close = Rect::from_min_size(pos2(card.left()+pad, card.bottom()-pad-footer_h),
+        vec2((120.0*s).min(card.width()-2.*pad),footer_h));
+    let board = Rect::from_min_max(pos2(card.left()+pad,label_y+desc.size().y+pad*0.5),
+        pos2(card.right()-pad,close.top()-pad));
+    let painted = osk::paint_theme_preview(ui,&f.t,board,s,&visit.prefs).is_some();
+    p.rect_filled(close,paint::radius(2.0*s),steam_skin_settings::COLOR_SETTING_SELECTOR);
+    p.rect_stroke(close,paint::radius(2.0*s),Stroke::new(1.0,Color32::WHITE),StrokeKind::Inside);
+    p.text(close.center(),Align2::CENTER_CENTER,t!("Back"),w::font((16.0*s).min(footer_h*0.5)),Color32::WHITE);
+    let (pos,pressed,down,released)=ui.input(|i|(i.pointer.interact_pos(),i.pointer.primary_pressed(),
+        i.pointer.primary_down(),i.pointer.primary_released()));
+    let hit = close.is_positive() && card.contains_rect(close) && ui.clip_rect().contains_rect(close);
+    let close_now = visit.touch_close(frame,close,pos,pressed,down,released,fresh && hit);
+    if close_now { finish(bp,&ctx,visit,true); return; }
+    if painted || hit { visit.painted=Some(frame); }
+    bp.settings.keyboard_preview.visit=Some(visit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w52_theme_preview_touch_requires_fresh_exact_button_and_never_replays_open_edge() {
+        let mut v=Visit { scope:Scope { visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(
+            &BigPicture::default(),&egui::Context::default()),owner:42,epoch:1,wake:0 },
+            prefs:OskPreferences::default(),scroll:(17.,23.),opened:1,painted:Some(1),back:false,touch:None };
+        let r=Rect::from_min_size(pos2(20.,20.),vec2(70.,60.));
+        let p=Some(r.center());
+        assert!(!v.fresh(1));
+        assert!(!v.touch_close(1,r,p,true,true,true,false));
+        assert!(v.fresh(2));
+        assert!(!v.touch_close(2,r,p,true,true,false,true));
+        assert!(!v.touch_close(3,r.translate(vec2(5.,0.)),p,false,false,true,true));
+        assert!(!v.touch_close(4,r,p,true,true,false,true));
+        assert!(v.touch_close(5,r,p,false,false,true,true));
+        assert!(!v.touch_close(5,r,p,false,false,true,true));
+    }
+
+    #[test]
+    fn w52_theme_preview_opener_generation_geometry_and_same_frame_are_not_transferable() {
+        let ctx=egui::Context::default();
+        let bp=BigPicture::default();
+        let original=Scope { visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),
+            owner:42,epoch:3,wake:1 };
+        let changed=Scope {owner:43,..original};
+        let replacement=Scope {epoch:4,..changed};
+        let r=Rect::from_min_size(pos2(50.,50.),vec2(70.,70.));
+        let clip=r.expand(10.);
+        let mut p=Preview::default();
+        for (scope,button,visible,expected) in [
+            (original,r,clip,false),(original,r,clip,true),(changed,r,clip,false),
+            (changed,r,clip,true),(replacement,r,clip,false),
+            (replacement,r.translate(vec2(1.,0.)),clip,false),
+            (replacement,r,clip,false),(replacement,r,r.shrink(1.),false),
+            (replacement,r,clip,false),(replacement,r,clip,true),
+        ] {
+            let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+                assert_eq!(p.observe_button(ui.ctx(),Some(scope),button,visible),expected);
+                assert!(!p.observe_button(ui.ctx(),Some(scope),button,visible));
+            });
+            output.textures_delta.clear();
+        }
+        p.clear();
+        assert!(p.opener.is_none() && !p.is_open());
+    }
+
+    #[test]
+    fn w52_theme_preview_back_restores_only_the_original_valid_root() {
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        bp.open_settings_at(KEYBOARD,0.);
+        let make=|bp:&BigPicture|Visit {scope:Scope {
+            visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(bp,&ctx),
+            owner:42,epoch:1,wake:0},prefs:OskPreferences::default(),scroll:(37.,51.),
+            opened:0,painted:Some(1),back:true,touch:None};
+        let first=make(&bp);
+        finish(&mut bp,&ctx,first,true);
+        assert_eq!(bp.settings.last_focus,Some(osk_position_dropdown::theme_preview_focus_id()));
+        let scroll=bp.scroller("rows"); assert_eq!((scroll.pos,scroll.target),(37.,51.));
+        assert!(bp.settings.keyboard_preview.closed_this_frame(&ctx));
+        let stale=make(&bp);
+        bp.open_settings_at(DISPLAY,1.);
+        bp.settings.last_focus=Some(Id::new("new-display"));
+        let scroll=bp.scroller("rows");
+        (scroll.pos,scroll.target)=(4.,9.);
+        finish(&mut bp,&ctx,stale,false);
+        assert_eq!(bp.settings.last_focus,Some(Id::new("new-display")));
+        let scroll=bp.scroller("rows"); assert_eq!((scroll.pos,scroll.target),(4.,9.));
+    }
+
+    #[test]
+    fn w52_theme_preview_native_layout_fits_scales_at_142_dpr_without_actions() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.set_pixels_per_point(1.42);
+        let screen=Rect::from_min_size(pos2(0.,0.),vec2(1100.,740.));
+        let board=screen.shrink2(vec2(30.,100.));
+        let before=OskPreferences::default();
+        notifications::publish_osk_prefs(&ctx,&before);
+        for scale in [1.,1.25,1.42,1.5] {
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                let panel=osk::paint_theme_preview(ui,&ui::Theme::default(),board,scale,&before).expect("native keyboard fits");
+                assert!(board.contains_rect(panel) && panel.height()>200. && panel.width()>500.);
+            });
+            output.textures_delta.clear();
+            assert_eq!(ctx.data(|d|d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),Some(before.clone()));
+        }
+    }
+
+    #[test]
+    fn w52_theme_preview_independent_lr_and_narrow_button() {
+        let theme=osk_position_dropdown::theme_root_focus_id();
+        let preview=osk_position_dropdown::theme_preview_focus_id();
+        assert_eq!(neighbor(&[theme,preview],Some(theme),Some(Dir::Right)),Some(preview));
+        assert_eq!(neighbor(&[theme,preview],Some(preview),Some(Dir::Left)),Some(theme));
+        assert_eq!(neighbor(&[theme],Some(theme),Some(Dir::Right)),None);
+        for s in [1.,1.25,1.42,1.5] {
+            let row=Rect::from_min_size(pos2(15.,20.),vec2(320.,80.*s));
+            let base=settings_dropdown_layout(row.width(),s,steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
+            let layout=settings_keyboard_theme_layout(base,1_000.,true);
+            let button=button_rect(row,layout,8.*s);
+            assert!(button.top()>row.bottom() && button.is_positive());
+            assert!(button.left()>=row.left() && button.right()<=row.right());
+        }
+    }
+}

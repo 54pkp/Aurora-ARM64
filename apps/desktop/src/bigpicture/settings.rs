@@ -218,6 +218,7 @@ use super::focus::{Dir, Focus, Hit, Place};
 mod steam_theme_nav;
 #[path = "steam_ui/settings_osk_position_dropdown.rs"]
 mod osk_position_dropdown;
+mod keyboard_preview;
 #[path = "steam_ui/settings_network_details.rs"]
 mod network_details;
 #[path = "steam_ui/settings_storage_details.rs"]
@@ -408,6 +409,7 @@ pub struct SettingsState {
     steam_theme_nav: steam_theme_nav::Navigation,
     osk_position_dropdown: osk_position_dropdown::PositionDropdown,
     osk_theme_dropdown: osk_position_dropdown::ThemeDropdown,
+    keyboard_preview: keyboard_preview::Preview,
     listed_dropdown: ListedDropdown,
     network_details: network_details::Navigation,
     network_transition_focus: Option<(Id, Option<usize>)>,
@@ -1041,6 +1043,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
     }
     (listed_dropdown_root(bp) && consume_listed_back(bp))
         || consume_osk_position_back(bp) || consume_osk_theme_back(bp)
+        || keyboard_preview::reserve_back(bp)
         || close_storage_details(bp)
         || account::chat_filter::back(bp)
         || SettingsPageLayout::close_display_color_readout(bp)

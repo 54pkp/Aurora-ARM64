@@ -6332,8 +6332,11 @@ mod row_renderer {
                         };
                         let (next_y, next_step) = dropdowns::draw_choice(bp, f, &child, y, appearance, entry,
                             field_height, body_input, |bp, key, rect| {
+                                let title = if key == osk_position_dropdown::THEME_PREVIEW_ROW_KEY {
+                                    "Keyboard theme preview"
+                                } else { qa_title.unwrap_or("") };
                                 let row = register_row(bp, &child, &mut rendered_rows,
-                                    &mut first_row, &mut reveal, key, rect, qa_title.unwrap_or(""));
+                                    &mut first_row, &mut reveal, key, rect, title);
                                 if steam_skin && steam_launcher && section == DISPLAY && key == "gen-scale" && row.1.focused {
                                     let (track, _) = dropdowns::settings_wide_slider_track(rect, WideSliderKind::ViewScale, control_scale);
                                     if let Some(target) = body_input.display_reveal_target(rect, Some(track))
@@ -8713,8 +8716,11 @@ mod columns {
             let radio_move=if root_owns_input && steam_launcher && section==FRIENDS_CHAT && bp.settings.root_rendered {
                 was.zip(dir).and_then(|(id,d)|super::chat_font_radio_neighbor(&bp.settings.root_row_ids,id,d))
             } else { None };
+            let keyboard_preview_move = if root_owns_input && steam_launcher && section == KEYBOARD {
+                keyboard_preview::neighbor(&bp.settings.root_row_ids, was, dir)
+            } else { None };
             let column_move = SettingsPageLayout::settings_column_move(dir, was, is_nav(was), &bp.settings.root_row_ids,
-                storage_tab_has_left || radio_move.is_some()
+                storage_tab_has_left || radio_move.is_some() || keyboard_preview_move.is_some()
                     || was.is_some_and(|id| bp.settings.choice_can_step_left.contains(&id)), root_owns_input);
 
             // Only the active System launcher root owns a single ordered
@@ -8732,7 +8738,7 @@ mod columns {
             // Intercept Left/Right on Choice rows so D-pad adjusts values directly instead of leaving rows.
             bp.settings.pending_step = None;
             let mut handled_choice_dir = false;
-            if let Some(next)=radio_move {
+            if let Some(next)=radio_move.or(keyboard_preview_move) {
                 // Horizontal navigation selects a focus target, not a value.
                 // The same mixed edge cannot confirm the newly focused choice.
                 bp.focus.take_press();
@@ -9632,6 +9638,7 @@ mod page_session {
             self.steam_theme_nav.clear();
             self.osk_position_dropdown.clear();
             self.osk_theme_dropdown.clear();
+            self.keyboard_preview.clear();
             self.listed_dropdown = ListedDropdown::default();
             self.network_details.clear();
             self.network_transition_focus = None;
