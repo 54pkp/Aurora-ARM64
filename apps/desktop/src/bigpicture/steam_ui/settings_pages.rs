@@ -10502,6 +10502,7 @@ mod page_session {
         }
 
         pub(in crate::bigpicture) fn reset_themes_navigation(&mut self) {
+            self.retire_hdr_preview();
             self.steam_theme_nav.clear();
             self.osk_position_dropdown.clear();
             self.osk_theme_dropdown.clear();
