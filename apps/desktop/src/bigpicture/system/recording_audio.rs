@@ -601,6 +601,23 @@ impl PcmSourceFence {
         }
     }
 
+    // This witness is admission-local and read-only. A busy/pending source
+    // stays unknown; an observed terminal break must never look rejoinable.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn readback_generation(
+        &self,
+        allow_stopped: bool,
+        current_is_proven: impl FnOnce() -> bool,
+    ) -> Result<Option<u64>, &'static str> {
+        let Ok(state) = self.0.try_lock() else { return Ok(None); };
+        match state.state {
+            PcmSourceState::Current if current_is_proven() => Ok(Some(state.generation)),
+            PcmSourceState::Stopped if allow_stopped => Ok(Some(state.generation)),
+            PcmSourceState::Lost(reason) => Err(reason.unwrap_or("Game audio recording failed")),
+            _ => Ok(None),
+        }
+    }
+
     fn observed_reason(&self) -> Option<&'static str> {
         self.0.lock().ok().and_then(|state| match state.state {
             PcmSourceState::Lost(reason) => reason,
@@ -1077,16 +1094,19 @@ impl PlaybackLossReadback {
     // ledger. Ordinary cover may inspect an existing complete stopped episode;
     // it cannot use this value to read or authorize any new PCM.
     pub(super) fn continuity_generation(&self,allow_stopped:bool)->Option<u64> {
-        let state=self.0.source_fence.0.try_lock().ok()?;
-        match state.state {
-            PcmSourceState::Current=>{
-                #[cfg(target_endian="little")]
-                if self.0.stopped.load(Ordering::Acquire) || !evidence::fresh(self.0.route_evidence.load(),mono_ns().ok()?) {return None;}
-                Some(state.generation)
+        self.generation_or_loss(allow_stopped).ok().flatten()
+    }
+
+    pub(super) fn generation_or_loss(&self, allow_stopped: bool) -> Result<Option<u64>, &'static str> {
+        self.0.source_fence.readback_generation(allow_stopped, || {
+            #[cfg(target_endian = "little")]
+            {
+                !self.0.stopped.load(Ordering::Acquire)
+                    && mono_ns().is_ok_and(|now| evidence::fresh(self.0.route_evidence.load(), now))
             }
-            PcmSourceState::Stopped if allow_stopped=>Some(state.generation),
-            _=>None,
-        }
+            #[cfg(not(target_endian = "little"))]
+            { true }
+        })
     }
 }
 
@@ -3384,6 +3404,65 @@ mod tests {
             assert!(evidence::publish(grant, later, || Ok(resumed)).is_err());
             assert!(!grant.current(2));
         }
+    }
+
+    #[test]
+    fn m24k_pcm_readback_distinguishes_pause_short_tail_and_terminal_loss() {
+        let fence = PcmSourceFence::default();
+        let origin = 5_000_000_000;
+        let frames_per_block_ns = 20_000_000;
+        let mut clock = SampleClock::after_drain(7, origin).unwrap();
+        let mut chunks = PcmChunks::for_layout(InputLayout::Stereo);
+        let mut last_end = origin;
+        for _ in 0..1499 {
+            // Actual accepted zero-valued S16LE frames are audio, not loss.
+            let block = [0; CHUNK_BYTES];
+            let PcmRead::Packet(bytes) = chunks.read_from(&mut &block[..]).unwrap() else {
+                panic!("complete synthetic receiver block");
+            };
+            let packet = clock.packet(7, last_end + frames_per_block_ns, bytes).unwrap();
+            assert_eq!(packet.pts_ns, last_end);
+            last_end = packet.end_ns().unwrap();
+        }
+        let video_end = origin + 30_000_000_000;
+        assert_eq!(video_end - last_end, frames_per_block_ns);
+        let half = [0x32; CHUNK_BYTES / 2];
+        assert!(matches!(chunks.read_from(&mut &half[..]).unwrap(), PcmRead::Partial));
+        assert_eq!(chunks.read_from(&mut io::empty()).err().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(chunks.0.is_empty());
+        assert_eq!(video_end - last_end, frames_per_block_ns);
+        assert_eq!(fence.readback_generation(false, || true), Ok(Some(0)));
+        assert_eq!(fence.readback_generation(false, || false), Ok(None));
+        let busy = fence.0.lock().unwrap();
+        assert_eq!(fence.readback_generation(false, || panic!("busy fence")), Ok(None));
+        drop(busy);
+
+        let pause = video_end + 1;
+        fence.pause(pause, true, Some(0), || true).unwrap();
+        for cover in [false, true] {
+            assert_eq!(fence.readback_generation(cover, || panic!("paused proof")), Ok(None));
+        }
+        let anchor = pause + 400_000_000;
+        fence.resume(anchor).unwrap();
+        assert_eq!(fence.readback_generation(false, || true), Ok(Some(1)));
+        assert!(fence.submit_generation(0, true, || -> io::Result<()> {
+            panic!("discarded short tail cannot reenter mux");
+        }).is_err());
+        let packet = SampleClock::after_drain(7, anchor).unwrap()
+            .packet(7, anchor + frames_per_block_ns, vec![0; CHUNK_BYTES]).unwrap();
+        assert_eq!(packet.pts_ns, anchor);
+        fence.retire(false);
+        assert_eq!(fence.readback_generation(false, || true), Ok(None));
+        assert_eq!(fence.readback_generation(true, || false), Ok(Some(1)));
+
+        let other = PcmSourceFence::default();
+        other.retire(true);
+        assert_eq!(other.readback_generation(true, || true), Err("Game audio recording failed"));
+        fence.retire_observed_source_loss("game playback changed audio output");
+        for cover in [false, true] {
+            assert_eq!(fence.readback_generation(cover, || true), Err("game playback changed audio output"));
+        }
+        assert_eq!(other.readback_generation(true, || true), Err("Game audio recording failed"));
     }
 
     #[test]

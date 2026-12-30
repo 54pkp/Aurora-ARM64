@@ -1356,28 +1356,26 @@ fn pcm_feed_failed(partial: bool, proof_fault: bool, source_expected: bool) -> b
 fn pcm_feed_failure(
     failed: bool,
     observed_reason: impl FnOnce() -> Option<&'static str>,
-) -> Option<io::Error> {
-    // Display evidence only after the original worker published failure.
-    // The static phrases carry no device, process, or command output.
-    failed.then(|| io::Error::other(
-        observed_reason().unwrap_or("game PCM stopped before authorization ended")
-    ))
+) -> Option<&'static str> {
+    // Publish only fixed categories tied to this feed; never carry device,
+    // process or command output. Lack of route proof is not an observed cause.
+    failed.then(|| observed_reason().unwrap_or("Game audio recording failed"))
 }
 
 #[test]
 fn w52_pcm_failure_reads_observed_reason_only_when_feed_has_failed() {
     assert!(pcm_feed_failure(false, || panic!("live/ordinary stop must not report a failure")).is_none());
     assert_eq!(
-        pcm_feed_failure(true, || Some("game playback is muted")).unwrap().to_string(),
-        "game playback is muted"
+        pcm_feed_failure(true, || Some("game playback is muted")),
+        Some("game playback is muted")
     );
     assert_eq!(
-        pcm_feed_failure(true, || Some("game playback changed audio output")).unwrap().to_string(),
-        "game playback changed audio output"
+        pcm_feed_failure(true, || Some("game playback changed audio output")),
+        Some("game playback changed audio output")
     );
     assert_eq!(
-        pcm_feed_failure(true, || None).unwrap().to_string(),
-        "game PCM stopped before authorization ended"
+        pcm_feed_failure(true, || None),
+        Some("Game audio recording failed")
     );
 }
 
@@ -1387,16 +1385,18 @@ pub(super) struct ReplayAudioReadback {
 }
 
 impl ReplayAudioReadback {
-    pub(super) fn window(&self,allow_stopped:bool)->Option<super::ReplayAudioWindow> {
-        let generation=self.source.continuity_generation(allow_stopped)?;
-        if self.clock.pcm_generation.load(Ordering::Acquire)!=generation{return None;}
+    pub(super) fn window(&self,allow_stopped:bool)->std::result::Result<Option<super::ReplayAudioWindow>, &'static str> {
+        let Some(generation)=self.source.generation_or_loss(allow_stopped)? else { return Ok(None); };
+        if self.clock.pcm_generation.load(Ordering::Acquire)!=generation{return Ok(None);}
         let end=self.clock.pcm_end.load(Ordering::Acquire);
         let start=self.clock.pcm_episode_start.load(Ordering::Acquire);
         let origin=self.clock.origin();
-        if origin==0||start<origin||end<=start
+        // Read back the same source proof both sides of the PCM snapshot.
+        // Terminal loss is not equivalent to a paused or unproved episode.
+        if self.source.generation_or_loss(allow_stopped)?!=Some(generation)
             || self.clock.pcm_generation.load(Ordering::Acquire)!=generation
-            || self.source.continuity_generation(allow_stopped)!=Some(generation) {return None;}
-        Some(super::ReplayAudioWindow{generation,origin_ns:origin,start_ns:start,end_ns:end})
+            || origin==0||start<origin||end<=start {return Ok(None);}
+        Ok(Some(super::ReplayAudioWindow{generation,origin_ns:origin,start_ns:start,end_ns:end}))
     }
 }
 
@@ -1533,7 +1533,7 @@ impl PcmFeed {
     }
     fn ready(&self)->bool{self.state.load(Ordering::Acquire)==1}
     fn failed(&self)->bool{self.state.load(Ordering::Acquire)==2}
-    fn failure(&self)->Option<io::Error>{
+    fn failure_reason(&self)->Option<&'static str>{
         pcm_feed_failure(self.failed(), || self.playback_loss.reason())
     }
     fn finish(&mut self)->bool{
@@ -1647,8 +1647,8 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
         while !stop.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){
             wake.ensure_current()?;
             if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
-            if let Some(error)=audio.as_ref().and_then(PcmFeed::failure) {
-                return ring_stage(Err(error), &target, grant, &stop, wake, "Game audio recording failed");
+            if let Some(reason)=audio.as_ref().and_then(PcmFeed::failure_reason) {
+                return ring_stage(Err(io::Error::other(reason)), &target, grant, &stop, wake, reason);
             }
             if let Some(enc)=encoder.as_mut() {
                 let admitted=enc.live_ready()?;
@@ -1858,7 +1858,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     latch_capture_fault(ledger, ready, fault, if wake_failed {
         "Replay source crossed suspend or wake generation"
     } else if !audio_ok {
-        "Game audio recording failed"
+        audio.as_ref().and_then(PcmFeed::failure_reason).unwrap_or("Game audio recording failed")
     } else { "Replay capture ended unsuccessfully" });
     let flushed=encoder.as_mut().is_some_and(|encoder|{
         if fault { encoder.abort(); false }

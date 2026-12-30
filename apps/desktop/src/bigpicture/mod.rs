@@ -11521,9 +11521,9 @@ impl BigPicture {
         let menu_web_normal = matches!(&web_route, quick_access::web_input_guard::KeyboardRouteMode::Normal);
         #[cfg(not(target_os = "linux"))]
         let menu_web_normal = true;
-        let menu_owner = (self.active && self.is_steam_skin() && !self.in_game()
+        let menu_surface = (self.active && self.is_steam_skin() && !self.in_game()
             && !app.demo && !app.exiting && app.state.playing.is_none() && app.state.launching.is_none()
-            && handoff::focused(&ctx) && ctx.viewport_id() == egui::ViewportId::ROOT
+            && ctx.viewport_id() == egui::ViewportId::ROOT
             && !pin_open && !conflict_open && !activate_open && !self.launch_dialog
             && !self.is_lock_screen_active() && !self.guide_chord_sheet
             && !quick_chat_owned && !settings::quick_chat_host::private_surface(self,&ctx)
@@ -11531,20 +11531,22 @@ impl BigPicture {
             && !embedded_typing && !typing && !local_keyboard && !self.osk_open()
             && !restoring_running_controller && menu_web_normal)
             .then(|| crate::app::ScreenshotUiScope::current(&app.state)).flatten();
+        let menu_owner = menu_surface.filter(|_| handoff::focused(&ctx));
         let menu_edit_scope = menu_owner.filter(|_| !drawer_open && page == Page::Settings
             && self.settings.is_section(settings::OVERLAY))
             .map(|owner| menu_keys::EditScope {owner,visit:self.page_focus_epoch,
                 opened:self.page_since.to_bits(),viewport:ctx.viewport_id()});
         let menu_editor = menu_keys::retain_draft(&ctx,menu_edit_scope);
         let menu_fenced = menu_keys::modal_fenced(&ctx);
-        let menu_shortcut = if !menu_fenced && !ctx.egui_wants_keyboard_input()
-            && ctx.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{pressed:true,..})))
-            && let Some(owner) = menu_owner
-        {
-            let view = app.prefs.menu_chord_view(Some(owner));
-            menu_keys::take_press(&ctx,&view.pair,true)
-                .filter(|_|self.queued.is_empty() && self.pointer_hint.is_none())
-        } else { None };
+        // Observe every ROOT frame, including the modal/game/private or
+        // focus-loss frames where no custom shortcut owns the input.
+        // An otherwise eligible launcher may also retire its own mapped
+        // chord on the focus-loss frame; it can never dispatch on that frame.
+        let menu_route = menu_surface.filter(|_| !menu_fenced && !ctx.egui_wants_keyboard_input())
+            .map(|owner| (owner, app.prefs.menu_chord_view(Some(owner))));
+        let menu_shortcut = menu_keys::take_scoped_press(&ctx,
+            menu_route.as_ref().map(|(owner, view)| (*owner, &view.pair)))
+            .filter(|_|self.queued.is_empty() && self.pointer_hint.is_none());
         // Capture provenance before drain_presses appends synthesized footer
         // pointer_hint. An aged/held Enter, footer click, multi-edge batch
         // or newly navigated row cannot become a fresh controller consent.
