@@ -112,7 +112,7 @@ pub(in crate::bigpicture::quick_access) struct FrameInput {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum Action { Load, Retry, Topic(TopicId), Page(Read), Back, ThreadEndBack }
+enum Action { Load, Retry, RecoverFirstPage, Topic(TopicId), Page(Read), Back, ThreadEndBack }
 impl Action {
     fn is_back(self) -> bool {
         matches!(self, Self::Back | Self::ThreadEndBack)
@@ -295,6 +295,17 @@ impl View {
             self.home_position()
         }
     }
+    // An explicit escape from a stale later page, never a chained request.
+    fn recovery_target(&self) -> Option<Read> {
+        let read = self.read?;
+        if !matches!(self.status, Status::Failed(problem) if problem.retryable()) || read.page() <= 1 {
+            return None;
+        }
+        match read.topic() {
+            Some(topic) => Read::thread(topic, 1, read.language()),
+            None => Some(Read::root(read.language())),
+        }
+    }
     pub(super) fn focus(&self) -> Id { self.home_position().focus }
     pub(super) fn discard_page(&mut self, problem: Problem) -> Option<Position> {
         if !matches!(self.status, Status::Ready(_)) { return None; }
@@ -376,6 +387,16 @@ impl View {
         match key {
             Action::Load if matches!(&self.status, Status::Idle) => self.begin(current),
             Action::Retry if matches!(&self.status, Status::Failed(p) if p.retryable()) => self.begin(current),
+            Action::RecoverFirstPage => {
+                let target = self.recovery_target()?;
+                let intent = self.begin(target)?;
+                // A stale list-page bookmark cannot land on page one. A
+                // thread recovery, however, keeps its independent list origin.
+                if target.topic().is_none() {
+                    self.returning = None;
+                }
+                Some(intent)
+            }
             Action::Topic(id) => {
                 if !matches!(self.status, Status::Ready(read) if read == current) { return None; }
                 let Some(Page::Topics(page)) = page.filter(|p| valid_page(current, p)) else { return None; };
@@ -537,7 +558,37 @@ fn valid_page(read: Read, page: &Page) -> bool {
 // Native measured rows, using the same focused card and pointer witness as
 // the rest of QAM Help. User-written content is inert galley text, never
 // passed into hyperlink/preview/QA-control metadata or a click label.
+fn reveal_budget(rows: &DrawerRows<'_>) -> f32 {
+    rows.clip.intersect(rows.ui.clip_rect()).height() * 0.7
+}
+
+fn reading_anchor(rows: &mut DrawerRows<'_>, id: Id, rect: Rect) -> bool {
+    // Confirm on this static row must not be treated as a clipped action
+    // (which would ask Focus to reveal it again after a manual scroll).
+    if rows.focus.current == Some(id) {
+        rows.focus.take_press();
+    }
+    rows.focus.item(rows.ui, id, rect, Rect::NOTHING, rows.place).focused
+}
+
+fn reveal_text(rows: &mut DrawerRows<'_>, id: Id, galley: &egui::Galley, origin_y: f32) {
+    let clip = rows.clip.intersect(rows.ui.clip_rect());
+    for (start, top, bottom) in qam::help::text_reveal_pages(galley, reveal_budget(rows)) {
+        let rect = Rect::from_min_max(
+            pos2(rows.span.min, origin_y + top),
+            pos2(rows.span.max, origin_y + bottom),
+        );
+        if reading_anchor(rows, id.with(start), rect) && clip.intersects(rect) {
+            rows.focus.ring_around_clipped(rect, 2.0 * rows.s, clip);
+        }
+    }
+}
+
 fn paragraph(rows: &mut DrawerRows<'_>, text: &str, title: bool) {
+    reading_paragraph(rows, text, title, None);
+}
+
+fn reading_paragraph(rows: &mut DrawerRows<'_>, text: &str, title: bool, anchor: Option<Id>) {
     let width = rows.span.span();
     if !width.is_finite() || width <= 0.0 || !rows.s.is_finite() || rows.s <= 0.0 { return; }
     let pad = (8.0*rows.s).min(width*0.15);
@@ -546,13 +597,17 @@ fn paragraph(rows: &mut DrawerRows<'_>, text: &str, title: bool) {
     let p = rows.ui.painter().clone();
     let galley = qam_full_text_layout(&p,text,font,color,(width-2.0*pad).max(1.0));
     let rect = Rect::from_min_size(pos2(rows.span.min,rows.y),vec2(width,galley.size().y+2.0*pad));
+    let origin = rect.min + vec2(pad,pad) - galley.rect.min.to_vec2();
+    if let Some(id) = anchor && galley.size().y > reveal_budget(rows) {
+        reveal_text(rows, id, &galley, origin.y);
+    }
     let clipped=rows.clip.intersect(rows.ui.clip_rect()).intersect(rect);
     if clipped.is_positive() {
-        p.with_clip_rect(clipped).galley(rect.min+vec2(pad,pad)-galley.rect.min.to_vec2(),galley,color);
+        p.with_clip_rect(clipped).galley(origin,galley,color);
     }
     rows.y=rect.bottom()+4.0*rows.s;
 }
-fn topic_card(rows: &mut DrawerRows<'_>, topic: &client::hub::big_picture_topics::TopicRow) {
+fn topic_card(rows: &mut DrawerRows<'_>, id: Id, topic: &client::hub::big_picture_topics::TopicRow) {
     let width=rows.span.span();
     if !width.is_finite() || width<=0.0 || !rows.s.is_finite() || rows.s<=0.0 { return; }
     let pad=(10.0*rows.s).min(width*0.15);
@@ -565,21 +620,27 @@ fn topic_card(rows: &mut DrawerRows<'_>, topic: &client::hub::big_picture_topics
     let secondary=qam_full_text_layout(&p,&meta,w::font(15.0*rows.s),rows.theme.text_faint,size);
     let gap=5.0*rows.s;
     let rect=Rect::from_min_size(pos2(rows.span.min,rows.y),vec2(width,title.size().y+secondary.size().y+2.0*pad+gap));
+    let at=rect.min+vec2(pad,pad);
+    let secondary_at=at+vec2(0.0,title.size().y+gap);
     let clip=rows.clip.intersect(rows.ui.clip_rect()).intersect(rect);
     if clip.is_positive() {
+        p.with_clip_rect(clip).rect_filled(rect,paint::radius(8.0*rows.s),Color32::from_white_alpha(9));
+    }
+    let title_origin = at - title.rect.min.to_vec2();
+    let meta_origin = secondary_at - secondary.rect.min.to_vec2();
+    if rect.height() > reveal_budget(rows) {
+        reveal_text(rows, id.with("title"), &title, title_origin.y);
+        reveal_text(rows, id.with("details"), &secondary, meta_origin.y);
+    }
+    if clip.is_positive() {
         let p=p.with_clip_rect(clip);
-        p.rect_filled(rect,paint::radius(8.0*rows.s),Color32::from_white_alpha(9));
-        let at=rect.min+vec2(pad,pad);
-        let secondary_at=at+vec2(0.0,title.size().y+gap);
-        p.galley(at-title.rect.min.to_vec2(),title,rows.theme.text);
-        p.galley(secondary_at-secondary.rect.min.to_vec2(),secondary,rows.theme.text_faint);
+        p.galley(title_origin,title,rows.theme.text);
+        p.galley(meta_origin,secondary,rows.theme.text_faint);
     }
     rows.y=rect.bottom()+3.0*rows.s;
 }
 
-/// Reading anchor: controller/touch can focus the post header to reveal a
-/// particular post. Activating it is intentionally a no-op; only footer/
-/// navigation buttons have an Intent consumer.
+/// Controller-only reading anchor. No pointer widget or footer Select.
 fn post_anchor(rows: &mut DrawerRows<'_>, id: Id, label: &str) {
     let width=rows.span.span();
     if !width.is_finite() || width<=0.0 || !rows.s.is_finite() || rows.s<=0.0 { return; }
@@ -590,12 +651,12 @@ fn post_anchor(rows: &mut DrawerRows<'_>, id: Id, label: &str) {
     let rect=Rect::from_min_size(pos2(rows.span.min,rows.y),vec2(width,height));
     let clip=rows.clip.intersect(rows.ui.clip_rect());
     let visible=rect.intersect(clip);
-    let hit=rows.focus.item(rows.ui,id,rect,if rows.active && clip.contains_rect(rect) {clip} else {Rect::NOTHING},rows.place);
+    let focused = reading_anchor(rows, id, rect);
     if visible.is_positive() {
         let p=p.with_clip_rect(visible);
         p.rect_filled(rect,paint::radius(7.0*rows.s),Color32::from_white_alpha(9));
         p.galley(rect.min+vec2(pad,pad)-galley.rect.min.to_vec2(),galley,rows.theme.text);
-        if hit.focused { rows.focus.ring_around_clipped(rect,7.0*rows.s,clip); }
+        if focused { rows.focus.ring_around_clipped(rect,7.0*rows.s,clip); }
     }
     rows.y=rect.bottom()+4.0*rows.s;
 }
@@ -663,12 +724,15 @@ fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>, page:Opt
                 pending_page_label(view, rows);
                 paragraph(rows,problem.label(),false);
                 if problem.retryable() {button(rows,Action::Retry,t!("Try again"),true);}
+                if view.recovery_target().is_some() {
+                    button(rows,Action::RecoverFirstPage,&t!("Page {page}",page=1),true);
+                }
             }
             (Status::Ready(_),Some(Page::Topics(page)))=>{
                 paragraph(rows,&format!("{} {}",t!("Page"),page.read.page()),false);
                 if page.rows.is_empty() {paragraph(rows,t!("No discussions"),false);}
                 for row in &page.rows {
-                    topic_card(rows,row);
+                    topic_card(rows,view.action_id(Action::Topic(row.id)).with("topic-card"),row);
                     // Separate real action with a bounded label; title remains
                     // complete, even if a multilingual title needs scrolling.
                     button(rows,Action::Topic(row.id),t!("Open discussion"),true);
@@ -678,17 +742,17 @@ fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>, page:Opt
                 else if page.has_more {paragraph(rows,t!("Discussion page limit reached"),false);}
             }
             (Status::Ready(_),Some(Page::Thread(page)))=>{
-                paragraph(rows,page.title.as_str(),true);
+                reading_paragraph(rows,page.title.as_str(),true,Some(view.post_id(0).with("thread-title")));
                 paragraph(rows,&format!("{} {}",t!("Page"),page.read.page()),false);
                 post_anchor(rows,view.post_id(0),t!("Original post"));
                 paragraph(rows,page.original.author.as_str(),true);
-                paragraph(rows,page.original.text.as_str(),false);
+                reading_paragraph(rows,page.original.text.as_str(),false,Some(view.post_id(0).with("body")));
                 if page.replies.is_empty() {paragraph(rows,t!("No replies"),false);}
                 for (i,post) in page.replies.iter().enumerate() {
                     let number=(page.read.page()-1)*15+i as u32+1;
                     post_anchor(rows,view.post_id(i+1),&format!("{} {number}",t!("Reply")));
                     paragraph(rows,post.author.as_str(),true);
-                    paragraph(rows,post.text.as_str(),false);
+                    reading_paragraph(rows,post.text.as_str(),false,Some(view.post_id(i+1).with("body")));
                 }
                 if let Some(prev)=previous(page.read) {button(rows,Action::Page(prev),t!("Previous"),true);}
                 if let Some(next)=page.next {button(rows,Action::Page(next),t!("Next"),true);}
@@ -1249,6 +1313,268 @@ mod tests {
                 if text.galley.job.text==title.trim() && !text.galley.elided)));
             assert!(!out.platform_output.commands.iter().any(|c|matches!(c,egui::OutputCommand::CopyText(_))));
             out.textures_delta.clear();
+        }
+    }
+
+
+    struct ReaderFrame {
+        intent: Option<Intent>,
+        end: f32,
+        focus: Option<(Id, Rect)>,
+        has_response: bool,
+        moved: bool,
+        footer_select: bool,
+        shapes: Vec<egui::epaint::ClippedShape>,
+    }
+
+    struct NativeReaderFrames {
+        ctx: Context,
+        drawer: super::super::super::QuickAccess,
+        textures: crate::test_textures::FrameTextures,
+        theme: Theme,
+        clip: Rect,
+        scale: f32,
+        scroll: f32,
+    }
+
+    impl NativeReaderFrames {
+        fn new(scale: f32, height: f32) -> Self {
+            use super::super::super::{QuickAccess, Section};
+            let ctx = Context::default();
+            ui::install_fonts(&ctx);
+            let mut drawer = QuickAccess::new(1.0, Section::System);
+            drawer.steam_mode = true;
+            drawer.help_active = true;
+            Self { ctx, drawer, textures: Default::default(), theme: Theme::daylight(),
+                clip: Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, height)), scale, scroll: 0.0 }
+        }
+
+        fn focus(&mut self, id: Id) {
+            self.drawer.active_focus_mut().current = Some(id);
+        }
+
+        fn frame(&mut self, view: &mut View, page: Option<&Page>,
+            dir: Option<crate::bigpicture::focus::Dir>, press: bool, events: Vec<Event>,
+        ) -> ReaderFrame {
+            let scope = view.scope.unwrap();
+            let ctx = self.ctx.clone();
+            let clip = self.clip;
+            let mut result = ReaderFrame { intent: None, end: 0.0, focus: None,
+                has_response: false, moved: false, footer_select: false, shapes: Vec::new() };
+            let mut output = ctx.run_ui(RawInput {
+                events, focused: true, screen_rect: Some(clip), ..Default::default()
+            }, |ui| {
+                let body = clipped_child(ui, clip, clip);
+                let focus = self.drawer.active_focus_mut();
+                focus.begin_drawer(&body, dir, press, |_| false, false);
+                let mut rows = DrawerRows { ui: &body, theme: &self.theme, focus, clip,
+                    span: clip.x_range(), y: clip.top() + 8.0 - self.scroll, s: self.scale,
+                    place: Place::Page, active: true, open_style: true };
+                result.intent = view.draw(&mut rows, None, FrameInput { scope, access: Access::Ready,
+                    foreground: true, neutral: !press, back: false, scroll: self.scroll }, page);
+                result.end = rows.y;
+                let back = view.action_id(Action::Back);
+                rows.focus.end(&[back], back);
+                result.focus = rows.focus.current.zip(rows.focus.focused().map(|(rect, _)| rect));
+                result.has_response = result.focus.is_some_and(|(id, _)| ctx.read_response(id).is_some());
+                result.moved = rows.focus.moved;
+                self.drawer.record_footer_focus(&body, clip, clip, true);
+                result.footer_select = self.drawer.footer_witness.is_some();
+            });
+            assert!(!output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
+            self.textures.finish(&mut output);
+            result.shapes = output.shapes;
+            result
+        }
+
+        fn reveal(&mut self, frame: &ReaderFrame) {
+            use crate::bigpicture::focus::Scroller;
+            let (_, rect) = frame.focus.expect("reading order supplies focused geometry");
+            let mut scroll = Scroller::default();
+            scroll.target = self.scroll;
+            scroll.reveal(rect.top() - self.clip.top() + self.scroll,
+                rect.bottom() - self.clip.top() + self.scroll, self.clip.height(), 42.0);
+            scroll.clamp(frame.end - self.clip.top() + self.scroll + 16.0, self.clip.height());
+            self.scroll = scroll.target;
+        }
+    }
+
+    fn sampled_ink(frame: &ReaderFrame, wanted: &str, seen: &mut Vec<bool>) -> f32 {
+        let mut height = 0.0_f32;
+        for shape in &frame.shapes {
+            let egui::Shape::Text(text) = &shape.shape else { continue };
+            if text.galley.job.text != wanted { continue; }
+            assert!(!text.galley.elided);
+            height = height.max(text.galley.size().y);
+            if seen.is_empty() { seen.resize(text.galley.rows.len(), false); }
+            assert_eq!(seen.len(), text.galley.rows.len());
+            for (covered, row) in seen.iter_mut().zip(&text.galley.rows) {
+                let rect = row.rect().translate(text.pos.to_vec2());
+                *covered |= rect.top() >= shape.clip_rect.top() - 0.1
+                    && rect.bottom() <= shape.clip_rect.bottom() + 0.1;
+            }
+        }
+        height
+    }
+
+    fn empty_receipt(read: Read, title: &str, body: &str) -> Result<Page, Failure> {
+        let (paging, contents) = if let Some(id) = read.topic() {
+            let id = id.get();
+            ("commentthread_paging", format!(r#"<div class="forum_op" id="forum_op_{id}">
+                <a class="forum_op_author">Synthetic author</a>
+                <div class="topic" id="forum_op_topic_{id}">{title}</div>
+                <div class="content" id="forum_op_content_{id}">{body}</div></div>
+                <div class="commentthread_comments" id="sample_posts"></div>"#))
+        } else { ("forum_paging_summary", "<div class=\"forum_topics\"></div>".to_owned()) };
+        let html = format!(r#"<div class="forum_breadcrumbs"><a href="{ROOT_URL}">Board</a></div>
+            <div class="{paging}"><span id="p_pagestart">0</span><span id="p_pageend">0</span>
+            <span id="p_pagetotal">0</span></div>{contents}"#);
+        parse_response(read, ResponseEvidence { status: 200, final_url: &read.url(), redirected: false }, &html)
+    }
+
+    #[test]
+    fn w53_qam_discussion_long_post_reveals_by_dpad_and_post_anchor_never_publishes_select() {
+        use crate::bigpicture::focus::Dir;
+        let title = "MMMMMMMMMMMMMM \u{591a}\u{8bed}\u{8a00} Caf\u{e9} WWWWWW ".repeat(17);
+        let title = title.trim();
+        let topic = TopicId::new(42).unwrap();
+        for language in ["english", "schinese"] {
+            let s = Scope { language: Language::from_steam(language).unwrap(), ..scope(1) };
+            let word = if language == "schinese" { "\u{8bed}\u{8a00}\u{5bfc}\u{822a}" } else { "reader navigation" };
+            let body = (0..120).map(|i| format!("{i:03} {word} keep every visible line in sequence "))
+                .collect::<String>();
+            let body = body.trim();
+            for scale in [1.0, 1.42, 1.5] {
+                for in_thread in [false, true] {
+                    let mut view = View::default();
+                    view.observe_from(Some(s), Access::Ready, origin(), in_thread.then_some(topic));
+                    let ticket = load(&mut view);
+                    let page = if in_thread { empty_receipt(ticket.read(), title, body).unwrap() }
+                        else { page(ticket.read(), title) };
+                    assert!(view.complete(ticket, Ok(&page)).is_some());
+                    let mut frames = NativeReaderFrames::new(scale, 300.0);
+                    let back = view.action_id(Action::Back);
+                    let post = view.post_id(0);
+                    let tail = view.action_id(if in_thread { Action::ThreadEndBack } else { Action::Topic(topic) });
+                    frames.focus(back);
+                    let first = frames.frame(&mut view, Some(&page), None, false, vec![]);
+                    assert!(first.has_response && first.footer_select, "visible Back is the positive Select control");
+                    let mut titles = Vec::new();
+                    let mut lines = Vec::new();
+                    let mut post_height = 0.0_f32;
+                    let mut visited = std::collections::HashSet::new();
+                    let mut checked_post = false;
+                    let mut reached_tail = false;
+                    for _ in 0..128 {
+                        let step = frames.frame(&mut view, Some(&page), Some(Dir::Down), false, vec![]);
+                        assert!(step.intent.is_none());
+                        frames.reveal(&step);
+                        let painted = frames.frame(&mut view, Some(&page), None, false, vec![]);
+                        let (id, rect) = painted.focus.expect("real D-pad focus");
+                        assert_ne!(id, back);
+                        assert!(visited.insert(id), "D-pad repeated or skipped the usable reading route");
+                        assert!(frames.clip.expand(0.1).contains_rect(rect));
+                        if id == tail {
+                            assert!(painted.has_response && painted.footer_select);
+                            reached_tail = true;
+                            break;
+                        }
+                        assert!(!painted.has_response && !painted.footer_select);
+                        sampled_ink(&painted, title, &mut titles);
+                        post_height = post_height.max(sampled_ink(&painted, body, &mut lines));
+                        if in_thread && id == post {
+                            checked_post = true;
+                            let pressed = frames.frame(&mut view, Some(&page), None, true, vec![]);
+                            assert!(pressed.intent.is_none() && !pressed.footer_select && !pressed.moved);
+                            let at = rect.center();
+                            let pointer = |pressed| Event::PointerButton { pos: at, pressed,
+                                button: PointerButton::Primary, modifiers: Modifiers::NONE };
+                            let down = frames.frame(&mut view, Some(&page), None, false,
+                                vec![Event::PointerMoved(at), pointer(true)]);
+                            let up = frames.frame(&mut view, Some(&page), None, false, vec![pointer(false)]);
+                            assert!(down.intent.is_none() && up.intent.is_none());
+                            assert_eq!(up.focus.map(|(id,_)| id), Some(post));
+                            assert!(!up.has_response && !up.footer_select);
+                        }
+                    }
+                    assert!(reached_tail);
+                    assert!(!titles.is_empty() && titles.iter().all(|seen| *seen), "every title line was revealed");
+                    if in_thread {
+                        assert!(checked_post && post_height > 1500.0);
+                        assert!(!lines.is_empty() && lines.iter().all(|seen| *seen), "every post line was revealed");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_qam_discussion_failed_paged_read_recovers_to_page_one_and_empty_list() {
+        let s = scope(1);
+        let topic = TopicId::new(42).unwrap();
+        let list2 = Read::list(2, s.language).unwrap();
+        let thread2 = Read::thread(topic, 2, s.language).unwrap();
+        for read in [list2, thread2] {
+            let mut view = View::default();
+            view.observe(Some(s), Access::Ready, origin());
+            let hint = Bookmark { read: list2, topic, ordinal: 0, scroll: 26.0, layout: None };
+            if read.topic().is_none() {
+                let restored = view.restore_history(History { read, bookmark: Some(hint) });
+                assert!(restored.is_some() && matches!(view.status, Status::Idle));
+            } else {
+                view.bookmark = Some(hint);
+            }
+            let failed = if read.topic().is_none() { load(&mut view) }
+                else { read_intent(view.begin(read)) };
+            let parsed = empty_receipt(read, "Synthetic topic", "Synthetic post");
+            assert!(matches!(parsed, Err(Failure::WrongPage)));
+            assert!(view.complete(failed, parsed.as_ref().map_err(|e| Problem::Parsed(*e))).is_some());
+            let recover = view.action_id(Action::RecoverFirstPage);
+            let mut frames = NativeReaderFrames::new(1.42, 520.0);
+            frames.focus(recover);
+            let cold = frames.frame(&mut view, None, None, true, vec![]);
+            assert!(cold.intent.is_none(), "held Confirm cannot start a recovery read");
+            frames.reveal(&cold);
+            let neutral = frames.frame(&mut view, None, None, false, vec![]);
+            assert!(neutral.intent.is_none() && neutral.footer_select);
+            let recovered = read_intent(frames.frame(&mut view, None, None, true, vec![]).intent);
+            assert_eq!(recovered.read().page(), 1);
+            assert_eq!(recovered.read().topic(), read.topic());
+            assert!(recovered.scope() == s);
+            assert!(view.returning.is_none());
+            assert_eq!(view.bookmark, read.topic().map(|_| hint));
+            let empty = empty_receipt(recovered.read(), "Synthetic topic", "Synthetic post").unwrap();
+            assert!(view.complete(failed, Ok(&empty)).is_none(), "late page two cannot land");
+            let landing = view.complete(recovered, Ok(&empty)).unwrap();
+            frames.focus(landing.focus);
+            frames.scroll = landing.scroll;
+            let ready = frames.frame(&mut view, Some(&empty), None, false, vec![]);
+            assert!(ready.intent.is_none() && ready.footer_select);
+            if read.topic().is_none() {
+                assert!(ready.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.job.text == t!("No discussions"))));
+                assert!(matches!(view.back(), Some(Intent::Exit(pos)) if pos == origin()));
+            } else {
+                assert!(matches!(view.back(), Some(Intent::Restore(_))));
+                assert_eq!(view.returning, Some(hint));
+            }
+        }
+
+        for failure in [Failure::LoginRequired, Failure::Blocked] {
+            let mut view = View::default();
+            view.observe(Some(s), Access::Ready, origin());
+            let bookmark = Bookmark { read: list2, topic, ordinal: 0, scroll: 1.0, layout: None };
+            view.bookmark = Some(bookmark);
+            view.returning = Some(bookmark);
+            let ticket = read_intent(view.begin(thread2));
+            assert!(view.complete(ticket, Err(Problem::Parsed(failure))).is_some());
+            assert!(view.bookmark.is_none() && view.returning.is_none());
+            assert!(view.accept(Action::RecoverFirstPage, 0.0, None).is_none());
+            let mut frames = NativeReaderFrames::new(1.0, 520.0);
+            let recover = view.action_id(Action::RecoverFirstPage);
+            frames.focus(recover);
+            let painted = frames.frame(&mut view, None, None, false, vec![]);
+            assert_ne!(painted.focus.map(|(id,_)| id), Some(recover));
         }
     }
 }
