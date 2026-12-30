@@ -382,8 +382,12 @@ fn saved_tile_id(owner: Option<u64>, offline: bool) -> Id {
     Id::unique(("bp-login-saved", owner, offline))
 }
 
-fn saved_picker_reason(notice: Option<crate::login::RecoveryNotice>, error: Option<&str>) -> Option<String> {
-    notice.map(|n| n.label().to_owned()).or_else(|| error.map(crate::login::login_error_text))
+fn saved_picker_reason(
+    notice: Option<crate::login::RecoveryNotice>,
+    status: Option<crate::offline_ui::SignInNotice>,
+) -> Option<&'static str> {
+    notice.map(crate::login::RecoveryNotice::label)
+        .or_else(|| status.map(crate::offline_ui::SignInNotice::label))
 }
 
 fn saved_picker_banner(p: &egui::Painter, center: egui::Pos2, avail_w: f32, s: f32, ink: Color32, reason: &str) -> Rect {
@@ -1051,7 +1055,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     // Local cache/queue failures can exist without an actor error. Size
     // navigation and paint from exactly the same prioritized notice.
     let saved_reason = if screen_kind == LoginScreen::Saved {
-        saved_picker_reason(app.login.recovery_notice, app.state.last_error.as_deref())
+        saved_picker_reason(app.login.recovery_notice, app.login.sign_in_notice)
     } else { None };
     let (saved_scale, compact) = saved_layout(view.width() - 2.0 * pad, view.height(), s, saved_reason.is_some());
     let splash_recovery = (screen_kind == LoginScreen::Splash).then(|| splash_scope(app));
@@ -1164,7 +1168,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         LoginScreen::Splash => splash_recovery.and_then(|scope| draw_splash(bp, ui, &mut f, scope)),
         LoginScreen::Saved => {
             f.s = saved_scale;
-            draw_saved(bp, ui, &mut f, compact, press, saved_reason.as_deref())
+            draw_saved(bp, ui, &mut f, compact, press, saved_reason)
         }
         LoginScreen::Form => {
             // Measure the actual side-by-side form against its visible
@@ -2048,15 +2052,12 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     let p = ui.painter().clone();
     let steam_skin = bp.is_steam_skin();
     let ink = LoginInk::new(steam_skin, &f.t);
-    let subtitle = if !can_retry { crate::login::RecoveryNotice::AccountChanged.label() }
-        else { f.app.login.recovery_notice.map_or_else(
-            || t!("Aurora can't reach the Steam servers right now."), crate::login::RecoveryNotice::label) };
-    let error=recovery_reason(&crate::login::login_error_text(&err.message));
-    // An ambiguous or changed saved account cannot lend another account's
-    // display name to this card.
-    let name=who.map(|a|a.persona_name.as_str())
-        .filter(|name|!name.is_empty()).unwrap_or(&err.account);
-    let labels=[t!("Connection error"),subtitle,error.as_str(),name];
+    let subtitle = crate::offline_ui::connection_recovery_label(&f.app.login, can_retry);
+    // No private actor diagnostic or stale account name on this surface.
+    let name = who.map_or("", |a| if a.persona_name.is_empty() {
+        a.account_name.as_str()
+    } else { a.persona_name.as_str() });
+    let labels=[t!("Connection error"),subtitle,"",name];
     let notice_label=if err.offline_ready {
         t!("Next time, start in offline mode by itself when Steam can't be reached")
     } else if matches!(f.app.login.recovery_notice,Some(crate::login::RecoveryNotice::CacheUnavailable|crate::login::RecoveryNotice::AccountChanged)) {
@@ -2682,7 +2683,13 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
     paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, t!("Who's playing?"), w::font_bold(if compact { 27.0 * s } else { 38.0 * s }), ink.text, avail_w);
     y += if compact { 36.0 } else { 48.0 } * s;
     let offline = f.app.login.offline_picker();
-    let hint = if offline { t!("Choose an account for this offline session.") } else { t!("Choose an account to sign in.") };
+    let hint = if offline && f.app.saved.is_empty() {
+        t!("Offline mode needs one online sign-in on this PC first.")
+    } else if offline {
+        t!("Choose an account for this offline session.")
+    } else {
+        t!("Choose an account to sign in.")
+    };
     paint::line(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP, hint, w::font(if compact { 17.0 * s } else { 20.0 * s }), ink.dim, avail_w);
     y += if compact { 26.0 } else { 36.0 } * s;
     let toggle_id = Id::unique(("bp-login-offline", offline));
@@ -3039,12 +3046,69 @@ fn w52_offline_return_preserves_only_the_same_saved_tile_through_blur() {
 
 #[cfg(test)]
 #[test]
+fn w52_expired_offline_picker_back_and_empty_account_list_keep_safe_copy() {
+    use crate::offline_ui::SignInNotice::Expired;
+    let mut login = crate::login::LoginForm::default();
+    login.sign_in_notice = Some(Expired);
+    login.saved_focus = Some(42);
+    login.toggle_offline();
+    assert!(login.offline_picker());
+    // Same B route as the UI: do not re-target an invalid/missing owner.
+    login.saved_focus = saved_anchor_owner([42].into_iter(), Some(saved_tile_id(Some(42), true)), true, None);
+    login.toggle_offline();
+    assert!(!login.offline_picker());
+    assert_eq!(login.saved_focus, Some(42));
+    assert_eq!(saved_picker_reason(None, login.sign_in_notice), Some(Expired.label()));
+
+    // The account may disappear while the offline picker is up. No active
+    // tile remains, but the notice and explicit Back route still work.
+    login.toggle_offline();
+    assert_eq!(saved_return_owner(&mut login.saved_focus, std::iter::empty(), true), None);
+    login.toggle_offline();
+    assert!(!login.offline_picker());
+    assert_eq!(login.saved_focus, None);
+    assert_eq!(saved_picker_reason(None, login.sign_in_notice), Some(Expired.label()));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_expired_offline_picker_paints_localized_notice_and_room_for_back_at_150() {
+    use crate::offline_ui::SignInNotice::*;
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 618.0));
+    let (s, compact) = saved_layout(view.width(), view.height(), 1.5, true);
+    assert_eq!(s, 1.5);
+    assert!(compact);
+    for lang in i18n::Lang::ALL {
+        for status in [Expired, Interrupted, Restored] {
+            let reason = i18n::tr_for_language(lang, status.key());
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let back_y = (6.0 + 36.0 + 26.0) * s;
+                let back_h = (46.0 * s).max(42.0);
+                let back = Rect::from_min_size(pos2(39.0, back_y), vec2(348.0 * s, back_h));
+                let banner_top = back_y + (50.0 * s).max(back_h + 6.0);
+                let banner = saved_picker_banner(ui.painter(), pos2(view.center().x, banner_top),
+                    view.width(), s, Color32::WHITE, reason);
+                assert!(view.contains_rect(back));
+                assert!(view.contains_rect(banner) && back.bottom() < banner.top());
+                assert!(banner.bottom() + (8.0 + 8.0 + 154.0) * s <= view.bottom());
+            });
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                if t.galley.job.text.contains(reason) && !t.galley.elided)));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w52_local_offline_notice_precedes_old_error_and_reserves_a_complete_tile() {
     use crate::login::RecoveryNotice::*;
     for notice in [QueueRejected, CacheUnavailable, AccountChanged] {
         let text = saved_picker_reason(Some(notice), None);
         assert_eq!(text.as_deref(), Some(notice.label()));
-        assert_eq!(saved_picker_reason(Some(notice), Some("earlier failure")), text);
+        assert_eq!(saved_picker_reason(Some(notice), Some(crate::offline_ui::SignInNotice::Expired)), text);
     }
     assert_eq!(saved_picker_reason(None, None), None);
     let ctx = egui::Context::default();
@@ -3328,7 +3392,8 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     // Measure the exact paint inputs once outside Context data locks. The
     // same geometry drives every field, action and the enclosing QR panel.
     let measured = login_form_measure(&p, f.view.width()-2.0*f.pad, f.view.height(), f.s,
-        steam_skin, osk_open, f.app.login.password_error.as_deref(), ink.danger);
+        steam_skin, osk_open, f.app.login.sign_in_notice.map(crate::offline_ui::SignInNotice::key)
+            .or(f.app.login.password_error.as_deref()), ink.danger);
     f.s = measured.scale;
     let s = measured.scale;
     let total_w = measured.total_w;

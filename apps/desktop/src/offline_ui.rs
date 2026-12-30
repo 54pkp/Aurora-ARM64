@@ -650,7 +650,7 @@ fn offline_preference_for_event(state: &client::State, login: &LoginForm, e: &Ev
             && session_owner(state).is_none() && login.loading_offline
             && *steam_id != 0 && account != "demo" && login.saved_focus == Some(*steam_id)
             && login.awaiting_saved(account) => Some(true),
-        Event::LoggedOut { .. } => Some(false),
+        Event::LoggedOut { reason } if session_owner(state).is_some() || reason == "Logged out" => Some(false),
         _ => None,
     }
 }
@@ -710,9 +710,143 @@ fn retire_link_feedback_for(toasts: &mut Vec<crate::app::Toast>, notices: &[Link
     });
 }
 
+/// Presentation only: a link receipt cannot authenticate a user or authorize a
+/// cached account. In particular the initial `Link::Online` is not a receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignInNotice {
+    Expired,
+    SignInAgain,
+    Interrupted,
+    Restored,
+    Failed,
+}
+
+impl SignInNotice {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Expired => "The login session expired, try again",
+            Self::SignInAgain => "Sign in again to go online.",
+            Self::Interrupted => "Aurora can't reach the Steam servers right now.",
+            Self::Restored => "Back online",
+            Self::Failed => "Could not start sign-in. Try again.",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        i18n::tr_for_language(i18n::language(), self.key())
+    }
+}
+
+fn terminal_sign_in_notice(message: &str) -> SignInNotice {
+    use crate::login::QrFailure;
+    let reason = message.split_once(" (").map_or(message, |(reason, _)| reason);
+    if reason == SignInNotice::Expired.key() {
+        SignInNotice::Expired
+    } else if reason == "Steam could not confirm the selected account. Sign in again."
+        || message.strip_prefix("The saved sign-in for ").is_some_and(|account|
+            account.ends_with(" isn't available. Sign in with your password."))
+    {
+        SignInNotice::SignInAgain
+    } else if crate::login::qr_failure(Some(message), true) == QrFailure::Connection {
+        SignInNotice::Interrupted
+    } else {
+        SignInNotice::Failed
+    }
+}
+
+fn sign_in_notice_after(state: &client::State, login: &LoginForm, event: &Event) -> Option<SignInNotice> {
+    use SignInNotice::*;
+    let signed_in = state.phase == client::state::Phase::LoggedIn;
+    let previous = login.sign_in_notice;
+    let selected = login.signing_in.is_some() || login.loading_offline || login.offline_picker();
+    match event {
+        Event::LoggedIn { .. } | Event::LoginCancelled => None,
+        Event::LoggedOut { .. } if login.cancelling => None,
+        Event::LoggedOut { reason } if reason == "Logged out" || reason.trim().is_empty() => None,
+        Event::LoggedOut { reason } => Some(terminal_sign_in_notice(reason)),
+        Event::Connecting if selected || login.submitted => None,
+        Event::ConnectionError { .. } if !signed_in => Some(Interrupted),
+        Event::LoginFailed(message) if !signed_in && !login.cancelling && selected =>
+            Some(terminal_sign_in_notice(message)),
+        Event::Link(link) if !signed_in && !login.cancelling => match (previous, link) {
+            (Some(Interrupted), Link::Online) => Some(Restored),
+            (Some(Restored), Link::Reconnecting { .. } | Link::Offline) => Some(Interrupted),
+            _ => previous,
+        },
+        _ => previous,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_picker_session_notice_distinguishes_expiry_network_and_offline() {
+    use SignInNotice::*;
+    use client::state::Phase;
+    use crate::login::OfflineOnce;
+    let mut form = LoginForm::default();
+    form.offline_once = OfflineOnce::Picker;
+    form.saved_focus = Some(42);
+    let unauthenticated = client::State::default();
+
+    // The reset snapshot says Online, but does not confirm a connection.
+    assert_eq!(SteamSurfaceStatus::from_state(&unauthenticated, &form, false), SteamSurfaceStatus::NotConnected);
+    assert_eq!(sign_in_notice_after(&unauthenticated, &form, &Event::Link(Link::Online)), None);
+    let network = Event::ConnectionError {
+        account: "private-account-fixture".into(), message: "io: private diagnostic fixture".into(), offline_ready: true,
+    };
+    form.sign_in_notice = sign_in_notice_after(&unauthenticated, &form, &network);
+    assert_eq!(form.sign_in_notice, Some(Interrupted));
+    form.sign_in_notice = sign_in_notice_after(&unauthenticated, &form, &Event::Link(Link::Online));
+    assert_eq!(form.sign_in_notice, Some(Restored));
+    assert_eq!(connection_recovery_label(&form, true), Restored.label());
+    assert_eq!(form.saved_focus, Some(42));
+    assert!(form.offline_picker());
+
+    let expired = Event::LoginFailed("The login session expired, try again (private diagnostic fixture)".into());
+    form.sign_in_notice = sign_in_notice_after(&unauthenticated, &form, &expired);
+    assert_eq!(form.sign_in_notice, Some(Expired));
+    assert!(!Expired.label().contains("private diagnostic fixture"));
+    assert_eq!(sign_in_notice_after(&unauthenticated, &form, &Event::Link(Link::Online)), Some(Expired));
+    assert_eq!(connection_recovery_label(&form, false), RecoveryNotice::AccountChanged.label());
+    assert_eq!(form.saved_focus, Some(42));
+
+    let mut signed_in = client::State::default();
+    signed_in.phase = Phase::LoggedIn;
+    signed_in.steam_id = 42;
+    signed_in.account = "local-fixture".into();
+    signed_in.link = Link::Offline;
+    let clean = LoginForm::default();
+    assert_eq!(SteamSurfaceStatus::from_state(&signed_in, &clean, false), SteamSurfaceStatus::OfflineMode);
+    assert_eq!(sign_in_notice_after(&signed_in, &clean, &network), None);
+    assert_eq!(offline_preference_for_event(&unauthenticated, &clean,
+        &Event::LoggedOut { reason: "private diagnostic fixture".into() }), None);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_picker_session_notice_only_uses_fixed_terminal_copy() {
+    use SignInNotice::*;
+    let cases = [
+        ("The login session expired, try again (private fixture)", Expired),
+        ("The saved sign-in for private-account-fixture isn't available. Sign in with your password.", SignInAgain),
+        ("websocket: private fixture", Interrupted),
+        ("The login session expired, try again later private fixture", Failed),
+        ("private fixture", Failed),
+    ];
+    for (message, expected) in cases {
+        let notice = terminal_sign_in_notice(message);
+        assert_eq!(notice, expected);
+        assert!(!notice.key().contains("private"));
+    }
+}
+
 /// Called for every engine event, before the state snapshot changes.
 pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
     use crate::bigpicture::quick_access::{observe_offline_choice, retire_offline_choice};
+    if !app.demo {
+        let next = sign_in_notice_after(&app.state, &app.login, e);
+        app.login.sign_in_notice = next;
+    }
     if !app.demo && let Some(offline) = offline_preference_for_event(&app.state, &app.login, e) {
         app.prefs.wants_offline = offline;
     }
@@ -958,10 +1092,21 @@ pub(crate) fn offline_playtime_tooltip(
     })
 }
 
+pub(crate) fn connection_recovery_label(login: &LoginForm, current_owner: bool) -> &'static str {
+    if !current_owner {
+        RecoveryNotice::AccountChanged.label()
+    } else if let Some(notice) = login.recovery_notice {
+        notice.label()
+    } else {
+        login.sign_in_notice.filter(|n| *n == SignInNotice::Restored)
+            .unwrap_or(SignInNotice::Interrupted).label()
+    }
+}
+
 /// Steam's "Connection error" window, in the sign-in window.
 pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &ConnectionError) {
     // The desktop dialog has only 472 logical points for the translated
-    // controls. Wrap the actions and keep raw diagnostics below them.
+    // controls. Wrap the actions; do not expose actor/transport diagnostics.
     let Some(visit) = app.login.connection_visit() else { return };
     let who = recovery_account(app, &err.account);
     let owner = who.map(|a| a.steam_id);
@@ -974,13 +1119,13 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
         ui.vertical_centered(|ui| {
             ui.label(w::text(icons::PLUGS, 32.0, t.away));
             ui.label(w::text_bold(t!("Connection error"), 22.0, t.text));
-            let subtitle = if owner.is_none() { RecoveryNotice::AccountChanged.label() }
-                else { app.login.recovery_notice.map_or_else(
-                || t!("Aurora can't reach the Steam servers right now."), RecoveryNotice::label) };
+            let subtitle = connection_recovery_label(&app.login, owner.is_some());
             ui.add(egui::Label::new(w::text(subtitle, 13.5, t.text_dim)).wrap());
-            // Avoid asking the image loader for a remote avatar while disconnected.
-            let name = who.map(|a| a.persona_name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&err.account);
-            ui.add(egui::Label::new(w::text_semibold(name, 14.0, t.text)).truncate());
+            // Only a current local account may supply presentation text.
+            if let Some(account) = who {
+                let name = if account.persona_name.is_empty() { &account.account_name } else { &account.persona_name };
+                ui.add(egui::Label::new(w::text_semibold(name, 14.0, t.text)).truncate());
+            }
             ui.add_space(10.0);
 
             ui.horizontal_wrapped(|ui| {
@@ -1008,8 +1153,7 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
             } else {
                 ui.add(egui::Label::new(w::text(t!("Offline mode needs one online sign-in on this PC first."), 12.5, t.text_dim)).wrap());
             }
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(w::text(crate::login::login_error_text(&err.message), 12.0, t.text_faint)).wrap());
+
         });
     });
     if let Some(choice) = actions.choice() {

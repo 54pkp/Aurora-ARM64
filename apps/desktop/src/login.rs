@@ -314,6 +314,8 @@ pub struct LoginForm {
     /// A saved login couldn't reach Steam ("Connection error").
     pub connection_error: Option<crate::offline_ui::ConnectionError>,
     pub(crate) recovery_notice: Option<RecoveryNotice>,
+    /// Account-screen copy derived from admitted events, never raw diagnostics.
+    pub(crate) sign_in_notice: Option<crate::offline_ui::SignInNotice>,
     // A new error with identical text is still a different visit. IDs also
     // scope A/touch widgets, so an old press cannot land on the new card.
     recovery_visit: u64,
@@ -609,6 +611,7 @@ impl LoginForm {
         wipe_secret(&mut self.code);
         self.retire_ui_input();
         self.password_error = None;
+        self.sign_in_notice = None;
         self.show_password = false;
         self.bp_osk_open = false;
         self.osk_field = None;
@@ -1291,8 +1294,8 @@ fn saved(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     }
     let restore = app.login.saved_focus.take();
     ui.add_space(8.0);
-    let reason = app.login.recovery_notice.map(|n| n.label().to_owned())
-        .or_else(|| app.state.last_error.as_deref().map(login_error_text));
+    let reason = app.login.recovery_notice.map(RecoveryNotice::label)
+        .or_else(|| app.login.sign_in_notice.map(crate::offline_ui::SignInNotice::label));
     if let Some(reason) = reason {
         ui.vertical_centered(|ui| ui.label(w::text(format!("{}  {reason}", icons::WARNING), 13.0, t.danger)));
         ui.add_space(8.0);
@@ -1460,7 +1463,9 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                         && !pass_focus
                         && app.login.osk_field != Some(LoginField::Password),
                 );
-                if let Some(e) = &app.login.password_error {
+                if let Some(e) = app.login.sign_in_notice.map(crate::offline_ui::SignInNotice::key)
+                    .or(app.login.password_error.as_deref())
+                {
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(w::text(format!("{}  {}", icons::WARNING, login_error_text(e)), 12.5, t.danger)).wrap());
                 }
