@@ -752,7 +752,6 @@ pub(crate) mod npu_mode {
 }
 
 /// Sentinel value disabling battery charge limiting in `SetMaxChargeLevel`.
-#[cfg(any(test, target_os = "linux"))]
 pub const CHARGE_LIMIT_DISABLED: i32 = 0;
 
 /// Linux sysfs root directory for read-only battery charge-control probing.
