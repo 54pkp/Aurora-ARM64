@@ -7669,3 +7669,5 @@
 "Unverified" = "Sin verificar"
 "The required space is unknown" = "Se desconoce el espacio necesario"
 "Haptics" = "Respuesta háptica"
+"Rename not confirmed. Review the current collection to try again." = "No se confirmó el cambio de nombre. Revisa la colección actual antes de volver a intentarlo."
+"Rename not confirmed. The original collection was removed." = "No se confirmó el cambio de nombre. Se eliminó la colección original."

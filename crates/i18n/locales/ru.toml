@@ -7786,3 +7786,5 @@
 "Unverified" = "Не проверено"
 "The required space is unknown" = "Требуемый объём неизвестен"
 "Haptics" = "Тактильный отклик"
+"Rename not confirmed. Review the current collection to try again." = "Переименование не подтверждено. Проверьте текущую коллекцию перед новой попыткой."
+"Rename not confirmed. The original collection was removed." = "Переименование не подтверждено. Исходная коллекция удалена."

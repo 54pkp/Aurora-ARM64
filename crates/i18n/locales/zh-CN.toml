@@ -7663,3 +7663,5 @@
 "Unverified" = "未验证"
 "The required space is unknown" = "所需空间未知"
 "Haptics" = "触觉反馈"
+"Rename not confirmed. Review the current collection to try again." = "未确认重命名。请检查当前收藏夹后再试。"
+"Rename not confirmed. The original collection was removed." = "未确认重命名。原收藏夹已移除。"
