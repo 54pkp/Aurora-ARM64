@@ -746,6 +746,44 @@ fn target_allowed(state: &State, target: CallTarget) -> bool {
     }
 }
 
+// The client admission lease can retire before a separately delivered State
+// snapshot. Keep ordinary call UI and its input witness tied to both.
+fn current_call_room_ticket(state: &State, client: &client::Client) -> Option<VoiceRoomTicket> {
+    let scope = call_scope(state)?;
+    let CallTarget::Room { group, room } = scope.target else { return None; };
+    client.voice_room_ticket(scope.session, group, room)
+        .filter(|ticket| current_room_ticket(state, client, *ticket))
+}
+
+fn call_target_live(state: &State, scope: VoiceCallScope, ticket: Option<VoiceRoomTicket>) -> bool {
+    call_scope(state) == Some(scope) && target_allowed(state, scope.target)
+        && match scope.target {
+            CallTarget::Friend(_) => true,
+            CallTarget::Room { .. } => ticket.is_some_and(|ticket|
+                ticket.identifies(scope.session) && ticket.target() == scope.target),
+        }
+}
+
+fn call_settings_live(state: &State, view: View, ticket: Option<VoiceRoomTicket>) -> bool {
+    call_settings_in_view(state, view) && call_scope(state)
+        .is_none_or(|scope| call_target_live(state, scope, ticket))
+}
+
+// A new lease for the same room/call is not the lease on which the control
+// was painted. Safety-only operations deliberately remain available.
+fn intent_room_lease_current(state: &State, intent: &Intent,
+    painted: Option<VoiceRoomTicket>, current: Option<VoiceRoomTicket>) -> bool {
+    let Some(scope) = call_scope(state) else { return true; };
+    if !matches!(scope.target, CallTarget::Room { .. }) { return true; }
+    match intent {
+        Intent::Scoped(_, VoiceOp::Leave | VoiceOp::SetMuted(true)) => true,
+        Intent::Confirmed(Confirm::Microphone(..)) | Intent::Scoped(..)
+        | Intent::Settings(_) | Intent::Device { .. } | Intent::Devices =>
+            painted == current && call_target_live(state, scope, current),
+        _ => true, // Join/Accept retain their own exact receipt and review gates.
+    }
+}
+
 fn fresh_snapshot(expected: VoiceSessionScope, live: Option<VoiceSessionScope>,
     expected_call: VoiceCallScope, current_call: Option<VoiceCallScope>) -> bool {
     Some(expected) == live && expected_call.session == expected && Some(expected_call) == current_call
@@ -1155,6 +1193,7 @@ struct VoiceSurface {
     // phase and authoritative inverse-action value are also part of the input
     // witness, not just the call generation.
     call_presentation: Option<(CallPhase, bool)>,
+    room_lease: Option<VoiceRoomTicket>,
     review: Option<(Confirm, u64)>,
 }
 
@@ -1887,8 +1926,9 @@ impl Panel {
             i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch {
                 phase: egui::TouchPhase::Move | egui::TouchPhase::Cancel, .. })),
         ));
+        let room_lease = controls.room_lease;
         let member_roster = call_in_view(&f.app.state, controls.view)
-            .filter(|(_, scope)| target_allowed(&f.app.state, scope.target))
+            .filter(|(_, scope)| call_target_live(&f.app.state, *scope, room_lease))
             .map_or_else(Vec::new, |(call, _)| call.people.iter()
                 .map(|person| (person.steam_id, person.stream_revision)).collect());
         let gate = VoiceGate::new(ui.ctx().data(|d| d.get_temp(key)), VoiceSurface {
@@ -1896,6 +1936,7 @@ impl Panel {
             call: call_scope(&f.app.state),
             call_presentation: call_scope(&f.app.state).and_then(|_| f.app.state.voice.call.as_ref())
                 .map(|call| (call.phase, call.deaf)),
+            room_lease,
             review: controls.pending.as_ref().map(|p| (p.action, p.armed_frame)),
         }, controls.frame, ui.ctx().current_pass_index() == 0,
             !controls.enabled || !ui.is_visible() || wheel || in_scroll || f.stick_scroll != 0.0
@@ -2571,6 +2612,7 @@ fn update_ptt_review(ctx: &egui::Context, next: Option<PttReviewOwner>) -> bool 
 struct Controls {
     view: View,
     session: Option<VoiceSessionScope>,
+    room_lease: Option<VoiceRoomTicket>,
     frame: u64,
     visit: u64,
     key: Id,
@@ -2694,9 +2736,16 @@ impl Controls {
                 None
             }
         });
+        let room_lease = current_call_room_ticket(&f.app.state, &f.app.client);
+        let lease_changed = ui.ctx().data(|d| d.get_temp::<VoicePaintFrame>(voice_id("visible-actions")))
+            .is_some_and(|paint| paint.surface.view == view && paint.surface.visit == visit
+                && paint.surface.call == call_scope(&f.app.state)
+                && paint.surface.room_lease != room_lease);
         let previous = ui.ctx().data(|d| d.get_temp::<Pending>(key));
         let mut pending = previous.as_ref().filter(|p| p.valid(view, session, visit, frame)
             && requests.allows_confirm(p.action) && confirm_allowed(&f.app.state, p.action, live_room)
+            && (!matches!(p.action, Confirm::Microphone(scope, _) if !call_target_live(&f.app.state, scope, room_lease))
+                && !matches!(p.action, Confirm::Microphone(scope, _) if lease_changed && matches!(scope.target, CallTarget::Room { .. })))
             && p.members_current(&f.app.state)).cloned();
         if pending.is_none() && let Some(p) = previous.as_ref()
             && p.valid(view, session, visit, frame) && let Confirm::JoinRoom(ticket) = p.action
@@ -2730,17 +2779,21 @@ impl Controls {
         ));
         let from_this_visit = old_picker.filter(|p| p.same_visit(view, session, visit, frame));
         let mut device_picker = from_this_visit.filter(|p| pending.is_none() && requests.device_ready(p.input)
-            && call_settings_in_view(&f.app.state, view) && p.current(&f.app.state));
+            && !lease_changed && call_settings_live(&f.app.state, view, room_lease) && p.current(&f.app.state));
         if let Some(p) = device_picker.as_mut() { p.seen = frame; }
         if let Some(p) = from_this_visit.filter(|_| device_picker.is_none()) {
-            if pending.is_none() && p.endpoint_return_current(&f.app.state) {
+            if pending.is_none() && !lease_changed
+                && call_scope(&f.app.state).is_none_or(|scope| !matches!(scope.target, CallTarget::Room { .. })
+                    || call_target_live(&f.app.state, scope, room_lease))
+                && p.endpoint_return_current(&f.app.state) {
                 // Keep the exact direction as a navigation bookmark even
                 // when a hotplug/reconnect made the old inventory unusable.
                 ui.ctx().data_mut(|d| d.insert_temp(voice_id("dismissed-review-origin"),
                     (frame, DismissedReview::Picker(p).dismissed_at(frame))));
                 return_to_row(bp, p.origin);
                 ui.ctx().request_repaint();
-            } else if p.gate.is_some() && p.current(&f.app.state) && call_settings_in_view(&f.app.state, view) {
+            } else if p.gate.is_some() && !lease_changed && p.current(&f.app.state)
+                && call_settings_live(&f.app.state, view, room_lease) {
                 return_to_row(bp, p.origin);
             } else {
                 clear_old_origin(bp, p.origin);
@@ -2762,7 +2815,7 @@ impl Controls {
                 restore_dismissed_origin(bp, review.origin());
             }
         }
-        Self { view, session, frame, visit, key, pending, device_picker, requests, ptt_transition,
+        Self { view, session, room_lease, frame, visit, key, pending, device_picker, requests, ptt_transition,
             block_panel, intent: None, enabled }
     }
 
@@ -2870,10 +2923,15 @@ impl Controls {
         let live_session = self.session.filter(|session| {
             self.enabled && session_scope(&f.app.state) == Some(*session)
         });
-        let pending = self.pending.as_ref().filter(|p| p.valid(self.view, live_session, self.visit, self.frame));
+        let painted_room = panel.gate.next.surface.room_lease;
+        let current_room = current_call_room_ticket(&f.app.state, &f.app.client);
+        let pending = self.pending.as_ref().filter(|p| p.valid(self.view, live_session, self.visit, self.frame)
+            && (!matches!(p.action, Confirm::Microphone(scope, _) if !call_target_live(&f.app.state, scope, current_room))
+                && !matches!(p.action, Confirm::Microphone(scope, _) if matches!(scope.target, CallTarget::Room { .. }) && painted_room != current_room)));
         let picker = self.device_picker.filter(|p| {
             pending.is_none() && self.intent.is_none()
                 && p.same_visit(self.view, live_session, self.visit, self.frame)
+                && painted_room == current_room && call_settings_live(&f.app.state, self.view, current_room)
                 && p.current(&f.app.state)
         });
         ui.ctx().data_mut(|d| {
@@ -2911,7 +2969,9 @@ impl Controls {
             if clear_shared_leave {
                 ui.ctx().data_mut(|d| d.remove::<SharedLeaveAttempt>(shared_leave_attempt_id()));
             }
-            if dispatched != Some(self.frame) && requests.allows_intent(&intent) {
+            if dispatched != Some(self.frame) && requests.allows_intent(&intent)
+                && intent_room_lease_current(&f.app.state, &intent, painted_room,
+                    current_call_room_ticket(&f.app.state, &f.app.client)) {
                 let room_intent = match &intent {
                     Intent::JoinReviewed(ticket, roster) => Some((*ticket, !roster.current(&f.app.state, *ticket))),
                     _ => None,
@@ -3037,9 +3097,13 @@ fn scoped_phase_label(state: &State, scope: VoiceCallScope, phase: CallPhase) ->
 fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel,
     controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
-    let phase = scoped_phase_label(state, scope, call.phase);
-    let name = target_name(state, call.target);
-    let current = call.phase == CallPhase::InCall && target_allowed(state, scope.target);
+    let live_target = call_target_live(state, scope, panel.gate.next.surface.room_lease);
+    let phase = if call.phase == CallPhase::InCall && !live_target { t!("Not confirmed") }
+        else { scoped_phase_label(state, scope, call.phase) };
+    let name = if matches!(scope.target, CallTarget::Room { .. }) && !live_target {
+        t!("Voice chat").to_owned()
+    } else { target_name(state, call.target) };
+    let current = call.phase == CallPhase::InCall && live_target;
     let mic_problem = current && call.mic_problem.is_some();
     let output_problem = current && call_playback_readout(state, scope) == Some(CallPlaybackReadout::Unavailable);
     let leaving = controls.requests.leaving.filter(|(call, _)| *call == scope);
@@ -3108,6 +3172,12 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut P
         controls.choose(Intent::Scoped(scope, VoiceOp::SetMuted(true)));
     }
     panel.scale = normal_scale;
+    if matches!(scope.target, CallTarget::Room { .. }) && !current {
+        // Like QAM, show only the current scope's explicit local safety bits;
+        // an absent route does not prove unmuted, audible or speaking.
+        if call.muted { panel.stage_text(ui, t!("Muted"), false); }
+        if call.deaf { panel.stage_text(ui, t!("Sound off"), false); }
+    }
 }
 
 // State and Settings are separate actor events. A member activity sample
@@ -3278,6 +3348,24 @@ fn voice_reader_label(state: &State, view: View, expected: VoiceCallScope,
         }
     }
     Some(result)
+}
+
+// A retired room has only safety controls and its generic phase; a stale
+// route must not reappear via the accessibility reader.
+fn voice_reader_label_live(state: &State, view: View, scope: VoiceCallScope,
+    control: VoiceReaderControl, room: Option<VoiceRoomTicket>) -> Option<String> {
+    if matches!(scope.target, CallTarget::Room { .. }) && !call_target_live(state, scope, room) {
+        let (call, current) = call_in_view(state, view)?;
+        if current != scope || crate::bigpicture::steam_ui::voice_session(state) != Some(scope.session) { return None; }
+        let action = match control {
+            VoiceReaderControl::Leave => t!("Leave voice chat"),
+            VoiceReaderControl::Revoke => t!("Mute and revoke microphone permission"),
+            _ => return None,
+        };
+        let phase = if call.phase == CallPhase::InCall { t!("Not confirmed") } else { call_phase_label(call.phase) };
+        return Some(format!("{action}. {phase}."));
+    }
+    voice_reader_label(state, view, scope, control)
 }
 
 // One unambiguous local participant and an actor-verified capture route. A VU
@@ -3489,7 +3577,7 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
     let state = &f.app.state;
     // Keep the scoped leave/revoke above, but do not present old participant
     // activity or allow ordinary controls after the roster authority is lost.
-    if !target_allowed(state, scope.target) {
+    if !call_target_live(state, scope, panel.gate.next.surface.room_lease) {
         panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
         return;
     }
@@ -3544,7 +3632,8 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         }
     }
     if !matches!(call.phase, CallPhase::InCall | CallPhase::Reconnecting) { return; }
-    if live && state.voice_settings.readback.session != Some(scope.session) {
+    if (live || matches!(scope.target, CallTarget::Room { .. }))
+        && state.voice_settings.readback.session != Some(scope.session) {
         // A lagging old Settings snapshot must not accompany a new call's
         // participant records with a current activity or a member operation.
         panel.stage_text(ui, t!("Voice session is not ready. Please reconnect."), false);
@@ -3948,6 +4037,9 @@ fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mu
     let scale = panel.scale;
     let Some(mut picker) = controls.device_picker else { return };
     let state = &frame.app.state;
+    let current_room = current_call_room_ticket(state, &frame.app.client);
+    if panel.gate.next.surface.room_lease != current_room
+        || !call_settings_live(state, controls.view, current_room) { return; }
     if let Some((base, original, capture)) = picker.gate {
         if !picker.can_apply(controls.frame, state) { return; }
         let levels = [VoiceGateLevel::Off, VoiceGateLevel::Low, VoiceGateLevel::Medium, VoiceGateLevel::High];
@@ -4271,7 +4363,7 @@ fn w52_m24e_retired_local_mic_row_never_transfers_held_focus_after_rejoin() {
 fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, controls: &mut Controls) {
     let Some(session) = controls.session else { return };
     let state = &f.app.state;
-    let in_view = call_settings_in_view(state, controls.view);
+    let in_view = call_settings_live(state, controls.view, panel.gate.next.surface.room_lease);
     let enabled = controls.pending.is_none() && controls.intent.is_none()
         && controls.requests.ordinary_ready() && in_view;
     let s = &state.voice_settings;
@@ -4604,9 +4696,13 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             let enabled = controls.session == Some(scope.session) && controls.intent.is_none()
                 && controls.device_picker.is_none() && !controls.block_panel
                 && !keyboard_open && !ui.ctx().will_discard();
+            let target = if matches!(scope.target, CallTarget::Room { .. })
+                && !call_target_live(state, scope, panel.gate.next.surface.room_lease) {
+                t!("Voice chat").to_owned()
+            } else { target_name(state, scope.target) };
             if companion.is_none_or(|(other, _)| other != route)
                 && panel.card(bp, ui, voice_id((scope, "return-current-call")),
-                    t!("Voice call in progress"), Some(&target_name(state, scope.target)),
+                    t!("Voice call in progress"), Some(&target),
                     Some(t!("Open")), false, enabled)
                 && bp.page_focus_epoch == controls.visit
                 && View::from_voice_page(bp.page(), scope.session) == Some(view)
@@ -4861,7 +4957,8 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         && let Some((id, scope, control)) = panel.reader_offer
         && View::from_voice_page(bp.page(), scope.session) == Some(view)
         && bp.focus.reader_visible_focus(ui.ctx()) == Some(id)
-        && let Some(label) = voice_reader_label(&f.app.state, view, scope, control) {
+        && let Some(label) = voice_reader_label_live(&f.app.state, view, scope, control,
+            current_call_room_ticket(&f.app.state, &f.app.client)) {
         crate::bigpicture::focus::offer_reader_label(ui.ctx(), id, true, &label);
     }
     controls.finish(&mut panel, ui, f);
@@ -4978,6 +5075,88 @@ mod tests {
             assert!(speaking(&state).1 == ParticipantActivity::InCall);
             assert!(state.voice.call.as_ref().unwrap().people[0].talking,
                 "fixture retains the stale actor sample; rendering alone rejects it");
+        }
+    }
+
+    #[test]
+    fn m28o_group_lease_loss_replacement_and_friend_safety_dispatch() {
+        let (mut state, session, scope, view) = w40_mic_state(w36_room());
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "fixture".into();
+        let CallTarget::Room { group, room } = scope.target else { unreachable!() };
+        let ticket = VoiceRoomTicket { session, group, room, lease: 1 };
+        let newer = VoiceRoomTicket { lease: 2, ..ticket };
+        let foreign = VoiceRoomTicket { room: room + 1, ..ticket };
+        state.voice_settings.readback.capture = Some((scope, 7));
+        state.voice_settings.readback.output_device.verified_route = Some((scope, "a".into()));
+        let ordinary = Intent::Scoped(scope, VoiceOp::SetDeaf(true));
+        let microphone = Intent::Confirmed(Confirm::Microphone(scope, 7));
+        // Independently retired admission while the raw roster, phase,
+        // capture revision, and physical route remain the old values.
+        assert!(call_target_live(&state, scope, Some(ticket)));
+        assert!(call_settings_live(&state, view, Some(ticket)));
+        assert!(intent_room_lease_current(&state, &ordinary, Some(ticket), Some(ticket)));
+        assert!(intent_room_lease_current(&state, &microphone, Some(ticket), Some(ticket)));
+        for current in [None, Some(newer), Some(foreign)] {
+            assert!(!intent_room_lease_current(&state, &ordinary, Some(ticket), current));
+            assert!(!intent_room_lease_current(&state, &microphone, Some(ticket), current));
+            assert!(!intent_room_lease_current(&state, &Intent::Devices, Some(ticket), current));
+            for op in [VoiceOp::Leave, VoiceOp::SetMuted(true)] {
+                let safety = Intent::Scoped(scope, op);
+                assert!(intent_room_lease_current(&state, &safety, Some(ticket), current));
+                assert!(route_visible(&state, view, session, safety, |_| false).is_some());
+            }
+        }
+        assert!(!call_target_live(&state, scope, None));
+        assert!(!call_settings_live(&state, view, None));
+        assert!(voice_reader_label_live(&state, view, scope, VoiceReaderControl::Playback, None).is_none());
+        let safety = voice_reader_label_live(&state, view, scope, VoiceReaderControl::Leave, None).unwrap();
+        assert!(safety.contains(t!("Not confirmed")) && !safety.contains(t!("Speakers or headphones")));
+        assert!(voice_reader_label_live(&state, view, scope, VoiceReaderControl::Playback, Some(newer)).is_some());
+        assert!(intent_room_lease_current(&state, &ordinary, Some(newer), Some(newer)));
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert!(route_visible(&state, view, session, Intent::Scoped(scope, VoiceOp::SetDeaf(true)), |_| false).is_none());
+        let next = VoiceCallScope { generation: scope.generation + 1, ..scope };
+        state.voice_call_scope = Some(next);
+        state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
+        assert!(!call_target_live(&state, scope, Some(newer)));
+        assert!(route_visible(&state, view, session, Intent::Scoped(scope, VoiceOp::Leave), |_| false).is_none());
+        // Friend popup never needs a room ticket.
+        let (friend, _, friend_scope, friend_view) = w40_mic_state(CallTarget::Friend(9));
+        assert!(call_target_live(&friend, friend_scope, None));
+        assert!(call_settings_live(&friend, friend_view, None));
+    }
+
+    #[test]
+    fn m28o_same_room_new_lease_cannot_adopt_old_touch_or_controller_at_scale() {
+        use egui::TouchPhase::{End, Start};
+        let (_, session, scope, view) = w40_mic_state(w36_room());
+        let CallTarget::Room { group, room } = scope.target else { unreachable!() };
+        let ticket = VoiceRoomTicket { session, group, room, lease: 1 };
+        let surface = VoiceSurface { view, session: Some(session), call: Some(scope),
+            room_lease: Some(ticket), ..w26_surface() };
+        let retired = VoiceSurface { room_lease: None, ..surface };
+        let restored = VoiceSurface { room_lease: Some(VoiceRoomTicket { lease: 2, ..ticket }), ..surface };
+        let row = voice_id((scope, "deaf"));
+        for scale in [1.0, 1.42, 1.5] {
+            let paint = VoicePaint { rect: Rect::from_min_size(pos2(20.0, 20.0), vec2(200.0 * scale, 60.0 * scale)),
+                clip: Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0)), review: None };
+            let center = paint.rect.center();
+            let mut initial = VoiceGate::new(None, surface, 1, true, false);
+            initial.observe(row, paint, &[], false);
+            let mut hold = VoiceGate::new(Some(initial.next), surface, 2, true, false);
+            assert!(hold.observe(row, paint, &[w26_touch(1, Start, center)], false).held);
+            let mut loss = VoiceGate::new(Some(hold.next), retired, 3, true, false);
+            assert!(!loss.observe(row, paint, &[], false).accepts(false, false));
+            let mut recover = VoiceGate::new(Some(loss.next), restored, 4, true, false);
+            let stale = recover.observe(row, paint, &[w26_touch(1, End, center)], false);
+            assert!(!stale.accepts(true, false) && !stale.accepts(false, false));
+            let mut fresh = VoiceGate::new(Some(recover.next), restored, 5, true, false);
+            assert!(fresh.observe(row, paint, &[w26_touch(2, Start, center)], false).held);
+            let mut release = VoiceGate::new(Some(fresh.next), restored, 6, true, false);
+            let witness = release.observe(row, paint, &[w26_touch(2, End, center)], false);
+            assert!(release.permit(&witness, true, false));
+            assert!(!release.permit(&witness, true, false));
         }
     }
 
@@ -5150,7 +5329,7 @@ mod tests {
             for scale in [1.0, 1.42, 1.5] {
                 for width in [220.0, 360.0, 684.0] {
                     let surface = VoiceSurface { view: View::Friend(Some(9)), visit: 1, session: Some(session),
-                        call: Some(call), call_presentation: Some((CallPhase::InCall, false)), review: None };
+                        call: Some(call), call_presentation: Some((CallPhase::InCall, false)), room_lease: None, review: None };
                     let mut panel = Panel { reader_offer: None, left: 10.0, width, y: 20.0, scale,
                         input_blocked: false, clip: Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0)),
                         gate: VoiceGate::new(None, surface, 1, true, false), touch_scroll: false, scroll_key: String::new(),
@@ -5486,7 +5665,7 @@ mod tests {
         assert!(!voice_card_reveal(Some(prior), revealed, true));
 
         let surface = VoiceSurface { view: View::Group(22), visit: 7, session: None, call: None,
-            call_presentation: None, review: None };
+            call_presentation: None, room_lease: None, review: None };
         let id = voice_id(("synthetic-room-ticket", 8));
         let mut first = VoiceGate::new(None, surface, 5, true, false);
         assert!(!first.observe(id, prior, &[], false).ready);
@@ -6110,7 +6289,7 @@ mod tests {
         let current = VoiceCallScope { generation: old.generation + 1, ..old };
         let view = View::Group(22);
         let old_surface = VoiceSurface { view, visit: 11, session: Some(session), call: Some(old),
-            call_presentation: Some((CallPhase::InCall, false)), review: None };
+            call_presentation: Some((CallPhase::InCall, false)), room_lease: None, review: None };
         let new_surface = VoiceSurface { call: Some(current), ..old_surface };
         let paint = w26_paint();
         let old_row = voice_id((old, "leave")).with((t!("Leave voice chat"), None::<&str>));
@@ -6140,7 +6319,7 @@ mod tests {
     fn w26_surface() -> VoiceSurface {
         let c = scope(7, 1, 1);
         VoiceSurface { view: View::Friend(Some(9)), visit: 5, session: Some(c.session),
-            call: Some(c), call_presentation: Some((CallPhase::InCall, false)), review: None }
+            call: Some(c), call_presentation: Some((CallPhase::InCall, false)), room_lease: None, review: None }
     }
 
     fn w26_paint() -> VoicePaint {
@@ -6755,7 +6934,7 @@ mod tests {
         use egui::TouchPhase::{End, Start};
         let (mut state, session, scope, view) = w40_mic_state(w36_room());
         let surface = VoiceSurface { view, visit: 5, session: Some(session), call: Some(scope),
-            call_presentation: Some((CallPhase::InCall, false)), review: None };
+            call_presentation: Some((CallPhase::InCall, false)), room_lease: None, review: None };
         let paint = w26_paint();
         let pos = paint.rect.center();
         let waiting = VoiceGate::new(None, surface, 10, true, false);
@@ -8493,7 +8672,7 @@ mod tests {
         output.textures_delta.clear();
 
         let surface = VoiceSurface { view: place.view, visit: place.visit, session: Some(session),
-            call: None, call_presentation: None, review: None };
+            call: None, call_presentation: None, room_lease: None, review: None };
         let inert = VoiceGate::new(None, surface, next.frame, true, false);
         assert!(!inert.next.rows.contains_key(&destination));
         let mut first = VoiceGate::new(Some(inert.next), surface, next.frame + 1, true, false);
@@ -8649,7 +8828,7 @@ mod tests {
                 let mut requests = VoiceRequests::default();
                 requests.reconcile_presentation(&state, |t| t == ticket);
                 requests.note_admission(action, Some(place), &state, 1.0);
-                let mut controls = Controls { view, session: Some(session), frame, visit, key: Id::NULL,
+                let mut controls = Controls { view, session: Some(session), room_lease: None, frame, visit, key: Id::NULL,
                     pending: None, device_picker: None, requests, ptt_transition: false,
                     block_panel: false, intent: None, enabled: true };
                 let visible = controls.requests.visible_admission(controls.feedback_place().unwrap(), &state,
