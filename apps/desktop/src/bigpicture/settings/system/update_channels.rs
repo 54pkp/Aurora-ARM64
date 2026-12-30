@@ -726,13 +726,6 @@ fn os_channel_row(
     channel_row(state, Target::Os, epoch, managed, lookup, now)
 }
 
-fn installed_os_version_label() -> &'static str {
-    steam_system_text(
-        "Installed OS version", "Version du système installé", "Versión del sistema instalado",
-        "Установленная версия ОС", "已安装操作系统版本",
-    )
-}
-
 fn native_cached_os_label() -> &'static str {
     steam_system_text(
         "Previously cached OS version", "Version du système précédemment mise en cache",
@@ -900,6 +893,7 @@ pub(super) struct UpdateRows {
     pub(super) updates: Vec<Row>,
     pub(super) beta: Vec<Row>,
     pub(super) maintenance: Vec<Row>,
+    pub(super) installed_os_version: Option<String>,
 }
 
 struct RowProjection {
@@ -1266,13 +1260,10 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
             steam_client_channel_row(steam_channel),
         ],
         maintenance: vec![channel_row(state, Target::Client, client_epoch, client.clone(), client_lookup, now)],
+        // A passive booted version is a device detail, never channel or update
+        // proof. Do not reserve a primary row when it is absent or expired.
+        installed_os_version: installed_os.as_ref().map(|installed| installed.version.clone()),
     };
-    // Show the actual passive version beside update status even when the
-    // signed reader is absent. Keep one stable non-interactive row; neither
-    // an installed version nor an unknown value can turn into a candidate,
-    // a check timestamp, an enabled action or an up-to-date claim.
-    out.updates.push(info(installed_os_version_label(),
-        installed_os.as_ref().map_or_else(|| t!("Unknown").to_owned(), |installed| installed.version.clone())));
     if let Some(hint) = installed_os.as_ref().and_then(|installed| installed.cached_hint.as_ref()) {
         out.updates.push(info(native_cached_os_label(),
             format!("{} · {}", hint.version, native_cached_os_note())));
@@ -1622,8 +1613,8 @@ mod tests {
                 running:None, seen_request:0, preview:None, resolution:None,
             });
             assert!(matches!(&groups.updates[1],Row::Info{value,..} if value==os_lookup_note(phase)));
-            assert!(matches!(&groups.updates[2],Row::Info{label,value}
-                if label==installed_os_version_label() && value==&installed.version));
+            assert_eq!(groups.updates.len(), 2);
+            assert_eq!(groups.installed_os_version.as_deref(), Some(installed.version.as_str()));
             assert!(!groups.updates.iter().any(|row|matches!(row,Row::Button{key,..} if key==OS_REVIEW_ROW)));
             assert!(!groups.updates.iter().any(|row|matches!(row,Row::Info{label,value}
                 if label==os_available_update_label() || value.contains("9.9.9") || value=="0.8.1-rc1")));
@@ -1631,6 +1622,59 @@ mod tests {
                 if value=="Steam Stable" && step.menu.is_none()));
             assert!(groups.maintenance.iter().any(|row|matches!(row,Row::Button{key,..} if key=="sys-client-review-release")));
         }
+        assert!(state.lock().unwrap().preview.is_none());
+    }
+
+    #[test]
+    fn m28e_system_channel_read_loss_and_recovery_keep_update_panel_compact() {
+        let state = Shared::default();
+        let start = Instant::now();
+        let os = status(Target::Os, start);
+        let client = status(Target::Client, start);
+        let installed = InstalledOs { version: "44.fixture".into(), image: None, cached_hint: None };
+        let project = |now, os, os_lookup, os_epoch, installed_os| {
+            project_rows(&state, now, RowProjection {
+                installed_os, steam_channel: Some(SteamClientChannel::Stable),
+                os: Some(os), client: Some(client.clone()), os_epoch, client_epoch: 7,
+                os_lookup, client_lookup: Lookup::Ready, retry_os: true, retry_client: false,
+                cache: t!("Unknown").into(), running: None, seen_request: 0, preview: None, resolution: None,
+            })
+        };
+
+        let available = project(start, os.clone(), Lookup::Ready, 1, Some(installed.clone()));
+        assert_eq!(available.updates.len(), 2);
+        assert!(matches!(&available.updates[0], Row::Button { key, .. } if key == OS_REVIEW_ROW));
+        assert!(matches!(&available.updates[1], Row::Info { label, value }
+            if label == os_available_update_label() && value == "0.8.1-rc1"));
+        let Row::Choice { step, .. } = &available.beta[0] else { panic!("OS channel row") };
+        let options = step.menu.as_ref().expect("live OS catalog");
+        assert!(options.entries.iter().all(|(key, _)| key.starts_with("1:")));
+
+        let timed_out = start + Duration::from_secs(6);
+        for phase in [Lookup::Checking, Lookup::TimedOut, Lookup::ProviderGone] {
+            let rows = project(timed_out, os.clone(), phase, 2, Some(installed.clone()));
+            assert_eq!(rows.updates.len(), 2);
+            assert_eq!(rows.installed_os_version.as_deref(), Some("44.fixture"));
+            assert!(matches!(&rows.updates[1], Row::Info { label, value }
+                if label == software_update_status_label() && value == os_lookup_note(phase)));
+            assert!(matches!(&rows.beta[0], Row::Choice { value, step, .. }
+                if value == channel_label(Channel::Unknown) && step.menu.is_none()));
+            assert!(matches!(&rows.beta[1], Row::Choice { value, step, .. }
+                if value == "Steam Stable" && step.menu.is_none()));
+            assert!(matches!(&rows.maintenance[0], Row::Choice { key, step, .. }
+                if key == CLIENT_ROW && step.menu.is_some()));
+        }
+
+        let recovered_at = timed_out + Duration::from_secs(15);
+        let mut recovered = status(Target::Os, recovered_at);
+        recovered.candidate.value = None;
+        let rows = project(recovered_at, recovered, Lookup::Ready, 3, None);
+        assert_eq!(rows.updates.len(), 2);
+        assert_eq!(rows.installed_os_version, None);
+        assert!(matches!(&rows.updates[0], Row::Button { key, .. } if key == OS_CHECK_ROW));
+        assert!(matches!(&rows.updates[1], Row::Info { value, .. } if value == no_verified_candidate()));
+        assert!(matches!(&rows.beta[0], Row::Choice { step, .. }
+            if step.menu.as_ref().is_some_and(|menu| menu.entries.iter().all(|(key, _)| key.starts_with("3:")))));
         assert!(state.lock().unwrap().preview.is_none());
     }
 
@@ -1778,8 +1822,8 @@ mod tests {
         assert!(matches!(present.updates.last().unwrap(), Row::Info { label, value }
             if label == native_cached_os_label()
                 && value == &format!("45.cached · {}", native_cached_os_note())));
-        assert!(matches!(&present.updates[missing.updates.len() - 1], Row::Info { label, value }
-            if label == installed_os_version_label() && value == &observed.version));
+        assert_eq!(missing.updates.len(), 2);
+        assert_eq!(present.installed_os_version.as_deref(), Some(observed.version.as_str()));
         assert!(!missing.updates.iter().any(|row| matches!(row, Row::Info { label, .. }
             if label == native_cached_os_label())));
         assert!(matches!(&present.beta[0], Row::Choice { at_start: true, at_end: true, step, .. }
@@ -1807,10 +1851,8 @@ mod tests {
         assert!(matches!(&groups.beta[0], Row::Choice { key, value, at_start: true, at_end: true, step, .. } if key == OS_ROW && value == &format!("{}: testing", booted_os_image_label()) && step.menu.is_none()));
         assert!(matches!(&groups.beta[1], Row::Choice { key, step, .. }
             if key == "sys-steam-update-channel" && step.menu.is_none()));
-        assert!(matches!(&groups.updates[2], Row::Info { label, value }
-            if label == installed_os_version_label() && value == &observed.version));
-        assert!(!groups.maintenance.iter().any(|row| matches!(row, Row::Info { label, .. }
-            if label == installed_os_version_label())));
+        assert_eq!(groups.updates.len(), 2);
+        assert_eq!(groups.installed_os_version.as_deref(), Some(observed.version.as_str()));
         assert!(groups.maintenance.iter().any(|row| matches!(row, Row::Info { label, value }
             if label == booted_os_image_label() && value == "ghcr.io/armada-os/armada:testing")));
         assert!(!groups.updates.iter().any(|row| matches!(row, Row::Button { key, .. } if key == OS_REVIEW_ROW)));
