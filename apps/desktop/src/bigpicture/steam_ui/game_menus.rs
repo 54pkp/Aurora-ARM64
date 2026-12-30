@@ -18505,6 +18505,7 @@ mod tests {
         assert_eq!(properties_cloud_status_text(None, None, false), t!("Not verified"));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -18526,12 +18527,15 @@ mod tests {
             }
             assert!(hit.width() >= 44.0 && hit.height() >= 44.0);
         });
-        assert!(!out.textures_delta.set.is_empty(), "first headless pass owns the font atlas upload");
-        assert!(out.textures_delta.free.is_empty());
-        out.textures_delta.clear();
+        let (first_set_empty, first_free_empty) =
+            (out.textures_delta.set.is_empty(), out.textures_delta.free.is_empty());
+        textures.finish(&mut out);
+        assert!(!first_set_empty, "first headless pass owns the font atlas upload");
+        assert!(first_free_empty);
         let mut next = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
-        assert!(next.textures_delta.is_empty(), "steady follow-up pass carries no leftover texture deltas");
-        next.textures_delta.clear();
+        let next_empty = next.textures_delta.is_empty();
+        textures.finish(&mut next);
+        assert!(next_empty, "steady follow-up pass carries no leftover texture deltas");
     }
 
     #[test]
@@ -19012,6 +19016,7 @@ mod tests {
     #[test]
     fn m26u_single_language_well_keeps_its_width_and_never_arms_input() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 850.0));
         let row_id = Id::new("m26u-language-well");
@@ -19039,12 +19044,14 @@ mod tests {
                             ui, &mut focus, row_id, row, screen, value, detail, size, access, true));
                         assert_eq!(focus.exists(row_id), access == PropertyLanguageAccess::Select);
                     });
+                    let (first_set_empty, first_free_empty) =
+                        (out.textures_delta.set.is_empty(), out.textures_delta.free.is_empty());
+                    textures.finish(&mut out);
                     if first_frame {
-                        assert!(!out.textures_delta.set.is_empty(), "first headless pass owns the font atlas upload");
-                        assert!(out.textures_delta.free.is_empty());
+                        assert!(!first_set_empty, "first headless pass owns the font atlas upload");
+                        assert!(first_free_empty);
                         first_frame = false;
                     }
-                    out.textures_delta.clear();
                     assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(well)
                         if (well.fill == Color32::from_rgb(0x44, 0x46, 0x4d) || well.fill == SpPalette::FOCUS_BG)
                             && (well.rect.width() - expected).abs() < 0.01)));
@@ -19052,8 +19059,9 @@ mod tests {
             }
         }
         let mut next = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
-        assert!(next.textures_delta.is_empty(), "steady follow-up pass carries no leftover texture deltas");
-        next.textures_delta.clear();
+        let next_empty = next.textures_delta.is_empty();
+        textures.finish(&mut next);
+        assert!(next_empty, "steady follow-up pass carries no leftover texture deltas");
     }
 
     #[test]
