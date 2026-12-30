@@ -414,10 +414,17 @@ pub struct CtxSender<'a, 'b>(&'a Ctx<'b>);
 pub trait Sender {
     fn send(&self, cmd: Command);
     fn queue_text(&self, _owner: SteamId, _cmd: Command) -> bool { false }
+    fn track_group_text(&self, _owner: SteamId, _cmd: Command, _wake: Box<dyn Fn() + Send + Sync>)
+        -> Option<client::chat_delivery::Receipt> { None }
 }
 impl Sender for CtxSender<'_, '_> {
     fn queue_text(&self, owner: SteamId, cmd: Command) -> bool {
         self.0.state.steam_id == owner && self.0.queue_chat_text(cmd)
+    }
+    fn track_group_text(&self, owner: SteamId, cmd: Command, wake: Box<dyn Fn() + Send + Sync>)
+        -> Option<client::chat_delivery::Receipt>
+    {
+        self.0.track_group_chat_text(owner, cmd, wake)
     }
     fn send(&self, cmd: Command) {
         self.0.send(cmd);
@@ -426,6 +433,11 @@ impl Sender for CtxSender<'_, '_> {
 impl Sender for Client {
     fn queue_text(&self, owner: SteamId, cmd: Command) -> bool {
         self.queue_chat_text(owner, cmd)
+    }
+    fn track_group_text(&self, owner: SteamId, cmd: Command, wake: Box<dyn Fn() + Send + Sync>)
+        -> Option<client::chat_delivery::Receipt>
+    {
+        matches!(cmd, Command::SendGroupMessage { .. }).then(|| self.send_chat_tracked(owner, cmd, wake))
     }
     fn send(&self, cmd: Command) {
         Client::send(self, cmd);
