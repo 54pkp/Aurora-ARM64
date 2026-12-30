@@ -720,15 +720,17 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
     let rect = super::steam_qam_field_rect(rows, height);
     let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
     let visible = rect.intersect(clip);
-    let interactive = enabled && rows.active && rows.ui.is_enabled();
+    let interactive = enabled && rows.active && rows.ui.is_enabled() && !rows.ui.ctx().will_discard();
     let focused = if enabled {
-        rows.focus.mark_steppable(item);
+        if interactive {
+            rows.focus.mark_steppable(item);
+        }
         let hit = rows.focus.item(rows.ui, item, rect,
             if interactive { clip } else { egui::Rect::NOTHING }, rows.place);
         if let Some(response) = hit.response {
             response.on_hover_text(launch_control_help(LaunchHelpControl::FrameLimit, i18n::language()));
         }
-        hit.focused
+        hit.focused && interactive
     } else { false };
     let mut painter = rows.ui.painter().with_clip_rect(visible);
     if !enabled { painter.set_opacity(rows.ui.opacity() * 0.55); }
@@ -740,7 +742,13 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
         &painter, rect, title, &caption, enabled.then_some(fraction), &ticks, focused, rows.s,
         interactive.then_some(super::primitives::SpSliderFocus { id: item, animate: visible.is_positive() }),
     );
-    if !interactive || !visible.is_positive() { return None; }
+    if !interactive || !visible.is_positive() {
+        let _ = super::primitives::visible_selection_pointer(
+            rows.ui, item.with("paired-fps-rail"), egui::Rect::NOTHING, egui::Rect::NOTHING,
+            false, false, false,
+        );
+        return None;
+    }
     let paint = super::QamPerfFpsPaint { item, bar, visible, selected: current };
     let base = fps_rail_step_base_current(rows.ui.ctx(), current);
     let stale_relative_step = step.for_item(item, false) != 0 && base != Some(true);
@@ -2692,12 +2700,42 @@ pub(super) fn native_phase_caption(phase: NativePerfPhase) -> &'static str {
     }
 }
 
+// Paint a disabled, pending/paused, or unread Steam performance slider with an
+// unfilled rail only (no selected thumb, blue active fill, or focus/edit target).
+fn disabled_steam_perf_slider(
+    rows: &mut DrawerRows<'_>,
+    label: &str,
+    ticks: &[&str],
+    reason: super::PerfUnavailableReason,
+) {
+    use super::super::steam_ui::qam::performance::{
+        disabled_performance_slider_height, paint_disabled_performance_slider,
+    };
+    let s = rows.s;
+    let width = rows.span.span() + 2.0 * QAM_CONTENT_PAD_X * s;
+    let stops = if ticks.len() == 2 {
+        ticks
+    } else {
+        super::steam_perf_tick_labels(rows, (!ticks.is_empty()).then_some(ticks)).unwrap_or(&[])
+    };
+    let height = disabled_performance_slider_height(
+        rows.ui.painter(), width, s, label, reason.label(), (2..=8).contains(&stops.len()),
+    );
+    let rect = super::steam_qam_field_rect(rows, height);
+    let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
+    if !rect.intersect(clip).is_positive() {
+        return;
+    }
+    let painter = rows.ui.painter().with_clip_rect(clip);
+    paint_disabled_performance_slider(&painter, rect, label, reason.label(), stops, s, rows.ui.opacity());
+}
+
 // Paint the normal configuration shapes without claiming a stored value,
 // registering a mutation target, or talking to the runtime while loading.
 fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
     native_system_power: bool, reason: super::PerfUnavailableReason) -> bool {
-    use super::{qa_disabled_perf_choice, qa_disabled_perf_slider_with_reason, qa_unread_perf_toggle};
-    qa_disabled_perf_slider_with_reason(rows, t!("Performance overlay level"),
+    use super::{qa_disabled_perf_choice, qa_unread_perf_toggle};
+    disabled_steam_perf_slider(rows, t!("Performance overlay level"),
         &[t!("Off"), "1", "2", "3", "4"], reason);
     if !basic && has_app {
         qa_unread_perf_toggle(rows, qa_id("perf-profile-per-game"), icons::TAG, t!("Use per-game profile"), reason);
@@ -2710,7 +2748,7 @@ fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
     }
 
     performance_settings_title(rows);
-    qa_disabled_perf_slider_with_reason(rows, t!("FPS limit"), &["24", "120"], reason);
+    disabled_steam_perf_slider(rows, t!("FPS limit"), &["24", "120"], reason);
     for (icon, label) in [
         (FPS_TOGGLE_ICON, t!("Disable Frame Limit")),
         (TEARING_ICON, t!("Allow tearing")),
@@ -2724,12 +2762,12 @@ fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
     }
     qa_disabled_perf_choice(rows, icons::MONITOR, t!("Refresh rate"), reason);
     let modes = QAM_SCALING_MODES.map(scaling_mode_label);
-    qa_disabled_perf_slider_with_reason(rows, t!("Scaling mode"), &modes, reason);
-    qa_disabled_perf_slider_with_reason(rows, t!("Scaling filter"),
+    disabled_steam_perf_slider(rows, t!("Scaling mode"), &modes, reason);
+    disabled_steam_perf_slider(rows, t!("Scaling filter"),
         &ScalingFilter::PRIMARY_FILTERS.map(primary_filter_label), reason);
     qa_unread_perf_toggle(rows, qa_id("perf-profile-integer-filter"), icons::MONITOR,
         t!("Integer scaling filter"), reason);
-    qa_disabled_perf_slider_with_reason(rows, t!("Sharpness"), &[], reason);
+    disabled_steam_perf_slider(rows, t!("Sharpness"), &[], reason);
     qa_unread_perf_toggle(rows, qa_id("perf-launcher-hud"), icons::EYE, t!("Show Perf Overlay in Steam"), reason);
     qa_perf_reset(rows, false);
     next
@@ -4322,6 +4360,7 @@ impl Panel {
         self.preset_preview.dismiss();
         self.saver.flush();
         self.steam_diagnostics_open = false;
+        self.launch_help = PerfLaunchHelp::default();
         self.last_limited_fps.clear();
         self.gpu_target_picker.clear();
         self.panel_mode = PanelModeReadback::default();
@@ -4380,6 +4419,7 @@ impl Panel {
         if self.last_app != normalized {
             self.gpu_target_picker.clear();
             self.preset_preview.dismiss();
+            self.launch_help = PerfLaunchHelp::default();
             self.saver.request_flush_async();
             self.last_app = normalized;
             self.panel_mode.invalidate(Instant::now());
@@ -4409,6 +4449,7 @@ impl Panel {
     fn observe_live_context(&mut self, context: LiveProfileContext) {
         if self.live_context != Some(context) {
             self.gpu_target_picker.clear();
+            self.launch_help = PerfLaunchHelp::default();
             if self.live_context.is_some() {
                 self.live_context_since = Some(Instant::now());
                 self.preset_preview.dismiss();
@@ -5169,10 +5210,11 @@ impl Panel {
         } else {
             self.displayed_armada(configured_armada, scope, state.playing)
         };
-        // Advanced edits the selected profile, not the daemon's current mode.
-        // A fresh but different readback belongs in telemetry, not under the
-        // dropdown cursor or at the origin of the next left/right step.
-        let displayed_armada = if steam_skin && !self.steam_basic_view {
+        // Both Basic and Advanced edit the active scope's saved preset when
+        // configured, not the daemon's current mode. A fresh but different
+        // readback belongs in telemetry, not under the dropdown cursor or as
+        // the origin of the next step across a Basic/Advanced view switch.
+        let displayed_armada = if steam_skin {
             configured_armada.map(armada_from_preset).unwrap_or(projected_armada)
         } else {
             projected_armada
@@ -5329,6 +5371,9 @@ impl Panel {
         if !self.store_ready() {
             self.launch_help = PerfLaunchHelp::default();
             select_native_perf_scoped(rows.ui.ctx(), native_context, Some(f.app.state.launch_epoch), None);
+            rows.ui.ctx().data_mut(|d| {
+                d.remove::<PerformanceProfile>(egui::Id::unique(ACTIVE_PERF_PROFILE_CTX_KEY));
+            });
             self.gpu_target_picker.clear();
             // The ordinary retry next tick remains the only path to a readable
             // store. While waiting, the rows are presentation only.
@@ -5408,6 +5453,7 @@ impl Panel {
             });
             self.gpu_target_picker.clear();
             self.preset_preview.dismiss();
+            self.launch_help = PerfLaunchHelp::default();
             self.armada_unconfirmed = None;
             #[cfg(target_os = "linux")]
             self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -5867,34 +5913,22 @@ impl Panel {
                 if let Some(mhz) = configured {
                     rows.note(&t!("Selected GPU target: {value}", value = telemetry_quantity(mhz, "MHz")));
                 }
-                if pending_gpu {
-                    // Pending is a service state, not permission to write. Losing
-                    // the writable set or clearing the preference cannot resolve it.
-                    rows.note(t!("GPU clock request unresolved; no repeat write until confirmed."));
-                } else if !effective_owner && configured.is_some() {
-                    rows.note(t!("Applies the next time this game starts, if authorized."));
-                } else if original != configured {
-                    rows.note(t!("GPU profile selection changed; hardware effect not confirmed."));
-                } else if configured.is_some() && live_gpu_choice.is_some_and(|active| active != configured) {
-                    rows.note(t!("Applies the next time this game starts, if authorized."));
-                } else if configured.is_none() {
-                    if self.diagnostics_open() && !self.gpu_target_picker.armed() {
-                        rows.note(t!("No game GPU clock override; system mode is independent."));
-                    }
-                } else if policy_state == Some(GpuPolicyState::ConfirmedTarget)
-                    && configured.zip(capability.as_ref()).is_some_and(|(want, cap)|
-                        self.armada.current_for(view_owner, Instant::now())
-                            .is_some_and(|sample| sample.gpu_target_echo(&cap.generation, want))) {
-                    rows.note(t!("GPU target confirmed; actual frequency may differ."));
-                } else {
-                    rows.note(match policy_state {
-                        Some(GpuPolicyState::NotLegal) => t!("Selected clock is not an authorized device step."),
-                        Some(GpuPolicyState::DeviceChanged) => t!("GPU device changed; old request retired."),
-                        Some(GpuPolicyState::ExternalChange) => t!("Existing GPU mode or target changed; review before taking over."),
-                        Some(GpuPolicyState::Failed) => t!("GPU request not sent or failed; retry explicitly."),
-                        Some(GpuPolicyState::AuthorizationUnknown) => t!("GPU write access unavailable"),
-                        _ => t!("GPU target not confirmed"),
-                    });
+                let confirmed_echo = configured.zip(capability.as_ref()).is_some_and(|(want, cap)|
+                    self.armada.current_for(view_owner, Instant::now())
+                        .is_some_and(|sample| sample.gpu_target_echo(&cap.generation, want)));
+                if let Some(note) = gpu_status_note(
+                    pending_gpu,
+                    effective_owner,
+                    scope_transition,
+                    original != configured,
+                    configured,
+                    live_gpu_choice,
+                    self.diagnostics_open(),
+                    self.gpu_target_picker.armed(),
+                    policy_state,
+                    confirmed_echo,
+                ) {
+                    rows.note(note);
                 }
                 // Keep live driver facts below all controls: they never change an
                 // editable notch or replay the action that selected it. While the
@@ -5988,7 +6022,7 @@ impl Panel {
                 }
             } else if steam_skin {
                 let ticks = QAM_SCALING_MODES.map(scaling_mode_label);
-                super::qa_disabled_perf_slider_with_reason(rows, t!("Scaling mode"), &ticks,
+                disabled_steam_perf_slider(rows, t!("Scaling mode"), &ticks,
                     super::PerfUnavailableReason::Native(scaling_phase));
                 if owns_native {
                     rows.note(&t!("Selected scaling mode: {mode}", mode = scaling_mode_label(extra.scaling_mode)));
@@ -6057,7 +6091,7 @@ impl Panel {
                 } else {
                     // Do not falsely place an existing Integer filter on a
                     // Linear/Pixel/FSR notch.
-                    super::qa_disabled_perf_slider_with_reason(rows, t!("Scaling filter"),
+                    disabled_steam_perf_slider(rows, t!("Scaling filter"),
                         &filters.map(primary_filter_label), super::PerfUnavailableReason::ReadOnly);
                     None
                 };
@@ -6238,18 +6272,19 @@ impl Panel {
                         app, f.app.state.playing_revision).map(|selection| selection.selected.1));
                 #[cfg(not(target_os = "linux"))]
                 let live_cpu_choice: Option<Option<bool>> = None;
-                if running.is_none() || running != active_app
-                    || !self.store.scope_applies_live(self.store.active_scope(active_app), running)
-                    || (before == requested && live_cpu_choice.is_some_and(|live| live != requested)) {
-                    rows.note(t!("Applies the next time this game starts."));
-                } else if before != requested {
-                    // A readable CPU value is not proof that a write was accepted.
-                    rows.note(t!("CPU profile selection changed; hardware effect not confirmed."));
-                } else if requested.is_some() && (cpu_ack != Some(true)
-                    || self.armada.current_for(view_owner, Instant::now()).and_then(ArmadaSample::cpu) != requested) {
-                    rows.note(t!("Hardware did not confirm the requested performance settings."));
-                } else if requested.is_none() {
-                    rows.note(t!("No game CPU scheduler override; system setting is independent."));
+                let live_owner = running.is_some() && running == active_app
+                    && self.store.scope_applies_live(self.store.active_scope(active_app), running);
+                let cpu_confirmed = cpu_ack == Some(true)
+                    && self.armada.current_for(view_owner, Instant::now()).and_then(ArmadaSample::cpu) == requested;
+                if let Some(note) = cpu_status_note(
+                    live_owner,
+                    scope_transition,
+                    before != requested,
+                    requested,
+                    live_cpu_choice,
+                    cpu_confirmed,
+                ) {
+                    rows.note(note);
                 }
             }
             #[cfg(target_os = "linux")]
@@ -7237,6 +7272,70 @@ fn gpu_observed_matches(desired: u16, observed: Option<(bool, u16)>) -> bool {
     // Only an explicit target has a comparable provider readback. Absence of
     // the game override has no assumed system mode or target.
     observed == Some((true, desired))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gpu_status_note(
+    pending_gpu: bool,
+    effective_owner: bool,
+    scope_transition: bool,
+    edited: bool,
+    configured: Option<u16>,
+    live_gpu_choice: Option<Option<u16>>,
+    diagnostics_open: bool,
+    picker_armed: bool,
+    policy_state: Option<GpuPolicyState>,
+    confirmed_echo: bool,
+) -> Option<&'static str> {
+    if pending_gpu {
+        // Pending is a service state, not permission to write. Losing
+        // the writable set or clearing the preference cannot resolve it.
+        Some(t!("GPU clock request unresolved; no repeat write until confirmed."))
+    } else if !effective_owner && configured.is_some() {
+        Some(t!("Applies the next time this game starts, if authorized."))
+    } else if edited || (scope_transition && (configured.is_some() || live_gpu_choice.flatten().is_some())) {
+        Some(t!("GPU profile selection changed; hardware effect not confirmed."))
+    } else if configured.is_some() && live_gpu_choice.is_some_and(|active| active != configured) {
+        Some(t!("Applies the next time this game starts, if authorized."))
+    } else if configured.is_none() {
+        (diagnostics_open && !picker_armed)
+            .then(|| t!("No game GPU clock override; system mode is independent."))
+    } else if policy_state == Some(GpuPolicyState::ConfirmedTarget) && confirmed_echo {
+        Some(t!("GPU target confirmed; actual frequency may differ."))
+    } else {
+        Some(match policy_state {
+            Some(GpuPolicyState::NotLegal) => t!("Selected clock is not an authorized device step."),
+            Some(GpuPolicyState::DeviceChanged) => t!("GPU device changed; old request retired."),
+            Some(GpuPolicyState::ExternalChange) => t!("Existing GPU mode or target changed; review before taking over."),
+            Some(GpuPolicyState::Failed) => t!("GPU request not sent or failed; retry explicitly."),
+            Some(GpuPolicyState::AuthorizationUnknown) => t!("GPU write access unavailable"),
+            _ => t!("GPU target not confirmed"),
+        })
+    }
+}
+
+fn cpu_status_note(
+    live_owner: bool,
+    scope_transition: bool,
+    edited: bool,
+    requested: Option<bool>,
+    live_cpu_choice: Option<Option<bool>>,
+    confirmed: bool,
+) -> Option<&'static str> {
+    if !live_owner {
+        Some(t!("Applies the next time this game starts."))
+    } else if edited || (scope_transition && (requested.is_some() || live_cpu_choice.flatten().is_some())) {
+        // A readable CPU value is not proof that a write was accepted.
+        Some(t!("CPU profile selection changed; hardware effect not confirmed."))
+    } else if live_cpu_choice.is_some_and(|live| live != requested) {
+        Some(t!("Applies the next time this game starts."))
+    } else if requested.is_some() && !confirmed {
+        Some(t!("Hardware did not confirm the requested performance settings."))
+    } else if requested.is_none() {
+        Some(t!("No game CPU scheduler override; system setting is independent."))
+    } else {
+        None
+    }
 }
 
 
@@ -9005,7 +9104,7 @@ fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut Profi
     let was_focused = rows.focus.current == Some(item);
     let bar = paint_hud_overlay_slider(&rows.ui.painter().with_clip_rect(clip), rect,
         title, overlay_level_label(overlay), fraction(selected),
-        &[t!("Off"), "1", "2", "3", "4"], was_focused, rows.s,
+        &[t!("Off"), "1", "2", "3", "4"], was_focused && enabled, rows.s,
         enabled.then_some(SpSliderFocus { id: item, animate: rect.intersects(clip) }));
     let binding = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
@@ -9052,6 +9151,7 @@ fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut Profi
         });
     }
     if !stable {
+        let _ = visible_selection_pointer(rows.ui, owner, field, clip, false, false, false);
         return false;
     }
     // Preserve closest-notch full-row scrubbing, but only if the *press*
@@ -13948,5 +14048,349 @@ mod w94_p02b05_perf_refresh_tests {
             )
             .apply_hardware
         );
+    }
+}
+
+#[cfg(test)]
+mod m28c_qam_profile_back_tests {
+    use super::*;
+    use crate::bigpicture::{
+        focus::{Focus, Place},
+        quick_access as qa,
+        steam_skin::SpPalette,
+        steam_skin_switch::ActiveSkin,
+    };
+    use egui::{Event, Id, Modifiers, PointerButton, Rangef, RawInput, Rect, Shape};
+
+    #[test]
+    fn m28c_basic_advanced_and_in_game_scope_roundtrip_keeps_profile_targets_isolated() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
+        let theme = ui::Theme::daylight();
+
+        let game_a: AppId = 553420;
+        let game_b: AppId = 1091500;
+        let mut state = client::State::default();
+        state.steam_id = 77;
+        state.launch_epoch = 3;
+        state.playing = Some(game_a);
+        state.playing_revision = 10;
+
+        let mut panel = Panel::default();
+        panel.loaded = true;
+        panel.observe_app(Some(game_a));
+        panel.observe_live_context(LiveProfileContext::from_state(&state));
+
+        // Distinct Global vs Game A vs Game B targets across power, FPS, GPU, scaling, and overlay.
+        assert!(panel.store.update_active(None, |p| {
+            p.armada_power_profile = Some(PowerProfilePreset::Performance);
+            p.fps_limit = FpsLimit::Fps60;
+            p.manual_gpu_clock_mhz = Some(501);
+            p.scaling_mode = ScalingMode::Fit;
+            p.scaling_filter = ScalingFilter::Linear;
+            p.overlay_level = OverlayLevel::Fps;
+        }));
+        assert!(edit_scope(&mut panel.store, Some(game_a), Some(game_a), ScopeEdit::PerGame(true)).0);
+        assert!(panel.store.update_active(Some(game_a), |p| {
+            p.armada_power_profile = Some(PowerProfilePreset::Eco);
+            p.fps_limit = FpsLimit::Fps40;
+            p.manual_gpu_clock_mhz = Some(616);
+            p.scaling_mode = ScalingMode::Fill;
+            p.scaling_filter = ScalingFilter::Fsr;
+            p.overlay_level = OverlayLevel::Detailed;
+        }));
+        assert!(panel.store.set_per_game_enabled(game_b, true));
+        assert!(panel.store.update_active(Some(game_b), |p| {
+            p.armada_power_profile = Some(PowerProfilePreset::Balanced);
+            p.fps_limit = FpsLimit::Fps90;
+            p.manual_gpu_clock_mhz = Some(750);
+        }));
+
+        // Expand config disclosures (launch help + diagnostics + GPU preview + preset dropdown),
+        // then switch Advanced -> Basic -> Advanced while daemon readback reports mismatched Balanced.
+        let help_scope = PerfLaunchHelpScope {
+            owner: state.steam_id,
+            login: state.launch_epoch,
+            app: Some(game_a),
+            running: Some(game_a),
+            revision: state.playing_revision,
+            visit: Some(1),
+            profile: ProfileScope::PerGame(game_a),
+        };
+        panel.launch_help.observe(help_scope, 1, true);
+        panel.launch_help.toggle(1);
+        assert!(panel.launch_help.open);
+        panel.steam_diagnostics_open = true;
+        assert!(panel.diagnostics_open());
+
+        let paint_header = |panel: &mut Panel, app: Option<AppId>, state: &client::State| {
+            let owner = panel.armada_owner(state, app);
+            panel.armada.retire();
+            armada_fixture_panel_sample(panel, owner, ArmadaPowerTelemetry {
+                profile: Some(ArmadaPowerProfile::Balanced),
+                gpu_manual: Some(true),
+                gpu_clock_mhz: Some(501),
+                ..Default::default()
+            });
+            let mut displayed = ArmadaPowerProfile::Balanced;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut focus = Focus::default();
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(30.0, 800.0), y: 20.0, s: 1.0,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                let edit = panel.profile_header(&mut rows, Step { item: None, delta: 0 }, app, state, true, false);
+                assert!(!edit.changed && !edit.live_edit && edit.apply.is_none());
+                displayed = edit.displayed_armada;
+            });
+            out.textures_delta.clear();
+            displayed
+        };
+
+        // Advanced -> Basic -> Advanced must keep PerGame(A)'s saved Eco, never letting
+        // the daemon's Balanced readback or Global's Performance overwrite the selector.
+        assert_eq!(paint_header(&mut panel, Some(game_a), &state), ArmadaPowerProfile::Eco);
+        panel.commit_view_mode(false);
+        assert!(panel.steam_basic_view());
+        assert!(!panel.diagnostics_open());
+        assert!(!panel.dismiss_launch_help(), "view switch must immediately retire launch help");
+        assert_eq!(paint_header(&mut panel, Some(game_a), &state), ArmadaPowerProfile::Eco,
+            "Basic View must keep the active scope's saved preset instead of daemon Balanced");
+        panel.commit_view_mode(true);
+        assert!(!panel.steam_basic_view());
+        assert_eq!(paint_header(&mut panel, Some(game_a), &state), ArmadaPowerProfile::Eco);
+
+        // In-game PerGame(A) -> Global -> PerGame(A) roundtrip preserves all independent targets.
+        assert!(edit_scope(&mut panel.store, Some(game_a), Some(game_a), ScopeEdit::PerGame(false)).0);
+        assert_eq!(panel.store.active_scope(Some(game_a)), ProfileScope::Global);
+        assert_eq!(panel.store.active_profile(Some(game_a)).fps_limit, FpsLimit::Fps60);
+        assert_eq!(panel.store.active_profile(Some(game_a)).manual_gpu_clock_mhz, Some(501));
+        assert_eq!(paint_header(&mut panel, Some(game_a), &state), ArmadaPowerProfile::Performance);
+        panel.commit_view_mode(false);
+        assert_eq!(paint_header(&mut panel, Some(game_a), &state), ArmadaPowerProfile::Performance);
+        panel.commit_view_mode(true);
+
+        // Return to PerGame(A): Game A's saved 40 FPS / 616 MHz / Eco / Fill / FSR / Detailed return intact.
+        assert!(edit_scope(&mut panel.store, Some(game_a), Some(game_a), ScopeEdit::PerGame(true)).0);
+        let restored_a = panel.store.active_profile(Some(game_a));
+        assert_eq!(restored_a.fps_limit, FpsLimit::Fps40);
+        assert_eq!(restored_a.manual_gpu_clock_mhz, Some(616));
+        assert_eq!(restored_a.scaling_mode, ScalingMode::Fill);
+        assert_eq!(restored_a.scaling_filter, ScalingFilter::Fsr);
+        assert_eq!(restored_a.overlay_level, OverlayLevel::Detailed);
+        assert_eq!(paint_header(&mut panel, Some(game_a), &state), ArmadaPowerProfile::Eco);
+
+        // Switching to Game B, Home, and back to Game A immediately retires launch help and
+        // never leaks Game A or Global into Game B (or vice versa).
+        panel.launch_help.observe(help_scope, 2, true);
+        panel.launch_help.toggle(2);
+        assert!(panel.launch_help.open);
+        state.playing = Some(game_b);
+        state.playing_revision = 11;
+        assert!(panel.observe_app(Some(game_b)));
+        assert!(!panel.dismiss_launch_help(), "switching games must retire old launch help before Back");
+        panel.observe_live_context(LiveProfileContext::from_state(&state));
+        assert_eq!(panel.store.active_profile(Some(game_b)).fps_limit, FpsLimit::Fps90);
+        assert_eq!(panel.store.active_profile(Some(game_b)).manual_gpu_clock_mhz, Some(750));
+        assert_eq!(paint_header(&mut panel, Some(game_b), &state), ArmadaPowerProfile::Balanced);
+
+        // Live scope transition GPU/CPU notes must not mistake the previous scope's pre-publish
+        // live hardware selection for a deferred next-launch setting.
+        assert_eq!(
+            gpu_status_note(false, true, true, false, Some(501), Some(Some(616)), false, false, None, false),
+            Some(t!("GPU profile selection changed; hardware effect not confirmed.")),
+        );
+        assert_eq!(
+            gpu_status_note(false, true, true, false, None, Some(Some(616)), false, false, None, false),
+            Some(t!("GPU profile selection changed; hardware effect not confirmed.")),
+        );
+        assert_eq!(
+            gpu_status_note(false, false, true, false, Some(616), None, false, false, None, false),
+            Some(t!("Applies the next time this game starts, if authorized.")),
+        );
+        assert_eq!(
+            gpu_status_note(true, true, false, false, Some(616), Some(Some(616)), false, false, Some(GpuPolicyState::Pending), false),
+            Some(t!("GPU clock request unresolved; no repeat write until confirmed.")),
+        );
+        assert_eq!(
+            gpu_status_note(false, true, false, false, Some(616), Some(Some(616)), false, false, Some(GpuPolicyState::ConfirmedTarget), true),
+            Some(t!("GPU target confirmed; actual frequency may differ.")),
+        );
+        assert_eq!(
+            cpu_status_note(true, true, false, Some(false), Some(Some(true)), false),
+            Some(t!("CPU profile selection changed; hardware effect not confirmed.")),
+        );
+        assert_eq!(
+            cpu_status_note(true, true, false, None, Some(Some(true)), false),
+            Some(t!("CPU profile selection changed; hardware effect not confirmed.")),
+        );
+        assert_eq!(
+            cpu_status_note(false, true, false, Some(true), None, false),
+            Some(t!("Applies the next time this game starts.")),
+        );
+
+        // Invalidate retires expanded disclosures cleanly.
+        panel.launch_help.observe(help_scope, 3, true);
+        panel.launch_help.toggle(3);
+        panel.invalidate();
+        assert!(!panel.dismiss_launch_help());
+        assert!(!panel.diagnostics_open());
+    }
+
+    #[test]
+    fn m28c_off_and_paused_sliders_preserve_boundaries_and_never_paint_false_thumb() {
+        let limits = finite_fps_limits();
+        let fps_id = qa_id("perf-profile-fps-limit");
+        let hud_id = qa_id("perf-profile-overlay");
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 1450.0));
+        let theme = ui::Theme::daylight();
+
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            // 1. paired_fps_slider: Off vs Paused (rows.active = false) vs Active pointer eviction.
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let mut focus = Focus::default();
+            focus.current = Some(fps_id);
+            let run_fps = |focus: &mut Focus, active: bool, enabled: bool, delta: i32, events: Vec<Event>| {
+                let mut next = None;
+                let mut bar = None;
+                let mut focused_exists = false;
+                let mut steppable = false;
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    focus.begin(ui, None, false);
+                    qa::begin_qam_perf_edits(ui.ctx(), Id::new("m28c-fps-pause"), screen,
+                        qa::QamPerfEditInput { eligible: active, focus: Some(fps_id), a: false, touch: delta == 0, ..Default::default() });
+                    qa::qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(42), false, false);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus, clip: screen,
+                        span: Rangef::new(40.0, 40.0 + 360.0 * scale), y: 40.0, s: scale,
+                        active, place: Place::Page, open_style: true,
+                    };
+                    next = paired_fps_slider(&mut rows, Step { item: Some(fps_id), delta },
+                        &limits, FpsLimit::Fps90, enabled, Some(120_000), None);
+                    focused_exists = rows.focus.exists(fps_id);
+                    steppable = rows.focus.was_steppable(fps_id);
+                    bar = rows.ui.ctx().data(|d| d.get_temp::<qa::QamPerfEditGate>(qa::qam_perf_edit_key()))
+                        .and_then(|gate| gate.current.and_then(|frame| frame.fps.map(|paint| paint.bar)));
+                    let _ = qa::end_qam_perf_edits(rows.ui.ctx());
+                });
+                out.textures_delta.clear();
+                (next, bar, focused_exists, steppable, out.shapes)
+            };
+
+            let (n0, bar, exists, steppable, _) = run_fps(&mut focus, true, true, 0, vec![]);
+            assert_eq!(n0, None);
+            assert!(exists && steppable);
+            let bar = bar.expect("active FPS slider exposes rail travel");
+            let pt = pos2(bar.right() - bar.width() * 0.05, bar.center().y);
+            let btn = |pressed| Event::PointerButton { pos: pt, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+
+            // Press while active, pause on next frame, then release after resuming -> must NOT edit.
+            assert_eq!(run_fps(&mut focus, true, true, 0, vec![Event::PointerMoved(pt), btn(true)]).0, None);
+            let (n_paused, bar_paused, exists_paused, step_paused, paused_shapes) =
+                run_fps(&mut focus, false, true, 1, vec![Event::PointerMoved(pt)]);
+            assert_eq!(n_paused, None);
+            assert!(bar_paused.is_none());
+            assert!(exists_paused, "paused slider retains logical focus for return");
+            assert!(!step_paused, "paused slider must not remain steppable");
+            assert!(!paused_shapes.iter().any(|draw| matches!(&draw.shape,
+                Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_8)),
+                "paused slider must not paint an active focus surface");
+            assert_eq!(run_fps(&mut focus, true, true, 0, vec![btn(false)]).0, None,
+                "release after pause must not consume pre-pause capture");
+
+            // Off state: no focus target, no steppable flag, no thumb circle, no blue fill.
+            let (n_off, bar_off, exists_off, step_off, off_shapes) =
+                run_fps(&mut focus, true, false, 1, vec![Event::PointerMoved(pt), btn(true), btn(false)]);
+            assert_eq!(n_off, None);
+            assert!(bar_off.is_none() && !exists_off && !step_off);
+            for draw in &off_shapes {
+                match &draw.shape {
+                    Shape::Circle(_) => panic!("Off FPS slider must never paint a thumb"),
+                    Shape::Rect(r) => {
+                        assert_ne!(r.fill, SpPalette::BLUE_8);
+                        assert_ne!(r.fill, SpPalette::GREYNEUTRAL_8);
+                    }
+                    _ => {}
+                }
+            }
+
+            // Fresh settled press+release after returning to active still edits cleanly.
+            focus.current = Some(fps_id);
+            assert_eq!(run_fps(&mut focus, true, true, 0, vec![]).0, None);
+            assert_eq!(run_fps(&mut focus, true, true, 0, vec![Event::PointerMoved(pt), btn(true)]).0, None);
+            assert_eq!(run_fps(&mut focus, true, true, 0, vec![btn(false)]).0, Some(FpsLimit::Fps120));
+
+            // 2. steam_overlay_choice: pausing mid-contact immediately revokes pointer capture & focus highlight.
+            let mut store = ProfileStore::default();
+            store.update_active(Some(42), |p| p.overlay_level = OverlayLevel::Off);
+            let mut hud_focus = Focus::default();
+            hud_focus.current = Some(hud_id);
+            let run_hud = |store: &mut ProfileStore, focus: &mut Focus, active: bool, events: Vec<Event>| {
+                let mut changed = false;
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    focus.begin(ui, None, false);
+                    qa::begin_qam_perf_edits(ui.ctx(), Id::new("m28c-hud-pause"), screen,
+                        qa::QamPerfEditInput { eligible: active, focus: Some(hud_id), touch: true, ..Default::default() });
+                    qa::qam_perf_edit_profile(ui.ctx(), ProfileScope::Global, false, false);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus, clip: screen,
+                        span: Rangef::new(40.0, 40.0 + 360.0 * scale), y: 40.0, s: scale,
+                        active, place: Place::Page, open_style: true,
+                    };
+                    changed = steam_overlay_choice(&mut rows, Step { item: Some(hud_id), delta: 0 }, store, Some(42));
+                    let _ = qa::end_qam_perf_edits(rows.ui.ctx());
+                });
+                out.textures_delta.clear();
+                (changed, out.shapes)
+            };
+            let right = pos2(40.0 + 340.0 * scale, 40.0 + 44.0 * scale);
+            let hbtn = |pressed| Event::PointerButton { pos: right, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            assert!(!run_hud(&mut store, &mut hud_focus, true, vec![]).0);
+            assert!(run_hud(&mut store, &mut hud_focus, true, vec![Event::PointerMoved(right), hbtn(true)]).0);
+            assert_eq!(store.active_profile(Some(42)).overlay_level, OverlayLevel::Full);
+            let (paused_changed, paused_hud_shapes) = run_hud(&mut store, &mut hud_focus, false, vec![Event::PointerMoved(right)]);
+            assert!(!paused_changed);
+            assert!(!hud_focus.was_steppable(hud_id), "paused overlay slider must not remain steppable");
+            assert!(!paused_hud_shapes.iter().any(|draw| matches!(&draw.shape,
+                Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_8)),
+                "paused overlay slider must not paint active focus highlight");
+            let left = pos2(40.0 + 18.0 * scale, 40.0 + 44.0 * scale);
+            assert!(!run_hud(&mut store, &mut hud_focus, true, vec![Event::PointerMoved(left),
+                Event::PointerButton { pos: left, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]).0,
+                "release after pause must not mutate overlay level");
+            assert_eq!(store.active_profile(Some(42)).overlay_level, OverlayLevel::Full);
+
+            // 3. Disabled/pending/read-only/unread sliders never paint a thumb circle or blue fill.
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut f = Focus::default();
+                f.begin(ui, None, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut f, clip: screen,
+                    span: Rangef::new(40.0, 40.0 + 360.0 * scale), y: 20.0, s: scale,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                disabled_steam_perf_slider(&mut rows, t!("Scaling mode"), &QAM_SCALING_MODES.map(scaling_mode_label),
+                    qa::PerfUnavailableReason::Native(NativePerfPhase::Pending));
+                disabled_steam_perf_slider(&mut rows, t!("Scaling filter"),
+                    &ScalingFilter::PRIMARY_FILTERS.map(primary_filter_label),
+                    qa::PerfUnavailableReason::ReadOnly);
+                assert!(rows.focus.current.is_none());
+            });
+            out.textures_delta.clear();
+            for draw in &out.shapes {
+                match &draw.shape {
+                    Shape::Circle(c) => panic!("disabled/pending slider @ s={scale} painted false thumb at {:?}", c.center),
+                    Shape::Rect(r) => assert_ne!(r.fill, SpPalette::BLUE_8),
+                    Shape::LineSegment { stroke, .. } => assert_ne!(stroke.color, SpPalette::BLUE_8),
+                    _ => {}
+                }
+            }
+        }
     }
 }
