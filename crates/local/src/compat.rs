@@ -672,9 +672,17 @@ pub fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> 
 
 /// Every registered candidate in the effective Steam libraries and tool roots.
 /// The inventory's first-by-name view is not proof of a unique registration.
-pub fn wine_cellar_registration_candidates(root: &Path) -> Vec<CompatTool> {
-    discover_compat_tools(root, compat_tool_dirs(root), true)
+pub fn compat_registration_candidates(root: &Path) -> Vec<CompatTool> {
+    compat_registration_candidates_in(root, compat_tool_dirs(root))
 }
+
+/// Selection must see all registrations even if inventory hides duplicate keys.
+/// Explicit roots let catalogue callers inspect the same evidence in isolation.
+pub fn compat_registration_candidates_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<CompatTool> {
+    discover_compat_tools(root, dirs, true)
+}
+
+pub use self::compat_registration_candidates as wine_cellar_registration_candidates;
 
 fn discover_compat_tools(
     root: &Path, dirs: impl IntoIterator<Item = PathBuf>, retain_registrations: bool,

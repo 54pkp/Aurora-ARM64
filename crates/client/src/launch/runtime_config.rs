@@ -2756,8 +2756,8 @@ pub(super) fn current_arm64_game_pin(
     registered_tool_has_arm64_payload(&registration).then_some(tool)
 }
 
-// Only the Linux global Settings picker consumes this extra identity. The
-// established per-title/launch/installation discovery remains unchanged.
+// Global Settings and the native Wine Cellar review share this extra file
+// identity. Per-title selection retains its existing registration witness.
 #[cfg(target_os = "linux")]
 fn global_compat_file_identity(registration: &CompatToolRegistration) -> Option<GlobalCompatFileIdentity> {
     use std::os::unix::fs::MetadataExt;
@@ -2838,7 +2838,7 @@ pub fn discovered_global_compat_catalog() -> GlobalCompatCatalog {
 pub fn global_compat_catalog_from_root(root: &Path, dirs: impl IntoIterator<Item = PathBuf>)
     -> GlobalCompatCatalog
 {
-    let (tools, registrations) = registry_from_candidates(local::compat::compat_tools_in(root, dirs));
+    let (tools, registrations) = registry_from_candidates(local::compat::compat_registration_candidates_in(root, dirs));
     catalog_with_object_identity(tools, registrations)
 }
 
@@ -2858,7 +2858,13 @@ fn discovered_tools_at(root: &Path) -> Vec<DiscoveredTool> {
 }
 
 fn discover_tool_registry_at(root: &Path) -> (Vec<DiscoveredTool>, Vec<CompatToolRegistration>) {
-    registry_from_candidates(local::compat::compat_tools(root))
+    // A first-by-name inventory can hide a second physical install from
+    // Settings and Properties while Wine Cellar correctly rejects that name.
+    #[cfg(target_os = "linux")]
+    let candidates = local::compat::compat_registration_candidates(root);
+    #[cfg(not(target_os = "linux"))]
+    let candidates = local::compat::compat_tools(root);
+    registry_from_candidates(candidates)
 }
 
 fn registry_from_candidates(candidates: Vec<local::compat::CompatTool>)
@@ -5997,6 +6003,57 @@ mod tests {
         let reviewed = exact.wine_cellar_registration(&row.name).unwrap();
         assert!(!reviewed.is_current(&row.name, &fresh));
         assert_eq!(fresh.confirm_registration(&row,&remounted,true),Some(row.name));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w53_cumulative_runtime_choices_share_registration_evidence_not_inventory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let dirs = root.join("compatibilitytools.d");
+        std::fs::create_dir_all(root.join("steamapps")).unwrap();
+        let key = "fixture-arm64";
+        let install = |folder: &str| {
+            let dir = dirs.join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("compatibilitytool.vdf"), format!(
+                r#""compatibilitytools" {{ "compat_tools" {{ "{key}" {{ "display_name" "Common title" }} }} }}"#
+            )).unwrap();
+            let exe = dir.join("proton");
+            std::fs::write(&exe, fake_elf64_so(183, 3)).unwrap();
+            std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let candidates = || local::compat::compat_registration_candidates_in(root, [dirs.clone()]);
+        let props = || registry_from_candidates(candidates());
+        install("first");
+        let shown = global_compat_catalog_from_root(root, [dirs.clone()]);
+        let (row, global_witness) = shown.eligible_registration(key, true).unwrap();
+        let cellar = wine_cellar_catalog_from_candidates(candidates());
+        let cellar_witness = cellar.wine_cellar_registration(key).unwrap();
+        let (_, registrations) = props();
+        let prop_witness = compat_tool_registration(&registrations, Some(key)).unwrap();
+        assert_eq!(&global_witness.registration, prop_witness);
+        assert!(cellar_witness.is_current(key, &shown));
+        let mut pin = None;
+        apply_witnessed_compat_tool_choice(&mut pin, None, Some(key), Some(prop_witness),
+            true, &props, || true).unwrap();
+        assert_eq!(pin.as_deref(), Some(key));
+
+        install("also-registered");
+        // Ordinary inventory remains concise and is not evidence for a write.
+        assert_eq!(local::compat::compat_tools_in(root, [dirs.clone()]).len(), 1);
+        let now = global_compat_catalog_from_root(root, [dirs.clone()]);
+        assert_eq!(now.eligible_registration(key, true).unwrap_err(), CompatToolEligibilityError::Ambiguous);
+        assert!(now.confirm_registration(row, global_witness, true).is_none());
+        let now_cellar = wine_cellar_catalog_from_candidates(candidates());
+        assert!(now_cellar.wine_cellar_registration(key).is_none());
+        assert!(!cellar_witness.is_current(key, &now_cellar));
+        let mut existing_pin = Some("previous".to_owned());
+        assert!(apply_witnessed_compat_tool_choice(&mut existing_pin, Some("previous"), Some(key),
+            Some(prop_witness), true, props, || true).is_err());
+        assert_eq!(existing_pin.as_deref(), Some("previous"));
     }
 
     #[test]
