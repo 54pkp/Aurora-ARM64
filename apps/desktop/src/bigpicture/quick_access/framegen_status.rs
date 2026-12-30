@@ -1612,7 +1612,8 @@ mod standalone_tests {
         assert_eq!(hud.last_poll, Some(old.at)); // no poll-budget refund
         assert!(hud.observed.is_none() && hud.pending.is_none());
         assert!(late_tx.send(old).is_err(), "retired receiver rejects the late completion");
-        assert!(hud.report_lifetime.rates.is_none() && hud.counter.last.is_none());
+        assert!(hud.report_lifetime.last.is_none() && hud.report_lifetime.receipt.is_none());
+        assert!(hud.counter.last.is_none());
         assert!(hud.clock_recovery.retired.contains(&(launch, wall + second(2))));
         hud.observed = Some(old); // old worker cannot cross the monotonic boundary
         assert_eq!(hud.readout_at(launch, reset_mono, reset_wall).0, StandaloneMetrics::default());
