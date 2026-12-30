@@ -1791,8 +1791,8 @@ fn apply_qam_night_mode(
     revision: u64, supported: bool, wake: u64, control: NightControl,
 ) {
     let ctx = rows.ui.ctx();
-    if !rows.active || !rows.ui.is_enabled() || f.app.demo || f.app.exiting
-        || !super::handoff::focused(ctx) || ctx.will_discard()
+    if !rows.active || !rows.ui.is_enabled() || !rows.ui.is_visible() || rows.ui.opacity() < 0.99
+        || f.app.demo || f.app.exiting || !super::handoff::focused(ctx) || ctx.will_discard()
     {
         return;
     }
@@ -14298,16 +14298,17 @@ fn steam_quick_settings_rows(
         None::<super::system::display_ergonomics::ViewScalePreference>, Some(t!("Unavailable")),
     );
     let night_supported = qam_night_mode_supported();
+    let night_known = bp.settings.qam_display_readback_known(&ctx);
     let night_paint = bp.settings.color_edit_witness();
     *night_mode = night_paint.night_mode;
     let night_revision = night_paint.revision();
     let night_wake = current_wake_epoch();
-    let night_time = night_supported.then(|| bp.settings.qam_night_wall_time(&ctx, *night_mode, night_wake)).flatten();
+    let night_time = (night_known && night_supported).then(|| bp.settings.qam_night_wall_time(&ctx, *night_mode, night_wake)).flatten();
     let (night_output_disabled, night_runtime_note) = bp.settings.qam_night_mode_feedback(
         *night_mode, night_time, night_supported, bp.surface == super::PictureSurface::Launcher, night_wake,
     );
-    let night_manual = night_mode.manual_active_at(night_time.filter(|_| current_wake_epoch() == night_wake));
-    let night_interaction = qam_night_interaction(*night_mode, night_revision, night_wake, night_time, night_supported);
+    let night_manual = night_known.then(|| night_mode.manual_active_at(night_time.filter(|_| current_wake_epoch() == night_wake))).flatten();
+    let night_interaction = qam_night_interaction(*night_mode, night_revision, night_wake, night_time, night_known && night_supported);
     // Readback/guard has a typed reason, not a claim that every bypass is HDR.
     // No plan preparation for a caption. The actual edit path rechecks it.
     let night_mode_disabled = night_output_disabled.or_else(|| {
@@ -17847,8 +17848,8 @@ fn performance_rows(
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
     let ctx = rows.ui.ctx();
-    let input_active = !f.app.demo && !f.app.exiting && !ctx.will_discard()
-        && super::handoff::focused(ctx);
+    let input_active = rows.active && rows.ui.is_enabled() && rows.ui.is_visible() && rows.ui.opacity() >= 0.99
+        && !f.app.demo && !f.app.exiting && !ctx.will_discard() && super::handoff::focused(ctx);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let prior_output = input_active.then(color::edit_output).flatten();
     let (painted_color, hdr_notice) = bp.settings.qam_color_preference(ctx);

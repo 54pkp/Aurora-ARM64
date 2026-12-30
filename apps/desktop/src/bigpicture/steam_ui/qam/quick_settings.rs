@@ -1696,7 +1696,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let nav_key = ui.id().with("audio-direction-nav").with(id);
         let prior_nav = observe_target(ui.ctx(), nav_key, frame, nav_target);
         let volume_mute = (key == "volume").then_some(model.volume_muted);
-        let writable = writable && real_geometry.is_adjustable();
+        let writable = writable && real_geometry.is_adjustable()
+            && (key != "brightness" || (ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99));
         let pending_touch_focus = backlight_touch.filter(|hold| {
             key == "brightness" && whole && keep_backlight_focus && pct.is_none()
                 && availability.brightness_disabled == Some(t!("Busy"))
@@ -1939,6 +1940,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let reason = toggle_reason(on, disabled_reason);
         let face = panel_paint::qam_toggle_pill(rect, span, s);
         let interactive = active && enabled && reason.is_none() && face.is_positive()
+            && (index != 6 || (ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99))
             && visible.contains_rect(rect) && clip.contains_rect(rect);
         if interactive && landing == Some(id) { focus.redirect_direction(id); }
         let painted = on.filter(|_| interactive).map(|readback| QuickToggleTarget {
@@ -3810,6 +3812,40 @@ mod tests {
                 (None, true, false));
             assert_eq!(frame(&pending, ready, None, vec![], 1).0, (None, false, false));
         }
+    }
+
+    #[test]
+    fn w53_brightness_faded_frames_cannot_step_or_replace_measured_value() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 700.0));
+        let pane = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(300.0, 700.0));
+        let id = row_id("brightness");
+        let mut focus = Focus::default();
+        let model = QuickSettingsSectionsModel {
+            brightness_pct: Some(48), can_set_brightness: true, volume_pct: Some(50),
+            volume_muted: false, can_set_volume: true, microphone_pct: None,
+            airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(false),
+            night_mode: Some(false), auto_scale_ui: Some(false),
+        };
+        let mut frame = |opacity, delta| {
+            let mut intent = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                ui.set_opacity(opacity);
+                focus.current = Some(id);
+                focus.begin(ui, None, false);
+                (_, intent) = draw_quick_settings_sections(ui, &mut focus, Some(id), delta,
+                    pane, screen, 20.0, 1.0, true, false, Place::Page, &model);
+            });
+            out.textures_delta.clear();
+            intent
+        };
+        assert_eq!(frame(1.0, 0), None);
+        assert_eq!(frame(0.4, 1), None, "faded input is paint only");
+        assert_eq!(frame(1.0, 1), None, "do not replay a step across the transition");
+        assert_eq!(frame(1.0, 1), Some(QuickSettingsSectionIntent::SetBrightness(53)));
+        assert_eq!(model.brightness_pct, Some(48), "an intent does not replace backend readback");
     }
 
     #[test]
