@@ -57,6 +57,58 @@ fn fence_projection(bp: &mut BigPicture, ui: &Ui, next: ShelfProjection) {
     ui.ctx().data_mut(|d| d.insert_temp(key, ShelfMemo {projection: next, retired_contact}));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShelfReturn {
+    kind:NativeShelf,
+    visit:u64,
+    domain:Id,
+    page:usize,
+    limit:Option<u32>,
+    product:AppId,
+    opener:Id,
+    waiting:Option<u64>,
+}
+
+fn return_key()->Id {Id::unique("native-shelf-logical-return")}
+
+fn shelf_card(stamp:&NativeShelfStamp,app:AppId)->Id {
+    Id::unique(("native-shelf-item",stamp,app))
+}
+
+/// A return is earned by the root's original opener ID, not an arbitrary
+/// Shelf visit. Incomplete data can hold that return until the exact product
+/// appears; current input or a changed scope/query revokes it.
+fn resolve_return(ticket:ShelfReturn,kind:NativeShelf,visit:u64,domain:Id,
+    page:usize,limit:Option<u32>,epoch:u64,current:Option<Id>,deliberate:bool,
+    found:Option<Id>,complete:bool)->(Option<ShelfReturn>,Option<Id>)
+{
+    if (ticket.kind,ticket.visit,ticket.domain,ticket.page,ticket.limit)!=(kind,visit,domain,page,limit) {
+        return (None,None);
+    }
+    let first=ticket.waiting.is_none()&&current==Some(ticket.opener);
+    let waiting=ticket.waiting==Some(epoch)&&!deliberate;
+    if !first&&!waiting {return (None,None);}
+    if let Some(id)=found {return (None,Some(id));}
+    if complete {return (None,None);}
+    (Some(ShelfReturn{waiting:Some(epoch),..ticket}),None)
+}
+
+fn recover_return(bp:&mut BigPicture,ui:&Ui,snap:&NativeShelfPage,kind:NativeShelf,visit:u64,domain:Id) {
+    let key=return_key();
+    let Some(ticket)=ui.ctx().data(|d|d.get_temp::<ShelfReturn>(key)) else{return;};
+    let (found,complete)=match &snap.status {
+        NativeShelfStatus::Loading=>(None,false),
+        NativeShelfStatus::Failed=>(None,true),
+        NativeShelfStatus::Ready{items,checking,..}=>(
+            items.iter().find(|card|card.item.app_id==ticket.product)
+                .map(|card|shelf_card(&snap.stamp,card.item.app_id)),!*checking),
+    };
+    let (next,focus)=resolve_return(ticket,kind,visit,domain,snap.page,snap.limit,
+        bp.page_focus_epoch,bp.focus.current,super::store_editions::fresh_browse_input(bp,ui),found,complete);
+    ui.ctx().data_mut(|d|if let Some(next)=next{d.insert_temp(key,next)}else{d.remove::<ShelfReturn>(key)});
+    if let Some(focus)=focus {super::store_editions::reveal_browse_focus(bp,ui,focus);}
+}
+
 fn visible_hit(hit:&Hit,rect:Rect,ui:&Ui,f:&Frame)->bool {
     hit.activated && rect.is_positive() && ui.clip_rect().intersect(f.view).contains_rect(rect)
 }
@@ -122,27 +174,34 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
     if !f.app.state.online() || f.app.demo || f.app.exiting || bp.in_game()
         || bp.is_lock_screen_active() || bp.pin_modal_open()
         || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Store) {
+        ui.ctx().data_mut(|d|d.remove::<ShelfReturn>(return_key()));
         store_link_notice(ui,f,y);
         return y-top+400.0*s;
     }
     bp.store_shelf_live=Some(visit);
     let allow_start=current(bp,f,ui,kind,visit);
-    let Some(snap)=with_store(f.app,f.actions,|store,cx|store.native_shelf_page(cx,kind,visit,allow_start)).flatten() else {
+    let Some((scope,snap))=with_store(f.app,f.actions,|store,cx|{
+        let scope=store.native_shelf_scope(cx)?;
+        Some((scope,store.native_shelf_page(cx,kind,visit,allow_start)?))
+    }).flatten() else {
+        ui.ctx().data_mut(|d|d.remove::<ShelfReturn>(return_key()));
         store_link_notice(ui,f,y);
         return y-top+400.0*s;
     };
+    let domain=Id::unique(("native-shelf-return-scope",&scope));
     if allow_start {
         let (cards, mode) = match &snap.status {
             NativeShelfStatus::Loading => (Vec::new(), 0),
             NativeShelfStatus::Failed => (Vec::new(), 1),
             NativeShelfStatus::Ready {items, ..} => (items.iter().map(|card|
-                Id::unique(("native-shelf-item",&snap.stamp,card.item.app_id))).collect(), 2),
+                shelf_card(&snap.stamp,card.item.app_id)).collect(), 2),
         };
         fence_projection(bp,ui,ShelfProjection {
             stamp: Id::unique(("native-shelf-projection",&snap.stamp)),
             cards, controls:(snap.previous,snap.next,snap.currency,mode),
             anchor:pos2(left,y), width, scale:s, clip:ui.clip_rect().intersect(f.view),
         });
+        recover_return(bp,ui,&snap,kind,visit,domain);
     }
     let mut x=left;
     let mut action=None;
@@ -203,7 +262,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
                 let item=&card.item;
                 let row=i/columns;let column=i%columns;
                 let rect=Rect::from_min_size(pos2(left+column as f32*(tile_w+gap),y+row as f32*row_h),vec2(tile_w,tile_h));
-                let key=Id::unique(("native-shelf-item",&snap.stamp,item.app_id));
+                let key=shelf_card(&snap.stamp,item.app_id);
                 let mut hit=bp.focus.item(ui,key,rect,clip,Place::Page);
                 let opened=visible_hit(&hit,rect,ui,f);
                 // Use the existing safe projection and art/text skin. Only
@@ -218,6 +277,12 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
                         cx,&snap.stamp,NativeShelfAction::Open(item.app_id)))==Some(true) {
                     bp.focus.current=Some(key);
                     bp.open(Page::StoreApp(item.app_id),f.now);
+                    if bp.page()==Page::StoreApp(item.app_id) {
+                        ui.ctx().data_mut(|d|d.insert_temp(return_key(),ShelfReturn{
+                            kind,visit,domain,page:snap.page,limit:snap.limit,
+                            product:item.app_id,opener:key,waiting:None,
+                        }));
+                    }
                     return y-top+row_h*(row+1) as f32;
                 }
             }
@@ -234,6 +299,55 @@ mod tests {
 
     // The real fence runs before a card is registered. The source request
     // remains identical while a newly admitted card moves the old one down.
+    #[test]
+    fn w52_shelf_back_recovers_late_product_not_a_reordered_neighbor() {
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture{active:true,..Default::default()};
+        let kind=NativeShelf::Specials;
+        let shelf=Page::StoreShelf(kind,7);
+        let old=Id::unique("old product 42/cursor");
+        let next=Id::unique("fresh product 42/cursor");
+        let neighbor=Id::unique("other product 43");
+        let domain=Id::unique("same authenticated shelf scope");
+        bp.open(shelf.clone(),1.0);
+        bp.focus.current=Some(old);
+        bp.open(Page::StoreApp(42),2.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(),shelf);
+        assert_eq!(bp.focus.current,Some(old));
+        let epoch=bp.page_focus_epoch;
+        let ticket=ShelfReturn{kind,visit:7,domain,page:1,limit:Some(1000),product:42,opener:old,waiting:None};
+        // The first return may itself carry a touch release: it cannot
+        // replace the real root opener or spend input on a different card.
+        let (wait,focus)=resolve_return(ticket,kind,7,domain,1,Some(1000),epoch,Some(old),true,None,false);
+        let wait=wait.unwrap();
+        assert!(focus.is_none());
+        assert_eq!(wait.waiting,Some(epoch));
+        bp.focus.current=Some(neighbor); // root fallback while the catalog is incomplete
+        let (done,focus)=resolve_return(wait,kind,7,domain,1,Some(1000),epoch,Some(neighbor),false,Some(next),true);
+        assert!(done.is_none());
+        assert_eq!(focus,Some(next));
+        let clip=Rect::from_min_max(pos2(0.0,0.0),pos2(800.0,600.0));
+        let out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+            bp.focus.begin(ui,None,true);
+            super::super::store_editions::reveal_browse_focus(&mut bp,ui,next);
+            let left=Rect::from_min_size(pos2(20.0,20.0),vec2(200.0,100.0));
+            let right=left.translate(vec2(240.0,0.0));
+            assert!(!bp.focus.item(ui,neighbor,left,clip,Place::Page).activated);
+            let hit=bp.focus.item(ui,next,right,clip,Place::Page);
+            assert!(hit.focused&&!hit.activated);
+        });
+        out.drop_without_applying_deltas();
+        for (different_domain,different_page,different_epoch,deliberate) in [
+            (Id::new("other account"),1,epoch,false),(domain,2,epoch,false),
+            (domain,1,epoch+1,false),(domain,1,epoch,true),
+        ]{
+            assert_eq!(resolve_return(wait,kind,7,different_domain,different_page,Some(1000),
+                different_epoch,Some(neighbor),deliberate,Some(next),true),(None,None));
+        }
+        assert_eq!(resolve_return(wait,kind,7,domain,1,Some(1000),epoch,Some(neighbor),false,None,true),(None,None));
+    }
+
     #[test]
     fn w52_native_shelf_same_stamp_reflow_cancels_old_contact_but_keeps_exact_back_card() {
         let ctx=egui::Context::default();

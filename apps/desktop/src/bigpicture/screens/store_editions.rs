@@ -51,6 +51,13 @@ impl Scope {
     fn row_id(&self, package: u32) -> Id {
         Id::unique(("bp-store-edition-read", self, package))
     }
+
+    fn return_domain(&self)->Id {
+        // Logical identity excludes presentation visit, but never owner,
+        // login, market, currency, product or language.
+        Id::unique(("bp-store-edition-return",self.app,self.owner,self.launch,self.login,
+            &self.market,&self.currency,self.language))
+    }
 }
 
 struct Comparison<'a> {
@@ -204,6 +211,63 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
     }));
 }
 
+/// Focus restoration is paint-only: a returned or newly discovered row
+/// can never spend an A or a touch that belonged to the departing surface.
+pub(super) fn reveal_browse_focus(bp:&mut BigPicture,ui:&Ui,id:Id) {
+    let _=bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.set_first_page_entry(false);
+    bp.focus.redirect_direction(id);
+    bp.preferred=Some(id);
+    ui.ctx().request_repaint();
+}
+
+pub(super) fn fresh_browse_input(bp:&BigPicture,ui:&Ui)->bool {
+    bp.focus.last_dir.is_some()
+        || bp.focus.current.is_some_and(|id|bp.focus.controller_press_on(id))
+        || ui.input(|i|i.pointer.primary_down()||i.pointer.primary_pressed()
+            ||i.pointer.primary_released()||i.smooth_scroll_delta!=egui::Vec2::ZERO)
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct EditionReturn {
+    domain:Id,
+    package:u32,
+    row:Id,
+    visit:u64,
+    waiting:bool,
+}
+fn edition_return_key()->Id{focus_memo_key().with("logical-edition-return")}
+
+fn resolve_edition_return(anchor:EditionReturn,domain:Id,visit:u64,current:Option<Id>,
+    deliberate:bool,rows:&[(u32,Id)])->(Option<EditionReturn>,Option<Id>)
+{
+    if anchor.domain!=domain {return(None,None);}
+    let exact=current==Some(anchor.row)&&(!anchor.waiting||anchor.visit!=visit);
+    let pending=anchor.waiting&&anchor.visit==visit&&!deliberate;
+    if !exact&&!pending {return(None,None);}
+    if let Some((_,row))=rows.iter().find(|(package,_)|*package==anchor.package){
+        let restore=(anchor.waiting||current!=Some(*row)).then_some(*row);
+        return(Some(EditionReturn{row:*row,visit,waiting:false,..anchor}),restore);
+    }
+    (Some(EditionReturn{visit,waiting:true,..anchor}),None)
+}
+
+fn recover_edition(bp:&mut BigPicture,ui:&Ui,scope:Option<&Scope>,choices:&[(u32,Id)])
+    ->Option<EditionReturn>
+{
+    let key=edition_return_key();
+    let previous=ui.ctx().data(|d|d.get_temp::<EditionReturn>(key));
+    let (next,focus)=match(previous,scope){
+        (Some(anchor),Some(scope))=>resolve_edition_return(anchor,scope.return_domain(),bp.page_focus_epoch,
+            bp.focus.current,fresh_browse_input(bp,ui),choices),
+        _=>(None,None),
+    };
+    ui.ctx().data_mut(|d|if let Some(next)=next{d.insert_temp(key,next)}else{d.remove::<EditionReturn>(key)});
+    if let Some(focus)=focus{reveal_browse_focus(bp,ui,focus);}
+    next
+}
+
 type EditionRow<'a> = (Id, skin::EditionRowLayout, &'a str, bool);
 
 fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Option<Id>,
@@ -257,9 +321,15 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
 {
     let permitted = !f.app.exiting
         && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Store);
-    let comparison = permitted.then(|| details.and_then(|details| Comparison::current(
-        &f.app.state, details, app, f.app.demo, f.app.qam_identity_epochs().0,
-        bp.page_focus_epoch, i18n::language().steam_name()))).flatten();
+    let comparison=permitted.then(||details.and_then(|details|Comparison::current(
+        &f.app.state,details,app,f.app.demo,f.app.qam_identity_epochs().0,
+        bp.page_focus_epoch,i18n::language().steam_name()))).flatten();
+    // The verified product scope can still exist while its edition menu
+    // is absent. This carries only stable focus identity, never a quote.
+    let scope=comparison.as_ref().map(|c|c.scope.clone()).or_else(||permitted.then(||
+        details.and_then(|details|Scope::current(&f.app.state,details,app,f.app.demo,
+            f.app.qam_identity_epochs().0,bp.page_focus_epoch,i18n::language().steam_name()))).flatten());
+
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
@@ -276,6 +346,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
     // explicitly free app without options has no comparison to advertise.
     if !permitted || (comparison.is_none() && details.is_none_or(|d| d.is_free)) {
         if input_owner {
+            recover_edition(bp,ui,scope.as_ref(),&[]);
             remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
             if stored.is_some() { ui.ctx().data_mut(|d| d.remove::<Id>(disclosure_key)); }
         }
@@ -283,15 +354,20 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
     }
     heading(ui, f, y, &format!("{} · {}", t!("VERSIONS"), t!("Read-only")));
     let p = ui.painter().with_clip_rect(clip);
-    if let Some(comparison) = comparison {
-        (rows, shown) = layout_rows(&p, &comparison, selected, left, width, s, y);
+    if let Some(comparison) = comparison.as_ref() {
+        (rows, shown) = layout_rows(&p, comparison, selected, left, width, s, y);
     } else {
         let unavailable = format!("{}: {}", t!("Price"), t!("Unknown"));
         *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, &unavailable, false) + 8.0 * s;
         *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, quote_note(), false) + 12.0 * s;
     }
     *y += 12.0 * s;
+    let choices:Vec<_>=comparison.as_ref().into_iter().flat_map(|c|c.groups.iter().flat_map(|g|&g.packages)
+        .map(move |pkg|(pkg.package_id,c.scope.row_id(pkg.package_id))))
+        .filter(|(_,id)|rows.iter().any(|(painted,_,_,_)|painted==id)).collect();
+    let mut anchor=None;
     if input_owner {
+        anchor=recover_edition(bp,ui,scope.as_ref(),&choices);
         let ids = rows.iter().map(|(id, _, _, _)| *id).collect();
         let rects = rows.iter().map(|(_, row, _, _)| row.rect).collect();
         remember_layout(bp, ui, previous.as_ref(), ids, rects, clip, app, *y - start, fallback);
@@ -309,6 +385,13 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
         // No package selection or checkout. The same measured rectangle
         // supplies the sole focus target and the painted comparison.
         skin::paint_edition_row(&p, &row, hit.focused, known, s);
+    }
+    if input_owner&&!anchor.is_some_and(|a|a.waiting)
+        && let Some(scope)=scope.as_ref()
+        && let Some((package,row))=choices.iter().find(|(_,row)|Some(*row)==bp.focus.current) {
+        ui.ctx().data_mut(|d|d.insert_temp(edition_return_key(),EditionReturn{
+            domain:scope.return_domain(),package:*package,row:*row,visit:bp.page_focus_epoch,waiting:false,
+        }));
     }
     let next = name_disclosure(shown, bp.focus.current, toggled);
     if input_owner && next != stored {
@@ -547,6 +630,36 @@ mod tests {
         frame(&after,vec![touch(2,TouchPhase::Start),Event::PointerMoved(point),edge(true)],false,None);
         assert_eq!(frame(&after,vec![touch(2,TouchPhase::End),edge(false)],false,Some(ids[1])),Some(ids[1]));
         assert_eq!(frame(&after,vec![],true,Some(ids[1])),None);
+    }
+
+    #[test]
+    fn w52_edition_return_waits_for_same_package_and_scope() {
+        let state=state();
+        let details=details(42,"USD");
+        let old=Scope::current(&state,&details,42,false,9,1,"english").unwrap();
+        let fresh=Scope::current(&state,&details,42,false,9,2,"english").unwrap();
+        assert_eq!(old.return_domain(),fresh.return_domain());
+        let anchor=EditionReturn{domain:old.return_domain(),package:2,row:old.row_id(2),visit:1,waiting:false};
+        let unrelated=fresh.row_id(1);
+        let wanted=fresh.row_id(2);
+        assert_ne!(anchor.row,wanted);
+        let (wait,focus)=resolve_edition_return(anchor,fresh.return_domain(),2,Some(anchor.row),
+            false,&[(1,unrelated)]);
+        assert!(focus.is_none());
+        let wait=wait.unwrap();
+        assert!(wait.waiting);
+        // Catalog late/reorder; only package 2 is the real requested row.
+        let (readback,focus)=resolve_edition_return(wait,fresh.return_domain(),2,Some(unrelated),false,
+            &[(3,fresh.row_id(3)),(2,wanted),(1,unrelated)]);
+        assert_eq!(focus,Some(wanted));
+        assert_eq!(readback.unwrap().row,wanted);
+        assert_eq!(resolve_edition_return(wait,fresh.return_domain(),2,Some(unrelated),true,
+            &[(2,wanted)]),(None,None));
+        let language=Scope::current(&state,&details,42,false,9,2,"schinese").unwrap();
+        assert_eq!(resolve_edition_return(wait,language.return_domain(),2,Some(unrelated),false,
+            &[(2,language.row_id(2))]),(None,None));
+        assert_eq!(resolve_edition_return(wait,fresh.return_domain(),3,Some(unrelated),false,
+            &[(2,wanted)]),(None,None));
     }
 
     #[test]
