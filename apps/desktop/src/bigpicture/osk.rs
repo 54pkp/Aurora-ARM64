@@ -1863,6 +1863,9 @@ impl OskState {
     }
 
     fn emoji_items(&self) -> Vec<EmojiItem> {
+        if self.preview_only {
+            return emoji_catalog(self.steam_emoji_category).to_vec();
+        }
         match self.steam_emoji_category {
             0 | 4 if self.emoji_learning
                 && self.active_target.is_some()
@@ -4784,7 +4787,7 @@ impl SteamOskGeometry {
         let row_gap = (gutters - top - bottom) / 4.0;
         let utility = 0.0;
         let emoji_shell = state.steam_extra_page == SteamExtraPage::Emoji
-            && state.theme_preset == OskThemePreset::SteamDeckDefault
+            && (state.preview_only || state.theme_preset == OskThemePreset::SteamDeckDefault)
             && !composing;
         let total = if emoji_shell {
             (EMOJI_PANEL_HEIGHT_CSS * k)
@@ -5455,6 +5458,18 @@ fn emit_emoji_choice(state:&mut OskState,id:Id,item:EmojiItem,now:f64,actions:&m
     actions.extend(item.0.chars().map(OverlayAction::Char));
 }
 
+// Preview and live text share the character classification, not the owner or
+// OverlayAction output. Missing visible slots must remain literal digits.
+fn pinyin_spelling_char(ch: char, pending: bool) -> bool {
+    ch.is_ascii_lowercase() || ch == 'ü' || (pending && ch == '\'')
+}
+
+fn pinyin_number_slot(ch: char, visible: usize) -> Option<usize> {
+    if !('1'..='5').contains(&ch) { return None; }
+    let index = (ch as u8 - b'1') as usize;
+    (index < visible).then_some(index)
+}
+
 /// Only committed text goes to the edit field, search service or chat.
 fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAction>) {
     use OverlayAction::*;
@@ -5501,7 +5516,7 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
     }
     let pending = !state.pinyin.is_empty();
     match action {
-        Char(c) if c.is_ascii_lowercase() || c == 'ü' || (pending && c == '\'') => {
+        Char(c) if pinyin_spelling_char(c, pending) => {
             let before = state.pinyin.revision();
             state.pinyin.push(c);
             // A composed letter can change preedit without emitting an
@@ -5522,7 +5537,7 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
         Char(' ') | Submit if pending => commit_candidate(state, 0, out),
         // A number selects only a visible candidate. Missing slots are
         // literal digits, just like 0 and 6..9 below.
-        Char(c @ '1'..='5') if pending && (c as usize - '1' as usize) < state.pinyin.candidates().len() => {
+        Char(c) if pending && pinyin_number_slot(c, state.pinyin.candidates().len()).is_some() => {
             commit_candidate(state, (c as u8 - b'1') as usize, out);
         }
         Escape | Hide | ForwardDelete if pending => state.cancel_preedit(),
@@ -6069,9 +6084,14 @@ impl ThemePreviewState {
 
     pub(super) fn sample(&self) -> &str { &self.sample }
 
+    #[cfg(test)]
+    pub(super) fn visible_candidates(&self) -> &[&'static str] { self.state.pinyin.candidates() }
+
     fn append(&mut self, text: &str) {
-        let room = 32usize.saturating_sub(self.sample.chars().count());
-        self.sample.extend(text.chars().filter(|ch| !ch.is_control()).take(room));
+        let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        let end = self.sample.chars().count();
+        let fit = fitting_insert_prefix(&self.sample, end, false, &clean, 32usize.saturating_sub(end));
+        self.sample.push_str(&clean[..char_to_byte(&clean, fit)]);
     }
 
     fn choose(&mut self, index: usize) {
@@ -6084,27 +6104,76 @@ impl ThemePreviewState {
         }
     }
 
+    fn flush_preedit(&mut self) {
+        // A prefix candidate can leave a new tail: resolve it before appending
+        // punctuation/literal numbers, just as the live composition path does.
+        while !self.state.pinyin.is_empty() {
+            self.choose(0);
+        }
+    }
+
+    pub(super) fn back_from_emoji(&mut self) -> Option<Id> {
+        if self.state.steam_extra_page != SteamExtraPage::Emoji { return None; }
+        self.state.set_steam_extra_page(SteamExtraPage::Keyboard);
+        Some(SteamExtraPage::Emoji.entry_id())
+    }
+
+    pub(super) fn focus_after_activation(&self, hit: ThemePreviewHit) -> Id {
+        if let ThemePreviewOp::EmojiPage(next) = hit.op {
+            let page = self.state.steam_emoji_page;
+            let more = (page + 1) * EMOJI_PAGE_CAPACITY < emoji_catalog(self.state.steam_emoji_category).len();
+            if (next && !more) || (!next && page == 0) {
+                return emoji_page_id(!next);
+            }
+        }
+        hit.id
+    }
+
     /// Intentionally does not dispatch KeyOp or return OverlayAction to a
     /// caller. Only a closed list of paint-derived operations can reach here.
     pub(super) fn activate(&mut self, hit: ThemePreviewHit) -> bool {
         use ThemePreviewOp::*;
+        let pending = !self.state.pinyin.is_empty();
         match hit.op {
-            Char(ch) if self.state.pinyin_enabled &&
-                (ch.is_ascii_alphabetic() || (ch == '\'' && !self.state.pinyin.is_empty())) => {
+            Char(ch) if self.state.pinyin_enabled && pinyin_spelling_char(ch, pending) => {
                 let prior = self.state.pinyin.revision();
-                self.state.pinyin.push(ch.to_ascii_lowercase());
+                self.state.pinyin.push(ch);
                 if self.state.pinyin.revision() != prior {
                     self.state.consume_shift();
                 }
             }
-            Char(' ') | Done if !self.state.pinyin.is_empty() => self.choose(0),
+            Char(' ') | Done if pending => self.choose(0),
             Char(ch) => {
-                let mut utf8 = [0; 4];
-                if !self.state.pinyin.is_empty() { self.choose(0); }
-                self.append(ch.encode_utf8(&mut utf8));
-                self.state.consume_shift();
+                if pending && let Some(index) = pinyin_number_slot(ch, self.state.pinyin.candidates().len()) {
+                    self.choose(index);
+                } else {
+                    self.flush_preedit();
+                    let mut utf8 = [0; 4];
+                    self.append(ch.encode_utf8(&mut utf8));
+                    self.state.consume_shift();
+                }
             }
             Text(text) => self.append(text),
+            OpenEmoji if self.state.steam_extra_page == SteamExtraPage::Keyboard => {
+                self.flush_preedit();
+                self.state.select_emoji_category(5); // Faces, not an account's Recent.
+            }
+            CloseEmoji => { let _ = self.back_from_emoji(); }
+            EmojiCategory(index) if self.state.steam_extra_page == SteamExtraPage::Emoji
+                && !emoji_catalog(index).is_empty() => self.state.select_emoji_category(index),
+            EmojiPage(next) if self.state.steam_extra_page == SteamExtraPage::Emoji => {
+                let page = self.state.steam_emoji_page;
+                let count = emoji_catalog(self.state.steam_emoji_category).len();
+                if next && (page + 1) * EMOJI_PAGE_CAPACITY < count {
+                    self.state.steam_emoji_page += 1;
+                } else if !next && page > 0 {
+                    self.state.steam_emoji_page -= 1;
+                }
+            }
+            EmojiText(text) if self.state.steam_extra_page == SteamExtraPage::Emoji => {
+                self.append(text);
+            }
+            OpenEmoji | EmojiCategory(_) | EmojiPage(_) | EmojiText(_) => {},
             Erase if !self.state.pinyin.is_empty() => { self.state.pinyin.backspace(); }
             Erase => {
                 if let Some((start, _)) = osk_cluster(&self.sample, self.sample.chars().count(), true) {
@@ -6132,7 +6201,7 @@ impl ThemePreviewState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThemePreviewOp {
+pub(super) enum ThemePreviewOp {
     Char(char),
     Text(&'static str),
     Erase,
@@ -6143,6 +6212,11 @@ enum ThemePreviewOp {
     Caps,
     Layout,
     Done,
+    OpenEmoji,
+    CloseEmoji,
+    EmojiCategory(usize),
+    EmojiPage(bool),
+    EmojiText(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -6153,7 +6227,10 @@ pub(super) struct ThemePreviewHit {
 }
 
 impl ThemePreviewHit {
-    fn from_cap(cap: &RenderedCap, rect: Rect) -> Option<Self> {
+    #[cfg(test)]
+    pub(super) fn operation(self) -> ThemePreviewOp { self.op }
+
+    fn from_cap(cap: &RenderedCap, rect: Rect, state: &OskState) -> Option<Self> {
         use OverlayAction as A;
         use ThemePreviewOp as P;
         let op = match cap.op {
@@ -6161,11 +6238,18 @@ impl ThemePreviewHit {
             KeyOp::InsertText(text) => P::Text(text),
             KeyOp::Action(A::Backspace | A::ForwardDelete) => P::Erase,
             KeyOp::Candidate(index) => P::Pick(index),
-            KeyOp::Action(A::PageUp) => P::Previous,
-            KeyOp::Action(A::PageDown) => P::Next,
+            KeyOp::Action(A::PageUp | A::CaretLeft) if state.pinyin.page() > 1 => P::Previous,
+            KeyOp::Action(A::PageDown | A::CaretRight)
+                if state.pinyin.page() < state.pinyin.page_count() => P::Next,
             KeyOp::ToggleShift => P::Shift,
             KeyOp::ToggleCaps => P::Caps,
             KeyOp::ToggleLang => P::Layout,
+            KeyOp::ToggleEmoji | KeyOp::SteamPage(SteamExtraPage::Emoji)
+                if cap.id == SteamExtraPage::Emoji.entry_id() => P::OpenEmoji,
+            KeyOp::SteamPage(SteamExtraPage::Keyboard) => P::CloseEmoji,
+            KeyOp::EmojiCategory(index) if !emoji_catalog(index).is_empty() => P::EmojiCategory(index),
+            KeyOp::EmojiPage(next) => P::EmojiPage(next),
+            KeyOp::EmojiItem(item) => P::EmojiText(item.0),
             KeyOp::Action(A::Submit | A::Hide) => P::Done,
             // Clipboard, shortcuts, external links and non-editing caps
             // cannot become interactions in the Settings preview.
@@ -6180,6 +6264,7 @@ pub(super) struct ThemePreviewPaint {
     pub(super) layout: OskInputLanguage,
     pub(super) composition_revision: u64,
     pub(super) modifiers: (bool, bool),
+    pub(super) emoji_page: Option<(usize, usize)>,
     pub(super) hits: Vec<ThemePreviewHit>,
 }
 
@@ -6261,7 +6346,7 @@ fn paint_theme_preview_state(
             .filter_map(|cap| {
                 let rect = tr.mul_rect(cap.rect);
                 physical_clip.contains_rect(rect).then_some(())?;
-                ThemePreviewHit::from_cap(cap, rect)
+                ThemePreviewHit::from_cap(cap, rect, state)
             }).collect()
     } else {
         Vec::new()
@@ -6271,6 +6356,8 @@ fn paint_theme_preview_state(
         layout: state.current_language(),
         composition_revision: state.pinyin.revision(),
         modifiers: (state.shift, state.caps),
+        emoji_page: (state.steam_extra_page == SteamExtraPage::Emoji)
+            .then_some((state.steam_emoji_category, state.steam_emoji_page)),
         hits,
     })
 }
@@ -6396,6 +6483,23 @@ fn w53_m29yu_theme_preview_painted_modifiers_type_locally_in_both_layouts() {
 
 #[cfg(test)]
 #[test]
+fn w53_settings_preview_does_not_truncate_an_emoji_cluster_at_the_sample_limit() {
+    let mut local = ThemePreviewState::new(&OskPreferences::default());
+    local.sample = "a".repeat(30);
+    let item = EmojiItem("\u{1f469}\u{200d}\u{1f4bb}", "Technologist");
+    local.state.select_emoji_category(5);
+    let hit = ThemePreviewHit {
+        id: item.id(), rect: Rect::NOTHING, op: ThemePreviewOp::EmojiText(item.0),
+    };
+    assert!(!local.activate(hit));
+    assert_eq!(local.sample, "a".repeat(30), "avoid a broken joined emoji");
+    assert_eq!(local.sample.pop(), Some('a'));
+    assert!(!local.activate(hit));
+    assert_eq!(local.sample, format!("{}{}", "a".repeat(29), item.0));
+}
+
+#[cfg(test)]
+#[test]
 fn m25a_preview_backspace_erases_a_whole_sample_character_after_preedit() {
     let mut local = ThemePreviewState::new(&OskPreferences {
         current_layout: Some(OskInputLanguage::ZhCnPinyin),
@@ -6466,7 +6570,8 @@ fn draw_panel(
     let osk_colors = OskSkinColors::for_preset(preset);
     let custom_palette = preset != OskThemePreset::default();
     let default_steam = steam_skin && !custom_palette;
-    let steam_extra_pages = state.steam_extra_pages(ui.ctx());
+    let steam_extra_pages = state.steam_extra_pages(ui.ctx())
+        || (state.preview_only && state.steam_extra_page == SteamExtraPage::Emoji);
     let calibrated_shell_layout = steam_skin.then(|| {
         let mode = if steam_extra_pages && state.steam_extra_page == SteamExtraPage::Emoji {
             SteamOskPanelMode::Emoji
@@ -6810,7 +6915,7 @@ fn draw_panel(
     };
     let emoji_category = state.steam_emoji_category;
     let owned_kind = ChatAssetKind::category(emoji_category)
-        .filter(|_| extra_page == SteamExtraPage::Emoji);
+        .filter(|_| !state.preview_only && extra_page == SteamExtraPage::Emoji);
     let owned_view = owned_kind.map(|kind| ChatAssetView::from_frame(assets, kind));
     let owned_items = owned_view.map_or(&[][..], |view| view.items());
     let page_count = owned_view.map_or(emoji_items.len(), |_| owned_items.len());
@@ -6830,7 +6935,17 @@ fn draw_panel(
     // so `state`, `caps`, `op_triggered`, and `pointer_down_cap` have disjoint borrows.
     let steam_emoji_layout = if in_steam_extra && extra_page == SteamExtraPage::Emoji && steam_metrics.is_some() {
         let g = steam_metrics.unwrap();
-        let emoji_layout = layout_emoji_panel(panel, EMOJI_COLS, g.scale);
+        let mut emoji_layout = layout_emoji_panel(panel, EMOJI_COLS, g.scale);
+        if state.preview_only {
+            // Do not advertise Recent, owned assets, Symbols or shortcuts in
+            // this local sample. The same rectangles paint and witness hits.
+            emoji_layout.lb_rect = Rect::NOTHING;
+            emoji_layout.rb_rect = Rect::NOTHING;
+            emoji_layout.separator_slot = Rect::NOTHING;
+            for (index, rect) in emoji_layout.category_tabs.iter_mut().enumerate() {
+                if emoji_catalog(index).is_empty() { *rect = Rect::NOTHING; }
+            }
+        }
         // Resolve a button turn against this paint's footer, not the old cap
         // map. An inactive or clipped arrow must never acquire focus.
         if cap_scope.eligible && cap_scope.passive_offset.is_none()
@@ -6907,6 +7022,7 @@ fn draw_panel(
         None
     };
 
+    let preview_only = state.preview_only;
     // Helper closure-style state via method for crisp 5-row layout.
     let mut push_cap = |id: Id, rect: Rect, primary: &str, secondary: Option<&str>, badge: Option<&str>, style: CapStyle, op: KeyOp, secondary_op: Option<KeyOp>, secondary_label: Option<&str>| {
         // The glyphs in the Steam footer belong to the measured keyboard,
@@ -6959,7 +7075,7 @@ fn draw_panel(
             let width = (slot.width() - gap_x).max(paint::MIN_HIT_TARGET_PX).min(slot.width());
             let rect = Rect::from_center_size(slot.center(), vec2(width, slot.height())).intersect(slot);
             if rect.is_positive() {
-                let tint = item.tint_variants().map(|_| KeyOp::EmojiTint(item));
+                let tint = if preview_only { None } else { item.tint_variants().map(|_| KeyOp::EmojiTint(item)) };
                 push_cap(
                     item.id(), rect, item.0, None, None, CapStyle::ExtraCharacter(Some(item.1)),
                     KeyOp::EmojiItem(item), tint, tint.map(|_| "Tone"),

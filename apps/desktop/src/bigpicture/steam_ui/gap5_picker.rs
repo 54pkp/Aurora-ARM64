@@ -54,15 +54,19 @@ pub(crate) fn gap4_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) ->
 #[derive(Clone, Copy, Debug)]
 struct PickerAccess {
     contrast: bool,
+    zoomed: bool,
     text_pct: u8,
 }
 impl PickerAccess {
     fn from_ui(ui: &Ui) -> Self {
-        Self {
-            contrast: ui.ctx().data(|d| d.get_temp(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)),
-            // Native text T must not use the combined view/Decky scale.
-            text_pct: super::settings_paint::native_text_scale_pct(ui.ctx()),
-        }
+        let (contrast, zoomed) = ui.ctx().data(|d| (
+            d.get_temp(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false),
+            // This flag only gates the extra overflow hint. The responsive
+            // page multiplier includes DPI, so it cannot tell default from zoom.
+            d.get_temp::<u8>(Id::unique("aurora_decky_live_scale_pct")).is_some_and(|pct| pct > 100),
+        ));
+        // Native text T must not use the combined view/Decky scale.
+        Self { contrast, zoomed, text_pct: super::settings_paint::native_text_scale_pct(ui.ctx()) }
     }
 }
 
@@ -77,6 +81,7 @@ struct ScrollDrag {
 struct PickerGeometry {
     clip: Rect,
     body: Rect,
+    rows_body: Rect,
     row_heights: Vec<f32>,
     pixels_per_point: f32,
 }
@@ -91,6 +96,7 @@ struct PickerState {
     reflow_frame: Option<u64>,
     retired_contact: Option<u64>,
     reveal: bool,
+    settings_reveal_frame: Option<u64>,
     drag: Option<ScrollDrag>,
 }
 
@@ -320,7 +326,7 @@ pub(crate) fn show_settings_catalog(
 }
 
 /// Compatibility tools are identified by their complete displayed label.
-/// Only this real listbox opts into reveal-before-select for clipped contacts.
+/// Retain the Compatibility tool's existing reveal policy and chrome.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_compatibility_tool_options(
     ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, options: &[&str],
@@ -345,6 +351,7 @@ fn show_catalog_impl(
     submenu: Option<usize>, cancel: Option<usize>, settings: bool, pass: CompatPickerPass,
 ) -> SpDropdownOutcome {
     let compatibility_reveal = matches!(pass, CompatPickerPass::RevealClipped);
+    let native_settings = settings && !compatibility_reveal;
     let compat_repaint = match pass {
         CompatPickerPass::WitnessedRepaint(candidate) => Some(candidate),
         _ => None,
@@ -408,14 +415,14 @@ fn show_catalog_impl(
     // Use the actual vertical budget instead of truncating a real option
     // at four lines when a short list can show the rest of its identity.
     let max_lines = (((max_view_height - 2.0 * y_pad) / line_h).floor() as usize).max(1);
-    let rows: Vec<_> = options.iter().enumerate().map(|(i, label)| {
+    let measure_rows = |width: f32| options.iter().enumerate().map(|(i, label)| {
         let left = if !settings && menu == Menu::Gyro && i > 0 && i + 1 < n {
             (99.0 * unit).min(metrics.width * 0.20).max(pad)
         } else { pad };
         let text_width = if settings {
-            let right = if submenu == Some(i) { (26.0*unit).min(metrics.width*0.30).max(pad) } else { pad };
-            metrics.width - left - right
-        } else { metrics.width - left - pad - check_size - pad * 0.4 };
+            let right = if submenu == Some(i) { (26.0*unit).min(width*0.30).max(pad) } else { pad };
+            width - left - right
+        } else { width - left - pad - check_size - pad * 0.4 };
         let galley = wrapped_label(p, label, font.clone(), text_width, max_lines);
         let natural = if settings {
             // Official resolution parent More measures 48.5 CSS instead of
@@ -430,7 +437,7 @@ fn show_catalog_impl(
             galley,
             left,
         }
-    }).collect();
+    }).collect::<Vec<_>>();
 
     // The official listbox includes transparent 15/40 CSS scroll padding
     // and a separate 2 CSS separator before Cancel. On small viewports
@@ -440,10 +447,27 @@ fn show_catalog_impl(
     let top_pad = outer_pad * (15.0 / 55.0);
     let bottom_pad = outer_pad - top_pad;
     let cancel_gap = if settings && cancel.is_some() { 2.0 * unit } else { 0.0 };
-    let total: f32 = rows.iter().map(|row| row.height).sum::<f32>() + top_pad + bottom_pad + cancel_gap;
+    let extent = |rows: &[OptionRow]| {
+        rows.iter().map(|row| row.height).sum::<f32>() + top_pad + bottom_pad + cancel_gap
+    };
+    let mut rows = measure_rows(metrics.width);
+    let lane_width = if native_settings && extent(&rows) > max_view_height + 0.5
+        && (access.contrast || access.text_pct > 100 || access.zoomed)
+    {
+        // The thumb is a position hint, never part of an option's hit box.
+        // Leave ordinary 100% native listbox geometry unchanged.
+        (12.0 * unit).max(8.0).min(metrics.width - min_hit)
+    } else {
+        0.0
+    };
+    if lane_width > 0.0 {
+        rows = measure_rows(metrics.width - lane_width);
+    }
+    let total = extent(&rows);
     let view_height = total.min(max_view_height);
     let card = Rect::from_center_size(screen.center(), vec2(metrics.width, title_height + view_height));
     let body = Rect::from_min_max(pos2(card.left(), card.top() + title_height), card.max);
+    let rows_body = Rect::from_min_max(body.min, body.max - vec2(lane_width, 0.0));
     let dismissed_outside = if settings {
         // Real same-frame Glow dialog callback (3 CSS Gaussian and single
         // 0.85 veil). Never use an extra legacy modal shell scrim or card.
@@ -472,7 +496,12 @@ fn show_catalog_impl(
         .unwrap_or_default();
     let option_snapshot = Id::new((options, selected, submenu, cancel));
     let replaced = state.options.is_some_and(|old| old != option_snapshot);
-    let reveal_only = compatibility_reveal && state.reveal && !replaced;
+    // For native settings, keep the triggering and the reveal paints separate,
+    // including extra egui passes. A new edge cannot activate the moving row.
+    let apply_settings_reveal = native_settings && state.reveal && !replaced
+        && state.frame != Some(frame);
+    let reveal_only = !replaced && ((compatibility_reveal && state.reveal)
+        || (native_settings && (state.reveal || state.settings_reveal_frame == Some(frame))));
     let (wheel, position, pressed, down, released, contact, escape) = ui.input(|i| {
         let wheel = if i.pointer.hover_pos().is_some_and(|pt| body.contains(pt)) {
             i.smooth_scroll_delta.y
@@ -490,6 +519,7 @@ fn show_catalog_impl(
     let geometry = PickerGeometry {
         clip: screen,
         body,
+        rows_body,
         row_heights,
         pixels_per_point: ui.ctx().pixels_per_point(),
     };
@@ -510,6 +540,10 @@ fn show_catalog_impl(
     if reset {
         state.active = None;
         state.offset = 0.0;
+        if native_settings {
+            state.reveal = false;
+            state.settings_reveal_frame = None;
+        }
         focus.by_pointer = false;
     }
     focus.hide_ring();
@@ -525,13 +559,21 @@ fn show_catalog_impl(
         state.drag = None;
         retired = true;
     }
+    let wheel_reflow = settings && wheel != 0.0;
+    if native_settings && wheel_reflow && contact {
+        // A later up after scrolling belongs to the old row rectangle.
+        state.retired_contact = Some(frame);
+        state.drag = None;
+        retired = true;
+    }
     let (drag, scrolling) = if new_frame && !retired {
-        state.drag_delta(body, position, pressed, down, released)
+        state.drag_delta(rows_body, position, pressed, down, released)
     } else {
         (0.0, state.drag.is_some_and(|drag| drag.dragging))
     };
-    let wheel_reflow = settings && wheel != 0.0;
-    if reveal_only || reflow || !new_frame || focus.moved || focus.last_dir.is_some() || escape || wheel_reflow {
+    if reveal_only || reflow || !new_frame || (native_settings && retired)
+        || focus.moved || focus.last_dir.is_some() || escape || wheel_reflow
+    {
         focus.take_press();
     }
     if reveal_only || reflow || retired || !new_frame || escape || wheel_reflow {
@@ -539,31 +581,40 @@ fn show_catalog_impl(
         // don't let a contact from a different rectangle move or choose focus.
         focus.retire_drawer_pointer_for_repaint();
     }
-    let previous = Some((if !reflow && !state.reveal {
+    let reveal_offset = state.reveal && (!native_settings || apply_settings_reveal);
+    let previous = Some((if !reflow && !reveal_offset {
         state.active.unwrap_or(usize::MAX)
     } else { usize::MAX }, state.offset));
     let above = rows[..active].iter().map(|row| row.height).sum::<f32>() + top_pad
         + if cancel.is_some_and(|i| active >= i) { cancel_gap } else { 0.0 };
+    let scroll_input = if new_frame && !reflow && !reveal_only && (!retired || native_settings) {
+        wheel + drag // normal wheel scrolling stays independent of a retired pick
+    } else { 0.0 };
     let offset = if retain.is_some() { state.offset } else {
         gap5_geometry::scroll(previous, active, above, above + rows[active].height,
-            body.height(), total, if new_frame && !reflow && !retired && !reveal_only { wheel + drag } else { 0.0 })
+            body.height(), total, scroll_input)
     };
-    state.reveal = false;
+    if !native_settings || apply_settings_reveal {
+        state.reveal = false;
+    }
+    if apply_settings_reveal {
+        state.settings_reveal_frame = Some(frame);
+    }
     let p = p.with_clip_rect(body);
     let mut y = body.top() - offset + top_pad;
     let mut picked = None;
     let mut rects = Vec::with_capacity(n);
     for (i, (label, row)) in options.iter().zip(&rows).enumerate() {
         if cancel == Some(i) { y += cancel_gap; }
-        let rect = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), row.height));
+        let rect = Rect::from_min_size(pos2(rows_body.left(), y), vec2(rows_body.width(), row.height));
         rects.push(rect);
         y += row.height;
-        let visible = rect.intersect(body);
+        let visible = rect.intersect(rows_body);
         let target_fits = visible.is_positive() && visible.height() + 0.01 >= min_hit;
         // Keep all IDs in the controller's order, but give pointer input only
         // to a real-sized visible target, never to clipped slivers or drags.
         let hit = focus.item(ui, row_id(i), rect,
-            if target_fits && !scrolling { body } else { Rect::NOTHING }, Place::Page);
+            if target_fits && !scrolling { rows_body } else { Rect::NOTHING }, Place::Page);
         if let Some(response) = &hit.response {
             response.widget_info(|| {
                 let navigation = submenu == Some(i) || cancel == Some(i);
@@ -582,13 +633,22 @@ fn show_catalog_impl(
             let pointer_pick = hit.response.as_ref().is_some_and(|response| response.clicked());
             let fully_revealed = rect.top() + 0.01 >= body.top()
                 && rect.bottom() - 0.01 <= body.bottom();
-            if target_fits && (fully_revealed || (pointer_pick && !compatibility_reveal)) {
+            if target_fits && (fully_revealed || (pointer_pick && !settings)) {
                 picked = Some(i);
             } else {
                 // A partly visible multiline option can still expose a real
                 // pointer target, but confirm must first reveal its full label.
                 state.reveal = true;
-                if compatibility_reveal { focus.current = Some(row_id(i)); }
+                if settings {
+                    focus.current = Some(row_id(i));
+                }
+                if native_settings {
+                    // Retire the trigger's capture; the reveal paint cannot
+                    // reuse it, even if primary release is replayed.
+                    state.retired_contact = contact.then_some(frame);
+                    state.drag = None;
+                    focus.retire_drawer_pointer_for_repaint();
+                }
                 ui.ctx().request_repaint();
             }
         }
@@ -596,7 +656,7 @@ fn show_catalog_impl(
     // A hover may move Focus while registering the rows. Paint only the
     // resolved focus ID so a pointer crossing cannot highlight two rows.
     for (i, ((label, row), rect)) in options.iter().zip(rows).zip(rects).enumerate() {
-        let visible = rect.intersect(body);
+        let visible = rect.intersect(rows_body);
         if !visible.is_positive() { continue; }
         let checked = selected == Some(i);
         let focused = focus.current == Some(row_id(i));
@@ -642,12 +702,22 @@ fn show_catalog_impl(
                 Stroke::new((unit * 3.0).max(1.0), if access.contrast { colors.edge } else { Color32::BLACK }));
         }
     }
-    if (!settings || access.contrast) && total > body.height() + 0.5 {
+    if (!native_settings && (!settings || access.contrast) || lane_width > 0.0)
+        && total > body.height() + 0.5
+    {
         let h = (body.height() * body.height() / total).clamp(12.0_f32.min(body.height()), body.height());
         let top = body.top() + (body.height() - h) * offset / (total - body.height());
-        let right = body.right() - 2.0;
-        let thumb = Rect::from_min_size(pos2(right - 3.0, top), vec2(3.0, h));
-        p.rect_filled(thumb, 1, colors.edge);
+        if lane_width > 0.0 {
+            let lane = Rect::from_min_max(rows_body.right_top(), body.max);
+            p.rect_filled(lane, 0, colors.base);
+            let width = (3.0 * unit).clamp(3.0, lane_width * 0.5);
+            let thumb = Rect::from_min_size(pos2(lane.center().x - width * 0.5, top), vec2(width, h));
+            p.rect_filled(thumb, 1, if access.contrast { colors.edge } else { colors.ink });
+        } else {
+            let right = body.right() - 2.0;
+            let thumb = Rect::from_min_size(pos2(right - 3.0, top), vec2(3.0, h));
+            p.rect_filled(thumb, 1, colors.edge);
+        }
     }
     if access.contrast {
         chrome.rect_stroke(card, 0, Stroke::new(1.0, colors.edge), StrokeKind::Inside);
@@ -745,6 +815,174 @@ mod tests {
             assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                 if t.galley.job.text == icons::CHECK)), "no independent selection check glyph");
             textures.finish(&mut output);
+        }
+    }
+
+    #[test]
+    fn w53_native_settings_clipped_choice_and_scroll_lane() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(252.0, 164.0));
+        let key = Id::unique("w53-native-settings-output-picker");
+        // Synthetic public output names. Hard line breaks guarantee real
+        // multiline labels at both scales: only the viewport can hide the tail.
+        let labels = [
+            ("\u{73b0}\u{5728}\u{7528}\u{8fd9}\u{4e2a}\n\u{5730}\u{5927}\u{548c}\u{4e3b}\u{9053}\n\u{6709}\u{5bf9}\u{9053}\u{6765}\n\u{73a9}\u{8005} USB-A", true),
+            ("\u{041e}\u{0431}\u{0449}\u{0438}\u{0439}\n\u{043a}\u{0430}\u{043d}\u{0430}\u{043b}\n\u{0412}\u{044b}\u{0445}\u{043e}\u{0434}\nUSB-B", false),
+        ];
+        for (label, touch) in labels {
+            for (view_scale, text_pct, contrast) in [
+                (1.0, 100, false), (1.0, 100, true), (1.5, 150, false), (1.5, 150, true),
+                (1.5, 100, false),
+            ] {
+                let ctx = test_context();
+                ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+                if touch {
+                    let mut fonts = egui::FontDefinitions::default();
+                    fonts.font_data.insert("w53_zh".into(), Arc::new(egui::FontData::from_static(
+                        include_bytes!("sort_font_w52/DroidSansFallback-W52.ttf"),
+                    )));
+                    fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().push("w53_zh".into());
+                    ctx.set_fonts(fonts);
+                }
+                crate::bigpicture::publish_decky_live_accessibility_keys(
+                    &ctx, &crate::app::Prefs { bigpicture_scale: view_scale, ..Default::default() },
+                    &crate::bigpicture::system::accessibility::AccessibilityConfig {
+                        ui_text_scale_pct: text_pct, high_contrast: contrast, ..Default::default()
+                    },
+                );
+                super::super::settings_paint::publish_native_text_scale(&ctx, text_pct);
+                let mut textures = FrameTextures::default();
+                let mut focus = Focus::default();
+                let mut time = 1.0;
+                let rows = ["Default", "Built-in", "Headphones", label, "Digital", "Monitor", "Cancel"];
+                let mut draw = |events: Vec<Event>, repeat: bool| {
+                    let mut result = Vec::new();
+                    time += 1.0 / 60.0;
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        focused: true, time: Some(time), screen_rect: Some(screen), events,
+                        ..Default::default()
+                    }, |ui| {
+                        let css = super::super::chrome::steam_launcher_css_scale(
+                            screen, view_scale, ui.ctx().pixels_per_point(),
+                        );
+                        focus.begin_drawer(ui, None, false, |_| false, false);
+                        let mut present = || show_settings_options(
+                            ui, &mut focus, screen, key, &rows, Some(0), css, view_scale, Some(6),
+                        );
+                        result.push(present());
+                        if repeat { result.push(present()); }
+                        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                            assert!(crate::bigpicture::input::keyboard_root(ui.ctx(), false, false)
+                                .contains(&crate::bigpicture::Press::B));
+                        }
+                    });
+                    let tail = output.shapes.iter().find_map(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else { return None; };
+                        if text.galley.job.text != label { return None; }
+                        assert!(!text.galley.elided, "the popup, not text ellipsis, hides the tail");
+                        assert!(text.galley.rows.len() >= 4);
+                        Some((text.galley.rows.last().unwrap().rect().translate(text.pos.to_vec2()),
+                              shape.clip_rect))
+                    });
+                    let thumb = output.shapes.iter().find_map(|shape| {
+                        let egui::Shape::Rect(rect) = &shape.shape else { return None; };
+                        let color = if contrast { Color32::WHITE } else { Color32::from_rgb(184, 188, 191) };
+                        (rect.fill == color && (2.5..=6.0).contains(&rect.rect.width())
+                             && rect.corner_radius == CornerRadius::same(1)).then_some(rect.rect)
+                    });
+                    textures.finish(&mut output);
+                    (result, tail, thumb)
+                };
+                let state = || ctx.data(|d| d.get_temp::<PickerState>(key.with("picker-state")).unwrap());
+                let contact = |pos: Pos2, pressed: bool, serial: u64| {
+                    let mut events = vec![Event::PointerMoved(pos)];
+                    if touch {
+                        events.push(Event::Touch {
+                            device_id: egui::TouchDeviceId(1), id: egui::TouchId(serial),
+                            phase: if pressed { TouchPhase::Start } else { TouchPhase::End },
+                            pos, force: None,
+                        });
+                    }
+                    events.push(Event::PointerButton {
+                        pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                    });
+                    events
+                };
+                let wheel = |delta| Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, delta),
+                    phase: TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                };
+
+                let first = draw(vec![], false);
+                assert_eq!(first.0, [SpDropdownOutcome::Open]);
+                let geometry = state().geometry.unwrap();
+                let target_top = geometry.row_heights[..3].iter().sum::<f32>() + geometry.row_heights[rows.len()];
+                // Scroll so the first 46 points of the target remain visible;
+                // never invent geometry to decide where to tap.
+                let scroll = target_top + paint::MIN_HIT_TARGET_PX + 2.0 - geometry.body.height();
+                assert!(scroll > 0.0);
+                assert_eq!(draw(vec![Event::PointerMoved(geometry.body.center()), wheel(-scroll)], false).0,
+                           [SpDropdownOutcome::Open]);
+                let mut scrolled = None;
+                for _ in 0..48 { scrolled = Some(draw(vec![], false)); }
+                let (outcomes, tail, thumb) = scrolled.unwrap();
+                assert_eq!(outcomes, [SpDropdownOutcome::Open]);
+                assert!((state().offset - scroll).abs() < 0.5, "real wheel offset");
+                let (tail, clip) = tail.expect("painted clipped multiline row");
+                assert!(clip.height() >= paint::MIN_HIT_TARGET_PX && !clip.contains_rect(tail));
+                let hit = ctx.read_response(key.with(3usize)).expect("actual clipped row").interact_rect;
+                assert_eq!(hit, clip);
+                let has_lane = view_scale > 1.0 || text_pct > 100 || contrast;
+                assert_eq!(thumb.is_some(), has_lane);
+                if let Some(thumb) = thumb {
+                    assert!(thumb.top() > first.2.unwrap().top(), "the thumb follows actual wheel movement");
+                    assert!(thumb.left() > hit.right(), "the hint never overlaps the row hit");
+                    // Test directly beside the still actionable row, not in
+                    // outer dismiss padding or beyond the clip.
+                    for (serial, point) in [(1, thumb.center()), (5, pos2(thumb.center().x, clip.center().y))] {
+                        for pressed in [true, false] {
+                            assert_eq!(draw(contact(point, pressed, serial), false).0, [SpDropdownOutcome::Open]);
+                        }
+                        assert!(!state().reveal, "neither the thumb nor the lane can activate a row");
+                    }
+                } else {
+                    assert_eq!(geometry.rows_body, geometry.body, "100% keeps the official square row width");
+                }
+
+                let old = pos2(hit.right() - 2.0, hit.center().y);
+                assert_eq!(draw(contact(old, true, 2), false).0, [SpDropdownOutcome::Open]);
+                assert_eq!(draw(contact(old, false, 2), true).0,
+                           [SpDropdownOutcome::Open, SpDropdownOutcome::Open]);
+                assert!(state().reveal);
+                assert_eq!(state().active, Some(3), "the same authoritative row ID is revealed");
+
+                // The next paint moves the row. Even a down against the old
+                // visible rectangle and its late up must not commit.
+                assert_eq!(draw(contact(old, true, 3), false).0, [SpDropdownOutcome::Open]);
+                assert_eq!(draw(contact(old, false, 3), false).0, [SpDropdownOutcome::Open]);
+                let (_, tail, _) = draw(vec![], false);
+                let (tail, clip) = tail.expect("painted revealed original label");
+                assert!(clip.contains_rect(tail), "distinguishing tail is fully visible");
+                assert!(!state().reveal);
+                let complete = ctx.read_response(key.with(3usize)).expect("same option is now complete").interact_rect;
+                assert_eq!(complete, clip);
+                let next = pos2(complete.right() - 2.0, complete.center().y);
+                assert_eq!(draw(contact(next, true, 4), false).0, [SpDropdownOutcome::Open]);
+                assert_eq!(draw(contact(next, false, 4), true).0,
+                           [SpDropdownOutcome::Selected(3), SpDropdownOutcome::Open]);
+                assert!(ctx.data(|d| d.get_temp::<PickerState>(key.with("picker-state"))).is_none());
+
+                // Back at the picker boundary is Escape; physical B is
+                // consumed by the unchanged Settings host before drawing.
+                assert_eq!(draw(vec![], false).0, [SpDropdownOutcome::Open]);
+                let back = Event::Key { key: egui::Key::Escape, physical_key: None,
+                    pressed: true, repeat: false, modifiers: Modifiers::NONE };
+                assert_eq!(draw(vec![Event::PointerMoved(geometry.body.center()), wheel(-30.0), back], true).0,
+                           [SpDropdownOutcome::Cancelled, SpDropdownOutcome::Open]);
+                assert!(ctx.data(|d| d.get_temp::<PickerState>(key.with("picker-state"))).is_none());
+            }
         }
     }
 
@@ -918,6 +1156,7 @@ mod tests {
         let geometry = |clip: Rect, rows, ppp| PickerGeometry {
             clip,
             body: clip.shrink(4.0),
+            rows_body: clip.shrink(4.0),
             row_heights: rows,
             pixels_per_point: ppp,
         };

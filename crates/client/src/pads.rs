@@ -996,8 +996,24 @@ fn selected_sdl_gyro_report(
     })
 }
 
+/// Read-only evidence carried with one input publication, never a mapping or output gate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PadTestObservation {
+    /// SDL order: LX, LY, RX, RY, LT, RT. None: unknown; Some(false): absent.
+    pub axes: [Option<bool>; 6],
+    /// An independent physical click from a proved pair on this endpoint.
+    pub paired_click: bool,
+}
+
+impl PadTestObservation {
+    pub fn observe_pair(&mut self, caps: NativeTouchCapabilities, sample: &[TouchpadFinger; 3]) {
+        self.paired_click = caps.paired && (0..2).any(|i| caps.click[i] && sample[i].click);
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LiveInput {
+    pub pad_test: PadTestObservation,
     /// Launcher button mask before applying the optional Nintendo game layout.
     pub raw_buttons: u16,
     /// XInput button bitmask (plus `shm::GUIDE` = `0x0400`).
@@ -1742,6 +1758,7 @@ fn build_live_input(
         sdl_odin_source: None,
         local_buttons: None,
         fallback_quicktest: None,
+        pad_test: Default::default(),
     }
 }
 
@@ -2383,6 +2400,7 @@ fn build_live_input_runtime_with_deadzone(
         sdl_odin_source: None,
         local_buttons: None,
         fallback_quicktest: None,
+        pad_test: Default::default(),
     }
 }
 
@@ -4577,21 +4595,42 @@ mod sdl_dyn {
         }, || unsafe { (sdl.button)(gp, index) })
     }
 
-    #[cfg(target_os = "windows")]
-    pub fn read_raw(sdl: &Sdl, gp: Gp) -> (u16, bool, bool, [bool; 4], [i16; 4], [i16; 2], SensorPoll) {
-        read_raw_with_sensor_poll(sdl, gp, true)
+    // The capabilities describe these exact reads. Without the optional SDL
+    // fence/ID ABI the game still gets its normal values; the tester gets no proof.
+    pub(super) fn read_axes_with_presence(
+        mut axis: impl FnMut(i32) -> i16, mut present: impl FnMut(i32) -> Option<bool>,
+    ) -> ([i16; 4], [i16; 2], [Option<bool>; 6]) {
+        let axes = std::array::from_fn(|i| present(i as i32));
+        ([axis(0), flip(axis(1)), axis(2), flip(axis(3))], [axis(4), axis(5)], axes)
     }
 
-    pub fn read_raw_with_sensor_poll(sdl: &Sdl, gp: Gp, poll_sensors: bool)
-        -> (u16, bool, bool, [bool; 4], [i16; 4], [i16; 2], SensorPoll) {
+    fn read_axes(sdl: &Sdl, gp: Gp, instance: Option<u32>) -> ([i16; 4], [i16; 2], [Option<bool>; 6]) {
+        struct Unlock(unsafe extern "C" fn());
+        impl Drop for Unlock { fn drop(&mut self) { unsafe { (self.0)() }; } }
+        let probe = instance.zip(sdl.has_axis).zip(sdl.gamepad_id)
+            .zip(sdl.lock_joysticks.zip(sdl.unlock_joysticks));
+        let Some((((expected, has), id), (lock, unlock))) = probe else {
+            return read_axes_with_presence(|i| unsafe { (sdl.axis)(gp, i) }, |_| None);
+        };
+        // The same opened handle's current mapping cannot change between HasAxis
+        // and GetAxis under SDL's recursive joystick lock. Do not use a cached map.
+        unsafe { lock() };
+        let _guard = Unlock(unlock);
+        let current = || unsafe { (sdl.connected)(gp) && id(gp) == expected };
+        let valid = current();
+        let (sticks, triggers, axes) = read_axes_with_presence(
+            |i| unsafe { (sdl.axis)(gp, i) }, |i| valid.then(|| unsafe { has(gp, i) }));
+        (sticks, triggers, if valid && current() { axes } else { [None; 6] })
+    }
+
+    pub fn read_raw_with_sensor_poll(sdl: &Sdl, gp: Gp, poll_sensors: bool, axis_instance: Option<u32>)
+        -> (u16, bool, bool, [bool; 4], [i16; 4], [i16; 2], SensorPoll, [Option<bool>; 6]) {
         let b = |i| unsafe { (sdl.button)(gp, i) };
-        let a = |i| unsafe { (sdl.axis)(gp, i) };
         let buttons = BUTTONS.iter().filter(|(i, _)| b(*i)).fold(0, |acc, (_, bit)| acc | bit);
         let misc = b(15);
         let paddles = [b(16), b(17), b(18), b(19)];
         let touchpad = b(20);
-        let sticks = [a(0), flip(a(1)), a(2), flip(a(3))];
-        let triggers = [a(4), a(5)];
+        let (sticks, triggers, axes) = read_axes(sdl, gp, axis_instance);
         let sensors = sdl.get_sensor_data.filter(|_| poll_sensors).map_or_else(SensorPoll::default, |get_data| {
             let mut accel = [0.0f32; 3];
             let mut gyro = [0.0f32; 3];
@@ -4599,7 +4638,23 @@ mod sdl_dyn {
             let has_g = unsafe { get_data(gp, SENSOR_GYRO, gyro.as_mut_ptr(), 3) };
             SensorPoll::from_reads(has_a, accel, has_g, gyro)
         });
-        (buttons, misc, touchpad, paddles, sticks, triggers, sensors)
+        (buttons, misc, touchpad, paddles, sticks, triggers, sensors, axes)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn m30n_pad_test_unmapped_axes_never_claim_neutral_sdl_sampler() {
+        // One synthetic handle, remapped between samples. The SDL value fallback
+        // remains zero for an absent binding; unknown ABI is distinct from absent.
+        let missing = [true, true, false, false, true, false];
+        for capabilities in [Some([true; 6]), Some(missing), None, Some([true; 6])] {
+            let raw = if capabilities == Some(missing) { [900, -100, 0, 0, 250, 0] } else { [0; 6] };
+            let (sticks, triggers, seen) = read_axes_with_presence(
+                |i| raw[i as usize], |i| capabilities.map(|c| c[i as usize]));
+            assert_eq!(sticks, [raw[0], flip(raw[1]), raw[2], flip(raw[3])]);
+            assert_eq!(triggers, [raw[4], raw[5]]);
+            assert_eq!(seen, std::array::from_fn(|i| capabilities.map(|c| c[i])));
+        }
     }
 
     // SDL3 SDL_Event is a 128-byte union with 64-bit timestamps. Read
@@ -6320,7 +6375,8 @@ mod platform {
                     return false;
                 }
                 let pad_cal = cfg.calibration_for(&o.cal_key);
-                let (buttons, misc, touchpad, paddles, sticks, triggers, sensors) = sdl_dyn::read_raw(sdl, o.gp);
+                let (buttons, misc, touchpad, paddles, sticks, triggers, sensors, observed_axes) =
+                    sdl_dyn::read_raw_with_sensor_poll(sdl, o.gp, true, (ui_on && !flush_neutral).then_some(o.id));
                 let motion = sensors.legacy_motion;
                 let report_now = Instant::now();
                 let expired = o.sdl_rates.expire(report_now);
@@ -6561,6 +6617,7 @@ mod platform {
                         paddle_mapping,
                     );
                     super::apply_gyro_to_pad(gyro_output, &mut live);
+                    live.pad_test.axes = observed_axes;
                     live.set_raw_gyro_report(report);
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
@@ -9073,8 +9130,9 @@ mod platform {
                     sdl_dyn::native_trigger_capabilities(sdl,o.gp)
                 }else{[false;2]};
                 // The proof-required Deck route never consumes polled acceleration/gyro.
-                let (buttons, misc, touchpad, paddles, sticks, triggers, sensors) =
-                    sdl_dyn::read_raw_with_sensor_poll(sdl, o.gp, !o.deck_proof_required);
+                let test_instance = (ui_on && !flush_neutral && (!o.deck_proof_required || deck_ready)).then_some(o.id);
+                let (buttons, misc, touchpad, paddles, sticks, triggers, sensors, observed_axes) =
+                    sdl_dyn::read_raw_with_sensor_poll(sdl, o.gp, !o.deck_proof_required, test_instance);
                 let (paddles, rear_sample_valid, rear_aux_source) = if o.deck_proof_required {
                     (o.deck_button_gate.sample(deck_ready, paddles), deck_ready, None)
                 } else {
@@ -9859,6 +9917,10 @@ mod platform {
                         paddle_mapping,
                     );
                     super::apply_gyro_to_pad(gyro_output, &mut live);
+                    live.pad_test.axes = observed_axes;
+                    if test_instance.is_some() && native_endpoint.is_some() {
+                        live.pad_test.observe_pair(native_touch_caps, &native_touch_physical);
+                    }
                     live.set_raw_gyro_report(report.filter(|_| !flush_neutral));
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;

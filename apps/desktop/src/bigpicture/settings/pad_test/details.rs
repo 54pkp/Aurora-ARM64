@@ -51,17 +51,21 @@ impl Side {
     }
 
     pub(super) fn pair_from_live(live: &LiveInput) -> [Self; 2] {
+        let [lx, ly, rx, ry, lt, rt] = live.pad_test.axes;
         [
-            Self::from_axes([live.raw_lx, live.raw_ly], [live.lx, live.ly], [live.raw_lt, live.lt]),
-            Self::from_axes([live.raw_rx, live.raw_ry], [live.rx, live.ry], [live.raw_rt, live.rt]),
+            Self::from_axes([live.raw_lx, live.raw_ly], [live.lx, live.ly], [live.raw_lt, live.lt], [lx, ly, lt]),
+            Self::from_axes([live.raw_rx, live.raw_ry], [live.rx, live.ry], [live.raw_rt, live.rt], [rx, ry, rt]),
         ]
     }
 
-    fn from_axes(raw: [f32; 2], calibrated: [f32; 2], trigger: [f32; 2]) -> Self {
+    fn from_axes(raw: [f32; 2], calibrated: [f32; 2], trigger: [f32; 2], exists: [Option<bool>; 3]) -> Self {
+        let observed = |v, min, axis: usize| {
+            numeric(v, min, 1.0, 100.0).filter(|_| exists[axis] == Some(true))
+        };
         Self {
-            raw: raw.map(|v| numeric(v, -1.0, 1.0, 100.0)),
-            calibrated: calibrated.map(|v| numeric(v, -1.0, 1.0, 100.0)),
-            trigger: trigger.map(|v| numeric(v, 0.0, 1.0, 100.0)),
+            raw: std::array::from_fn(|i| observed(raw[i], -1.0, i)),
+            calibrated: std::array::from_fn(|i| observed(calibrated[i], -1.0, i)),
+            trigger: trigger.map(|v| observed(v, 0.0, 2)),
         }
     }
 }
@@ -217,9 +221,14 @@ impl Tracking {
 mod tests {
     use super::*;
 
+    fn measured() -> client::pads::PadTestObservation {
+        client::pads::PadTestObservation { axes: [Some(true); 6], ..Default::default() }
+    }
+
     #[test]
     fn left_and_right_keep_raw_calibrated_and_trigger_values_separate() {
         let sample = Sample::from_live(&LiveInput {
+            pad_test: measured(),
             raw_lx: -1.0, raw_ly: 0.08, lx: -1.0, ly: 0.0, raw_lt: 0.15, lt: 0.0,
             raw_rx: 0.75, raw_ry: 1.0, rx: 0.70, ry: 1.0, raw_rt: 1.0, rt: 0.93,
             ..Default::default()
@@ -235,6 +244,7 @@ mod tests {
     #[test]
     fn invalid_fields_and_unattested_motion_are_not_zero() {
         let unavailable = Sample::from_live(&LiveInput {
+            pad_test: measured(),
             raw_lx: f32::NAN, raw_ly: -2.0, raw_rt: f32::INFINITY,
             raw_gyro: [1.0, 2.0, 3.0], accel: [0.0, 9.8, 0.0], ..Default::default()
         }, true);
@@ -330,9 +340,9 @@ mod tests {
 
     #[test]
     fn partial_side_is_not_complete_and_missing_accel_has_no_zero_vector() {
-        let neutral = Sample::from_live(&LiveInput::default(), false);
+        let neutral = Sample::from_live(&LiveInput { pad_test: measured(), ..Default::default() }, false);
         assert!(neutral.left.complete() && neutral.right.complete());
-        let partial = Sample::from_live(&LiveInput { raw_lt: f32::NAN, has_motion: true,
+        let partial = Sample::from_live(&LiveInput { pad_test: measured(), raw_lt: f32::NAN, has_motion: true,
             gyro: [0.0, f32::NAN, 3.0], ..Default::default() }, true);
         assert!(!partial.left.complete() && partial.right.complete());
         assert_eq!(partial.gyro_rad_s, Some([Some(0.0), None, Some(3.0)]));
@@ -368,13 +378,13 @@ mod tests {
     fn w42_expired_input_snapshot_cannot_reapply_its_section_or_held_shoulder() {
         let now = Instant::now();
         let mut tracking = Tracking::default();
-        let old = LiveInput { raw_lx: 0.75, ..Default::default() };
+        let old = LiveInput { pad_test: measured(), raw_lx: 0.75, ..Default::default() };
         tracking.ingest(&old, None, now, true);
         assert!(tracking.select_at(tracking.revision(), Section::Sensors, now));
         let stale = tracking.revision();
         let reacquired = now + MAX_SAMPLE_AGE;
         assert!(tracking.sample(reacquired).is_none());
-        let replacement = LiveInput { raw_lx: -0.5, raw_buttons: 0x0200, ..Default::default() };
+        let replacement = LiveInput { pad_test: measured(), raw_lx: -0.5, raw_buttons: 0x0200, ..Default::default() };
         tracking.ingest(&replacement, Some(0), reacquired, true);
         assert_eq!(tracking.section, Section::General);
         assert_eq!(tracking.sample(reacquired).unwrap().0.left.raw[0], Some(-0.5));
@@ -387,6 +397,7 @@ mod tests {
 
     fn stamped_motion(at: Instant, sequence: u64) -> LiveInput {
         LiveInput {
+            pad_test: measured(),
             has_motion: true, raw_lx: 0.75, lx: 0.5, raw_buttons: 0,
             raw_gyro: [1.0, -2.0, 3.0], gyro: [0.1, -0.2, 0.3], accel: [0.0, 9.8, 0.0],
             raw_gyro_report: Some(GyroReportStamp {

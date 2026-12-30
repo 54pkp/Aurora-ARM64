@@ -9,6 +9,7 @@ use extensions::{Ctx, Extension, Manifest, PageSpec};
 use i18n::t;
 use model::{AppId, InventoryItem, Relationship, SteamId, art};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 use ui::{Theme, icons, widgets as w};
 
@@ -349,12 +350,51 @@ fn tag_counts<'a>(rows: &[&'a InventoryItem]) -> TagCounts<'a> {
     cats
 }
 
-/// Similar class IDs are not evidence of equal per-asset trade or market holds.
-type StackKey<'a> = (u64, &'a str, &'a str, bool, bool, bool, u32, u32, &'a [String]);
+/// Action labels are presented to the user, but links may contain asset IDs.
+#[derive(Clone, Copy)]
+struct StackActionLabels<'a>(&'a [(String, String)]);
+
+impl PartialEq for StackActionLabels<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.iter().map(|(label, _)| label).eq(other.0.iter().map(|(label, _)| label))
+    }
+}
+impl Eq for StackActionLabels<'_> {}
+
+impl Hash for StackActionLabels<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for (label, _) in self.0 {
+            label.hash(state);
+        }
+    }
+}
+
+/// Similar class IDs do not prove equal presentation or per-asset restrictions.
+/// Borrow and compare the visible values, not the representative's action URLs.
+#[derive(PartialEq, Eq, Hash)]
+struct StackKey<'a> {
+    market: (u64, &'a str, &'a str, bool, bool, bool, u32, u32, &'a [String], Option<u64>),
+    art: (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>),
+    kind: &'a str,
+    description: &'a [(String, Option<String>)],
+    tags: &'a [(String, String, Option<String>)],
+    card_set: Option<(AppId, bool)>,
+    action_labels: StackActionLabels<'a>,
+}
 
 fn stack_key(item: &InventoryItem) -> StackKey<'_> {
-    (item.class_id, &item.name, &item.market_hash_name, item.tradable, item.marketable,
-        item.commodity, item.trade_hold_days, item.market_hold_days, &item.owner_notes)
+    StackKey {
+        market: (item.class_id, &item.name, &item.market_hash_name, item.tradable, item.marketable,
+            item.commodity, item.trade_hold_days, item.market_hold_days, &item.owner_notes,
+            item.market_fee.map(f64::to_bits)),
+        art: (&item.icon, item.icon_large.as_deref(), item.name_color.as_deref(), item.background.as_deref()),
+        kind: &item.kind,
+        description: &item.description,
+        tags: &item.tags,
+        card_set: item.card_set,
+        action_labels: StackActionLabels(&item.actions),
+    }
 }
 
 impl Extension for Inventory {
@@ -688,7 +728,7 @@ impl Extension for Inventory {
             let state = ctx.state;
             let prices = &state.market_prices;
             let price_of = |i: &InventoryItem| inventory_price(state, app, i, currency);
-            let items = self.visible_tiles_from_rows(&rows, &price_of);
+            let items = self.visible_tiles_from_rows(&rows, self.want_asset.or(self.selected), &price_of);
             let linked = self.want_asset.and_then(|id| linked_inventory_item(&inv, owner, app, cx, id));
             if self.want_asset.is_some() {
                 self.select_item(linked.map(|i| i.asset_id));
@@ -741,6 +781,7 @@ impl Extension for Inventory {
             let side = 360.0_f32.min(ui.available_width() * 0.42);
             let grid_w = (ui.available_width() - side - 18.0).max(0.0);
             let height = ui.available_height();
+            let tile_scope = inventory_tile_scope(ui, state.steam_id, owner, app, cx);
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(vec2(grid_w, height), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(grid_w);
@@ -759,7 +800,8 @@ impl Extension for Inventory {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for (item, count) in items.iter().skip(row * cols).take(cols) {
                                     let price = if self.show_prices && let Some(currency) = currency { price_of(item).map(|p| model::format_money(p.min(i64::MAX as u64) as i64, currency)) } else { None };
-                                    if item_tile(ui, &t, item, *count, price, tile, self.selected == Some(item.asset_id)).clicked() {
+                                    if item_tile(ui, &t, item, *count, price, tile, tile_scope.with(item.asset_id),
+                                        self.selected == Some(item.asset_id)).clicked() {
                                         self.want_asset = None;
                                         self.select_item(Some(item.asset_id));
                                     }
@@ -890,27 +932,33 @@ impl Inventory {
     }
 
     /// This exact tile list drives both the embedded grid and its controller strip.
-    fn visible_tiles<'a>(&self, inv: &'a model::Inventory, cx: u64,
+    fn visible_tiles<'a>(&self, inv: &'a model::Inventory, cx: u64, preferred: Option<u64>,
         price_of: impl Fn(&InventoryItem) -> Option<u64>) -> Vec<(&'a InventoryItem, u64)> {
         if inv.error.is_some() {
             return Vec::new();
         }
-        self.visible_tiles_from_rows(&exact_inventory_rows(inv, cx), price_of)
+        self.visible_tiles_from_rows(&exact_inventory_rows(inv, cx), preferred, price_of)
     }
 
-    fn visible_tiles_from_rows<'a>(&self, rows: &[&'a InventoryItem],
+    fn visible_tiles_from_rows<'a>(&self, rows: &[&'a InventoryItem], preferred: Option<u64>,
         price_of: impl Fn(&InventoryItem) -> Option<u64>) -> Vec<(&'a InventoryItem, u64)> {
         let q = self.search.trim().to_lowercase();
-        let filtered: Vec<_> = rows.iter().copied().filter(|i| self.item_visible(i, &q)).collect();
-        // Optionally stack identical items (preserving market identity, tradability, and marketability) into one tile with a count.
-        let linked = self.want_asset.and_then(|asset| filtered.iter().copied().find(|i| i.asset_id == asset));
+        let filtered = rows.iter().copied().filter(|i| self.item_visible(i, &q));
         let mut items: Vec<(&InventoryItem, u64)> = Vec::new();
         if self.group {
             let mut index: std::collections::HashMap<StackKey<'_>, usize> = Default::default();
             for i in filtered {
                 let key = stack_key(i);
                 match index.get(&key) {
-                    Some(&k) => items[k].1 = items[k].1.saturating_add(i.amount),
+                    Some(&k) => {
+                        let (representative, count) = &mut items[k];
+                        *count = count.saturating_add(i.amount);
+                        // Only an exact, already loaded and visible member of
+                        // this stack can carry the current selection.
+                        if preferred == Some(i.asset_id) {
+                            *representative = i;
+                        }
+                    }
                     None => {
                         index.insert(key, items.len());
                         items.push((i, i.amount));
@@ -918,7 +966,7 @@ impl Inventory {
                 }
             }
         } else {
-            items = filtered.into_iter().map(|i| (i, i.amount)).collect();
+            items = filtered.map(|i| (i, i.amount)).collect();
         }
         match self.sort {
             Sort::Newest => {}
@@ -926,13 +974,7 @@ impl Inventory {
             Sort::Kind => items.sort_by(|a, b| a.0.kind.cmp(&b.0.kind).then_with(|| a.0.name.cmp(&b.0.name))),
             Sort::Price => items.sort_by_key(|(i, n)| std::cmp::Reverse(price_of(i).map(|p| p.saturating_mul(*n)))),
         }
-        // Grouping may show a sibling with the same name/class. Point
-        // the stack at the exact requested asset, never its lookalike.
-        if self.group && let Some(exact) = linked
-            && let Some((representative, _)) = items.iter_mut().find(|(i, _)| stack_key(i) == stack_key(exact))
-        {
-            *representative = exact;
-        }
+
         items
     }
 
@@ -945,7 +987,10 @@ impl Inventory {
             return Vec::new();
         }
         let currency = state.market_currency();
-        self.visible_tiles(inv, cx, |item| inventory_price(state, app, item, currency))
+        let preferred = self.strip_selection(state.steam_id, owner)
+            .filter(|(location, _)| *location == (app, cx))
+            .and_then(|(_, selected)| self.want_asset.or(selected));
+        self.visible_tiles(inv, cx, preferred, |item| inventory_price(state, app, item, currency))
     }
 
     pub(crate) fn strip_select_tab(&mut self, state: &client::State, owner: SteamId, app: AppId, cx: u64) {
@@ -1457,8 +1502,15 @@ fn item_art(ui: &Ui, t: &Theme, item: &InventoryItem, icon: &str, size: u32, rec
     false
 }
 
-fn item_tile(ui: &mut Ui, t: &Theme, item: &InventoryItem, count: u64, price: Option<String>, size: f32, selected: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+fn inventory_tile_scope(ui: &Ui, viewer: SteamId, owner: SteamId, app: AppId, cx: u64) -> egui::Id {
+    ui.make_persistent_id(("inventory-asset-tile", viewer, owner, app, cx))
+}
+
+fn item_tile(ui: &mut Ui, t: &Theme, item: &InventoryItem, count: u64, price: Option<String>, size: f32, id: egui::Id, selected: bool) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    // Keep the same focus/release identity when a selected asset moves to the
+    // first position of its stack; a different member cannot inherit its ID.
+    let resp = ui.interact(rect, id, Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
     let p = ui.painter();
     let base = hex(item.background.as_deref()).map(|c| w::mix(t.surface, c, 0.35)).unwrap_or(t.surface);
@@ -1610,7 +1662,7 @@ mod inventory_write_tests {
         let snapshot = model::Inventory { items: vec![other_context, first, replay, sibling, zero], ..Default::default() };
         let rows = exact_inventory_rows(&snapshot, 2);
         let page = Inventory { group: false, ..Default::default() };
-        let projected = page.visible_tiles_from_rows(&rows, |_| None);
+        let projected = page.visible_tiles_from_rows(&rows, None, |_| None);
         assert_eq!(projected.iter().map(|(i, n)| (i.asset_id, *n)).collect::<Vec<_>>(), vec![(41, 2), (42, 2)]);
         let cats = tag_counts(&rows);
         assert_eq!(cats["Rarity"], BTreeMap::from([("Common", (1, None)), ("Rare", (2, None))]));
@@ -1788,7 +1840,7 @@ mod inventory_write_tests {
             items: vec![wrong_context, sample_item(41), repeated, sample_item(42)],
             ..Default::default()
         };
-        let read = |ui: &Inventory| ui.visible_tiles(&snapshot, 2, |_| None).into_iter()
+        let read = |ui: &Inventory| ui.visible_tiles(&snapshot, 2, ui.want_asset.or(ui.selected), |_| None).into_iter()
             .map(|(i, n)| (i.asset_id, n)).collect::<Vec<_>>();
         assert_eq!(read(&page), vec![(41, 2), (42, 2)]);
         page.search = "other".into();
@@ -1798,6 +1850,230 @@ mod inventory_write_tests {
         assert_eq!(read(&page), vec![(41, 4)]);
         page.want_asset = Some(42);
         assert_eq!(read(&page), vec![(42, 4)]);
+
+        // Every visible field can disagree independently; repeated pages
+        // of the same exact asset still cannot replace the first row.
+        let a = sample_item(41);
+        let variants: [fn(&mut InventoryItem); 8] = [
+            |i| i.icon = "different tile".into(),
+            |i| i.icon_large = Some("different detail".into()),
+            |i| i.kind = "different kind".into(),
+            |i| i.name_color = Some("0088ff".into()),
+            |i| i.background = Some("aa1100".into()),
+            |i| i.description.push(("different description".into(), None)),
+            |i| i.tags.push(("Rarity".into(), "Rare".into(), Some("ff0000".into()))),
+            |i| i.actions.push(("different action".into(), "fixture/42".into())),
+        ];
+        for variant in variants {
+            let mut b = sample_item(42);
+            variant(&mut b);
+            let rows = [ &a, &b ];
+            let tiles = page.visible_tiles_from_rows(&rows, Some(42), |_| None);
+            assert_eq!(tiles.iter().map(|(i, n)| (i.asset_id, *n)).collect::<Vec<_>>(),
+                vec![(41, 2), (42, 2)]);
+        }
+        let mut a = a;
+        let mut b = sample_item(42);
+        a.actions.push(("Inspect".into(), "fixture/41".into()));
+        b.actions.push(("Inspect".into(), "fixture/42".into()));
+        let tiles = page.visible_tiles_from_rows(&[&a, &b], Some(42), |_| None);
+        assert_eq!(tiles.iter().map(|(i, n)| (i.asset_id, *n)).collect::<Vec<_>>(), vec![(42, 4)]);
+        assert_eq!(tiles[0].0.actions[0].1, "fixture/42");
+    }
+
+    #[test]
+    fn w53_inventory_group_keeps_exact_visible_member_and_matching_art() {
+        use egui::load::{LoadError, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+
+        struct Art([SizedTexture; 3]);
+        impl TextureLoader for Art {
+            fn id(&self) -> &str { "w53-inventory-art" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: egui::load::SizeHint)
+                -> TextureLoadResult {
+                ["w53-inv-distinct", "w53-inv-shared", "w53-inv-other"].iter()
+                    .position(|&token| uri.contains(token))
+                    .map(|index| TexturePoll::Ready { texture: self.0[index] })
+                    .ok_or(LoadError::NotSupported)
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        const KEY: (SteamId, AppId, u64) = (90, 730, 2);
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            for zoom in [1.0, 1.5] {
+                crate::builtin::with_language(lang, || {
+                    let ctx = egui::Context::default();
+                    ctx.set_zoom_factor(zoom);
+                    ui::theme::install_fonts(&ctx);
+                    let theme = Theme::default();
+                    theme.apply(&ctx);
+                    let colors = [Color32::BLUE, Color32::RED, Color32::GREEN];
+                    let handles = colors.map(|color| ctx.load_texture(
+                        "synthetic inventory artwork", egui::ColorImage::filled([8, 8], color),
+                        egui::TextureOptions::NEAREST));
+                    let ids = handles.each_ref().map(|handle| handle.id());
+                    ctx.add_texture_loader(std::sync::Arc::new(Art(handles.each_ref().map(SizedTexture::from_handle))));
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let local = Default::default();
+                    let (sender, _unread_commands) = tokio::sync::mpsc::unbounded_channel();
+                    let client = client::Client::from_sender(sender);
+                    let mut registry = extensions::Registry::default();
+                    registry.register(Inventory::default());
+                    registry.navigate("inventory", Some("90/730/@2"));
+                    let mut state = client::State::default();
+                    state.steam_id = KEY.0;
+                    state.inventory_apps.insert(KEY.0, Ok(vec![model::InventoryApp {
+                        app_id: KEY.1, name: "Synthetic Game".into(), icon: None,
+                        contexts: vec![(KEY.2, "Synthetic items".into(), 3)],
+                    }]));
+                    let mut c = sample_item(40);
+                    c.name = "Only other".into();
+                    c.icon = "w53-inv-other".into();
+                    c.tradable = false;
+                    c.marketable = false;
+                    let mut a = sample_item(41);
+                    a.icon = "w53-inv-shared".into();
+                    a.tradable = false;
+                    a.marketable = false;
+                    a.description.push(("Shared fixture description".into(), None));
+                    let mut b = sample_item(42);
+                    b.amount = 3;
+                    b.icon = "w53-inv-distinct".into();
+                    b.tradable = false;
+                    b.marketable = false;
+                    b.description.push(("Distinct B fixture description".into(), None));
+                    let mut duplicate = b.clone();
+                    duplicate.amount = 999;
+                    state.inventories.insert(KEY, model::Inventory {
+                        steam_id: KEY.0, app_id: KEY.1, context_id: KEY.2, total: 3,
+                        items: vec![c, a.clone(), b, duplicate], ..Default::default()
+                    });
+
+                    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1160.0, 720.0));
+                    let mut render = |state: &client::State, registry: &mut extensions::Registry, events| {
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                            let env = extensions::Env { state, local: &local, theme: &theme, zoom, client: &client, actions: &mut Vec::new() };
+                            assert!(registry.show_page("inventory", ui, env));
+                        });
+                        let evidence = textures.with_frame(&mut out, |resident, output| {
+                            let labels = t!("Group duplicates");
+                            let mut chip = None;
+                            let mut art = Vec::new();
+                            let mut selected = Vec::new();
+                            let mut text = Vec::new();
+                            let mut pending: Vec<_> = output.shapes.iter().map(|s| &s.shape).collect();
+                            while let Some(shape) = pending.pop() {
+                                match shape {
+                                    egui::Shape::Text(s) => {
+                                        let label = &s.galley.job.text;
+                                        if label.ends_with(labels) {
+                                            chip = Some(s.pos + s.galley.size() * 0.5);
+                                        }
+                                        text.push((label.clone(), s.pos));
+                                    }
+                                    egui::Shape::Rect(r) => {
+                                        if let Some(brush) = &r.brush
+                                            && let Some(index) = ids.iter().position(|&id| id == brush.fill_texture_id) {
+                                            art.push((index, r.rect));
+                                        }
+                                        if r.stroke.color == theme.accent && r.stroke.width == 2.0 {
+                                            selected.push(r.rect);
+                                        }
+                                    }
+                                    egui::Shape::Vec(v) => pending.extend(v),
+                                    _ => {}
+                                }
+                            }
+                            let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                            for &(index, _) in &art {
+                                assert!(meshes.iter().any(|p| matches!(&p.primitive,
+                                    egui::epaint::Primitive::Mesh(m)
+                                        if m.texture_id == ids[index] && !m.indices.is_empty())));
+                                assert!(resident.image(ids[index]).unwrap().pixels.iter().all(|&p| p == colors[index]));
+                            }
+                            (chip.unwrap(), art, selected, text)
+                        });
+                        let env = extensions::Env { state, local: &local, theme: &theme, zoom, client: &client, actions: &mut Vec::new() };
+                        let projection = registry.with_ext::<Inventory, _>("inventory", env, |page, _| (
+                            page.group, page.want_asset, page.selected,
+                            page.strip_tiles(state, KEY.0, KEY.1, KEY.2).into_iter()
+                                .map(|(i, n)| (i.asset_id, n)).collect::<Vec<_>>(),
+                            page.strip_selected_tile(state, KEY.0).map(|(_, _, item)| item.asset_id),
+                            page.external_handoff.is_some(),
+                        )).unwrap();
+                        (evidence, projection)
+                    };
+                    let click = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    }];
+                    // Warm both the actual page layout and its texture renderer.
+                    render(&state, &mut registry, Vec::new());
+                    let (before, snapshot) = render(&state, &mut registry, Vec::new());
+                    assert_eq!(snapshot.3, vec![(40, 2), (41, 2), (42, 3)]);
+                    let b_pos = before.1.iter().find(|(index, _)| *index == 0).unwrap().1.center();
+                    render(&state, &mut registry, click(b_pos, true));
+                    let (_, snapshot) = render(&state, &mut registry, click(b_pos, false));
+                    assert_eq!((snapshot.1, snapshot.2, snapshot.4), (None, Some(42), Some(42)));
+                    // The click changes selection after its tile has painted.
+                    let (picked, _) = render(&state, &mut registry, Vec::new());
+                    assert!(picked.2.iter().any(|r| r.contains(b_pos)));
+                    assert!(picked.3.iter().any(|(s, _)| s == "Distinct B fixture description"));
+                    let chip = picked.0;
+                    render(&state, &mut registry, click(chip, true));
+                    let (grouped, snapshot) = render(&state, &mut registry, click(chip, false));
+                    assert!(snapshot.0);
+                    assert_eq!(snapshot.3, vec![(40, 2), (41, 2), (42, 3)]);
+                    assert_eq!(snapshot.4, Some(42));
+                    assert!(grouped.1.iter().any(|(index, _)| *index == 0));
+                    assert!(grouped.1.iter().any(|(index, _)| *index == 1));
+                    assert!(grouped.3.iter().any(|(s, _)| s == "Distinct B fixture description"));
+
+                    // Turn grouping off, refresh B to an appearance identical
+                    // to A, then perform an ordinary click and re-enable it.
+                    render(&state, &mut registry, click(chip, true));
+                    let (_, snapshot) = render(&state, &mut registry, click(chip, false));
+                    assert!(!snapshot.0);
+                    let mut equivalent = a;
+                    equivalent.asset_id = 42;
+                    equivalent.amount = 3;
+                    state.inventories.get_mut(&KEY).unwrap().items[2] = equivalent;
+                    let (ordinary, snapshot) = render(&state, &mut registry, Vec::new());
+                    assert_eq!(snapshot.2, Some(42));
+                    let b_pos = ordinary.2.iter().find(|r| ordinary.1.iter()
+                        .any(|(index, image)| *index == 1 && r.contains(image.center()))).unwrap().center();
+                    render(&state, &mut registry, click(b_pos, true));
+                    let (ordinary, snapshot) = render(&state, &mut registry, click(b_pos, false));
+                    assert_eq!((snapshot.1, snapshot.2, snapshot.4), (None, Some(42), Some(42)));
+                    render(&state, &mut registry, click(ordinary.0, true));
+                    let (stacked, snapshot) = render(&state, &mut registry, click(ordinary.0, false));
+                    assert!(snapshot.0);
+                    assert_eq!(snapshot.3, vec![(40, 2), (42, 5)]);
+                    assert_eq!((snapshot.1, snapshot.2, snapshot.4), (None, Some(42), Some(42)));
+                    let selected = stacked.2.iter().find(|r| stacked.1.iter()
+                        .any(|(index, image)| *index == 1 && r.contains(image.center()))).unwrap();
+                    assert!(stacked.3.iter().any(|(text, pos)| text == "×5" && selected.contains(*pos)));
+
+                    // A hidden B cannot continue a B-bound review or regain
+                    // its previous role just because the filter clears.
+                    let env = extensions::Env { state: &state, local: &local, theme: &theme, zoom, client: &client, actions: &mut Vec::new() };
+                    registry.with_ext::<Inventory, _>("inventory", env, |page, _| {
+                        assert!(page.request_external_handoff(KEY.0, Some(42), "fixture", "https://example.invalid/item/42"));
+                        page.search = "only other".into();
+                        assert!(page.strip_selected_tile(&state, KEY.0).is_none());
+                    }).unwrap();
+                    let (_, snapshot) = render(&state, &mut registry, Vec::new());
+                    assert_eq!(snapshot.3, vec![(40, 2)]);
+                    assert_eq!((snapshot.2, snapshot.4, snapshot.5), (Some(40), Some(40), false));
+                    let env = extensions::Env { state: &state, local: &local, theme: &theme, zoom, client: &client, actions: &mut Vec::new() };
+                    registry.with_ext::<Inventory, _>("inventory", env, |page, _| page.search.clear()).unwrap();
+                    let (_, snapshot) = render(&state, &mut registry, Vec::new());
+                    assert_eq!(snapshot.3, vec![(40, 2), (41, 5)]);
+                    assert_eq!((snapshot.2, snapshot.4, snapshot.5), (Some(40), Some(40), false));
+                });
+            }
+        }
     }
 
     #[test]
@@ -1824,8 +2100,27 @@ mod inventory_write_tests {
         assert_eq!(page.strip_tiles(&state, 90, 730, 2)[0].0.asset_id, 43);
         page.search.clear();
         page.group = true;
+        assert_eq!(selected(&page, &state), Some(42));
+        assert_eq!(page.strip_tiles(&state, 90, 730, 2).iter().map(|(i, n)| (i.asset_id, *n))
+            .collect::<Vec<_>>(), vec![(42, 4), (43, 2)]);
+        for (owner, app, cx) in [(91, 730, 2), (90, 440, 2), (90, 730, 9)] {
+            let items = [41, 42].map(|asset_id| InventoryItem {
+                context_id: cx, ..sample_item(asset_id)
+            }).into();
+            state.inventories.insert((owner, app, cx), model::Inventory {
+                steam_id: owner, app_id: app, context_id: cx, items, total: 2, ..Default::default()
+            });
+            assert_eq!(page.strip_tiles(&state, owner, app, cx).iter()
+                .map(|(i, n)| (i.asset_id, *n)).collect::<Vec<_>>(), vec![(41, 4)]);
+        }
+        page.search = "other".into();
         assert_eq!(selected(&page, &state), None);
+        page.search.clear();
+        // A deep link remains exact even when the previous ordinary selection differs.
+        page.selected = Some(41);
         page.want_asset = Some(42);
+        assert_eq!(selected(&page, &state), None);
+        page.selected = Some(42);
         assert_eq!(selected(&page, &state), Some(42));
         // Old cached rows are still present until the next render; don't use them.
         state.steam_id = 91;
@@ -1905,7 +2200,7 @@ mod inventory_write_tests {
             items: vec![short, long, repeat, equivalent], ..Default::default()
         };
         let page = Inventory { group: true, want_asset: Some(42), ..Default::default() };
-        let projected = page.visible_tiles(&snapshot, 2, |_| None);
+        let projected = page.visible_tiles(&snapshot, 2, page.want_asset, |_| None);
         assert_eq!(projected.iter().map(|(i, n)| (i.asset_id, *n)).collect::<Vec<_>>(),
             vec![(41, 4), (42, 2)]);
         assert_eq!(projected[1].0.owner_notes[0], "long hold");

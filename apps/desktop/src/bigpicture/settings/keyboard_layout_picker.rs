@@ -317,24 +317,38 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     let width = (640.0*s).min(screen.width()*0.94);
     let pad = (16.0*s).min(width * 0.1);
     let check = (26.0*s).min(width * 0.12);
-    let font = FontId::proportional(21.0*s);
+    // This is the published accessibility preference, not the on-screen
+    // keyboard's own scale or the Accessibility page's transient preview.
+    use crate::bigpicture::steam_ui::settings_paint::{native_text_scale_pct, text_scale_factor};
+    let text_pct = native_text_scale_pct(ctx);
+    let text_scale = text_scale_factor(text_pct);
+    let check_font = FontId::proportional(21.0*s);
+    let font = FontId::proportional(21.0*s*text_scale);
     let card_max = screen.height() * 0.90;
-    // Reserve a status band without stealing the minimum full real row.
-    let notice_room = if draft.save_notice.is_some() { (card_max * 0.22).min(48.0*s) } else { 0.0 };
-    let title_room = (card_max * 0.4).min((card_max - 48.0*s - notice_room).max(1.0)).max(1.0);
+    let row_min = 48.0*s;
+    // Cap the notice even for long translations. Give each band its own
+    // wrapping room and keep an entire real row below both bands.
+    let chrome_room = card_max - row_min;
+    let notice_room = if draft.save_notice.is_some() {
+        (card_max * 0.22 * text_scale).min(row_min * text_scale).min(chrome_room * 0.45)
+    } else { 0.0 };
+    let title_room = (card_max * 0.4).min(chrome_room - notice_room).max(1.0);
+    let title_pad = pad.min(title_room * 0.2);
     let title = t!("Select Available Keyboards");
     let title_g = option_sheet::fitted_label(p, title, font.clone(), Color32::WHITE,
-        (width-2.0*pad).max(1.0), (title_room-2.0*pad).max(1.0));
-    let title_h = (title_g.size().y+2.0*pad).max(48.0*s).min(title_room);
+        (width-2.0*pad).max(1.0), (title_room-2.0*title_pad).max(1.0));
+    let title_h = (title_g.size().y+2.0*title_pad).max(row_min).min(title_room);
     let notice = draft.save_notice.map(|notice| {
         let ink = Color32::from_rgb(255, 211, 138);
-        let g = option_sheet::fitted_label(p, notice.message(), FontId::proportional(17.0*s),
-            ink, (width-2.0*pad).max(1.0), (notice_room-pad).max(1.0));
-        let h = (g.size().y+pad).min(notice_room);
+        let notice_pad = pad.min(notice_room * 0.25);
+        let g = option_sheet::fitted_label(p, notice.message(), FontId::proportional(17.0*s*text_scale),
+            ink, (width-2.0*pad).max(1.0), (notice_room-notice_pad).max(1.0));
+        let h = (g.size().y+notice_pad).min(notice_room);
         (g, h, ink)
     });
     let notice_h = notice.as_ref().map_or(0.0, |(_, h, _)| *h);
     let body_capacity = (card_max - title_h - notice_h).max(1.0);
+    let row_pad = pad.min(body_capacity * 0.2);
     // Reserve the real scrollbar lane permanently so a contact on its edge
     // cannot toggle a language. Measure labels in the actual remaining width.
     let gutter = (6.0*s).max(3.0).min(width*0.08);
@@ -344,8 +358,8 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
         let label_room = if matches!(item,Item::Check(_)) { row_width-3.0*pad-check }
             else { row_width-2.0*pad };
         let g = option_sheet::fitted_label(p, &item.label(), font.clone(), Color32::PLACEHOLDER,
-            label_room.max(1.0), (body_capacity-2.0*pad).max(1.0));
-        let h = (g.size().y+2.0*pad).max(48.0*s).min(body_capacity);
+            label_room.max(1.0), (body_capacity-2.0*row_pad).max(1.0));
+        let h = (g.size().y+2.0*row_pad).max(row_min).min(body_capacity);
         (item,g,h)
     }).collect();
     let total: f32 = rows.iter().map(|x|x.2).sum();
@@ -383,7 +397,9 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
         primitives::sanitize_scale(scale), Some(s), contact);
     // Same BCP47 row does not imply the same touch surface: localized
     // wrapping can move its boundary without changing viewport or scale.
-    let presentation = rows.iter().fold(Id::new((title, title_h.to_bits(), draft.save_notice, notice_h.to_bits())), |id, (item, g, h)|
+    // Include requested text scale even if compact fitting makes the band
+    // geometry identical. Old touch edges and this frame's Back must retire.
+    let presentation = rows.iter().fold(Id::new((title, title_h.to_bits(), draft.save_notice, notice_h.to_bits(), text_pct)), |id, (item, g, h)|
         id.with((*item, g.job.text.as_str(), h.to_bits())));
     let changed = draft.presentation.replace(presentation).is_some_and(|old| old != presentation)
         || draft.snapshot_frame == Some(frame);
@@ -532,7 +548,7 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
             let checked=draft.values.next.enabled_languages.contains(&lang);
             let square=Rect::from_center_size(pos2(rect.right()-pad-check*0.5,rect.center().y),vec2(check,check));
             row.rect_stroke(square,2,Stroke::new(1.5*s,ink),StrokeKind::Inside);
-            if checked { row.text(square.center(),Align2::CENTER_CENTER,"✓",font.clone(),ink); }
+            if checked { row.text(square.center(),Align2::CENTER_CENTER,"✓",check_font.clone(),ink); }
         }
     }
     if total>body_h+0.5 {
@@ -574,6 +590,10 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
         // A fresh, coherent, explicitly confirmed frame is the only save path.
         // The draft stays out of the modal slot during the synchronous CAS;
         // a failure returns that same draft, not a new sheet or a queued write.
+        // Bind the modal to the confirmed Settings value on every platform,
+        // independently of the surrounding page or color pass being painted.
+        let text_pct = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct;
+        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(ctx, text_pct);
         let close=draw_draft(&mut draft,ui,screen,f.s,input);
         if !close || published_prefs(bp,ctx).is_none() {
             bp.settings.listed_dropdown.keyboard_layout=Some(draft);
@@ -1094,4 +1114,134 @@ mod tests {
         assert_ne!(Item::Check(EnUsDvorak).id(opener()),Item::Check(EnUsColemak).id(opener()));
     }
 
+
+    #[test]
+    fn w53_keyboard_checklist_uses_committed_text_scale_without_stale_confirm() {
+        use crate::bigpicture::steam_ui::settings_paint::{
+            publish_native_text_scale, publish_settings_text_preview,
+        };
+
+        for language in [i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+            crate::builtin::with_language(language, || {
+                for scale in [1.25, 1.5] {
+                    for (size, spacious) in [(vec2(1100., 740.), true), (vec2(250., 140.), false)] {
+                        let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+                        let ctx = egui::Context::default();
+                        let mut textures = FrameTextures::default();
+                        let mut bp = BigPicture::default();
+                        bp.open_settings_at(KEYBOARD, 0.);
+                        let before = OskPreferences::default();
+                        let first = Item::Check(OskInputLanguage::ZhCnPinyin);
+                        let scope = Scope {
+                            visit: osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx),
+                            owner: 42,
+                            epoch: 1,
+                        };
+                        let mut draft = LayoutDraft::new(scope, before.clone(), ctx.cumulative_frame_nr());
+                        draft.save_notice = Some(SaveNotice::Rejected);
+                        assert!(draft.values.choose(Item::Check(OskInputLanguage::RuRu)));
+                        let edited = draft.values.next.clone();
+                        let labels = [
+                            t!("Select Available Keyboards").to_owned(),
+                            SaveNotice::Rejected.message().to_owned(),
+                            first.label(),
+                        ];
+                        let mut time = 0.;
+                        let mut pass = |draft: &mut LayoutDraft, pct, presses: &[(Press, bool)], events| {
+                            time += 1. / 120.;
+                            publish_native_text_scale(&ctx, pct);
+                            let mut back = false;
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                focused: true, screen_rect: Some(screen), time: Some(time), events,
+                                ..Default::default()
+                            }, |ui| {
+                                // Deliberately conflicting current-pass preview: not a saved value.
+                                publish_settings_text_preview(ui.ctx(), Some(if pct == 100 { 150 } else { 100 }));
+                                let input = capture(draft, &ctx, presses);
+                                back = draw_draft(draft, ui, screen, scale, &input);
+                            });
+                            let galleys = labels.each_ref().map(|label| out.shapes.iter().find_map(|clipped| {
+                                let egui::Shape::Text(shape) = &clipped.shape else { return None; };
+                                let galley = &shape.galley;
+                                if galley.job.text.as_str() != label.as_str() { return None; }
+                                let point_size = galley.job.sections.first()?.format.font_id.size;
+                                Some((point_size, Rect::from_min_size(shape.pos, galley.size()), clipped.clip_rect))
+                            }));
+                            textures.finish(&mut out);
+                            (back, galleys)
+                        };
+
+                        let (back, regular) = pass(&mut draft, 100, &[], vec![]);
+                        assert!(!back);
+                        let (back, large) = pass(&mut draft, 150, &[], vec![]);
+                        assert!(!back);
+                        let regular = regular.map(|text| text.expect("painted title, notice and focused row"));
+                        let large = large.map(|text| text.expect("painted title, notice and focused row"));
+                        if spacious {
+                            for (regular, large) in regular.iter().zip(&large) {
+                                assert!(large.0 > regular.0 * 1.35, "actual painted font did not follow T");
+                                assert!(large.1.height() > regular.1.height());
+                            }
+                        }
+                        let (_, title, title_clip) = large[0];
+                        let (_, notice, notice_clip) = large[1];
+                        let (_, label, _) = large[2];
+                        let root = opener().with(("keyboard-checklist", draft.opened));
+                        let row = draft.visible_rows.iter().find(|(item, _)| *item == first)
+                            .expect("full real focus row").1;
+                        assert_eq!(draft.focus.current, Some(first.id(root)));
+                        assert!(title_clip.contains_rect(title) && notice_clip.contains_rect(notice));
+                        assert!(title.bottom() <= notice.top() && notice.bottom() <= row.top());
+                        assert!(screen.contains_rect(row) && row.contains_rect(label));
+                        assert!(title_clip.right() - row.right() >= 3., "dedicated right gutter");
+
+                        // Retire a Back edge even on a neutral text reflow.
+                        assert!(!pass(&mut draft, 100, &[(Press::B, false)], vec![]).0);
+                        assert!(!pass(&mut draft, 100, &[], vec![]).0);
+                        let pos = draft.visible_rows.iter().find(|(item, _)| *item == first).unwrap().1.center();
+                        let touch = |pressed| vec![
+                            egui::Event::Touch {
+                                device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                                phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                                pos, force: None,
+                            },
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                            },
+                        ];
+                        assert!(!pass(&mut draft, 100, &[], touch(true)).0);
+                        assert!(!pass(&mut draft, 150, &[(Press::B, false)], touch(false)).0);
+                        assert_eq!(draft.values.next, edited);
+                        assert!(!pass(&mut draft, 150, &[], vec![]).0);
+
+                        let row = draft.visible_rows.iter().find(|(item, _)| *item == first).unwrap().1;
+                        let gutter = pos2(row.right() + 0.5, row.center().y);
+                        let edge = |pressed| vec![
+                            egui::Event::PointerMoved(gutter),
+                            egui::Event::PointerButton {
+                                pos: gutter, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                            },
+                        ];
+                        assert!(!pass(&mut draft, 150, &[], edge(true)).0);
+                        assert!(!pass(&mut draft, 150, &[], edge(false)).0);
+                        assert_eq!(draft.values.next, edited);
+                        assert!(pass(&mut draft, 150, &[(Press::B, false)], vec![]).0);
+
+                        let mut actual = before.clone();
+                        let mut attempts = 0;
+                        assert_eq!(draft.finish_back(ctx.cumulative_frame_nr(), &mut actual, |old, next| {
+                            attempts += 1;
+                            assert_eq!(old, &before);
+                            assert_eq!(next, &edited);
+                            Err(std::io::ErrorKind::PermissionDenied.into())
+                        }), SaveDisposition::Keep);
+                        assert_eq!(attempts, 1);
+                        assert_eq!(actual, before);
+                        assert_eq!(draft.values.next, edited);
+                    }
+                }
+            });
+        }
+    }
 }

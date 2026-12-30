@@ -11,32 +11,42 @@ const MODES: [u8; 4] = [0, 1, 2, 3];
 const NEVER: u8 = 1;
 
 fn mode_label(mode: u8) -> &'static str {
-    match mode {
-        0 => t!("Default"),
-        1 => t!("Never"),
-        2 => t!("Confirmed friends only"),
-        3 => t!("Always"),
-        _ => t!("Unavailable"),
-    }
+    mode_label_for(mode, i18n::language())
 }
 
-fn offered_modes(view: NetworkShareView) -> &'static [u8] {
-    // An unpublished cached preference is not proof of the live permission.
-    // Only Never can safely be selected without that baseline.
-    if selected_mode(view).is_some() { &MODES } else { &[NEVER] }
+fn mode_label_for(mode: u8, lang: i18n::Lang) -> &'static str {
+    i18n::tr_for_language(lang, match mode {
+        0 => "Default",
+        1 => "Never",
+        2 => "Confirmed friends only",
+        3 => "Always",
+        _ => "Unavailable",
+    })
+}
+
+fn offered_modes(view: NetworkShareView) -> impl Iterator<Item = u8> {
+    // An unpublished cache cannot authorize broadening. While a write is
+    // pending, only strict narrowing is a choice; selecting the current
+    // mode to cancel is reserved for the explicit Cancel action.
+    let published = selected_mode(view).is_some();
+    MODES.into_iter().filter(move |&mode| {
+        (published || mode == NEVER)
+            && (view.pending.is_none()
+                || (mode != view.mode && !network_share_requires_confirmation(view.mode, mode)))
+    })
 }
 
 fn mode_pick(view: NetworkShareView, change: ChoiceChange) -> Option<u8> {
     let ChoiceChange::Pick(index) = change else { return None };
-    offered_modes(view).get(index).copied()
+    offered_modes(view).nth(index)
 }
 
-fn offer_entries(shown: Shown) -> impl Iterator<Item = (String, String)> {
-    offered_modes(shown.view).iter().copied().map(move |mode| {
+fn offer_entries(shown: Shown, lang: i18n::Lang) -> impl Iterator<Item = (String, String)> {
+    offered_modes(shown.view).map(move |mode| {
         // The listed picker refreshes its callback by comparing these keys.
-        // Exclude account data; the process-local offer changes on any scope
-        // or readback discontinuity, even when the two labels are identical.
-        (format!("network-privacy:{}:{mode}", shown.offer), mode_label(mode).to_owned())
+        // Exclude account data; a scope or readback discontinuity changes the
+        // process-local offer even when the available labels are identical.
+        (format!("network-privacy:{}:{mode}", shown.offer), mode_label_for(mode, lang).to_owned())
     })
 }
 
@@ -203,7 +213,7 @@ fn accept_choice(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     let relaxation = network_share_requires_confirmation(shown.view.mode, desired);
     let (review, apply) = ctx.data_mut(|data| {
         let mut gate = data.get_temp::<Gate>(id).unwrap_or_default();
-        let offered = key != KEY || (gate.confirmation.is_none() && offered_modes(shown.view).contains(&desired));
+        let offered = key != KEY || (gate.confirmation.is_none() && offered_modes(shown.view).any(|mode| mode == desired));
         let accepted = gate.accept(shown, actual, allowed && offered);
         let review = accepted && relaxation && gate.stage(shown, desired);
         let apply = accepted && !relaxation;
@@ -224,14 +234,23 @@ fn accept_choice(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
 }
 
 fn note(view: Option<NetworkShareView>) -> String {
-    let mut text = t!("Allow games to share my IP address using Steam Networking for faster connections.").to_owned();
+    note_for(view, i18n::language())
+}
+
+fn note_for(view: Option<NetworkShareView>, lang: i18n::Lang) -> String {
+    let tr = |key| i18n::tr_for_language(lang, key);
+    let mut text = tr("Allow games to share my IP address using Steam Networking for faster connections.").to_owned();
     text.push(' ');
-    text.push_str(t!("Applies only to future managed game launches; existing privacy protections still apply."));
+    text.push_str(tr("Applies only to future managed game launches; existing privacy protections still apply."));
     let state = match view {
-        None => Some(t!("Unavailable")),
-        Some(view) if view.pending.is_some() => Some(t!("Pending")),
-        Some(view) if view.failed.is_some() => Some(t!("Failed")),
-        Some(view) if !view.published => Some(t!("Unavailable")),
+        None => Some(tr("Unavailable")),
+        Some(view) if view.pending.is_some() => {
+            text.push_str(" · ");
+            text.push_str(tr("Saving settings…"));
+            Some(tr("Pending"))
+        }
+        Some(view) if view.failed.is_some() => Some(tr("Failed")),
+        Some(view) if !view.published => Some(tr("Unavailable")),
         Some(_) => None,
     };
     if let Some(state) = state { text.push_str(" · "); text.push_str(state); }
@@ -239,10 +258,38 @@ fn note(view: Option<NetworkShareView>) -> String {
 }
 
 fn observed_mode(view: NetworkShareView) -> &'static str {
-    // The proposed option is never used as the current value. When a safe
-    // narrowing is applied by the backend immediately, keep its actual value
-    // and the separate Failed/Pending status rather than undoing protection.
-    selected_mode(view).map_or_else(|| t!("Unavailable"), |index| mode_label(MODES[index]))
+    observed_mode_for(view, i18n::language())
+}
+
+fn observed_mode_for(view: NetworkShareView, lang: i18n::Lang) -> &'static str {
+    // Never render an unconfirmed proposal as the actual mode.
+    selected_mode(view).map_or_else(
+        || i18n::tr_for_language(lang, "Unavailable"),
+        |index| mode_label_for(MODES[index], lang),
+    )
+}
+
+fn picker_row(shown: Shown, lang: i18n::Lang) -> Row {
+    let view = shown.view;
+    let label = i18n::tr_for_language(lang, "Steam Networking");
+    let value = observed_mode_for(view, lang);
+    let note = note_for(Some(view), lang);
+    let entries: Vec<_> = offer_entries(shown, lang).collect();
+    if entries.is_empty() {
+        // No action means no focusable dead combobox. Keep the actual value and
+        // save status visible; the explicit Cancel row has its own authority.
+        return Row::Info { label: label.into(), value: format!("{value} · {note}") };
+    }
+    let selected = selected_mode(view).and_then(|index| {
+        offered_modes(view).position(|mode| mode == MODES[index])
+    });
+    choice(KEY, label, &note, value.into(),
+        selected == Some(0), selected == Some(entries.len() - 1),
+        keyed_menu_step(entries, selected, move |bp, f, ctx, change| {
+            if let Some(desired) = mode_pick(shown.view, change) {
+                accept_choice(bp, f, ctx, shown, KEY, desired);
+            }
+        }))
 }
 
 fn selected_mode(view: NetworkShareView) -> Option<usize> {
@@ -320,20 +367,19 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         rows.push(unavailable_row());
         return;
     };
-    if confirmation.is_some() {
+    let row = if confirmation.is_some() {
         // The explicit review owns Cancel/Back; do not let a second picker
         // open behind it and compete for the same Back edge.
-        rows.push(Row::Info { label: t!("Steam Networking").into(), value: note(Some(view)) });
+        Row::Info { label: t!("Steam Networking").into(), value: note(Some(view)) }
     } else {
-        let selected = selected_mode(view);
-        rows.push(choice(KEY, t!("Steam Networking"), &note(Some(view)), observed_mode(view).into(),
-            selected == Some(0), selected == Some(MODES.len() - 1),
-            keyed_menu_step(offer_entries(shown), selected, move |bp, f, ctx, change| {
-                if let Some(desired) = mode_pick(shown.view, change) {
-                    accept_choice(bp, f, ctx, shown, KEY, desired);
-                }
-            })));
+        picker_row(shown, i18n::language())
+    };
+    if matches!(&row, Row::Info { .. }) {
+        // Invalidate a retained sheet before it can consume the old indices.
+        bp.settings.listed_dropdown.retire_row(OVERLAY, row_id(KEY));
     }
+    rows.push(row);
+
     if shown.blocked && !down { ctx.request_repaint(); }
     if view.pending.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(250)); }
 
@@ -509,7 +555,7 @@ mod tests {
             let initial = gate.present(Some(v), frame, live, false, false, true, false).unwrap();
             let mut dropdown = ListedDropdown::default();
             let mut route = |shown: Shown, open| {
-                let step = keyed_menu_step(offer_entries(shown), selected_mode(shown.view), |_, _, _, _| {});
+                let step = keyed_menu_step(offer_entries(shown, i18n::language()), selected_mode(shown.view), |_, _, _, _| {});
                 let origin = ListedChoiceOrigin { section: OVERLAY, row: row_id(KEY),
                     title: t!("Steam Networking").into(), value: observed_mode(shown.view).into(),
                     options: step.menu.clone().unwrap() };
@@ -561,7 +607,7 @@ mod tests {
     fn m26l_network_privacy_unpublished_recovery_never_selects_cached_broader_intent() {
         for mode in MODES {
             let unavailable = NetworkShareView { mode, failed: Some(3), ..Default::default() };
-            assert_eq!(offered_modes(unavailable), &[NEVER]);
+            assert_eq!(offered_modes(unavailable).collect::<Vec<_>>(), [NEVER]);
             assert_eq!(selected_mode(unavailable), None);
             assert_eq!(mode_pick(unavailable, ChoiceChange::Pick(0)), Some(NEVER));
             assert_eq!(mode_pick(unavailable, ChoiceChange::Pick(1)), None);
@@ -571,9 +617,121 @@ mod tests {
             assert!(note(Some(unavailable)).ends_with(t!("Failed")));
         }
         let reopened = NetworkShareView { mode: NEVER, published: true, failed: Some(3), ..Default::default() };
-        assert_eq!(offered_modes(reopened), &MODES);
+        assert_eq!(offered_modes(reopened).collect::<Vec<_>>(), MODES);
         assert_eq!(retry_target(reopened), Some(3));
         assert!(network_share_requires_confirmation(reopened.mode, retry_target(reopened).unwrap()));
+    }
+
+    #[test]
+    fn w53_network_privacy_pending_picker_lists_only_actionable_modes() {
+        use crate::bigpicture::settings::dropdowns::SettingsDropdownFrame;
+
+        let never = NetworkShareView { mode: NEVER, published: true, ..Default::default() };
+        let no_action = NetworkShareView { pending: Some(3), ..never };
+        let narrower = NetworkShareView { mode: 2, ..no_action };
+        assert_eq!(pending_action(no_action), Some(CANCEL));
+        assert_eq!(pending_action(narrower), Some(CANCEL));
+        assert_eq!(pending_action(NetworkShareView { pending: Some(NEVER), ..never }), None);
+        assert_eq!(mode_pick(no_action, ChoiceChange::Pick(0)), None);
+        assert_eq!(mode_pick(narrower, ChoiceChange::Pick(0)), Some(NEVER));
+        assert_eq!(mode_pick(narrower, ChoiceChange::Pick(1)), None);
+        assert_eq!(mode_pick(NetworkShareView { published: false, ..narrower }, ChoiceChange::Pick(0)), Some(NEVER));
+
+        let failed = NetworkShareView { failed: Some(3), ..never };
+        let saved = NetworkShareView { mode: 3, ..never };
+        assert_eq!(pending_action(failed), Some(RETRY));
+        assert_eq!(pending_action(saved), None);
+        for (lang, scale) in [(i18n::Lang::SimplifiedChinese, 1.0), (i18n::Lang::French, 1.5)] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1090.0, 750.0));
+            let mut dropdown = ListedDropdown::default();
+            let mut gate = Gate::default();
+            let v = visit(7, 8);
+            let mut time = 0.0;
+
+            // Feed the production Settings row into its actual retained sheet
+            // renderer, not an imitation or an account-backed writer.
+            let mut drive = |view, open, select, events: Vec<egui::Event>, expected: &[u8]| {
+                time += 0.25;
+                let mut result = None;
+                let mut offer = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), time: Some(time), events,
+                    ..Default::default()
+                }, |ui| {
+                    let ctx = ui.ctx();
+                    let (down, edge) = ctx.input(|i| (i.pointer.primary_down(),
+                        i.pointer.primary_pressed() || i.pointer.primary_released()));
+                    let shown = gate.present(Some(v), ctx.cumulative_frame_nr(), view,
+                        down, edge, true, false).unwrap();
+                    offer = Some(shown);
+                    match picker_row(shown, lang) {
+                        Row::Info { label, value } => {
+                            assert!(expected.is_empty());
+                            assert_eq!(label, i18n::tr_for_language(lang, "Steam Networking"));
+                            assert!(value.starts_with(observed_mode_for(view, lang)));
+                            assert!(value.contains(i18n::tr_for_language(lang, "Saving settings…")));
+                            assert!(value.ends_with(i18n::tr_for_language(lang, "Pending")));
+                            dropdown.retire_row(OVERLAY, row_id(KEY));
+                        }
+                        Row::Choice { label, note, value, step, .. } => {
+                            let options = step.menu.clone().expect("a live picker has at least one option");
+                            assert_eq!(options.entries.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>(),
+                                expected.iter().map(|&mode| mode_label_for(mode, lang)).collect::<Vec<_>>());
+                            assert_eq!(options.selected, expected.iter().position(|&mode| mode == view.mode));
+                            assert_eq!(value, observed_mode_for(view, lang));
+                            if view.pending.is_some() {
+                                assert!(note.contains(i18n::tr_for_language(lang, "Saving settings…")));
+                            }
+                            let origin = ListedChoiceOrigin { section: OVERLAY, row: row_id(KEY), title: label, value, options };
+                            dropdown.route_row(ctx, origin, step, open);
+                        }
+                        _ => panic!("network privacy row acquired an unexpected action"),
+                    }
+                    let input = SettingsDropdownFrame { confirm: select, ..Default::default() };
+                    result = dropdown.draw(ui, screen, scale, &input, None)
+                        .map(|(section, source, pick)| {
+                            assert_eq!((section, source), (OVERLAY, row_id(KEY)));
+                            pick.map(|(_, index)| mode_pick(shown.view, ChoiceChange::Pick(index))
+                                .expect("draw can only return a currently actionable index"))
+                        });
+                    if result.flatten().is_some() {
+                        assert!(gate.accept(shown, view, true));
+                    }
+                });
+                textures.finish(&mut out);
+                (result, offer.unwrap())
+            };
+
+            drive(never, true, false, vec![], &MODES);
+            let (_, ready) = drive(never, false, false, vec![], &MODES);
+            let pos = screen.center();
+            let edge = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            // A full old gesture and confirm on the readback-change frame cannot
+            // select the old wider entry or reach any policy callback.
+            let (stale, blocked) = drive(no_action, true, true, vec![edge(true), edge(false)], &[]);
+            assert_eq!(stale, Some(None));
+            assert_ne!(ready.offer, blocked.offer);
+            assert_eq!(drive(no_action, true, true, vec![], &[]).0, None);
+
+            // A new sheet for Friends -> pending Always really paints only Never.
+            assert_eq!(drive(narrower, true, false, vec![], &[NEVER]).0, None);
+            drive(narrower, false, false, vec![], &[NEVER]);
+            assert_eq!(drive(narrower, false, true, vec![], &[NEVER]).0, Some(Some(NEVER)));
+
+            drive(narrower, true, false, vec![], &[NEVER]);
+            let (_, old) = drive(narrower, false, false, vec![], &[NEVER]);
+            let (retired, new) = drive(failed, false, true, vec![], &MODES);
+            assert_eq!(retired, Some(None));
+            assert_ne!(old.offer, new.offer);
+            drive(failed, true, false, vec![], &MODES);
+            drive(failed, false, false, vec![], &MODES);
+            assert_eq!(drive(saved, false, true, vec![], &MODES).0, Some(None));
+        }
     }
 
     #[test]
