@@ -80,12 +80,15 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
         let frame = downloads.native_queue_frame(state);
         let held = &state.held;
         let show_bits = downloads.tv_settings().show_bits;
-        read_snapshot_with_results(
+        read_snapshot_with_results_and_waiting(
             state,
             super::super::security::personal_scope(state).is_some(),
             frame.as_ref(),
             crate::builtin::downloads::held_ui::warning(held),
-            || fold_holds(held.rows.iter().map(|row| (row.request.app_id, hold_tag(&row.reason)))),
+            || fold_holds(held.rows.iter().map(|row| (
+                row.request.app_id,
+                hold_tag_for_row(held, state.steam_id, state.launch_epoch, row),
+            ))),
             |id| {
                 let error = held.paused.as_ref().filter(|(app, _)| *app == id);
                 let hint = PauseHint::from_snapshot(held.paused_for_game(id), error.is_some());
@@ -98,6 +101,7 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
             |bytes| observed_rate_label(bytes, show_bits),
             |job| downloads.native_throughput(state, job).and_then(|view| view.rates),
             |app| downloads.native_queue_terminal_result(state, app),
+            |app| held.free_tool_waiting_membership(state.steam_id, state.launch_epoch, app),
         )
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -124,7 +128,7 @@ fn read_snapshot(
         |app| frame.and_then(|f| f.last_result).filter(|r| r.app == app))
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 fn read_snapshot_with_results(
     state: &client::State,
     account_confirmed: bool,
@@ -135,6 +139,34 @@ fn read_snapshot_with_results(
     rate: impl Fn(u64) -> String,
     fresh_rates: impl FnOnce(&crate::builtin::downloads::NativeTransfer) -> Option<(u64, u64)>,
     receipt: impl Fn(AppId) -> Option<crate::builtin::downloads::NativeTransferResult>,
+) -> Vec<Row> {
+    read_snapshot_with_results_and_waiting(
+        state,
+        account_confirmed,
+        frame,
+        warning,
+        held_rows,
+        pause,
+        rate,
+        fresh_rates,
+        receipt,
+        |_| false,
+    )
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn read_snapshot_with_results_and_waiting(
+    state: &client::State,
+    account_confirmed: bool,
+    frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
+    warning: Option<&str>,
+    held_rows: impl FnOnce() -> BTreeMap<AppId, HoldTag>,
+    pause: impl FnOnce(AppId) -> PauseHint,
+    rate: impl Fn(u64) -> String,
+    fresh_rates: impl FnOnce(&crate::builtin::downloads::NativeTransfer) -> Option<(u64, u64)>,
+    receipt: impl Fn(AppId) -> Option<crate::builtin::downloads::NativeTransferResult>,
+    waiting_membership: impl Fn(AppId) -> bool,
 ) -> Vec<Row> {
     // A Held event carries an owner, not an authentication generation. Before
     // the new account receipt, it could be mistaken for the old same-owner
@@ -162,7 +194,7 @@ fn read_snapshot_with_results(
         pause: pause(id).qualified(sampled),
     });
     let held = held_rows();
-    let rows = project_with_terminal(state, &held, worker, mode, &frame.upcoming, |d| {
+    let rows = project_with_terminal_and_waiting(state, &held, worker, mode, &frame.upcoming, |d| {
         let r = receipt(d.app_id)?;
         if r.job == 0 || state.steam_id == 0 || state.launch_epoch == 0
             || (r.owner, r.login_epoch, r.app) != (state.steam_id, state.launch_epoch, d.app_id)
@@ -180,7 +212,7 @@ fn read_snapshot_with_results(
                     format!("{} · {}", t!("The last download did not finish."), issue.label())),
             Outcome::Cancelled => t!("Download canceled.").to_owned(),
         })
-    }, rate, sampled);
+    }, rate, sampled, waiting_membership);
     disclose_warning(rows, warning, mode == SnapshotMode::Ready, state.online())
 }
 
@@ -360,7 +392,22 @@ enum HoldTag {
     #[cfg(test)]
     Generic,
     Waiting, Paused, PausedFailure, PausedFailureStorage(StorageIssue), Failed, Storage,
-    StorageKnown(StorageIssue), Legacy, NotReady, ReleaseChanged, Unknown,
+    StorageKnown(StorageIssue), Legacy, NotReady,
+    FreeToolLicense(client::download::FreeToolLicenseState),
+    ReleaseChanged, Unknown,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn hold_tag_for_row(
+    held: &client::download::held::Queue,
+    owner: model::SteamId,
+    epoch: u64,
+    row: &client::download::held::Row,
+) -> HoldTag {
+    if let Some(state) = held.free_tool_hold_state(owner, epoch, row) {
+        return HoldTag::FreeToolLicense(state);
+    }
+    hold_tag(&row.reason)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -383,6 +430,85 @@ fn hold_tag(reason: &client::download::held::Reason) -> HoldTag {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn free_tool_license_detail(
+    state: client::download::FreeToolLicenseState,
+    lang: i18n::Lang,
+) -> &'static str {
+    use client::download::FreeToolLicenseState as S;
+    match (state, lang) {
+        (S::AwaitingMembership, i18n::Lang::SimplifiedChinese) => {
+            "正在等待独立的 Steam 许可收据（尚未确认拥有）。"
+        }
+        (S::AwaitingMembership, i18n::Lang::French) => {
+            "En attente d’un reçu de licence Steam indépendant (possession non confirmée)."
+        }
+        (S::AwaitingMembership, i18n::Lang::Spanish) => {
+            "Esperando un recibo independiente de licencia de Steam (propiedad no confirmada)."
+        }
+        (S::AwaitingMembership, i18n::Lang::Russian) => {
+            "Ожидание независимого подтверждения лицензии Steam (владение не подтверждено)."
+        }
+        (S::AwaitingMembership, i18n::Lang::English) => {
+            "Waiting for an independent Steam license receipt (ownership not confirmed)."
+        }
+        (S::Refused, i18n::Lang::SimplifiedChinese) => {
+            "Steam 拒绝了免费工具许可请求（尚未拥有，不会自动重发请求）。"
+        }
+        (S::Refused, i18n::Lang::French) => {
+            "Steam a refusé la demande de licence gratuite (non possédé ; aucune nouvelle tentative automatique)."
+        }
+        (S::Refused, i18n::Lang::Spanish) => {
+            "Steam rechazó la solicitud de licencia gratuita (no en propiedad; sin reintento automático)."
+        }
+        (S::Refused, i18n::Lang::Russian) => {
+            "Steam отклонил запрос бесплатной лицензии (не в библиотеке; повторный запрос не отправляется)."
+        }
+        (S::Refused, i18n::Lang::English) => {
+            "Free license request was refused by Steam (not owned; no automatic retry)."
+        }
+        (S::TimedOut, i18n::Lang::SimplifiedChinese) => {
+            "等待独立的 Steam 许可收据超时（尚未确认拥有，不会自动重发请求）。"
+        }
+        (S::TimedOut, i18n::Lang::French) => {
+            "Délai dépassé en attendant le reçu de licence Steam (possession non confirmée ; aucune nouvelle tentative automatique)."
+        }
+        (S::TimedOut, i18n::Lang::Spanish) => {
+            "Tiempo de espera agotado para el recibo de licencia de Steam (propiedad no confirmada; sin reintento automático)."
+        }
+        (S::TimedOut, i18n::Lang::Russian) => {
+            "Истекло время ожидания подтверждения лицензии Steam (владение не подтверждено; повторный запрос не отправляется)."
+        }
+        (S::TimedOut, i18n::Lang::English) => {
+            "Timed out waiting for a Steam license receipt (ownership not confirmed; no automatic retry)."
+        }
+        (S::Unknown, i18n::Lang::SimplifiedChinese) => {
+            "免费工具许可请求结果未知（尚未确认拥有，不会自动重发请求）。"
+        }
+        (S::Unknown, i18n::Lang::French) => {
+            "Résultat inconnu pour la demande de licence gratuite (possession non confirmée ; aucune nouvelle tentative automatique)."
+        }
+        (S::Unknown, i18n::Lang::Spanish) => {
+            "Resultado desconocido de la solicitud de licencia gratuita (propiedad no confirmada; sin reintento automático)."
+        }
+        (S::Unknown, i18n::Lang::Russian) => {
+            "Результат запроса бесплатной лицензии неизвестен (владение не подтверждено; повторный запрос не отправляется)."
+        }
+        (S::Unknown, i18n::Lang::English) => {
+            "Free license request outcome is unknown (ownership not confirmed; no automatic retry)."
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn queued_free_tool_label(lang: i18n::Lang) -> String {
+    format!(
+        "{} · {}",
+        t!("Queued"),
+        free_tool_license_detail(client::download::FreeToolLicenseState::AwaitingMembership, lang),
+    )
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl HoldTag {
     fn label(self) -> String {
         let reason = match self {
@@ -400,6 +526,7 @@ impl HoldTag {
             // new controls; never return raw storage or transfer strings.
             Self::Legacy => t!("Original location unverified. Remove this task and choose a library again."),
             Self::NotReady => t!("Check your connection, game access and pending file operations."),
+            Self::FreeToolLicense(state) => free_tool_license_detail(state, i18n::language()),
             Self::ReleaseChanged => t!("Version changed or skipped. Check automatic updates or choose a new download."),
             Self::Unknown => t!("Unknown"),
         };
@@ -679,11 +806,22 @@ fn project_with_receipt(
         |d| trusts_terminal(d.app_id).then(|| terminal_label(d).to_owned()), rate, sampled)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 fn project_with_terminal(
     state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
     mode: SnapshotMode, queue_order: &[AppId], terminal: impl Fn(&DownloadStatus) -> Option<String>,
     rate: impl Fn(u64) -> String, sampled: Option<TransferReadback>,
+) -> Vec<Row> {
+    project_with_terminal_and_waiting(state, held, worker, mode, queue_order, terminal, rate, sampled, |_| false)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn project_with_terminal_and_waiting(
+    state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
+    mode: SnapshotMode, queue_order: &[AppId], terminal: impl Fn(&DownloadStatus) -> Option<String>,
+    rate: impl Fn(u64) -> String, sampled: Option<TransferReadback>,
+    waiting_membership: impl Fn(AppId) -> bool,
 ) -> Vec<Row> {
     // Held wins the ordinary row's display precedence, not the authority to
     // claim a complete queue. Check both observed queue views before either
@@ -745,8 +883,14 @@ fn project_with_terminal(
             Some(t!("Unknown").to_owned())
         } else if let Some(tag) = hold {
             Some(tag.label())
+        } else if queued {
+            Some(if waiting_membership(d.app_id) {
+                queued_free_tool_label(i18n::language())
+            } else {
+                t!("Queued").to_owned()
+            })
         } else {
-            queued.then(|| t!("Queued").to_owned())
+            None
         };
         if let Some(transfer) = transfer {
             value.push_str(&format!("\n{} · {transfer}", t!("Downloads")));
@@ -756,7 +900,12 @@ fn project_with_terminal(
     let queued: Vec<_> = queue_order.iter().copied().filter(|id| !held.contains_key(id))
         .filter(|&id| visible.insert(id)).collect();
     for id in queued.into_iter().take(LIMIT) {
-        out.push(app_readout(state, id, t!("Queued")));
+        let label = if waiting_membership(id) {
+            queued_free_tool_label(i18n::language())
+        } else {
+            t!("Queued").to_owned()
+        };
+        out.push(app_readout(state, id, label));
     }
     let suspended: Vec<_> = held.iter().map(|(&id, &tag)| (id, tag))
         .filter(|&(id, _)| visible.insert(id)).collect();
@@ -2301,6 +2450,119 @@ mod tests {
         state.download_queue = vec![10];
         let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown")), ("#10", t!("Queued"))]);
+    }
+
+    #[test]
+    fn m29d_free_tool_license_readout_distinguishes_waiting_refused_timeout_unknown_and_clears() {
+        use client::download::FreeToolLicenseState as S;
+        let state = session();
+        let not_ready = HoldTag::NotReady.label();
+        let waiting = HoldTag::FreeToolLicense(S::AwaitingMembership).label();
+        let refused = HoldTag::FreeToolLicense(S::Refused).label();
+        let timed_out = HoldTag::FreeToolLicense(S::TimedOut).label();
+        let unknown = HoldTag::FreeToolLicense(S::Unknown).label();
+
+        // All four free-tool projections are distinct from each other and from generic NotReady.
+        let labels = [&not_ready, &waiting, &refused, &timed_out, &unknown];
+        for i in 0..labels.len() {
+            for j in (i + 1)..labels.len() {
+                assert_ne!(labels[i], labels[j]);
+            }
+        }
+        for label in [&waiting, &refused, &timed_out, &unknown] {
+            assert!(label.starts_with(t!("On hold")));
+        }
+
+        // Queued row awaiting an independent membership receipt shows distinct waiting text,
+        // and returns to ordinary Queued once independent ownership clears the waiting flag.
+        let mut s = session();
+        s.launch_epoch = 4;
+        s.download_queue = vec![3029110, 400];
+        let awaiting_rows = project_with_terminal_and_waiting(
+            &s, &BTreeMap::new(), None, SnapshotMode::Ready, &s.download_queue,
+            |_| None, |_| unreachable!(), None, |id| id == 3029110,
+        );
+        let awaiting_view = read(&awaiting_rows);
+        assert_eq!(awaiting_view[1].0, "#3029110");
+        assert_ne!(awaiting_view[1].1, t!("Queued"));
+        assert!(awaiting_view[1].1.starts_with(t!("Queued")));
+        assert_eq!(awaiting_view[2], ("#400", t!("Queued")));
+
+        let cleared_rows = project_with_terminal_and_waiting(
+            &s, &BTreeMap::new(), None, SnapshotMode::Ready, &s.download_queue,
+            |_| None, |_| unreachable!(), None, |_| false,
+        );
+        assert_eq!(read(&cleared_rows)[1], ("#3029110", t!("Queued")));
+
+        // Held rows with Refused / TimedOut / Unknown render their typed causes.
+        let held = fold_holds([
+            (10, HoldTag::FreeToolLicense(S::Refused)),
+            (11, HoldTag::FreeToolLicense(S::TimedOut)),
+            (12, HoldTag::FreeToolLicense(S::Unknown)),
+            (13, HoldTag::NotReady),
+        ]);
+        let held_rows = project_details(&state, &held, None, |_| unreachable!());
+        let held_view = read(&held_rows);
+        assert_eq!(held_view[1], ("#10", refused.as_str()));
+        assert_eq!(held_view[2], ("#11", timed_out.as_str()));
+        assert_eq!(held_view[3], ("#12", unknown.as_str()));
+        assert_eq!(held_view[4], ("#13", not_ready.as_str()));
+    }
+
+    #[test]
+    fn m29d_offline_game_exit_clears_while_you_play_during_offline_and_reconnecting() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+        let mut state = session();
+        state.steam_id = 7;
+        state.launch_epoch = 12;
+        state.link = client::Link::Offline;
+        let paused_dl = DownloadStatus {
+            app_id: 41,
+            phase: Phase::Downloading,
+            downloaded: 30,
+            download_total: 100,
+            paused: true,
+            ..Default::default()
+        };
+        state.downloads.insert(41, paused_dl.clone());
+
+        // While gameplay pause owns the worker: shows "Downloads paused while you play".
+        let while_playing = active_with_hint(&paused_dl, false, PauseHint::Gameplay, &|_| unreachable!());
+        assert!(while_playing.contains(t!("Downloads paused while you play")));
+
+        // After the last game exits offline and gameplay marker is cleared:
+        // neither Offline nor Reconnecting shows "Downloads paused while you play".
+        let after_exit = active_with_hint(&paused_dl, false, PauseHint::None, &|_| unreachable!());
+        assert!(after_exit.contains(t!("Paused")));
+        assert!(!after_exit.contains(t!("Downloads paused while you play")));
+
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 5 };
+        let worker = NativeTransfer {
+            owner: 7,
+            login_epoch: 12,
+            app: 41,
+            job: 9,
+            metrics: transfer_readback(&paused_dl, false, None),
+            cancellable: true,
+            pausable: false,
+            resumable: true,
+        };
+        let frame = NativeQueueFrame {
+            worker: Some((41, 9)),
+            current: Some(worker),
+            upcoming: vec![],
+            queue_published: true,
+            catalog_ready: true,
+            last_result: None,
+        };
+        let reconnecting = reconnecting_rows(&state, Some(&frame), &|_| unreachable!());
+        let rows = read(&reconnecting);
+        assert_eq!(rows[0], (t!("Downloads"), t!("Reconnecting…")));
+        assert!(rows[1].1.contains(t!("Paused")));
+        assert!(!rows[1].1.contains(t!("Downloads paused while you play")));
+
+        // Storage pause keeps precedence over cleared gameplay marker.
+        assert_eq!(PauseHint::from_snapshot(false, true), PauseHint::Storage);
     }
 
 }
