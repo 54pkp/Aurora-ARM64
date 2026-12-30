@@ -4936,12 +4936,14 @@ mod w183_controller_hub_tests {
             assert!(matches!(&rows[2], Row::Info { label, value }
                 if label == t!("Layout description") && value == template.description(locale)));
             for (row, binding) in rows[3..3 + template.bindings.len()].iter().zip(&template.bindings) {
-                let expected_value = match &binding.click_action {
-                    Some(action) => format!("{:?} · {}", binding.mode, action),
-                    None => format!("{:?}", binding.mode),
-                };
+                let expected_value = super::super::controller::layout_preview_binding_value(binding);
+                let debug_mode = format!("{:?}", binding.mode);
+                let debug_leaked = binding.mode != client::pads::templates::BindingMode::Disabled
+                    && expected_value.contains(&debug_mode);
                 assert!(matches!(row, Row::Info { label, value }
-                    if label == binding.source.label(locale) && value == &expected_value));
+                    if label == binding.source.label(locale)
+                        && value == &expected_value
+                        && !debug_leaked));
             }
             let tail = &rows[3 + template.bindings.len()..];
             assert!(matches!(&tail[0], Row::Info { label, value }
@@ -4952,6 +4954,185 @@ mod w183_controller_hub_tests {
                     t!("Game"), t!("Controller"), t!("Browse Layouts"), t!("Local Layouts"), t!("Saved Layouts"))));
             assert!(matches!(&tail[2], Row::Toggle { key, enabled: true, .. }
                 if key == "ctrl-hub-face-layout"));
+        }
+    }
+
+    #[test]
+    fn m29i_global_layout_preview_translates_all_templates_across_five_locales_and_preserves_unknown_tokens() {
+        use client::pads::templates::{BindingMode, InputBinding, InputSource};
+
+        struct LangGuard(i18n::Lang);
+        impl Drop for LangGuard {
+            fn drop(&mut self) {
+                i18n::set_language(self.0);
+            }
+        }
+        let _guard = LangGuard(i18n::language());
+
+        const RAW_KNOWN_TOKENS: [&str; 7] = [
+            "right_stick_click",
+            "mouse_left",
+            "mouse_right",
+            "camera_reset",
+            "left_shift",
+            "space_enter_esc_tab",
+            "enter_back_tab_refresh",
+        ];
+
+        for lang in i18n::Lang::ALL {
+            i18n::set_language(lang);
+            let locale = lang.code();
+            for t in Template::ALL {
+                let rows = hub_rows(HubProfile::SteamOs, HubPane::Layout, t, &Default::default());
+                let template = t.template();
+                assert_eq!(rows.len(), 6 + template.bindings.len(), "row count for {t:?} in {locale}");
+                let action_keys: Vec<_> = rows.iter().filter_map(|r| match r {
+                    Row::Button { key, .. } | Row::Choice { key, .. } | Row::Toggle { key, .. } => Some(key.as_str()),
+                    _ => None,
+                }).collect();
+                assert_eq!(action_keys, [HUB_BACK, "ctrl-hub-template", "ctrl-hub-face-layout"]);
+                for (row, binding) in rows[3..3 + template.bindings.len()].iter().zip(&template.bindings) {
+                    let Row::Info { label, value } = row else {
+                        panic!("expected read-only info row for {t:?} {:?}", binding.source);
+                    };
+                    assert_eq!(label, binding.source.label(locale));
+                    let expected = super::super::controller::layout_preview_binding_value(binding);
+                    assert_eq!(value, &expected);
+                    assert!(!value.trim().is_empty());
+                    if binding.mode != BindingMode::Disabled {
+                        assert!(
+                            !value.contains(&format!("{:?}", binding.mode)),
+                            "debug BindingMode leaked in {locale}: {value}"
+                        );
+                    }
+                    for token in RAW_KNOWN_TOKENS {
+                        assert!(
+                            !value.contains(token),
+                            "raw click_action token `{token}` leaked in {locale}: {value}"
+                        );
+                    }
+                }
+            }
+            // Verify explicit locale-sensitive mode and click-action translations.
+            assert_eq!(
+                super::super::controller::layout_preview_binding_value(
+                    &InputBinding::simple(InputSource::LeftStick, BindingMode::JoystickMove)
+                ),
+                t!("Movement")
+            );
+            assert_eq!(
+                super::super::controller::layout_preview_binding_value(
+                    &InputBinding::new(InputSource::RightTrackpad, BindingMode::AsMouse, Some("mouse_left"), None)
+                ),
+                format!("{} · {}", t!("Mouse"), t!("Left mouse button"))
+            );
+            assert_eq!(
+                super::super::controller::layout_preview_binding_value(
+                    &InputBinding::simple(InputSource::FaceButtons, BindingMode::GameNativeDefault)
+                ),
+                t!("Game actions")
+            );
+        }
+
+        // Synthetic click / no-click / unknown / sanitized / blank token cases.
+        i18n::set_language(i18n::Lang::English);
+        assert_eq!(
+            super::super::controller::layout_preview_binding_value(
+                &InputBinding::simple(InputSource::LeftStick, BindingMode::JoystickMove)
+            ),
+            "Movement"
+        );
+        assert_eq!(
+            super::super::controller::layout_preview_binding_value(
+                &InputBinding::new(InputSource::RightTrackpad, BindingMode::JoystickCamera, Some("right_stick_click"), Some(100))
+            ),
+            "Camera · Right Stick Click"
+        );
+        assert_eq!(
+            super::super::controller::layout_preview_binding_value(
+                &InputBinding::new(InputSource::RightTrackpad, BindingMode::AsMouse, Some("mouse_right"), None)
+            ),
+            "Mouse · Right mouse button"
+        );
+        assert_eq!(
+            super::super::controller::layout_preview_binding_value(
+                &InputBinding::new(InputSource::RightTrackpad, BindingMode::JoystickCamera, Some("custom_chord_trigger"), None)
+            ),
+            "Camera · custom_chord_trigger"
+        );
+        assert_eq!(
+            super::super::controller::layout_preview_binding_value(
+                &InputBinding::new(InputSource::RightTrackpad, BindingMode::JoystickCamera, Some("  \u{202e}custom_token\n "), None)
+            ),
+            "Camera · custom_token"
+        );
+        assert_eq!(
+            super::super::controller::layout_preview_binding_value(
+                &InputBinding::new(InputSource::RightTrackpad, BindingMode::JoystickCamera, Some("  \u{202e}\t "), None)
+            ),
+            "Camera"
+        );
+    }
+
+    #[test]
+    fn m29i_global_layout_preview_ab_navigation_and_scroll_stable_at_100_125_150_zoom() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        for zoom in [1.0_f32, 1.25, 1.5] {
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            bp.scroller("rows").pos = 48.0 * zoom;
+            bp.scroller("rows").target = 48.0 * zoom;
+
+            // A: Controller root -> Controller hub Overview -> Button layout preview.
+            open_hub(&mut bp);
+            apply_controller_calibration_transition(&mut bp);
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id(HUB_BACK)));
+            bp.scroller("rows").pos = 24.0 * zoom;
+            bp.scroller("rows").target = 24.0 * zoom;
+            enter_hub_pane(&mut bp, HubPane::Layout);
+            apply_controller_calibration_transition(&mut bp);
+            assert_eq!(bp.settings.controller_hub.as_ref().map(|h| h.pane), Some(HubPane::Layout));
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id(HUB_BACK)));
+
+            // Layout measurement of every translated binding preview row at 100/125/150% scale.
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+            let content_width = 920.0;
+            for t in Template::ALL {
+                if let Some(hub) = bp.settings.controller_hub.as_mut() {
+                    hub.template = t;
+                }
+                let rows = hub_rows(HubProfile::SteamOs, HubPane::Layout, t, &Default::default());
+                let binding_count = t.template().bindings.len();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    for row in &rows[3..3 + binding_count] {
+                        let Row::Info { label, value } = row else {
+                            panic!("expected read-only binding preview row");
+                        };
+                        let layout = layout_steam_system_status(ui.painter(), label, value, content_width, zoom);
+                        assert!(layout.height.is_finite() && layout.height > 0.0);
+                        let value_galley = layout.value.as_ref().expect("rendered preview value");
+                        assert_eq!(value_galley.job.text, *value);
+                    }
+                });
+                out.textures_delta.clear();
+            }
+
+            // B: Layout preview -> Overview restores HUB_LAYOUT focus and scroll.
+            assert!(consume_active_settings_back(&mut bp));
+            apply_controller_calibration_transition(&mut bp);
+            assert_eq!(bp.settings.controller_hub.as_ref().map(|h| h.pane), Some(HubPane::Overview));
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id(HUB_LAYOUT)));
+            assert!((bp.scroller("rows").pos - 24.0 * zoom).abs() < 0.01);
+
+            // B: Overview -> Controller root restores HUB_ENTRY focus and scroll.
+            assert!(consume_active_settings_back(&mut bp));
+            apply_controller_calibration_transition(&mut bp);
+            assert!(bp.settings.controller_hub.is_none());
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id(HUB_ENTRY)));
+            assert!((bp.scroller("rows").pos - 48.0 * zoom).abs() < 0.01);
         }
     }
 

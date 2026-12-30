@@ -2210,6 +2210,68 @@ pub(super) fn hub_family_toggle(profile: HubProfile, cfg: &client::ControllerSet
     }
 }
 
+pub(super) fn layout_preview_mode_label(mode: client::pads::templates::BindingMode) -> &'static str {
+    use client::pads::templates::BindingMode;
+    match mode {
+        BindingMode::JoystickMove => t!("Movement"),
+        BindingMode::JoystickCamera => t!("Camera"),
+        BindingMode::AsMouse => t!("Mouse"),
+        BindingMode::DirectionalPad => t!("D-Pad"),
+        BindingMode::WasdKeys => "WASD",
+        BindingMode::ArrowKeys => t!("Arrow keys"),
+        BindingMode::StandardFaceButtons => t!("Xbox (ABXY)"),
+        BindingMode::NintendoSwappedFaceButtons => t!("Nintendo (BAYX)"),
+        BindingMode::KeyboardActions => t!("Keyboard"),
+        BindingMode::BrowserShortcuts => t!("Browser shortcuts"),
+        BindingMode::BrowserNavigation => t!("Browser navigation"),
+        BindingMode::MouseClicks => t!("Mouse buttons"),
+        BindingMode::ScrollWheel => t!("Scroll wheel"),
+        BindingMode::AnalogTriggers => t!("Triggers"),
+        BindingMode::ShoulderButtons => t!("Bumpers"),
+        BindingMode::GripModifiers => t!("Grip modifiers"),
+        BindingMode::GyroAsMouse => t!("Gyro as mouse"),
+        BindingMode::GyroAsJoystick => t!("Gyro as joystick"),
+        BindingMode::SystemMenu => t!("System menu"),
+        BindingMode::GameNativeDefault => t!("Game actions"),
+        BindingMode::Disabled => t!("Disabled"),
+    }
+}
+
+fn sanitize_preview_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub(super) fn layout_preview_click_action_label(action: &str) -> Option<String> {
+    let cleaned = sanitize_preview_token(action);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let label = match cleaned.as_str() {
+        "right_stick_click" => t!("Right Stick Click"),
+        "mouse_left" => t!("Left mouse button"),
+        "mouse_right" => t!("Right mouse button"),
+        "camera_reset" => t!("Camera reset"),
+        "left_shift" => t!("Left Shift"),
+        "space_enter_esc_tab" => t!("Space / Enter / Esc / Tab"),
+        "enter_back_tab_refresh" => t!("Enter / Back / Tab / Refresh"),
+        // Preserve unknown machine tokens verbatim (sanitized), never infer an assignment.
+        _ => return Some(cleaned),
+    };
+    Some(label.to_owned())
+}
+
+pub(super) fn layout_preview_binding_value(binding: &client::pads::templates::InputBinding) -> String {
+    let mode = layout_preview_mode_label(binding.mode);
+    match binding.click_action.as_deref().and_then(layout_preview_click_action_label) {
+        Some(action) => format!("{mode} · {action}"),
+        None => mode.to_owned(),
+    }
+}
+
 pub(super) fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads::templates::ControllerTemplateId,
     cfg: &client::ControllerSettings) -> Vec<Row> {
     use client::pads::templates::ControllerTemplateId;
@@ -2254,11 +2316,10 @@ pub(super) fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads
             rows.push(Row::Info { label: t!("Layout description").into(),
                 value: template.description(locale).into() });
             for binding in &template.bindings {
-                rows.push(Row::Info { label: binding.source.label(locale).into(),
-                    value: match &binding.click_action {
-                        Some(action) => format!("{:?} · {}", binding.mode, action),
-                        None => format!("{:?}", binding.mode),
-                    } });
+                rows.push(Row::Info {
+                    label: binding.source.label(locale).into(),
+                    value: layout_preview_binding_value(binding),
+                });
             }
             rows.push(controller_cloud_row());
             rows.push(controller_saved_layout_row());
