@@ -566,25 +566,24 @@ fn game_pipeline_intent_with_strict(raw: &str, strict: bool) -> PipelineIntent {
                 lsfg_disabled |= matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
             }
             "DISABLE_LSFG_VK" => {
-                fg |= v == "0";
-                lsfg_disabled |= v == "1";
+                fg |= matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
+                lsfg_disabled |= is_env_flag_enabled(Some(v));
             }
             "ENABLE_SGSR" | "ENABLE_LSFG_SGSR" => {
                 sgsr |= is_env_flag_enabled(Some(v));
                 sgsr_disabled |= matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
             }
             "DISABLE_LSFG_SGSR" => {
-                sgsr |= v == "0";
-                sgsr_disabled |= v == "1";
+                sgsr |= matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
+                sgsr_disabled |= is_env_flag_enabled(Some(v));
             }
             "LSFG_MULTIPLIER" => {
-                if let Some(m) = v.parse::<u8>().ok().filter(|m| (2..=4).contains(m)) {
+                if let Some(m) = (!v.is_empty()).then(|| parse_lsfg_multiplier(Some(v))).flatten() {
                     fg = true;
                     multiplier = Some(m);
-                    multiplier_disabled = false;
                 } else {
                     multiplier = None;
-                    multiplier_disabled = matches!(v, "0" | "1");
+                    multiplier_disabled |= v.parse::<u16>().is_ok_and(|m| m < 2);
                 }
             }
             "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" => {
@@ -597,8 +596,8 @@ fn game_pipeline_intent_with_strict(raw: &str, strict: bool) -> PipelineIntent {
                 vela |= is_env_flag_enabled(Some(v));
             }
             "DISABLE_VELA" => {
-                vela |= v == "0";
-                vela_disabled |= v == "1";
+                vela |= matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
+                vela_disabled |= is_env_flag_enabled(Some(v));
             }
             _ => {}
         }
@@ -2162,6 +2161,49 @@ mod w21_launch_scope_tests {
     }
 
     #[test]
+    fn m29yz_per_game_pipeline_clamps_multiplier_and_honors_boolean_disable_flags() {
+        use crate::bigpicture::frame_pacer::projected_output_excess;
+        for raw in ["6", "8", "300"] {
+            let intent = game_pipeline_intent_with_strict(
+                &format!("LSFG_MULTIPLIER={raw} %command%"), false);
+            assert_eq!(intent.configured(), ConfiguredPipeline::FrameGeneration(Some(4)));
+            assert!(intent.saved_label().contains("LSFG 4x"));
+            assert_eq!(projected_output_excess(Some(60), intent.multiplier,
+                Some(120_000), None), Some((60, 4, 120)));
+        }
+        for raw in ["abc", "-2", "0", "1"] {
+            let intent = game_pipeline_intent_with_strict(
+                &format!("LSFG_MULTIPLIER={raw} %command%"), false);
+            assert_eq!(intent.configured(), ConfiguredPipeline::None);
+            assert_eq!(intent.multiplier, None);
+        }
+        let unspecified = game_pipeline_intent_with_strict("ENABLE_LSFG_VK=1 %command%", false);
+        assert_eq!(unspecified.configured(), ConfiguredPipeline::FrameGeneration(None));
+        for val in ["1", "TRUE", "yes", "On"] {
+            for (enable, disable) in [("ENABLE_LSFG_VK", "DISABLE_LSFG_VK"),
+                ("ENABLE_LSFG_SGSR", "DISABLE_LSFG_SGSR"), ("ENABLE_VELA", "DISABLE_VELA")] {
+                let intent = game_pipeline_intent_with_strict(
+                    &format!("{enable}=1 {disable}={val} %command%"), false);
+                assert_eq!(intent.configured(), ConfiguredPipeline::None, "{disable}={val}");
+            }
+        }
+        for val in ["0", "FALSE", "no", "Off"] {
+            assert_eq!(game_pipeline_intent_with_strict(
+                &format!("DISABLE_LSFG_VK={val} %command%"), false).configured(),
+                ConfiguredPipeline::FrameGeneration(None));
+            for key in ["DISABLE_LSFG_SGSR", "DISABLE_VELA"] {
+                assert_eq!(game_pipeline_intent_with_strict(
+                    &format!("{key}={val} %command%"), false).configured(),
+                    ConfiguredPipeline::Upscale);
+            }
+        }
+        let coexist = game_pipeline_intent_with_strict(
+            "LSFG_MULTIPLIER=8 VELA_NPUSR=1 VELA_NPUFG=0 %command%", false);
+        assert!(coexist.lsfg && coexist.vela);
+        assert_eq!(coexist.configured(), ConfiguredPipeline::FrameGeneration(Some(4)));
+    }
+
+    #[test]
     fn w53_m28w_framegen_lifecycle_multiplier_and_exit_reset_prevent_stale_2x_leak() {
         use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -2215,6 +2257,14 @@ mod w21_launch_scope_tests {
         publish_pipeline_preference(&ctx, None, None, now);
         assert!(current_pipeline_preference(&ctx, scope_a, now).is_none());
         assert!(current_pipeline_preference(&ctx, scope_b, now).is_none());
+        let next = game_pipeline_intent_with_strict("LSFG_MULTIPLIER=300 %command%", false);
+        publish_pipeline_preference(&ctx, Some(scope_b), Some(next), now);
+        assert_eq!(current_pipeline_preference(&ctx, scope_b, now).unwrap().intent.unwrap().multiplier, Some(4));
+        let next_disabled = game_pipeline_intent_with_strict(
+            "ENABLE_LSFG_VK=1 DISABLE_LSFG_VK=TRUE %command%", false);
+        publish_pipeline_preference(&ctx, Some(scope_b), Some(next_disabled), now);
+        assert_eq!(current_pipeline_preference(&ctx, scope_b, now).unwrap().intent.unwrap().configured(),
+            ConfiguredPipeline::None);
 
         // 4. Producer receipts across launching -> running -> exit -> next game.
         let wall = UNIX_EPOCH + Duration::from_secs(500);
