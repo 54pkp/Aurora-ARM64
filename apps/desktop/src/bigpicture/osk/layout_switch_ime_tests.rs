@@ -207,3 +207,78 @@ fn w52_same_chat_close_reopens_selected_text_without_restoring_uncommitted_word(
     assert!(!state.selected_all);
     assert_eq!(state.caret, text.chars().count());
 }
+
+#[test]
+fn m25l_paged_candidate_replaces_one_mixed_selection() {
+    use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+    use egui::{Event, Key, Modifiers};
+
+    let event = |key, pressed, repeat| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat,
+        modifiers: Modifiers::NONE,
+    };
+    for (scale, scale_pct) in [(1.0, 100), (1.5, 150)] {
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        state.allow_pinyin(true);
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![Zh, En],
+            current_layout: Some(Zh),
+            scale_pct,
+            ..Default::default()
+        });
+        let target = Id::unique("m25l-mixed-phrase-selection");
+        let selected = "A\u{301}👩‍💻字";
+        let original = format!("前{selected}TAIL后");
+        let mut text = original.clone();
+        state.sync_target(target, &text);
+        state.caret = 1 + selected.chars().count();
+        state.chat_selection = Some(ChatSelection {
+            anchor: 1,
+            active: state.caret,
+            revision: Id::new(&text),
+        });
+
+        preedit(&mut state, "shi");
+        let tick = |state: &mut OskState, text: &mut String, now, events| {
+            frame(&ctx, state, target, text, scale, now, OskInput::default(), events)
+        };
+        assert!(tick(&mut state, &mut text, 2.0, vec![]).is_none());
+        assert!(tick(&mut state, &mut text, 2.1, vec![event(Key::ArrowRight, true, false)]).is_none());
+        assert_eq!(state.pinyin.page(), 2);
+        assert_eq!(text, original);
+        assert_eq!(state.activity_selection_range(&text), Some(1..state.caret));
+
+        let mut expected = state.pinyin.clone();
+        let word = expected.commit(0).expect("painted candidate on page 2");
+        let old_space = vec![
+            event(Key::Space, true, false), Event::Text(" ".into()),
+            event(Key::Space, true, true), Event::Text(" ".into()),
+            event(Key::Space, false, false),
+        ];
+        assert!(tick(&mut state, &mut text, 2.2, old_space).is_none());
+        assert_eq!(text, format!("前{word}TAIL后"));
+        assert_eq!(state.caret, 1 + word.chars().count());
+        assert_eq!(state.activity_selection_range(&text), None);
+        assert_eq!(state.pinyin.preedit(), expected.preedit());
+
+        // A Backspace that erased the last local syllable cannot continue into
+        // the selected word after the layout switch; a new press can edit it.
+        state.cancel_preedit();
+        preedit(&mut state, "n");
+        let edited = text.clone();
+        assert!(tick(&mut state, &mut text, 2.3, vec![event(Key::Backspace, true, false)]).is_none());
+        assert!(!state.composing());
+        state.switch_layout();
+        assert_eq!(state.current_language(), En);
+        assert!(tick(&mut state, &mut text, 2.4, vec![event(Key::Backspace, true, true)]).is_none());
+        assert_eq!(text, edited);
+        assert!(tick(&mut state, &mut text, 2.5, vec![event(Key::Backspace, false, false)]).is_none());
+        assert!(tick(&mut state, &mut text, 2.6, vec![event(Key::Backspace, true, false)]).is_none());
+        let (last, _) = word.char_indices().last().expect("nonempty Chinese candidate");
+        assert_eq!(text, format!("前{}TAIL后", &word[..last]));
+    }
+}
