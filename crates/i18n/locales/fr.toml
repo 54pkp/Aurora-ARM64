@@ -7682,3 +7682,6 @@
 "Rename not confirmed. Review the current collection to try again." = "Le renommage n’a pas été confirmé. Vérifiez la collection actuelle avant de réessayer."
 "Rename not confirmed. The original collection was removed." = "Le renommage n’a pas été confirmé. La collection d’origine a été supprimée."
 "Existing scoped controller bindings or selections cannot be safely carried to a new layout revision." = "Impossible de transférer en toute sécurité les affectations ou sélections de manette de ce contexte vers une nouvelle version de la configuration."
+"Changes apply when the game restarts.|controller" = "Les modifications prendront effet au redémarrage du jeu."
+"Discard|recording" = "Abandonner"
+"Me" = "Moi"

@@ -259,11 +259,7 @@
 
     let ctrl_label = policy.label();
     let override_title = format!("{name} · {}", t!("Steam Input"));
-    let restart = if i18n::language() == i18n::Lang::SimplifiedChinese {
-        "重启游戏后生效"
-    } else {
-        t!("Changes apply when the game restarts.")
-    };
+    let restart = t!("Changes apply when the game restarts.|controller");
     let steam_input_id = Id::unique(("bp-props-steam-input", id));
     let reason = if !policy_access || policy == PropertyInputPolicy::Unknown {
         Some(t!("Not verified"))

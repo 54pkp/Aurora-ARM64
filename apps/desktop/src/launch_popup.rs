@@ -957,14 +957,11 @@ fn submit_cloud_failure_offer(app: &mut SteamApp, instance: u64, ticket: &client
 }
 
 fn cloud_failure_action_label() -> &'static str {
-    if i18n::language() == i18n::Lang::SimplifiedChinese { "本次不使用 Steam 云启动" }
-    else { t!("Play without Steam Cloud this time") }
+    t!("Play without Steam Cloud this time")
 }
 
 fn cloud_failure_risk() -> &'static str {
-    if i18n::language() == i18n::Lang::SimplifiedChinese {
-        "本地存档可能不是最新版本。本次启动不会同步存档。"
-    } else { t!("Local saves may be older. This launch will not sync them.") }
+    t!("Local saves may be older. This launch will not sync them.")
 }
 
 fn native_failure_owner_current(popup: &LaunchPopup, state: &client::State) -> bool {

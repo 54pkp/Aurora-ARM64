@@ -25,3 +25,13 @@ test("interface language accepts Steam and regional names without accepting inhe
   assert.equal(translator("schinese", {Cancel: "返回"})("Cancel"), "返回");
   assert.equal(translator("unknown")("Cancel"), "Cancel");
 });
+
+test("sc_schinese and sc-schinese normalize to schinese and resolve zh-CN translations", () => {
+  for (const input of ["sc_schinese", "sc-schinese", " SC_SCHINESE "]) {
+    assert.equal(interfaceLanguage(input), "schinese");
+    assert.equal(translator(input)("Cancel"), catalog["zh-CN"]["Cancel"]);
+    assert.equal(translator(input)("Action failed"), catalog["zh-CN"]["Action failed"]);
+  }
+  assert.equal(interfaceLanguage("sc-IT"), "sc-it");
+  assert.equal(translator("sc-IT")("Cancel"), "Cancel");
+});

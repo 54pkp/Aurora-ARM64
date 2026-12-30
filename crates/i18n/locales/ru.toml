@@ -7805,3 +7805,6 @@
 "Rename not confirmed. Review the current collection to try again." = "Переименование не подтверждено. Проверьте текущую коллекцию перед новой попыткой."
 "Rename not confirmed. The original collection was removed." = "Переименование не подтверждено. Исходная коллекция удалена."
 "Existing scoped controller bindings or selections cannot be safely carried to a new layout revision." = "Привязки контроллера или выбранные для этой области параметры нельзя безопасно перенести в новую версию раскладки."
+"Changes apply when the game restarts.|controller" = "Изменения вступят в силу после перезапуска игры."
+"Discard|recording" = "Отменить изменения"
+"Me" = "Я"

@@ -1064,7 +1064,7 @@ fn friend_list(ui: &mut Ui, t: &Theme, state: &State, filter: &str, selected: Op
                 let off = p.state == PersonaState::Offline;
                 ui.add(egui::Label::new(w::text_medium(&p.name, 14.0, if off { t.text_faint } else { t.text })).truncate());
                 let status = if state.is_typing(p.steam_id) {
-                    "typing…".to_string()
+                    t!("typing…").to_string()
                 } else if let Some(m) = state.chats.get(&p.steam_id).and_then(|c| c.last()) {
                     super::chat_render::toast_preview(&m.text, &m.media)
                 } else {
