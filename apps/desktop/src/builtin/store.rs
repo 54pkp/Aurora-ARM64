@@ -3568,6 +3568,53 @@ pub(crate) fn article_review_url(target: &store::html::ArticleLink) -> Option<St
     ui::steam_text::validate_chat_url(raw).filter(|safe| safe == raw)
 }
 
+#[derive(Clone, Copy)]
+struct ArticleReviewFrame {
+    frame: u64,
+    rect: Rect,
+    opened: Option<u64>,
+}
+
+struct ArticleReviewAdvance {
+    id: egui::Id,
+    command: Option<egui::SetOpenCommand>,
+    confirmed: bool,
+}
+
+/// Egui 0.37's real pointer-click response reads Context::input. Observe
+/// every Context-dependent value *before* the non-reentrant data_mut lock.
+/// Use the same one sample to advance the review and toggle its popup.
+fn article_review_advance(response: &egui::Response) -> ArticleReviewAdvance {
+    let clicked = response.clicked();
+    let frame = response.ctx.cumulative_frame_nr();
+    let rect = response.interact_rect;
+    let id = response.id.with("review-frame");
+    let (opened, invalidated) = response.ctx.data_mut(|data| {
+        let previous = data.get_temp::<ArticleReviewFrame>(id);
+        let prior = previous.filter(|previous| {
+            previous.rect == rect
+                && (previous.frame == frame || previous.frame.checked_add(1) == Some(frame))
+        });
+        let opened = if clicked { Some(frame) } else { prior.and_then(|previous| previous.opened) };
+        let invalidated = prior.is_none() && previous.is_some_and(|previous| previous.opened.is_some());
+        data.insert_temp(id, ArticleReviewFrame { frame, rect, opened });
+        (opened, invalidated)
+    });
+    // A reflow/hidden interval cannot move an earlier confirmation onto the
+    // re-laid-out link. A real activation still opens a brand-new review
+    // (or toggles the existing popup closed), never confirms this frame.
+    let command = if clicked {
+        Some(egui::SetOpenCommand::Toggle)
+    } else if invalidated {
+        Some(egui::SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+    ArticleReviewAdvance {
+        id, command, confirmed: opened.is_some_and(|opened| opened < frame),
+    }
+}
+
 fn linked_article_desktop(
     ui: &mut Ui, t: &Theme, kind: store::html::ArticleTextKind,
     runs: &[store::html::ArticleRun], width: f32, ordinal: usize,
@@ -3586,20 +3633,13 @@ fn linked_article_desktop(
             { continue; }
             let id = ui.id().with(("article-link", ordinal, index, line, &galley.job.text, &span.target));
             let response = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let frame = ui.ctx().cumulative_frame_nr();
-            let review_id = id.with("review-frame");
-            let opened = ui.ctx().data_mut(|data| {
-                let prior = data.get_temp::<(u64, Option<u64>)>(review_id)
-                    .filter(|(last, _)| *last == frame || last.checked_add(1) == Some(frame))
-                    .and_then(|(_, opened)| opened);
-                let opened = if response.clicked() { Some(frame) } else { prior };
-                data.insert_temp(review_id, (frame, opened));
-                opened
-            });
-            let confirmed_frame = opened.is_some_and(|opened| opened < frame);
+            let review = article_review_advance(&response);
+            let review_id = review.id;
+            let confirmed_frame = review.confirmed;
             // The initial link activation only opens review. The popup shows
             // the literal target; a second explicit action may copy/open it.
-            egui::Popup::from_toggle_button_response(&response)
+            egui::Popup::from_response(&response)
+                .open_memory(review.command)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .width(360.0)
                 .show(|ui| {
@@ -3607,7 +3647,7 @@ fn linked_article_desktop(
                     ui.add(egui::Label::new(w::text(&url, 13.5, t.text_dim)).wrap());
                     if ui.add_enabled(confirmed_frame, egui::Button::new(t!("Copy link"))).clicked() {
                         ui.ctx().copy_text(url.clone());
-                        ui.ctx().data_mut(|data| data.remove::<(u64, Option<u64>)>(review_id));
+                        ui.ctx().data_mut(|data| data.remove::<ArticleReviewFrame>(review_id));
                         ui.close();
                     }
                     let blocked = crate::links::external_browser_blocked_in_session();
@@ -3617,11 +3657,11 @@ fn linked_article_desktop(
                         && let Some(current) = article_review_url(&span.target)
                     {
                         crate::links::open_http(&current);
-                        ui.ctx().data_mut(|data| data.remove::<(u64, Option<u64>)>(review_id));
+                        ui.ctx().data_mut(|data| data.remove::<ArticleReviewFrame>(review_id));
                         ui.close();
                     }
                     if ui.button(t!("Cancel")).clicked() {
-                        ui.ctx().data_mut(|data| data.remove::<(u64, Option<u64>)>(review_id));
+                        ui.ctx().data_mut(|data| data.remove::<ArticleReviewFrame>(review_id));
                         ui.close();
                     }
                 });
@@ -3658,6 +3698,73 @@ fn w41_linked_article_keeps_unicode_ranges_and_wraps_without_caption_url_inferen
             assert!(rects.iter().all(|r| r.is_positive() && r.right() <= galley.size().x + 1.0));
         }).textures_delta.clear();
     }
+}
+
+#[test]
+fn w52_native_article_real_click_review_requires_later_frame_and_reflow_retires_it() {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+    let ctx = egui::Context::default();
+    ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(900., 600.));
+    let original = Rect::from_min_size(pos2(60., 70.), vec2(180., 28.));
+    let reflowed = original.translate(vec2(0., 84.));
+    let id = egui::Id::new("w52-article-link-real-pointer");
+    let mut time = 0.;
+    let mut frame = |rect: Option<Rect>, events: Vec<Event>| {
+        time += 0.02;
+        let mut observed = (false, false, None);
+        let mut output = ctx.run_ui(RawInput {
+            screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+        }, |ui| {
+            let Some(rect) = rect else { return; };
+            let response = ui.interact(rect, id, Sense::click());
+            // This must be an actual pointer release recognized by egui,
+            // not a synthetic boolean that skips Response::clicked_by.
+            let real_click = response.clicked_by(PointerButton::Primary);
+            let review = article_review_advance(&response);
+            observed.0 = real_click;
+            observed.1 = review.confirmed;
+            egui::Popup::from_response(&response)
+                .open_memory(review.command)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .width(360.)
+                .show(|ui| {
+                    // No clipboard, browser, URL, transaction or effect.
+                    let button = ui.add_enabled(review.confirmed, egui::Button::new("Confirm fixture"));
+                    observed.2 = Some(button.enabled());
+                    assert!(!button.clicked(), "article activation must not confirm a popup");
+                });
+        });
+        output.textures_delta.clear();
+        observed
+    };
+    let pointer = |at, pressed| Event::PointerButton {
+        pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+
+    // Register the link on an earlier frame and use genuine press/release.
+    assert_eq!(frame(Some(original), vec![]), (false, false, None));
+    frame(Some(original), vec![Event::PointerMoved(original.center())]);
+    assert_eq!(frame(Some(original), vec![pointer(original.center(), true)]), (false, false, None));
+    assert_eq!(frame(Some(original), vec![pointer(original.center(), false)]),
+        (true, false, Some(false)), "the real release opens a disabled first-frame review");
+    assert_eq!(frame(Some(original), vec![]), (false, true, Some(true)));
+
+    // The same ID can move after a wrapped line/reflow. It must not borrow
+    // the old enabled review or allow a release from the prior geometry to
+    // confirm the new one.
+    assert_eq!(frame(Some(reflowed), vec![]), (false, false, None));
+    frame(Some(reflowed), vec![Event::PointerMoved(reflowed.center())]);
+    assert_eq!(frame(Some(reflowed), vec![pointer(reflowed.center(), true)]),
+        (false, false, None));
+    assert_eq!(frame(Some(reflowed), vec![pointer(reflowed.center(), false)]),
+        (true, false, Some(false)), "reflow requires a new independent review");
+    assert_eq!(frame(Some(reflowed), vec![]), (false, true, Some(true)));
+
+    // Hidden or absent link/visit loses the previous receipt even if the
+    // exact same painted identity and geometry come back later.
+    assert_eq!(frame(None, vec![]), (false, false, None));
+    assert_eq!(frame(Some(reflowed), vec![]), (false, false, None));
 }
 
 /// Lay out store HTML / Steam BBCode blocks.
