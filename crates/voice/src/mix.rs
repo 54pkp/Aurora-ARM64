@@ -63,6 +63,10 @@ struct QueuedPacket {
 
 struct Speaker {
     decoder: Option<Decoder>,
+    // Same stream only. Prepare storage on admitted ingress; retain it
+    // freshly reset across mute, silence and predictor discontinuities.
+    // An inactive allocation is never authority to start playout.
+    prepared_decoder: Option<Decoder>,
     queue: BTreeMap<u64, QueuedPacket>,
     last_mix: Option<Instant>,
     // Arrival of the real packet backing the current tail/predictor. Pulling
@@ -84,6 +88,7 @@ impl Speaker {
     fn new(gain: f32) -> Self {
         Self {
             decoder: None,
+            prepared_decoder: None,
             queue: BTreeMap::new(),
             last_mix: None,
             source_arrived: None,
@@ -100,24 +105,31 @@ impl Speaker {
         self.decoded.clear();
         self.concealed = 0;
         self.applied_gain = 0.0;
-        self.decoder = None;
+        if let Some(mut decoder) = self.decoder.take() {
+            // No predictor or sample from the retired segment may stay
+            // eligible for mixing. Reinitialize in place, not create/destroy
+            // another native decoder on this output tick.
+            if decoder.reset() {
+                self.prepared_decoder = Some(decoder);
+            } else {
+                tracing::debug!("voice: decoder reset failed");
+            }
+        }
         self.last_mix = None;
         self.source_arrived = None;
     }
     fn reset_decoder(&mut self) -> bool {
         self.clear_decode_state();
-        match Decoder::new() {
-            Ok(d) => {
-                self.decoder = Some(d);
-                true
-            }
-            Err(e) => {
-                tracing::debug!("voice: decoder reset: {e}");
-                self.discard_queue();
-                self.next = None;
-                false
-            }
+        self.decoder = self.prepared_decoder.take();
+        if self.decoder.is_none() {
+            // Allocation failure at ingress (or the in-place reset failed).
+            // Stay silent and preserve the existing fail-closed sequence
+            // retirement. A later admitted packet may prepare storage again.
+            self.discard_queue();
+            self.next = None;
+            return false;
         }
+        true
     }
     fn retire_sequence(&mut self, seq: u64) {
         self.played_through = Some(self.played_through.map_or(seq, |prior| prior.max(seq)));
@@ -162,6 +174,12 @@ impl Speaker {
             || self.queue.contains_key(&seq)
         {
             return;
+        }
+        if self.decoder.is_none() && self.prepared_decoder.is_none() {
+            match Decoder::new() {
+                Ok(d) => self.prepared_decoder = Some(d),
+                Err(e) => tracing::debug!("voice: prepare decoder: {e}"),
+            }
         }
         // Cache the bounded duration hint at admitted ingress, never on
         // every output tick. Readiness still requires a successful decode.
@@ -290,7 +308,7 @@ impl Speaker {
         };
         let mut pcm = [0f32; MAX_DECODED];
         let confirmed = !self.queue.is_empty();
-        let (n, arrived) = if let Some(mut packet) = self.queue.remove(&next) {
+        let (n, arrived) = if let Some(packet) = self.queue.get_mut(&next) {
             self.concealed = 0;
             let decoded = decoder.decode(&packet.payload, &mut pcm);
             if single_packet_start
@@ -304,12 +322,15 @@ impl Speaker {
                 }
                 packet.long_candidate = false;
                 packet.playout_samples = FRAME;
-                self.queue.insert(next, packet);
                 self.next = None;
                 self.clear_decode_state();
                 return false;
             }
-            (decoded, Some(packet.arrived))
+            // A failed lone trial updates the existing entry in place;
+            // removing/reinserting it could allocate a tree node on Pull.
+            let arrived = packet.arrived;
+            self.queue.remove(&next);
+            (decoded, Some(arrived))
         } else {
             self.concealed += 1;
             match next.checked_add(1).and_then(|n| self.queue.get(&n)) {
@@ -1589,6 +1610,89 @@ mod tests {
         mix.speakers.get_mut(&9).unwrap().decoded.extend([0.0625; FRAME]);
         assert_eq!(pull(&mut mix), [0.0625; FRAME]); // lone short packet cannot start
         assert!(mix.speakers[&7].decoded.is_empty());
+    }
+
+    #[test]
+    fn m28k_playout_ingress_reserves_and_reuses_decoder_across_personal_cuts() {
+        let a = packets(8);
+        let b = packets(6);
+        let start = Instant::now();
+        let tick = Duration::from_millis(20);
+        let mut both = Mixer::new(1.0);
+        let mut b_only = Mixer::new(1.0);
+        for seq in 0..2 {
+            both.push_or_discard(7, seq, &a[seq as usize], Some(start));
+            both.push_or_discard(8, seq, &b[seq as usize], Some(start));
+            b_only.push_or_discard(8, seq, &b[seq as usize], Some(start));
+        }
+        let id = both.speakers[&7].prepared_decoder.as_ref().unwrap().allocation_identity();
+        let other = both.speakers[&8].prepared_decoder.as_ref().unwrap().allocation_identity();
+        assert_ne!(id, other);
+        assert!(both.speakers[&7].decoder.is_none());
+        let capacity = both.speakers[&7].decoded.capacity();
+        assert!(capacity >= DECODE_CAPACITY);
+        let mut out = [0.0; FRAME];
+        let mut expected = [0.0; FRAME];
+        both.pull_at(&mut out, start);
+        b_only.pull_at(&mut expected, start);
+        assert!(rms(&out) > 0.0);
+        assert_eq!(both.speakers[&7].decoder.as_ref().unwrap().allocation_identity(), id);
+
+        // A's remaining queued/predictor audio cannot leak into B when A
+        // is muted; B's actual Opus and gain cadence must match in isolation.
+        both.set_muted(7, true);
+        assert!(both.speakers[&7].decoder.is_none());
+        assert!(both.speakers[&7].decoded.is_empty());
+        assert_eq!(both.speakers[&7].prepared_decoder.as_ref().unwrap().allocation_identity(), id);
+        for seq in 2..4 {
+            let at = start + tick * (seq - 1) as u32;
+            both.push_or_discard(7, seq, &a[seq as usize], Some(at));
+            both.push_or_discard(8, seq, &b[seq as usize], Some(at));
+            b_only.push_or_discard(8, seq, &b[seq as usize], Some(at));
+            both.pull_at(&mut out, at);
+            b_only.pull_at(&mut expected, at);
+            assert_eq!(out, expected);
+            assert_eq!(both.speakers[&8].decoder.as_ref().unwrap().allocation_identity(), other);
+        }
+        both.set_muted(7, false);
+        both.retain(&[7]); // B departed; no stale PCM/predictor may survive
+        assert!(!both.speakers.contains_key(&8));
+        let at = start + tick * 3;
+        both.push_or_discard(7, 3, &a[3], Some(at)); // already retired
+        both.push_or_discard(7, 4, &a[4], Some(at));
+        both.pull_at(&mut out, at);
+        assert_eq!(out, [0.0; FRAME]); // one short packet cannot start
+        both.push_or_discard(7, 5, &a[5], Some(at));
+        let mut fresh_a = Mixer::new(1.0);
+        for seq in 4..6 {
+            fresh_a.push_or_discard(7, seq, &a[seq as usize], Some(at));
+        }
+        for i in 0..2 {
+            both.pull_at(&mut out, at + tick * i);
+            fresh_a.pull_at(&mut expected, at + tick * i);
+            assert_eq!(out, expected, "reset speaker matches a fresh predictor");
+        }
+        let speaker = &both.speakers[&7];
+        assert_eq!(speaker.decoder.as_ref().unwrap().allocation_identity(), id);
+        assert_eq!(speaker.decoded.capacity(), capacity);
+        assert_eq!(speaker.played_through, Some(5));
+
+        // A sparse receive/output gap expires its old predictor without
+        // allocating a second decoder or letting PLC enter the new segment.
+        let resumed_at = at + tick * 2 + MAX_PLAYOUT_AGE;
+        both.pull_at(&mut out, resumed_at);
+        assert_eq!(out, [0.0; FRAME]);
+        assert_eq!(both.speakers[&7].prepared_decoder.as_ref().unwrap().allocation_identity(), id);
+        assert!(both.speakers[&7].decoder.is_none());
+        let mut after_gap = Mixer::new(1.0);
+        for seq in 6..8 {
+            both.push_or_discard(7, seq, &a[seq as usize], Some(resumed_at));
+            after_gap.push_or_discard(7, seq, &a[seq as usize], Some(resumed_at));
+        }
+        both.pull_at(&mut out, resumed_at);
+        after_gap.pull_at(&mut expected, resumed_at);
+        assert_eq!(out, expected);
+        assert_eq!(both.speakers[&7].decoder.as_ref().unwrap().allocation_identity(), id);
     }
 
     #[test]
