@@ -272,7 +272,10 @@ impl FamilyReadout {
         }
         if me.is_none()
             || self.receipt.as_ref().is_some_and(|r| Some(r.owner) != me)
-            || matches!(event, Event::Link(_) | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            // An Online->Online notification is not a disconnect. sync_scope
+            // already retired changes of owner, epoch or connection; a real
+            // offline/reconnecting event has no active account above.
+            || matches!(event, Event::LoggedIn { .. } | Event::LoggedOut { .. }
                 | Event::LoginFailed(_) | Event::Connecting | Event::ConnectionError { .. } | Event::LoginCancelled
                 | Event::FamilyAction(Ok(_)))
         {
@@ -1260,6 +1263,33 @@ mod tests {
             result: Ok(fixture("Original", 7)) }, Some(now), now);
         page.revoke();
         assert!(page.current(&state, now).is_none());
+    }
+
+    #[test]
+    fn w52_repeat_online_keeps_family_readout_but_reconnect_and_owner_change_do_not() {
+        let now = FamilyReceiptStamp::now();
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let mut p = FamilyReadout::default();
+        apply(&mut p, &mut state, login(7), None, now);
+        apply(&mut p, &mut state, Event::LaunchEpoch { owner: 7, epoch: 2 }, None, now);
+        apply(&mut p, &mut state, Event::Link(Link::Online), None, now);
+        assert!(p.begin_refresh(&state, now, false));
+        apply(&mut p, &mut state, Event::Family { steam_id: 7,
+            result: Ok(fixture("Fixture before disconnect", 7)) }, Some(now), now);
+        let has_title = |p: &mut FamilyReadout, state: &State|
+            english(|| p.rows(&ctx, state, now)).iter().any(|(k, _)| k == "Fixture before disconnect");
+        assert!(has_title(&mut p, &state));
+        apply(&mut p, &mut state, Event::Link(Link::Online), None, now);
+        assert!(has_title(&mut p, &state) && !p.begin_refresh(&state, now, false));
+        assert!(p.manual_wait(7, now).is_some());
+
+        apply(&mut p, &mut state, Event::Link(Link::Reconnecting { attempt: 1, retry_in: 3 }), None, now);
+        assert!(!has_title(&mut p, &state) && p.manual_wait(7, now).is_none());
+        apply(&mut p, &mut state, Event::Link(Link::Online), None, now);
+        assert!(!has_title(&mut p, &state) && p.begin_refresh(&state, now, false));
+        apply(&mut p, &mut state, login(8), None, now);
+        assert!(!has_title(&mut p, &state) && p.manual_wait(7, now).is_none());
     }
 
     #[test]

@@ -6,7 +6,7 @@ use client::cloud::{BackupInventory, CloudIssue, CloudPendingKey, CloudPendingRe
 use client::{Event, Link, State};
 use model::{AppId, SteamId};
 use super::super::Frame;
-use super::{Act, Row, Page, act, action_row, toggle};
+use super::{Act, Row, Page, act, action_row, toggle_enabled};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Owner {
@@ -300,10 +300,11 @@ pub(super) fn observe_after_apply(state: &State, event: &Event) {
 
 /// Revalidate the actor's live view at the actual paint boundary. Keep the
 /// retirement in the source slot and retire action tokens before cloning rows.
-fn current_overview() -> Option<(Visit, Receipts, client::cloud::CloudRuntimeSummary)> {
+fn current_overview(state: &State) -> Option<(Visit, Receipts, client::cloud::CloudRuntimeSummary)> {
     let live = crate::offline_ui::cloud_view();
     OVERVIEW.with_borrow_mut(|slot| {
         let summary = slot.as_ref().and_then(|(visit, _)| {
+            if !visit.owner.is_current(state) || visit.link != state.link { return None; }
             live.as_ref().filter(|view| view.same_login(&visit.view))?
                 .snapshot().filter(|summary| summary.owner == visit.owner.id)
         });
@@ -317,16 +318,32 @@ fn current_overview() -> Option<(Visit, Receipts, client::cloud::CloudRuntimeSum
     })
 }
 
-pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
-    let overview = current_overview();
+fn unbound_activity(state: &State, demo: bool) -> &'static str {
+    if demo || state.account == "demo" { return t!("Unavailable in Demo mode"); }
+    if crate::offline_ui::session_owner(state).is_none() { return t!("No current account data"); }
+    // The UI link is known, but no current actor/read exists. An online
+    // transport cannot attest to a transfer, an empty queue, or a backup.
+    CloudConnection::from_links(state.link, false).hold_reason().unwrap_or(t!("Not yet verified"))
+}
+
+fn guest_device_controls(state: &State) -> bool {
+    state.account != "demo" && crate::offline_ui::session_owner(state).is_none()
+        && crate::offline_ui::cloud_view().is_none()
+}
+
+pub(super) fn rows(state: &State, demo: bool, allowed: bool, after_exit: bool) -> Vec<Row> {
+    let overview = (!demo).then(|| current_overview(state)).flatten();
     let bound = overview.as_ref().map(|(visit, _, _)| visit.clone());
+    // Keep genuine device preferences in a signed-out visit. Do not paint
+    // an enabled action when its existing click guard cannot accept it.
+    let enabled = !demo && (bound.is_some() || guest_device_controls(state));
     let cloud_policy_view = bound.clone();
     let screenshots_policy_view = bound.clone();
     let gallery_view = bound.clone();
     let mut rows = vec![
-        toggle("cloud-enable", t!("Enable Steam Cloud"),
+        toggle_enabled("cloud-enable", t!("Enable Steam Cloud"),
             t!("Enable Steam Cloud for supported games on this device."),
-            allowed, act(move |bp, f, ctx| {
+            allowed, enabled, act(move |bp, f, ctx| {
                 if !local_cloud_control(bp, f, ctx, cloud_policy_view.as_ref()) {
                     stale_settings(f, ctx); return;
                 }
@@ -337,22 +354,22 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
                 };
                 if !changed { stale_settings(f, ctx); }
             })),
-        toggle("cloud-manage-after-game", t!("Screenshot management"),
+        toggle_enabled("cloud-manage-after-game", t!("Screenshot management"),
             t!("After a game with a saved screenshot, open the screenshot manager in Big Picture."),
-            after_exit, act(move |bp, f, ctx| {
+            after_exit, enabled, act(move |bp, f, ctx| {
                 if !local_cloud_control(bp, f, ctx, screenshots_policy_view.as_ref())
                     || !apply_visible_bool(&mut f.app.prefs.bp_manage_screenshots_after_game, after_exit)
                 { stale_settings(f, ctx); }
             })),
-        action_row("cloud-screenshots", ui::icons::CAMERA, t!("Open screenshot manager"),
+        if enabled { action_row("cloud-screenshots", ui::icons::CAMERA, t!("Open screenshot manager"),
             act(move |bp, f, ctx| {
                 if local_cloud_control(bp, f, ctx, gallery_view.as_ref()) {
                     bp.open(Page::Embedded("screenshots".into(), None), f.now);
                 } else { stale_settings(f, ctx); }
-            })),
+            })) } else { info(t!("Open screenshot manager"), unbound_activity(state, demo)) },
     ];
     let Some((visit, receipts, s)) = overview else {
-        rows.push(info(t!("Cloud activity"), t!("No current account data")));
+        rows.push(info(t!("Cloud activity"), unbound_activity(state, demo)));
         return rows;
     };
     let (connection, receipts) = receipts.for_display(visit.link, visit.transport.current_actor_online());
@@ -487,12 +504,12 @@ fn cloud_page_current(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::
 fn local_cloud_control(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context,
     view: Option<&Visit>) -> bool {
     cloud_page_current(bp, f, ctx) && match view {
-        Some(visit) => visit.owner.is_current(&f.app.state)
-            && current_policy_view(&visit.view, f),
+        // A hot reconnect can retain account, epoch and the actor allocation.
+        // A previously painted control still belongs to its original connection.
+        Some(visit) => current(visit, f),
         // The two device preferences remain real even without a Steam
         // cloud view. An unbound old row must not enter a new account.
-        None => crate::offline_ui::cloud_view().is_none()
-            && crate::offline_ui::session_owner(&f.app.state).is_none(),
+        None => guest_device_controls(&f.app.state),
     }
 }
 
@@ -501,16 +518,9 @@ fn stale_settings(f: &mut Frame<'_>, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-fn current_policy_view(view: &CloudRuntimeView, f: &Frame<'_>) -> bool {
-    let s = &f.app.state;
-    !f.app.demo && s.phase == client::state::Phase::LoggedIn && s.account != "demo"
-        && s.launch_epoch != 0 && view.snapshot().is_some_and(|r| r.owner == s.steam_id)
-        && f.app.client.cloud_runtime_view(s.steam_id).is_some_and(|v| v.same_login(view))
-}
-
 fn current(visit: &Visit, f: &Frame<'_>) -> bool {
     let s = &f.app.state;
-    !f.app.demo && visit.owner.is_current(s) && s.online() == (visit.link == Link::Online)
+    !f.app.demo && visit.owner.is_current(s) && s.link == visit.link
         && f.app.client.cloud_runtime_view(s.steam_id)
             .filter(|v| v.same_login(&visit.view))
             .and_then(|v| v.snapshot())
@@ -1024,9 +1034,29 @@ mod tests {
     }
 
     #[test]
+    fn w52_unbound_cloud_settings_never_offers_old_actions_or_claims_a_result() {
+        let mut state = online_state(7, 8);
+        for (link, reason) in [
+            (Link::Offline, t!("Reconnect to review")),
+            (Link::Reconnecting { attempt: 2, retry_in: 1 }, t!("Reconnecting…")),
+            (Link::Online, t!("Not yet verified")),
+        ] {
+            state.apply(&Event::Link(link));
+            let rows = rows(&state, false, false, true);
+            assert!(matches!(&rows[..], [
+                Row::Toggle { enabled: false, on: false, .. },
+                Row::Toggle { enabled: false, on: true, .. },
+                Row::Info { value: gallery, .. }, Row::Info { value: activity, .. }
+            ] if gallery == reason && activity == reason));
+        }
+        assert_eq!(unbound_activity(&state, true), t!("Unavailable in Demo mode"));
+        assert_eq!(unbound_activity(&State::default(), false), t!("No current account data"));
+    }
+
+    #[test]
     fn w181_cloud_shows_real_policy_and_manual_screenshot_manager() {
         for allowed in [false, true] {
-            let rows = rows(allowed, !allowed);
+            let rows = rows(&State::default(), false, allowed, !allowed);
             assert!(matches!(rows.last(), Some(Row::Info { .. })));
             assert!(matches!(&rows[..3], [Row::Toggle { key, on, enabled:true, .. },
                 Row::Toggle { key: auto, on: after, enabled:true, .. }, Row::Button { key: gallery, .. }]
