@@ -155,6 +155,8 @@ struct FocusMemo {
     app: AppId,
     visit: u64,
     ids: Vec<Id>,
+    // Only the eligibility bit, never money, names or package terms.
+    known: Vec<bool>,
     rects: Vec<Rect>,
     clip: Rect,
     height: f32,
@@ -183,6 +185,14 @@ fn retire_strip_input(bp: &mut BigPicture, fallback: Id) {
     bp.focus.retire_drawer_pointer_for_repaint();
 }
 
+// Follow the old comparison order, not a new catalogue index. Surviving
+// row IDs already bind app, account, visit, market, currency and language.
+fn previous_browse_row(removed: Id, previous: &[Id], next: &[Id]) -> Option<Id> {
+    let index = previous.iter().position(|id| *id == removed)?;
+    previous[..index].iter().rev().chain(previous[index + 1..].iter())
+        .find(|id| next.contains(id)).copied()
+}
+
 fn reconcile_focus(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
     ids: &[Id], app: AppId, fallback: Id)
 {
@@ -190,12 +200,12 @@ fn reconcile_focus(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
         if previous.app == app && previous.visit == bp.page_focus_epoch && previous.ids.as_slice() != ids {
             retire_strip_input(bp, fallback);
         }
-        if focus_lost(bp.focus.current, &previous.ids, ids) {
-            let _ = bp.focus.take_press();
-            bp.focus.retire_drawer_pointer_for_repaint();
-            bp.focus.redirect_direction(fallback);
-            bp.preferred = Some(fallback);
-            ui.ctx().request_repaint();
+        if let Some(removed) = bp.focus.current.filter(|&id| focus_lost(Some(id), &previous.ids, ids)) {
+            let same_visit = previous.app == app && previous.visit == bp.page_focus_epoch;
+            let browse = same_visit.then(|| previous_browse_row(removed, &previous.ids, ids)).flatten();
+            // Never let removal, return or repricing forward the old input
+            // edge to another package or to the purchase strip.
+            reveal_browse_focus(bp, ui, browse.unwrap_or(fallback));
         }
     }
 }
@@ -211,13 +221,25 @@ pub(super) fn pointer_fence(retired: bool, changed: bool, down: bool, pressed: b
     (blocked, (changed && down) || (old && (!released || down)))
 }
 
-fn projection_changed(old: &FocusMemo, ids: &[Id], rects: &[Rect], clip: Rect) -> bool {
-    old.ids != ids || old.rects != rects || (!rects.is_empty() && old.clip != clip)
+fn projection_changed(old: &FocusMemo, ids: &[Id], known: &[bool], rects: &[Rect], clip: Rect) -> bool {
+    old.ids != ids || old.known != known || old.rects != rects || (!rects.is_empty() && old.clip != clip)
+}
+
+fn focused_quote_changed(old: &FocusMemo, ids: &[Id], known: &[bool], focus: Option<Id>) -> bool {
+    let Some(focus) = focus else { return false; };
+    let prior = old.ids.iter().position(|id| *id == focus).and_then(|i| old.known.get(i));
+    let current = ids.iter().position(|id| *id == focus).and_then(|i| known.get(i));
+    matches!((prior, current), (Some(prior), Some(current)) if prior != current)
 }
 
 fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
-    ids: Vec<Id>, rects: Vec<Rect>, clip: Rect, app: AppId, height: f32, fallback: Id)
+    ids: Vec<Id>, known: Vec<bool>, rects: Vec<Rect>, clip: Rect, app: AppId, height: f32, fallback: Id)
 {
+    if previous.is_some_and(|old| focused_quote_changed(old, &ids, &known, bp.focus.current)) {
+        // A was pressed against the old availability, even when the row has
+        // not moved. A fresh input edge is required before requesting terms.
+        let _ = bp.focus.take_press();
+    }
     reconcile_focus(bp, ui, previous, &ids, app, fallback);
     // Even identical empty projections may belong to another AppID or visit.
     // Fence the old edge before the new page's action strip is registered.
@@ -228,7 +250,7 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
         retire_strip_input(bp, fallback);
     }
     let changed = route_changed || strip_moved
-        || previous.is_some_and(|old| projection_changed(old, &ids, &rects, clip));
+        || previous.is_some_and(|old| projection_changed(old, &ids, &known, &rects, clip));
     let (blocked, retired_contact) = ui.input(|i| pointer_fence(
         previous.is_some_and(|o| o.retired_contact), changed, i.pointer.primary_down(),
         i.pointer.primary_pressed(), i.pointer.primary_released()));
@@ -236,7 +258,7 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
         bp.focus.retire_drawer_pointer_for_repaint();
     }
     ui.ctx().data_mut(|d| d.insert_temp(focus_memo_key(), FocusMemo {
-        app, visit: bp.page_focus_epoch, ids, rects, clip, height, retired_contact,
+        app, visit: bp.page_focus_epoch, ids, known, rects, clip, height, retired_contact,
     }));
 }
 
@@ -393,7 +415,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
     if !permitted || (comparison.is_none() && details.is_none_or(|d| d.is_free)) {
         if input_owner {
             recover_edition(bp,ui,scope.as_ref(),&[]);
-            remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
+            remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
             if stored.is_some() { ui.ctx().data_mut(|d| d.remove::<Id>(disclosure_key)); }
         }
         return;
@@ -416,7 +438,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
         anchor=recover_edition(bp,ui,scope.as_ref(),&choices);
         let ids = rows.iter().map(|(id, _, _, _, _)| *id).collect();
         let rects = rows.iter().map(|(_, _, row, _, _)| row.rect).collect();
-        remember_layout(bp, ui, previous.as_ref(), ids, rects, clip, app, *y - start, fallback);
+        let known = rows.iter().map(|(_, _, _, _, known)| *known).collect();
+        remember_layout(bp, ui, previous.as_ref(), ids, known, rects, clip, app, *y - start, fallback);
     }
     let mut toggled = None;
     let mut inspect = None;
@@ -623,7 +646,7 @@ mod tests {
         let fallback = Id::unique("new app action strip");
         bp.focus.current = Some(fallback);
         let clip = Rect::from_min_max(pos2(0.0,0.0),pos2(600.0,400.0));
-        let before = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![],
+        let before = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![], known: vec![],
             rects: vec![], clip, height: 0.0, retired_contact: false };
         for (first,activated) in [(true,false),(false,true)] {
             let output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
@@ -631,7 +654,7 @@ mod tests {
                 let old = if first { before.clone() } else {
                     ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap()
                 };
-                remember_layout(&mut bp,ui,Some(&old),vec![],vec![],clip,43,0.0,fallback);
+                remember_layout(&mut bp,ui,Some(&old),vec![],vec![],vec![],clip,43,0.0,fallback);
                 let r = Rect::from_min_max(pos2(40.0,60.0),pos2(320.0,120.0));
                 assert_eq!(bp.focus.item(ui,fallback,r,clip,Place::Page).activated,activated);
             });
@@ -677,7 +700,7 @@ mod tests {
         let fallback = Id::unique("purchase strip fixture");
         let moved = Id::unique("new edition fixture");
         bp.focus.current = Some(old);
-        let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![old], rects: vec![],
+        let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![old], known: vec![true], rects: vec![],
             clip: Rect::NOTHING, height: 52.0, retired_contact: false };
         let out = ctx.run_ui(Default::default(), |ui| {
             bp.focus.begin(ui, None, true);
@@ -694,14 +717,14 @@ mod tests {
         let ids = [Id::unique("standard"), Id::unique("deluxe")];
         let row = |top, bottom| Rect::from_min_max(pos2(12.0, top), pos2(402.0, bottom));
         let clip = row(80.0, 450.0);
-        let before = FocusMemo { app: 42, visit: 7, ids: ids.to_vec(),
+        let before = FocusMemo { app: 42, visit: 7, ids: ids.to_vec(), known: vec![true, true],
             rects: vec![row(96.0, 192.0), row(200.0, 264.0)], clip,
             height: 176.0, retired_contact: false };
         let after = [row(96.0, 160.0), row(168.0, 264.0)];
-        assert!(!projection_changed(&before, &ids, &before.rects, clip));
-        assert!(projection_changed(&before, &ids, &after, clip));
-        assert!(projection_changed(&before, &ids, &before.rects, row(96.0, 450.0)));
-        assert!(projection_changed(&before, &[ids[1], ids[0]], &before.rects, clip));
+        assert!(!projection_changed(&before, &ids, &[true, true], &before.rects, clip));
+        assert!(projection_changed(&before, &ids, &[true, true], &after, clip));
+        assert!(projection_changed(&before, &ids, &[true, true], &before.rects, row(96.0, 450.0)));
+        assert!(projection_changed(&before, &[ids[1], ids[0]], &[true, true], &before.rects, clip));
         assert_eq!(pointer_fence(false, true, true, false, false), (true, true));
         assert_eq!(pointer_fence(true, false, true, false, false), (true, true));
         assert_eq!(pointer_fence(true, false, false, false, true), (true, false));
@@ -747,7 +770,7 @@ mod tests {
                 ..Default::default() }, |ui| {
                 bp.focus.begin(ui,None,press);
                 let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
-                remember_layout(&mut bp,ui,previous.as_ref(),ids.to_vec(),rects.to_vec(),
+                remember_layout(&mut bp,ui,previous.as_ref(),ids.to_vec(),vec![true, true],rects.to_vec(),
                     clip,42,200.0,fallback);
                 let mut fired = None;
                 for (id,rect) in ids.iter().zip(rects) {
@@ -771,6 +794,81 @@ mod tests {
         assert_eq!(frame(&after,vec![touch(2,TouchPhase::End),edge(false)],false,Some(ids[1])),Some(ids[1]));
         assert_eq!(frame(&after,vec![],true,Some(ids[1])),None);
     }
+
+    #[test]
+    fn m28z_delisted_edition_returns_to_prior_surviving_browse_row_and_retires_a() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let scope = Scope::current(&state(), &details(42, "USD"), 42, false, 9,
+            bp.page_focus_epoch, "english").unwrap();
+        let [a, b, delisted, c] = [1, 2, 3, 4].map(|package| scope.row_id(package));
+        let newcomer = scope.row_id(5);
+        let buy = Id::unique("main purchase fixture (never used)");
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 450.0));
+        let row = |n: usize| Rect::from_min_size(pos2(20.0, 20.0 + n as f32 * 64.0), egui::vec2(260.0, 56.0));
+        let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch,
+            ids: vec![a, b, delisted, c], known: vec![true; 4], rects: (0..4).map(row).collect(),
+            clip, height: 256.0, retired_contact: false };
+        let now = vec![newcomer, c, a, b]; // same height, different ordering, no old SKU
+        bp.focus.current = Some(delisted);
+        for first in [true, false] {
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, true);
+                let old = if first { previous.clone() } else {
+                    ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap()
+                };
+                remember_layout(&mut bp, ui, Some(&old), now.clone(), vec![true; 4],
+                    (0..4).map(row).collect(), clip, 42, 256.0, buy);
+                assert_eq!(bp.focus.current, Some(b));
+                for (n, &id) in now.iter().enumerate() {
+                    assert_eq!(bp.focus.item(ui, id, row(n), clip, Place::Page).activated,
+                        !first && id == b);
+                }
+                assert!(!bp.focus.item(ui, buy, row(4), clip, Place::Page).activated);
+            });
+            out.drop_without_applying_deltas();
+        }
+        assert_eq!(previous_browse_row(delisted, &[delisted, c], &[newcomer, c]), Some(c));
+        assert_eq!(previous_browse_row(delisted, &[a, delisted], &[newcomer]), None);
+    }
+
+    #[test]
+    fn m28z_equal_geometry_quote_readiness_retires_a_and_old_touch_up() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let sku = Id::unique("same bundle, different availability");
+        let buy = Id::unique("main purchase fixture (never used)");
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 300.0));
+        let row = Rect::from_min_max(pos2(20.0, 20.0), pos2(320.0, 82.0));
+        let point = row.center();
+        let button = |pressed| Event::PointerButton { pos: point, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let touch = |id, phase| Event::Touch { device_id: egui::TouchDeviceId(42),
+            id: egui::TouchId(id), phase, pos: point, force: None };
+        bp.focus.current = Some(sku);
+        let mut frame = |known, events, a, activate| {
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events,
+                ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, a);
+                let old = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
+                remember_layout(&mut bp, ui, old.as_ref(), vec![sku], vec![known],
+                    vec![row], clip, 42, 64.0, buy);
+                assert_eq!(bp.focus.item(ui, sku, row, clip, Place::Page).activated, activate);
+                assert!(!bp.focus.item(ui, buy, row.translate(egui::vec2(0.0, 80.0)),
+                    clip, Place::Page).activated);
+            });
+            out.drop_without_applying_deltas();
+        };
+        frame(false, vec![], false, false);
+        frame(false, vec![], false, false);
+        frame(false, vec![touch(1, TouchPhase::Start), Event::PointerMoved(point), button(true)], false, false);
+        frame(true, vec![], true, false);
+        frame(true, vec![touch(1, TouchPhase::End), button(false)], false, false);
+        frame(true, vec![touch(2, TouchPhase::Start), Event::PointerMoved(point), button(true)], false, false);
+        frame(true, vec![touch(2, TouchPhase::End), button(false)], false, true);
+    }
+
 
     #[test]
     fn w52_edition_return_waits_for_same_package_and_scope() {
