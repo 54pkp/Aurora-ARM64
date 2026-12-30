@@ -607,6 +607,25 @@ impl WifiRouteWitness {
         }
     }
 
+    /// NM can update a lease inside the same IP config object. The exact
+    /// closing activation's payload must still match the published route.
+    pub(super) fn same_lease_payload(
+        &self,
+        group: &ScopedWifiReadback,
+        detail: WifiConnectionDetail,
+        ipv6: WifiIpv6Readback,
+    ) -> bool {
+        // Apply exactly the same family/default gating as publication.
+        // A renamed saved profile is not a lease change.
+        let closing = self.finish(detail, ipv6, HttpProxyState::Unknown, None);
+        let old = &group.network.detail;
+        let current = &closing.network.detail;
+        old.ip4_address == current.ip4_address
+            && old.gateway == current.gateway
+            && old.dns == current.dns
+            && group.ipv6 == closing.ipv6
+    }
+
     pub(super) fn finish(
         &self,
         mut detail: WifiConnectionDetail,
@@ -2510,6 +2529,60 @@ IP4.DNS[2]:8.8.8.8
         assert!(parse_nmcli_device_detail(&changed).unwrap().ip4_address.is_empty());
         let with_local = format!("{changed}IP4.ADDRESS[1]:169.254.6.7/16\n");
         assert_eq!(parse_nmcli_device_detail(&with_local).unwrap().ip4_address, "169.254.6.7/16");
+    }
+
+    #[test]
+    fn w52_wifi_closing_lease_rejects_same_object_address_gateway_and_dns_changes() {
+        let raw = concat!(
+            "GENERAL.DEVICE:wlan-fixture\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
+            "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/4\n",
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n",
+            "GENERAL.CONNECTION:fixture label\n",
+            "IP4.ADDRESS[1]:192.0.2.41/24\nIP4.GATEWAY:192.0.2.1\n",
+            "IP4.DNS[1]:192.0.2.53\n",
+            "IP6.ADDRESS[1]:2001:db8::17/64\nIP6.GATEWAY:fe80::1\n",
+            "IP6.DNS[1]:2001:db8::53\n",
+        );
+        let witness = WifiRouteWitness {
+            ap: Some("/org/freedesktop/NetworkManager/AccessPoint/6".into()),
+            ip4: Some("/org/freedesktop/NetworkManager/IP4Config/7".into()),
+            ip6: Some("/org/freedesktop/NetworkManager/IP6Config/3".into()),
+            default4: true,
+            default6: true,
+            connectivity: [None, None],
+        };
+        let (link, detail, ipv6) = scoped_wifi_lease(raw).unwrap();
+        let group = witness.finish(detail, ipv6, HttpProxyState::Unknown, None);
+        let matches = |witness: &WifiRouteWitness, group: &ScopedWifiReadback, raw: &str| {
+            let (closing_link, detail, ipv6) = scoped_wifi_lease(raw).unwrap();
+            assert_eq!(closing_link, link);
+            witness.same_lease_payload(group, detail, ipv6)
+        };
+        assert!(matches(&witness, &group, raw));
+        assert!(matches(&witness, &group, &raw.replace("fixture label", "renamed fixture")));
+        for (old, new) in [
+            ("192.0.2.41/24", "192.0.2.72/24"),
+            ("IP4.GATEWAY:192.0.2.1", "IP4.GATEWAY:192.0.2.2"),
+            ("192.0.2.53", "192.0.2.54"),
+            ("2001:db8::17/64", "2001:db8::17/56"),
+            ("IP6.GATEWAY:fe80::1", "IP6.GATEWAY:fe80::2"),
+            ("2001:db8::53", "2001:db8::54"),
+        ] {
+            let updated = raw.replace(old, new);
+            assert_eq!(active_wifi_identity(&updated).as_ref(), Some(&link));
+            assert!(!matches(&witness, &group, &updated), "{old}");
+            let (_, detail, ipv6) = scoped_wifi_lease(&updated).unwrap();
+            let refreshed = witness.finish(detail, ipv6, HttpProxyState::Unknown, None);
+            assert!(matches(&witness, &refreshed, &updated));
+        }
+
+        let without_default4 = WifiRouteWitness { default4: false, ..witness };
+        let (_, detail, ipv6) = scoped_wifi_lease(raw).unwrap();
+        let group = without_default4.finish(detail, ipv6, HttpProxyState::Unknown, None);
+        assert!(matches(
+            &without_default4, &group,
+            &raw.replace("IP4.GATEWAY:192.0.2.1", "IP4.GATEWAY:192.0.2.2"),
+        ));
     }
 
     #[test]

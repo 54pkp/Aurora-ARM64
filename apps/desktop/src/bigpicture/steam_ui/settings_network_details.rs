@@ -2229,6 +2229,77 @@ mod tests {
     }
 
     #[test]
+    fn w52_wifi_hot_refresh_keeps_scaled_ssid_focus_without_old_signal_or_routes() {
+        let ssid = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+        let status = |signal: u8, reach: &str| format!(
+            "{} · {ssid} ({signal}%) · {} · {}: {reach}",
+            t!("Connected"), t!("Wi-Fi"), t!("Internet"),
+        );
+        let old_status = status(84, t!("Connected"));
+        let new_status = status(12, t!("No Internet access"));
+        let pending_status = format!("{} · {} · {}: {}",
+            t!("Connected"), t!("Wi-Fi"), t!("Internet"), t!("Unknown"));
+        let dns = vec!["192.0.2.53".to_owned()];
+        let replacement_dns = vec!["198.51.100.53".to_owned()];
+        let mut old = fixture(&dns);
+        old.observed_ssid = Some(ssid);
+        old.cache_active_ssid = Some(ssid);
+        old.status_label = Some(&old_status);
+        let mut withdrawn = fixture(&dns);
+        // Model a previously rendered observation retained by the caller:
+        // the retired receipt cannot authorize this same name, signal or IP.
+        withdrawn.cache_active_ssid = Some(ssid);
+        withdrawn.observed_ssid = None;
+        withdrawn.address_receipt_current = false;
+        withdrawn.status_label = Some(&old_status);
+        let mut replacement = fixture(&replacement_dns);
+        replacement.observed_ssid = Some(ssid);
+        replacement.cache_active_ssid = Some(ssid);
+        replacement.status_label = Some(&new_status);
+        replacement.addresses = Some(CachedAddresses {
+            ipv4: "198.51.100.27/24", gateway: "198.51.100.1", dns: &replacement_dns,
+        });
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(920.0, 900.0));
+        let pane = Rect::from_min_size(pos2(220.0, 16.0), vec2(160.0, 840.0));
+        let target = info_id("ssid");
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            settings_paint::publish_native_text_scale(&ctx, 150);
+            let mut focus = Focus::default();
+            focus.current = Some(target);
+            for (snapshot, expected_status, expected_name, expected_ip) in [
+                (&old, old_status.as_str(), ssid, "192.0.2.27/24"),
+                (&withdrawn, pending_status.as_str(), t!("Unknown"), t!("Unknown")),
+                (&replacement, new_status.as_str(), ssid, "198.51.100.27/24"),
+            ] {
+                let fields = project(snapshot);
+                assert_eq!(fields[0].value, expected_status);
+                assert_eq!(fields[1].value, expected_name);
+                assert_eq!(fields[2].value, expected_ip);
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        focus.begin(ui, None, false);
+                        let result = draw(ui, &mut focus, pane, pane.x_range(),
+                            pane.top(), scale, true, Place::Page, snapshot);
+                        assert_eq!(result.action, None);
+                        assert_eq!(focus.current, Some(target));
+                        assert!(pane.contains_rect(focus.focused().expect("actual readout row").0));
+                    },
+                );
+                output.textures_delta.clear();
+                assert!(output.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Text(text)
+                    if text.galley.job.text == expected_status)));
+                if !snapshot.address_receipt_current {
+                    assert!(!output.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Text(text)
+                        if text.galley.job.text == old_status || text.galley.job.text == ssid)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w37_full_length_unbroken_ssid_keeps_real_focus_and_scrollable_tail() {
         // 32 ASCII bytes, no real network identity or connection operation.
         let ssid = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
