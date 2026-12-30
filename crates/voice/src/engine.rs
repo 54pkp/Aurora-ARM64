@@ -5385,6 +5385,88 @@ mod tests {
     }
 
     #[test]
+    fn m27e_audible_old_call_retires_before_same_ssrc_successor_output() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let config = EngineConfig::default();
+        let friend = proof_context(1).call;
+        let group = ptt::PadCall { target: ptt::PadTarget::Room { group: 12, room: 13 }, ..friend };
+        let packet = w40_numeric_packet();
+
+        for call in [friend, group] {
+            let member = ReceiveMember { who: 42, revision: 1, ssrc: 7, gain: 1.0, muted: false };
+            let make = |scope| {
+                let shared = Arc::new(Shared {
+                    gate: Mutex::new(Gate::new(&config)),
+                    receive: Mutex::new(ReceivePolicy { scope: Some(scope), version: 0,
+                        receive_epochs: HashMap::new(), members: Vec::new(), output_ready: false,
+                        mix: Mixer::new(1.0) }),
+                    output: Mutex::new(OutputGate::default()),
+                    retired: AtomicBool::new(false), life: Mutex::new(()),
+                });
+                let (live, handle) = fake_retirement();
+                {
+                    let mut output = shared.output.lock().unwrap();
+                    output.media_online = true;
+                    assert!(output.activate(0, None, fake_output_route(), handle));
+                    let mut rx = shared.receive.lock().unwrap();
+                    assert!(rx.replace(vec![member]));
+                    rx.activate_output();
+                }
+                let pull = speaker_pull(shared.clone(), 0);
+                (shared, live, pull)
+            };
+            let (old, old_live, mut old_pull) = make(call);
+            let old_version = {
+                let mut rx = old.receive.lock().unwrap();
+                let version = rx.version;
+                for seq in 900..906 { assert!(rx.receive(version, member.ssrc, seq, &packet)); }
+                version
+            };
+            let mut out = [0.0; FRAME];
+            let mut heard_old = false;
+            for _ in 0..3 {
+                old_pull(&mut out);
+                heard_old |= rms(&out) > 0.001;
+            }
+            assert!(heard_old, "old output must actually have played before leave");
+            old.retire(); // no worker/drop or hardware needed to seal output
+            assert!(!old_live.load(Ordering::Acquire));
+            {
+                let mut rx = old.receive.lock().unwrap();
+                assert!(rx.members.is_empty());
+                assert!(!rx.receive(old_version, member.ssrc, 906, &packet));
+            }
+
+            // A new call may reuse both the device generation and raw SSRC.
+            // Its actual callback cannot consume the old queue. Keep the old
+            // callback alive and interleave its late release with fresh PCM.
+            let successor = ptt::PadCall { generation: call.generation + 1, ..call };
+            let (fresh, fresh_live, mut fresh_pull) = make(successor);
+            fresh_pull(&mut out);
+            assert_eq!(out, [0.0; FRAME]);
+            old_pull(&mut out);
+            assert_eq!(out, [0.0; FRAME]);
+            {
+                let mut rx = fresh.receive.lock().unwrap();
+                let version = rx.version;
+                for seq in 1..7 { assert!(rx.receive(version, member.ssrc, seq, &packet)); }
+            }
+            old.retire();
+            assert!(fresh_live.load(Ordering::Acquire));
+            let mut heard_new = false;
+            for _ in 0..3 {
+                old_pull(&mut out);
+                assert_eq!(out, [0.0; FRAME]);
+                fresh_pull(&mut out);
+                heard_new |= rms(&out) > 0.001;
+            }
+            assert!(heard_new, "fresh low sequence frames must remain audible");
+            fresh.retire();
+            assert!(!fresh_live.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
     fn w31_shared_retire_seals_output_before_any_worker_or_stream_drop(){
         let config=EngineConfig::default();
         let call=proof_context(1).call;

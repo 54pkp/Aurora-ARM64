@@ -1215,6 +1215,69 @@ mod tests {
     }
 
     #[test]
+    fn m27e_departed_full_roster_frees_slots_and_rejoined_ssrc_starts_fresh() {
+        let p = packets(4);
+        let at = Instant::now();
+        let mut m = Mixer::new(1.0);
+        let mut peer_only = Mixer::new(1.0);
+        for id in 1..=MAX_SPEAKERS as u32 {
+            m.push_or_discard(id, 900, &p[0], Some(at));
+            m.push_or_discard(id, 901, &p[1], Some(at));
+        }
+        assert_eq!(m.speakers.len(), MAX_SPEAKERS);
+        m.set_gain(1, 0.5);
+        m.set_muted(3, true);
+        m.set_gain(2, 0.75);
+        let retired_controls = m.bind_member_controls(1);
+        let peer_controls = m.bind_member_controls(2);
+        let old = m.speakers.get_mut(&1).unwrap();
+        old.decoded.extend([0.25; FRAME / 2]);
+        old.played_through = Some(899);
+        old.next = Some(900);
+        old.last_audible_mix = Some(at);
+        for seq in [900, 901] {
+            peer_only.push_or_discard(2, seq, &p[(seq - 900) as usize], Some(at));
+        }
+        peer_only.set_gain(2, 0.75);
+
+        // The real roster cut drops the departed decoder, queue, floor and
+        // control token, not just its rendered gain. An unchanged peer keeps
+        // its queued frames and exact gain while the full roster shrinks.
+        m.retain(&[2]);
+        assert_eq!(m.speakers.len(), 1);
+        assert!(!m.gains.contains_key(&1) && !m.muted.contains(&3));
+        assert!(retired_controls.upgrade().is_none());
+        assert_eq!(m.owns_member_controls(2, &peer_controls), Some(true));
+        let mut out = [0.0; FRAME];
+        let mut expected = [0.0; FRAME];
+        m.pull_at(&mut out, at);
+        peer_only.pull_at(&mut expected, at);
+        assert_eq!(out, expected);
+
+        // The same raw SSRC is a new allocation. It must neither consume
+        // old speech nor inherit a higher sequence floor or personal gain.
+        m.push_or_discard(1, 1, &p[2], Some(at));
+        m.push_or_discard(1, 2, &p[3], Some(at));
+        assert_eq!(m.speakers.len(), 2);
+        assert_eq!(m.owns_member_controls(2, &peer_controls), Some(true));
+        let fresh = &m.speakers[&1];
+        assert_eq!((fresh.played_through, fresh.next, fresh.gain), (None, None, 1.0));
+        assert!(fresh.decoder.is_none() && fresh.decoded.is_empty());
+        assert_eq!(fresh.queue.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        peer_only.push_or_discard(1, 1, &p[2], Some(at));
+        peer_only.push_or_discard(1, 2, &p[3], Some(at));
+        let mut heard = false;
+        for _ in 0..2 {
+            m.pull_at(&mut out, at);
+            peer_only.pull_at(&mut expected, at);
+            assert_eq!(out, expected);
+            heard |= rms(&out) > 0.0;
+        }
+        assert!(heard && m.speakers[&1].played_through.is_some());
+        assert_eq!(m.owns_member_controls(2, &peer_controls), Some(true));
+    }
+
+    #[test]
     fn w36_each_silence_gate_discards_backlog_without_output_callbacks() {
         let p = pulse_packet();
         for gate in 0..4 {
