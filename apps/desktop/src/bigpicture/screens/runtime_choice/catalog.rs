@@ -93,7 +93,12 @@ pub(super) fn unchanged_review(old: Option<&Check>, fresh: Option<Check>) -> Opt
     // An available draft/changed registration is never introduced by Refresh.
     fresh.filter(|new| old.is_some_and(|old| !old.can_apply() && old == new))
 }
-type Receipt = Arc<OnceLock<Result<Snapshot, Issue>>>;
+struct Completion {
+    finished_at: Instant,
+    result: Result<Snapshot, Issue>,
+}
+
+type Receipt = Arc<OnceLock<Completion>>;
 
 #[derive(Clone)]
 enum Phase {
@@ -134,29 +139,37 @@ impl Job {
         }
     }
 
-    fn deadline(&self, now: Instant) -> Option<Issue> {
-        if now.saturating_duration_since(self.started) < READ_TIMEOUT { return None; }
-        match &self.phase {
-            Phase::Waiting => Some(Issue::Busy),
-            Phase::Running(_) => Some(Issue::Access),
-            Phase::Failed(..) => None,
-        }
+    fn expired_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= READ_TIMEOUT
     }
 
-    fn receipt(&self) -> Option<Result<Snapshot,Issue>> {
-        match &self.phase {
-            Phase::Running(result) => result.get().cloned(),
-            _ => None,
+    fn resolve_at(&mut self, now: Instant, frame: u64) -> Option<Snapshot> {
+        let result = match &self.phase {
+            Phase::Waiting if self.expired_at(now) => Err(Issue::Busy),
+            Phase::Running(receipt) => match receipt.get() {
+                // A completed read is judged by the worker's clock, not by
+                // the frame that finally observes it. Read the receipt once:
+                // a late publication must not replace a retired job.
+                Some(done) if !self.expired_at(done.finished_at) => done.result.clone(),
+                Some(_) => Err(Issue::Access),
+                None if self.expired_at(now) => Err(Issue::Access),
+                None => return None,
+            },
+            _ => return None,
+        };
+        match result {
+            Ok(snapshot) => Some(snapshot),
+            Err(issue) => {
+                self.fail(issue,frame);
+                None
+            }
         }
     }
 
     pub(super) fn poll(&mut self, rt: &tokio::runtime::Runtime, ctx: &egui::Context,
         frame: u64, may_start: bool) -> Option<Snapshot> {
-        if let Some(issue) = self.deadline(Instant::now()) {
-            self.fail(issue,frame);
-            return None;
-        }
-        if matches!(&self.phase,Phase::Waiting) && may_start
+        let now = Instant::now();
+        if matches!(&self.phase,Phase::Waiting) && may_start && !self.expired_at(now)
             && let Some(permit) = Permit::try_take(&SCAN_ACTIVE)
         {
             let result = Arc::new(OnceLock::new());
@@ -170,20 +183,14 @@ impl Job {
                 let _permit = permit;
                 if weak.strong_count() == 0 { return; }
                 let read = request.read();
+                let finished_at = Instant::now();
                 if let Some(result) = weak.upgrade() {
-                    let _ = result.set(read);
+                    let _ = result.set(Completion { finished_at, result:read });
                     ctx.request_repaint();
                 }
             }));
         }
-        match self.receipt() {
-            Some(Ok(snapshot)) => Some(snapshot),
-            Some(Err(issue)) => {
-                self.fail(issue,frame);
-                None
-            }
-            None => None,
-        }
+        self.resolve_at(now, frame)
     }
 }
 
@@ -244,6 +251,17 @@ mod tests {
             source:Some(Source { volume:seed(1,"fixture.exe").volume, native:None }) }
     }
 
+    fn synthetic_snapshot() -> Snapshot {
+        Snapshot { saved:synthetic_check(), catalog:Vec::new(),
+            default_check:None,native:None,default:None,builds:Vec::new(),review:None }
+    }
+
+    fn in_flight(job: &mut Job) -> Receipt {
+        let receipt = Arc::new(OnceLock::new());
+        job.phase = Phase::Running(receipt.clone());
+        receipt
+    }
+
     #[test]
     fn w52_runtime_catalog_worker_admits_one_and_retires_old_visit() {
         let gate = AtomicBool::new(false);
@@ -258,19 +276,53 @@ mod tests {
         assert!(job.continues(visit,11));
         assert!(!job.continues(other,11));
         assert!(!job.continues(visit,12)); // Back/unpainted visit, same app
-        assert_eq!(job.deadline(job.started+READ_TIMEOUT),Some(Issue::Busy));
+        let deadline = job.started + READ_TIMEOUT;
+        assert!(job.resolve_at(deadline,11).is_none());
+        assert_eq!(job.failure(),Some((Issue::Busy,11)));
 
-        let old = Arc::new(OnceLock::new());
-        job.phase = Phase::Running(old.clone());
-        assert_eq!(job.deadline(job.started+READ_TIMEOUT),Some(Issue::Access));
-        let replacement = Job::new(visit,20,None,false,request());
-        assert!(old.set(Ok(Snapshot { saved:synthetic_check(), catalog:Vec::new(),
-            default_check:None,native:None,default:None,builds:Vec::new(),review:None })).is_ok());
-        assert!(matches!(job.receipt(),Some(Ok(_))));
-        assert!(replacement.receipt().is_none()); // late successful prior receipt is not new ownership
-        job.fail(Issue::Storage,21);
-        assert_eq!(job.failure(),Some((Issue::Storage,21)));
-        assert!(job.receipt().is_none());
+        let mut job = Job::new(visit,12,None,false,request());
+        let old = in_flight(&mut job);
+        let deadline = job.started + READ_TIMEOUT;
+        assert!(job.resolve_at(deadline - Duration::from_millis(1),12).is_none());
+        assert_eq!(job.failure(),None);
+        assert!(job.resolve_at(deadline,13).is_none());
+        assert_eq!(job.failure(),Some((Issue::Access,13)));
+        let mut replacement = Job::new(visit,20,None,false,request());
+        assert!(old.set(Completion { finished_at:deadline, result:Ok(synthetic_snapshot()) }).is_ok());
+        assert!(job.resolve_at(deadline,14).is_none()); // timed-out job remains retired
+        assert_eq!(job.failure(),Some((Issue::Access,13)));
+        let replacement_started = replacement.started;
+        assert!(replacement.resolve_at(replacement_started,20).is_none());
+        assert_eq!(replacement.failure(),None); // old receipt cannot populate a fresh job
+    }
+
+    #[test]
+    fn w53_runtime_catalog_ready_before_deadline_survives_late_paint() {
+        let visit = Id::new(("catalog",42));
+        let early = Duration::from_millis(7_900);
+        let late = Duration::from_millis(8_100);
+
+        let mut job = Job::new(visit,10,None,false,request());
+        let started = job.started;
+        assert!(in_flight(&mut job).set(Completion {
+            finished_at:started + early, result:Ok(synthetic_snapshot()),
+        }).is_ok());
+        let snapshot = job.resolve_at(started + late,11).unwrap();
+        assert_eq!(snapshot.saved,synthetic_check());
+        assert_eq!(job.failure(),None);
+
+        for (elapsed,result,expected) in [
+            (early,Err(Issue::Storage),Issue::Storage),
+            (READ_TIMEOUT,Ok(synthetic_snapshot()),Issue::Access),
+            (late,Ok(synthetic_snapshot()),Issue::Access),
+            (late,Err(Issue::Storage),Issue::Access),
+        ] {
+            let mut job = Job::new(visit,10,None,false,request());
+            let started = job.started;
+            assert!(in_flight(&mut job).set(Completion { finished_at:started + elapsed, result }).is_ok());
+            assert!(job.resolve_at(started + late,11).is_none());
+            assert_eq!(job.failure(),Some((expected,11)));
+        }
     }
 
     #[test]
@@ -331,6 +383,21 @@ mod tests {
         assert!(!request.matches(&request.current,&None,&Ok(seed(2,"fixture.exe")))); // same path, replaced mount
         assert!(!request.matches(&request.current,&None,&Ok(seed(1,"replacement.exe")))); // changed build
         assert!(!request.matches(&request.current,&None,&Err(Issue::Access)));
+
+        let visit = Id::new(("catalog",42));
+        let next_app = Id::new(("catalog",43));
+        let mut job = Job::new(visit,10,None,false,request);
+        let started = job.started;
+        assert!(in_flight(&mut job).set(Completion {
+            finished_at:started + Duration::from_millis(7_900), result:Ok(synthetic_snapshot()),
+        }).is_ok());
+        assert!(job.resolve_at(started + Duration::from_millis(8_100),11).is_some());
+        // The time arbitration does not confer authority to a different
+        // visit/install; the consumer still checks both before publication.
+        assert!(job.continues(visit,11));
+        assert!(!job.continues(next_app,11));
+        assert!(job.request.matches(&job.request.current,&None,&Ok(seed(1,"fixture.exe"))));
+        assert!(!job.request.matches(&job.request.current,&None,&Ok(seed(2,"fixture.exe"))));
     }
 
     #[test]
