@@ -5601,6 +5601,14 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             PadEvent::CancelTouchpads => bp.osk.update_touchpads(Default::default(), false),
             PadEvent::CancelOskXHold => bp.osk.set_launcher_osk_x_down(false),
             PadEvent::ConfirmDown(down, tap, _) => {
+                if focused && bp.active && signed_in && !app.exiting && !playing
+                    && screen_saver::consume_pad_confirm_wake(ctx, down || tap.is_some())
+                {
+                    settings::quick_chat_host::observe_confirm_down(ctx, false);
+                    bp.handoff_tap = None;
+                    bp.osk.cancel_confirm();
+                    continue;
+                }
                 settings::quick_chat_host::observe_confirm_down(ctx,down);
                 if settings::quick_chat_host::fenced(ctx) && bp.active && !playing {
                     bp.handoff_tap=None;
@@ -5678,6 +5686,14 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 }
             }
             PadEvent::Press(press) if signed_in || bp.active => {
+                // A painted ROOT cover or its drain fence owns ordinary wake
+                // input before a newly opened local overlay can consume it.
+                // Native/background branches and system presses are unchanged.
+                if focused && bp.active && signed_in && !app.exiting && !playing
+                    && screen_saver::consume_pad_wake(ctx, press)
+                {
+                    continue;
+                }
                 if focused && bp.active && !playing && settings::quick_chat_host::fenced(ctx) {
                     // The root's local editor is the only current recipient.
                     // System/native branches above retain their existing gates.
@@ -5691,11 +5707,6 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 if physical_osk_x && focused && bp.active && signed_in && bp.is_steam_skin() && bp.osk_open() {
                     bp.osk.set_launcher_osk_x_down(true);
                 }
-                // A visible saver may consume a normal focused ROOT wake
-                // before it queues an old press. Native/background/system
-                // branches and pad activity accounting stay exactly as before.
-                if focused && bp.active && signed_in && !app.exiting && !playing
-                    && screen_saver::consume_pad_wake(ctx,press) { continue; }
                 // handle_pad_press queues only focused active ROOT. Native
                 // drawer, menu capture and background branches above have
                 // already returned and may not certify a ROOT FPS step.
@@ -9921,6 +9932,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let saver_pin_scope=system::family_pin::PinSessionScope::new(
         crate::offline_ui::session_owner(&app.state),app.state.launch_epoch);
     if app.bigpicture.pin_session_scope!=saver_pin_scope{
+        screen_saver::retire_replaced_root(app, ui);
         retire_saver_shots(ui.ctx());
     }
     if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
