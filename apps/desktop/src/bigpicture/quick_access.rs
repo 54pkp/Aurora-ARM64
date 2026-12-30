@@ -7673,7 +7673,7 @@ fn show_with_geometry(
                         bp.page_focus_epoch, active_steam_tab.tab_id(),
                     ))
                     .with((playing, perf_app, f.app.state.playing_revision, game_instance))
-                    .with((s.to_bits(), ppp.to_bits()));
+                    .with((s.to_bits(), ppp.to_bits(), rows.ui.ctx().viewport_id()));
                     let settled = rows.active && !animating && modal_clear && !native_recalling
                         && bp.shortcut_picker.is_none() && !f.app.exiting && !preset_owns_frame
                         && drawer.tab_motion.slide.is_none() && !manual_scroll
@@ -7743,6 +7743,7 @@ fn show_with_geometry(
                     battery_open = battery_request.filter(|_| active && !input.block_activate
                         && !body_input_blocked && !animating && native_qam_uncovered(bp, rows.ui.ctx()));
                 }
+                let step = if rows.active { step } else { Step { item: None, delta: 0 } };
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if color_visible && defer_color_note && !drawer.perf_profile.steam_basic_view() && drawer.color.before_menu_ready() {
                     drawer.color.before(&mut rows, f);
@@ -7761,6 +7762,7 @@ fn show_with_geometry(
                 if !early_profile {
                     drawer.perf_profile.show(&mut rows, f, perf_app, step, shortcut_hud, &launch);
                 }
+                let step = if rows.active { step } else { Step { item: None, delta: 0 } };
                 let close_performance = if steam_skin && drawer.perf_profile.steam_basic_view() {
                     false
                 } else {
@@ -8194,6 +8196,30 @@ fn show_with_geometry(
         !did_reveal && !(steam_skin && sticky_header.is_some()),
     );
     if steam_skin && active_steam_tab == SteamRailTab::Performance {
+        let playing_now = f.app.state.playing;
+        let perf_app_now = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            perf_profile_app_for_playback(playing_now, &bp.page(), bp.playback)
+        } else { perf_profile_app(playing_now, &bp.page()) };
+        let (login_now, game_instance_now) = f.app.qam_identity_epochs();
+        let owner = Id::new((
+            f.app.state.steam_id, login_now, current_wake_epoch(), drawer.instance, drawer.visit,
+            bp.page_focus_epoch, active_steam_tab.tab_id(),
+        ))
+        .with((playing_now, perf_app_now, f.app.state.playing_revision, game_instance_now))
+        .with((s.to_bits(), ppp.to_bits(), body_ui.ctx().viewport_id()));
+        let live = body_active && !close && !help_active && !voice_active
+            && drawer.section == Section::Performance && !drawer.help_active && !drawer.voice_active
+            && drawer.closing.is_none() && bp.active && bp.page_focus_epoch == motion_epoch
+            && !f.app.exiting && modal_clear && native_qam_uncovered(bp, body_ui.ctx())
+            && super::handoff::focused(body_ui.ctx());
+        if take_qam_perf_view_boundary(body_ui.ctx(), owner, viewport, was_basic, live) {
+            drawer.perf_profile.commit_view_mode(was_basic);
+            // The old hidden rows must not donate geometry, directional
+            // stepping, or a manual reveal offset to the next mode.
+            section.focus.clear_page_geometry();
+            section.focus.redirect_direction(qa_id("perf-advanced-view"));
+            body_ui.ctx().request_repaint();
+        }
         section.finish_performance_view(was_basic, drawer.perf_profile.steam_basic_view());
     }
     // In Steam Game Mode, rows render white-fill/dark-ink focus directly; suppress Aurora's accent ring.
@@ -9309,6 +9335,13 @@ enum QamPerfFpsInput {
     Step(i32),
 }
 
+// One accepted presentation boundary is never a second editor visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QamPerfBoundary {
+    View { old_basic: bool },
+    Scope,
+}
+
 #[derive(Clone)]
 struct QamPerfEditFrame {
     number: u64,
@@ -9329,6 +9362,7 @@ struct QamPerfEditFrame {
     // Painted mode and filter track, including the exact selected and admissible stops.
     profile_rails: [Option<(Id, Rect, Rect, usize, u8)>; 2],
     half_rate_proof: Option<Id>,
+    boundary: Option<QamPerfBoundary>,
 }
 
 #[derive(Clone, Default)]
@@ -9352,9 +9386,68 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
             number, owner, profile: None, viewport, input, rows: Vec::new(),
             fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
             color_revision: None, color_rails: [None; 2], gpu_proof: None, gpu_rail: None, profile_rails: [None; 2],
-            half_rate_proof: None,
+            half_rate_proof: None, boundary: None,
         });
     });
+}
+
+// A mode/owner switch consumes its own physical action. Other rows still
+// paint in the old layout, but cannot claim its press, step or pointer release.
+fn fence_qam_perf_boundary(rows: &mut DrawerRows<'_>, boundary: QamPerfBoundary) -> bool {
+    let ctx = rows.ui.ctx();
+    let number = ctx.cumulative_frame_nr();
+    let discard = ctx.will_discard();
+    let accepted = ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        let Some(frame) = gate.current.as_mut().filter(|f| f.number == number) else { return false; };
+        if discard || frame.boundary.is_some() || !frame.input.eligible
+            || gate.used_frame != Some(number)
+            || matches!(boundary, QamPerfBoundary::View { old_basic }
+                if frame.profile.is_some_and(|(_, basic, _)| basic != old_basic))
+        { return false; }
+        frame.boundary = Some(boundary);
+        let track_pad = frame.input.track_pad;
+        frame.input = QamPerfEditInput { track_pad, ..Default::default() };
+        frame.rows.clear();
+        frame.fps = None;
+        frame.fps_keys_owned = false;
+        frame.fps_pad_scope = None;
+        frame.fps_pad_hold = None;
+        frame.color_revision = None;
+        frame.color_rails = [None; 2];
+        frame.gpu_proof = None;
+        frame.gpu_rail = None;
+        frame.profile_rails = [None; 2];
+        frame.half_rate_proof = None;
+        gate.reveal = None;
+        true
+    });
+    if accepted {
+        let _ = rows.focus.take_press();
+        rows.active = false;
+        ctx.request_repaint();
+    }
+    accepted
+}
+
+// Only a completed, retained paint of the exact old view can commit the
+// presentation preference. Retire every boundary witness even on rejection;
+// the new mode/scope must earn a new complete geometry observation.
+fn take_qam_perf_view_boundary(
+    ctx: &egui::Context, owner: Id, viewport: Rect, old_basic: bool, live: bool,
+) -> bool {
+    let number = ctx.cumulative_frame_nr();
+    let discard = ctx.will_discard();
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if !gate.previous.as_ref().is_some_and(|frame| frame.boundary.is_some()) {
+            return false;
+        }
+        let frame = gate.previous.take().unwrap();
+        live && !discard && frame.number == number && frame.owner == owner
+            && frame.viewport == viewport && gate.used_frame == Some(number)
+            && frame.boundary == Some(QamPerfBoundary::View { old_basic })
+    })
 }
 
 fn qam_perf_edit_profile(
@@ -9472,7 +9565,8 @@ fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let track_pad = gate.current.as_ref().is_some_and(|frame| frame.input.track_pad);
         gate.previous = gate.current.take().filter(|_| !discard);
-        let target = gate.previous.as_ref().and_then(|frame| Some((frame.fps_pad_scope?, frame.number)));
+        let target = gate.previous.as_ref().filter(|frame| frame.boundary.is_none())
+            .and_then(|frame| Some((frame.fps_pad_scope?, frame.number)));
         (gate.reveal.take().filter(|_| !discard), target, track_pad)
     });
     if track_pad { input::paint_qam_fps_pad(ctx, target); }
