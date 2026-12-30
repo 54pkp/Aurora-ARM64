@@ -135,61 +135,154 @@ fn build_probe_http() -> reqwest::Client {
     builder.build().unwrap_or_default()
 }
 
+type CellCatalog = BTreeMap<u32, (String, String, bool, u32)>;
+type CdnCatalog = BTreeMap<String, (String, bool, u32)>;
+
+fn collect_reply(v: &serde_json::Value, found: &mut CellCatalog, cdns: &mut CdnCatalog) {
+    for s in v.pointer("/response/servers").and_then(|s| s.as_array()).into_iter().flatten() {
+        if s.get("steam_china_only").and_then(|b| b.as_bool()).unwrap_or(false)
+            || s.get("use_as_proxy").and_then(|b| b.as_bool()).unwrap_or(false)
+        {
+            continue;
+        }
+        let cell = s.get("cell_id").and_then(|c| c.as_u64()).unwrap_or(0) as u32;
+        let host = s.get("host").and_then(|h| h.as_str()).unwrap_or_default().trim().to_string();
+        let raw_vhost = s.get("vhost").and_then(|h| h.as_str()).unwrap_or_default().trim();
+        let vhost = if raw_vhost.is_empty() { host.clone() } else { raw_vhost.to_string() };
+        if !depot::cdn::valid_host(&host) || !depot::cdn::valid_host(&vhost) {
+            continue;
+        }
+        let https = depot::HttpsSupport::parse(
+            s.get("https_support").and_then(|h| h.as_str()).unwrap_or_default(),
+        )
+        .supports_https();
+        let load = s.get("load").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
+        match s.get("type").and_then(|t| t.as_str()) {
+            Some("SteamCache" | "OpenCache") if cell != 0 && code(&host).is_some() => {
+                found.entry(cell).or_insert((host, vhost, https, load));
+            }
+            Some("CDN") if !host.is_empty() => {
+                cdns.entry(host).or_insert((vhost, https, load));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn normalize_regions(mut regions: Vec<model::DownloadRegion>) -> Vec<model::DownloadRegion> {
+    // One entry per city: keep the fastest.
+    let mut seen = std::collections::HashSet::new();
+    regions.retain(|r| seen.insert(r.name.clone()));
+    for r in &mut regions {
+        if r.cell_id == 0 {
+            match r.name.as_str() {
+                "CDN (CDN)" => r.name = "CDN".into(),
+                "Edgenext (CDN)" => r.name = "EdgeNext (CDN)".into(),
+                _ => {}
+            }
+        } else if let Some(name) = region_label(&r.code) {
+            r.name = name;
+        }
+    }
+    regions
+}
+
+fn catalog_rows(found: &CellCatalog, cdns: &CdnCatalog) -> Vec<model::DownloadRegion> {
+    normalize_regions(found.iter().map(|(&cell_id, (host, _, _, load))| {
+        let code = code(host).unwrap_or_default();
+        model::DownloadRegion {
+            cell_id, name: city(&code), code, host: host.clone(), load: *load,
+            ping_ms: None, speed_kbps: None,
+        }
+    }).chain(cdns.iter().map(|(host, (_, _, load))| model::DownloadRegion {
+        cell_id: 0, name: cdn_name(host), code: code(host).unwrap_or_default(),
+        host: host.clone(), load: *load, ping_ms: None, speed_kbps: None,
+    })).collect())
+}
+
+/// A directory phase is real only if it contains a validated selectable row.
+/// The same parser supplies final targets, not another request or host source.
+pub(crate) fn has_selectable_catalog(rows: &[model::DownloadRegion]) -> bool {
+    rows.iter().any(|r| !r.name.is_empty() && depot::cdn::valid_host(&r.host)
+        && (r.cell_id != 0 || !r.host.is_empty()))
+}
+
+#[derive(Default)]
+struct EarlyCatalog { published: bool }
+
+impl EarlyCatalog {
+    fn observe(&mut self, reply: &serde_json::Value, publish: &mut impl FnMut(Vec<model::DownloadRegion>)) {
+        if self.published { return; }
+        let (mut cells, mut cdns) = (CellCatalog::new(), CdnCatalog::new());
+        collect_reply(reply, &mut cells, &mut cdns);
+        let rows = catalog_rows(&cells, &cdns);
+        if has_selectable_catalog(&rows) {
+            self.published = true;
+            publish(rows);
+        }
+    }
+}
+
+async fn collect_completed_batch(
+    mut replies: impl futures_util::Stream<Item = (usize, Option<serde_json::Value>)> + Unpin,
+    early: &mut EarlyCatalog,
+    publish: &mut impl FnMut(Vec<model::DownloadRegion>),
+    found: &mut CellCatalog,
+    cdns: &mut CdnCatalog,
+) {
+    use futures_util::StreamExt;
+    let mut ordered = Vec::new();
+    while let Some((index, reply)) = replies.next().await {
+        if let Some(v) = reply {
+            early.observe(&v, publish);
+            ordered.push((index, v));
+        }
+    }
+    ordered.sort_by_key(|(index, _)| *index);
+    for (_, v) in ordered {
+        collect_reply(&v, found, cdns);
+    }
+}
+
 /// Look up every region, time a connection to one server in each, then
 /// measure download speed from the closest ones.
 pub async fn probe(steam_root: Option<std::path::PathBuf>) -> Vec<model::DownloadRegion> {
+    probe_with_catalog(steam_root, |_| {}).await
+}
+
+pub(crate) async fn probe_with_catalog(
+    steam_root: Option<std::path::PathBuf>,
+    mut publish: impl FnMut(Vec<model::DownloadRegion>),
+) -> Vec<model::DownloadRegion> {
     let http = build_probe_http();
+    let mut early = EarlyCatalog::default();
     // 1) Which regions exist: (host, vhost, https, load).
     let mut found: BTreeMap<u32, (String, String, bool, u32)> = BTreeMap::new();
     let mut cdns: BTreeMap<String, (String, bool, u32)> = BTreeMap::new();
     let cells: Vec<u32> = CELLS.collect();
     for chunk in cells.chunks(24) {
-        let replies = futures_util::future::join_all(chunk.iter().map(|cell| {
+        let replies: futures_util::stream::FuturesUnordered<_> = chunk.iter().enumerate().map(|(index, cell)| {
             let http = http.clone();
             async move {
-                let v: serde_json::Value = http
-                    .get("https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/")
-                    .query(&[("cell_id", cell.to_string()), ("max_servers", "3".into())])
-                    .send()
-                    .await
-                    .ok()?
-                    .json()
-                    .await
-                    .ok()?;
-                Some(v)
+                let reply = async {
+                    let v: serde_json::Value = http
+                        .get("https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/")
+                        .query(&[("cell_id", cell.to_string()), ("max_servers", "3".into())])
+                        .send()
+                        .await
+                        .ok()?
+                        .json()
+                        .await
+                        .ok()?;
+                    Some(v)
+                }.await;
+                (index, reply)
             }
-        }))
-        .await;
-        for v in replies.into_iter().flatten() {
-            for s in v.pointer("/response/servers").and_then(|s| s.as_array()).into_iter().flatten() {
-                if s.get("steam_china_only").and_then(|b| b.as_bool()).unwrap_or(false)
-                    || s.get("use_as_proxy").and_then(|b| b.as_bool()).unwrap_or(false)
-                {
-                    continue;
-                }
-                let cell = s.get("cell_id").and_then(|c| c.as_u64()).unwrap_or(0) as u32;
-                let host = s.get("host").and_then(|h| h.as_str()).unwrap_or_default().trim().to_string();
-                let raw_vhost = s.get("vhost").and_then(|h| h.as_str()).unwrap_or_default().trim();
-                let vhost = if raw_vhost.is_empty() { host.clone() } else { raw_vhost.to_string() };
-                if !depot::cdn::valid_host(&host) || !depot::cdn::valid_host(&vhost) {
-                    continue;
-                }
-                let https = depot::HttpsSupport::parse(
-                    s.get("https_support").and_then(|h| h.as_str()).unwrap_or_default(),
-                )
-                .supports_https();
-                let load = s.get("load").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
-                match s.get("type").and_then(|t| t.as_str()) {
-                    Some("SteamCache" | "OpenCache") if cell != 0 && code(&host).is_some() => {
-                        found.entry(cell).or_insert((host, vhost, https, load));
-                    }
-                    Some("CDN") if !host.is_empty() => {
-                        cdns.entry(host).or_insert((vhost, https, load));
-                    }
-                    _ => {}
-                }
-            }
-        }
+        }).collect();
+        // Same 24 requests in flight as before. Observe each completed reply
+        // rather than await a possibly slow sibling. Final collection keeps the
+        // original request order (and therefore the original target precedence).
+        collect_completed_batch(replies, &mut early, &mut publish, &mut found, &mut cdns).await;
     }
     // 2) Time a TCP connection to each (best of three).
     let mut targets: Vec<(u32, String, String, bool, u32, Option<String>)> = found
@@ -242,22 +335,8 @@ pub async fn probe(steam_root: Option<std::path::PathBuf>) -> Vec<model::Downloa
         // order; servers that failed the test last.
         out.sort_by_key(|(r, _, _)| (r.speed_kbps == Some(0), r.speed_kbps.is_none(), std::cmp::Reverse(r.speed_kbps.unwrap_or(0))));
     }
-    let mut regions: Vec<model::DownloadRegion> = out.into_iter().map(|(r, _, _)| r).collect();
-    // One entry per city: keep the fastest.
-    let mut seen = std::collections::HashSet::new();
-    regions.retain(|r| seen.insert(r.name.clone()));
-    for r in &mut regions {
-        if r.cell_id == 0 {
-            match r.name.as_str() {
-                "CDN (CDN)" => r.name = "CDN".into(),
-                "Edgenext (CDN)" => r.name = "EdgeNext (CDN)".into(),
-                _ => {}
-            }
-        } else if let Some(name) = region_label(&r.code) {
-            r.name = name;
-        }
-    }
-    regions
+    let regions: Vec<model::DownloadRegion> = out.into_iter().map(|(r, _, _)| r).collect();
+    normalize_regions(regions)
 }
 
 #[cfg(test)]
@@ -271,6 +350,48 @@ mod tests {
         assert!(super::region_label("zzz").is_none());
         assert!(super::code("cache1-cn-sha2.steamcontent.com").is_none());
         assert_eq!(super::city("sha"), super::city("pvg"));
+    }
+
+    #[test]
+    fn w52_region_catalog_first_valid_reply_precedes_pending_tail() {
+        use super::*;
+        use futures_util::{FutureExt, StreamExt};
+        let reply = |host: &str| serde_json::json!({"response":{"servers":[
+            {"type":"SteamCache","cell_id":7,"host":host},
+            {"type":"SteamCache","cell_id":8,"host":"cache1-lhr.steamcontent.com","use_as_proxy":true},
+            {"type":"SteamCache","cell_id":9,"host":"cache1-hkg.steamcontent.com","steam_china_only":true},
+            {"type":"SteamCache","cell_id":10,"host":"bad/path"}
+        ]}});
+        let (mut found, mut cdns, mut early) = (CellCatalog::new(), CdnCatalog::new(), EarlyCatalog::default());
+        let mut batches = Vec::new();
+        {
+            let mut publish = |rows| batches.push(rows);
+            let replies = futures_util::stream::iter([
+                (0, Some(serde_json::json!({"response":{"servers":[]}}))),
+                (1, Some(reply("bad/path"))),
+                (2, Some(reply("cache1-fra.steamcontent.com"))),
+                (3, Some(reply("cache2-fra.steamcontent.com"))),
+            ]).chain(futures_util::stream::pending());
+            assert!(collect_completed_batch(replies, &mut early, &mut publish, &mut found, &mut cdns)
+                .now_or_never().is_none(), "slow tail is still pending");
+        }
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 1);
+        assert_eq!(batches[0][0].cell_id, 7);
+        assert_eq!(batches[0][0].ping_ms, None);
+        assert_eq!(batches[0][0].speed_kbps, None);
+        assert!(found.is_empty(), "final collection is not yet finished");
+        {
+            let mut publish = |rows| batches.push(rows);
+            let replies = futures_util::stream::iter([
+                (1, Some(reply("cache2-fra.steamcontent.com"))),
+                (0, Some(reply("cache1-fra.steamcontent.com"))),
+            ]);
+            assert!(collect_completed_batch(replies, &mut early, &mut publish, &mut found, &mut cdns)
+                .now_or_never().is_some());
+        }
+        assert_eq!(batches.len(), 1);
+        assert_eq!(found[&7].0, "cache1-fra.steamcontent.com", "final keeps original request order");
     }
 
     #[test]

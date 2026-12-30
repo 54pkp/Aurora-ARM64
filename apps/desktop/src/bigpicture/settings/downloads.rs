@@ -1626,6 +1626,27 @@ mod extension_availability_tests {
     }
 
     #[test]
+    fn w52_region_catalog_native_row_remains_selectable_and_keyed_across_final_reorder() {
+        let scope = DownloadScope::next(None, 17, true, 1);
+        let early = native_region_row("41".into(), vec![("41".into(), "Same name".into())],
+            scope, RegionProbeStatus::CatalogChecking);
+        let final_row = native_region_row("41".into(), vec![
+            ("42".into(), "Same name".into()), ("41".into(), "Same name".into())],
+            scope, RegionProbeStatus::Measured);
+        let Row::Choice { step: early, .. } = early else { panic!("native region row"); };
+        let Row::Choice { step: final_step, .. } = final_row else { panic!("native region row"); };
+        let early = early.menu.unwrap();
+        let final_menu = final_step.menu.unwrap();
+        assert_eq!(early.selected, Some(1));
+        assert_eq!(final_menu.selected, Some(2));
+        assert_eq!(early.entries[1].0, final_menu.entries[2].0, "same stable cell identity across reorder");
+        assert_ne!(early.entries[1].0, final_menu.entries[1].0, "same caption cannot retarget");
+        let empty = native_region_row("auto".into(), vec![("auto".into(), "Automatic".into())],
+            scope, RegionProbeStatus::CatalogChecking);
+        assert!(matches!(empty, Row::Choice { step, .. } if step.menu.is_some_and(|menu| menu.entries.is_empty())));
+    }
+
+    #[test]
     fn ui_w07_downloads_scope_changes_invalidate_options_and_foldout() {
         let mut first = DownloadScope::next(None, 17, true, 1);
         first.expanded = true;

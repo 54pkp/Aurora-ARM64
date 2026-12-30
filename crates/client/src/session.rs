@@ -6584,8 +6584,12 @@ impl RegionProbeTicket {
     }
 
     fn receipt(self, regions: Vec<model::DownloadRegion>) -> crate::RegionProbeReceipt {
+        self.staged_receipt(crate::RegionProbeStage::Final, regions)
+    }
+
+    fn staged_receipt(self, stage: crate::RegionProbeStage, regions: Vec<model::DownloadRegion>) -> crate::RegionProbeReceipt {
         crate::RegionProbeReceipt {
-            owner: self.owner, epoch: self.epoch, request_id: self.request_id, regions,
+            owner: self.owner, epoch: self.epoch, request_id: self.request_id, stage, regions,
         }
     }
 }
@@ -6597,10 +6601,16 @@ impl RegionProbeTicket {
 struct RegionProbeGate {
     latest: Option<RegionProbeTicket>,
     pending: bool,
+    catalog_sent: bool,
+    started: Option<std::time::Instant>,
 }
 
 impl RegionProbeGate {
     fn admit(&mut self, ticket: RegionProbeTicket, owner: SteamId, epoch: u64) -> bool {
+        self.admit_at(ticket, owner, epoch, std::time::Instant::now())
+    }
+
+    fn admit_at(&mut self, ticket: RegionProbeTicket, owner: SteamId, epoch: u64, now: std::time::Instant) -> bool {
         // A signed-in offline account is eligible too: the region probe does
         // not require an authenticated CM transport. No online-link predicate.
         if !ticket.current(owner, epoch) || self.latest.is_some_and(|latest| {
@@ -6611,19 +6621,37 @@ impl RegionProbeGate {
         }
         self.latest = Some(ticket);
         self.pending = true;
+        self.catalog_sent = false;
+        self.started = Some(now);
         true
     }
 
     fn finish(&mut self, receipt: crate::RegionProbeReceipt, owner: SteamId, epoch: u64, sink: &Sink) -> bool {
+        self.publish_at(receipt, owner, epoch, sink, std::time::Instant::now())
+    }
+
+    fn publish_at(&mut self, receipt: crate::RegionProbeReceipt, owner: SteamId, epoch: u64, sink: &Sink, now: std::time::Instant) -> bool {
         let ticket = RegionProbeTicket {
             owner: receipt.owner, epoch: receipt.epoch, request_id: receipt.request_id,
         };
         if !ticket.current(owner, epoch) || self.latest != Some(ticket) || !self.pending {
             return false;
         }
-        // Consume before publication: duplicate or superseded completions cannot
-        // become a new result. The UI additionally checks its still-live view ticket.
-        self.pending = false;
+        if !self.started.is_some_and(|at| now.checked_duration_since(at)
+            .is_some_and(|age| age < Duration::from_secs(60))) {
+            return false;
+        }
+        // Consume each phase before publication; a final closes both phases.
+        match receipt.stage {
+            crate::RegionProbeStage::Catalog => {
+                if self.catalog_sent || !crate::regions::has_selectable_catalog(&receipt.regions)
+                    || receipt.regions.iter().any(|r| r.ping_ms.is_some() || r.speed_kbps.is_some()) {
+                    return false;
+                }
+                self.catalog_sent = true;
+            }
+            crate::RegionProbeStage::Final => self.pending = false,
+        }
         sink(Event::Regions(receipt));
         true
     }
@@ -6662,6 +6690,44 @@ fn ui_w25_region_probe_rejects_mismatched_and_superseded_tickets_without_publish
     assert_eq!(receipt.regions[0].speed_kbps, Some(42));
     assert!(!gate.finish(latest.receipt(Vec::new()), 41, 9, &sink));
     assert!(!gate.admit(latest, 41, 9));
+    assert!(rx.try_recv().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_region_catalog_actor_phase_is_once_ordered_and_expires() {
+    use crate::RegionProbeStage::{Catalog, Final};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink: Sink = std::sync::Arc::new(move |event| { tx.send(event).unwrap(); });
+    let mut gate = RegionProbeGate::default();
+    let now = std::time::Instant::now();
+    let old = RegionProbeTicket { owner: 41, epoch: 9, request_id: 1 };
+    let row = model::DownloadRegion { cell_id: 7, host: "cache1-fra.steamcontent.com".into(),
+        name: "Frankfurt".into(), ..Default::default() };
+    assert!(gate.admit_at(old, 41, 9, now));
+    assert!(!gate.publish_at(old.staged_receipt(Catalog, vec![]), 41, 9, &sink, now));
+    assert!(!gate.publish_at(old.staged_receipt(Catalog, vec![Default::default()]), 41, 9, &sink, now));
+    assert!(gate.publish_at(old.staged_receipt(Catalog, vec![row.clone()]), 41, 9, &sink, now));
+    assert!(!gate.publish_at(old.staged_receipt(Catalog, vec![row.clone()]), 41, 9, &sink, now));
+    assert!(matches!(rx.try_recv(), Ok(Event::Regions(crate::RegionProbeReceipt { stage: Catalog, request_id: 1, .. }))));
+    let deadline = now + Duration::from_secs(60);
+    assert!(!gate.publish_at(old.receipt(vec![]), 41, 9, &sink, deadline));
+    let fresh = RegionProbeTicket { request_id: 2, ..old };
+    assert!(gate.admit_at(fresh, 41, 9, deadline));
+    assert!(!gate.publish_at(old.receipt(vec![]), 41, 9, &sink, deadline));
+    assert!(!gate.publish_at(fresh.staged_receipt(Catalog, vec![row.clone()]), 42, 9, &sink, deadline));
+    assert!(gate.publish_at(fresh.receipt(vec![row.clone()]), 41, 9, &sink, deadline));
+    assert!(!gate.publish_at(fresh.staged_receipt(Catalog, vec![row.clone()]), 41, 9, &sink, deadline));
+    assert!(!gate.publish_at(fresh.receipt(vec![]), 41, 9, &sink, deadline));
+    assert!(matches!(rx.try_recv(), Ok(Event::Regions(crate::RegionProbeReceipt { stage: Final, request_id: 2, .. }))));
+    assert!(rx.try_recv().is_err());
+    let switched = RegionProbeTicket { owner: 42, epoch: 10, request_id: 1 };
+    assert!(gate.admit_at(switched, 42, 10, deadline));
+    assert!(!gate.publish_at(fresh.staged_receipt(Catalog, vec![row.clone()]), 42, 10, &sink, deadline));
+    assert!(gate.publish_at(switched.staged_receipt(Catalog, vec![row]), 42, 10, &sink, deadline));
+    assert!(gate.publish_at(switched.receipt(vec![]), 42, 10, &sink, deadline));
+    assert!(matches!(rx.try_recv(), Ok(Event::Regions(crate::RegionProbeReceipt { stage: Catalog, owner: 42, .. }))));
+    assert!(matches!(rx.try_recv(), Ok(Event::Regions(crate::RegionProbeReceipt { stage: Final, owner: 42, .. }))));
     assert!(rx.try_recv().is_err());
 }
 
@@ -11575,10 +11641,16 @@ async fn online(
                     if !region_probes.admit(ticket, st.me, st.launch_epoch) { continue; }
                     let (tx, root) = (region_probe_tx.clone(), st.steam_root.clone());
                     tokio::spawn(async move {
-                        let regions = crate::regions::probe(root).await;
-                        // If the session ended, its receiver is gone. Never send
-                        // directly through a stale UI sink or synthesize success.
-                        let _ = tx.send(ticket.receipt(regions));
+                        let probe = crate::regions::probe_with_catalog(root, |rows| {
+                            let _ = tx.send(ticket.staged_receipt(crate::RegionProbeStage::Catalog, rows));
+                        });
+                        // Do not leave the old asynchronous network probe running
+                        // past the existing retry window. A timeout is not a final
+                        // result; its already-published catalog remains selectable.
+                        if let Ok(regions) = tokio::time::timeout(Duration::from_secs(60), probe).await {
+                            // If the session ended, its receiver is gone.
+                            let _ = tx.send(ticket.receipt(regions));
+                        }
                     });
                 }
                 Some(Command::DownloadRegion { cell_id, host }) => {

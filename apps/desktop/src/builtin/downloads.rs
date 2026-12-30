@@ -1425,6 +1425,7 @@ type RegionProbeScope = (model::SteamId, u64);
 struct RegionProbe {
     scope: Option<RegionProbeScope>,
     pending: Option<u64>,
+    catalog_received: bool,
     attempted: bool,
     last_attempt: Option<std::time::Instant>,
 }
@@ -1442,6 +1443,7 @@ impl RegionProbe {
     fn invalidate_scope(&mut self) {
         self.scope = None;
         self.pending = None;
+        self.catalog_received = false;
         self.attempted = false;
     }
 
@@ -1469,6 +1471,7 @@ impl RegionProbe {
         self.pending = None;
         let request = NEXT_REQUEST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
         self.pending = Some(request);
+        self.catalog_received = false;
         self.attempted = true;
         self.last_attempt = Some(now);
         Some(request)
@@ -1485,7 +1488,16 @@ impl RegionProbe {
         {
             return false;
         }
-        self.pending = None;
+        match receipt.stage {
+            client::RegionProbeStage::Catalog => {
+                if self.catalog_received || !receipt.regions.iter().any(|r| region_id(r).is_some()
+                    && !r.name.is_empty() && client::download::valid_region_host(&r.host))
+                    || receipt.regions.iter().any(|r| r.ping_ms.is_some() || r.speed_kbps.is_some())
+                { return false; }
+                self.catalog_received = true;
+            }
+            client::RegionProbeStage::Final => self.pending = None,
+        }
         true
     }
 }
@@ -1518,6 +1530,8 @@ pub(crate) enum RegionProbeStatus {
     AwaitingReceipt,
     Unconfirmed,
     Empty,
+    CatalogChecking,
+    CatalogAvailable,
     Measured,
 }
 
@@ -1530,6 +1544,8 @@ impl RegionProbeStatus {
             Self::AwaitingReceipt => t!("Waiting for a region measurement; delivery unconfirmed"),
             Self::Unconfirmed => t!("No region measurement received. Try refreshing."),
             Self::Empty => t!("No measured regions are available. Try refreshing."),
+            Self::CatalogChecking => t!("Region list available; speed measurement pending."),
+            Self::CatalogAvailable => t!("Region list available; download speed not measured."),
             Self::Measured => t!("Measured from this PC: the closest servers usually download fastest."),
         }
     }
@@ -2813,7 +2829,19 @@ impl Downloads {
         if !self.region_probe.accept(region_probe_scope(state), receipt, now) {
             return false;
         }
-        self.regions = Some(receipt.regions.iter().filter(|r| region_id(r).is_some()).cloned().collect());
+        let mut rows: Vec<_> = receipt.regions.iter().filter(|r| region_id(r).is_some()
+            && (receipt.stage == client::RegionProbeStage::Final
+                || (!r.name.is_empty() && client::download::valid_region_host(&r.host))))
+            .cloned().collect();
+        if receipt.stage == client::RegionProbeStage::Final && self.region_probe.catalog_received {
+            // Same request: never erase a real early option because a late
+            // final is empty or the old city dedup picked a different cell.
+            if let Some(early) = &self.regions {
+                let mut keys: std::collections::HashSet<_> = rows.iter().filter_map(region_id).collect();
+                rows.extend(early.iter().filter(|r| region_id(r).is_some_and(|key| keys.insert(key))).cloned());
+            }
+        }
+        self.regions = Some(rows);
         true
     }
 
@@ -2825,7 +2853,9 @@ impl Downloads {
             return RegionProbeStatus::NotMeasured;
         }
         match self.regions.as_ref() {
-            Some(rows) if !rows.is_empty() => RegionProbeStatus::Measured,
+            Some(rows) if rows.iter().any(|r| r.speed_kbps.is_some_and(|speed| speed > 0)) => RegionProbeStatus::Measured,
+            Some(rows) if !rows.is_empty() && self.region_probe.in_flight(now) => RegionProbeStatus::CatalogChecking,
+            Some(rows) if !rows.is_empty() => RegionProbeStatus::CatalogAvailable,
             Some(_) => RegionProbeStatus::Empty,
             None if self.region_probe.in_flight(now) => RegionProbeStatus::AwaitingReceipt,
             None if self.region_probe.attempted => RegionProbeStatus::Unconfirmed,
@@ -3378,7 +3408,7 @@ impl Downloads {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(w::text_semibold(t!("Download region"), 14.5, t.text));
-                    ui.label(w::text(t!("Measured from this PC: each region downloads a piece of a real game, fastest first."), 12.5, t.text_dim));
+                    ui.label(w::text(self.region_probe_status(ctx.state, std::time::Instant::now()).label(), 12.5, t.text_dim));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ready = region_probe_scope(ctx.state).is_some()
@@ -3395,7 +3425,8 @@ impl Downloads {
             let current = self.settings.region.clone();
             let mut option = |ui: &mut Ui, id: String, name: String, ping: Option<u32>, speed: Option<u32>, tier: Option<u8>| {
                 let on = current == id;
-                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                let resp = ui.interact(r, ui.id().with(("download-region", &id)), Sense::click());
                 if on || resp.hovered() {
                     ui.painter().rect_filled(r, t.corner_small(), if on { t.accent.gamma_multiply(0.16) } else { t.surface_hover });
                 }
@@ -3446,7 +3477,8 @@ impl Downloads {
                     // The whole list, fastest first (no tiny scroll box).
                     for r in list {
                         let id = if r.cell_id == 0 { format!("host:{}", r.host) } else { r.cell_id.to_string() };
-                        option(ui, id, r.name.clone(), r.ping_ms, r.speed_kbps, Some(r.speed_tier()));
+                        option(ui, id, r.name.clone(), r.ping_ms, r.speed_kbps,
+                            r.speed_kbps.filter(|&speed| speed > 0).map(|_| r.speed_tier()));
                     }
                 }
             }
@@ -4590,7 +4622,7 @@ mod download_policy_tests {
         assert!(p.begin(scope, true, within).is_none());
 
         let receipt = |owner, epoch, request_id| client::RegionProbeReceipt {
-            owner, epoch, request_id, regions: vec![],
+            owner, epoch, request_id, stage: client::RegionProbeStage::Final, regions: vec![],
         };
         for (owner, epoch, rid) in [(0, 4, id), (8, 4, id), (7, 3, id), (7, 4, 0), (7, 4, id + 1)] {
             assert!(!p.accept(Some(scope), &receipt(owner, epoch, rid), within));
@@ -4617,6 +4649,62 @@ mod download_policy_tests {
         let rebuilt = recreated.begin(scope, true, later).unwrap();
         assert!(rebuilt > retry, "a rebuilt extension must not reuse request IDs");
         assert!(!recreated.accept(Some(scope), &receipt(7, 4, retry), later));
+    }
+
+    #[test]
+    fn w52_region_catalog_ui_retains_valid_keys_during_expiry_and_empty_final() {
+        use std::time::{Duration, Instant};
+        use client::RegionProbeStage::{Catalog, Final};
+        let mut page = Downloads::new(Default::default());
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.launch_epoch = 4;
+        page.observe_preference_scope(&state);
+        let scope = (7, 4);
+        let start = Instant::now();
+        let first = page.region_probe.begin(scope, true, start).unwrap();
+        let row = |cell_id, speed_kbps| model::DownloadRegion { cell_id, name: "Synthetic".into(),
+            host: "cache1-fra.steamcontent.com".into(), speed_kbps, ..Default::default() };
+        let receipt = |request_id, stage, regions| client::RegionProbeReceipt {
+            owner: 7, epoch: 4, request_id, stage, regions,
+        };
+        let early = receipt(first, Catalog, vec![row(41, None)]);
+        let at = start + Duration::from_secs(1);
+        assert!(!page.accept_region_receipt(&state, &receipt(first, Catalog, vec![]), at));
+        assert!(!page.accept_region_receipt(&state, &receipt(first, Catalog, vec![Default::default()]), at));
+        assert!(!page.accept_region_receipt(&state, &receipt(first, Catalog, vec![row(41, Some(9))]), at));
+        assert!(page.accept_region_receipt(&state, &early, at));
+        assert!(!page.accept_region_receipt(&state, &early, at));
+        assert!(page.region_probe_status(&state, at) == RegionProbeStatus::CatalogChecking);
+        assert!(region_selection_allowed("auto", "41", page.regions.as_deref()));
+        assert!(page.accept_region_receipt(&state, &receipt(first, Final, vec![]), at));
+        assert!(page.region_probe_status(&state, at) == RegionProbeStatus::CatalogAvailable);
+        assert!(region_selection_allowed("auto", "41", page.regions.as_deref()));
+        assert!(!page.accept_region_receipt(&state, &early, at));
+        let later = start + REGION_PROBE_INTERVAL;
+        let id = page.region_probe.begin(scope, true, later).unwrap();
+        page.regions = None;
+        assert!(!page.accept_region_receipt(&state, &early, later));
+        assert!(page.accept_region_receipt(&state, &receipt(id, Catalog, vec![row(41, None)]), later));
+        assert!(page.accept_region_receipt(&state, &receipt(id, Final, vec![row(42, Some(100)), row(41, None)]), later));
+        let actual: Vec<_> = page.regions.as_ref().unwrap().iter().filter_map(region_id).collect();
+        assert_eq!(actual, ["42", "41"]);
+        assert!(page.region_probe_status(&state, later) == RegionProbeStatus::Measured);
+        let deadline = later + REGION_PROBE_INTERVAL;
+        let third = page.region_probe.begin(scope, true, deadline).unwrap();
+        page.regions = None;
+        assert!(page.accept_region_receipt(&state, &receipt(third, Catalog, vec![row(41, None)]), deadline));
+        let expired = deadline + REGION_PROBE_INTERVAL;
+        assert!(!page.accept_region_receipt(&state, &receipt(third, Final, vec![row(42, Some(1))]), expired));
+        assert!(page.region_probe_status(&state, expired) == RegionProbeStatus::CatalogAvailable);
+        assert!(region_selection_allowed("auto", "41", page.regions.as_deref()));
+        assert!(!region_selection_allowed("auto", "42", page.regions.as_deref()));
+        state.launch_epoch += 1;
+        page.observe_preference_scope(&state);
+        assert!(page.regions.is_none());
+        assert!(!page.accept_region_receipt(&state, &receipt(third, Catalog, vec![row(41, None)]), expired));
     }
 
     #[test]
@@ -4667,7 +4755,7 @@ mod download_policy_tests {
         // injected without a live nonzero ticket and measurement window.
         let now = Instant::now();
         let receipt = |request_id, host: &str| client::RegionProbeReceipt {
-            owner: scope.0, epoch: scope.1, request_id,
+            owner: scope.0, epoch: scope.1, request_id, stage: client::RegionProbeStage::Final,
             regions: vec![model::DownloadRegion { host: host.into(), ..Default::default() }],
         };
         let first = page.region_probe.begin(scope, false, now).expect("current probe ticket");
