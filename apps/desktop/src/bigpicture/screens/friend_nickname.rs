@@ -20,6 +20,7 @@ fn scope(bp: &BigPicture, app: &SteamApp, friend: model::SteamId) -> Option<Scop
 
 enum Stage {
     Edit,
+    Conflict { current: String, entered: u64 },
     Clear,
     Pending(client::NicknameEditPending, Instant),
     Result(client::NicknameOutcome),
@@ -172,6 +173,53 @@ impl Editor {
         (desired, self.original.is_some())
     }
 
+    fn review_candidate<'a>(&self, observed: Option<&'a Option<String>>, settled: bool) -> Option<&'a str> {
+        if self.keyboard || !settled || !matches!(self.stage, Stage::Edit)
+            || observed == Some(&self.original)
+        {
+            return None;
+        }
+        // A persona's missing nickname alone does not prove an authoritative
+        // empty nickname list. Only offer a new witness for a concrete value
+        // that can actually be presented in the local review.
+        observed?.as_deref().filter(|value| nickname_reviewable(value))
+    }
+
+    fn begin_conflict(&mut self, live: Option<Scope>, observed: Option<&Option<String>>,
+        settled: bool, frame: u64) -> bool
+    {
+        if live != Some(self.scope) || self.native_preedit || self.ime_frame == Some(frame) {
+            return false;
+        }
+        let Some(current) = self.review_candidate(observed, settled).map(str::to_owned) else {
+            return false;
+        };
+        self.advance(Stage::Conflict { current, entered: frame });
+        true
+    }
+
+    fn conflict_readback_current(&self, observed: Option<&Option<String>>) -> bool {
+        matches!(&self.stage, Stage::Conflict { current, .. }
+            if observed.and_then(Option::as_deref) == Some(current.as_str()))
+    }
+
+    fn confirm_conflict(&mut self, live: Option<Scope>, observed: Option<&Option<String>>,
+        settled: bool, frame: u64) -> bool
+    {
+        let Stage::Conflict { current, entered } = &self.stage else { return false; };
+        if live != Some(self.scope) || !settled || self.keyboard || self.native_preedit
+            || self.ime_frame == Some(frame) || frame <= *entered
+            || !self.conflict_readback_current(observed)
+        {
+            return false;
+        }
+        // This gesture only accepts a new comparison value. A further,
+        // separately witnessed Save or Remove goes through the existing CAS.
+        self.original = Some(current.clone());
+        self.advance(Stage::Edit);
+        true
+    }
+
     fn request_ready(&self, live: Option<Scope>, observed: Option<&Option<String>>, frame: u64,
         desired: &Option<String>) -> bool {
         live == Some(self.scope) && !self.keyboard && !self.native_preedit && self.ime_frame != Some(frame)
@@ -261,7 +309,7 @@ pub(in crate::bigpicture) fn back(bp:&mut BigPicture) -> bool {
         edit.advance(Stage::Edit);
         redirect(bp,edit.id("clear"));
         bp.friend_nickname=Some(edit);
-    } else if edit.amendable() {
+    } else if matches!(edit.stage, Stage::Conflict { .. }) || edit.amendable() {
         edit.advance(Stage::Edit);
         redirect(bp, edit.id("field"));
         bp.friend_nickname=Some(edit);
@@ -317,12 +365,29 @@ fn note(ui:&Ui,f:&Frame,y:&mut f32,msg:&str) {
         f.t.text,(f.view.width()-2.0*f.pad).max(1.0),usize::MAX).bottom()+12.0*f.s;
 }
 
+fn nickname_reviewable(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)
+}
+
 fn nickname_review_layout(p:&egui::Painter,text:&str,font:egui::FontId,color:Color32,width:f32)
     -> Option<std::sync::Arc<egui::Galley>> {
-    if text.is_empty()||text.len()>512||text.chars().any(char::is_control){return None;}
+    if !nickname_reviewable(text) { return None; }
     let mut job=egui::text::LayoutJob::simple(text.to_owned(),font,color,width.max(1.0));
     job.wrap.break_anywhere=true;
     Some(p.layout_job(job))
+}
+
+fn paint_private_review(ui: &Ui, f: &Frame, y: &mut f32, value: &str) {
+    let pos = pos2(f.view.left() + f.pad, *y);
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(f.view));
+    if let Some(galley) = nickname_review_layout(&painter, value, w::font(18.0 * f.s), f.t.text, width) {
+        let h = galley.size().y;
+        painter.galley(pos, galley, f.t.text);
+        *y += h + 8.0 * f.s;
+    } else {
+        note(ui, f, y, t!("Not confirmed"));
+    }
 }
 
 fn submit(edit:&mut Editor, bp:&BigPicture, ui:&Ui, f:&Frame, desired: Option<String>) {
@@ -351,6 +416,13 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
     edit.poll(ui.ctx());
     if edit.revision!=revision {redirect(bp,edit.id(if edit.amendable() {"edit"} else {"cancel"}));}
     let observed=f.app.state.personas.get(&edit.scope.friend.recipient).map(|p| &p.nickname);
+    if matches!(edit.stage, Stage::Conflict { .. }) && !edit.conflict_readback_current(observed) {
+        // Invalidate the entire review on another readback, including old
+        // focus/pointer witnesses; do not silently replace the shown value.
+        edit.advance(Stage::Edit);
+        redirect(bp, edit.id("field"));
+        ui.ctx().request_repaint();
+    }
     let original_current=observed==Some(&edit.original);
     let settled=!edit.native_preedit && edit.ime_frame!=Some(ui.ctx().cumulative_frame_nr()) && !bp.osk.composing();
     let mut keep=true;
@@ -359,19 +431,16 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
             let field=edit.id("field");
             let (desired, clear_visible) = edit.visible_edit_actions(original_current, settled);
             restore_live_edit_focus(bp, &edit, desired.is_some(), clear_visible);
+            let review_visible = edit.review_candidate(observed, settled).is_some();
+            if !review_visible && bp.focus.current == Some(edit.id("review")) {
+                redirect(bp, field);
+            }
             if !edit.keyboard && bp.focus.current.is_none() {bp.preferred=Some(field);}
             // Never route a private nickname through compact_row's generic
             // value/QA label path. The local draft is painted separately.
             let open_field = row(bp,ui,f,&edit,"field",11,&mut y,t!("Nickname"),"");
             if !edit.keyboard && !edit.text.is_empty() {
-                let pos=pos2(f.view.left()+f.pad,y);
-                let width=(f.view.width()-2.0*f.pad).max(1.0);
-                let painter=ui.painter().with_clip_rect(ui.clip_rect().intersect(f.view));
-                if let Some(galley)=nickname_review_layout(&painter,&edit.text,w::font(18.0*f.s),f.t.text,width) {
-                    let h=galley.size().y;
-                    painter.galley(pos,galley,f.t.text);
-                    y+=h+8.0*f.s;
-                }else{note(ui,f,&mut y,t!("Not confirmed"));}
+                paint_private_review(ui, f, &mut y, &edit.text);
             }
             if open_field && !edit.keyboard {
                 edit.keyboard=true;
@@ -380,6 +449,15 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
             }
             if !edit.keyboard && !original_current {
                 note(ui,f,&mut y,t!("Not confirmed"));
+                if review_visible
+                    && row(bp, ui, f, &edit, "review", 17, &mut y, t!("Review conflict"), "")
+                    && edit.begin_conflict(scope(bp, f.app, edit.scope.friend.recipient), observed,
+                        settled, ui.ctx().cumulative_frame_nr())
+                {
+                    // Do not focus the accept action on entry.
+                    redirect(bp, edit.id("cancel"));
+                    ui.ctx().request_repaint();
+                }
             }
             if !edit.keyboard && desired.is_some() && row(bp,ui,f,&edit,"save",12,&mut y,t!("Save"),"") {
                 submit(&mut edit,bp,ui,f,desired);
@@ -394,6 +472,21 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,mut y:f32,top:f32)
             if matches!(edit.stage,Stage::Edit) && !edit.keyboard
                 && row(bp,ui,f,&edit,"cancel",14,&mut y,t!("Cancel"),"") {
                 keep=false;
+            }
+        }
+        Stage::Conflict { current, .. } => {
+            note(ui, f, &mut y, t!("Current"));
+            paint_private_review(ui, f, &mut y, current);
+            if row(bp, ui, f, &edit, "cancel", 14, &mut y, t!("Cancel"), "") {
+                edit.advance(Stage::Edit);
+                redirect(bp, edit.id("field"));
+            } else if settled
+                && row(bp, ui, f, &edit, "accept_readback", 18, &mut y, t!("Confirm"), "")
+                && edit.confirm_conflict(scope(bp, f.app, edit.scope.friend.recipient), observed,
+                    settled, ui.ctx().cumulative_frame_nr())
+            {
+                redirect(bp, edit.id("field"));
+                ui.ctx().request_repaint();
             }
         }
         Stage::Clear => {
@@ -700,6 +793,70 @@ mod tests {
         assert_eq!(bp.focus.current, Some(edit.id("clear")));
         bp.friend_nickname = Some(edit);
         bp.back(2.1);
+        assert!(bp.friend_nickname.is_none());
+        assert_eq!(bp.focus.current, Some(opener));
+    }
+
+    #[test]
+    fn w53_nickname_conflict_preserves_draft_until_explicit_new_review() {
+        let (mut bp, opener) = open_fixture();
+        assert!(close_keyboard(&mut bp));
+        let mut edit = bp.friend_nickname.take().unwrap();
+        let original = edit.original.clone();
+        let scope = edit.scope;
+        let draft = "new bilingual \u{5907}\u{6ce8} e\u{301}".repeat(10);
+        edit.text = draft.clone();
+        edit.sync_final_text();
+        let desired = edit.desired();
+        let current = Some("different \u{4e2d}\u{6587} review value".to_owned());
+        let newer = Some("another scoped readback".to_owned());
+        let invalid = Some("   ".to_owned());
+        let old_save = edit.id("save");
+        assert!(!edit.begin_conflict(Some(scope), None, true, 90));
+        assert!(!edit.begin_conflict(Some(scope), Some(&None), true, 90));
+        assert!(!edit.begin_conflict(Some(scope), Some(&invalid), true, 90));
+        assert!(!edit.begin_conflict(Some(scope), Some(&current), false, 90));
+        assert!(edit.begin_conflict(Some(scope), Some(&current), true, 90));
+        assert_ne!(edit.id("save"), old_save);
+        assert!(!edit.confirm_conflict(Some(scope), Some(&current), true, 90));
+        assert!(!edit.confirm_conflict(Some(scope), Some(&newer), true, 91));
+        assert!(!edit.confirm_conflict(None, Some(&current), true, 91));
+        edit.ime_frame = Some(91);
+        assert!(!edit.confirm_conflict(Some(scope), Some(&current), true, 91));
+        assert!(!edit.request_ready(Some(scope), Some(&current), 92, &desired));
+        assert_eq!(edit.original, original);
+        assert_eq!(edit.text, draft);
+
+        // The actual Back route cancels only the review and keeps the draft.
+        bp.friend_nickname = Some(edit);
+        assert!(back(&mut bp));
+        let mut edit = bp.friend_nickname.take().unwrap();
+        assert_eq!(edit.text, draft);
+        assert_eq!(edit.original, original);
+        assert_eq!(bp.focus.current, Some(edit.id("field")));
+
+        // Only a fresh explicit review can accept a changed live value; the
+        // existing Save path still needs its own action before any CAS.
+        assert!(edit.begin_conflict(Some(scope), Some(&newer), true, 92));
+        assert!(edit.confirm_conflict(Some(scope), Some(&newer), true, 93));
+        assert_eq!(edit.text, draft);
+        assert_eq!(edit.original, newer);
+        assert!(matches!(edit.stage, Stage::Edit));
+        assert!(!edit.request_ready(Some(scope), Some(&current), 94, &desired));
+        let mut calls = 0;
+        edit.submit_with(Some(scope), Some(&newer), 94, desired.clone(), Instant::now(),
+            |friend, expected, sent| {
+                calls += 1;
+                assert!(friend == scope.friend);
+                assert_eq!(expected, newer);
+                assert_eq!(sent, desired);
+                None // synthetic rejection, no actual account or RPC
+            });
+        assert_eq!(calls, 1);
+        assert!(edit.amendable());
+        bp.friend_nickname = Some(edit);
+        assert!(back(&mut bp));
+        assert!(back(&mut bp));
         assert!(bp.friend_nickname.is_none());
         assert_eq!(bp.focus.current, Some(opener));
     }
