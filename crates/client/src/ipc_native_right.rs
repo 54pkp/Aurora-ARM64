@@ -1,6 +1,6 @@
 //! Linux-only single-launch read-only socket. Never accepts another game's
 //! process, another UID, arbitrary commands, other axes, or an active QA game.
-use super::{Server, protocol::Reply, right_wire};
+use super::{Server, protocol::Reply, right_transport};
 use std::{
     os::linux::net::SocketAddrExt,
     os::unix::net::{SocketAddr, UnixListener},
@@ -8,9 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct Busy(Arc<AtomicBool>);
 impl Drop for Busy {
     fn drop(&mut self) {
@@ -45,7 +43,7 @@ impl Server {
             return None;
         }
         let (epoch, device, _, _, _) = crate::pads::native_right_frame(owner, login, app, pid)?;
-        let (mut lifetime, busy) = {
+        let (lifetime, busy) = {
             let slots = self.tokens.lock().ok()?;
             let slot = slots
                 .get(token)
@@ -69,47 +67,16 @@ impl Server {
         let token = token.to_owned();
         tokio::spawn(async move {
             let _busy = busy;
-            let running = async {
-                let until = tokio::time::Instant::now() + Duration::from_millis(425);
-                let mut stream = loop {
-                    let (s, _) = tokio::time::timeout_at(until, listener.accept())
-                        .await
-                        .ok()?
-                        .ok()?;
-                    let cred = s.peer_cred().ok()?;
-                    if cred.pid().and_then(|n| u32::try_from(n).ok()) == Some(pid)
-                        && cred.uid() == unsafe { libc::geteuid() }
-                    {
-                        break s;
-                    }
-                };
-                drop(listener);
-                let mut key = [0u8; 32];
-                tokio::time::timeout_at(until, stream.read_exact(&mut key))
-                    .await
-                    .ok()?
-                    .ok()?;
-                if token.as_bytes() != key || !current() {
-                    return None;
-                }
-                loop {
-                    let request = tokio::time::timeout(Duration::from_secs(2), stream.read_u8())
-                        .await
-                        .ok()?
-                        .ok()?;
-                    let frame =
-                        right_wire::make_response(request, (epoch, device), &current, || {
-                            crate::pads::native_right_frame(owner, login, app, pid)
-                        })?;
-                    tokio::time::timeout(Duration::from_millis(4), stream.write_all(&frame))
-                        .await
-                        .ok()?
-                        .ok()?;
-                }
-                #[allow(unreachable_code)]
-                Some(())
-            };
-            tokio::select! {biased; _=lifetime.changed()=>{}, _=running=>{}}
+            right_transport::serve(
+                listener,
+                pid,
+                token,
+                (epoch, device),
+                lifetime,
+                current,
+                move || crate::pads::native_right_frame(owner, login, app, pid),
+            )
+            .await;
         });
         Some(Reply::NativeRightEndpoint {
             address,

@@ -88,6 +88,61 @@ pub fn make_response(
         .encode(),
     )
 }
+/// Exactly one reply for one request. The caller must set bounded stream I/O.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn read_one<S: std::io::Read + std::io::Write>(
+    stream: &mut S,
+    expected: (u64, u32),
+) -> std::io::Result<(std::time::Instant, Axes)> {
+    let start = std::time::Instant::now();
+    stream.write_all(&[READ])?;
+    let mut raw = [0; FRAME];
+    stream.read_exact(&mut raw)?;
+    let value = Axes::decode(&raw, expected, Duration::ZERO).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid native right frame",
+        )
+    })?;
+    Ok((start, value))
+}
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Ucred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn geteuid() -> u32;
+    fn getsockopt(
+        fd: i32,
+        level: i32,
+        option: i32,
+        value: *mut std::ffi::c_void,
+        len: *mut u32,
+    ) -> i32;
+}
+#[cfg(target_os = "linux")]
+pub(super) fn peer_is_host(stream: &std::os::unix::net::UnixStream, expected: u32) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut cred = Ucred {
+        pid: -1,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<Ucred>() as u32;
+    // Linux SOL_SOCKET/SO_PEERCRED, including supported arm64 and x86_64 guests.
+    // SAFETY: a live borrowed fd, correctly sized aligned output and socklen_t.
+    unsafe {
+        getsockopt(stream.as_raw_fd(), 1, 17, (&raw mut cred).cast(), &mut len) == 0
+            && len as usize == std::mem::size_of::<Ucred>()
+            && expected > 1
+            && u32::try_from(cred.pid).ok() == Some(expected)
+            && cred.uid == geteuid()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

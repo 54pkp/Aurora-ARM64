@@ -11,9 +11,12 @@
 
 #[path = "../../steamclient/src/protocol.rs"]
 pub mod protocol;
-#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[cfg(all(target_os="linux",any(target_arch="aarch64",test)))]
 #[path="../../steamclient/src/native_right_wire.rs"]
 mod right_wire;
+#[cfg(all(target_os="linux",any(target_arch="aarch64",test)))]
+#[path="ipc_native_right_transport.rs"]
+mod right_transport;
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 #[path="ipc_native_right.rs"]
 mod native_right;

@@ -3,26 +3,43 @@
 use super::InputActionDocument;
 use crate::protocol::{Reply, Request};
 use std::{
-    io::{Read, Write},
+    io::Write,
     os::{
-        fd::AsRawFd,
         linux::net::SocketAddrExt,
         unix::net::{SocketAddr, UnixStream},
     },
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+#[path = "native_right_mailbox.rs"]
+mod mailbox;
 #[path = "native_right_wire.rs"]
 mod wire;
+use mailbox::Feed;
 struct Pipe {
-    stream: UnixStream,
+    stop_stream: UnixStream,
+    feed: Arc<Feed>,
     doc: InputActionDocument,
     epoch: u64,
     device: u32,
     reader_pid: u32,
 }
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        if self.reader_pid != std::process::id() {
+            return;
+        }
+        self.feed.stop();
+        // Wake a blocked worker immediately on a layout change, shutdown or replacement.
+        let _ = self.stop_stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+static DEMAND: Mutex<Option<Instant>> = Mutex::new(None);
 static PIPE: Mutex<Option<Pipe>> = Mutex::new(None);
 pub(super) fn retire() {
+    if let Ok(mut d) = DEMAND.lock() {
+        *d = None;
+    }
     if let Ok(mut p) = PIPE.lock() {
         *p = None;
     }
@@ -30,44 +47,19 @@ pub(super) fn retire() {
 pub(super) fn handle(epoch: u64) -> u64 {
     (2u64 << 32) | epoch
 } // distinct from native indexes and the Windows shared-slot handles
-#[repr(C)]
-struct Ucred {
-    pid: i32,
-    uid: u32,
-    gid: u32,
-}
-unsafe extern "C" {
-    fn geteuid() -> u32;
-    fn getsockopt(
-        fd: i32,
-        level: i32,
-        option: i32,
-        value: *mut std::ffi::c_void,
-        len: *mut u32,
-    ) -> i32;
-}
-fn host(stream: &UnixStream, expected: u32) -> bool {
-    let mut cred = Ucred {
-        pid: -1,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut len = std::mem::size_of::<Ucred>() as u32;
-    // Linux SOL_SOCKET/SO_PEERCRED, including supported arm64 and x86_64 guests.
-    // SAFETY: a live borrowed fd, correctly sized aligned output and socklen_t.
-    unsafe {
-        getsockopt(stream.as_raw_fd(), 1, 17, (&raw mut cred).cast(), &mut len) == 0
-            && len as usize == std::mem::size_of::<Ucred>()
-            && expected > 1
-            && u32::try_from(cred.pid).ok() == Some(expected)
-            && cred.uid == geteuid()
-    }
-}
 pub(super) fn prepare(doc: &InputActionDocument) {
-    if PIPE
+    // Keep the existing 500 ms bootstrap cadence; a game with no recent supplemental poll does not reconnect.
+    if !DEMAND
         .lock()
-        .is_ok_and(|p| p.as_ref().is_some_and(|p| p.doc == *doc))
+        .is_ok_and(|d| d.is_some_and(|at| at.elapsed() < Duration::from_millis(750)))
     {
+        return;
+    }
+    if PIPE.lock().is_ok_and(|p| {
+        p.as_ref().is_some_and(|p| {
+            p.doc == *doc && p.reader_pid == std::process::id() && !p.feed.closed()
+        })
+    }) {
         return;
     }
     let Some((bootstrap, token)) = crate::ipc::target() else {
@@ -110,8 +102,8 @@ pub(super) fn prepare(doc: &InputActionDocument) {
     let Ok(mut stream) = UnixStream::connect_addr(&addr) else {
         return;
     };
-    let bound = Some(Duration::from_millis(2));
-    if !host(&stream, host_pid)
+    let bound = Some(Duration::from_millis(20));
+    if !wire::peer_is_host(&stream, host_pid)
         || stream.set_read_timeout(bound).is_err()
         || stream.set_write_timeout(bound).is_err()
         || stream.write_all(token.as_bytes()).is_err()
@@ -126,48 +118,61 @@ pub(super) fn prepare(doc: &InputActionDocument) {
     {
         return;
     }
+    let Ok(stop_stream) = stream.try_clone() else {
+        return;
+    };
+    let feed = Arc::new(Feed::default());
+    let worker = feed.clone();
+    // Only the background bootstrap creates/owns a socket reader; no SDK getter does I/O.
+    if std::thread::Builder::new()
+        .name("odin-right-read".into())
+        .spawn(move || {
+            worker.drive(&mut stream, (epoch, device));
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        })
+        .is_err()
+    {
+        return;
+    }
     if let Ok(mut p) = PIPE.lock() {
         *p = Some(Pipe {
-            stream,
+            stop_stream,
+            feed,
             doc: doc.clone(),
             epoch,
             device,
             reader_pid: std::process::id(),
         });
+    } else {
+        feed.stop();
+        let _ = stop_stream.shutdown(std::net::Shutdown::Both);
     }
 }
-fn sample(p: &mut Pipe) -> Option<wire::Axes> {
-    let t = Instant::now();
-    p.stream.write_all(&[wire::READ]).ok()?;
-    let mut frame = [0; wire::FRAME];
-    p.stream.read_exact(&mut frame).ok()?;
-    wire::Axes::decode(&frame, (p.epoch, p.device), t.elapsed())
-}
-fn fetch(doc: &InputActionDocument, expected: Option<(u64, u32)>) -> Option<wire::Axes> {
-    let mut slot = PIPE.try_lock().ok()?;
-    let p = slot.as_mut()?;
-    if p.reader_pid != std::process::id() {
-        *slot = None;
+fn access<T>(
+    doc: &InputActionDocument,
+    expected: Option<(u64, u32)>,
+    f: impl FnOnce(&Feed, (u64, u32)) -> Option<T>,
+) -> Option<T> {
+    if let Ok(mut d) = DEMAND.try_lock() {
+        *d = Some(Instant::now());
+    }
+    let slot = PIPE.try_lock().ok()?;
+    let p = slot.as_ref()?;
+    let id = (p.epoch, p.device);
+    if p.reader_pid != std::process::id() || p.doc != *doc || expected.is_some_and(|v| v != id) {
         return None;
     }
-    if p.doc != *doc || expected.is_some_and(|v| v != (p.epoch, p.device)) {
-        return None;
-    }
-    let value = sample(p);
-    if value.is_none() {
-        *slot = None;
-    }
-    value
+    f(&p.feed, id)
 }
 pub(super) fn seat(doc: &InputActionDocument) -> Option<(u64, u32)> {
-    fetch(doc, None).map(|x| (x.epoch, x.device))
+    access(doc, None, |f, id| f.seat().then_some(id))
 }
 pub(super) fn query(doc: &InputActionDocument, expected: (u64, u32)) -> Option<[i16; 2]> {
-    fetch(doc, Some(expected)).map(|x| {
-        if x.manual != [0, 0] {
-            x.manual
+    access(doc, Some(expected), |f, _| f.take()).map(|v| {
+        if v.manual != [0, 0] {
+            v.manual
         } else {
-            x.output
+            v.output
         }
     })
 }
