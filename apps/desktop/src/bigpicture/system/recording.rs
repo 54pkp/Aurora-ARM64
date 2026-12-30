@@ -1752,6 +1752,8 @@ struct ReplayLedgerState{
     last_end:Option<u64>,
     closed:std::collections::VecDeque<ClosedReplaySegment>,
     readers:usize,
+    // Removed from the readable prefix until old-source I/O settles.
+    pruning: Option<(u64, TrimSourceStamp)>,
     // Per-source close sequence; retained only while that fragment is in the ring.
     saved_replay_segments: std::collections::BTreeSet<u64>,
     ended:bool,
@@ -9771,6 +9773,99 @@ fn export_recent_clip_worker(
     Ok(out_path.to_path_buf())
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn read_closed_segment_stamp(path: &Path) -> io::Result<Option<TrimSourceStamp>> {
+    // Propagate real volume errors (missing/unmounted, read-only,
+    // permission denied, EIO) before reporting integrity failure.
+    let _ = fs::symlink_metadata(path)?;
+    Ok(TrimSourceStamp::read(path).ok())
+}
+
+// The directory lease in spawn_ring_pruner keeps this source's private root
+// alive, and close sequence numbers are never reused within a ledger. Move
+// one eligible receipt out of the readable deque before touching the disk:
+// pre-existing readers prevent selection, later readers can pin the entire
+// remaining suffix without waiting for stat/unlink or borrowing its victim.
+#[cfg(any(target_os = "linux", test))]
+impl ReplayLedger {
+    fn prune_closed_with(
+        &self, mut used: u64, count_limit: usize, budget: u64, stopped: impl Fn() -> bool,
+        mut stamp: impl FnMut(&Path) -> io::Result<Option<TrimSourceStamp>>,
+        mut unlink: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        const CHANGED: &str = "closed segment changed";
+        const PINNED: &str = "replay capacity reached with pinned or active segments";
+        let window = (count_limit.saturating_sub(1) as u64)
+            .saturating_mul(u64::from(LIVE_SEGMENT_SECS) * 1000);
+        let mut removed = 0;
+        let mut pass = None;
+        loop {
+            let segment = {
+                let mut state = self.state.lock().map_err(|_| io::Error::other("replay ledger unavailable"))?;
+                if state.error.is_some() { return Err(io::Error::other("invalid replay close receipts")); }
+                // The usage scan did not count future closes. Keep the same
+                // bounded pass the original locked deque supplied; do not
+                // credit a newly appended receipt against an older quota.
+                let (initial_count, sequence_limit, floor) = *pass.get_or_insert_with(|| (
+                    state.closed.len(), state.next_seq, state.last_end.unwrap_or_default().saturating_sub(window),
+                ));
+                let eligible = state.closed.front().is_some_and(|first| {
+                    first.seq < sequence_limit && (used > budget
+                        || initial_count.saturating_sub(removed) > count_limit || first.end_ms <= floor)
+                });
+                if !eligible || state.readers != 0 || state.pruning.is_some()
+                    || !state.live_projection() || stopped()
+                {
+                    return if used > budget { Err(io::Error::other(PINNED)) } else { Ok(removed) };
+                }
+                let segment = state.closed.front().expect("eligible oldest closed receipt");
+                let owned = self.root.join(format!("{}{:06}.ts", self.prefix, segment.seq));
+                if segment.path != owned { return Err(io::Error::other("foreign closed segment")); }
+                let segment = state.closed.pop_front().expect("checked front under lock");
+                state.pruning = Some((segment.seq, segment.stamp));
+                segment
+            };
+
+            // Neither filesystem call holds state. Never unlink an unverified
+            // receipt, even when a stop raced this pass. A stop during stat
+            // restores the reservation rather than consuming it. An unlink
+            // already in flight can finish only against this old, private
+            // directory, not a replacement ring or a newly admitted reader.
+            let result = match stamp(&segment.path) {
+                Err(error) => Err(error),
+                Ok(found) if found != Some(segment.stamp) => Err(io::Error::other(CHANGED)),
+                Ok(_) if stopped() || self.stop_committed.get().is_some() => Ok(false),
+                Ok(_) => unlink(&segment.path).map(|()| true),
+            };
+            let mut state = self.state.lock().map_err(|_| io::Error::other("replay ledger unavailable"))?;
+            if state.pruning != Some((segment.seq, segment.stamp)) {
+                return Err(io::Error::other("replay eviction reservation changed"));
+            }
+            state.pruning = None;
+            match result {
+                Ok(true) => {
+                    state.saved_replay_segments.remove(&segment.seq);
+                    used = used.saturating_sub(segment.stamp.len);
+                    removed += 1;
+                }
+                Ok(false) => {
+                    state.closed.push_front(segment);
+                    return if used > budget { Err(io::Error::other(PINNED)) } else { Ok(removed) };
+                }
+                Err(error) => {
+                    // Do not re-expose a changed/unverified receipt. Fence
+                    // pending readers before handing the fault to the worker.
+                    state.error.get_or_insert(recording_volume_error(&error)
+                        .unwrap_or("Replay stopped: storage quota or segment integrity error"));
+                    state.ended = true;
+                    self.changed.notify_all();
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn spawn_ring_pruner(
     stop_flag:Arc<AtomicBool>,directory:Arc<tempfile::TempDir>,limits:Arc<Mutex<(usize,u64)>>,
@@ -9782,7 +9877,6 @@ fn spawn_ring_pruner(
             std::thread::sleep(Duration::from_millis(400));
             if stop_flag.load(Ordering::Acquire){break;}
             let (count_limit,budget)=*limits.lock().unwrap_or_else(|e|e.into_inner());
-            let window=(count_limit.saturating_sub(1) as u64).saturating_mul(u64::from(LIVE_SEGMENT_SECS)*1000);
             let usage=(||->io::Result<usize>{
                 // Include still-open data in capacity. Only encoder-asserted
                 // closed fragments may ever be removed, and never while pinned.
@@ -9796,27 +9890,8 @@ fn spawn_ring_pruner(
                     if !m.is_file()||m.file_type().is_symlink(){return Err(io::Error::other("invalid segment"));}
                     used=used.saturating_add(m.len());
                 }
-                let mut s=ledger.state.lock().unwrap_or_else(|e|e.into_inner());
-                if s.error.is_some(){return Err(io::Error::other("invalid replay close receipts"));}
-                let mut removed=0usize;
-                if s.readers==0{
-                    let floor=s.last_end.unwrap_or_default().saturating_sub(window);
-                    while let Some(seg)=s.closed.front(){
-                        if used<=budget&&s.closed.len()<=count_limit&&seg.end_ms>floor{break;}
-                        // Propagate real volume errors (missing/unmounted, read-only,
-                        // permission denied, EIO) before reporting integrity failure.
-                        let _ = fs::symlink_metadata(&seg.path)?;
-                        // A changed closed file is an integrity failure, not an
-                        // invitation to unlink a path we no longer own.
-                        if TrimSourceStamp::read(&seg.path).ok()!=Some(seg.stamp){return Err(io::Error::other("closed segment changed"));}
-                        fs::remove_file(&seg.path)?;used=used.saturating_sub(seg.stamp.len);
-                        let seq = seg.seq;
-                        s.closed.pop_front();removed+=1;
-                        s.saved_replay_segments.remove(&seq);
-                    }
-                }
-                if used>budget{return Err(io::Error::other("replay capacity reached with pinned or active segments"));}
-                Ok(removed)
+                ledger.prune_closed_with(used, count_limit, budget,
+                    || stop_flag.load(Ordering::Acquire), read_closed_segment_stamp, |path| fs::remove_file(path))
             })();
             let stopped={
                 let mut group=children.lock().unwrap_or_else(|e|e.into_inner());
@@ -12850,6 +12925,134 @@ mod ui_w10_rolling_replay_tests{
         let first_key=non_key.replace("flags=___","flags=K__");
         let next_delta=key.replace("flags=K__","flags=___");
         assert_eq!(replay_output_video_duration_ms(&format!("{first_key}\n{next_delta}\n{origin}"),66),Some(66));
+    }
+
+    fn w53_prune_fixture(root: &Path) -> Arc<ReplayLedger> {
+        let l = ledger(root);
+        let now = Instant::now();
+        for i in 0..=320 {
+            l.note_source_frame(now, 1_000_000 + i * 100_000_000).unwrap();
+            if i != 0 && i % 20 == 0 {
+                closed(&l, i / 20 - 1, (i - 20) * 100, i * 100);
+            }
+        }
+        l
+    }
+
+    #[test]
+    fn w53_slow_ring_prune_does_not_block_source_or_cover_tail() {
+        use std::sync::mpsc;
+        // Block each operation independently, without deleting or recording
+        // anything. The UI path must finish while the disk gate is still shut.
+        for pause_unlink in [false, true] {
+            let dir = Arc::new(tempfile::tempdir().unwrap());
+            let l = w53_prune_fixture(dir.path());
+            #[cfg(target_os = "linux")]
+            let ring = RingCapture {
+                directory: Arc::clone(&dir), ledger: Arc::clone(&l), worker: None,
+                limits: Arc::new(Mutex::new((16, 1024))), started_unix_secs: 1,
+                stop_flag: Arc::new(AtomicBool::new(false)), expected_audio: false,
+                children: Arc::new(Mutex::new(vec![Capture::FrozenFixture])),
+                video: RecordingConfig::default().video(),
+            };
+            let oldest = l.root.join(format!("{PREFIX}000000.ts"));
+            let other_dir = tempfile::tempdir().unwrap();
+            let replacement = ledger(other_dir.path());
+            let other_file = replacement.root.join(format!("{PREFIX}000000.ts"));
+            fs::write(&other_file, b"other session").unwrap();
+            let (entered, reached) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let work = Arc::clone(&l);
+            let worker = std::thread::spawn(move || {
+                let pause = || {
+                    entered.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                };
+                work.prune_closed_with(128, 16, 1024, || false, |path| {
+                    if !pause_unlink { pause(); }
+                    read_closed_segment_stamp(path)
+                }, |path| {
+                    assert!(pause_unlink, "stop during stat must cancel before unlink");
+                    assert_eq!(path, oldest.as_path());
+                    pause();
+                    Ok(())
+                })
+            });
+            reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            let free = l.state.try_lock().is_ok();
+            if !free {
+                let _ = release.send(());
+                let _ = worker.join();
+                panic!("ring filesystem I/O held the live source ledger");
+            }
+            let now = Instant::now();
+            l.note_source_frame(now, 1_000_000 + 321 * 100_000_000u64).unwrap();
+            #[cfg(target_os = "linux")]
+            assert!(matches!(ring.capture_readback(capture_exited_reason),
+                Some((RecordingReadbackPhase::Healthy { .. }, 30_000))));
+            let owner = scope(3, 4, 5, "synthetic");
+            #[cfg(target_os = "linux")]
+            let (cut, mut state) = {
+                let grant = CaptureGrant::new(owner.clone(), now);
+                grant.bind_replay_source(&l).unwrap();
+                assert!(grant.fence_background_cover(&scope(3, 7, 6, "synthetic"), &l, || now).is_none());
+                grant.fence_background_cover(&owner, &l, || now).unwrap()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (cut, mut state) = {
+                let _ = owner;
+                let mut state = l.state.lock().unwrap();
+                l.commit_source_stop(&mut state);
+                (now, state)
+            };
+            let pinned = l.pin_covered_tail(&mut state, cut, cut + Duration::from_secs(20)).unwrap();
+            assert_eq!((pinned.begin, pinned.end), (2_000, 32_000));
+            drop(state);
+            release.send(()).unwrap();
+            assert_eq!(worker.join().unwrap().unwrap(), if pause_unlink { 1 } else { 0 });
+            assert!(pinned.wait_closed().unwrap().iter().map(|s| s.seq).eq(1..16));
+            assert_eq!(fs::read(&other_file).unwrap().as_slice(), b"other session");
+            let state = l.state.lock().unwrap();
+            assert!(state.pruning.is_none());
+            assert_eq!(state.closed.front().unwrap().seq, if pause_unlink { 1 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn w53_ring_prune_preserves_pins_and_refuses_changed_closed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = w53_prune_fixture(dir.path());
+        let now = Instant::now();
+        l.note_source_frame(now, 1_000_000 + 321 * 100_000_000u64).unwrap();
+        let pin = l.admit_at(30, now).unwrap();
+        for (used, over) in [(128, false), (1025, true)] {
+            let result = l.prune_closed_with(used, 16, 1024, || false,
+                |_| panic!("stat while pinned"), |_| panic!("unlink while pinned"));
+            assert_eq!(result.is_err(), over);
+        }
+        assert_eq!(l.state.lock().unwrap().closed.len(), 16);
+        drop(pin);
+        let oldest = l.root.join(format!("{PREFIX}000000.ts"));
+        fs::write(&oldest, b"different synthetic file length").unwrap();
+        assert!(l.prune_closed_with(128, 16, 1024, || false, read_closed_segment_stamp,
+            |_| panic!("unlink with a mismatched receipt")).is_err());
+        assert_eq!(fs::read(&oldest).unwrap().as_slice(), b"different synthetic file length");
+        let state = l.state.lock().unwrap();
+        assert!(state.error.is_some() && state.ended && state.pruning.is_none());
+        drop(state);
+
+        // Real volume errors during off-lock stat must propagate instead of
+        // collapsing to a generic integrity failure.
+        let missing_dir = tempfile::tempdir().unwrap();
+        let missing_ledger = w53_prune_fixture(missing_dir.path());
+        let missing_oldest = missing_ledger.root.join(format!("{PREFIX}000000.ts"));
+        fs::remove_file(&missing_oldest).unwrap();
+        let err = missing_ledger.prune_closed_with(128, 16, 1024, || false,
+            read_closed_segment_stamp, |_| panic!("unlink on missing segment")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let missing_state = missing_ledger.state.lock().unwrap();
+        assert_eq!(missing_state.error, Some(RECORDING_VOLUME_MISSING));
+        assert!(missing_state.ended && missing_state.pruning.is_none());
     }
 
     #[test]
