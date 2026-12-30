@@ -46,12 +46,23 @@ fn language_label()->String {
 // Auto names the actual current interface language. Manual entries are the
 // five fixed language autonyms, never arbitrary persisted/provider strings.
 fn language_caption(language:ReaderLanguage, interface:i18n::Lang)->String {
-    let name=language.resolve(interface).native_name();
-    if language==ReaderLanguage::Auto {
-        format!("{} ({name})",t!("Automatic"))
-    }else{
-        name.into()
+    language.settings_caption_for_reader(interface)
+}
+
+impl ReaderLanguage {
+    pub(in crate::bigpicture) fn settings_caption_for_reader(self, interface: i18n::Lang) -> String {
+        let name = self.resolve(interface).native_name();
+        if self == Self::Auto {
+            format!("{} ({name})", t!("Automatic"))
+        } else {
+            name.into()
+        }
     }
+}
+
+pub(super) fn language_picker_reader_known(bp: &BigPicture, ctx: &egui::Context) -> bool {
+    Scope::capture(bp, ctx).is_some_and(|scope| read_known(ctx, scope))
+        && bp.settings.accessibility_cfg.reader_settings().enabled && !reader::failed()
 }
 
 fn choose_language(mut current:ReaderSettings,change:ChoiceChange)->Option<ReaderSettings>{

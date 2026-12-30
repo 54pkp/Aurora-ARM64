@@ -150,6 +150,7 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     super::steam_ui::detail::retire_family_availability_elsewhere(bp,ui,f);
     let page = bp.page();
+    retire_friend_category_return_elsewhere(bp, ui.ctx());
     store_shelf::retire_detail_return_elsewhere(bp, ui.ctx(), f.app.state.online());
     if bp.store_shelf_live.is_some() && !bp.stack.iter().any(|page|matches!(page,Page::StoreShelf(..))) {
         bp.store_shelf_live=None;
@@ -2527,14 +2528,39 @@ fn soundtrack_row_witness(hit:&super::focus::Hit,id:Id,input:SoundtrackContact)-
 fn soundtrack_rect_bits(r:Rect)->[u32;4]{
     [r.left().to_bits(),r.top().to_bits(),r.right().to_bits(),r.bottom().to_bits()]
 }
+fn soundtrack_input_projection(
+    key: SoundtrackDetailKey, source: Id, playback: Option<(u64, bool)>, clip: Rect, row: Rect, row_height: f32,
+) -> Id {
+    Id::new((key, source, playback, soundtrack_rect_bits(clip), soundtrack_rect_bits(row), row_height.to_bits()))
+}
+
 fn soundtrack_time(ms:u64)->String{
     let seconds=ms/1000;
     format!("{}:{:02}",seconds/60,seconds%60)
 }
 
+fn soundtrack_progress(position: Option<u64>, duration: Option<u64>) -> Option<(u64, u64, f32)> {
+    let (position, duration) = position.zip(duration)?;
+    if duration == 0 || position > duration {
+        return None;
+    }
+    Some((position, duration, (position as f64 / duration as f64) as f32))
+}
+
+fn soundtrack_progress_bar_rect(row: Rect, scale: f32) -> Rect {
+    let scale = super::steam_ui::primitives::sanitize_scale(scale);
+    let inset = (14.0 * scale).min(row.width() * 0.2);
+    Rect::from_min_max(
+        pos2(row.left() + inset, row.bottom() - 11.0 * scale),
+        pos2(row.right() - inset, row.bottom() - 7.0 * scale),
+    )
+}
+
 fn draw_soundtrack_tracks(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, top: f32, can_dispatch: bool,
 ) -> f32 {
+    use super::soundtrack::{DetailReadback, Transport, detail_readback};
+    use super::steam_skin::SpPalette;
     use super::steam_ui::primitives::{sp_row_action, sp_row_info};
 
     // Retire the old witness even if this visit now has no source, is
@@ -2589,8 +2615,12 @@ fn draw_soundtrack_tracks(
 
     // Always reserve one heading row so backend readback cannot move the
     // targets under an in-flight pointer contact or pad focus.
-    let readback = super::soundtrack::snapshot(f.app).filter(|snapshot| snapshot.app_id == id);
-    if let Some(snapshot) = readback.as_ref() {
+    let detail = detail_readback(f.app, id, &album);
+    let readback = match &detail {
+        Some(DetailReadback::Ready(snapshot, clock)) => Some((snapshot, clock)),
+        _ => None,
+    };
+    if let Some((snapshot, _)) = readback {
         // A title cannot identify a unique file across discs. Show the real
         // playback title once, not a guessed "playing" badge on every match.
         let title = soundtrack_caption(&snapshot.title);
@@ -2610,28 +2640,70 @@ fn draw_soundtrack_tracks(
         && !f.app.overlay.is_visible() && super::handoff::focused(ui.ctx())
         && real;
     let input=soundtrack_contact(ui);
-    // The heading's current title and measured position text are deliberately
-    // not in this projection: their fixed rows never move a pressed target.
-    // A changed catalogue, actual ordered list, visit, clip or row geometry does.
+    // Position ticks never invalidate the target. A transport generation or
+    // pause-state change does, so a held gesture cannot act on a new player.
+    let playback_guard = readback.map(|(snapshot, _)| (snapshot.generation, snapshot.paused));
     let mut lease=if interactive{
-        source.map(|source|SoundtrackLease::observe(prior,Id::new((key,source,
-            soundtrack_rect_bits(clip),soundtrack_rect_bits(rect_at(y)),row_h.to_bits())),
+        source.map(|source|SoundtrackLease::observe(prior,
+            soundtrack_input_projection(key, source, playback_guard, clip, rect_at(y), row_h),
             ui.ctx().cumulative_frame_nr(),input))
     }else{None};
-    // Stable QAM transport witness and fresh exact clock are independent.
-    // An asynchronous sample from another app, track or install cannot mark
-    // a same-name row or authorize a seek. Reserve every control row while
-    // the local player is supported, even when duration is not known yet.
-    let clock=super::soundtrack::track_clock(f.app).filter(|clock|
-        readback.as_ref().is_some_and(|read|read.generation==clock.generation)
-        && album.tracks.iter().any(|track|clock.matches_track(&album.root_dir,&track.path)));
+    let clock = readback.map(|(_, clock)| clock);
     let mut play_album=false;
     let mut seek=None;
+    let mut toggle = None;
     if player_available{
-        let progress=clock.as_ref().and_then(|clock|clock.position_ms.zip(clock.duration_ms))
-            .map(|(position,duration)|format!("{} / {}",soundtrack_time(position),soundtrack_time(duration)))
-            .unwrap_or_default();
-        info(&mut y,t!("Progress"),&progress);
+        let progress = clock.and_then(|clock| soundtrack_progress(clock.position_ms, clock.duration_ms));
+        let elapsed = match (clock.and_then(|clock| clock.position_ms), progress) {
+            (_, Some((position, duration, _))) => format!("{} / {}", soundtrack_time(position), soundtrack_time(duration)),
+            (Some(position), None) => soundtrack_time(position),
+            _ => String::new(),
+        };
+        let progress_row = rect_at(y);
+        info(&mut y, t!("Progress"), &elapsed);
+        if let Some((_, _, fraction)) = progress {
+            let scale = super::steam_ui::primitives::sanitize_scale(s);
+            let bar = soundtrack_progress_bar_rect(progress_row, scale);
+            if super::steam_ui::primitives::rect_is_finite(bar) {
+                let painter = ui.painter().with_clip_rect(progress_row.intersect(clip));
+                painter.rect_filled(bar, paint::radius(2.0 * scale), SpPalette::SLIDER_TRACK_UNFILLED);
+                if fraction > 0.0 {
+                    let fill = Rect::from_min_size(bar.min, vec2(bar.width() * fraction, bar.height()));
+                    painter.rect_filled(fill, paint::radius(2.0 * scale), SpPalette::BLUE_8);
+                }
+            }
+        }
+
+        let row = rect_at(y);
+        y += row_h;
+        let target_id = Id::new(("bp-soundtrack-toggle", key));
+        if interactive && let Some((snapshot, _)) = readback {
+            let (action, label) = if snapshot.paused {
+                (Transport::Resume, t!("Resume"))
+            } else {
+                (Transport::Pause, t!("Pause"))
+            };
+            let controller = bp.focus.controller_press_on(target_id);
+            let hit = sp_row_action(ui, &mut bp.focus, target_id, row,
+                if clip.contains_rect(row) { clip } else { Rect::NOTHING }, label, None, None, false, s);
+            let (down, up) = soundtrack_row_witness(&hit, target_id, input);
+            if lease.as_mut().is_some_and(|lease| lease.accept(input, target_id, row, clip.contains_rect(row),
+                down, up, controller && hit.focused, hit.activated, bp.focus.moved || bp.focus.last_dir.is_some()))
+            {
+                toggle = Some((snapshot.generation, action));
+            }
+        } else {
+            // While waiting for this exact control, retain existing logical
+            // focus (no pointer hit and no command). An unavailable control
+            // on another album or after EOF must not keep a stale focus.
+            let waiting = matches!(&detail, Some(DetailReadback::Awaiting(Transport::Pause | Transport::Resume)));
+            if interactive && waiting && bp.focus.current == Some(target_id) {
+                let _ = bp.focus.item(ui, target_id, row, Rect::NOTHING, Place::Page);
+            }
+            if row.intersects(clip) {
+                sp_row_info(ui.painter(), row, t!("Playback"), if waiting { "" } else { t!("Unavailable") }, s);
+            }
+        }
         let row=rect_at(y);
         y+=row_h;
         if interactive{
@@ -2649,20 +2721,27 @@ fn draw_soundtrack_tracks(
             (true,"forward",format!("{} +10 s",t!("Seek")))]{
             let row=rect_at(y);
             y+=row_h;
-            if interactive && let Some(clock)=clock.as_ref()
+            let target_id = Id::new(("bp-soundtrack-seek", key, tag));
+            if interactive && let Some(clock) = clock
                 && let Some(target)=clock.seek_target(forward) {
-                let target_id=Id::new(("bp-soundtrack-seek",key,tag,clock.generation,clock.duration_ms));
+                let gesture = target_id.with((clock.generation, clock.duration_ms));
                 let value=soundtrack_time(target);
                 let controller=bp.focus.controller_press_on(target_id);
                 let hit=sp_row_action(ui,&mut bp.focus,target_id,row,
                     if clip.contains_rect(row){clip}else{Rect::NOTHING},&label,None,Some(&value),false,s);
                 let (down,up)=soundtrack_row_witness(&hit,target_id,input);
-                if lease.as_mut().is_some_and(|lease|lease.accept(input,target_id,row,clip.contains_rect(row),
+                if lease.as_mut().is_some_and(|lease|lease.accept(input,gesture,row,clip.contains_rect(row),
                     down,up,controller&&hit.focused,hit.activated,bp.focus.moved||bp.focus.last_dir.is_some())){
                     seek=Some((clock.generation,clock.duration_ms,forward));
                 }
-            }else if row.intersects(clip){
-                sp_row_info(ui.painter(),row,&label,t!("Unavailable"),s);
+            } else {
+                let waiting = matches!(&detail, Some(DetailReadback::Awaiting(Transport::Seek(_))));
+                if interactive && waiting && bp.focus.current == Some(target_id) {
+                    let _ = bp.focus.item(ui, target_id, row, Rect::NOTHING, Place::Page);
+                }
+                if row.intersects(clip) {
+                    sp_row_info(ui.painter(), row, &label, if waiting { "" } else { t!("Unavailable") }, s);
+                }
             }
         }
     }
@@ -2674,8 +2753,8 @@ fn draw_soundtrack_tracks(
         let name = soundtrack_caption(&track.title);
         let label = format!("{:02}.  {}", track.track_number.unwrap_or((index + 1) as u32), name);
         let mut format = track.format.extension().to_uppercase();
-        if clock.as_ref().is_some_and(|clock|clock.matches_track(&album.root_dir,&track.path))
-            && let Some(snapshot)=readback.as_ref() {
+        if let Some((snapshot, clock)) = readback
+            && clock.matches_track(&album.root_dir, &track.path) {
             format.push_str(" · ");
             format.push_str(if snapshot.paused{t!("Paused")}else{t!("Listening")});
         }
@@ -2704,7 +2783,7 @@ fn draw_soundtrack_tracks(
         lease.finish(input);
         if real{ui.ctx().data_mut(|d|d.insert_temp(lease_key,lease));}
     }
-    if interactive&&(selected.is_some()||play_album||seek.is_some()){
+    if interactive && (selected.is_some() || play_album || seek.is_some() || toggle.is_some()) {
         // Recheck live binding and exact playback generation before dispatch.
         // A successful queued request is not a playback/position receipt.
         let live_rows=soundtrack_detail_rows(f.app,id);
@@ -2712,11 +2791,18 @@ fn draw_soundtrack_tracks(
             &&bp.active&&bp.menu.is_none()&&bp.quick_access.is_none()&&!bp.pin_modal_open()
             &&!bp.is_lock_screen_active()&&!f.app.overlay.is_visible()&&super::handoff::focused(ui.ctx())
             &&soundtrack_album_still_visible(ui.ctx(),key,&album){
-            let accepted=if let Some((generation,duration,forward))=seek{
-                super::soundtrack::track_clock(f.app).filter(|live|live.generation==generation
-                    &&live.duration_ms==duration&&album.tracks.iter().any(|track|live.matches_track(&album.root_dir,&track.path)))
-                    .and_then(|live|live.seek_target(forward))
-                    .is_some_and(|target|super::soundtrack::transport(f.app,generation,super::soundtrack::Transport::Seek(target)))
+            let accepted = if let Some((generation, action)) = toggle {
+                matches!(detail_readback(f.app, id, &album),
+                    Some(DetailReadback::Ready(live, _)) if live.generation == generation
+                        && live.paused == (action == Transport::Resume))
+                    && super::soundtrack::transport(f.app, generation, action)
+            } else if let Some((generation, duration, forward)) = seek {
+                match detail_readback(f.app, id, &album) {
+                    Some(DetailReadback::Ready(_, live)) if live.generation == generation
+                        && live.duration_ms == duration => live.seek_target(forward)
+                            .is_some_and(|target| super::soundtrack::transport(f.app, generation, Transport::Seek(target))),
+                    _ => false,
+                }
             }else if play_album{
                 super::soundtrack::play_album(f.app,id,&album)
             }else{
@@ -2749,6 +2835,59 @@ fn soundtrack_detail_jobs_never_adopt_a_prior_owner_visit_or_copy() {
     assert!(matches!(job.read_for(key), Some(SoundtrackDetailRead::Ready(_))));
     assert_ne!(soundtrack_track_focus(key, std::path::Path::new("Disc 1/Silent.wav")),
         soundtrack_track_focus(key, std::path::Path::new("Disc 2/Silent.wav")));
+}
+
+#[test]
+fn m24l_soundtrack_progress_uses_exact_confirmed_bounds() {
+    assert_eq!(soundtrack_progress(Some(0), Some(2_000)), Some((0, 2_000, 0.0)));
+    assert_eq!(soundtrack_progress(Some(500), Some(2_000)), Some((500, 2_000, 0.25)));
+    assert_eq!(soundtrack_progress(Some(2_000), Some(2_000)), Some((2_000, 2_000, 1.0)));
+    assert_eq!(soundtrack_progress(Some(u64::MAX), Some(u64::MAX)), Some((u64::MAX, u64::MAX, 1.0)));
+    for pair in [(None, Some(100)), (Some(0), None), (Some(0), Some(0)), (Some(101), Some(100))] {
+        assert!(soundtrack_progress(pair.0, pair.1).is_none());
+    }
+    assert_eq!(soundtrack_caption(&"é".repeat(300)), "é".repeat(180));
+    assert_eq!(soundtrack_caption("A\u{202e}\nB"), "AB");
+    for scale in [0.5, 1.0, 2.0, 4.0] {
+        let row = Rect::from_min_size(pos2(0.0, 0.0), vec2(48.0, 56.0 * scale));
+        let bar = soundtrack_progress_bar_rect(row, scale);
+        assert!(row.contains_rect(bar));
+        assert!(bar.width() > 0.0);
+        assert_eq!(bar.height(), 4.0 * scale);
+    }
+}
+
+#[test]
+fn m24l_soundtrack_focus_stays_logical_but_old_contacts_cannot_retarget() {
+    let key = SoundtrackDetailKey { owner: 3, login: 5, app: 8, visit: 13, sources: Id::new("fixture") };
+    let source = Id::new("same ordered album");
+    let row = Rect::from_min_size(pos2(20.0, 40.0), vec2(300.0, 56.0));
+    let at = row.center();
+    let focus_id = Id::new(("bp-soundtrack-toggle", key));
+    let playing = soundtrack_input_projection(key, source, Some((6, false)), row, row, row.height());
+    let paused = soundtrack_input_projection(key, source, Some((6, true)), row, row, row.height());
+    let next = soundtrack_input_projection(key, source, Some((7, false)), row, row, row.height());
+    assert_ne!(playing, paused);
+    assert_ne!(playing, next);
+    let returned = SoundtrackDetailKey { visit: 14, ..key };
+    assert_ne!(focus_id, Id::new(("bp-soundtrack-toggle", returned)));
+    assert_ne!(next, soundtrack_input_projection(returned, source, Some((7, false)), row, row, row.height()));
+
+    let neutral = SoundtrackContact::default();
+    let down = SoundtrackContact { press: Some(at), contact: true, ..neutral };
+    let up = SoundtrackContact { release: Some(at), contact: true, ..neutral };
+    for replacement in [paused, next] {
+        let mut gate = SoundtrackLease::observe(None, playing, 1, neutral);
+        gate = SoundtrackLease::observe(Some(gate), playing, 2, down);
+        assert!(!gate.accept(down, focus_id, row, true, true, false, false, false, false));
+        gate = SoundtrackLease::observe(Some(gate), replacement, 3, up);
+        assert!(!gate.accept(up, focus_id, row, true, false, true, false, true, false));
+        gate.finish(up);
+        gate = SoundtrackLease::observe(Some(gate), replacement, 4, neutral);
+        assert!(!gate.accept(neutral, focus_id, row, true, false, false, true, true, false));
+        gate = SoundtrackLease::observe(Some(gate), replacement, 5, neutral);
+        assert!(gate.accept(neutral, focus_id, row, true, false, false, true, true, false));
+    }
 }
 
 #[test]
@@ -4919,6 +5058,12 @@ pub(super) struct NewsScope {
     session: Option<u64>,
 }
 
+impl NewsScope {
+    fn reader_identity(&self) -> (u64, u64, &str, bool, Option<u64>) {
+        (self.owner, self.login_epoch, self.country.as_str(), self.online, self.session)
+    }
+}
+
 pub(super) fn news_scope(app: &SteamApp) -> Option<NewsScope> {
     if app.demo { return None; }
     let state = &app.state;
@@ -4941,6 +5086,7 @@ pub(super) struct NewsVisit {
     // The card projection is capped, but a still-observed GID can move
     // outside it while a child page is open. Keep only this visit's body.
     published: Option<std::sync::Arc<store::events::GameEvent>>,
+    locale_handoff: bool,
 }
 
 impl NewsVisit {
@@ -4950,6 +5096,11 @@ impl NewsVisit {
 
     pub(super) fn in_scope(&self, scope: &NewsScope) -> bool {
         &self.scope == scope
+    }
+
+    pub(super) fn can_relocalize(&self, scope: &NewsScope) -> bool {
+        scope.online && scope.session.is_some() && !self.gid.trim().is_empty() && self.scope.language != scope.language
+            && self.scope.reader_identity() == scope.reader_identity()
     }
 }
 
@@ -4997,7 +5148,7 @@ fn open_news_bound(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, index: u
     };
     if !valid_origin { return; }
     let from_home = bp.page() == Page::Tab(Tab::Home);
-    bp.open_news_visit(NewsVisit { scope, app, index, gid: gid.to_owned(), published: None }, f.now);
+    bp.open_news_visit(NewsVisit { scope, app, index, gid: gid.to_owned(), published: None, locale_handoff: false }, f.now);
     if from_home && bp.page() == Page::News(app, index)
         && bp.news_visit().is_some_and(|ticket| ticket.gid == gid) {
         super::steam_ui::home::news_menu::seal_article(ui.ctx(), bp.page_focus_epoch, app, index, gid);
@@ -5247,7 +5398,7 @@ mod w20_news_visits {
     }
 
     fn ticket(gid: &str) -> NewsVisit {
-        NewsVisit { scope: scope(), app: 11, index: 2, gid: gid.into(), published: None }
+        NewsVisit { scope: scope(), app: 11, index: 2, gid: gid.into(), published: None, locale_handoff: false }
     }
 
     fn article(gid: &str, title: &str) -> store::events::GameEvent {
@@ -5348,6 +5499,25 @@ mod w20_news_visits {
             assert!(bp.news_entries.is_empty() && bp.news_visit().is_none());
             assert!(!bp.scroll.contains_key(&format!("{first}/page")));
         }
+    }
+
+    #[test]
+    fn w52_news_locale_only_hand_off_keeps_only_top_exact_route() {
+        let mut bp = BigPicture::default();
+        bp.open_news_visit(ticket("exact-gid"), 1.0);
+        let page = bp.page_state_key();
+        bp.scroller("page").pos = 123.0;
+        let french = NewsScope { language: "french", ..scope() };
+        bp.sync_news_scope(Some(&french));
+        let visit = bp.news_visit().expect("current article only");
+        assert!(visit.can_relocalize(&french) && !visit.in_scope(&french));
+        assert_eq!(visit.gid, "exact-gid");
+        assert_eq!(bp.page_state_key(), page);
+        assert_eq!(bp.scroller("page").pos, 123.0);
+        let relogin = NewsScope { login_epoch: french.login_epoch + 1, ..french };
+        bp.sync_news_scope(Some(&relogin));
+        assert!(bp.news_visit().is_none());
+        assert!(!bp.scroll.contains_key(&format!("{page}/page")));
     }
 
     #[test]
@@ -5868,7 +6038,7 @@ fn news_visible_action(ids: &[Id], source: Id, dir: super::focus::Dir) -> Option
 // The article's failure control is a fixed, visit-scoped presentation. The
 // scroll owner must not clamp the saved long article against this short status.
 #[derive(Clone, Copy)]
-struct NewsStatusFocus { visit: Id, prior: Option<Id>, by_pointer: bool, scroll_pos: f32 }
+struct NewsStatusFocus { visit: Id, prior: Option<Id>, by_pointer: bool, scroll_pos: f32, scroll_target: f32 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct NewsRetryOffer { id: Id, frame: u64, rect: Rect }
@@ -5962,7 +6132,7 @@ fn w52_news_status_focus_consumes_only_real_current_visit_and_retry_offer() {
     assert!(take_news_status_focus(&ctx, visit).is_none());
     let publish = |saved_visit| ctx.data_mut(|d| {
         d.insert_temp(news_status_focus_store(), NewsStatusFocus { visit: saved_visit, prior,
-            by_pointer: true, scroll_pos: 324.5 });
+            by_pointer: true, scroll_pos: 324.5, scroll_target: 348.0 });
         d.insert_temp(news_retry_offer_store(), NewsRetryOffer { id: Id::new("fixture-retry"),
             frame: 7, rect: Rect::from_min_size(pos2(10.0, 20.0), vec2(80.0, 24.0)) });
     });
@@ -6021,6 +6191,26 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
     let scope = news_scope(f.app);
     let status_column = Rect::from_min_size(pos2(left, f.view.top()), vec2(width, f.view.height()));
+    let active = news_retry_reader_active(bp, ui, f);
+    if let Some(scope) = scope.as_ref()
+        && let Some(original) = bp.news_visit().filter(|visit|
+            visit.app == id && visit.index == index && visit.can_relocalize(scope))
+    {
+        let gid = original.gid.clone();
+        let started = active && with_library(f.app, f.actions, |lib, ctx|
+            lib.begin_open_news_locale(ctx.state, id, &gid)).unwrap_or(false);
+        if started && let Some(visit) = bp.news_visit_mut() {
+            visit.scope = scope.clone();
+            visit.published = None;
+            visit.locale_handoff = true;
+        } else {
+            bp.news_body_unavailable = true;
+            news_reader_status(bp, ui, f, status_column, t!("Loading…"), "", None, steam_skin);
+            if active { ui.ctx().request_repaint_after(std::time::Duration::from_millis(120)); }
+            let scroll = bp.scroller("page");
+            return f.view.height() + scroll.pos.max(scroll.target).max(0.0);
+        }
+    }
     let Some(visit) = bp.news_visit().filter(|visit|
         visit.app == id && visit.index == index && scope.as_ref().is_some_and(|scope| visit.in_scope(scope)))
     else {
@@ -6039,13 +6229,15 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let retry_epoch = bp.page_focus_epoch;
     // The current single-app raw publication proves the exact GID afresh, even
     // when it moved outside the capped card list. No ordinal or old-body fallback.
-    let mut read = with_library(f.app, f.actions, |lib, ctx|
-        lib.read_open_news_article(ctx.state, id, &gid));
+    let locale_handoff = visit.locale_handoff;
+    let mut read = with_library(f.app, f.actions, |lib, ctx| {
+        if locale_handoff { lib.read_localized_open_news_article(ctx.state, id, &gid) }
+        else { lib.read_open_news_article(ctx.state, id, &gid) }
+    });
     let event = read.as_mut().and_then(|read| read.article.take()).and_then(|(ordinal, event)| {
         let witness = [(id, ordinal, event.gid.clone())];
         select_news_event(vec![(id, ordinal, event)], true, &witness, visit)
     });
-    let active = news_retry_reader_active(bp, ui, f);
     let frame = ui.ctx().cumulative_frame_nr();
     let Some(event) = event else {
         if read.as_ref().is_none_or(|read| read.retire_body()) && let Some(visit) = bp.news_visit_mut() {
@@ -6057,9 +6249,10 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         let generation = read.as_ref().and_then(|read| read.retry_generation());
         let retry_id = generation.map(|generation| status_visit.with((retry_epoch, generation)));
         let (previous, original_focus) = if active {
-            let scroll_pos = bp.scroller("page").pos;
+            let scroll = bp.scroller("page");
+            let (scroll_pos, scroll_target) = (scroll.pos, scroll.target);
             let focus = NewsStatusFocus { visit: status_visit, prior: bp.focus.current,
-                by_pointer: bp.focus.by_pointer, scroll_pos };
+                by_pointer: bp.focus.by_pointer, scroll_pos, scroll_target };
             ui.ctx().data_mut(|d| {
                 let previous = d.get_temp::<NewsRetryOffer>(news_retry_offer_store());
                 let first = d.get_temp::<NewsStatusFocus>(news_status_focus_store())
@@ -6108,7 +6301,8 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 ui.ctx().data_mut(|d| d.insert_temp(news_retry_offer_store(), offer));
             }
         }
-        return 420.0 * s;
+        let held = if locale_handoff { f.view.height() + bp.scroller("page").pos.max(0.0) } else { 0.0 };
+        return (420.0 * s).max(held);
     };
     if active {
         let saved = take_news_status_focus(ui.ctx(), status_visit);
@@ -6118,7 +6312,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             bp.focus.moved = false;
             let scroll = bp.scroller("page");
             scroll.pos = saved.scroll_pos;
-            scroll.target = saved.scroll_pos;
+            scroll.target = if locale_handoff { saved.scroll_target } else { saved.scroll_pos };
             // Suppress first recovered frame's automatic focus reveal. The
             // measured ArticleFlow below may still re-anchor this same text.
             bp.news_body_unavailable = true;
@@ -6126,6 +6320,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
     if let Some(visit) = bp.news_visit_mut() {
         visit.published = Some(std::sync::Arc::clone(&event));
+        visit.locale_handoff = false;
     }
     bp.bg_want = Some(id);
 
@@ -6173,9 +6368,12 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let previous = last.filter(|old| old.immediately_before(&video));
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let mut flow = community_news::ArticleFlow::new(video.visit, video.frame);
+    let flow_scope = private_ui_id(("bp-news-reading-flow", bp.page_state_key(),
+        scope.as_ref().map(NewsScope::reader_identity), id, event.gid.as_str(), event.time));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let flow_scope = video.visit;
+    let mut flow = community_news::ArticleFlow::new(flow_scope, video.frame);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    flow.reader_language(i18n::language().steam_name());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let game_top = y;
     let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
@@ -25949,6 +26147,75 @@ fn remembered_chats(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
     (y,false)
 }
 
+fn friend_category_return_key(bp: &BigPicture, ctx: &egui::Context) -> Id {
+    Id::unique(("bp-friend-category-return", bp.in_game(), ctx.viewport_id()))
+}
+
+fn retire_friend_category_return_elsewhere(bp: &BigPicture, ctx: &egui::Context) {
+    use friend_categories::return_focus::Origin;
+    let key = friend_category_return_key(bp, ctx);
+    if let Some(origin) = ctx.data(|d| d.get_temp::<Origin>(key)) {
+        // Keep the direct Friends child through its adjacent nested pages.
+        // A different root/tab/child is not that return path.
+        if bp.tab != Tab::Friends || !(bp.stack.is_empty()
+            || matches!(bp.stack.first(), Some(Page::Friend(id)) if *id == origin.member))
+        {
+            ctx.data_mut(|d| d.remove::<Origin>(key));
+        }
+    }
+}
+
+fn open_friend_category(bp: &mut BigPicture, ctx: &egui::Context, now: f64,
+    section: &FriendSectionOrder, sid: model::SteamId,
+) {
+    let origin = section.category.as_ref().zip(section.revision)
+        .filter(|_| bp.page() == Page::Tab(Tab::Friends) && bp.stack.is_empty())
+        .map(|((category,_), revision)| friend_categories::return_focus::Origin::new(revision,*category,sid));
+    if let Some(origin) = origin {
+        // Save the actual activated key in the existing parent memory.
+        bp.focus.current = Some(origin.opener());
+    }
+    bp.open(Page::Friend(sid), now);
+    if let Some(origin) = origin.filter(|_| bp.tab == Tab::Friends
+        && bp.stack.as_slice() == [Page::Friend(sid)]) {
+        let key = friend_category_return_key(bp, ctx);
+        ctx.data_mut(|d| d.insert_temp(key, origin));
+    }
+}
+
+fn restore_friend_category_return(
+    bp: &mut BigPicture, ui: &Ui, state: &client::State, roster: &FriendRoster,
+    custom: &friend_categories::Collapse, active_tab: usize,
+) -> bool {
+    use friend_categories::return_focus::Origin;
+    if !ui.is_enabled() || !super::handoff::focused(ui.ctx()) || ui.ctx().will_discard()
+        || ui.ctx().current_pass_index() != 0 || bp.page() != Page::Tab(Tab::Friends) {
+        return false;
+    }
+    let key = friend_category_return_key(bp, ui.ctx());
+    let Some(origin) = ui.data_mut(|d| {
+        let saved = d.get_temp::<Origin>(key);
+        d.remove::<Origin>(key);
+        saved
+    }) else { return false; };
+    if active_tab != 0 || bp.focus.current != Some(origin.opener()) { return false; }
+    let section = roster.sections.iter().find(|s|
+        s.partition() == friend_categories::Partition::Category(origin.category));
+    let header_live = section.is_some_and(|s| s.header_id().is_some());
+    let member_live = section.is_some_and(|s|
+        s.members.contains(&origin.member) && s.still_live(state, origin.member));
+    let collapsed = section.is_some_and(|s| s.collapsed(&bp.friends_collapsed, custom));
+    let neutral = Id::unique("bp-friends-tab-friends");
+    bp.focus.current = Some(origin.destination(roster.revision, header_live, member_live, collapsed, neutral));
+    bp.focus.by_pointer = false;
+    // Register the live destination, even outside the scroll window; the
+    // existing reveal consumes its new rectangle, never the opener's.
+    bp.focus.moved = true;
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    true
+}
+
 fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
@@ -25997,7 +26264,8 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 
         let tab_key = Id::unique("bp-friends-steam-tab");
         let mut active_tab = ui.ctx().data(|d| d.get_temp::<usize>(tab_key)).unwrap_or(0).min(1);
-        if active {
+        let returned = restore_friend_category_return(bp, ui, &f.app.state, &roster, &custom, active_tab);
+        if active && !returned {
             if f.lb {
                 active_tab = if active_tab == 0 { 1 } else { 0 };
             } else if f.rb {
@@ -26117,10 +26385,23 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         // A changed revision/settings projection retires the original painted
         // action. Restore only the same live category/ordinary partition and
         // friend, never a different row at the old coordinate or ordinal.
-        let retired=active&&previous.as_ref().is_some_and(|old|
-            (old.revision!=roster.revision||old.category_prefs!=roster.category_prefs||old.owner_login!=roster.owner_login)
-            && (old.revision.is_some()||roster.revision.is_some()));
-        if retired {
+        let category_missing = previous.as_ref().is_some_and(|old| old.stamp != roster.stamp && old.sections.iter()
+            .filter(|sec| sec.category.is_some())
+            .any(|sec| bp.focus.current.is_some_and(|key| {
+                let member = sec.row_by_focus.get(&key).and_then(|&i| sec.members.get(i)).copied();
+                if member.is_none() && sec.header_id() != Some(key) { return false; }
+                !roster.sections.iter().any(|live| live.partition() == sec.partition()
+                    && match member {
+                        Some(sid) => live.members.contains(&sid) && live.still_live(&f.app.state,sid)
+                            && !live.collapsed(&bp.friends_collapsed,&custom),
+                        None => live.header_id().is_some(),
+                    })
+            })));
+        let projection_retired=active&&!returned&&previous.as_ref().is_some_and(|old|
+            ((old.revision!=roster.revision||old.category_prefs!=roster.category_prefs||old.owner_login!=roster.owner_login)
+            && (old.revision.is_some()||roster.revision.is_some())) || category_missing);
+        let retired = returned || projection_retired;
+        if projection_retired {
             let current=bp.focus.current;
             let original=previous.as_ref().and_then(|old|{
                 let same=old.owner_login==roster.owner_login&&old.revision.zip(roster.revision)
@@ -26136,14 +26417,17 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let belonged=previous.as_ref().is_some_and(|old|current.is_some_and(|key|old.sections.iter()
                 .any(|sec|sec.header_id()==Some(key)||sec.row_by_focus.contains_key(&key))));
             if belonged{
+                let old_category = previous.as_ref().is_some_and(|old| current.is_some_and(|key|
+                    old.sections.iter().any(|sec| sec.category.is_some() &&
+                        (sec.header_id()==Some(key)||sec.row_by_focus.contains_key(&key)))));
                 bp.focus.current=original.and_then(|(partition,sid)|roster.sections.iter()
                     .find(|sec|sec.partition()==partition).and_then(|sec|{
                         if let Some(sid)=sid.filter(|sid|sec.members.contains(sid)&&sec.still_live(&f.app.state,*sid)){
                             if !sec.collapsed(&bp.friends_collapsed,&custom){return Some(sec.row_id(sid));}
                         }
                         sec.header_id()
-                    }));
-                bp.focus.by_pointer=false;bp.focus.moved=false;
+                    })).or_else(|| old_category.then(|| Id::unique("bp-friends-tab-friends")));
+                bp.focus.by_pointer=false;bp.focus.moved=old_category;
             }
             bp.focus.take_press();bp.focus.suppress_drawer_pointer();
         }
@@ -26279,9 +26563,7 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                         let permitted=if let Some(gate)=gate.as_mut(){gate.allow(card_id,container,clip,&hit)}
                             else{hit.activated};
                         if permitted && !retired && on_screen && section.still_live(&f.app.state,sid) {
-                            // The existing parent Page::Friend return remembers
-                            // the exact typed focus key; no alternate contact.
-                            bp.open(Page::Friend(sid), f.now);
+                            open_friend_category(bp, ui.ctx(), f.now, section, sid);
                         }
                         if hit.focused {
                             bp.focus.hide_ring();
@@ -27082,6 +27364,64 @@ fn w52_friend_back_restores_the_exact_roster_row() {
     bp.back(0.3);
     assert_eq!(bp.page(), Page::Tab(Tab::Friends));
     assert_eq!(bp.focus.current, Some(source));
+}
+
+#[test]
+fn w52_friend_category_adjacent_b_returns_to_fresh_header_or_tab_and_current_geometry() {
+    use friend_categories::{Partition, return_focus::Origin};
+    let ctx = egui::Context::default();
+    let state = client::State::default(); // no live membership receipt
+    let mut bp = BigPicture::game_drawer();
+    bp.switch_tab(Tab::Friends, 0.1, true);
+    let revision = (1,2,3,10);
+    let newer = (1,2,3,11);
+    let category = |id, revision, members| {
+        let mut sec = FriendSectionOrder::from_members(None, members, Vec::new(), Vec::new());
+        sec.category = Some((id, "Same".to_owned()));
+        sec.bind_revision(revision);
+        sec
+    };
+    for (step, original_id, member, remaining) in [(0,258,17,true),(1,2,29,false)] {
+        let start = category(original_id, revision, vec![17,29]);
+        bp.focus.current = Some(start.row_id(member));
+        open_friend_category(&mut bp, &ctx, 1.0 + f64::from(step), &start, member);
+        assert_eq!(bp.page(), Page::Friend(member));
+        retire_friend_category_return_elsewhere(&bp, &ctx);
+        bp.back(1.5 + f64::from(step));
+        assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+        assert_eq!(bp.focus.current, Some(start.row_id(member)));
+        let mut sections = vec![category(if original_id == 258 { 2 } else { 258 }, newer, vec![17,29])];
+        if remaining { sections.push(category(original_id, newer, vec![99])); }
+        let roster = FriendRoster { stamp: 2, owner_login: (1,2), revision: Some(newer),
+            category_prefs: Default::default(), sections, online: 2, total: 3, first: None };
+        let expected = if remaining { friend_categories::header_id(newer, original_id) }
+            else { Id::unique("bp-friends-tab-friends") };
+        let mut restored = false;
+        let _ = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            assert!(restore_friend_category_return(&mut bp, ui, &state, &roster, &Default::default(), 0));
+            assert_eq!(bp.focus.current, Some(expected));
+            assert!(bp.focus.moved);
+            assert!(!restore_friend_category_return(&mut bp, ui, &state, &roster, &Default::default(), 0));
+            restored = true;
+        });
+        assert!(restored);
+    }
+    // A current live member may have moved far from its old location. The
+    // virtualized window explicitly registers the current focused index even
+    // with the old scroll clip, at both ordinary and large-font row pitches.
+    let now = category(258, newer, (100..160).collect());
+    let origin = Origin::new(revision,258,151);
+    let exact = origin.destination(Some(newer),true,true,false,Id::NULL);
+    assert_eq!(exact, friend_categories::row_id(newer, Partition::Category(258),151));
+    let idx = now.row_by_focus[&exact];
+    for scale in [1.0, 1.5] {
+        let row_h = super::steam_skin_views::native_friend_row_height(scale, false);
+        let pitch = row_h + 2.0 * scale;
+        let clip = Rect::from_min_size(pos2(0.0,0.0), vec2(500.0,200.0));
+        assert!(now.window(0.0,row_h,pitch,30.0*scale,clip,true,Some(idx)).contains(&idx));
+        assert!(now.row_y(idx,0.0,pitch,30.0*scale) > clip.bottom());
+    }
 }
 
 fn friend_action_clip(ui: &Ui, f: &Frame) -> Rect {
@@ -28117,15 +28457,26 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     } else {
         None
     };
+    // Capture the same editor's committed caret/anchor before the Quick Chat
+    // button moves logical focus off the field and its selection paint retires.
+    let candidate = quick_set.as_ref().and_then(|_| bp.osk.activity_cursor(
+        Id::unique(("bp-osk-chat", target)), &bp.drafts.text));
     let first_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let entry_focused = bp.focus.current == Some(quick_chat::button_id(target));
+    let near_entry = entry_focused || bp.focus.current == Some(chat_input_id());
+    let quick_cursor = if first_pass {
+        bp.drafts.observe_quick_entry_cursor(ui.ctx(), &f.app.state, target, candidate,
+            near_entry && quick_set.is_some(), entry_focused)
+    } else {
+        candidate
+    };
     if quick_was_open && first_pass {
         if !bp.chat_emoticon_picker || quick_set.as_ref().is_none_or(|set|
             !bp.drafts.observe_quick_chat(ui.ctx(), &f.app.state, target, set))
         {
-            bp.drafts.close_quick_chat(ui.ctx());
+            bp.drafts.cancel_quick_chat(ui.ctx(), &f.app.state, target, &mut bp.osk);
             bp.chat_emoticon_picker = false;
-            let _ = bp.focus.take_press();
-            bp.focus.redirect_direction(chat_input_id());
+            chat_emoticons::return_to_composer(bp);
             bp.osk.cancel_confirm();
         }
     }
@@ -28272,7 +28623,12 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
     }
     let text_painter = p.with_clip_rect(inner);
-    let selection = if steam_skin && chat_interactive && hit.focused && !bp.chat_keys
+    let retained_quick_cursor = first_pass && bp.drafts.retain_quick_chat_cursor(ui.ctx(),
+        &f.app.state, target, &mut bp.osk, steam_skin && !bp.chat_keys
+            && bp.focus.current == Some(chat_input_id()) && ui.is_visible());
+    let selection = if retained_quick_cursor {
+        bp.osk.chat_selection_range(&bp.drafts.text)
+    } else if steam_skin && chat_interactive && hit.focused && !bp.chat_keys
         && ui.is_visible()
         && bp.page() == Page::Chat(target) && super::handoff::focused(ui.ctx())
         && bp.drafts.accepts_editor_input_for(&f.app.state, target)
@@ -28282,7 +28638,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
         bp.osk.chat_selection_range(&bp.drafts.text)
     } else {
-        if first_pass {
+        if first_pass && !quick_was_open {
             bp.osk.clear_chat_selection_surface();
         }
         None
@@ -28360,6 +28716,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let quick_visible = quick_rect.width() >= paint::MIN_HIT_TARGET_PX
             && quick_rect.height() >= paint::MIN_HIT_TARGET_PX && quick_rect.intersect(send_clip) == quick_rect;
         let quick_ready = chat_interactive && quick_interactive && quick_set.is_some()
+            && quick_cursor.is_some()
             && quick_visible && !bp.chat_keys && !BigPicture::chat_back_frame(ui.ctx());
         let qid = quick_chat::button_id(target);
         let qhit = if quick_ready {
@@ -28385,9 +28742,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             Hit { activated: false, focused: false, glow: 0.0, response: None }
         };
         if qhit.activated && first_pass {
-            if let Some(set) = quick_set.as_ref() {
+            if let (Some(set), Some(cursor)) = (quick_set.as_ref(), quick_cursor) {
                 if bp.drafts.begin_quick_chat(ui.ctx(), &f.app.state, target, set.clone(),
-                    bp.osk.caret, bp.osk.selected_all)
+                    cursor, bp.osk.composing())
                 {
                     bp.drafts.emoticon_search = Default::default();
                     bp.chat_emoticon_picker = true;
@@ -28568,10 +28925,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         if let Some(height) = tray_h {
             stack_bottom -= height;
         } else if first_pass {
-            bp.drafts.close_quick_chat(ui.ctx());
+            bp.drafts.cancel_quick_chat(ui.ctx(), &f.app.state, target, &mut bp.osk);
             bp.chat_emoticon_picker = false;
-            let _ = bp.focus.take_press();
-            bp.focus.redirect_direction(chat_input_id());
+            chat_emoticons::return_to_composer(bp);
             bp.osk.cancel_confirm();
         }
     } else if bp.chat_emoticon_picker && !quick_was_open {

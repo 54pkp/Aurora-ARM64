@@ -234,6 +234,19 @@ impl Arbiter {
         }
         Effect::None
     }
+    fn select_settings_language(
+        &mut self, stamp: Stamp, scope: Scope, logical: Option<Id>,
+        visible: Option<(Id, super::super::system::accessibility::ReaderLanguage)>,
+    ) -> Effect {
+        // The exact foreground selector replaces the base offers rather
+        // than falling through to the Accessibility row beneath the sheet.
+        self.layer(stamp, Some(scope));
+        if let Some((id, language)) = visible.filter(|(id, _)| Some(*id) == logical) {
+            self.offer(stamp, id, true, &language.settings_caption_for_reader(i18n::language()));
+        }
+        self.select_public(stamp, Some(scope), logical, visible.map(|(id, _)| id))
+    }
+
     fn end(&mut self, stamp: Stamp, retained: bool, focused: bool) -> Effect {
         // Focus loss is an actual window boundary, independent of discard.
         if !focused { return self.revoke_frame(stamp); }
@@ -374,6 +387,16 @@ pub(crate) fn select_public(
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key()).select_public(stamp, scope, logical, visible))
 }
 
+pub(crate) fn select_settings_language(
+    ctx: &Context, scope: Scope, logical: Option<Id>,
+    visible: Option<(Id, super::super::system::accessibility::ReaderLanguage)>,
+) -> Effect {
+    if !root(ctx) { return Effect::None; }
+    let stamp = Stamp::now(ctx);
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key())
+        .select_settings_language(stamp, scope, logical, visible))
+}
+
 /// Privacy or real owner loss must outlive any later pass of this frame.
 /// retire coalesces Cancel and clears both the offer and pickup witness.
 pub(crate) fn revoke_frame(ctx: &Context) -> Effect {
@@ -407,6 +430,41 @@ mod tests {
     fn paint(a: &mut Arbiter, t: Stamp, s: Scope, id: Id, text: &str, enabled: bool) {
         a.begin(t, enabled); a.layer(t, Some(s)); a.offer(t, id, true, text); a.select(t, Some(s), Some(id));
     }
+    #[test]
+    fn w52_reader_language_retained_paint_is_static_once_and_revocable() {
+        use super::super::super::system::accessibility::ReaderLanguage;
+        let mut a = Arbiter::default();
+        let s = scope(Layer::Page);
+        let id = Id::new("actual-language-sheet-fr");
+        let parent = Id::new("language-parent");
+        let settle = |a: &mut Arbiter, frame, visible: bool, retained| {
+            let t = stamp(frame, frame);
+            a.begin(t, true);
+            a.layer(t, Some(s));
+            a.offer(t, parent, true, "Underlying");
+            assert_eq!(a.select_settings_language(
+                t, s, Some(id), visible.then_some((id, ReaderLanguage::French))), Effect::None);
+            a.end(t, retained, true)
+        };
+        assert_eq!(settle(&mut a, 1, true, false), Effect::None);
+        assert_eq!(settle(&mut a, 2, true, true),
+            Effect::Speak(ReaderLanguage::French.settings_caption_for_reader(i18n::language())));
+        assert_eq!(settle(&mut a, 3, true, true), Effect::None);
+        assert_eq!(settle(&mut a, 4, false, true), Effect::Cancel);
+        assert_eq!(settle(&mut a, 5, true, true), Effect::None);
+        let t = stamp(6, 6);
+        a.begin(t, true);
+        assert_eq!(a.revoke_frame(t), Effect::Cancel);
+        assert_eq!(a.select_settings_language(t, s, Some(id), Some((id, ReaderLanguage::French))),
+            Effect::None);
+        assert_eq!(a.end(t, true, true), Effect::None);
+        // The next clear base paint alone may announce the restored row.
+        paint(&mut a, stamp(7, 7), s, parent, "Reader Language", true);
+        assert_eq!(a.end(stamp(7, 7), true, true), Effect::Speak("Reader Language".into()));
+        paint(&mut a, stamp(8, 8), s, parent, "Reader Language", true);
+        assert_eq!(a.end(stamp(8, 8), true, true), Effect::None);
+    }
+
     // Pure reducer: no speech backend or actual device. Exact same
     // retained owner/visit, not an invented logical focus.
     fn detail_frame(a:&mut Arbiter,frame:u64,visit:Id,presentation:DetailPresentation,

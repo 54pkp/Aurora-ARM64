@@ -3586,6 +3586,11 @@ impl ConfigReview {
             (controller_config(scope.game), DeadzoneReadback::Unavailable, false)
         };
         let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
+        if matches!(kind, ReviewKind::Stick(_) | ReviewKind::TriggerAnalog(..))
+            && expected.action_set_scope.is_some()
+            && native_scope.as_ref().is_none_or(|scope| scope.get("set").is_none()) {
+            return None;
+        }
         if (kind.menu().is_some() || matches!(kind,ReviewKind::Native(source,_) if source.is_stick_ring()))
             && (endpoint.is_none() || native_scope.as_ref()?.get("scope_version")?.as_u64()!=Some(2)){return None;}
         let virtual_pref=if matches!(kind,ReviewKind::Target|ReviewKind::Face) {
@@ -4366,6 +4371,8 @@ pub(in crate::bigpicture) struct Picker {
     gap4_touch_failed: bool,
     calibration_visit: Option<CalibrationVisit>,
     gyro_calibration: Option<crate::bigpicture::settings::LayoutGyroCalibration>,
+    gyro_calibration_origin: Option<GyroEditorPaint>,
+    gyro_calibration_pose_floor: Option<std::time::Instant>,
     gyro_calibration_error: Option<String>,
     calibration_opener: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     calibration_restore: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
@@ -4558,6 +4565,11 @@ fn axis_review_surface_ready(bp:&BigPicture,ui:&Ui)->bool{
 
 fn axis_quick_presentation(display:&DisplayState,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig,
     endpoint:Option<&NativeEndpoint>,busy:bool)->ControllerQuickAxes{
+    axis_presentation(display,visit,saved,cfg,endpoint,busy,false)
+}
+
+fn axis_presentation(display:&DisplayState,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig,
+    endpoint:Option<&NativeEndpoint>,busy:bool,stick_or_trigger_editor:bool)->ControllerQuickAxes{
     if !client::STANDALONE_ARM || !editable_key_source(saved){return ControllerQuickAxes::blocked(t!("Read only"));}
     let Some(endpoint)=endpoint else{return ControllerQuickAxes::blocked(t!("Controller unavailable"));};
     if busy{return ControllerQuickAxes::blocked(t!("Game is busy"));}
@@ -4566,7 +4578,11 @@ fn axis_quick_presentation(display:&DisplayState,visit:Visit,saved:&BindingChoic
         return ControllerQuickAxes::blocked(t!("Controller unavailable"));
     }
     if ctx.install.is_none(){return ControllerQuickAxes::blocked(t!("No source layout"));}
-    let identity=ctx.selected(cfg).and_then(|i|ctx.identity(i)).unwrap_or_else(||ctx.scope.clone());
+    let exact_set=ctx.selected(cfg).and_then(|i|ctx.identity(i));
+    let Some(identity)=axis_controls::editor_axis_scope(&ctx.scope,exact_set,
+        stick_or_trigger_editor && cfg.action_set_scope.is_some()) else {
+        return ControllerQuickAxes::blocked(t!("Saved selection unavailable"));
+    };
     let Some(tuning)=NativeAxisGroup::desired(visit.game,&cfg.native_axes,&identity).filter(|t|t.valid())else{
         return ControllerQuickAxes::blocked(t!("Source layout unavailable"));
     };
@@ -5095,6 +5111,8 @@ impl Picker {
         self.gyro_editor_paint=None;
         if view != View::Calibration { self.calibration_visit = None; }
         if view != View::GyroCalibration {
+            self.gyro_calibration_origin = None;
+            self.gyro_calibration_pose_floor = None;
             self.gyro_calibration = None;
             self.gyro_calibration_error = None;
         }
@@ -7183,8 +7201,8 @@ fn draw_steam_configurator_editor(
     };
     let axis_state=if client::STANDALONE_ARM && matches!(active_tab,Tab::Joysticks|Tab::Trackpads|Tab::Triggers){
         let endpoint=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
-        axis_quick_presentation(&display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()),
-            scope,saved,cfg,endpoint.as_ref(),overview_busy(f,id))
+        axis_presentation(&display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()),
+            scope,saved,cfg,endpoint.as_ref(),overview_busy(f,id),matches!(active_tab,Tab::Joysticks|Tab::Triggers))
     }else{ControllerQuickAxes::blocked(t!("Unavailable"))};
     let axis_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,field:AxisField|{
         let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
@@ -7656,8 +7674,11 @@ fn draw_steam_configurator_editor(
                 ui.ctx().request_repaint();
             }
             if paint_inline_btn(bp, &mut y, 1, t!("Calibration & Advanced Settings"), t!("Calibrate")) {
+                let origin = picker.gyro_editor_paint.take()
+                    .filter(|p| p.frame == ui.ctx().cumulative_frame_nr());
                 picker.calibration_opener = Some((Tab::Gyro,1));
                 picker.switch(View::GyroCalibration);
+                picker.gyro_calibration_origin = origin;
                 bp.focus.current = None;
                 bp.focus.moved = true;
                 ui.ctx().request_repaint();
@@ -8124,15 +8145,17 @@ fn draw_steam_choose_config(
     let personal_restored = picker.return_personal_catalog.take().filter(|opener|
         opener.current(scope, catalog_login(f), picker.catalog_search.revision));
     let (restored_row, catalog_scroll) = restored.as_ref()
-        .map_or((None, 0.0), |opener| opener.return_position(&picker.selection.items));
+        .map_or((None, 0.0), |opener| opener.return_position_filtered(&picker.selection.items,&picker.catalog_search.query,evidence));
     // A removed, ambiguous or replaced record returns to the tab header,
     // not to the scroll position and focus of a different row.
     let restore_scroll = restored.as_ref().map(|opener| (opener.tab, catalog_scroll))
-        .or_else(|| template_restored.as_ref().map(|opener| (0, opener.scroll)))
+        .or_else(|| template_restored.as_ref().map(|opener| (0, if community_browse::template_matches(&picker.catalog_search.query,opener.template) {opener.scroll} else {0.0})))
         .or_else(|| personal_restored.as_ref().map(|opener| {
             let available = match &opener.target {
-                PersonalReturnTarget::Catalog(item) => exact_catalog_index(&picker.selection.items,item).is_some(),
-                _ => true,
+                PersonalReturnTarget::Catalog(item) => community_browse::catalog_visible_row(
+                    &picker.selection.items,item,opener.tab,&picker.catalog_search.query,evidence).is_some(),
+                PersonalReturnTarget::Template(tpl) => community_browse::template_matches(&picker.catalog_search.query,*tpl),
+                PersonalReturnTarget::Personal => community_browse::personal_entry_matches(&picker.catalog_search.query),
             };
             (opener.tab,if available {opener.scroll} else {0.0})
         }));
@@ -8257,6 +8280,7 @@ fn draw_steam_choose_config(
     let mut activated_personal = false;
     let mut query_remote = None;
     let mut selectable_card_focus = false;
+    let mut matching_layout_rows = 0usize;
 
     if active_tab == 0 {
         for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
@@ -8264,7 +8288,7 @@ fn draw_steam_choose_config(
             let description = i18n::tr(tpl_id.template().description_en);
             let badge = if evidence.snapshots.contains(&tpl_id) { format!("{} · {}", t!("Saved"), t!("Read-only")) }
                 else if !snapshot_template_supported(tpl_id) { t!("Unavailable").to_owned() } else { t!("Read-only").to_owned() };
-            if !catalog_matches(query, &[name, description, tpl_id.name_en(), tpl_id.template().description_en]) { continue; }
+            if !community_browse::template_matches(query,tpl_id) { continue; }
             let author = Some(badge.as_str());
             let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,name,description,author);
             let cid = Id::unique(("bp-steam-choose-tpl", scope.owner, id, picker.epoch, revision, idx));
@@ -8334,6 +8358,7 @@ fn draw_steam_choose_config(
                     let note = if row.description.is_empty() { label }
                         else { format!("{} · {}", label, summary_caption(&row.description)) };
                     if !catalog_matches(query, &[&title, &note]) { continue; }
+                    matching_layout_rows += 1;
                     let rr = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y, &title, &note, None);
                     // Focus to reveal long metadata, but never treat A here as
                     // a valid preview or a download when no body is proven.
@@ -8374,7 +8399,10 @@ fn draw_steam_choose_config(
                 y = rr.bottom()+card_gap;
             }
         }
-        if active_tab == 1 && personal_catalog_matches(query) {
+        // Keep the newer visible Saved Layouts card and use the same
+        // predicate on paint and preview Back; the old Templates label is
+        // no longer evidence that this Personal entry matches.
+        if active_tab == 1 && community_browse::personal_entry_matches(query) {
             let label = t!("Saved Layouts").to_owned();
             let value = t!("Local Layouts");
             let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,&label,value,None);
@@ -8397,27 +8425,19 @@ fn draw_steam_choose_config(
         }
         for (idx, item) in picker.selection.items.iter().enumerate().filter(|(_, item)|
             community_browse::catalog_tab(&item.choice) == active_tab) {
-            let is_saved = evidence.selected_item(item)
-                && picker.selection.items.iter().filter(|row| row.choice == item.choice).count() == 1;
-            let (label, mut value) = browse_entry_text(idx, item, false);
-            if active_tab == 3 {
-                if !value.is_empty() { value.push_str(" · "); }
-                value.push_str(t!("Cached community layout (read-only)"));
-            }
-            if is_saved {
-                if !value.is_empty() { value.push_str(" · "); }
-                value.push_str(t!("Selected, not yet verified"));
-            }
+            let (label,value,is_saved,selectable) = community_browse::catalog_row_presentation(
+                &picker.selection.items,idx,active_tab,evidence);
             if !catalog_matches(query, &[&label, &value]) { continue; }
+            matching_layout_rows += 1;
             let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,&label,&value,None);
             let cid = Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, revision,
                 active_tab, community_browse::choice_key(&item.choice)));
             if (restored_row == Some(idx)
                 || personal_restored.as_ref().is_some_and(|opener|
                     opener.target == PersonalReturnTarget::Catalog(item.clone())))
-                && picker.selection.items.iter().filter(|row| row.choice == item.choice).count() == 1
+                && selectable
             { restore_template_focus(bp, cid); }
-            let focused = if editing || search_transition { false } else {
+            let focused = if !selectable || editing || search_transition { false } else {
                 let hit = bp.focus.item(ui, cid, rect, hit_clip, Place::Page);
                 if hit.focused {
                     bp.focus.hide_ring();
@@ -8429,6 +8449,13 @@ fn draw_steam_choose_config(
                 hit.focused
             };
             cards.push((label,value,None,is_saved,focused));
+            y = rect.bottom()+card_gap;
+        }
+        // Refresh/status/cache rows are not matching layouts.
+        if active_tab == 3 && community_browse::catalog_empty_query_notice(query,matching_layout_rows) {
+            let label = t!("No matching layouts.");
+            let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,label,"",None);
+            cards.push((label.to_owned(),String::new(),None,false,false));
             y = rect.bottom()+card_gap;
         }
     } else {
@@ -8504,7 +8531,7 @@ fn draw_steam_choose_config(
             if clear_focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS }, clear.width().max(1.0));
     }
     let hints = [(SteamGlyph::FaceConfirm, t!("Select")), (SteamGlyph::FaceBack, t!("Back"))];
-    let can_select = ready && !editing && ((field_focused && hit_clip.contains_rect(field))
+    let can_select = ready && !editing && !search_transition && picker.choose_tab == active_tab && ((field_focused && hit_clip.contains_rect(field))
         || (clear_focused && hit_clip.contains_rect(clear))
         || focused_tab.is_some_and(|idx| hit_clip.contains_rect(probe.pill_rects[idx]))
         || selectable_card_focus);
@@ -8570,7 +8597,8 @@ fn draw_steam_choose_config(
         ui.ctx().request_repaint();
     } else if let Some(selected) = activated_catalog {
         picker.return_from_undo = false;
-        if exact_catalog_index(&picker.selection.items, &selected).is_some_and(|index| picker.selection.select(index)) {
+        if community_browse::catalog_visible_row(&picker.selection.items,&selected,active_tab,
+            &picker.catalog_search.query,evidence).is_some_and(|index| picker.selection.select(index)) {
             picker.catalog_opener = picker.selection.preview.as_ref().map(|item| CatalogOpener {
                 item: item.clone(),
                 visit: scope,
@@ -11043,6 +11071,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     && (!matches!(review.kind,ReviewKind::TouchMode(side) if !client::pads::native_touch_capabilities(&ticket.endpoint).is_some_and(|caps|caps.supports_mode(side))))
                     && (!matches!(review.kind,ReviewKind::TriggerAnalog(_,caps) if client::pads::native_trigger_capabilities(&ticket.endpoint)!=Some(caps)))
                     && roster.as_ref()==Some(&review.devices) && !overview_busy(f,id)
+                    && (!matches!(review.kind,ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..))
+                        || controller_config(id)==ticket.expected)
                     && ticket.stamp==(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
                         client::ActionSetSummary::selection_revision(id)));
                 if !current{picker.back();bp.focus.moved=true;ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());}
@@ -11084,6 +11114,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 return Some(f.view.height());
             }
             let (title,mut labels,mut selected)=review.options();
+            let side_title=match review.kind {
+                ReviewKind::Stick(field)=>Some(field.choice_title()),
+                ReviewKind::TriggerAnalog(field,_)=>Some(field.choice_title()),
+                _=>None,
+            };
+            let title=side_title.as_deref().unwrap_or(title);
             let is_axis=matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_));
             let proposed=picker.overview_axis_proposal;
             if let (ReviewKind::Axis(field),Some(index),Some(ticket))=(review.kind,proposed,review.axis_ticket.as_ref()){
@@ -11591,6 +11627,49 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 if let Some(error) = picker.gyro_calibration_error.as_deref() {
                     note(ui, f, &mut y, error);
                 }
+                // The chooser's exact endpoint and saved action-set evidence
+                // belong to this visit, not to a later selection or reconnect.
+                // Use the current input frame, not the Settings roster cache,
+                // to decide whether the measured offset can still be painted.
+                let current_pad = if client::STANDALONE_ARM {
+                    let stamp = (f.app.state.launch_epoch, f.app.qam_identity_epochs().0,
+                        client::preferences_revision(), client::ActionSetSummary::selection_revision(id));
+                    let endpoint = selected_gyro_endpoint(&sampled_snapshot, picker.gyro_native_endpoint.as_ref());
+                    picker.gyro_calibration_origin.as_ref().filter(|origin| {
+                        native_gyro_review_current(
+                            (&origin.endpoint, &origin.saved, origin.stamp),
+                            (endpoint.as_ref(), Some(&saved), stamp),
+                            origin.visit == scope && origin.identity["gyro_set_version"].as_u64() == Some(1)
+                                && !client::pads::gyro_source_review_pending(&origin.expected.native_axes, &origin.identity),
+                        )
+                    }).and_then(|origin| {
+                        let mut pads = sampled_snapshot.controllers.iter()
+                            .filter(|pad| pad.id == origin.endpoint.id());
+                        let pad = pads.next()?;
+                        (pads.next().is_none() && client::pads::native_gyro_edit_endpoint(pad).as_ref()
+                            == Some(&origin.endpoint)).then_some(pad)
+                    })
+                } else if let [pad] = sampled_snapshot.controllers.as_slice() {
+                    Some(pad)
+                } else {
+                    None
+                };
+                let pose_at = std::time::Instant::now();
+                let report = current_pad.and_then(|pad| {
+                    pad.live.raw_gyro_report.filter(|r| pad.live.has_motion && r.is_fresh_at(pose_at))
+                }).map(|report| (report.received_at, report.received_at + client::pads::GYRO_REPORT_MAX_AGE));
+                let expires = cal_paint::gyro_calibration_pose_expiry(
+                    &mut picker.gyro_calibration_pose_floor, report, pose_at,
+                );
+                let live_readback = current_pad.zip(expires).map(|(pad, expires)| {
+                    let exact = client::DetectionSnapshot {
+                        backend: sampled_snapshot.backend, controllers: vec![pad.clone()], note: None,
+                    };
+                    // Schedule one expiry repaint even if no further input
+                    // arrives; the unavailable frame must not retain the old offset.
+                    ui.ctx().request_repaint_after(expires.saturating_duration_since(pose_at));
+                    (exact, expires)
+                });
                 let snapshot = bp.settings.observe_controllers(bp.pads, ui.ctx()).0;
                 let choices: Vec<_> = layout_gyro_choices(snapshot).into_iter().map(|choice| {
                     let bias = choice.bias_readback(snapshot);
@@ -11604,13 +11683,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         note(ui, f, &mut y, &format!("{} · {reason}", choice.label));
                         continue;
                     }
-                    // Reopening reads the current connection, not the last
-                    // page's outcome. Unknown is not uncalibrated.
-                    if let Some(readback) = bias.as_ref() {
+                    let visible_bias = live_readback.as_ref().and_then(|(exact, expires)| {
+                        cal_paint::gyro_calibration_readback_for_frame(Some(*expires), std::time::Instant::now(), || {
+                            // The same public resolver proves this row is the
+                            // exact presenting device; only the full observed
+                            // roster supplies the scoped readback rendered below.
+                            choice.bias_readback(exact)?;
+                            choice.bias_readback(&sampled_snapshot)
+                        })
+                    });
+                    if let Some(readback) = visible_bias {
                         note(ui, f, &mut y, &format!("{} · {}", choice.label, readback.label()));
                     } else {
                         note(ui, f, &mut y, &format!("{} · {}", choice.label, t!("Gyro calibration is unavailable.")));
                     }
+                    // Keep the old Start/Clear rows and their own connection
+                    // evidence. Missing display pose cannot change permission.
                     let target = layout_action_row(bp, ui, f, choice.focus_id(key(701)), rect(y),
                         icons::CONTROLLER, &choice.label, t!("Calibrate"));
                     y += step;
@@ -15029,6 +15117,11 @@ mod tests {
         assert!(personal_catalog_matches(t!("Saved Layouts")));
         assert!(personal_catalog_matches(t!("Local Layouts")));
         assert!(!personal_catalog_matches(t!("Community")));
+        for query in ["", t!("Saved Layouts"), t!("Local Layouts"), t!("Saved"), t!("Templates"), t!("Community")] {
+            assert_eq!(community_browse::personal_entry_matches(query), personal_catalog_matches(query));
+        }
+        assert!(!community_browse::personal_entry_matches(t!("Templates")),
+            "Back must not restore a Personal card hidden by the current filter");
         // A read failure or changed record refreshes the list without
         // choosing a replacement and preserves the original editor opener.
         picker.reject_personal_record();

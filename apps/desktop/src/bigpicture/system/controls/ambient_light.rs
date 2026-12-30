@@ -84,6 +84,50 @@ pub(in crate::bigpicture::system) fn observe(
     Ok(Sample { source, lux })
 }
 
+/// Interpret only the two requested unit properties. A unit's presence or
+/// activity is not evidence of a readable light channel, much less a sample.
+fn missing_input_issue(report: Option<&str>) -> AmbientIssue {
+    let Some(report) = report.filter(|s| s.len() <= 256) else {
+        return AmbientIssue::Stale;
+    };
+    let mut loaded = None;
+    let mut active = None;
+    for line in report.lines() {
+        match line.split_once('=') {
+            Some(("LoadState", value)) if loaded.is_none() => loaded = Some(value),
+            Some(("ActiveState", value)) if active.is_none() => active = Some(value),
+            _ => return AmbientIssue::Stale,
+        }
+    }
+    match (loaded, active) {
+        (Some("loaded"), Some("active")) | (Some("not-found"), Some("inactive")) =>
+            AmbientIssue::NoSensor,
+        (Some("loaded"), Some("inactive" | "activating" | "deactivating" | "failed" | "reloading"))
+        | (Some("masked"), Some("inactive")) => AmbientIssue::ServiceNotReady,
+        _ => AmbientIssue::Stale,
+    }
+}
+
+/// A native, verified IIO result always wins. Query service readiness only
+/// after an empty input inventory, without changing admission or permissions.
+pub(in crate::bigpicture::system) fn with_missing_input_context(
+    observation: Result<Sample, AmbientIssue>,
+    valid: &dyn Fn() -> bool,
+    read_unit: impl FnOnce() -> Option<String>,
+) -> Result<Sample, AmbientIssue> {
+    if observation != Err(AmbientIssue::NoSensor) {
+        return observation;
+    }
+    if !valid() {
+        return Err(AmbientIssue::Stale);
+    }
+    let report = read_unit();
+    if !valid() {
+        return Err(AmbientIssue::Stale);
+    }
+    Err(missing_input_issue(report.as_deref()))
+}
+
 #[derive(Default)]
 struct Suggestion {
     current: Option<u8>,
@@ -287,6 +331,71 @@ mod tests {
         assert_eq!(observe(&mut fs, &|| true), Err(AmbientIssue::Ambiguous));
         let mut fs = fixture(vec![], "0");
         assert_eq!(observe(&mut fs, &|| false), Err(AmbientIssue::Stale));
+    }
+
+    #[test]
+    fn w52_ambient_empty_input_service_state_never_creates_capability() {
+        let classify = |unit: &str| with_missing_input_context(
+            Err(AmbientIssue::NoSensor), &|| true, || Some(unit.to_owned()),
+        );
+        for state in ["inactive", "activating", "failed", "deactivating"] {
+            assert_eq!(classify(&format!("ActiveState={state}\nLoadState=loaded\n")),
+                Err(AmbientIssue::ServiceNotReady));
+        }
+        for unit in ["LoadState=loaded\nActiveState=active\n",
+            "ActiveState=inactive\nLoadState=not-found\n"]
+        {
+            assert_eq!(classify(unit), Err(AmbientIssue::NoSensor));
+        }
+        for unit in ["", "ActiveState=inactive", "LoadState=loaded\nActiveState=active\nActiveState=inactive"] {
+            assert_eq!(classify(unit), Err(AmbientIssue::Stale));
+        }
+        assert_eq!(with_missing_input_context(Err(AmbientIssue::NoSensor), &|| true, || None),
+            Err(AmbientIssue::Stale));
+
+        let should_not_read = || panic!("only empty inventory may read unit state");
+        for observation in [Ok(Sample { source: A, lux: 0.0 }),
+            Err(AmbientIssue::Ambiguous), Err(AmbientIssue::PermissionDenied), Err(AmbientIssue::Stale)]
+        {
+            assert_eq!(with_missing_input_context(observation, &|| true, should_not_read), observation);
+        }
+        assert_eq!(with_missing_input_context(Err(AmbientIssue::NoSensor), &|| false, should_not_read),
+            Err(AmbientIssue::Stale));
+
+        let valid = std::cell::Cell::new(true);
+        assert_eq!(with_missing_input_context(Err(AmbientIssue::NoSensor), &|| valid.get(), || {
+            valid.set(false); // Suspend or foreground owner retirement while reading.
+            Some("LoadState=loaded\nActiveState=inactive\n".to_owned())
+        }), Err(AmbientIssue::Stale));
+    }
+
+    #[test]
+    fn w52_ambient_unready_service_recovers_only_with_new_verified_device() {
+        let mut c = Cache::default();
+        let at = Instant::now();
+        let old = c.request(at).unwrap();
+        c.complete(old, at, at, Ok(Sample { source: A, lux: 42.0 }));
+        let gone_at = at + PERIOD;
+        let gone = c.request(gone_at).unwrap();
+        c.complete(gone, gone_at, gone_at, with_missing_input_context(
+            Err(AmbientIssue::NoSensor), &|| true,
+            || Some("LoadState=loaded\nActiveState=inactive\n".to_owned()),
+        ));
+        assert_eq!(c.view(gone_at), AmbientLightView::Unavailable(AmbientIssue::ServiceNotReady));
+        assert!(c.adaptive_sample(gone_at).is_none());
+        assert_eq!(c.wakeup(gone_at), Some(BACKOFF));
+        assert!(c.request(gone_at + PERIOD).is_none());
+
+        let resume_at = gone_at + PERIOD; // Resume bypasses the old backoff, not identity proof.
+        c.invalidate();
+        let new = c.request(resume_at).unwrap();
+        c.complete(gone, resume_at, resume_at, Ok(Sample { source: A, lux: 42.0 }));
+        assert_eq!(c.view(resume_at), AmbientLightView::Pending);
+        let mut replacement = fixture(vec![vec![B], vec![B]], "0");
+        c.complete(new, resume_at, resume_at, observe(&mut replacement, &|| true));
+        assert!(matches!(c.view(resume_at), AmbientLightView::Observed(sample)
+            if sample.lux == 0.0 && sample.source_generation == 2));
+        assert!(matches!(c.adaptive_sample(resume_at), Some((B, _, false))));
     }
 
     #[test]

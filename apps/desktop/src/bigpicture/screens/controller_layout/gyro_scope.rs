@@ -192,6 +192,42 @@ mod tests {
     }
 
     #[test]
+    fn m24l_reopened_scope_reads_current_gate_gain_and_deadzone_together() {
+        let caps = GyroEditorCapabilities {
+            output: GyroOutputCapability::NativePad, activation: Default::default(),
+        };
+        let gate = |button_mask| Some(ScopedGyroGate { activation: GyroActivation::ButtonHold, button_mask });
+        let response = |sensitivity_pct, deadzone_deg_s| ScopedGyroResponse {
+            sensitivity_pct: Some(sensitivity_pct), deadzone_deg_s: Some(deadzone_deg_s),
+        };
+        let previous = ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::AsRightStick, gyro_gate: gate(0x0200),
+            gyro_stick_response: response(100, 1), ..Default::default()
+        };
+        let current = ScopedAxisTuning {
+            gyro_gate: gate(0x0100), gyro_stick_response: response(225, 9), ..previous
+        };
+        let choices = choices_for(current, caps, true, GyroBehaviorMode::Off);
+        let marked = |caption: String| choices.iter().find(|(label, _)| {
+            label == &format!("{} · {}", caption, t!("Current"))
+        }).and_then(|(_, value)| *value);
+        for caption in [
+            format!("{}: {}", t!("Activation"), activation_label(current.gyro_gate)),
+            format!("{}: 225%", t!("Gyro sensitivity")),
+            format!("{}: 9°/s", t!("Gyro deadzone")),
+        ] {
+            assert_eq!(marked(caption), Some(current));
+        }
+        for caption in [
+            format!("{}: {}", t!("Activation"), activation_label(previous.gyro_gate)),
+            format!("{}: 100%", t!("Gyro sensitivity")),
+            format!("{}: 1°/s", t!("Gyro deadzone")),
+        ] {
+            assert_eq!(marked(caption), None);
+        }
+    }
+
+    #[test]
     fn w52_gyro_choices_mouse_only_and_per_set_hold_without_implicit_enable(){
         let caps=GyroEditorCapabilities{output:GyroOutputCapability::RelativeOnly,activation:GyroActivationCapabilities::default()};
         let old=ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsMouse,..Default::default()};

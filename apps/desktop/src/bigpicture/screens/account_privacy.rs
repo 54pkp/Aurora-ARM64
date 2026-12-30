@@ -1,5 +1,5 @@
 //! Explicit Steam per-game account privacy. Local Aurora hiding/privacy and
-//! profile-wide privacy never share this view or the native action.
+//! profile-wide game visibility and local network sharing never share this action.
 use client::{Client, PrivateAppActorError, PrivateAppChangeResult, PrivateAppReadback,
     PrivateAppViewState, PrivateAppWatch, State};
 use egui::Id;
@@ -53,7 +53,7 @@ impl Status {
             Self::Unread => t!("Unknown", @lang language),
             Self::Loading => t!("Loading", @lang language),
             Self::Ready { private: true, .. } => t!("Private", @lang language),
-            Self::Ready { private: false, .. } => t!("Public", @lang language),
+            Self::Ready { private: false, .. } => t!("Not marked as private", @lang language),
             Self::Applying => t!("Applying…", @lang language),
             Self::Unavailable => t!("Unavailable", @lang language),
             Self::Expired => t!("Selection expired", @lang language),
@@ -82,6 +82,10 @@ fn error_status(err: PrivateAppActorError) -> Status {
         E::Read(R::Transport) => Status::Interrupted,
         E::Change(C::NotIssued(R::ScopeChanged | R::WrongOwner)) => Status::Expired,
         E::Change(C::NotIssued(R::Offline | R::InvalidScope)) => Status::Unavailable,
+        E::Change(C::NotIssued(R::Timeout) | C::ToggleUnconfirmed(R::Timeout)
+            | C::ReadbackUnconfirmed(R::Timeout)) => Status::TimedOut,
+        E::Change(C::NotIssued(R::Rejected(_)) | C::ToggleUnconfirmed(R::Rejected(_))) =>
+            Status::Rejected,
         E::Change(C::ReadbackMismatch) => Status::Mismatch,
         E::Change(_) => Status::Unconfirmed,
     }
@@ -121,6 +125,21 @@ struct Review {
     dlc: usize,
 }
 
+/// The actor sends the result before publishing the watch's live proof.
+struct PendingChange {
+    desired: bool,
+    reply: Option<tokio::sync::oneshot::Receiver<PrivateAppChangeResult>>,
+}
+
+fn change_status(desired: bool, observed: Status) -> Status {
+    match observed {
+        Status::Ready { private, mixed: false, .. } if private == desired => observed,
+        Status::Ready { .. } => Status::Mismatch,
+        Status::Loading | Status::Applying => Status::Applying,
+        other => other,
+    }
+}
+
 #[derive(Default)]
 pub(in crate::bigpicture) struct Panel {
     scope: Option<Scope>,
@@ -128,7 +147,7 @@ pub(in crate::bigpicture) struct Panel {
     revision: u64,
     watch: Option<PrivateAppWatch>,
     review: Option<Review>,
-    pending: Option<tokio::sync::oneshot::Receiver<PrivateAppChangeResult>>,
+    pending: Option<PendingChange>,
     fault: Option<Status>,
 }
 
@@ -193,26 +212,41 @@ impl Panel {
             if self.scope.is_some() { self.retire(); }
             return Status::Unavailable;
         };
-        if let Some(reply) = self.pending.as_mut() {
-            match reply.try_recv() {
-                Ok(Ok(read)) => {
-                    self.pending = None;
-                    if readback_status(&read, scope, state).is_none() {
+        if let Some(pending) = self.pending.as_mut() {
+            if let Some(reply) = pending.reply.as_mut() {
+                match reply.try_recv() {
+                    Ok(Ok(_)) => pending.reply = None,
+                    Ok(Err(error)) => {
+                        let reason = error_status(error);
+                        self.fail(reason);
+                        return reason;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                         self.fail(Status::Unconfirmed);
                         return Status::Unconfirmed;
                     }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return Status::Applying,
+                }
+            }
+            // The oneshot alone cannot authorize a value. Wait for the same
+            // watch to publish its current owner/epoch/selection witness.
+            let observed = match self.watch.as_ref().map(PrivateAppWatch::state) {
+                Some(PrivateAppViewState::Ready(read)) =>
+                    readback_status(&read, scope, state).unwrap_or(Status::Unconfirmed),
+                Some(PrivateAppViewState::Applying | PrivateAppViewState::Loading) => Status::Applying,
+                Some(PrivateAppViewState::Unavailable(error)) => error_status(error),
+                None => Status::Unconfirmed,
+            };
+            let result = change_status(pending.desired, observed);
+            match result {
+                Status::Applying => {}
+                Status::Ready { .. } => {
+                    self.pending = None;
                     self.bump();
                 }
-                Ok(Err(error)) => {
-                    self.fail(error_status(error));
-                    return self.fault.unwrap_or(Status::Unconfirmed);
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    self.fail(Status::Unconfirmed);
-                    return Status::Unconfirmed;
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return Status::Applying,
+                reason => self.fail(reason),
             }
+            return result;
         }
         if let Some(fault) = self.fault { return fault; }
         match self.watch.as_ref().map(PrivateAppWatch::state) {
@@ -282,7 +316,7 @@ impl Panel {
         let Some(reply) = client.try_set_private_app_confirmed(state, intent) else {
             self.fail(Status::Unavailable); return false;
         };
-        self.pending = Some(reply);
+        self.pending = Some(PendingChange { desired: review.gate.desired, reply: Some(reply) });
         true
     }
 }
@@ -362,6 +396,30 @@ mod tests {
         state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
         assert!(!current.current(&state));
+    }
+
+    #[test]
+    fn m24l_private_game_confirmation_requires_matching_published_readback() {
+        let public = Status::Ready { private: false, dlc: 2, mixed: false };
+        let private = Status::Ready { private: true, dlc: 2, mixed: false };
+        let mixed = Status::Ready { private: true, dlc: 2, mixed: true };
+        assert_eq!(change_status(true, Status::Applying), Status::Applying);
+        assert_eq!(change_status(true, public), Status::Mismatch);
+        assert_eq!(change_status(true, mixed), Status::Mismatch);
+        assert_eq!(change_status(true, private), private);
+        assert_eq!(change_status(false, public), public);
+        assert_eq!(change_status(false, Status::Unavailable), Status::Unavailable);
+        assert_eq!(public.label_for_lang(i18n::Lang::English), "Not marked as private");
+    }
+
+    #[test]
+    fn m24l_private_game_toggle_timeout_and_rejection_remain_unverified() {
+        use client::profile_edit::private_apps::{PrivateAppChangeError as C, PrivateAppError as R};
+        let change = |cause| error_status(PrivateAppActorError::Change(cause));
+        assert_eq!(change(C::ToggleUnconfirmed(R::Rejected(2))), Status::Rejected);
+        assert_eq!(change(C::ToggleUnconfirmed(R::Timeout)), Status::TimedOut);
+        assert_eq!(change(C::ReadbackUnconfirmed(R::Timeout)), Status::TimedOut);
+        assert_eq!(change(C::ReadbackUnconfirmed(R::Rejected(2))), Status::Unconfirmed);
     }
 
     #[test]

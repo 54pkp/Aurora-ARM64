@@ -1129,6 +1129,7 @@ pub(super) struct Panel {
     mixer_open: bool,
     mixer_button_frame: Option<u64>,
     audio_owner: Option<AudioScope>,
+    track_route_revision: Option<u64>,
     last_output: Option<Output>,
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
@@ -1198,6 +1199,16 @@ impl Panel {
                 playing: s.playing.filter(|id| *id != 0),
                 playing_revision: s.playing_revision,
             });
+        let revision = bp.sys_status.controls.track_route_revision();
+        if self.track_route_revision.replace(revision).is_some_and(|old| old != revision) {
+            // An intermediate hardware/track cutover may not have been painted.
+            // Keep logical focus, but do not retain the previous row's receipt,
+            // geometry or held/queued gesture, even if its numeric ID returns.
+            self.app_volume.retire_route_gestures();
+            self.mixer.retire_route_gestures();
+            self.game_mixer_request = None;
+            self.per_app_mixer_request = None;
+        }
         if self.audio_owner != owner {
             self.app_volume.retire_steam_launch();
             self.mixer.reset();

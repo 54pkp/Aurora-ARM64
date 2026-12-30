@@ -20,6 +20,77 @@ pub(super) const THEME_CRUMB: &str = "subpage-breadcrumb";
 pub(super) const SKIN: &str = "appearance-interface-skin";
 pub(super) const DEFAULT_THEME: &str = "theme-default";
 
+// The cover owns playback and input. Settings retains only a one-shot
+// authenticated semantic opener; no frame, download or selection receipt.
+type StartupMovieVisit = (u64, u64, u64, u64);
+
+#[derive(Clone, Copy)]
+struct StartupMovieReturn {
+    scope: StartupMovieVisit,
+    opener: egui::Id,
+    prior_focus: Option<egui::Id>,
+    frame: u64,
+}
+
+fn startup_movie_return_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("startup-movie-settings-return", ctx.viewport_id()))
+}
+
+impl host::SettingsPageLayout {
+    pub(in crate::bigpicture::settings) fn remember_startup_movie_return(
+        ctx: &egui::Context, scope: StartupMovieVisit, opener: egui::Id,
+        prior_focus: Option<egui::Id>,
+    ) {
+        let frame = ctx.cumulative_frame_nr();
+        let key = startup_movie_return_key(ctx);
+        ctx.data_mut(|d| d.insert_temp(key, StartupMovieReturn { scope, opener, prior_focus, frame }));
+    }
+}
+
+fn take_startup_movie_return(ctx: &egui::Context) -> Option<StartupMovieReturn> {
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return None; }
+    let key = startup_movie_return_key(ctx);
+    let pending = ctx.data(|d| d.get_temp::<StartupMovieReturn>(key))?;
+    if ctx.cumulative_frame_nr() <= pending.frame { return None; }
+    ctx.data_mut(|d| d.remove::<StartupMovieReturn>(key));
+    Some(pending)
+}
+
+/// Some(None) returns to the actual Customization rail. Never fall back to
+/// the old row index (an adjacent movie can now occupy it).
+fn startup_movie_return_target(pending: StartupMovieReturn, scope: Option<StartupMovieVisit>,
+    focus: Option<egui::Id>, source: Option<egui::Id>, deliberate_direction: bool,
+    rows: &[Row]) -> Option<Option<egui::Id>> {
+    let owns = focus == Some(pending.opener) || source == Some(pending.opener)
+        || (!deliberate_direction && focus == pending.prior_focus);
+    if !owns { return None; }
+    if scope != Some(pending.scope) { return Some(None); }
+    let buttons = rows.iter().filter_map(|row| match row {
+        Row::Button { key, .. } => Some(key.as_str()),
+        _ => None,
+    });
+    let mut retry = None;
+    let mut duplicate_retry = false;
+    let mut exact = 0;
+    for key in buttons {
+        let id = egui::Id::unique(("bp-set-row", host::APPEARANCE, key));
+        if id == pending.opener && startup_movie_cards::preview_key(key) { exact += 1; }
+        if key.strip_prefix("startup-movie-").and_then(|rest| rest.split_once('-'))
+            .is_some_and(|(stamp, suffix)| stamp.len() == 16
+                && stamp.bytes().all(|b| b.is_ascii_hexdigit()) && suffix == "retry")
+        {
+            duplicate_retry |= retry.is_some();
+            retry = Some(id);
+        }
+    }
+    if exact == 1 {
+        // A fresh intentional direction from the now-live opener is not
+        // a cover gesture; preserve that new navigation.
+        return (!deliberate_direction).then_some(Some(pending.opener));
+    }
+    Some(if duplicate_retry { None } else { retry })
+}
+
 // A current native Storage shortcut belongs to the actual, whole, focused
 // game-copy row, not its AppID, a previous title, or a generic footer label.
 #[derive(Clone, Debug, PartialEq)]
@@ -1498,6 +1569,84 @@ mod tests {
 
     fn keys(rows: &[Row]) -> Vec<&str> {
         rows.iter().filter_map(row_key).collect()
+    }
+
+    #[test]
+    fn w52_m24m_startup_movie_preview_return_never_rebinds_to_adjacent_or_other_owner() {
+        let prefix = "startup-movie-0123456789abcdef-";
+        let key = |verb: &str| format!("{prefix}{verb}");
+        let id = |verb: &str| egui::Id::unique(("bp-set-row", host::APPEARANCE, key(verb).as_str()));
+        let opener = id("preview-7");
+        let other = id("preview-8");
+        let retry = id("retry");
+        let scope = (7, 2, 8, 13);
+        let pending = StartupMovieReturn { scope, opener, prior_focus: Some(opener), frame: 1 };
+        let projected = |verbs: &[&str]| verbs.iter().map(|verb| button(&key(verb))).collect::<Vec<_>>();
+        let live = projected(&["select-8", "preview-8", "select-7", "preview-7"]);
+        let returned = |scope, focus, source, direction, rows: &[Row]|
+            startup_movie_return_target(pending, scope, focus, source, direction, rows);
+        assert_eq!(returned(Some(scope), Some(opener), None, false, &live), Some(Some(opener)));
+        assert_eq!(returned(Some(scope), Some(other), Some(opener), true, &live), None);
+        let changed = projected(&["select-8", "preview-8", "unavailable-7", "retry"]);
+        assert_eq!(returned(Some(scope), Some(opener), None, false, &changed), Some(Some(retry)));
+        assert_eq!(returned(Some(scope), Some(other), Some(opener), true, &changed), Some(Some(retry)));
+        assert_eq!(returned(Some(scope), Some(other), None, false, &changed), None);
+        assert_eq!(returned(None, Some(opener), None, false, &changed), Some(None));
+        assert_eq!(returned(Some((8,2,8,13)), Some(opener), None, false, &changed), Some(None));
+        assert_eq!(returned(Some(scope), Some(opener), None, false,
+            &projected(&["select-8", "preview-8", "unavailable-7"])), Some(None));
+        let replaced = projected(&["preview-8", "retry", "retry"]);
+        assert_eq!(returned(Some(scope), Some(opener), None, false, &replaced), Some(None));
+
+        // Same-frame replay cannot consume the accepted request; the first
+        // actual body paint receives it once, even after an arbitrary cover.
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            host::SettingsPageLayout::remember_startup_movie_return(&ctx, scope, opener, Some(opener));
+            assert!(take_startup_movie_return(&ctx).is_none());
+        });
+        out.textures_delta.clear();
+        for _ in 0..3 {
+            let mut cover = ctx.run_ui(egui::RawInput::default(), |_| {});
+            cover.textures_delta.clear();
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert_eq!(take_startup_movie_return(&ctx).map(|ticket| ticket.opener), Some(opener));
+            assert!(take_startup_movie_return(&ctx).is_none());
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_m24m_startup_movie_long_preview_title_keeps_one_visible_action() {
+        let key = "startup-movie-0123456789abcdef-preview-7";
+        assert!(startup_movie_cards::preview_key(key));
+        let full = "Preview startup movie - synthetic long multilingual title ".repeat(12);
+        for scale in [1.0, 1.5] {
+            for width in [420.0, 900.0] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0,900.0));
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let field = host::settings_action_field(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO, egui::vec2(width, host::settings_action_card_height(0.0, scale))), scale).unwrap();
+                    let title = host::layout_wrapped(ui.painter(), &full,
+                        egui::FontId::proportional(16.0*scale), egui::Color32::WHITE, field.title.width(), 2);
+                    let row = egui::Rect::from_min_size(egui::pos2(20.0,20.0),
+                        egui::vec2(width, host::settings_action_card_height(title.size().y, scale)));
+                    let field = host::settings_action_field(row, scale).unwrap();
+                    assert!(row.contains_rect(field.title) && row.contains_rect(field.button));
+                    assert!(!field.title.intersect(field.button).is_positive());
+                    assert!(field.button.is_positive() && title.rows.len() <= 2);
+                    assert!(title.size().y <= field.title.height());
+                    assert_eq!(title.job.text, full);
+                    host::SettingsPageLayout::paint_settings_action_field(ui.painter(), field,
+                        ui::icons::EYE, &title, egui::Color32::WHITE, "Preview", true, scale);
+                });
+                assert!(!output.shapes.is_empty());
+                output.textures_delta.clear();
+            }
+        }
     }
 
     #[test]
@@ -5647,10 +5796,12 @@ mod row_renderer {
                             let r = if local_disclosure {
                                 w201_security_summary(&q, pos2(x, y), width, style.unit, &value,
                                     security_more_open, bp.focus.current == Some(id))
+                            } else if section == FAMILY_READOUT {
+                                style.family_readout(&q, pos2(x, y), width, &label, &value,
+                                    family_readout::is_role_row(&label, &value), bp.focus.current == Some(id))
                             } else {
                                 style.readout(&q, pos2(x, y), width, &label, &value,
-                                    section == FAMILY_READOUT && family_readout::is_role_row(&label, &value),
-                                    section == GAME_RECORDING, bp.focus.current == Some(id))
+                                    false, section == GAME_RECORDING, bp.focus.current == Some(id))
                             };
                             let bounds = (id, r.top() - row_top, r.bottom() - row_top);
                             rendered_rows.push(bounds);
@@ -6102,72 +6253,38 @@ mod row_renderer {
                                 }
                             }
                             y += row_gap;
-                        } else if steam_skin && calibrated {
-                            let h = (82.0 * row_scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                            y += h + row_gap;
-                            steam_skin_settings::paint_settings_field_card(&q, r, false, row_scale);
-                            let pad_x = steam_skin_settings::settings_field_inset(r.width(), row_scale);
-                            let inner_w = (r.width() - 2.0 * pad_x).max(40.0);
-                            paint::line(
-                                &q,
-                                pos2(r.left() + pad_x, r.top() + 18.0 * row_scale),
-                                Align2::LEFT_CENTER,
-                                &label,
-                                w::font_medium(13.5 * row_scale),
-                                steam_skin_settings::COLOR_SETTING_LABEL,
-                                inner_w,
-                            );
-                            let bar_rect = Rect::from_min_size(
-                                pos2(r.left() + pad_x, r.top() + 34.0 * row_scale),
-                                vec2(inner_w, (8.0 * row_scale).max(6.0)),
-                            );
-                            settings_paint::paint_storage_bar(&q, bar_rect, &segments, row_scale);
-                            paint::line(
-                                &q,
-                                pos2(r.left() + pad_x, r.bottom() - 18.0 * row_scale),
-                                Align2::LEFT_CENTER,
-                                &detail,
-                                w::font(12.5 * row_scale),
-                                steam_skin_settings::COLOR_SETTING_SECONDARY,
-                                inner_w,
-                            );
                         } else {
-                            let h = (110.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
-                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                            y += h + row_gap;
-                            let (lbl_col, dim_col) = if steam_skin {
-                                steam_skin_settings::paint_settings_field_card(&q, r, false, s);
+                            let styled = steam_skin && calibrated;
+                            let card_scale = if styled { row_scale } else { s };
+                            let floor = ((if styled { 82.0 } else { 110.0 }) * card_scale)
+                                .max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                            let inset = if styled {
+                                steam_skin_settings::settings_field_inset(width, card_scale)
+                            } else { 18.0 * card_scale };
+                            let bar_height = if styled {
+                                (8.0 * card_scale).max(6.0)
+                            } else { (16.0 * card_scale).max(10.0) };
+                            let label_font = if styled { w::font_medium(13.5 * card_scale) }
+                                else { w::font_semibold(18.0 * card_scale) };
+                            let detail_font = w::font((if styled { 12.5 } else { 14.5 }) * card_scale);
+                            let layout = storage_details::StorageFallbackLayout::new(
+                                &q, width, floor, inset, 5.0 * card_scale, bar_height,
+                                &label, &detail, settings_paint::with_text_scale(label_font, text),
+                                settings_paint::with_text_scale(detail_font, text),
+                            );
+                            let r = Rect::from_min_size(pos2(x, y), vec2(width, layout.height));
+                            y += layout.height + row_gap;
+                            let (label_ink, detail_ink) = if steam_skin {
+                                steam_skin_settings::paint_settings_field_card(&q, r, false, card_scale);
                                 (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
                             } else {
-                                q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.65));
+                                q.rect_filled(r, paint::radius(14.0 * card_scale), f.t.surface.gamma_multiply(0.65));
                                 (f.t.text, f.t.text_dim)
                             };
-                            let pad_x = 18.0 * s;
-                            let inner_w = (r.width() - 2.0 * pad_x).max(40.0);
-                            paint::line(
-                                &q,
-                                pos2(r.left() + pad_x, r.top() + 22.0 * s),
-                                Align2::LEFT_CENTER,
-                                &label,
-                                w::font_semibold(18.0 * s),
-                                lbl_col,
-                                inner_w,
-                            );
-                            let bar_rect = Rect::from_min_size(
-                                pos2(r.left() + pad_x, r.top() + 44.0 * s),
-                                vec2(inner_w, (16.0 * s).max(10.0)),
-                            );
-                            steam_skin_settings::paint_storage_breakdown_bar(&q, bar_rect, &segments);
-                            paint::line(
-                                &q,
-                                pos2(r.left() + pad_x, r.bottom() - 20.0 * s),
-                                Align2::LEFT_CENTER,
-                                &detail,
-                                w::font(14.5 * s),
-                                dim_col,
-                                inner_w,
-                            );
+                            let bar = layout.bar_rect(r);
+                            if styled { settings_paint::paint_storage_bar(&q, bar, &segments, card_scale); }
+                            else { steam_skin_settings::paint_storage_breakdown_bar(&q, bar, &segments); }
+                            layout.paint_text(&q, r, label_ink, detail_ink);
                         }
                     }
                     Row::ColorPreview { params, hdr_bypass } => {
@@ -8077,6 +8194,9 @@ mod categories {
             use crate::bigpicture::{GameRecordingPolicy, game_recording_policy,
                 recording_controls, recording_identity};
             use super::RecordingSettingsButton as B;
+            use crate::bigpicture::settings::recording_property_input::{
+                observed_settings_save, recording_replay_instruction, recording_save_status,
+            };
             use crate::bigpicture::system::recording::{RecordingManager, RecordingMode};
             let surface = RecordingSurface::Settings;
             let control = recording_controls(f.app, surface);
@@ -8099,10 +8219,17 @@ mod categories {
                     retained_target.as_ref(), |_| source,
                 ), source)
             };
-            let no_session = super::recording_summary::no_session(&control,&visit.authority,
+            let reentry = (!bp.pin_modal_open() && !bp.is_lock_screen_active()
+                && !bp.activate_product.is_open()).then(|| observed_settings_save(f.app, None)).flatten();
+            let feedback = reentry.as_ref().map(|save| save.state).or(control.recent);
+            let no_session = feedback.is_none() && super::recording_summary::no_session(&control,&visit.authority,
                 visit.discard_review.is_some() || visit.consent_started.is_some()
                 || f.app.recording_ui.has_review() || f.app.recording_ui.awaiting_return());
-            let status = if control.awaiting_return {
+            let status = if let Some(save) = &reentry {
+                save.label.clone()
+            } else if let Some(feedback) = feedback {
+                recording_save_status(feedback, None)
+            } else if control.awaiting_return {
                 t!("Return to the game to start recording").to_owned()
             } else if control.reviewing {
                 t!("Record only this game, without audio").to_owned()
@@ -8181,11 +8308,7 @@ mod categories {
             }
             let retained_index=rows.len();
             rows.push(retained_replay);
-            let reentry = (!bp.pin_modal_open() && !bp.is_lock_screen_active()
-                && !bp.activate_product.is_open()).then(||
-                crate::bigpicture::settings::recording_property_input::observed_settings_save(f.app, None)).flatten();
             if let Some(save) = reentry.as_ref() {
-                rows.push(Row::Info { label: t!("Recording status").into(), value: save.label.clone() });
                 if let Some(cancel) = save.cancel.clone() {
                     let key = format!("rec-job-cancel-{:?}-{}", cancel.witness(), visit.lease);
                     let viewport = ctx.viewport_id();
@@ -8206,21 +8329,16 @@ mod categories {
                         }),
                     });
                 }
-                if save.busy { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
-            } else if let Some(recent) = &control.recent {
-                let value = match recent {
-                    RecentRecordingState::Saving => t!("Saving recording clip…").into(),
-                    RecentRecordingState::Saved { duration_ms } =>
-                        format!("{} ({:.1}s)", t!("Clip saved locally"), *duration_ms as f64 / 1000.0),
-                    RecentRecordingState::Failed { reason } => reason.message().into(),
-                };
-                rows.push(Row::Info { label: t!("Recording status").into(), value });
             }
-            if global_mode != RecordingMode::Off
-                && let Some((label, instruction)) =
-                    crate::bigpicture::settings::recording_property_input::recording_replay_instruction(
-                        control.app_id, mode, control.state.as_ref(), control.recent.as_ref(),
-                    )
+            if feedback == Some(RecentRecordingState::Saving) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            if global_mode != RecordingMode::Off && !f.app.recording_private_surface()
+                && let Some((label, instruction)) = recording_replay_instruction(
+                    control.app_id, mode, control.state.as_ref(),
+                    source.filter(|_| retained_target.as_ref().map(|scope| scope.app_id) == control.app_id),
+                    feedback,
+                )
             {
                 rows.push(Row::Info { label: label.into(), value: instruction.into() });
             }
@@ -9451,6 +9569,36 @@ mod columns {
             } else if bp.settings.section != DOWNLOADS || !steam_skin || !steam_launcher {
                 bp.settings.download_readout_rows.clear();
             }
+            // The preview cover left the real Settings body untouched. On
+            // its first actual return, bind the exact opener or a current
+            // explicit Retry/rail, never the vanished movie's old index.
+            let mut movie_return_block = false;
+            if let Some(ticket) = super::take_startup_movie_return(ctx)
+                && bp.settings.section == APPEARANCE && !mixed_section && !skin_overlay
+                && !bp.settings.steam_theme_nav.is_open() && column_move == SettingsColumnMove::Stay
+            {
+                let state = &f.app.state;
+                let scope = (!f.app.demo && !f.app.exiting
+                    && state.phase == client::state::Phase::LoggedIn && state.online())
+                    .then_some((state.steam_id, state.launch_epoch, bp.page_focus_epoch, bp.page_since.to_bits()));
+                if let Some(target) = super::startup_movie_return_target(ticket, scope,
+                    bp.focus.current, was, dir.is_some(), &list_rows)
+                {
+                    movie_return_block = true;
+                    bp.focus.take_press();
+                    bp.focus.retire_drawer_pointer_for_repaint();
+                    bp.settings.pending_step = None;
+                    bp.settings.last_row_index = None;
+                    if let Some(id) = target {
+                        if bp.focus.current != Some(id) { bp.focus.redirect_direction(id); }
+                        bp.settings.last_focus = Some(id);
+                        bp.settings.rows_paused = None;
+                    } else {
+                        focus_current_section_rail(bp);
+                    }
+                    ctx.request_repaint();
+                }
+            }
             // Resolve the projected Controller roster before stale previous
             // geometry or a cached row index can admit a same-frame action.
             let mut controller_focus=None;
@@ -9632,12 +9780,13 @@ mod columns {
             let scrolling = wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt
                 || (scroll.pos - scroll.target).abs() > 0.5;
             let body_input = dropdowns::W21BodyInput {
-                native: steam_skin,
+                native: steam_skin || movie_return_block,
                 active: !mixed_section && !skin_overlay && ui.is_enabled()
                     && !controller_block_input && !storage_block_input && !queue_focus_retargeted
+                    && !movie_return_block
                     && matches!(bp.page(), Page::Settings) && crate::bigpicture::handoff::focused(ctx),
                 scrolling,
-                direction: if storage_block_input || queue_focus_retargeted { None } else { dir },
+                direction: if storage_block_input || queue_focus_retargeted || movie_return_block { None } else { dir },
                 clip: area.intersect(ui.clip_rect()),
                 reveal: std::cell::Cell::new(None),
             };
@@ -9648,7 +9797,7 @@ mod columns {
                     reference: body_reference, gap_style, gap_group, gap2, gap2_system, gap7_screen, gap8_downloads, gap1b_cards,
                     gap19_security, download_unit, controller_inventory, visible_controller_cards, gap18_inventory,
                     gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
-                    dir: if storage_block_input || queue_focus_retargeted { None } else { dir },
+                    dir: if storage_block_input || queue_focus_retargeted || movie_return_block { None } else { dir },
                 }.render(bp, ui, f, list_rows, &body_input);
             if steam_skin {
                 bp.settings.pending_step = None;
@@ -9755,7 +9904,7 @@ mod columns {
             // Leading info rows can fill the entire viewport. Reveal the first
             // actionable row before stepping the scroller, including on A / Right.
             let mut entry = first_row.filter(|_| (enter_rows || into_rows)
-                && !controller_retargeted && !storage_retargeted && !storage_block_input && !queue_focus_retargeted);
+                && !controller_retargeted && !storage_retargeted && !storage_block_input && !queue_focus_retargeted && !movie_return_block);
             // User explicitly entered Notifications' body. A previously
             // focused real account cell is restored only for this login and
             // when current rows actually contain it; never submit on return.
@@ -9799,13 +9948,13 @@ mod columns {
                 bp.settings.last_row_index = rendered_rows.iter().position(|(row,_,_)|*row==id);
             }
             let activated_row = picked.is_some() || picked_step.is_some();
-            let manual = !storage_block_input && !queue_focus_retargeted
+            let manual = !storage_block_input && !queue_focus_retargeted && !movie_return_block
                 && (wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer);
             let reveal = Self::follow_row(
                 &mut bp.settings.rows_paused,
                 entry.or(reveal),
                 entry.is_none() && !activated_row && reveal_only.is_none() && manual,
-                entry.is_some() || storage_retargeted || queue_focus_retargeted
+                entry.is_some() || storage_retargeted || queue_focus_retargeted || movie_return_block
                     || (dir.is_some() && !controller_block_input && !storage_block_input)
                     || activated_row || reveal_only.is_some(),
             );

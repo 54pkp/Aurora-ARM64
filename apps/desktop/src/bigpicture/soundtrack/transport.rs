@@ -854,6 +854,14 @@ impl Playing {
         let Self { token, grant, intent, album, player, .. } = self;
         let idx = prepared.idx;
         let player = prepared.handoff(player, Player::retire_for_handoff, |idx, handle| {
+            let mut slot = s.lock().map_err(|_| denied())?;
+            if !slot.as_mut().is_some_and(|a| {
+                a.skip_ticket_current(token, &grant, ticket, Instant::now())
+                    && a.close_readback(ticket.generation)
+            }) {
+                return Err(denied());
+            }
+            drop(slot);
             let track = album.tracks.get(idx).ok_or_else(denied)?;
             if !handle.metadata().is_ok_and(|m| m.is_file() && stamp(&m) == track.stamp) {
                 return Err(denied()); // Post-handoff failure; never revive old evidence.

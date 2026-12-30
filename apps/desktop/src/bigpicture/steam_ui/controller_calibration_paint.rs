@@ -8,6 +8,32 @@ use egui::{
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::text::{LayoutJob, TextFormat};
 
+/// Retire the last pose across an unavailable or expired observation. A
+/// timestamp older than that boundary cannot revive a calibration caption.
+pub(crate) fn gyro_calibration_pose_expiry(
+    invalid_through: &mut Option<std::time::Instant>,
+    report: Option<(std::time::Instant, std::time::Instant)>,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    let Some((observed, expires)) = report.filter(|(observed, expires)| *observed <= now && now < *expires)
+    else {
+        *invalid_through = Some(invalid_through.map_or(now, |previous| previous.max(now)));
+        return None;
+    };
+    invalid_through.is_none_or(|boundary| observed > boundary).then_some(expires)
+}
+
+/// Format a gyro calibration readback only during its host-verified pose
+/// window. This gates presentation, not a calibration or Clear write.
+pub(crate) fn gyro_calibration_readback_for_frame<T>(
+    pose_expires: Option<std::time::Instant>,
+    now: std::time::Instant,
+    read: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    pose_expires.filter(|expires| now < *expires)?;
+    read()
+}
+
 // ---------------------------------------------------------------------------
 // Official SteamOS TB-1d-3 Calibration Concentric Deadzone & Slider Tokens
 // (1353.5 × 761.5 CSS px @ DPR 1.42 → 1920 × 1080 px)
@@ -1131,6 +1157,37 @@ mod tests {
     }
 
     #[test]
+    fn m24l_gyro_readback_expires_before_looking_up_an_offset() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(150);
+        let read = |pose, now, value| gyro_calibration_readback_for_frame(pose, now, || Some(value));
+        assert_eq!(read(Some(deadline), start, "old offset"), Some("old offset"));
+        assert_eq!(gyro_calibration_readback_for_frame(None, start, || -> Option<&str> {
+            panic!("a missing or mismatched pose must not look up calibration")
+        }), None);
+        assert_eq!(read(Some(deadline), deadline, "old offset"), None);
+        assert_eq!(
+            read(Some(deadline + Duration::from_millis(150)), deadline, "current offset"),
+            Some("current offset"),
+        );
+
+        let t = |ms| start + Duration::from_millis(ms);
+        let mut floor = None;
+        let mut pose = |observed: Option<u64>, ms| {
+            gyro_calibration_pose_expiry(&mut floor, observed.map(|stamp| (t(stamp), t(stamp + 150))), t(ms))
+        };
+        assert_eq!(pose(Some(1), 2), Some(t(151)));
+        assert_eq!(pose(None, 3), None);
+        assert_eq!(pose(Some(1), 4), None);
+        assert_eq!(pose(Some(3), 4), None);
+        assert_eq!(pose(Some(4), 4), Some(t(154)));
+        assert_eq!(pose(Some(1), 5), None);
+        assert_eq!(pose(Some(4), 154), None);
+    }
+
+    #[test]
     fn controller_deep_readback_repaints_device_changes_without_old_values() {
         use controller_deep_bridge::{
             CalibrationPage, DeepPage, PageReadback, ReadbackRow, ReadbackScope, ReadbackValue,
@@ -1163,6 +1220,26 @@ mod tests {
             assert_eq!(stale, ["Status", "Stale"]);
             assert!(stale_h < observed_h);
         }
+
+        // Keep the same painter/context through a temporary report gap and a
+        // new device/visit. A missing frame is not a zero bias or a replay.
+        let (_, missing) = painted_deep_rows(&ctx, page, scope, None);
+        assert_eq!(missing, ["Status", "Unavailable"]);
+        let replacement = ReadbackScope::Device {
+            owner: 1, app: 42, visit: 8, instance: 4, observation: 11,
+        };
+        assert_eq!(
+            painted_deep_rows(&ctx, page, replacement, Some(&snap)).1,
+            ["Status", "Stale"],
+        );
+        let replacement_rows = [
+            ReadbackRow { label: "Sample", value: ReadbackValue::Observed("1.250 dps") },
+        ];
+        let replacement_snap = PageReadback { page, scope: replacement, rows: &replacement_rows };
+        assert_eq!(
+            painted_deep_rows(&ctx, page, replacement, Some(&replacement_snap)).1,
+            ["Sample", "1.250 dps"],
+        );
     }
 
     #[test]

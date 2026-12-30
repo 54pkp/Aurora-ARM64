@@ -564,8 +564,22 @@ impl ViewLayoutSnapshot {
     pub(super) fn same_selected_group(&self, other: &Self, selection: ViewSelection) -> bool {
         // Equality of the actual title/bindings/layer, not just a reused
         // index. An asynchronous read may replace the preset list.
-        self.displayed_document(selection).and_then(|doc| doc.group(selection))
-            == other.displayed_document(selection).and_then(|doc| doc.group(selection))
+        if self.choice != other.choice || self.resolved_identity != other.resolved_identity
+            || self.resolved_digest != other.resolved_digest || self.preview_identity != other.preview_identity
+            || self.source_read != other.source_read {
+            return false;
+        }
+        match (self.displayed_document(selection),other.displayed_document(selection)) {
+            (Some(left),Some(right)) => left.kind == right.kind
+                && left.controller_type == right.controller_type
+                && left.preset_key(selection) == right.preset_key(selection)
+                && left.group(selection) == right.group(selection),
+            (None,None) => self.local_buttons.as_ref().and_then(LocalView::physical_diagram)
+                == other.local_buttons.as_ref().and_then(LocalView::physical_diagram)
+                && self.local_buttons.as_ref().and_then(|local|local.buttons.buttons())
+                == other.local_buttons.as_ref().and_then(|local|local.buttons.buttons()),
+            _ => false,
+        }
     }
 
     pub(super) fn shoulder_target(&self, selection: ViewSelection, delta: isize) -> ViewSelection {
@@ -1266,8 +1280,10 @@ fn paint_local_schematic(ui: &Ui, left: f32, top: f32, width: f32, s: f32, group
     let body=Rect::from_min_max(pos2(left,rows_top),pos2(left+width,bottom));
     p.rect_filled(body,paint::radius(20.0*s),SpPalette::GREYNEUTRAL_4);
     for (rect,text,galley) in labels {
-        p.rect_filled(rect,paint::radius(10.0*s),SpPalette::GREYNEUTRAL_6);
-        paint::line_galley(p,rect.center(),egui::Align2::CENTER_CENTER,&text,galley,SpPalette::HIGH_EMPHASIS);
+        let clipped=p.with_clip_rect(p.clip_rect().intersect(rect));
+        clipped.rect_filled(rect,paint::radius(10.0*s),SpPalette::GREYNEUTRAL_6);
+        let ink=paint::line_galley(&clipped,rect.center(),egui::Align2::CENTER_CENTER,&text,galley,SpPalette::HIGH_EMPHASIS);
+        protect_view_binding_paint(ui,[ink],clipped.clip_rect());
     }
     bottom
 }
@@ -1620,8 +1636,10 @@ pub(super) fn draw_selected(
                 // Guide has no position in the official handheld outline.
                 if let Some(binding)=local_group.bindings.iter().find(|b|b.source=="guide") {
                     let text=format!("Guide  ←  {}",binding.label);
-                    y=paint::wrapped(p,pos2(left,y),&text,w::font(15.0*s),
-                        SpPalette::GREYNEUTRAL_12,width,usize::MAX).bottom()+gap;
+                    let ink=paint::wrapped(p,pos2(left,y),&text,w::font(15.0*s),
+                        SpPalette::GREYNEUTRAL_12,width,usize::MAX);
+                    protect_view_binding_paint(ui,[ink],p.clip_rect());
+                    y=ink.bottom()+gap;
                 }
             } else {
                 y=paint_local_schematic(ui,left,y,width,s,&local_group)+gap;
@@ -1812,8 +1830,13 @@ mod tests {
             });
             out.textures_delta.clear();
             for wanted in ["SDL b8","SDL b0","SDL h0.8",t!("Unknown")] {
-                assert!(out.shapes.iter().any(|v|matches!(&v.shape,egui::Shape::Text(text)
-                    if text.galley.text().contains(wanted))),"missing {wanted} at {width}/{s}");
+                let row=out.shapes.iter().find(|v|matches!(&v.shape,egui::Shape::Text(text)
+                    if text.galley.text().contains(wanted))).unwrap_or_else(||panic!("missing {wanted} at {width}/{s}"));
+                let gap=(8.0*s).min(width*0.04);
+                let col=if width>=280.0*s {(width-3.0*gap)*0.5} else {width-2.0*gap};
+                assert!(row.clip_rect.width()<=col+0.01 && row.clip_rect.left()>=12.0+gap-0.01
+                    && row.clip_rect.right()<=12.0+width-gap+0.01 && row.clip_rect.is_positive(),
+                    "row clip reaches a neighboring lane at {width}/{s}: {:?}",row.clip_rect);
             }
         }
     }
@@ -2073,6 +2096,13 @@ mod tests {
         assert_eq!(sheet.group_count(first),2);
         assert_eq!(sheet.group_count(desktop),0);
         assert_eq!(sheet.shoulder_target(second,-1),first);
+        let mut changed=sheet.clone();
+        assert!(sheet.same_selected_group(&changed,first));
+        changed.preview_document.as_mut().unwrap().controller_type="different device".into();
+        assert!(!sheet.same_selected_group(&changed,first));
+        let mut changed=sheet.clone();
+        changed.preview_identity=Some("different source".into());
+        assert!(!sheet.same_selected_group(&changed,first));
         assert_eq!(sheet.displayed_document(first).unwrap().group(first).unwrap().bindings[0].control,Some(Control::A));
         assert_eq!(sheet.displayed_document(second).unwrap().group(second).unwrap().bindings[0].control,Some(Control::B));
         assert!(!sheet.same_selected_group(&ViewLayoutSnapshot::from_snapshot(visit(),"Fixture",&choice,

@@ -1227,6 +1227,8 @@ pub(super) struct ListedDropdown {
     pub(super) closed_frame: Option<u64>,
     pub(super) focus: crate::bigpicture::focus::Focus,
     geometry: SettingsPickerGeometry,
+    reader_language_paint: Option<(u64, u64, Id)>,
+    reader_language_owner: Option<(Id, super::super::ReaderLanguageOwner)>,
     pub(super) mode_preview: Option<ModePreviewUi>,
     // The global game-cap catalog has nonpersistent More options. Keep the
     // exact reviewed full origin while changing only the visible sheet.
@@ -1276,6 +1278,80 @@ fn game_cap_visible_indices(origin:&ListedChoiceOrigin, expanded:bool) -> Option
     })
 }
 
+fn public_reader_language_catalogue(origin: &ListedChoiceOrigin) -> bool {
+    use crate::bigpicture::system::accessibility::ReaderLanguage;
+    option_sheet::reader_language(origin.section, origin.row)
+        && origin.options.entries.len() == ReaderLanguage::ALL.len()
+        && origin.options.selected.is_some_and(|index| index < ReaderLanguage::ALL.len())
+        && origin.options.entries.iter().zip(ReaderLanguage::ALL)
+            .all(|((key, _), language)| key == language.wire())
+}
+
+fn public_reader_language_option(
+    origin: &ListedChoiceOrigin, sheet: Id, id: Id, locale: i18n::Lang,
+) -> Option<crate::bigpicture::system::accessibility::ReaderLanguage> {
+    use crate::bigpicture::system::accessibility::ReaderLanguage;
+    if !public_reader_language_catalogue(origin) { return None; }
+    let (index, language) = ReaderLanguage::ALL.into_iter().enumerate()
+        .find(|(index, _)| sheet.with(*index) == id)?;
+    // Match the actual painted caption, but reconstruct the utterance from
+    // the enum. Never forward the generic option text, the title or Cancel.
+    (origin.options.entries[index].1 == language.settings_caption_for_reader(locale))
+        .then_some(language)
+}
+
+impl BigPicture {
+    pub(in crate::bigpicture) fn public_reader_language_sheet(&self, ctx: &egui::Context) -> Option<Id> {
+        let picker = &self.settings.listed_dropdown;
+        let (origin, opened) = picker.opened.as_ref()?;
+        if !listed_dropdown_root(self) || self.in_game() || self.deck_preview
+            || self.settings.section != ACCESSIBILITY
+            || settings_dropdown_closed_this_frame(self, ctx)
+            || self.settings.osk_position_dropdown.is_open()
+            || self.settings.osk_theme_dropdown.is_open() || self.settings.keyboard_preview.is_open()
+            || picker.keyboard_layout.is_some() || picker.wishlist_categories.is_some()
+            || picker.mode_preview.as_ref().is_some_and(|preview| !preview.detached)
+            || super::downloads::cap_editor_visible(self)
+            || !super::reader::language_picker_reader_known(self, ctx)
+            || !public_reader_language_catalogue(origin)
+        {
+            return None;
+        }
+        Some(origin.row.with(("listed-options", origin.section, *opened)))
+    }
+
+    fn remember_reader_language_opening(&mut self, ctx: &egui::Context, app: &SteamApp) {
+        let Some((origin, opened)) = self.settings.listed_dropdown.opened.as_ref() else { return; };
+        if *opened != ctx.cumulative_frame_nr() || !self.reader_language_host_allowed(ctx, app) { return; }
+        // Do not let a same-frame repaint replace the opening owner.
+        if self.settings.listed_dropdown.reader_language_owner.is_some() { return; }
+        self.settings.listed_dropdown.reader_language_owner =
+            self.public_reader_language_sheet(ctx).zip(self.reader_language_owner(ctx, app));
+    }
+
+    pub(in crate::bigpicture) fn public_reader_language_opening(
+        &self, ctx: &egui::Context, owner: super::super::ReaderLanguageOwner,
+    ) -> Option<Id> {
+        let id = self.public_reader_language_sheet(ctx)?;
+        (self.settings.listed_dropdown.reader_language_owner == Some((id, owner))).then_some(id)
+    }
+
+    pub(in crate::bigpicture) fn public_reader_language_focus(
+        &self, ctx: &egui::Context, sheet: Id,
+    ) -> (Option<Id>, Option<(Id, crate::bigpicture::system::accessibility::ReaderLanguage)>) {
+        if self.public_reader_language_sheet(ctx) != Some(sheet) { return (None, None); }
+        let picker = &self.settings.listed_dropdown;
+        let Some((origin, _)) = picker.opened.as_ref() else { return (None, None); };
+        let Some(id) = picker.focus.current else { return (None, None); };
+        let Some(language) = public_reader_language_option(origin, sheet, id, i18n::language())
+            else { return (None, None); };
+        let visible = picker.reader_language_paint
+            == Some((ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr(), id))
+            && picker.focus.reader_visible_focus(ctx) == Some(id);
+        (Some(id), visible.then_some((id, language)))
+    }
+}
+
 impl ListedDropdown {
     pub(super) fn is_open(&self) -> bool { self.keyboard_layout.is_some() || self.wishlist_categories.is_some() || self.opened.is_some() || self.mode_preview.as_ref().is_some_and(|p| !p.detached) }
 
@@ -1317,6 +1393,7 @@ impl ListedDropdown {
         // parentless expanded sheet or a duplicated primary option.
         self.resolution_more = false;
         self.context = Some(ctx.clone());
+        self.reader_language_owner = None;
         self.opened = Some((origin, frame));
         self.fresh = Some((frame, step));
         ctx.request_repaint();
@@ -1336,6 +1413,8 @@ impl ListedDropdown {
         } else { let (origin, _) = self.opened.take()?; (origin.section, origin.row) };
         self.context = None;
         self.fresh = None;
+        self.reader_language_owner = None;
+        self.reader_language_paint = None;
         self.resolution_more=false;
         self.resolution_more_parent = None;
         self.resolution_back_frame = None;
@@ -1370,6 +1449,7 @@ impl ListedDropdown {
     pub(super) fn draw(
         &mut self, ui: &Ui, screen: Rect, scale: f32, input: &SettingsDropdownFrame, gap4_unit: Option<f32>,
     ) -> Option<(usize, Id, Option<(StepAct, usize)>)> {
+        self.reader_language_paint = None;
         let (origin, opened_frame) = self.opened.as_ref()?;
         let ctx = ui.ctx();
         let frame = ctx.cumulative_frame_nr();
@@ -1430,6 +1510,7 @@ impl ListedDropdown {
         let enter_more = horizontal_safe && input.dir == Some(Dir::Right)
             && more_index.is_some_and(|i| self.focus.current == Some(sheet_id.with(i)));
         let dir = input.dir.filter(|dir| !pointer && !reflow && matches!(dir, Dir::Up | Dir::Down));
+        let reader_focus_before = self.focus.current;
         self.focus.begin_drawer(ui, dir, ((input.confirm && !moved_in_batch) || enter_more)
             && !pointer && !reflow && !retired_pointer, |_| false, false);
         if reflow {
@@ -1521,6 +1602,19 @@ impl ListedDropdown {
             primitives::sp_dropdown_overlay_owned(ui, &mut self.focus, screen, &origin.title, &names,
                 selected, s, sheet_id, origin.row, false)
         };
+        if outcome == primitives::SpDropdownOutcome::Open && public_reader_language_catalogue(origin) {
+            let focus = self.focus.reader_visible_focus(ctx);
+            let wheel = ui.input(|i| i.smooth_scroll_delta.y != 0.0);
+            if let Some(id) = focus {
+                if Some(id) == reader_focus_before && !blocked_choice && !pointer && !wheel {
+                    self.reader_language_paint = Some((frame, ctx.cumulative_pass_nr(), id));
+                } else {
+                    // The movement/reflow frame may reveal a row, but the
+                    // next neutral visible paint is the speech witness.
+                    ctx.request_repaint();
+                }
+            }
+        }
         match outcome {
             primitives::SpDropdownOutcome::Open => None,
             primitives::SpDropdownOutcome::Cancelled => {
@@ -3007,6 +3101,33 @@ fn w52_reader_language_touch_rejects_old_readback_visit_geometry_or_clip() {
 }
 
 #[test]
+fn w52_m24l_reader_option_accepts_only_the_typed_visible_sheet_row() {
+    use crate::bigpicture::system::accessibility::ReaderLanguage;
+    let locale = i18n::Lang::English;
+    let parent = Id::unique(("bp-set-row", ACCESSIBILITY, "disp-reader-language"));
+    let options = ChoiceOptions {
+        entries: ReaderLanguage::ALL.into_iter().map(|x|
+            (x.wire().into(), x.settings_caption_for_reader(locale))).collect(),
+        selected: Some(2),
+    };
+    let mut origin = ListedChoiceOrigin {
+        section: ACCESSIBILITY, row: parent, title: "not uttered".into(),
+        value: "not uttered".into(), options,
+    };
+    let sheet = parent.with(("listed-options", ACCESSIBILITY, 42_u64));
+    for (i, language) in ReaderLanguage::ALL.into_iter().enumerate() {
+        assert_eq!(public_reader_language_option(&origin, sheet, sheet.with(i), locale), Some(language));
+    }
+    for id in [parent, sheet.with(ReaderLanguage::ALL.len()), parent.with(2_usize)] {
+        assert_eq!(public_reader_language_option(&origin, sheet, id, locale), None);
+    }
+    origin.options.entries[2].1 = "Synthetic non-public caption".into();
+    assert_eq!(public_reader_language_option(&origin, sheet, sheet.with(2_usize), locale), None);
+    origin.options.entries.swap(1, 2);
+    assert!(!public_reader_language_catalogue(&origin));
+}
+
+#[test]
 fn w52_reader_language_picker_keeps_real_tokens_and_returns_to_its_existing_row() {
     use crate::bigpicture::Press;
 
@@ -3382,6 +3503,7 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
             // bottom chrome, not guessed pixel bands or an old row rect.
             screen.intersect(f.view)
         } else { screen };
+        bp.remember_reader_language_opening(ui.ctx(), f.app);
         if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, sheet_screen, f.s, input, reference) {
             restore_listed_choice(bp, section, row);
             if let Some((step, index)) = pick {

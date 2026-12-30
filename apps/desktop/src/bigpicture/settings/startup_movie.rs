@@ -486,6 +486,7 @@ fn append_movie_cards(
             // Preview does not select the card or change launch/shuffle/wake.
             {
                 let item = item.clone();
+                let opener = Id::unique(("bp-set-row", APPEARANCE, row.key(scope, "preview").as_str()));
                 out.push(row_button(
                     row.key(scope, "preview"),
                     icons::EYE,
@@ -513,6 +514,12 @@ fn append_movie_cards(
                         if !crate::bigpicture::startup_movie::request_preview(ctx, scope.owner, scope.epoch, scope.visit,
                             item.id, item.app, &item.url, &*f.app) {
                             changed_notice(f);
+                        } else {
+                            // Only an accepted real cover request can own the
+                            // one-shot return. No selection or media receipt.
+                            SettingsPageLayout::remember_startup_movie_return(
+                                ctx, (scope.owner, scope.epoch, scope.visit, scope.since),
+                                opener, bp.focus.current);
                         }
                         ctx.request_repaint();
                     }),

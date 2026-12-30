@@ -262,6 +262,95 @@ fn phase_label(phase: CallPhase) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MicrophoneState {
+    Pending,
+    Unavailable,
+    Unconfirmed,
+    PushToTalk,
+    Allowed,
+    Talking,
+}
+
+impl MicrophoneState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pending => t!("Pending"),
+            Self::Unavailable => t!("Microphone unavailable"),
+            Self::Unconfirmed => t!("Not confirmed"),
+            Self::PushToTalk => t!("Push to talk"),
+            Self::Allowed => t!("Microphone allowed for this call"),
+            Self::Talking => t!("Talking"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MicrophoneReadout {
+    state: Option<MicrophoneState>,
+    muted: bool,
+}
+
+impl MicrophoneReadout {
+    fn read(state: &State, scope: VoiceCallScope, media_visible: bool) -> Option<Self> {
+        let (call, current) = call(state)?;
+        if current != scope { return None; }
+        let mut readout = Self { state: None, muted: call.muted };
+        // The phase caption owns reconnecting/connecting. Preserve deliberate
+        // mute on this call, but no stale device, mode or speech from that phase.
+        if !media_visible || call.phase != CallPhase::InCall { return Some(readout); }
+        let settings = &state.voice_settings;
+        let rb = &settings.readback;
+        let owner = rb.session == Some(scope.session);
+        let pending = owner && rb.input_device.pending.as_ref().is_some_and(|(ticket, _)|
+            ticket.session == scope.session && ticket.call == Some(scope));
+        use MicrophoneState::*;
+        readout.state = if pending { Some(Pending) }
+            else if call.mic_problem.is_some() { Some(Unavailable) }
+            else if call.muted { None }
+            else if !owner || !rb.capture.is_some_and(|(call, revision)| call == scope && revision != 0)
+                || !rb.input_device.verified_route.as_ref().is_some_and(|(call, route)|
+                    *call == scope && !route.is_empty() && settings.input.as_deref().is_none_or(|id| id == route.as_str()))
+                || !settings.input_volume.is_finite() || settings.input_volume <= 0.0
+                || !client::voice::ptt_config_valid(settings) { Some(Unconfirmed) }
+            else {
+                let mut me = call.people.iter().filter(|p| p.steam_id == scope.session.account);
+                // Only confirmed speech, not the key or stale local VU, is a
+                // talking indicator. Readback never publishes a new input edge.
+                Some(if me.next().is_some_and(|p| p.talking) && me.next().is_none() { Talking }
+                    else if settings.push_to_talk { PushToTalk } else { Allowed })
+            };
+        Some(readout)
+    }
+
+    fn row_label(self) -> &'static str {
+        if self.muted { t!("Muted") } else { "" }
+    }
+
+    fn secondary_label(self) -> Option<&'static str> {
+        // Keep localized live status out of the narrow badge column and
+        // below both safety actions; it cannot shift or acquire a hitbox.
+        self.state.map(MicrophoneState::label)
+    }
+}
+
+
+fn mic_caption_galley(painter: &egui::Painter, label: &str, width: f32, scale: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(label.to_owned(), ui::widgets::font_medium(16.0 * scale),
+        SteamSkinPalette::steam_deck_dark().text_secondary, width.max(1.0));
+    job.wrap.max_rows = 2;
+    job.wrap.break_anywhere = true;
+    painter.layout_job(job)
+}
+
+fn paint_mic_caption(rows: &mut DrawerRows<'_>, label: &str) {
+    let galley = mic_caption_galley(rows.ui.painter(), label, rows.span.span(), rows.s);
+    let rect = rows.next_rect((galley.size().y / rows.s + 5.0).max(26.0));
+    let painter = rows.ui.painter().with_clip_rect(rows.clip.intersect(rect));
+    painter.galley(rect.left_top() - galley.rect.min.to_vec2(), galley,
+        SteamSkinPalette::steam_deck_dark().text_secondary);
+}
+
 fn call_name(state: &State, target: CallTarget) -> Option<String> {
     match target {
         CallTarget::Friend(peer) if state.friends.get(&peer) == Some(&Relationship::Friend) =>
@@ -270,6 +359,46 @@ fn call_name(state: &State, target: CallTarget) -> Option<String> {
             crate::bigpicture::screens::qam_party_name(state, group, room),
         _ => None,
     }
+}
+
+fn party_readout_row(rows: &mut DrawerRows<'_>, name: &str, activity: &str, sound_off: bool) {
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let painter = rows.ui.painter();
+    let width = rows.span.span().max(1.0);
+    let gap = 12.0 * rows.s;
+    let name_color = palette.text_primary;
+    let activity_color = if activity == t!("Talking") { palette.accent_blue }
+        else { palette.text_secondary };
+    let font = ui::widgets::font_medium(16.0 * rows.s);
+    let status = if sound_off { format!("{activity} · {}", t!("Sound off")) }
+        else { activity.to_owned() };
+    let status_line = painter.layout_no_wrap(status.clone(), font.clone(), activity_color);
+    let status_width = status_line.size().x;
+    let side = status_width + gap + 96.0 * rows.s <= width;
+
+    let layout = |label: &str, color, wrap_width, max_rows| {
+        let mut job = egui::text::LayoutJob::simple(label.to_owned(), font.clone(), color, wrap_width);
+        job.wrap.max_rows = max_rows;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        painter.layout_job(job)
+    };
+    let name_width = if side { (width - gap - status_width).max(1.0) } else { width };
+    let name = layout(name, name_color, name_width, 2);
+    let status = if side { status_line } else { layout(&status, activity_color, width, 2) };
+    let (height, status_x, status_y) = if side {
+        (name.size().y.max(status.size().y), (width - status_width).max(0.0), 0.0)
+    } else {
+        (name.size().y + 2.0 * rows.s + status.size().y, 0.0, name.size().y + 2.0 * rows.s)
+    };
+    let rect = rows.next_rect((height / rows.s + 6.0).max(26.0));
+    let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rect);
+    if !clip.is_positive() || !rows.ui.is_rect_visible(clip) { return; }
+    let p = rows.ui.painter().with_clip_rect(clip);
+    let at = rect.left_top() + egui::vec2(0.0, 3.0 * rows.s);
+    p.galley(at - name.rect.min.to_vec2(), name, name_color);
+    // Private display names are never registered as QA labels or as action IDs.
+    p.galley(at + egui::vec2(status_x, status_y) - status.rect.min.to_vec2(), status, activity_color);
 }
 
 pub(super) fn paint(
@@ -293,10 +422,10 @@ pub(super) fn paint(
             }
             let party_call = matches!(scope.target, CallTarget::Room { .. });
             let media = crate::bigpicture::screens::current_call_media(state, *scope, |_, _, _| live_target);
-            let mic = media.as_ref().map(|media| media.mic_label()).unwrap_or_default();
+            let mic = MicrophoneReadout::read(state, *scope, media.is_some())?;
             let party_media = media.as_ref().and_then(|_| crate::bigpicture::screens::qam_party_media(state, *scope));
             let mute = action_row(rows, gestures, owner, Action::Mute(*scope),
-                t!("Microphone mute"), &mic, true, presented, can_act);
+                t!("Microphone mute"), mic.row_label(), true, presented, can_act);
             let feedback = leave_feedback(rows.ui, *scope, now);
             let leave = action_row(rows, gestures, owner, Action::Leave(*scope),
                 t!("Leave voice chat"), feedback.map_or("", |f| f.label),
@@ -304,6 +433,7 @@ pub(super) fn paint(
             // Status comes after the safety rows so a device loss/recovery
             // cannot shift the Leave hit target under an active gesture.
             if let Some(status) = feedback { qa_caption(rows, status.label); }
+            if let Some(status) = mic.secondary_label() { paint_mic_caption(rows, status); }
             // Leave stays above optional media details even at 150% and after
             // room retirement. Navigation uses the existing QAM return owner;
             // opening the page never accepts, joins or unmutes a call.
@@ -313,16 +443,11 @@ pub(super) fn paint(
                     action_row(rows, gestures, owner, action,
                         t!("People in voice chat"), "", true, presented, can_act)
                 } else { None };
-                if let Some(media) = media.as_ref() { qa_caption(rows, &media.playback_label()); }
-                if let Some((_, speaker)) = party_media {
-                    if let Some(speaker) = speaker {
-                        let rect = rows.next_rect(26.0);
-                        let p = rows.ui.painter().with_clip_rect(rows.clip.intersect(rect));
-                        let color = SteamSkinPalette::steam_deck_dark().accent_blue;
-                        let text = crate::bigpicture::paint::layout_line(&p, &speaker,
-                            ui::widgets::font_medium(16.0 * rows.s), color, rect.width());
-                        let at = egui::Align2::LEFT_CENTER.anchor_size(rect.left_center(), text.size()).min;
-                        p.galley(at - text.rect.min.to_vec2(), text, color); // private display name, no QA label
+                if let Some(media) = media.as_ref() {
+                    let output = party_media.map_or_else(|| media.playback_label(), |(output, _)| output);
+                    qa_caption(rows, &output);
+                    for person in media.party_roster(state, *scope) {
+                        party_readout_row(rows, &person.name, person.activity, person.sound_off);
                     }
                 }
                 open
@@ -512,6 +637,94 @@ mod tests {
     }
 
     #[test]
+    fn m24r_qam_voice_mute_readback_tracks_only_the_current_capture() {
+        use MicrophoneState::*;
+        let (mut s, old) = party_fixture();
+        let read = |state: &State, scope| MicrophoneReadout::read(state, scope, true).unwrap();
+        let check = |state: &State, scope, expected, muted| {
+            assert_eq!(read(state, scope), MicrophoneReadout { state: expected, muted });
+        };
+        let settings = &mut s.voice_settings;
+        settings.push_to_talk = true;
+        settings.push_to_talk_key = "Mouse4".into();
+        settings.input_volume = 1.0;
+        settings.readback.capture = Some((old, 7));
+        settings.readback.input_device.verified_route = Some((old, "synthetic-in".into()));
+        check(&s, old, Some(PushToTalk), false);
+        s.voice.call.as_mut().unwrap().people.push(model::voice::Participant {
+            steam_id: old.session.account, stream_revision: 8, talking: true, ..Default::default()
+        });
+        check(&s, old, Some(Talking), false);
+        s.voice.call.as_mut().unwrap().muted = true;
+        check(&s, old, None, true);
+        s.voice.call.as_mut().unwrap().mic_problem = Some("synthetic device fault".into());
+        check(&s, old, Some(Unavailable), true);
+        assert_eq!(read(&s, old).row_label(), t!("Muted"));
+        assert_eq!(read(&s, old).secondary_label(), Some(t!("Microphone unavailable")));
+        s.voice_settings.readback.input_device.pending = Some((model::voice::VoiceSettingsTicket {
+            session: old.session, call: Some(old), revision: 1, request: 1,
+        }, Some("synthetic-replacement".into())));
+        check(&s, old, Some(Pending), true);
+        s.voice_settings.readback.input_device.pending = None;
+        s.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        check(&s, old, None, true);
+        assert_eq!(phase_label(CallPhase::Reconnecting), t!("Reconnecting audio…"));
+        s.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
+        s.voice.call.as_mut().unwrap().muted = false;
+        s.voice.call.as_mut().unwrap().mic_problem = None;
+        // The actor clears the current route before the reconnect phase.
+        // A recovered phase alone must not replay the old speaking sample.
+        s.voice_settings.readback.input_device.verified_route = None;
+        check(&s, old, Some(Unconfirmed), false);
+        s.voice_settings.readback.input_device.verified_route = Some((old, "retired-route".into()));
+        let next = VoiceCallScope { generation: old.generation + 1, ..old };
+        s.voice_call_scope = Some(next);
+        assert!(MicrophoneReadout::read(&s, old, true).is_none());
+        check(&s, next, Some(Unconfirmed), false);
+        s.voice_settings.readback.input_device.verified_route = Some((next, "synthetic-in".into()));
+        check(&s, next, Some(Unconfirmed), false);
+        s.voice_settings.readback.capture = Some((next, 0)); // readiness to grant is not live capture
+        check(&s, next, Some(Unconfirmed), false);
+        s.voice_settings.readback.capture = Some((next, 9));
+        s.voice.call.as_mut().unwrap().people.clear();
+        check(&s, next, Some(PushToTalk), false);
+        s.voice_settings.push_to_talk_key.clear(); // refused/invalid PTT must not look like open mic
+        check(&s, next, Some(Unconfirmed), false);
+        s.voice_settings.push_to_talk = false;
+        check(&s, next, Some(Allowed), false);
+        s.voice_settings.input_volume = 0.0;
+        check(&s, next, Some(Unconfirmed), false);
+        s.voice_settings.input_volume = 1.0;
+        assert_eq!(MicrophoneReadout::read(&s, next, false).unwrap().state, None);
+        s.link = client::Link::Offline;
+        assert!(MicrophoneReadout::read(&s, next, true).is_none());
+        s.link = client::Link::Online;
+        s.voice_session_scope = Some(VoiceSessionScope { epoch: next.session.epoch + 1, ..next.session });
+        assert!(MicrophoneReadout::read(&s, next, true).is_none());
+    }
+
+
+    #[test]
+    fn m24r_qam_voice_mute_caption_wraps_after_safety_actions() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(ui::widgets::font_medium(16.).family, fallback);
+        ctx.set_fonts(fonts);
+        for scale in [1.0, 1.5] {
+            let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                for text in [t!("Microphone unavailable"), t!("Push to talk"), t!("Not confirmed")] {
+                    let galley = mic_caption_galley(ui.painter(), text, 310.0, scale);
+                    assert!(galley.size().x <= 310.1);
+                    assert!(!galley.elided);
+                    assert!(galley.rows.len() <= 2);
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w52_party_overlay_follows_member_and_route_not_cached_channel() {
         use crate::bigpicture::screens::qam_party_media as media;
         let (mut s, scope) = party_fixture();
@@ -580,6 +793,50 @@ mod tests {
     }
 
     #[test]
+    fn w52_m24j_party_readouts_are_stable_across_reorder_switch_and_same_room_rejoin() {
+        use crate::bigpicture::screens::current_call_media;
+        let (mut state, old) = party_fixture();
+        let first = state.voice.call.as_ref().unwrap().people[0].steam_id;
+        let second = model::account_to_steam_id(4);
+        state.personas.insert(second, model::Persona {
+            steam_id: second, name: "Synthetic muted member".into(), ..Default::default()
+        });
+        state.voice.call.as_mut().unwrap().people.push(model::voice::Participant {
+            steam_id: second, stream_revision: 18, talking: true, muted: true,
+            ..Default::default()
+        });
+        let projected = |s: &State, scope| {
+            current_call_media(s, scope, |_, _, _| true).map_or_else(Vec::new, |media|
+                media.party_roster(s, scope).into_iter()
+                    .map(|row| (row.name, row.activity)).collect::<Vec<_>>())
+        };
+        let expect = projected(&state, old);
+        assert_eq!(expect.len(), 2);
+        assert_eq!(expect[0].1, t!("Talking"));
+        assert_eq!(expect[1].1, t!("Muted"));
+        state.voice.call.as_mut().unwrap().people.reverse();
+        assert_eq!(projected(&state, old), expect, "wire roster order is not row identity");
+        state.voice_settings.output = Some("new-output".into());
+        let switched = projected(&state, old);
+        assert!(switched[0].0.contains("Synthetic member"));
+        assert_eq!(switched[0].1, t!("In voice chat"), "old route cannot light speaking");
+        assert_eq!(switched[1], expect[1], "microphone mute is independent");
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert!(projected(&state, old).is_empty());
+        let next = VoiceCallScope { generation: old.generation + 1, ..old };
+        state.voice_call_scope = Some(next);
+        state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
+        assert!(projected(&state, old).is_empty(), "same-room rejoin invalidates the old scope");
+        assert_ne!(projected(&state, next)[0].1, t!("Talking"));
+        state.voice_settings.readback.output_device.verified_route = Some((next, "new-output".into()));
+        assert_eq!(projected(&state, next), expect);
+        state.voice.call.as_mut().unwrap().people.push(model::voice::Participant {
+            steam_id: first, stream_revision: 999, ..Default::default()
+        });
+        assert_eq!(projected(&state, next), vec![expect[1].clone()], "ambiguous ID never chooses a stream");
+    }
+
+    #[test]
     fn w52_party_overlay_actual_paint_at_150_and_back_to_game_or_launcher() {
         use crate::bigpicture::{BigPicture, Page, PictureSurface, QamVoiceReturn,
             publish_qam_configure_generation, quick_access::{QuickAccess, Section, SteamRailTab}};
@@ -629,8 +886,15 @@ mod tests {
                     egui::Shape::Text(t) if t.galley.job.text.starts_with(t!("Talking")) => Some(t),
                     _ => None,
                 }).expect("verified live speaker highlight");
-                assert!(talk.galley.elided, "real long-name text must fit at 150%");
-                assert!(talk.galley.size().x <= 313.);
+                assert!(!talk.galley.elided, "activity is not squeezed by a long name");
+                let name = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.job.text.starts_with("Synthetic member") => Some(t),
+                    _ => None,
+                }).expect("verified live speaker name");
+                assert!(name.galley.elided && name.galley.size().x <= 313.);
+                assert!(!name.galley.rect.translate(name.pos.to_vec2())
+                    .intersects(talk.galley.rect.translate(talk.pos.to_vec2())),
+                    "status and name have distinct real galleys");
             }
             // A cached room and the same local stream are not a live room lease.
             // Keep the safety rows, but do not repaint either private identity

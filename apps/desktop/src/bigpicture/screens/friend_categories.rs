@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap,BTreeSet,HashMap};
 use egui::{Id,Rect,Ui};
 use crate::app::FriendCategoryPrefs;
+pub(super) mod return_focus;
 
 pub(super) type Revision = (u64,u64,u64,u64);
 
@@ -98,6 +99,7 @@ pub(super) struct Presented {
     frame:u64,
     rows:HashMap<Id,Rect>,
     focused:Option<Id>,
+    actionable:bool,
     tap:super::chat_emoticons::VisibleTap,
     consumed:Option<u64>,
 }
@@ -126,12 +128,14 @@ impl InputGate {
         let busy = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
             || i.pointer.primary_released() || i.raw.events.iter().any(|event| matches!(event,
                 egui::Event::Touch { .. } | egui::Event::PointerButton { button:egui::PointerButton::Primary, .. })));
-        let mut tap = if active { previous.tap } else { Default::default() };
-        let released = if active {
+        let armed = active && previous.actionable;
+        let mut tap = if armed { previous.tap } else { Default::default() };
+        let released = if armed {
             let targets: Vec<_> = previous.rows.iter().map(|(&id, &rect)| (id, rect)).collect();
             tap.release(ui, &targets)
         } else { None };
-        let current=Presented{scope:Some(scope),frame,rows:HashMap::new(),focused:None,tap,consumed:None};
+        let current=Presented{scope:Some(scope),frame,rows:HashMap::new(),focused:None,
+            actionable:presentable&&allow_actions,tap,consumed:None};
         Self{key,previous,current,released,busy,presentable,active}
     }
 
@@ -141,7 +145,7 @@ impl InputGate {
             self.current.rows.insert(id,rect);
             if hit.focused {self.current.focused=Some(id);}
         }
-        let ready=self.active&&presented&&self.previous.rows.get(&id)==Some(&rect);
+        let ready=self.active&&self.previous.actionable&&presented&&self.previous.rows.get(&id)==Some(&rect);
         let enabled=hit.response.as_ref().is_some_and(|r|r.enabled());
         if !ready||!enabled||!hit.activated||self.current.consumed==Some(self.current.frame){return false;}
         let clicked=hit.response.as_ref().is_some_and(|r|r.clicked());
@@ -155,7 +159,8 @@ impl InputGate {
     pub(super) fn finish(self,ui:&Ui){
         // A replayed layout pass has no fresh physical input; do not erase
         // the contact saved by the first pass in the same viewport/frame.
-        if self.presentable && self.previous.scope == self.current.scope && self.previous.frame == self.current.frame { return; }
+        if self.presentable && self.previous.scope == self.current.scope && self.previous.frame == self.current.frame
+            && self.current.actionable { return; }
         ui.data_mut(|d|d.insert_temp(self.key,self.current));
     }
 }
@@ -256,6 +261,29 @@ mod tests{
             let (label,count)=header_text_rects(rect,scale,60.0*scale);
             assert!(rect.contains_rect(label)&&rect.contains_rect(count));
             assert!(label.right()<count.left()&&count.width()>0.0);
+        }
+    }
+
+    #[test]
+    fn m24j_category_popup_muted_frames_cannot_arm_a_reenabled_row() {
+        use crate::bigpicture::focus::{Focus,Place};
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(960.0,720.0));
+        let rect=Rect::from_min_size(egui::pos2(40.0,100.0),egui::vec2(320.0,70.0));
+        let id=row_id((7,8,9,10),Partition::Category(258),17);
+        let scope=Id::new("m24j-category-synthetic");
+        let mut focus=Focus::default();
+        for (enabled,press,expected) in [(true,false,false),(false,false,false),(true,true,false),(true,true,true)] {
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+                focus.current=Some(id);
+                focus.begin(ui,None,press);
+                let mut gate=InputGate::begin(ui,scope,true,enabled);
+                let hit=focus.item(ui,id,rect,screen,Place::Page);
+                assert_eq!(gate.allow(id,rect,screen,&hit),expected);
+                gate.finish(ui);
+                focus.end(&[id],Id::NULL);
+            });
+            output.textures_delta.clear();
         }
     }
 

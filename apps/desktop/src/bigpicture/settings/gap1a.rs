@@ -302,9 +302,27 @@ impl Reference {
         recording_notice: bool,
         focused: bool,
     ) -> Rect {
+        self.readout_impl(p, at, width, label, value, member, recording_notice, focused, false)
+    }
+
+    /// Only the bounded, verified Family readout needs full names and
+    /// multiline copy reasons. Other settings keep their existing caps.
+    pub(super) fn family_readout(self, p: &Painter, at: egui::Pos2, width: f32,
+        label: &str, value: &str, member: bool, focused: bool) -> Rect {
+        self.readout_impl(p, at, width, label, value, member, false, focused, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn readout_impl(self, p: &Painter, at: egui::Pos2, width: f32, label: &str,
+        value: &str, member: bool, recording_notice: bool, focused: bool, family: bool) -> Rect {
         let u = self.unit;
-        let left = if member { 202.0 } else { 34.0 } * u;
-        let room = (width - left - 34.0 * u).max(1.0);
+        let (left, trailing, tile) = if family {
+            family_readout_columns(width, u, member)
+        } else {
+            (if member { 202.0 } else { 34.0 } * u, 34.0 * u,
+                member.then_some((103.0 * u, 138.0 * u)))
+        };
+        let room = (width - left - trailing).max(1.0);
         let ink = if focused {
             Color32::WHITE
         } else if recording_notice {
@@ -317,10 +335,20 @@ impl Reference {
         } else {
             Color32::from_rgb(159, 169, 180)
         };
-        let a = layout_wrapped(p, label, w::font_medium(30.0 * u), ink, room, 3);
-        let b = layout_wrapped(p, value, w::font(25.0 * u), dim, room, 8);
+        let family_text = |text: &str, font: egui::FontId, color: Color32| {
+            let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, room);
+            job.wrap.break_anywhere = true;
+            p.layout_job(job)
+        };
+        let a = if family { family_text(label, w::font_medium(30.0 * u), ink) }
+            else { layout_wrapped(p, label, w::font_medium(30.0 * u), ink, room, 3) };
+        let b = if family { family_text(value, w::font(25.0 * u), dim) }
+            else { layout_wrapped(p, value, w::font(25.0 * u), dim, room, 8) };
         let stack = a.size().y + 5.0 * u + b.size().y;
-        let h = (stack + 44.0 * u).max(if member { 204.0 } else { 120.0 } * u);
+        let minimum = if family {
+            tile.map_or(120.0 * u, |(_, edge)| (edge + 66.0 * u).max(120.0 * u))
+        } else { if member { 204.0 } else { 120.0 } * u };
+        let h = (stack + 44.0 * u).max(minimum);
         let rect = Rect::from_min_size(at, vec2(width, h));
         if rect.intersects(p.clip_rect()) {
             let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
@@ -353,20 +381,15 @@ impl Reference {
                     StrokeKind::Inside,
                 );
             }
-            if member {
-                // Verified rows disclose roles, not avatar URLs, presence or account IDs.
+            if let Some((center, edge)) = tile {
+                // Decorative generic tile only, never an avatar URL or
+                // identity grant. Narrow Family panes give room to readout.
                 let tile = Rect::from_center_size(
-                    pos2(at.x + 103.0 * u, rect.center().y),
-                    vec2(138.0, 138.0) * u,
+                    pos2(at.x + center, rect.center().y), vec2(edge, edge),
                 );
                 p.rect_filled(tile, paint::radius(4.0 * u), Color32::from_rgb(45, 48, 54));
-                p.text(
-                    tile.center(),
-                    Align2::CENTER_CENTER,
-                    icons::USER,
-                    w::font(61.0 * u),
-                    dim,
-                );
+                let icon = if family && edge < 138.0 * u { (edge * 0.44).min(61.0 * u) } else { 61.0 * u };
+                p.text(tile.center(), Align2::CENTER_CENTER, icons::USER, w::font(icon), dim);
             }
             let x = at.x + left;
             let y = rect.center().y - stack * 0.5;
@@ -375,6 +398,20 @@ impl Reference {
         }
         rect
     }
+}
+
+// Retain the official large generic member tile at ordinary widths;
+/// only narrow Family columns trade decorative space for readable content.
+fn family_readout_columns(width: f32, scale: f32, member: bool) -> (f32, f32, Option<(f32, f32)>) {
+    let pad = (34.0 * scale).min(width * 0.08);
+    if !member { return (pad, pad, None); }
+    if width - 236.0 * scale >= 160.0 * scale {
+        return (202.0 * scale, 34.0 * scale, Some((103.0 * scale, 138.0 * scale)));
+    }
+    if width < 200.0 * scale { return (pad, pad, None); }
+    let edge = (100.0 * scale).min(width * 0.18);
+    let left = pad + edge + (12.0 * scale).min(width * 0.05);
+    (left, pad, Some((pad + edge * 0.5, edge)))
 }
 
 // The live download row owns two independent measured text blocks. Unlike

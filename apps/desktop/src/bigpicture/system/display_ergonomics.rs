@@ -25,6 +25,7 @@ pub(super) mod ambient_light;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AmbientIssue {
     NoSensor,
+    ServiceNotReady,
     Ambiguous,
     PermissionDenied,
     ReadFailed,

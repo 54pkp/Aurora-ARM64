@@ -1328,14 +1328,24 @@ fn usage_amount(n: u64) -> (f64, &'static str) {
 
 fn volume_segments(values: [Option<u64>; 6], total: u64) -> Vec<(f32, egui::Color32)> {
     let sum = values.into_iter().flatten().try_fold(0, u64::checked_add);
-    if total == 0 || sum.is_none_or(|sum| sum > total) {
+    let Some(sum) = sum.filter(|&sum| total > 0 && sum <= total) else {
         // No renormalization to a guessed denominator or arbitrary full bar.
         return Vec::new();
+    };
+    let fraction = |bytes: u64| (bytes as f64 / total as f64) as f32;
+    let mut segments: Vec<_> = values[..5].iter().zip(USAGE_COLORS).filter_map(|(&bytes, tint)| {
+        let bytes = bytes.filter(|&n| n > 0)?;
+        Some((fraction(bytes), tint))
+    }).collect();
+    if let Some(free) = values[5].filter(|&n| n > 0) {
+        // The fallback painter advances consecutively. Preserve its track
+        // across unclassified space instead of attaching free to used data.
+        if sum < total {
+            segments.push((fraction(total - sum), Color32::TRANSPARENT));
+        }
+        segments.push((fraction(free), USAGE_COLORS[5]));
     }
-    // Use the actual volume total; missing categories are undrawn, not zero.
-    values.into_iter().zip(USAGE_COLORS).filter_map(|(bytes, tint)| {
-        Some(((bytes? as f64 / total as f64) as f32, tint))
-    }).collect()
+    segments
 }
 
 // Presentation-only data for the StorageBar generated from this exact volume.
@@ -2169,6 +2179,48 @@ pub(super) fn storage_text_galley(p: &Painter, label: &str, font: FontId, width:
     }
     job.wrap.break_anywhere = true;
     p.layout_job(job)
+}
+
+/// Measured read-only fallback for storage surfaces without a native
+/// selected-volume painter. Both the mount name and complete legend scroll
+/// with the card instead of being truncated to one line.
+pub(super) struct StorageFallbackLayout {
+    pub(super) height: f32,
+    inset: f32,
+    gap: f32,
+    bar_height: f32,
+    title: Arc<Galley>,
+    legend: Arc<Galley>,
+}
+
+impl StorageFallbackLayout {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        p: &Painter, width: f32, floor: f32, inset: f32, gap: f32,
+        bar_height: f32, label: &str, detail: &str, title_font: FontId, detail_font: FontId,
+    ) -> Self {
+        let inset = inset.clamp(0.0, width.max(0.0) * 0.2);
+        let inner = (width - 2.0 * inset).max(1.0);
+        let title = storage_text_galley(p, label, title_font, inner);
+        let legend = storage_text_galley(p, detail, detail_font, inner);
+        let height = floor.max(title.size().y.ceil() + legend.size().y.ceil() + bar_height + 4.0 * gap);
+        Self { height, inset, gap, bar_height, title, legend }
+    }
+
+    pub(super) fn bar_rect(&self, card: Rect) -> Rect {
+        let height = self.title.size().y.ceil() + self.legend.size().y.ceil() + self.bar_height + 2.0 * self.gap;
+        let x = card.left() + self.inset;
+        let y = card.center().y - height / 2.0 + self.title.size().y.ceil() + self.gap;
+        Rect::from_min_size(pos2(x, y), egui::vec2((card.width() - 2.0 * self.inset).max(1.0), self.bar_height))
+    }
+
+    pub(super) fn paint_text(&self, p: &Painter, card: Rect, label: Color32, detail: Color32) {
+        let bar = self.bar_rect(card);
+        let p = p.with_clip_rect(card.intersect(p.clip_rect()));
+        p.galley(pos2(bar.left(), bar.top() - self.gap - self.title.size().y.ceil()),
+            Arc::clone(&self.title), label);
+        p.galley(pos2(bar.left(), bar.bottom() + self.gap), Arc::clone(&self.legend), detail);
+    }
 }
 
 /// At the normal width keep the classic label/value alignment. On a narrow
@@ -3504,6 +3556,38 @@ mod tests {
     }
 
     #[test]
+    fn m24s_storage_fallback_measures_full_mount_and_legend() {
+        let ctx = egui::Context::default();
+        let path = "/fixture/ArchivesBibliothequeLocaleAvecNomTresLong/SteamLibrary";
+        let legend = "Bibliothèque de jeux installés 1.25 GB · Contenido descargable Unknown · Stockage hors de Steam 128 B · Espace disponible sur ce lecteur 12.45 GB";
+        for (width, floor) in [(162.0, 82.0), (280.0, 110.0)] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter();
+                let model = StorageFallbackLayout::new(p, width, floor, 18.0, 5.0,
+                    8.0, path, legend, FontId::proportional(20.25), FontId::proportional(18.75));
+                assert!(model.height > floor);
+                assert!(model.title.rows.len() > 1 && model.legend.rows.len() > 1);
+                assert_eq!(model.title.job.text, path);
+                assert_eq!(model.legend.job.text, legend);
+                assert!(!model.title.elided && !model.legend.elided);
+                let card = Rect::from_min_size(pos2(40.0, 20.0), egui::vec2(width, model.height));
+                let bar = model.bar_rect(card);
+                let title = Rect::from_min_size(
+                    pos2(bar.left(), bar.top() - model.gap - model.title.size().y.ceil()), model.title.size());
+                let legend_box = Rect::from_min_size(pos2(bar.left(), bar.bottom() + model.gap), model.legend.size());
+                assert!(card.contains_rect(bar) && card.contains_rect(title) && card.contains_rect(legend_box));
+                assert!(title.bottom() < bar.top() && legend_box.top() > bar.bottom());
+                model.paint_text(p, card, Color32::WHITE, Color32::GRAY);
+            });
+            for expected in [path, legend] {
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(glyphs) if glyphs.galley.job.text == expected)));
+            }
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w52_storage_root_legend_packs_normal_figures_and_wraps_long_translations() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
@@ -3701,10 +3785,17 @@ mod tests {
     fn w13_segments_respect_actual_denominator_and_do_not_guess_unknown_space() {
         let v = [Some(10), Some(4), None, Some(1), None, Some(20)];
         let segments = volume_segments(v, 100);
-        assert_eq!(segments.len(), 4);
-        assert_eq!(segments[0], (0.1, USAGE_COLORS[0]));
-        assert_eq!(segments[3], (0.2, USAGE_COLORS[5]));
-        assert!((segments.iter().map(|(fraction, _)| fraction).sum::<f32>() - 0.35).abs() < 1e-5);
+        assert_eq!(segments, vec![
+            (0.1, USAGE_COLORS[0]), (0.04, USAGE_COLORS[1]), (0.01, USAGE_COLORS[3]),
+            (0.65, Color32::TRANSPARENT), (0.2, USAGE_COLORS[5]),
+        ]);
+        // Unknown and measured zero free never obtain a coloured segment.
+        for free in [None, Some(0)] {
+            assert_eq!(volume_segments([Some(10), None, None, None, None, free], 100),
+                vec![(0.1, USAGE_COLORS[0])]);
+        }
+        assert_eq!(volume_segments([Some(10), None, None, None, None, Some(90)], 100),
+            vec![(0.1, USAGE_COLORS[0]), (0.9, USAGE_COLORS[5])]);
         assert!(volume_segments(v, 20).is_empty());
         assert!(volume_segments(v, 0).is_empty());
     }

@@ -20,7 +20,7 @@ pub(crate) enum View {
     // replace the article under the reader or cause a reparse per frame.
     // The inactive title/body are a pair from this same frozen snapshot.
     Article { app: AppId, gid: u64, title: Arc<str>, text: Arc<str>, alternate: Option<(Arc<str>, Arc<str>)>, revealed: bool,
-        login: u64, news_scope: u64, language: Arc<str> },
+        login: u64, news_scope: u64, time: u64, language: Arc<str> },
 }
 
 impl std::fmt::Debug for View {
@@ -57,7 +57,12 @@ impl View {
             if body_spoilers { body(&doc.blocks, &doc.links, true).0.into() } else { text.clone() },
         ));
         Self::Article { app, gid, title, text, alternate, revealed: false,
-            login, news_scope, language: language.into() }
+            login, news_scope, time: news.time, language: language.into() }
+    }
+
+    pub(crate) fn is_current_article(&self, login: u64, news_scope: u64, language: &str) -> bool {
+        matches!(self, Self::Article { login: opened_login, news_scope: opened_scope, language: opened, .. }
+            if *opened_login == login && *opened_scope == news_scope && opened.as_ref() == language)
     }
 
     pub(crate) fn toggle(&mut self) {
@@ -499,6 +504,12 @@ fn items_preferring(list:&[News],preferred:Option<u64>)->impl Iterator<Item=(u64
     })
 }
 
+fn current_article(rows: &[News], gid: u64) -> Option<&News> {
+    let mut matches = rows.iter().filter(|row| gid != 0 && row.id.parse::<u64>().ok() == Some(gid));
+    let answer = matches.next()?;
+    matches.next().is_none().then_some(answer)
+}
+
 fn headline_rows(read: &client::hub::NewsRead) -> Vec<(u64, &News)> {
     headline_rows_preferring(read,None)
 }
@@ -579,7 +590,7 @@ pub(super) fn reader_pointer_edges(ctx:&egui::Context)->(Option<Pos2>,bool,bool)
 #[derive(Clone)]
 struct FlowBlock {
     id:Id,start:f32,end:f32,galley:Option<Arc<egui::Galley>>,
-    relative:bool,
+    relative:bool, parallel: Option<Id>,
 }
 
 impl FlowBlock {
@@ -598,9 +609,13 @@ pub(super) struct ArticleFlow {
     scope:Id,frame:u64,blocks:Vec<FlowBlock>,
     scroll_end: Option<f32>,
     forward_end: bool,
+    language: Option<&'static str>,
 }
 impl ArticleFlow {
-    pub(super) fn new(scope:Id,frame:u64)->Self{Self{scope,frame,blocks:Vec::new(),scroll_end:None,forward_end:false}}
+    pub(super) fn new(scope:Id,frame:u64)->Self{Self{scope,frame,blocks:Vec::new(),scroll_end:None,forward_end:false,language:None}}
+    pub(super) fn reader_language(&mut self, language: &'static str) {
+        self.language = Some(language);
+    }
     pub(super) fn set_view_end(&mut self, measured_height: f32, viewport_height: f32) {
         self.scroll_end = (measured_height.is_finite() && measured_height > 0.0
             && viewport_height.is_finite() && viewport_height > 0.0)
@@ -633,9 +648,12 @@ impl ArticleFlow {
         (previous_end > 0.0 && target >= previous_end).then_some((previous_end, end))
     }
     pub(super) fn text(&mut self,id:Id,start:f32,galley:Arc<egui::Galley>){
+        self.parallel_text(id, id, start, galley);
+    }
+    fn parallel_text(&mut self,id:Id,role:Id,start:f32,galley:Arc<egui::Galley>){
         let end=start+galley.size().y;
         if start.is_finite() && end.is_finite() && end>start && self.blocks.len()<1024 {
-            self.blocks.push(FlowBlock{id,start,end,galley:Some(galley),relative:false});
+            self.blocks.push(FlowBlock{id,start,end,galley:Some(galley),relative:false,parallel:Some(role)});
         }
     }
     pub(super) fn extent(&mut self,id:Id,start:f32,end:f32){
@@ -649,7 +667,7 @@ impl ArticleFlow {
     }
     fn extent_kind(&mut self,id:Id,start:f32,end:f32,relative:bool){
         if start.is_finite() && end.is_finite() && end>start && self.blocks.len()<1024 {
-            self.blocks.push(FlowBlock{id,start,end,galley:None,relative});
+            self.blocks.push(FlowBlock{id,start,end,galley:None,relative,parallel:None});
         }
     }
     pub(super) fn delta(&self,old:&Self,scroll:f32)->Option<f32> {
@@ -714,6 +732,38 @@ impl ArticleFlow {
         };
         (target.is_finite()).then_some(target-scroll)
     }
+    fn parallel_locale(&self, old: &Self) -> bool {
+        if self.scope != old.scope || self.frame <= old.frame || self.language.is_none()
+            || old.language.is_none() || self.language == old.language
+            || self.blocks.len() != old.blocks.len() || self.blocks.len() >= 1024
+        { return false; }
+        let mut fixed_text = std::collections::HashMap::new();
+        for (i, block) in old.blocks.iter().enumerate() {
+            if let Some(g) = &block.galley {
+                fixed_text.entry(g.job.text.as_str()).and_modify(|p| *p = None).or_insert(Some(i));
+            }
+        }
+        self.blocks.iter().zip(&old.blocks).enumerate().all(|(i, (a, b))| {
+            match (&a.galley, &b.galley) {
+                (Some(g),Some(_)) => a.parallel == b.parallel
+                    && fixed_text.get(g.job.text.as_str()).and_then(|p| *p).is_none_or(|p| p == i),
+                (None,None) => a.same_reading_anchor(b),
+                _ => false,
+            }
+        })
+    }
+    fn translated_delta(&self, old: &Self, scroll: f32) -> Option<f32> {
+        // Different words cannot be matched by character offset. On the same
+        // provider article/version, a still-parallel block structure proves
+        // the paragraph slot; keep progress within it. A changed/reordered
+        // structure gets no guessed translation anchor.
+        let i = old.blocks.iter().position(|b| b.galley.is_some()
+            && scroll >= b.start && scroll < b.end)?;
+        let (from, to) = (&old.blocks[i], &self.blocks[i]);
+        let fraction = (scroll - from.start) / (from.end - from.start);
+        let delta = to.start + fraction * (to.end - to.start) - scroll;
+        delta.is_finite().then_some(delta)
+    }
     fn reflow_scroll(&self, old: &Self, pos: f32, target: f32) -> Option<(f32, f32)> {
         if !pos.is_finite() || !target.is_finite() {
             return None;
@@ -721,7 +771,10 @@ impl ArticleFlow {
         if let Some(end) = self.settled_end(old, pos, target) {
             return (end != pos).then_some((end, end));
         }
-        let shift = self.delta(old, pos).filter(|d| d.abs() > 0.5).unwrap_or(0.0);
+        let parallel = self.parallel_locale(old);
+        let mapped = |point| self.delta(old, point)
+            .or_else(|| parallel.then(|| self.translated_delta(old, point)).flatten());
+        let shift = mapped(pos).filter(|d| d.abs() > 0.5).unwrap_or(0.0);
         if let Some((previous_end, end)) = self.forward_end(old, pos, target) {
             if previous_end != end || shift != 0.0 {
                 let next_pos = if pos == previous_end {
@@ -737,7 +790,7 @@ impl ArticleFlow {
         // A queued page/drag scroll can target a different paragraph than the
         // current one. The reflow between them need not be the same (e.g. a
         // resized inline image). Map both coordinates against the drawn flow.
-        let goal_shift = (target != pos).then(|| self.delta(old, target)).flatten();
+        let goal_shift = (target != pos).then(|| mapped(target)).flatten();
         if shift == 0.0 && goal_shift.is_none_or(|d| d.abs() <= 0.5) {
             return None;
         }
@@ -1293,8 +1346,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let news_scope = f.app.state.hub.news_scope();
     let language = i18n::language().steam_name();
     let mut session = ui.ctx().data(|d| d.get_temp::<NewsSession>(session_key())).unwrap_or_default();
-    if session.owner != owner || session.login != login || session.news_scope != news_scope || session.language != language {
+    if session.owner != owner || session.login != login || session.news_scope != news_scope {
         session = NewsSession { owner, login, news_scope, language, online, ..Default::default() };
+    } else if session.language != language {
+        // Keep same-viewer navigation only, never text, gestures or requests.
+        session = NewsSession { owner, login, news_scope, language, online,
+            post_anchor: session.post_anchor, post_position: session.post_position,
+            post_return: session.post_return, list_visit: session.list_visit,
+            ..Default::default() };
     }
     session.observe(owner, online);
     let active_app = match &view {
@@ -1325,10 +1384,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         && bp.menu.is_none()
         && bp.quick_access.is_none()
         && super::super::handoff::focused(ui.ctx());
-    if let View::Article { app, gid, title, text, login: opened_login, news_scope: opened_scope, language: opened_lang, .. } = &view {
-        if *opened_login != login || *opened_scope != news_scope || opened_lang.as_ref() != language {
-            // Never re-label a frozen article across a same-account re-login
-            // or language change. Go back to the scoped list and fetch there.
+    if let View::Article { app, gid, login: opened_login, news_scope: opened_scope, language: opened_lang, .. } = &view {
+        if *opened_login != login || *opened_scope != news_scope {
+            // This is not a language-only transition. Retire the old reader.
             ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
             bp.back(f.now);
             ui.ctx().request_repaint();
@@ -1338,7 +1396,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             session.list_visit = None;
             session.post_return = None;
         }
-        ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
         // No selectable links in the text reader. Keep the fallback tab
         // from looking like the target of a controller press.
         bp.focus.hide_ring();
@@ -1348,16 +1405,76 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         let left = column.left();
         let width = column.width();
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(column));
-        // Never keep painting a frozen article after an explicit regional denial.
-        let read = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
-        if read.region || region_denied(read.result.as_deref()) {
-            return paint::wrapped(&painter, pos2(left, y),
-                t!("Steam reports that this content is restricted in your region."),
-                w::font(22.0 * s), c_text, width, usize::MAX).bottom() - top + 36.0 * s;
+        let route = Id::new(("community-article-flow", owner, app, gid, login, news_scope,
+            bp.page_focus_epoch, ui.ctx().viewport_id()));
+        let pause_key = route.with("locale-read-position");
+        let changing_language = opened_lang.as_ref() != language;
+        let mut read = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
+        if changing_language && online && active
+            && session.auto_request(owner, *app, bp.page_focus_epoch, &read)
+        {
+            session.start_request(owner, *app);
+            if !request(f, owner, *app, false) { session.finish_request(owner, *app); }
+            read = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
         }
-        let scope=Id::new(("community-article-flow",owner,app,gid,login,news_scope,language,
-            bp.page_focus_epoch,ui.ctx().viewport_id()));
+        if let Some(wait) = read.wait {
+            ui.ctx().request_repaint_after(wait);
+        } else {
+            session.finish_request(owner, *app);
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
+        let region = read.region || region_denied(read.result.as_deref());
+        let published = read.result.as_deref().and_then(|answer| answer.as_ref().ok());
+        let current = published.and_then(|rows| current_article(rows, *gid));
+        let localized = (changing_language && !region).then(|| current
+            .map(|post| View::article(*app, *gid, post, login, news_scope, language))).flatten();
+        if region || (changing_language && localized.is_none())
+            || (published.is_some() && current.is_none())
+        {
+            bp.news_body_unavailable = true;
+            let label = if region {
+                t!("Steam reports that this content is restricted in your region.")
+            } else if read.wait.is_some() {
+                t!("Loading…")
+            } else {
+                t!("Article unavailable")
+            };
+            paint::wrapped(&painter, pos2(left, f.view.top() + 20.0 * s), label,
+                w::font(22.0 * s), c_text, width, usize::MAX);
+            // Status is pinned to the viewport; its short height must not
+            // clamp a genuine position. Do not apply new gestures to hidden text.
+            let scroll = bp.scroller("page");
+            if active && changing_language {
+                let held = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(pause_key,
+                    || (scroll.pos, scroll.target)));
+                (scroll.pos, scroll.target) = held;
+            }
+            return f.view.height() + scroll.pos.max(scroll.target).max(0.0);
+        }
+        let article = localized.as_ref().unwrap_or(&view);
+        if active {
+            if let Some(held) = ui.ctx().data_mut(|d| {
+                let held = d.get_temp::<(f32, f32)>(pause_key);
+                d.remove::<(f32, f32)>(pause_key);
+                held
+            }) {
+                let scroll = bp.scroller("page");
+                (scroll.pos, scroll.target) = held;
+            }
+            if let Some(localized) = localized.as_ref()
+                && let Some(Page::CommunityNews(current_owner, current_view)) = bp.stack.last_mut()
+                && *current_owner == owner && *current_view == view
+            {
+                // Same history entry and visit; never revive a different row.
+                *current_view = localized.clone();
+                bp.focus.take_press();
+                ui.ctx().request_repaint();
+            }
+        }
+        let View::Article { title, text, time, .. } = article else { unreachable!() };
+        let scope = route.with(time);
         let mut flow=ArticleFlow::new(scope,ui.ctx().cumulative_frame_nr());
+        flow.reader_language(language);
         let title = if title.is_empty() { t!("News") } else { title.as_ref() };
         let title_g=reader_galley(&painter,title,w::font_bold(32.0*s),c_text,width);
         flow.text(scope.with("title"),y-top,title_g.clone());
@@ -1372,10 +1489,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         let text = if text.is_empty() { t!("Article unavailable") } else { text.as_ref() };
         // Full measured Unicode rows, including long unbroken links and
         // CJK/Latin words, with no overflow ellipsis. Only the painter clips.
-        let g=reader_galley(&painter,text,w::font(22.0*s),c_dim,width);
-        flow.text(scope.with("body"),y-top,g.clone());
-        painter.galley(pos2(left,y),g.clone(),c_dim);
-        y+=g.size().y;
+        let font = w::font(22.0 * s);
+        let line = reader_galley(&painter, " ", font.clone(), c_dim, width).size().y;
+        let mut occurrences = std::collections::HashMap::new();
+        for (i, paragraph) in text.split("\n\n").enumerate() {
+            if i > 0 { y += line; }
+            if paragraph.is_empty() { y += line; continue; }
+            let occurrence = occurrences.entry(paragraph).or_insert(0_u32);
+            let id = scope.with(("body-paragraph", paragraph, *occurrence));
+            *occurrence += 1;
+            let g = reader_galley(&painter, paragraph, font.clone(), c_dim, width);
+            flow.parallel_text(id, scope.with(("body-paragraph-slot", i)), y - top, g.clone());
+            painter.galley(pos2(left, y), g.clone(), c_dim);
+            y += g.size().y;
+        }
         let content_height = y - top + 36.0 * s;
         // Use the same measured content and reserved viewport as the host
         // clamp, not the transient painter clip or the bottom paragraph alone.
@@ -1780,7 +1907,7 @@ mod tests {
         ];
         let (article, hidden) = body(&blocks, &[], false);
         assert!(hidden);
-        let mut view = View::Article { app: 12, gid: 99, login: 1, news_scope: 2, language: "english".into(), title: "a".into(), text: article.clone().into(),
+        let mut view = View::Article { app: 12, gid: 99, login: 1, news_scope: 2, time: 0, language: "english".into(), title: "a".into(), text: article.clone().into(),
             alternate: Some(("a".into(), body(&blocks, &[], true).0.into())), revealed: false };
         let anchor = view.key();
         view.toggle();
@@ -2057,7 +2184,7 @@ mod tests {
         let ticket = |gid: &str| NewsVisit {
             scope: NewsScope { owner: 7, login_epoch: 23, country: "US".into(),
                 language: "english", online: true, session: Some(7) },
-            app: 11, index: 2, gid: gid.into(), published: None,
+            app: 11, index: 2, gid: gid.into(), published: None, locale_handoff: false,
         };
         let mut bp = BigPicture::default();
         let first = Id::new("fixture-news-opener-a");
@@ -2403,6 +2530,96 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(exercised);
+    }
+
+    #[test]
+    fn w52_news_drawn_link_and_late_image_reflow_share_the_live_scroll() {
+        let ctx = egui::Context::default();
+        let scope = Id::unique("synthetic-live-news-resize");
+        let key = scope.with("paint");
+        let body = format!("Linked paragraph https://example.invalid/{}\nLast paragraph", "ab".repeat(90));
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(680.0, 480.0));
+        let mut bp = BigPicture::default();
+        let mut expected = None;
+        for (i, active) in [true, false, true].into_iter().enumerate() {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                let (width, font, image, paragraph) = if i == 0 {
+                    (390.0, 20.0, (100.0, 300.0), 320.0)
+                } else {
+                    (165.0, 30.0, (120.0, 220.0), 250.0)
+                };
+                let origin = bp.scroller("page").pos;
+                let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 160.0));
+                let painter = ui.painter().with_clip_rect(viewport);
+                let galley = reader_galley(&painter, &body, egui::FontId::proportional(font),
+                    Color32::WHITE, width);
+                assert_eq!(galley.job.text, body);
+                assert!(!galley.elided);
+                assert!(galley.rows.iter().all(|row| row.rect().width() <= width + 1.0));
+                painter.rect_filled(Rect::from_min_max(pos2(0.0, image.0 - origin),
+                    pos2(width, image.1 - origin)), 0.0, Color32::DARK_GRAY);
+                painter.galley(pos2(0.0, paragraph - origin), galley.clone(), Color32::WHITE);
+
+                let row = &galley.rows[0];
+                let first_row_anchor = paragraph + row.min_y() + row.rect().height() * 0.5;
+                let mut flow = ArticleFlow::new(scope, ui.ctx().cumulative_frame_nr());
+                flow.image_extent(scope.with("known-inline-image"), image.0, image.1);
+                flow.text(scope.with("exact-paragraph"), paragraph, galley.clone());
+                flow.set_home_view_end(paragraph + galley.size().y + 30.0, viewport.height());
+                if i == 0 {
+                    bp.scroller("page").pos = 200.0; // halfway through the reserved image
+                    bp.scroller("page").target = first_row_anchor; // pending motion into the link
+                    expected = Some(first_row_anchor);
+                }
+                flow.apply(&mut bp, ui.ctx(), key, active);
+                let scroller = bp.scroller("page");
+                if i < 2 {
+                    assert_eq!((scroller.pos, scroller.target), (200.0, expected.unwrap()));
+                } else {
+                    assert_eq!(scroller.pos, 170.0, "keep the position within the same late image");
+                    assert!((scroller.target - first_row_anchor).abs() < 0.05,
+                        "keep the text anchor independently, not a shared pixel delta");
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_localized_news_maps_parallel_paragraphs_but_not_reordered_or_revised_bodies() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let scope = Id::new(("verified-story-revision", 11_u64, 99_u64, 910_u64));
+            let build = |scope: Id, lang, frame, lines: [&str; 2], image: &str, scale| {
+                let mut flow = ArticleFlow::new(scope, frame);
+                flow.reader_language(lang);
+                let launch = 100.0 * scale;
+                flow.image_extent(scope.with(image), 25.0, launch);
+                for (i, line) in lines.into_iter().enumerate() {
+                    let g = reader_galley(ui.painter(), line, egui::FontId::proportional(22.0 * scale),
+                        Color32::WHITE, 260.0 / scale);
+                    flow.parallel_text(scope.with(("body", line)), scope.with(("slot", i)),
+                        launch + i as f32 * 150.0 * scale, g);
+                }
+                flow
+            };
+            let old = build(scope, "english", 5, ["first part", "remaining paragraph"], "stable asset", 1.0);
+            let new = build(scope, "french", 7, ["premiere partie", "paragraphe suivant"], "stable asset", 1.4);
+            let old_pos = old.blocks[2].start + (old.blocks[2].end - old.blocks[2].start) * 0.35;
+            let new_pos = new.blocks[2].start + (new.blocks[2].end - new.blocks[2].start) * 0.35;
+            let (pos, target) = new.reflow_scroll(&old, old_pos, old_pos).expect("same verified slot");
+            assert!((pos - new_pos).abs() < 0.05 && (target - new_pos).abs() < 0.05);
+            let replaced = build(scope, "french", 7, ["premiere partie", "paragraphe suivant"], "other asset", 1.4);
+            assert!(replaced.reflow_scroll(&old, old_pos, old_pos).is_none());
+            let swapped = build(scope, "french", 7, ["remaining paragraph", "autre partie"], "stable asset", 1.4);
+            assert!(!swapped.parallel_locale(&old));
+            let revision = build(scope.with("updated"), "french", 7,
+                ["premiere partie", "paragraphe suivant"], "stable asset", 1.4);
+            assert!(revision.reflow_scroll(&old, old_pos, old_pos).is_none());
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

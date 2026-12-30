@@ -4349,8 +4349,13 @@ impl QuickAccess {
     /// another owner suppresses this drawer before its next paint.
     pub(in crate::bigpicture) fn retire_group_visit(&mut self) {
         self.native_group_authority = None;
+        let notification = self.group_visit.is_notification();
         if let Some(origin) = self.group_visit.retire() {
-            origin.apply(&mut self.help_state);
+            if notification {
+                notification_discussion_return(None, None).apply(&mut self.sections[Section::Notifications.index()]);
+            } else {
+                origin.apply(&mut self.help_state);
+            }
             self.pending = PendingInput { block_activate: true, ..Default::default() };
             self.tab_motion = QamTabMotion::default();
         }
@@ -4400,6 +4405,8 @@ impl QuickAccess {
         if self.voice_active { self.voice_controls.retire(); }
         if self.help_active {
             self.reset_help_visit();
+        } else if self.group_visit.is_notification() {
+            self.retire_group_visit();
         }
         #[cfg(target_os = "linux")]
         if !self.help_active && self.section == Section::Decky {
@@ -4859,7 +4866,7 @@ impl QuickAccess {
             return false;
         }
         match press {
-            Press::B if self.help_active && self.help_visit.origin().is_some() => self.queue_help_back(),
+            Press::B if self.group_visit.is_notification() || self.help_active && self.help_visit.origin().is_some() => self.queue_help_back(),
             Press::B | Press::QuickAccess => self.close(now),
             Press::Lb => self.step_section(-1, true),
             Press::Rb => self.step_section(1, true),
@@ -4992,7 +4999,7 @@ impl QuickAccess {
             }
             return;
         }
-        if (report_visit || self.stop.0.is_some()) && toggle {
+        if (report_visit || self.group_visit.is_notification() || self.stop.0.is_some()) && toggle {
             self.close(now);
             return;
         }
@@ -5002,7 +5009,7 @@ impl QuickAccess {
                 self.pending = PendingInput { block_activate: true, ..Default::default() };
                 return;
             }
-            if report_visit {
+            if report_visit || self.group_visit.is_notification() {
                 self.queue_help_back();
                 return;
             }
@@ -5157,7 +5164,7 @@ impl QuickAccess {
                     self.pending = PendingInput { block_activate: true, ..Default::default() };
                     return;
                 }
-                Press::B if self.help_active && self.help_visit.origin().is_some() => {
+                Press::B if self.group_visit.is_notification() || self.help_active && self.help_visit.origin().is_some() => {
                     self.queue_help_back();
                     return;
                 }
@@ -5678,6 +5685,14 @@ fn steam_qam_retracted(closing: bool, layout: rail::QamLayout, ppp: f32) -> bool
 fn qam_wake_delay(animating: bool, poll_pending: bool) -> Option<Duration> {
     if animating { Some(Duration::from_millis(16)) }
     else if poll_pending { Some(Duration::from_millis(100)) } else { None }
+}
+
+fn qam_drawer_wake_delay(animating: bool, fast_native_motion: bool) -> Option<Duration> {
+    if animating && fast_native_motion {
+        Some(Duration::ZERO)
+    } else {
+        qam_wake_delay(animating, false)
+    }
 }
 
 fn qam_close_settle_delay(retired_this_frame: bool, layer: bool) -> Option<Duration> {
@@ -6337,6 +6352,12 @@ fn settled_qam_has_no_timer_and_visible_focus_order_is_stable() {
     assert_eq!(qam_wake_delay(false, false), None);
     assert_eq!(qam_wake_delay(false, true), Some(Duration::from_millis(100)));
     assert_eq!(qam_wake_delay(true, true), Some(Duration::from_millis(16)));
+    // A native compositor slot remains fast only while the actual slide
+    // requests another sample, not during the rest of the open-age budget.
+    assert_eq!(qam_drawer_wake_delay(true, true), Some(Duration::ZERO));
+    assert_eq!(qam_drawer_wake_delay(true, false), Some(Duration::from_millis(16)));
+    assert_eq!(qam_drawer_wake_delay(false, true), None);
+    assert_eq!(qam_drawer_wake_delay(false, false), None);
     for count in 1..=STEAM_RAIL_TABS.len() {
         assert!(visible_rail_ids(count).iter().copied().eq(STEAM_RAIL_TABS[..count].iter().map(|t| t.tab_id())));
     }
@@ -6933,19 +6954,19 @@ fn w52_performance_view_reflows_after_manual_scroll_without_losing_the_button() 
 pub(super) fn show(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, launcher: LauncherQamFrame,
 ) {
-    let _ = show_with_geometry(bp, ui, f, screen, Some(launcher));
+    let _ = show_with_geometry(bp, ui, f, screen, Some(launcher), false);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn show_with_native_paint(
-    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect,
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, fast_native_motion: bool,
 ) -> Option<NativeQamPaint> {
-    show_with_geometry(bp, ui, f, screen, None)
+    show_with_geometry(bp, ui, f, screen, None, fast_native_motion)
 }
 
 fn show_with_geometry(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect,
-    launcher: Option<LauncherQamFrame>,
+    launcher: Option<LauncherQamFrame>, fast_native_motion: bool,
 ) -> Option<NativeQamPaint> {
     quick_settings::clear_painted_levels(ui.ctx());
     let Some(mut drawer) = bp.quick_access.take() else {
@@ -7052,7 +7073,9 @@ fn show_with_geometry(
             return None;
         }
     }
-    if let Some(wait) = qam_wake_delay(animating, false) { ui.ctx().request_repaint_after(wait); }
+    if let Some(wait) = qam_drawer_wake_delay(animating, fast_native_motion) {
+        ui.ctx().request_repaint_after(wait);
+    }
     #[cfg(target_os="linux")]
     let editing = drawer.report.owns_input() || drawer.receipt_text_shield || drawer.decky.has_receipt_text()
         || (!drawer.help_active && drawer.decky.editing());
@@ -7397,7 +7420,7 @@ fn show_with_geometry(
             && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none(),
         decky_subpage, &input, active_rail_tabs, section.focus.current,
     ).filter(|id| complete_rail_ids.contains(id));
-    let help_focus = if help_active && drawer.group_visit.is_open() {
+    let help_focus = if (help_active || active_section == Section::Notifications) && drawer.group_visit.is_open() {
         Some(drawer.group_visit.focus())
     } else if help_active && matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
         Some(scoped_help_report_focus(&drawer.report))
@@ -7567,7 +7590,16 @@ fn show_with_geometry(
             viewport: ui.ctx().viewport_id(), online: f.app.state.online(),
         });
     drawer.report.observe_discussions(discussions_visit);
-    let group_entry_scope=discussions_visit.and_then(|mut visit| {
+    let notification_surface = steam_skin && active_section == Section::Notifications
+        && !help_active && !voice_active && focused && modal_clear && bp.active
+        && !f.app.exiting && !f.app.demo && logged_in;
+    let notification_visit = notification_surface.then(|| help_discussions::Visit {
+        owner: report_scope.map(|scope| (scope.account, scope.login)),
+        transport: f.app.state.launch_epoch,
+        drawer: drawer.instance, visit: drawer.visit, page: bp.page_focus_epoch,
+        viewport: ui.ctx().viewport_id(), online: f.app.state.online(),
+    });
+    let group_entry_scope=discussions_visit.or(notification_visit).and_then(|mut visit| {
         visit.owner=report_scope.filter(|scope|scope.login!=0).map(|scope|(scope.account,scope.login));
         visit.page=bp.page_focus_epoch.checked_add(1)?;
         visit.owner?;
@@ -7739,6 +7771,7 @@ fn show_with_geometry(
     });
     let mut help_nav = None;
     let mut group_nav = None;
+    let mut notification_discussion = None;
     if voice_active || help_active || active_section != Section::Friends {
         drawer.voice_gesture.revoke();
     }
@@ -7776,12 +7809,12 @@ fn show_with_geometry(
             rows.ui.ctx().request_repaint();
         }
         voice_origin.is_some()
-    } else if help_active {
-        help_nav = if drawer.group_visit.is_open() {
-            // B uses the existing fresh scoped Help edge, even though the
+    } else if drawer.group_visit.is_open() && (help_active || drawer.group_visit.is_notification()) {
+            // B uses the existing fresh scoped drawer edge, even though the
             // generic body input gate intentionally suppresses that frame.
             let ctx = rows.ui.ctx();
             let group_visible = steam_skin && focused && bp.active && modal_clear
+                && (if drawer.group_visit.is_notification() { notification_surface } else { help_active })
                 && native_qam_uncovered(bp, ctx) && !animating && !close
                 && !editing && !f.app.exiting && !f.app.demo
                 && drawer.closing.is_none() && steam_tab_clicked.is_none() && tab_clicked.is_none()
@@ -7811,8 +7844,9 @@ fn show_with_geometry(
             group_nav = drawer.group_visit.frame(&mut rows, gap12, identity, access,
                 group_visible, neutral, input.help_back, section.scroll.pos,
                 &f.app.state, &f.app.client, &f.app._rt);
-            None
-        } else if matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
+            false
+    } else if help_active {
+        help_nav = if matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
             let group_entry=group_entry_scope.filter(|_|!input.help_back&&!input.block_activate
                 && input.dir.is_none()&&!manual_scroll).map(|entry|(entry,!input.press
                 && rows.ui.input(|i|!i.key_down(egui::Key::Enter)
@@ -8087,6 +8121,7 @@ fn show_with_geometry(
             }
             Section::Notifications => notification_rows(
                 &mut rows, bp, f, steam_skin, &palette, &mut drawer.notification_preferences_open,
+                &mut notification_discussion,
             ),
             Section::Media => {
                 let scope = (steam_skin && modal_clear && bp.active && !close
@@ -8545,10 +8580,32 @@ fn show_with_geometry(
         let (position, back) = match nav {
             help_discussions::host::Navigation::Position(pos) => (pos, false),
             help_discussions::host::Navigation::Exit(pos) => (pos, true),
+            help_discussions::host::Navigation::ExitNotification { notice, opener } => {
+                drawer.footer_help_visit = drawer.footer_help_visit.wrapping_add(1);
+                (notification_discussion_return(notice.and_then(|key| key.current(&f.app.state)), Some(opener.scroll)), true)
+            }
         };
         position.apply(section);
         section.focus.take_press();
         if back { play_sound(ui.ctx(), bp, f, Cue::Back); }
+        ui.ctx().request_repaint();
+    }
+    if !close && active && notification_surface && !body_input_blocked
+        && !animating && !native_recalling && !editing && !manual_scroll
+        && !input.help_back && !input.block_activate && input.dir.is_none()
+        && native_qam_uncovered(bp, ui.ctx()) && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && body_clip.is_positive() && body_clip.is_finite() && body_ui.is_rect_visible(body_clip)
+        && let (Some(notice), Some(entry)) = (notification_discussion, group_entry_scope)
+        && let Some(source) = notice.current(&f.app.state)
+    {
+        let origin = notification_discussion_return(Some(source), Some(section.scroll.pos));
+        drawer.group_visit.open_notification(origin, entry, notice);
+        drawer.footer_help_visit = drawer.footer_help_visit.wrapping_add(1);
+        drawer.tab_motion = QamTabMotion::default();
+        enter_help_view(section, drawer.group_visit.focus());
+        section.focus.take_press();
+        section.focus.retire_drawer_pointer_for_repaint();
+        play_sound(ui.ctx(), bp, f, Cue::Confirm);
         ui.ctx().request_repaint();
     }
     if !close && steam_tab_clicked.is_none() && let Some(nav) = help_nav {
@@ -17321,11 +17378,36 @@ fn qam_incoming_rows(
     false
 }
 
+// Keep the existing activity row ID contract, including the current original
+// service slot. The source can move, but only the same authenticated event
+// may receive returning focus. Missing/ambiguous targets return to the rail.
+fn notification_discussion_return(source: Option<(u64, usize)>, scroll: Option<f32>) -> help_discussions::reader::Position {
+    help_discussions::reader::Position {
+        focus: source.map_or(SteamRailTab::Notifications.tab_id(),
+            |(id, slot)| Id::unique(("bp-qa-notification", id, slot))),
+        scroll: if source.is_some() { scroll.unwrap_or(0.0) } else { 0.0 },
+        manual: false,
+    }
+}
+
+#[test]
+fn m24k_notification_return_uses_current_slot_without_reusing_old_scale_or_another_row() {
+    let start = notification_discussion_return(Some((7, 2)), Some(190.0));
+    let reordered = notification_discussion_return(Some((7, 9)), Some(start.scroll));
+    assert_ne!(reordered.focus, start.focus);
+    assert_eq!(reordered.focus, Id::unique(("bp-qa-notification", 7_u64, 9_usize)));
+    assert!(!reordered.manual, "scroll follows the actual focused paint after reflow");
+    let expired = notification_discussion_return(None, Some(start.scroll));
+    assert_eq!(expired.focus, SteamRailTab::Notifications.tab_id());
+    assert_eq!(expired.scroll, 0.0);
+}
+
 fn steam_notification_rows(
     rows: &mut DrawerRows<'_>,
     bp: &mut BigPicture,
     f: &mut Frame<'_>,
     preferences_open: &mut bool,
+    discussion: &mut Option<help_discussions::host::NotificationDiscussion>,
 ) -> bool {
     use super::steam_ui::qam::activity::{self, NotificationRowItem, NotificationsModel};
     let shared = f.app.shared_flags();
@@ -17471,6 +17553,12 @@ fn steam_notification_rows(
                     && qam_open_invite(bp, f, rows.ui.ctx(), card),
                 QamInviteNotice::Uncertain => false,
                 QamInviteNotice::Ordinary => {
+                    if let Some(target) = help_discussions::host::NotificationDiscussion::classify(notice) {
+                        *discussion = target.filter(|key| key.current(&f.app.state) == Some((id, index)));
+                        // Neither the generic navigation path nor a service
+                        // write is inherited by this local discussion entry.
+                        return false;
+                    }
                     let queued = f.actions.len();
                     let opened = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, notice, f.actions);
                     if let Some(&Action::OpenChat(id)) = f.actions.get(queued) {
@@ -17662,9 +17750,10 @@ fn notification_rows(
     steam_skin: bool,
     palette: &SteamSkinPalette,
     preferences_open: &mut bool,
+    discussion: &mut Option<help_discussions::host::NotificationDiscussion>,
 ) -> bool {
     if steam_skin {
-        return steam_notification_rows(rows, bp, f, preferences_open);
+        return steam_notification_rows(rows, bp, f, preferences_open, discussion);
     }
     let unread = f.app.state.notifications.as_ref().map_or(0, |n| n.unread);
     let read_scope = QamNotificationReadScope::capture(&f.app.state);
@@ -18564,12 +18653,9 @@ fn help_action(rows: &mut DrawerRows<'_>, id: Id, label: &str, enabled: bool, ga
 
 fn report_text(rows: &mut DrawerRows<'_>, text: &str) {
     let text = if text.is_empty() { t!("No report text yet") } else { text };
-    // The review contains the entire bounded draft, not an ellipsized preview.
-    let painter = rows.ui.painter().with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()));
-    let galley = qam_full_text_layout(&painter, text, w::font(17.5*rows.s), rows.theme.text, rows.span.span());
-    let rect = paint::line_galley(&painter, pos2(rows.span.min, rows.y), Align2::LEFT_TOP,
-        text, galley, rows.theme.text);
-    rows.y = rect.bottom() + 20.0*rows.s;
+    // The same bounded read-only body is scrollable by measured line
+    // groups; neither its focus nor a repeated A can edit or publish it.
+    qam::help::draw_report_body(rows, text);
 }
 
 fn scoped_help_report_focus(report: &help_report::Flow) -> Id {

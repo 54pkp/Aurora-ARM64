@@ -3705,6 +3705,45 @@ pub(crate) enum ChargeProbe {
     Unknown, Unsupported, ReadOnly(u8), Writable(ChargeCapability),
 }
 
+/// Passive, value-only report from a repeated unique pinned battery and
+/// an independently observed input source. No provider discovery, request,
+/// configuration draft or protection reason is implied by this reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveChargeReadback {
+    pub(crate) threshold_pct: u8,
+    pub(crate) status: super::hardware_info::BatteryStatus,
+    pub(crate) ac: Option<bool>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn verified_active_charge(
+    mut read: impl FnMut() -> (ChargeKernelProbe, super::hardware_info::BatteryStatus),
+    mut input: impl FnMut() -> Option<bool>,
+) -> Option<ActiveChargeReadback> {
+    use super::hardware_info::BatteryStatus;
+    let ac_before = input();
+    let (ChargeKernelProbe::Measured(before), first) = read() else { return None; };
+    let (ChargeKernelProbe::Measured(after), last) = read() else { return None; };
+    let ac_after = input();
+    if before != after || matches!((ac_before, ac_after), (Some(a), Some(b)) if a != b) {
+        return None;
+    }
+    let ac = if ac_before == ac_after { ac_after } else { None };
+    let status = if first == last { last } else { BatteryStatus::Unknown };
+    let status = if status == BatteryStatus::Charging && ac == Some(false) {
+        BatteryStatus::Unknown
+    } else { status };
+    Some(ActiveChargeReadback { threshold_pct: after.pct, status, ac })
+}
+
+/// Call only from the existing battery background worker. Both input-source
+/// samples bracket the same two read-only pinned kernel observations. The
+/// supported ABI here provides no explicit protection/stop reason.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_active_charge_readback(input: impl FnMut() -> Option<bool>) -> Option<ActiveChargeReadback> {
+    verified_active_charge(|| read_charge_kernel(true), input)
+}
+
 /// Settings-only status. It is not a reason for stopping or proof of a
 /// threshold being applied, and never participates in the write decision.
 #[derive(Clone)]
@@ -5464,6 +5503,33 @@ mod w16_charge_transaction_tests{
             Some(Present(Some(ChargeKernelSample {
                 supply: (1, 2), attribute: (1, 4), present_attribute: None, pct: 80,
             }))));
+    }
+
+    #[test]
+    fn w52_m24r_active_charge_readback_requires_same_pack_and_bracketed_source() {
+        use super::super::hardware_info::BatteryStatus::*;
+        let pack = ChargeKernelSample { supply: (1, 2), attribute: (1, 3),
+            present_attribute: Some((1, 4)), pct: 80 };
+        let read = |after: ChargeKernelProbe, first, last, a, b| {
+            let mut probes = [(ChargeKernelProbe::Measured(pack.clone()), first), (after, last)].into_iter();
+            let mut power = [a, b].into_iter();
+            verified_active_charge(|| probes.next().unwrap(), || power.next().unwrap())
+        };
+        let same = || ChargeKernelProbe::Measured(pack.clone());
+        assert_eq!(read(same(), NotCharging, NotCharging, Some(true), Some(true)),
+            Some(ActiveChargeReadback { threshold_pct: 80, status: NotCharging, ac: Some(true) }));
+        assert_eq!(read(same(), Full, Full, Some(false), Some(false)).unwrap().status, Full);
+        assert_eq!(read(same(), Charging, Charging, Some(false), Some(false)).unwrap().status, Unknown);
+        assert_eq!(read(same(), NotCharging, Charging, Some(true), Some(true)).unwrap().status, Unknown);
+        assert_eq!(read(same(), NotCharging, NotCharging, None, Some(true)).unwrap().ac, None);
+        assert_eq!(read(same(), Unknown, Unknown, None, None).unwrap().status, Unknown);
+        assert!(read(same(), Charging, NotCharging, Some(true), Some(false)).is_none());
+        assert!(read(ChargeKernelProbe::Measured(ChargeKernelSample { supply: (1, 9), ..pack.clone() }),
+            NotCharging, NotCharging, Some(true), Some(true)).is_none());
+        assert!(read(ChargeKernelProbe::Measured(ChargeKernelSample { present_attribute: Some((1, 9)), ..pack.clone() }),
+            NotCharging, NotCharging, Some(true), Some(true)).is_none());
+        assert!(read(ChargeKernelProbe::Unknown, NotCharging, Unknown, Some(true), Some(true)).is_none());
+        assert!(read(ChargeKernelProbe::Unsupported, NotCharging, Unknown, Some(true), Some(true)).is_none());
     }
 
     #[test]

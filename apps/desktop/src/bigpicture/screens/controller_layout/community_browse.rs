@@ -20,7 +20,53 @@ pub(super) fn choice_key(choice: &BindingChoice) -> String {
     // Typed identity, not the title/ordinal. This is only hashed into a local UI Id.
     serde_json::to_string(choice).unwrap_or_else(|_| format!("{choice:?}"))
 }
+// The return ticket and actual painted card use one presentation/filter.
+pub(super) fn catalog_row_presentation(rows: &[super::Item], index: usize, tab: usize,
+    evidence: &super::ChooserEvidence) -> (String, String, bool, bool) {
+    let item = &rows[index];
+    let selectable = super::exact_catalog_index(rows, item) == Some(index);
+    let selected = selectable && evidence.selected_item(item);
+    let (label, mut value) = super::browse_entry_text(index, item, false);
+    let mut append = |badge: &str| {
+        if !value.is_empty() { value.push_str(" · "); }
+        value.push_str(badge);
+    };
+    if tab == 3 { append(t!("Cached community layout (read-only)")); }
+    if selected { append(t!("Selected, not yet verified")); }
+    if !selectable { append(t!("Source layout unavailable")); }
+    (label, value, selected, selectable)
+}
+
+pub(super) fn catalog_visible_row(rows: &[super::Item], item: &super::Item, tab: usize,
+    query: &str, evidence: &super::ChooserEvidence) -> Option<usize> {
+    let index = super::exact_catalog_index(rows, item)?;
+    if catalog_tab(&item.choice) != tab { return None; }
+    let (label, value, _, _) = catalog_row_presentation(rows,index,tab,evidence);
+    super::catalog_matches(query,&[&label,&value]).then_some(index)
+}
+
+pub(super) fn template_matches(query: &str, tpl: super::ControllerTemplateId) -> bool {
+    super::catalog_matches(query, &[i18n::tr(tpl.name_en()), i18n::tr(tpl.template().description_en),
+        tpl.name_en(), tpl.template().description_en])
+}
+
+pub(super) fn personal_entry_matches(query: &str) -> bool {
+    // The cumulative newer face is Saved Layouts / Local Layouts. Both
+    // visible rows and returning preview openers use its actual predicate.
+    super::personal_catalog_matches(query)
+}
+
+pub(super) fn catalog_empty_query_notice(query: &str, matched_rows: usize) -> bool {
+    query.split_whitespace().next().is_some() && matched_rows == 0
+}
+
 impl super::CatalogOpener {
+    pub(super) fn return_position_filtered(&self, rows: &[super::Item], query: &str,
+        evidence: &super::ChooserEvidence) -> (Option<usize>, f32) {
+        let index = catalog_visible_row(rows,&self.item,self.tab,query,evidence);
+        (index, if index.is_some() { self.scroll } else { 0.0 })
+    }
+
     pub(super) fn return_position(&self, rows: &[super::Item]) -> (Option<usize>, f32) {
         let index = super::exact_catalog_index(rows, &self.item);
         (index, if index.is_some() { self.scroll } else { 0.0 })
@@ -178,6 +224,34 @@ mod tests {
         assert_eq!(opener.return_position(&[other]), (None, 0.0));
         assert_eq!(opener.return_position(&[replaced]), (None, 0.0));
         assert_eq!(opener.return_position(&[item.clone(), item]), (None, 0.0));
+    }
+
+    #[test]
+    fn w52_catalog_filtered_return_and_badges_follow_exact_current_card() {
+        use super::super::{CatalogOpener, ChooserEvidence, Item};
+        let item = Item { choice: BindingChoice::Community(42), title: "Twin layout".into(), kind: "pad".into() };
+        let other = Item { choice: BindingChoice::Community(43), ..item.clone() };
+        let rows = vec![other.clone(),item.clone()];
+        let evidence = ChooserEvidence { selected: Some(item.choice.clone()),
+            title: Some(item.title.clone()),kind:Some(item.kind.clone()),..Default::default() };
+        let opener = CatalogOpener { item: item.clone(), visit: Visit { owner:1,game:9,opened:2 },
+            login:(3,4),tab:3,scroll:120.0 };
+        assert_eq!(opener.return_position_filtered(&rows,"Twin layout",&evidence),(Some(1),120.0));
+        assert_eq!(opener.return_position_filtered(&rows,"missing",&evidence),(None,0.0));
+        assert_eq!(opener.return_position_filtered(&[other],"Twin",&evidence),(None,0.0));
+        assert_eq!(catalog_visible_row(&rows,&item,1,"",&evidence),None);
+        let ambiguous=vec![item.clone(),item.clone()];
+        assert_eq!(opener.return_position_filtered(&ambiguous,"",&evidence),(None,0.0));
+        let (_,_,selected,selectable)=catalog_row_presentation(&ambiguous,0,3,&evidence);
+        assert!(!selected && !selectable);
+        let (_,community,_,selectable)=catalog_row_presentation(&rows,1,3,&evidence);
+        assert!(selectable && community.contains(t!("Cached community layout (read-only)")));
+        let local=vec![Item{choice:BindingChoice::Auto,..item}];
+        let (_,origin,_,selectable)=catalog_row_presentation(&local,0,0,&evidence);
+        assert!(selectable && !origin.contains(t!("Cached community layout (read-only)")));
+        assert!(catalog_empty_query_notice("missing",0));
+        assert!(!catalog_empty_query_notice("missing",1));
+        assert!(!catalog_empty_query_notice("  ",0));
     }
 
     #[test]

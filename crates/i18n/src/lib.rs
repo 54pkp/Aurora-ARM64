@@ -13,6 +13,8 @@
 //! entry in every language, with the same `{placeholders}`.
 
 mod steam_loc;
+mod language_names;
+pub use language_names::library_language_name;
 pub use steam_loc::{steam_loc, steam_loc_or, steam_loc_upper, steam_loc_args, steam_loc_for_lang};
 
 use std::collections::HashMap;

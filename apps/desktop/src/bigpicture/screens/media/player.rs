@@ -811,6 +811,29 @@ fn selection_timeline(range: ClipTrimRangeMs, pts: f64) -> Option<RailRange> {
     RailRange::from_readback((picture - start) as f64 / 1e6, (end - start) as f64 / 1e6)
 }
 
+// A proved decoder terminal can precede the nominal trim endpoint. It is
+// evidence for the seek window, not a new presented PTS or an edit to the
+// selected source interval. The witness lives only in this verified session.
+fn selection_readback(
+    witness: &mut Option<ProvedPlaybackTail>, verified: Version,
+    range: ClipTrimRangeMs, pts: f64, terminal: Option<f64>,
+) -> Option<RailRange> {
+    let picture = selection_timeline(range, pts)?;
+    let start = range.start_ms.checked_mul(1_000)?;
+    let end = range.end_ms.checked_mul(1_000)?;
+    let terminal = terminal
+        .filter(|terminal| terminal.is_finite() && *terminal >= pts
+            && *terminal <= end as f64 / 1e6)
+        .and_then(|terminal| ((terminal * 1e6).round() as u64).checked_sub(start))
+        .map(|elapsed| elapsed as f64 / 1e6)
+        .filter(|elapsed| *elapsed > 0.0 && *elapsed >= picture.position
+            && *elapsed <= picture.duration);
+    let bounded = ProvedPlaybackTail::timeline(
+        witness, verified, picture.position, picture.duration, terminal,
+    )?;
+    Some(RailRange { position: picture.position, ..bounded })
+}
+
 // Translating controls stays independent of player/decoder time. A skip
 // while playing may resume muted; an EOF seek is positioning, not Replay.
 fn selection_position_request(action: PlaybackAction, transport: ButtonIntent, rail: RailRange)
@@ -818,9 +841,9 @@ fn selection_position_request(action: PlaybackAction, transport: ButtonIntent, r
 {
     let resume = transport == ButtonIntent::Pause;
     match action {
-        PlaybackAction::Seek(target) if target.is_finite() => Some((target, resume)),
-        PlaybackAction::Button(ButtonIntent::SkipBack) => Some((rail.shifted(rail.position, -5.0), resume)),
-        PlaybackAction::Button(ButtonIntent::SkipForward) => Some((rail.shifted(rail.position, 5.0), resume)),
+        PlaybackAction::Seek(target) if target.is_finite() => Some((rail.seek_position(target), resume)),
+        PlaybackAction::Button(ButtonIntent::SkipBack) => Some((rail.seek_position(rail.position - 5.0), resume)),
+        PlaybackAction::Button(ButtonIntent::SkipForward) => Some((rail.seek_position(rail.position + 5.0), resume)),
         PlaybackAction::Button(ButtonIntent::Pause) if resume => Some((rail.position, false)),
         PlaybackAction::Button(ButtonIntent::Replay) if transport == ButtonIntent::Replay => Some((0.0, true)),
         _ => None,
@@ -1754,6 +1777,34 @@ fn draw_rail(
     }
 }
 
+fn draw_seek_rail(
+    p: &egui::Painter,
+    rail: Rect,
+    label_rail: Rect,
+    scale: f32,
+    label: &str,
+    range: Option<RailRange>,
+    draft: Option<RailDraft>,
+    focused: bool,
+    color: Color32,
+) {
+    // A draft is a requested position, not a decoder receipt. Keep the
+    // filled rail and solid thumb on the actually submitted picture.
+    draw_rail(p, rail, label_rail, scale, label, range, None, focused, color);
+    if let Some((range, draft)) = range.zip(draft) {
+        let art = rail_art(rail);
+        let fraction = (draft.target / range.duration).clamp(0.0, 1.0) as f32;
+        let target = compute_sp_slider_geometry(art, fraction, scale);
+        let readback = compute_sp_slider_geometry(art, (range.position / range.duration) as f32, scale);
+        let radius = (4.0 * scale).min(target.handle_radius * 0.5);
+        if radius > 0.0 && (target.handle_center.x - readback.handle_center.x).abs()
+            > readback.handle_radius + radius
+        {
+            p.circle_stroke(target.handle_center, radius, egui::Stroke::new(scale, color));
+        }
+    }
+}
+
 // The viewport summary may lag a raw loss-of-focus event by one input
 // pass. The earlier explicit retirement wins, even if focus returns in
 // the same batch: no old decode/PCM or pointer draft can cross that loss.
@@ -2046,7 +2097,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         }
         let sound = s.player.local_selection_audio_active();
         let sound_available = s.player.local_selection_audio_available();
-        let timeline = presented_pts.and_then(|pts| selection_timeline(range, pts));
+        let terminal = (s.player.status() == video::Status::Ended).then(|| s.player.position());
+        let timeline = proof.zip(presented_pts).and_then(|(proof, pts)|
+            selection_readback(&mut s.proved_tail, proof.verified, range, pts, terminal));
         let current_picture = proof.is_some() && timeline.is_some() && s.closing.is_none();
         let sound_label = if sound && !s.held_eof { t!("Preview selection (with sound)") }
             else if current_picture && !sound_available { t!("Selection audio unavailable") }
@@ -2091,7 +2144,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         );
         let readback = timeline.map_or_else(|| "–:– / –:–".into(), |timeline|
             ordinary_time_label(timeline, s.seek_draft, |text| rail_label_fits(&painter, rail, scale, text)));
-        draw_rail(&painter, rail, rail, scale, &readback, timeline, s.seek_draft, seek_focus, f.t.text);
+        draw_seek_rail(&painter, rail, rail, scale, &readback, timeline, s.seek_draft, seek_focus, f.t.text);
         let mut chosen = seek.map(PlaybackAction::Seek);
         for (i,(slot,label,enabled,intent)) in controls.into_iter().enumerate() {
             let rect = layout.button_rect(top, count, i, 2.0 * scale);
@@ -2139,9 +2192,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             } else {
                 match s.check_publication(ui.ctx(),Instant::now()) {
                     Authorization::Ready => {
+                        let mut witness = s.proved_tail;
+                        let terminal = (s.player.status() == video::Status::Ended)
+                            .then(|| s.player.position());
                         if let Some((frame, version)) = s.authorized_frame().zip(s.verified)
                             && proof == Some(FrameProof::from_frame(&frame, version))
-                            && let Some(readback) = selection_timeline(range, frame.pts_seconds)
+                            && let Some(readback) = selection_readback(
+                                &mut witness, version, range, frame.pts_seconds, terminal)
                             && window == SeekWindow::new(
                                 ButtonIntent::transport(s.player.is_paused(), s.held_eof),
                                 range.duration_ms() as f64 / 1000.0, Some(readback))
@@ -2277,7 +2334,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     } else {
         t!("Volume").into()
     };
-    draw_rail(&painter, seek_rail, seek_label, scale, &timestamp, timeline, s.seek_draft, seek_focus, f.t.text);
+    draw_seek_rail(&painter, seek_rail, seek_label, scale, &timestamp, timeline, s.seek_draft, seek_focus, f.t.text);
     draw_rail(&painter, volume_rail, volume_label, scale, &audio_text, volume, s.volume_draft, volume_focus, f.t.text);
 
     bp.preferred = Some(if proof.is_some() { s.control(0) } else { back_id });
@@ -3121,6 +3178,81 @@ mod tests{
             assert!(selection_position_request(PlaybackAction::Button(ButtonIntent::Replay), ButtonIntent::Play, rail).is_none());
             assert!(selection_seek_target(range, f64::NAN).is_none());
             assert!(selection_timeline(range, at(end_us)).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_selection_seek_uses_proved_tail_without_retiming_the_picture() {
+        let version = Version(1, 2, 3, 4, 5);
+        let next_version = Version(1, 2, 3, 4, 6);
+        let range = ClipTrimRangeMs { start_ms: 5_000, end_ms: 10_000 };
+        let mut witness = None;
+        assert_eq!(selection_readback(&mut witness, version, range, 8.25, Some(8.1))
+            .unwrap().duration, 5.0, "terminal before the submitted picture is not proof");
+        let rail = selection_readback(&mut witness, version, range, 8.25, Some(8.5)).unwrap();
+        assert_eq!((rail.position, rail.duration), (3.25, 3.5));
+        let axis = Rect::from_min_max(pos2(10.0, 0.0), pos2(110.0, 20.0));
+        let mut held = rail.position;
+        for _ in 0..80 {
+            held = rail.shifted(held, 0.1);
+        }
+        for action in [PlaybackAction::Seek(held),
+            PlaybackAction::Seek(rail.pointer_target(axis, 1000.0).unwrap()),
+            PlaybackAction::Button(ButtonIntent::SkipForward)]
+        {
+            let (relative, resume) = selection_position_request(action, ButtonIntent::Replay, rail).unwrap();
+            assert!(!resume, "EOF positioning is not replay");
+            let target = selection_seek_target(range, relative).unwrap();
+            assert_eq!((target * 1e6).round() as u64, 8_499_999);
+        }
+        let repositioned = selection_readback(&mut witness, version, range, 7.0, None).unwrap();
+        assert_eq!((repositioned.position, repositioned.duration), (2.0, 3.5));
+        let changed_source = selection_readback(&mut witness, next_version, range, 7.0, None).unwrap();
+        assert_eq!((changed_source.position, changed_source.duration), (2.0, 5.0));
+        assert!(witness.is_none());
+        assert!(selection_readback(&mut witness, next_version, range, 10.0, None).is_none());
+    }
+
+    #[test]
+    fn w52_seek_draft_glyph_never_replaces_presented_thumb_or_crosses_relayout() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 300.0));
+        let timeline = RailRange::from_readback(2.0, 8.0).unwrap();
+        let window = SeekWindow::new(ButtonIntent::Play, 8.0, Some(timeline));
+        let proof = FrameProof { ticket: 7, decode_epoch: 9, verified: Version(1, 2, 3, 4, 5) };
+        let view = |rail, scale| RailView {
+            proof, geometry: TimelineGeometry::new(rail,
+                compute_sp_slider_geometry(rail_art(rail), 0.0, scale).track, 1.0, scale).unwrap(),
+            duration_bits: timeline.duration.to_bits(), seek_window: Some(window),
+        };
+        let make_rail = |scale| Rect::from_min_size(pos2(20.0, 100.0), vec2(300.0, 44.0 * scale));
+        let first = view(make_rail(1.0), 1.0);
+        let stale = RailDraft { view: first, input: RailInput::Keys, target: 7.5 };
+        for scale in [1.0, 1.5] {
+            let rail = make_rail(scale);
+            let current = view(rail, scale);
+            assert_eq!(stale.current(Some(current)).is_some(), scale == 1.0);
+            assert!(stale.current(Some(RailView {
+                proof: FrameProof { decode_epoch: 10, ..proof }, ..first
+            })).is_none());
+            let draft = RailDraft { view: current, input: RailInput::Pointer,
+                target: timeline.pointer_target(compute_sp_slider_geometry(rail_art(rail), 0.0, scale).track, 1000.0)
+                    .unwrap() };
+            let now = compute_sp_slider_geometry(rail_art(rail), 0.25, scale).handle_center;
+            let pending = compute_sp_slider_geometry(rail_art(rail), 1.0, scale).handle_center;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                draw_seek_rail(ui.painter(), rail, rail, scale, "", Some(timeline),
+                    Some(draft), false, Color32::WHITE);
+            });
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Circle(circle) if circle.center == now && circle.fill != Color32::TRANSPARENT)));
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Circle(circle) if circle.center == pending && circle.fill == Color32::TRANSPARENT)));
+            assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Circle(circle) if circle.center == pending && circle.fill != Color32::TRANSPARENT)));
         }
     }
 

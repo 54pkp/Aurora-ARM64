@@ -1,6 +1,6 @@
 //! Startup critical-path non-blocking deferred init scheduler.
 //!
-//! Keeps Big Picture's cold boot under the 150ms first-frame budget by gating
+//! Keeps deferred work off Big Picture's first-frame critical path by gating
 //! work into three phases:
 //! - `Phase0FirstFrame`: minimal local state needed before first paint.
 //! - `Phase1Interactive`: non-blocking system/input hooks released on frame 1.
@@ -270,14 +270,36 @@ impl StartupScheduler {
         self.tasks.values().all(|rec| rec.status.is_terminal())
     }
 
-    /// Records that the first Home frame has been painted at `now_ms`.
-    pub(crate) fn mark_first_frame_painted(&mut self, now_ms: u64) -> bool {
-        if self.first_frame_painted_at_ms.is_some() || !self.is_first_frame_ready() {
+    /// Records that the first interactive root frame has been painted at `now_ms`.
+    pub(crate) fn observe_first_root_paint(&mut self, now_ms: u64, visible_root: bool) -> bool {
+        if !visible_root || self.first_frame_painted_at_ms.is_some() || !self.is_first_frame_ready() {
             return false;
         }
         let rel_now = self.relative_ms(now_ms);
         self.first_frame_painted_at_ms = Some(rel_now);
         true
+    }
+
+    /// Optional adjacent art must not compete with the first visible cards.
+    /// Reevaluate on each live Home draw: do not queue work for an old page
+    /// or an offline session, and resume naturally on the next eligible draw.
+    pub(crate) fn may_warm_home_art(&self, online: bool, active_home: bool) -> bool {
+        self.first_frame_painted_at_ms.is_some() && online && active_home
+    }
+
+    /// Delay for a pending background task. The host requests a wake only
+    /// for tasks with real work to do; never wake just to retire placeholders.
+    pub(crate) fn background_due_in_ms(&self, id: StartupTaskId, now_ms: u64) -> Option<u64> {
+        let painted_ms = self.first_frame_painted_at_ms?;
+        let rec = self.tasks.get(&id)?;
+        if rec.phase != StartupPhase::Phase2Background || rec.status != StartupTaskStatus::Pending {
+            return None;
+        }
+        Some(
+            painted_ms
+                .saturating_add(rec.stagger_offset_ms)
+                .saturating_sub(self.relative_ms(now_ms)),
+        )
     }
 
     /// Expires any running tasks whose elapsed time has reached their timeout.
@@ -403,23 +425,23 @@ mod tests {
             ]
         );
         assert!(!sched.is_first_frame_ready());
-        assert!(!sched.mark_first_frame_painted(10));
+        assert!(!sched.observe_first_root_paint(10, true));
 
         // Even after one Phase 0 task finishes, first frame is not ready yet.
         assert!(sched.complete_task(StartupTaskId::LoadLocalConfigAndSkin, 18));
         assert!(!sched.is_first_frame_ready());
         assert!(sched.poll_due_tasks(20).is_empty());
-        assert!(!sched.mark_first_frame_painted(20));
+        assert!(!sched.observe_first_root_paint(20, true));
 
         // Once all Phase 0 tasks finish, first frame is ready, but Phase 1/2
-        // still wait until mark_first_frame_painted() is called.
+        // still wait for the first visible root paint.
         assert!(sched.complete_task(StartupTaskId::LoadCachedLibraryIndex, 42));
         assert!(sched.is_first_frame_ready());
         assert!(sched.poll_due_tasks(500).is_empty());
 
         // First paint succeeds and unlocks Phase 1 on frame 1 (non-blocking).
-        assert!(sched.mark_first_frame_painted(48));
-        assert!(!sched.mark_first_frame_painted(60)); // idempotent
+        assert!(sched.observe_first_root_paint(48, true));
+        assert!(!sched.observe_first_root_paint(60, true)); // idempotent
         assert!(sched.is_first_frame_painted());
 
         let due1 = sched.poll_due_tasks(50);
@@ -447,7 +469,7 @@ mod tests {
         let _ = sched.poll_due_tasks(0);
         assert!(sched.complete_task(StartupTaskId::LoadLocalConfigAndSkin, 20));
         assert!(sched.complete_task(StartupTaskId::LoadCachedLibraryIndex, 55));
-        assert!(sched.mark_first_frame_painted(60));
+        assert!(sched.observe_first_root_paint(60, true));
 
         // Frame 1 at t = 62ms releases Phase 1 only; next Phase 2 due at 60 + 200 = 260ms.
         let _ = sched.poll_due_tasks(62);
@@ -484,6 +506,66 @@ mod tests {
     }
 
     #[test]
+    fn detached_or_covered_passes_do_not_advance_cold_start() {
+        let config = StartupSchedulerConfig::default()
+            .with_phase2_offset(StartupTaskId::ConnectSteamSession, 75);
+        let mut sched = StartupScheduler::new_at(1_000, config);
+        let task = StartupTaskId::ConnectSteamSession;
+        for id in sched.poll_due_tasks(1_000) {
+            assert!(sched.complete_task(id, 1_012));
+        }
+
+        // Detached/auxiliary/covered frames and a long sleep cannot open phase 1/2.
+        for t in [1_020, 1_100, 9_000] {
+            assert!(!sched.observe_first_root_paint(t, false));
+            assert_eq!(sched.background_due_in_ms(task, t), None);
+            assert!(sched.poll_due_tasks(t).is_empty());
+            assert!(!sched.may_warm_home_art(true, true));
+        }
+
+        assert!(sched.observe_first_root_paint(9_003, true));
+        assert!(!sched.observe_first_root_paint(9_004, true));
+        assert_eq!(sched.background_due_in_ms(task, 9_003), Some(75));
+        assert_eq!(sched.poll_due_tasks(9_004).len(), 4);
+        assert_eq!(sched.background_due_in_ms(task, 9_077), Some(1));
+        assert!(sched.poll_due_tasks(9_077).is_empty());
+
+        // Repaint may arrive late after sleep: dispatch exactly once, never re-arm.
+        assert_eq!(sched.background_due_in_ms(task, 9_200), Some(0));
+        assert_eq!(sched.poll_due_tasks(9_200), vec![task]);
+        assert_eq!(sched.background_due_in_ms(task, 9_200), None);
+        assert!(sched.poll_due_tasks(9_201).is_empty());
+    }
+
+    #[test]
+    fn cold_home_warm_count_drops_without_delaying_visible_work_or_background_init() {
+        let mut sched = StartupScheduler::new();
+        for id in sched.poll_due_tasks(0) {
+            assert!(sched.complete_task(id, 0));
+        }
+        let mut visible = 0;
+        let mut old_warm = 0;
+        let mut new_warm = 0;
+
+        // First draw, quick navigation to Library, offline return, online Home.
+        // Only the last is a current, online Home past a genuine root paint.
+        for (t, home, online) in [(10, true, true), (11, false, true), (20, true, false), (30, true, true)] {
+            visible += usize::from(home);
+            old_warm += usize::from(home);
+            new_warm += usize::from(sched.may_warm_home_art(online, home));
+            sched.observe_first_root_paint(t, true);
+        }
+        assert_eq!((visible, old_warm, new_warm), (3, 3, 1));
+
+        // The real deferred background deadline does not depend on Home or login.
+        let task = StartupTaskId::ConnectSteamSession;
+        assert_eq!(sched.background_due_in_ms(task, 30), Some(230));
+        assert!(sched.poll_due_tasks(260).contains(&task));
+        assert!(sched.complete_task(task, 260));
+        assert_eq!(sched.background_due_in_ms(task, 261), None);
+    }
+
+    #[test]
     fn failed_and_timed_out_tasks_never_block_ui_or_later_phases() {
         let config = StartupSchedulerConfig::default()
             .with_timeout(StartupTaskId::ProbeDeckyLoader, 300)
@@ -499,7 +581,7 @@ mod tests {
             "corrupt library cache"
         ));
         assert!(sched.is_first_frame_ready());
-        assert!(sched.mark_first_frame_painted(30));
+        assert!(sched.observe_first_root_paint(30, true));
 
         // Frame 1: one Phase 1 task fails, others succeed; interactive still finishes.
         let _ = sched.poll_due_tasks(32);

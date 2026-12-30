@@ -2328,6 +2328,9 @@ impl FamilyAvailabilityAttempt {
     fn change_binding(&mut self) {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // A failed/no-queue request can rotate inside the same frame. Old ink
+        // never witnesses the newly enabled Retry, even with the same visit.
+        self.painted = None;
     }
 
     fn paint(&self) -> Option<FamilyAvailabilityPaint> {
@@ -2908,6 +2911,17 @@ fn detail_family_note_rect(view: Rect, play_btn: Rect, s: f32) -> Rect {
     )
 }
 
+// Retain the official short two-column layout; route its narrow/large-text
+// overflow through the same measured full-width stack as blocked reasons.
+fn family_evidence_columns_fit(p: &Painter, row: Rect, source: &str, occupancy: &str, s: f32) -> bool {
+    if !row.is_positive() || !row.is_finite() || !s.is_finite() || s <= 0.0 { return false; }
+    let font = w::font(16.0 * s);
+    let source_width = paint::text_width(p, source, font.clone());
+    let occupancy_width = paint::text_width(p, occupancy, font);
+    let gap = (18.0 * s).min(row.width() * 0.10);
+    occupancy_width <= row.width() * 0.52 && source_width + occupancy_width + gap <= row.width()
+}
+
 // A blocked family action is a readable status face, never a button.
 // Measure the complete localized reason against the real slot. When it
 // cannot fit at this scale, show the shorter existing "Unavailable" label
@@ -3278,8 +3292,11 @@ fn draw_inner_observed(
         .then(|| input.family.map_or(t!("Unavailable"), |detail| detail.occupancy.as_str()));
     let (blocked_face, reason_in_face) = blocked_reason.map_or((None, false), |reason|
         blocked_family_face(ui.painter(), layout.play_btn_rect, reason, s));
-    let note_reason = blocked_reason.or_else(|| (remedy==Some(FamilyRemedy::RetryAvailability))
-        .then(||input.family.map(|detail|detail.occupancy.as_str())).flatten());
+    let note_reason = blocked_reason.or_else(|| input.family.and_then(|detail| {
+        (remedy == Some(FamilyRemedy::RetryAvailability)
+            || !family_evidence_columns_fit(ui.painter(), family_rect, &detail.source, &detail.occupancy, s))
+            .then_some(detail.occupancy.as_str())
+    }));
     let blocked_note = note_reason.and_then(|reason| input.family.map(|detail| {
         let font = w::font(16.0*s);
         let source = family_status_text(ui.painter(), &detail.source, font.clone(),
@@ -12289,9 +12306,12 @@ mod tests {
         // Simulate the exact no-queue failure then a fresh intent, never an
         // optimistic grant. New visit/reconnect invalidates the old offer.
         attempt.start(None,now);
+        let same_frame_failure=attempt.paint().unwrap();
+        assert!(!attempt.may_issue(1,same_frame_failure,visit,&offer),"the old painted slot cannot authorize a new failed retry in that frame");
         let failed=attempt.observe(Some((visit,offer.clone())),2,now).unwrap();
         assert_eq!(failed.phase,FamilyAvailabilityPhase::Failed);
         assert!(!attempt.may_issue(2,paint,visit,&offer));
+        assert!(!attempt.may_issue(2,failed,visit,&offer),"binding change retired prior paint even at the same frame");
         attempt.mark_painted(2,failed);
         assert!(attempt.may_issue(2,failed,visit,&offer));
         let new_visit=Id::new("new-detail-visit");
@@ -12431,6 +12451,129 @@ mod tests {
         assert_eq!(frame(&state, up(), false, None).0, None);
         assert_eq!(frame(&state, down(), false, None).0, None);
         assert_eq!(frame(&state, up(), false, None).0, Some(GameDetailAction::PrimaryCta));
+    }
+
+    #[test]
+    fn m24j_same_detail_source_tracks_catalogue_then_copy_report_without_launching() {
+        use client::{Event, Link};
+        use model::{FamilyPlayingMember, FamilyRunningApp};
+        let app = 10;
+        let mut state = client::State::default();
+        w16_owned_detail_login(&mut state, app, 41);
+        let report = |state: &mut client::State, rows| {
+            state.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1,
+                apps: vec![FamilyRunningApp { app_id: app, playing_members: rows }] });
+        };
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut bp = BigPicture::default();
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.app_id = app;
+        model.primary_cta = PrimaryCtaKind::Play;
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let visit = Id::new(("m24j-one-detail", app));
+        let mut frame = |state: &client::State| {
+            let mut result = (None, None, false);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                bp.focus.begin(ui, None, false);
+                let (family, deadline) = current_family_detail(ui, state, app);
+                let scope = super::super::super::screens::synthetic_family_detail_scope(state, app);
+                let secondary = Some(scope.key.with(visit));
+                let witness = family.as_ref().filter(|detail| detail.remedy == Some(FamilyRemedy::ReviewCopies)
+                    && detail.review_available)
+                    .and_then(|_| super::super::super::identity::copy_review_witness(state, app));
+                let review = observe_family_review_binding(ui, secondary, witness);
+                let offer = (family_primary_remedy(&model.primary_cta, family.as_ref()) == Some(FamilyRemedy::NoAction))
+                    .then(|| client::family::FamilyRecheckOffer::current_availability(state, app)).flatten();
+                let retry = observe_family_availability(ui, Some(visit), offer);
+                let remedy = detail_family_remedy(&model.primary_cta, family.as_ref(), retry);
+                let (_, action, auxiliary, _) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
+                    view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                    interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
+                    steam_art: None, store_shots: Vec::new(), social: None, share: None, family: family.as_ref(),
+                    primary_scope: Some(scope), secondary_scope: secondary,
+                }, &model, None, None, None, None, DetailNavView {
+                    family_review_binding: review, family_availability_retry: retry,
+                    family_display_deadline: deadline, ..Default::default()
+                }, None);
+                assert_eq!((action, auxiliary), (None, None));
+                assert_eq!(take_primary_release(ui), None);
+                let admitted = family_primary_release_admitted(family.as_ref(), false);
+                result = (family, remedy, admitted);
+            });
+            output.textures_delta.clear();
+            result
+        };
+
+        let cold = frame(&state);
+        assert_eq!(cold.1, Some(FamilyRemedy::RetryAvailability));
+        assert!(!cold.2);
+        let cold = cold.0.unwrap();
+        assert_eq!(cold.occupancy, t!("Copy availability unknown"));
+        let own = t!("Owned by {names}", names = t!("You"));
+        assert_ne!(cold.source, own, "catalogue without the current license must not label the title owned");
+
+        state.apply(&w16_detail_catalog(7, 41, 1, None));
+        assert!(!frame(&state).2);
+        state.apply(&w16_detail_catalog(7, 41, 1, Some(&[app])));
+        let known = frame(&state);
+        assert_eq!(known.0.as_ref().unwrap().source, own);
+        assert_eq!(known.0.as_ref().unwrap().occupancy, t!("Copy availability unknown"));
+        assert_eq!(known.1, None, "the existing current personal exception is unchanged");
+
+        // The same open detail receives a changed verified Family catalogue.
+        let mut catalogue = state.family.as_ref().unwrap().as_ref().unwrap().clone();
+        catalogue.family.as_mut().unwrap().shared[0].owners = vec![8];
+        state.apply(&Event::Family { steam_id: 7, result: Ok(catalogue) });
+        let pending = frame(&state);
+        assert!(!pending.2 && pending.0.as_ref().unwrap().source != own);
+        assert!(!pending.0.as_ref().unwrap().source.contains("#8"));
+        state.apply(&w16_detail_catalog(7, 41, 2, None));
+        state.apply(&w16_detail_catalog(7, 41, 2, Some(&[app])));
+        report(&mut state, vec![]);
+        let borrowed = frame(&state);
+        assert!(borrowed.0.as_ref().unwrap().source.contains("#8"));
+        assert_eq!(borrowed.1, None);
+
+        report(&mut state, vec![FamilyPlayingMember { member: 8, owner: 8 }]);
+        let occupied = frame(&state);
+        assert!(!occupied.2 && occupied.1.is_some());
+        state.apply(&Event::Link(Link::Offline));
+        let offline = frame(&state);
+        assert!(!offline.2 && offline.1.is_some());
+        let offline = offline.0.unwrap();
+        assert_eq!(offline.source, t!("Steam offline"));
+        assert!(!offline.source.contains("#8"));
+    }
+
+    #[test]
+    fn m24j_long_available_evidence_uses_measured_nonoverlapping_rows() {
+        for s in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 720.0));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut row = Rect::from_min_size(pos2(30.0, 80.0), vec2(250.0, 48.0*s));
+                let source = "Bibliothèque familiale Steam : emprunté à un membre de la famille au nom particulièrement long";
+                let occupancy = "Copies disponibles / Доступно копий: 1/12";
+                assert!(!family_evidence_columns_fit(ui.painter(), row, source, occupancy, s));
+                let font = w::font(16.0*s);
+                let note = BlockedFamilyNote {
+                    source: family_status_text(ui.painter(), source, font.clone(), Color32::GRAY, row.width()),
+                    reason: Some(family_status_text(ui.painter(), occupancy, font, SpPalette::HIGH_EMPHASIS, row.width())),
+                };
+                assert!(note.source.galley.rows.len()>1);
+                row.max.y = row.min.y + row.height().max(note.height(s));
+                assert!(row.height()>48.0*s);
+                note.paint(ui.painter(), row, s, false);
+            });
+            output.textures_delta.clear();
+        }
     }
 
     #[test]

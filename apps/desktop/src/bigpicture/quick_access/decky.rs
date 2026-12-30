@@ -3505,11 +3505,16 @@ fn quarantine_view(
         return Some(Navigation::Back);
     }
     rows.heading(&plugin.name);
-    if let Some(notice) = management::plugin_quarantine_notice(&plugin.name) {
-        rows.note(notice);
+    // Use the same health snapshot for current state and historical counts;
+    // a second independently sampled notice can disagree during a reset.
+    if health.quarantined {
+        rows.note(t!("Quarantined"));
+        if let Some(notice) = health.current_quarantine_notice() {
+            rows.note(i18n::tr(notice));
+        }
     }
     rows.note(&t!(
-        "This plugin exited abnormally {crashes} times recently ({timeouts} RPC timeouts) and was quarantined to protect the handheld UI.",
+        "Recent health faults: {crashes} crashes · {timeouts} RPC timeouts",
         crashes = health.crashes_in_window,
         timeouts = health.rpc_timeouts_in_window
     ));
@@ -7371,14 +7376,14 @@ mod tests {
                 let notice = i18n::tr(health_guard::QUARANTINE_NOTICE_KEY);
                 let retry = t!("Retry (un-quarantine)");
                 let counts = t!(
-                    "This plugin exited abnormally {crashes} times recently ({timeouts} RPC timeouts) and was quarantined to protect the handheld UI.",
+                    "Recent health faults: {crashes} crashes · {timeouts} RPC timeouts",
                     crashes = health.crashes_in_window, timeouts = health.rpc_timeouts_in_window
                 );
                 if lang != i18n::Lang::English {
                     assert_ne!(notice, health_guard::QUARANTINE_NOTICE_KEY);
                     assert_ne!(retry, "Retry (un-quarantine)");
                 }
-                for label in [notice, counts.as_str(), retry] {
+                for label in [t!("Quarantined"), notice, counts.as_str(), retry] {
                     assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                         egui::Shape::Text(text) if text.galley.text() == label && !text.galley.elided)),
                         "{lang:?}: missing or clipped {label}");
