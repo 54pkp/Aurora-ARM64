@@ -191,10 +191,10 @@ mod tests {
                     pressed, modifiers: egui::Modifiers::NONE });
             }
             let mut shown = None;
-            let _ = ctx.run_ui(raw, |ui| {
+            ctx.run_ui(raw, |ui| {
                 let ctx = ui.ctx();
                 shown = gate.present_frame(Some(Visit::for_frame(ctx, 7, 11)), observed, ctx).0;
-            });
+            }).textures_delta.clear();
             shown.unwrap()
         }
         // Keep the old confirmed receipt through the release itself: the

@@ -598,7 +598,7 @@ mod tests {
             flow.restore_draft("synthetic local draft".into());
             flow.edit(ctx.cumulative_frame_nr());
 
-            let _ = ctx.run_ui(egui::RawInput {
+            ctx.run_ui(egui::RawInput {
                 focused: true,
                 screen_rect: Some(screen),
                 ..Default::default()
@@ -617,9 +617,9 @@ mod tests {
                 assert!(flow.owns_input());
                 assert_eq!(flow.draft(), "synthetic local draft");
                 assert!(!flow.copy_requested());
-            });
+            }).textures_delta.clear();
 
-            let _ = ctx.run_ui(egui::RawInput {
+            ctx.run_ui(egui::RawInput {
                 focused: true,
                 screen_rect: Some(screen),
                 events: vec![key(Key::Enter, true)],
@@ -631,7 +631,7 @@ mod tests {
                 assert_eq!(flow.stage, if route_hidden { Stage::Home } else { Stage::Editing });
                 assert_eq!(flow.draft(), "synthetic local draft");
                 assert!(!flow.copy_requested());
-            });
+            }).textures_delta.clear();
         }
     }
 
