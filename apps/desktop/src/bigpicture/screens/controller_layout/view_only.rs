@@ -1574,7 +1574,7 @@ pub(super) fn draw_selected(
         // The reference places Desktop Configuration over the selector and
         // only draws bindings backed by its source. Keep that identity
         // readable in a compact panel instead of fabricating its diagram.
-        let status = if desktop { format!("{}\n{status}", t!("Desktop Configuration")) } else { status };
+        let status: std::borrow::Cow<'_, str> = if desktop { format!("{}\n{status}", t!("Desktop Configuration")).into() } else { status.as_str().into() };
         let panel_w = if desktop { (440.0*s).min(width) } else { width };
         let center_x = left+width*0.5;
         let info=cfg_paint::summary_text(p,&status,(panel_w-2.0*gap).max(1.0),16.0*s,SpPalette::GREYNEUTRAL_12);
