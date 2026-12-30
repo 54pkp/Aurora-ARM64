@@ -1695,9 +1695,19 @@ fn stop_output(shared: &Shared) {
 }
 
 fn speaker_pull(shared: Arc<Shared>, generation: u64) -> Pull {
+    // Local to this callback's exact output generation. A contended callback
+    // has returned silence without consuming Mixer PCM; the next owned
+    // exact-size pull resumes from zero, not the previous full output level.
+    let mut gap = false;
     Box::new(move |out| {
         out.fill(0.0);
-        let Ok(output) = shared.output.try_lock() else { return; };
+        if out.len() != FRAME {
+            // A zero-length request emitted no samples, so it is not a
+            // silence discontinuity. A nonempty wrong shape is silent.
+            gap |= !out.is_empty();
+            return;
+        }
+        let Ok(output) = shared.output.try_lock() else { gap = true; return; };
         if shared.retired.load(Ordering::Acquire) || !output.media_online
             || !output.active.as_ref().is_some_and(|active|
                 active.generation == generation && active.retirement.is_live()) {
@@ -1705,9 +1715,15 @@ fn speaker_pull(shared: Arc<Shared>, generation: u64) -> Pull {
         }
         // Lock remains held through pull: a stale or silent candidate cannot
         // consume a frame, including during the sole ownership switch.
-        if let Ok(mut rx) = shared.receive.try_lock() {
-            rx.mix.pull(out);
+        let Ok(mut rx) = shared.receive.try_lock() else { gap = true; return; };
+        if !rx.output_ready {
+            gap = true;
+            return;
         }
+        if std::mem::take(&mut gap) {
+            rx.mix.resume_after_output_gap();
+        }
+        rx.mix.pull(out);
     })
 }
 
@@ -4817,6 +4833,97 @@ mod tests {
         // The production Lost/Back path also clears that queue before reopen.
         shared.output.lock().unwrap().media_online = true;
         assert!((0..4).any(|_| { pull(&mut out); rms(&out) > 0.001 }));
+    }
+
+    #[test]
+    fn w52_m25j_owned_callback_gap_fades_without_consuming_or_touching_replacement() {
+        let packet = w40_numeric_packet();
+        let (mut rx, original) = w40_receive_policy();
+        let member = ReceiveMember { gain: 0.25, ..original };
+        assert!(rx.replace(vec![member]));
+        let (mut reference, _) = w40_receive_policy();
+        assert!(reference.replace(vec![member]));
+        for seq in 1..7 {
+            assert!(rx.receive(rx.version, member.ssrc, seq, &packet));
+            assert!(reference.receive(reference.version, member.ssrc, seq, &packet));
+        }
+        let shared = Arc::new(Shared {
+            gate: Mutex::new(Gate::new(&EngineConfig::default())),
+            receive: Mutex::new(rx), output: Mutex::new(OutputGate::default()),
+            retired: AtomicBool::new(false), life: Mutex::new(()),
+        });
+        let (_live, handle) = fake_retirement();
+        {
+            let mut output = shared.output.lock().unwrap();
+            output.media_online = true;
+            assert!(output.activate(0, None, fake_output_route(), handle));
+        }
+        let mut old_pull = speaker_pull(shared.clone(), 0);
+        let mut actual = [0.0; FRAME];
+        let mut expected = [0.0; FRAME];
+        old_pull(&mut actual);
+        reference.mix.pull(&mut expected);
+        assert_eq!(actual, expected);
+        assert!(rms(&actual) > 0.0);
+
+        // Both lock contention and incompatible sample count are genuinely
+        // silent, not an advance of the jitter buffer or decoder.
+        {
+            let _held = shared.output.lock().unwrap();
+            old_pull(&mut actual);
+            assert_eq!(actual, [0.0; FRAME]);
+        }
+        {
+            let _held = shared.receive.lock().unwrap();
+            old_pull(&mut actual);
+            assert_eq!(actual, [0.0; FRAME]);
+        }
+        let mut wrong = [1.0; FRAME - 1];
+        old_pull(&mut wrong);
+        assert_eq!(wrong, [0.0; FRAME - 1]);
+        reference.mix.pull(&mut expected);
+        old_pull(&mut actual);
+        for (index, (&resumed, &continuous)) in actual.iter().zip(&expected).enumerate() {
+            let factor = (index + 1) as f32 / FRAME as f32;
+            assert!((resumed - continuous * factor).abs() < 1e-6, "sample {index}");
+        }
+        assert!(rms(&actual) > 0.0);
+        old_pull(&mut []); // no samples emitted; must not restart the ramp
+        reference.mix.pull(&mut expected);
+        old_pull(&mut actual);
+        assert_eq!(actual, expected, "only one real tick ramps");
+
+        // The same numeric SSRC on a new binding/output must not inherit
+        // the previous callback's outstanding gap, queued PCM or sequence.
+        {
+            let _held = shared.output.lock().unwrap();
+            old_pull(&mut actual);
+            assert_eq!(actual, [0.0; FRAME]);
+        }
+        let replacement = ReceiveMember { revision: 2, ..member };
+        let (_new_live, new_handle) = fake_retirement();
+        {
+            let mut output = shared.output.lock().unwrap();
+            output.latest_request = 1;
+            assert!(output.activate(1, None, fake_output_route(), new_handle));
+            let mut rx = shared.receive.lock().unwrap();
+            let old_version = rx.version;
+            rx.activate_output();
+            assert!(rx.replace(vec![replacement]));
+            assert!(!rx.receive(old_version, member.ssrc, 9999, &packet));
+            for seq in 1..5 { assert!(rx.receive(rx.version, replacement.ssrc, seq, &packet)); }
+        }
+        let (mut fresh, _) = w40_receive_policy();
+        assert!(fresh.replace(vec![replacement]));
+        for seq in 1..5 { assert!(fresh.receive(fresh.version, replacement.ssrc, seq, &packet)); }
+        old_pull(&mut actual);
+        assert_eq!(actual, [0.0; FRAME], "retired callback cannot consume or ramp a replacement");
+        let mut new_pull = speaker_pull(shared.clone(), 1);
+        for _ in 0..2 {
+            fresh.mix.pull(&mut expected);
+            new_pull(&mut actual);
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
