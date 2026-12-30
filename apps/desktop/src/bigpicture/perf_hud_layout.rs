@@ -1508,6 +1508,27 @@ fn paint_perf_hud_with_observation(
     Some(layout)
 }
 
+/// Inline preview for the covered native QAM. It shares real HUD layout and
+/// paint, but has no access to game receipts, estimators, or host measurements.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn paint_qam_layout_preview(
+    painter: &Painter, viewport: Rect, level: PerfOverlayLevel, factor: f32, locale: HudLocale,
+) -> Option<PerfHudLayout> {
+    let snapshot = PerfHudSnapshot {
+        host_sensors: Some(HudSensorReadout::default()),
+        ..Default::default()
+    };
+    let corner = HudCorner::TopLeft;
+    let mut layout = compute_perf_hud_layout(level, &snapshot, viewport, corner, locale)?;
+    apply_hud_text_factor(&mut layout, viewport, corner, factor);
+    reflow_hud_rows(painter.ctx(), &mut layout, viewport, corner);
+    let clip = painter.clip_rect().intersect(layout.panel_rect);
+    if clip.is_positive() {
+        paint_layout_contents(&painter.with_clip_rect(clip), &layout, &snapshot);
+    }
+    Some(layout)
+}
+
 /// Convenience wrapper for [`paint_perf_hud`] using the active `i18n::language()`.
 pub(crate) fn paint_perf_hud_current_locale(
     ctx: &egui::Context,
@@ -1637,8 +1658,9 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
     let scale = layout.scale;
     let font = FontId::monospace(layout.font_size);
     let bar = layout.level == PerfOverlayLevel::HorizontalBar;
-    let label_gap = (4.0 * scale).round();
-    let group_gap = ((if bar { 14.0 } else { 10.0 }) * scale).round();
+    let px = 1.0 / ctx.pixels_per_point().max(0.25);
+    let label_gap = (4.0 * scale).round().max(px);
+    let group_gap = ((if bar { 14.0 } else { 10.0 }) * scale).round().max(px);
     let margin = (14.0 * scale).round().min(viewport.width().min(viewport.height()) * 0.25);
     let padding = layout.content_rect.min - layout.panel_rect.min;
     let had_plot = layout.sparkline_rect.is_some();
@@ -1688,6 +1710,22 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
 
     let room = (hud_text_rect(layout).width() - gutter).max(0.0);
     if !layout.bar_plot_below && (longest_row <= room || layout.rows.iter().all(|r| r.segments.len() <= 1)) {
+        if bar {
+            // The viewport width is only a measuring envelope. Keep the
+            // complete stable row and existing side plot, but don't darken
+            // the rest of the game on a normal-width screen.
+            let plot_width = layout.sparkline_rect.map_or(0.0, |plot| plot.width() + 10.0 * scale);
+            let width = (longest_row + gutter + 2.0 * padding.x + plot_width).ceil();
+            if width < layout.panel_rect.width() {
+                layout.panel_rect = anchor_corner_rect(
+                    viewport, vec2(width, layout.panel_rect.height()), margin, HudCorner::TopLeft,
+                );
+                layout.content_rect = inset_hud_panel(layout.panel_rect, padding);
+                if let Some(plot) = &mut layout.sparkline_rect {
+                    *plot = plot.translate(vec2(layout.content_rect.right() - plot.right(), 0.0));
+                }
+            }
+        }
         reclaim_unpainted_plot(layout,viewport,corner);
         return;
     }
@@ -3730,6 +3768,95 @@ mod tests {
             }).collect();
             assert_eq!(texts, ["FPS", "60", "|", "CPU", "8%"]);
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_hud_compact_bar_releases_unused_width_and_keeps_the_real_plot() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(pos2(7.25, 9.75), vec2(1920.0, 1080.0));
+        let mut sample = sample_snapshot();
+        sample.native_fps = Some(1234.0);
+        sample.framegen_output_fps = None;
+        sample.direct_scanout = None;
+        sample.cpu_percent = Some(100.0);
+        sample.ram_used_mib = Some(9876);
+        sample.ram_total_mib = Some(9999);
+        sample.pack = PackReadout::new(Some(17_500), Some(356), Some(false), Some(false));
+        sample.frametime_history.clear();
+        for duration in [8.0, 16.7, 37.0] {
+            sample.push_frametime(duration);
+        }
+        for (ppp, factor) in [(1.0, 1.0), (1.42, 1.0), (1.5, 1.5)] {
+            let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(raw, |ui| {
+                super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), factor);
+                let paint = |snapshot, level| paint_perf_hud_with_observation(
+                    ui.ctx(), level, snapshot, HudCorner::TopLeft, HudLocale::En, None, false,
+                ).unwrap();
+                let bar = paint(&sample, PerfOverlayLevel::HorizontalBar);
+                assert_eq!(bar.rows.len(), 1);
+                assert!(bar.panel_rect.width() < viewport.width() * 0.85);
+                let plot = bar.sparkline_rect.expect("keep the measured side plot");
+                assert!(!bar.bar_plot_below);
+                assert!(bar.content_rect.expand(0.001).contains_rect(plot));
+                assert!(hud_text_rect(&bar).right() < plot.left());
+                let text = flat_text(&bar);
+                assert!(text.contains("1234") && text.contains("17.5") && text.contains("100%"));
+                let full = paint(&sample, PerfOverlayLevel::FullVertical);
+                assert!(flat_text(&full).contains("9876/9999 MiB"));
+
+                let unknown = PerfHudSnapshot::default();
+                let withdrawn = paint(&unknown, PerfOverlayLevel::HorizontalBar);
+                assert!(withdrawn.sparkline_rect.is_none());
+                assert!(withdrawn.panel_rect.width() < bar.panel_rect.width());
+                let text = flat_text(&withdrawn);
+                assert!(!text.contains("1234") && !text.contains("17.5"));
+                assert!(text.contains(MISSING_METRIC));
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_hud_inline_qam_preview_draws_only_current_level_and_no_measurements() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let pane = Rect::from_min_size(pos2(811.25, 83.5), vec2(414.0, 600.0));
+        let background = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        for (ppp, factor) in [(1.0, 1.0), (1.42, 1.0), (1.5, 1.5)] {
+            for level in [PerfOverlayLevel::FullVertical, PerfOverlayLevel::FpsOnly,
+                PerfOverlayLevel::DetailVertical, PerfOverlayLevel::HorizontalBar, PerfOverlayLevel::Off]
+            {
+                let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                let mut expected_panel = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    // Even an injected unrelated producer stamp cannot enter the preview.
+                    publish_hud_observation(ui.ctx(), Some(HudObservation {
+                        launch: (42, 7), native_mfps: Some(1_234_000), output_mfps: Some(2_468_000),
+                        generated: Some(9876), direct: Some(true), upscale: UpscaleReadout::default(),
+                    }));
+                    let preview = paint_qam_layout_preview(ui.painter(), pane, level, factor, HudLocale::En);
+                    assert_eq!(preview.is_some(), level.is_visible());
+                    if let Some(layout) = preview {
+                        assert_eq!(layout.level, level);
+                        assert_eq!(layout.text_factor, factor);
+                        assert!(pane.contains_rect(layout.panel_rect));
+                        assert!(layout.sparkline_rect.is_none() && !layout.plot_requested);
+                        assert!(layout.rows.iter().flat_map(|row| &row.segments).all(|s|
+                            !s.value.chars().any(|c| c.is_ascii_digit())));
+                        expected_panel = Some(layout.panel_rect);
+                    }
+                });
+                let panels: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == background => Some((r.rect, s.clip_rect)),
+                    _ => None,
+                }).collect();
+                assert_eq!(panels, expected_panel.into_iter().map(|r| (r, r)).collect::<Vec<_>>());
+                out.textures_delta.clear();
+            }
         }
     }
 

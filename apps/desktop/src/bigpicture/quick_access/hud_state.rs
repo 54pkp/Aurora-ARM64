@@ -49,7 +49,7 @@ impl CoveredHudVisit {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CoveredHudState {
     OffPreference,
-    ObserveAfterCollapsing,
+    ObserveAfterCollapsing(PerfOverlayLevel),
 }
 
 fn state(
@@ -60,17 +60,42 @@ fn state(
     // No receipt, output-generation or sample from a former draw can enter
     // this projection. The configure stamp is the UI window, NOT a HUD output.
     witness.filter(|witness| witness.matches(current))?;
-    Some(if level?.is_visible() {
-        CoveredHudState::ObserveAfterCollapsing
+    let level = level?;
+    Some(if level.is_visible() {
+        CoveredHudState::ObserveAfterCollapsing(level)
     } else {
         CoveredHudState::OffPreference
     })
 }
 
-pub(super) fn should_observe_after_collapsing(
+pub(super) fn preview_level(
     current: Option<CoveredHudVisit>, witness: Option<CoveredHudVisit>, level: Option<PerfOverlayLevel>,
-) -> bool {
-    state(current, witness, level) == Some(CoveredHudState::ObserveAfterCollapsing)
+) -> Option<PerfOverlayLevel> {
+    match state(current, witness, level)? {
+        CoveredHudState::OffPreference => None,
+        CoveredHudState::ObserveAfterCollapsing(level) => Some(level),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn paint_preview(rows: &mut super::DrawerRows<'_>, level: PerfOverlayLevel, text_scale_pct: u8) {
+    use super::super::perf_hud_layout::{HudLocale, paint_qam_layout_preview};
+
+    // Use the row's scroll coordinates, not the remaining visible clipped
+    // height, so layout and following focus rows never jump during a scroll.
+    let height = rows.ui.ctx().content_rect().height();
+    let width = rows.span.span();
+    if !width.is_finite() || width <= 1.0 || !height.is_finite() || height <= 1.0 {
+        return;
+    }
+    rows.caption(i18n::t!("Overlay preview"));
+    let viewport = egui::Rect::from_min_size(egui::pos2(rows.span.min, rows.y), egui::vec2(width, height));
+    let painter = rows.ui.painter().with_clip_rect(rows.clip);
+    if let Some(layout) = paint_qam_layout_preview(
+        &painter, viewport, level, f32::from(text_scale_pct) / 100.0, HudLocale::current(),
+    ) {
+        rows.y = layout.panel_rect.bottom() + 8.0 * rows.s;
+    }
 }
 
 #[cfg(test)]
@@ -93,7 +118,7 @@ mod tests {
             Some(CoveredHudState::OffPreference));
         for level in PerfOverlayLevel::ALL {
             if level.is_visible() {
-                assert!(should_observe_after_collapsing(Some(old), Some(old), Some(level)));
+                assert_eq!(preview_level(Some(old), Some(old), Some(level)), Some(level));
             }
         }
         assert_eq!(state(Some(old), Some(old), None), None);
@@ -116,7 +141,7 @@ mod tests {
             ManagedHudSession { wake: 22, ..game },
         ] {
             let current = CoveredHudVisit::new(changed, screen, Some(6), 5);
-            assert_eq!(state(current, Some(old), level), None);
+            assert_eq!(preview_level(current, Some(old), level), None);
         }
         for changed in [
             NativeQamPaintScope { instance: 9, ..screen },
@@ -134,7 +159,7 @@ mod tests {
         // A genuine new visit by the same title may show the instruction again,
         // but only its own current preference and no old observed frame.
         let reopened = CoveredHudVisit::new(game, NativeQamPaintScope { visit: 9, ..screen }, Some(7), 6).unwrap();
-        assert!(should_observe_after_collapsing(Some(reopened), Some(reopened), level));
-        assert!(!should_observe_after_collapsing(Some(reopened), Some(reopened), Some(PerfOverlayLevel::Off)));
+        assert_eq!(preview_level(Some(reopened), Some(reopened), level), level);
+        assert_eq!(preview_level(Some(reopened), Some(reopened), Some(PerfOverlayLevel::Off)), None);
     }
 }
