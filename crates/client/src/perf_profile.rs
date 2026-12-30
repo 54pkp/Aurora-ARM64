@@ -971,116 +971,147 @@ pub fn is_protected_env_key(key: &str) -> bool {
         || upper.ends_with("_NPU")
 }
 
-/// Classifies a single `KEY=VALUE` pair for LSFG-VK/SGSR or Vela frame generation.
-fn detect_framegen_env_pair(key: &str, value: &str) -> (bool, bool) {
-    let value = value.trim();
-    match key {
-        "DISABLE_LSFG_SGSR" | "DISABLE_LSFG_VK" if value == "0" => (true, false),
-        "DISABLE_VELA" if value == "0" => (false, true),
-        "ENABLE_LSFG_VK" | "ENABLE_LSFG" if is_truthy(value) => (true, false),
-        "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" if is_truthy(value) => (false, true),
-        "LSFG_PROCESS" if !value.is_empty() => (true, false),
-        "LSFG_MULTIPLIER" if !value.is_empty() && value != "0" && value != "1" => (true, false),
-        "VELA_MODE"
-            if !value.is_empty()
-                && !is_falsy(value)
+/// Keep positive and negative evidence until the final decision: a wrapper,
+/// template or inherited enable must not outrank an explicit disable.
+#[derive(Default)]
+struct FramegenRequest {
+    lsfg: bool,
+    sgsr: bool,
+    vela: bool,
+    lsfg_disabled: bool,
+    sgsr_disabled: bool,
+    vela_disabled: bool,
+}
+
+impl FramegenRequest {
+    fn observe_env(&mut self, key: &str, value: &str) {
+        let value = value.trim();
+        match key {
+            "DISABLE_LSFG_VK" => {
+                self.lsfg |= is_falsy(value);
+                self.lsfg_disabled |= is_truthy(value);
+            }
+            "DISABLE_LSFG_SGSR" => {
+                self.sgsr |= is_falsy(value);
+                self.sgsr_disabled |= is_truthy(value);
+            }
+            "ENABLE_LSFG_VK" | "ENABLE_LSFG" => {
+                self.lsfg |= is_truthy(value);
+                self.lsfg_disabled |= is_falsy(value);
+            }
+            "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" => {
+                self.vela |= is_truthy(value);
+                self.vela_disabled |= is_falsy(value);
+            }
+            "DISABLE_VELA" => {
+                self.vela |= is_falsy(value);
+                self.vela_disabled |= is_truthy(value);
+            }
+            "LSFG_PROCESS" => self.lsfg |= !value.is_empty(),
+            "LSFG_MULTIPLIER" => {
+                if let Ok(multiplier) = value.parse::<u16>() {
+                    self.lsfg |= multiplier >= 2;
+                    self.lsfg_disabled |= multiplier < 2;
+                }
+            }
+            // NPU SR alone is not frame generation. NPUFG=0 does not disable
+            // a separate Vela frame-generation opt-in.
+            "VELA_NPUFG" => self.vela |= is_truthy(value),
+            "VELA_MODE" if !value.is_empty() && !is_falsy(value)
                 && !value.eq_ignore_ascii_case("none")
-                && !value.eq_ignore_ascii_case("disabled") =>
-        {
-            (false, true)
+                && !value.eq_ignore_ascii_case("disabled") => self.vela = true,
+            _ => {}
         }
-        _ => (false, false),
+    }
+
+    fn observe_token(&mut self, token: &str) {
+        let trimmed = token.trim().trim_matches(|c| c == '"' || c == '\'');
+        if let Some((key, val)) = trimmed.split_once('=') {
+            self.observe_env(key.trim(), val.trim().trim_matches(|c| c == '"' || c == '\''));
+            return;
+        }
+        match token_basename(trimmed).to_ascii_lowercase().as_str() {
+            "lsfg-vk" | "lsfg" => self.lsfg = true,
+            "vela" | "vela-run" | "vela-launch" => self.vela = true,
+            _ => {}
+        }
+    }
+
+    fn observe_map(&mut self, existing_env: &BTreeMap<String, String>) {
+        for (key, value) in existing_env {
+            self.observe_env(key, value);
+        }
+    }
+
+    fn observe_command(&mut self, cmd: &Command) {
+        self.observe_token(&cmd.get_program().to_string_lossy());
+        for arg in cmd.get_args() {
+            let token = arg.to_string_lossy();
+            if token.trim_matches(['\'', '"']) == "%command%" { break; }
+            self.observe_token(&token);
+        }
+    }
+
+    fn active(&self) -> (bool, bool) {
+        // Preserve the prior conservative LSFG+SGSR route reservation while
+        // keeping SGSR and LSFG disables independent.
+        ((self.lsfg && !self.lsfg_disabled) || (self.sgsr && !self.sgsr_disabled),
+            self.vela && !self.vela_disabled)
     }
 }
 
 fn token_basename(raw: &str) -> &str {
     let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
-    trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed)
-}
-
-/// Inspects a single command/launch-option token for frame-generation wrapper
-/// binaries (`lsfg-vk`, `lsfg`, `vela`, `vela-run`, `vela-launch`) or inline
-/// `KEY=VALUE` env assignments (e.g. `env ENABLE_LSFG_VK=1`, `ENABLE_VELA=1`).
-fn detect_framegen_token(token: &str) -> (bool, bool) {
-    let trimmed = token.trim().trim_matches(|c| c == '"' || c == '\'');
-    if trimmed.is_empty() {
-        return (false, false);
-    }
-    if let Some((key, val)) = trimmed.split_once('=') {
-        let val = val.trim().trim_matches(|c| c == '"' || c == '\'');
-        return detect_framegen_env_pair(key.trim(), val);
-    }
-    let base = token_basename(trimmed).to_ascii_lowercase();
-    match base.as_str() {
-        "lsfg-vk" | "lsfg" => (true, false),
-        "vela" | "vela-run" | "vela-launch" => (false, true),
-        _ => (false, false),
-    }
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
 }
 
 fn detect_framegen_env(existing_env: &BTreeMap<String, String>) -> (bool, bool) {
-    let mut lsfg = false;
-    let mut vela = false;
-    for (key, value) in existing_env {
-        let (l, v) = detect_framegen_env_pair(key.as_str(), value.as_str());
-        lsfg |= l;
-        vela |= v;
-    }
-    (lsfg, vela)
+    let mut request = FramegenRequest::default();
+    request.observe_map(existing_env);
+    request.active()
 }
 
-/// Detects whether LSFG-VK/SGSR or Vela frame generation is active in `existing_env`,
-/// matching Aurora's Odin wrapper conflict detection rules.
+/// Detects whether LSFG-VK/SGSR or Vela frame generation is active in `existing_env`.
 fn has_active_framegen(existing_env: &BTreeMap<String, String>) -> bool {
     let (lsfg, vela) = detect_framegen_env(existing_env);
     lsfg || vela
 }
 
-/// Detects whether a launch `Command`'s program or arguments invoke a known
-/// frame-generation wrapper (`lsfg-vk`, `vela`, `vela-run`, `vela-launch`) or
-/// inline `env ENABLE_LSFG_VK=1` / `ENABLE_VELA=1` assignment.
+/// Detects frame-generation wrappers and inline flags; explicit disables win.
 pub fn command_has_framegen_wrapper(cmd: &Command) -> bool {
-    let prog = cmd.get_program().to_string_lossy();
-    let (l0, v0) = detect_framegen_token(&prog);
-    if l0 || v0 {
-        return true;
-    }
-    for arg in cmd.get_args() {
-        let s = arg.to_string_lossy();
-        let (l, v) = detect_framegen_token(&s);
-        if l || v {
-            return true;
+    let mut request = FramegenRequest::default();
+    request.observe_command(cmd);
+    for (key, value) in cmd.get_envs() {
+        if let Some(value) = value {
+            request.observe_env(&key.to_string_lossy(), &value.to_string_lossy());
         }
     }
-    false
+    let (lsfg, vela) = request.active();
+    lsfg || vela
 }
 
-/// Detects `(lsfg_active, vela_active, mangohud_disabled)` from a shell-style
-/// launch options string (e.g. `vela-launch %command%`, `MANGOHUD=0 %command%`).
-fn inspect_launch_options(raw: &str) -> (bool, bool, bool) {
-    let mut lsfg = false;
-    let mut vela = false;
+/// Inspect launcher tokens only, preserving unclassified enable/disable evidence
+/// for callers combining a launch option with an inherited environment.
+fn observe_launch_options(raw: &str, request: &mut FramegenRequest) -> bool {
     let mut mangohud_disabled = false;
     for token in raw.split_whitespace() {
-        // Arguments after the Steam placeholder belong to the game, not the
-        // launcher; a game flag named after a plugin isn't a second wrapper.
         if token.trim_matches(['\'', '"']) == "%command%" { break; }
-        let (l, v) = detect_framegen_token(token);
-        lsfg |= l;
-        vela |= v;
+        request.observe_token(token);
         let trimmed = token.trim_matches(|c| c == '"' || c == '\'');
         if let Some((key, val)) = trimmed.split_once('=')
             && key.trim() == "MANGOHUD"
         {
             let val = val.trim().trim_matches(|c| c == '"' || c == '\'');
-            if is_falsy(val) {
-                mangohud_disabled = true;
-            }
+            if is_falsy(val) { mangohud_disabled = true; }
         }
     }
+    mangohud_disabled
+}
+
+fn inspect_launch_options(raw: &str) -> (bool, bool, bool) {
+    let mut request = FramegenRequest::default();
+    let mangohud_disabled = observe_launch_options(raw, &mut request);
+    let (lsfg, vela) = request.active();
     (lsfg, vela, mangohud_disabled)
 }
 
@@ -1254,15 +1285,12 @@ pub fn evaluate_plugin_overlaps(input: &PluginOverlapInput<'_>) -> Vec<PluginCon
         }
     }
 
-    let (opt_lsfg, opt_vela, opt_no_mh) = input
-        .launch_options
-        .map(inspect_launch_options)
-        .unwrap_or((false, false, false));
-    let (env_lsfg, env_vela) = input.env.map(detect_framegen_env).unwrap_or((false, false));
+    let mut request = FramegenRequest::default();
+    if let Some(env) = input.env { request.observe_map(env); }
+    let opt_no_mh = input.launch_options.is_some_and(|raw| observe_launch_options(raw, &mut request));
     let env_no_mh = input.env.is_some_and(mangohud_explicitly_disabled);
 
-    let lsfg_requested = opt_lsfg || env_lsfg;
-    let vela_requested = opt_vela || env_vela;
+    let (lsfg_requested, vela_requested) = request.active();
     let lsfg_candidate = lsfg_plugin.is_some() || lsfg_requested;
     let vela_candidate = vela_plugin.is_some() || vela_requested;
     let mangohud_disabled = opt_no_mh || env_no_mh;
@@ -1871,7 +1899,11 @@ pub(crate) fn apply_profile_to_command_recording_limit(
     // parent process or reuse an environment derived for a previous launch.
     let baseline = RuntimeEnvBaseline::from(effective_command_env(cmd, base_env));
     let existing = &baseline.0;
-    let framegen_active = has_active_framegen(existing) || command_has_framegen_wrapper(cmd);
+    let mut framegen_request = FramegenRequest::default();
+    framegen_request.observe_map(existing);
+    framegen_request.observe_command(cmd);
+    let (lsfg, vela) = framegen_request.active();
+    let framegen_active = lsfg || vela;
     // Explicit removals, inherited/command values and real env-wrapper
     // operands reserve the family. An unset is not permission to reinsert.
     let reserves = |key| wrapper_reserves(key) || user_reserves_display_hint(cmd, base_env, key);
@@ -2816,6 +2848,106 @@ mod tests {
             let parsed: OverlayLevel = serde_json::from_str(json).expect(json);
             assert_eq!(parsed, expected, "json={json}");
         }
+    }
+
+    #[test]
+    fn m29yz_framegen_disable_flags_and_invalid_multiplier_restore_profile_export_and_clear_conflicts() {
+        let profile = PerformanceProfile {
+            fps_limit: FpsLimit::Fps60, allow_tearing: true,
+            scaling_filter: ScalingFilter::Fsr, sharpness: 3,
+            scaling_mode: ScalingMode::Integer, half_rate_shading: true,
+            ..Default::default()
+        };
+        let assert_restored = |env: &BTreeMap<String, String>| {
+            for (key, value) in [("MESA_VK_WSI_PRESENT_MODE", "immediate"),
+                ("WINE_FULLSCREEN_FSR", "1"), ("WINE_FULLSCREEN_FSR_STRENGTH", "2"),
+                (SCALING_MODE_HINT, "integer"), (HALF_RATE_HINT, "1")] {
+                assert_eq!(env.get(key).map(String::as_str), Some(value), "{key}");
+            }
+        };
+        for pairs in [
+            vec![("ENABLE_LSFG_VK", "1"), ("DISABLE_LSFG_VK", "TrUe")],
+            vec![("ENABLE_LSFG_VK", "1"), ("LSFG_MULTIPLIER", "1")],
+            vec![("ENABLE_LSFG", "1"), ("ENABLE_LSFG_VK", "OFF")],
+            vec![("ENABLE_VELA", "1"), ("DISABLE_VELA", "YES")],
+            vec![("ENABLE_VELA", "1"), ("VELA_ENABLED", "false")],
+            vec![("LSFG_MULTIPLIER", "abc")], vec![("LSFG_MULTIPLIER", "-2")],
+            vec![("LSFG_MULTIPLIER", "0")],
+            vec![("DISABLE_LSFG_SGSR", "TRUE")],
+            vec![("VELA_NPUSR", "1"), ("VELA_NPUFG", "0")],
+        ] {
+            let base: BTreeMap<String, String> = pairs.iter()
+                .map(|(k,v)| (k.to_string(), v.to_string())).collect();
+            let raw = format!("{} %command%", pairs.iter().map(|(k,v)| format!("{k}={v}"))
+                .collect::<Vec<_>>().join(" "));
+            assert_restored(&export_env(&profile, &base));
+            assert_eq!(scaling_launch_route_for_options(ScalingFilter::Fsr, Some(&raw)),
+                ScalingLaunchRoute::FsrRequest, "{raw}");
+            assert!(evaluate_plugin_overlaps(&PluginOverlapInput {
+                launch_options: Some(&raw), env: Some(&base), profile, ..Default::default()
+            }).is_empty(), "{raw}");
+        }
+        // Inherited positive plus per-game wrapper disable must be decided jointly.
+        let inherited = BTreeMap::from([("ENABLE_LSFG_VK".to_owned(), "1".to_owned())]);
+        for deny in ["DISABLE_LSFG_VK=1", "DISABLE_LSFG_VK=true", "LSFG_MULTIPLIER=1",
+            "ENABLE_LSFG_VK=NO"] {
+            let raw = format!("{deny} %command%");
+            assert!(evaluate_plugin_overlaps(&PluginOverlapInput {
+                launch_options: Some(&raw), env: Some(&inherited), profile, ..Default::default()
+            }).is_empty());
+            let mut cmd = Command::new("env");
+            cmd.args([deny, "lsfg-vk", "/path/to/game"]);
+            assert!(!command_has_framegen_wrapper(&cmd));
+            apply_profile_to_command_with(&mut cmd, &profile, &inherited, &[], None);
+            let assigned = cmd_env_map(&cmd).into_iter().filter_map(|(key, value)| value.map(|v| (key, v))).collect();
+            assert_restored(&assigned);
+        }
+        let mut disabled = Command::new("lsfg-vk");
+        disabled.env("DISABLE_LSFG_VK", "On");
+        assert!(!command_has_framegen_wrapper(&disabled));
+        apply_profile_to_command_with(&mut disabled, &profile, &inherited, &[], None);
+        let assigned = cmd_env_map(&disabled).into_iter().filter_map(|(key, value)| value.map(|v| (key, v))).collect();
+        assert_restored(&assigned);
+
+        for raw in ["6", "8", "300"] {
+            let env = BTreeMap::from([("LSFG_MULTIPLIER".to_owned(), raw.to_owned()),
+                ("VELA_NPUSR".to_owned(), "1".to_owned())]);
+            assert_eq!(detect_framegen_env(&env), (true, false));
+            let exported = export_env(&profile, &env);
+            assert!(!exported.contains_key("WINE_FULLSCREEN_FSR"));
+            assert!(!exported.contains_key("MESA_VK_WSI_PRESENT_MODE"));
+            assert!(!exported.contains_key("VELA_NPUSR"));
+            assert_eq!(scaling_launch_route_for_options(ScalingFilter::Fsr,
+                Some(&format!("LSFG_MULTIPLIER={raw} VELA_NPUSR=1 %command%"))),
+                ScalingLaunchRoute::FrameGeneration);
+        }
+        for value in ["0", "FALSE", "no", "Off"] {
+            for (key, expected) in [("DISABLE_LSFG_VK", (true, false)),
+                ("DISABLE_LSFG_SGSR", (true, false)), ("DISABLE_VELA", (false, true))] {
+                let env = BTreeMap::from([(key.to_owned(), value.to_owned())]);
+                assert_eq!(detect_framegen_env(&env), expected);
+            }
+        }
+        assert_eq!(detect_framegen_env(&BTreeMap::from([
+            ("ENABLE_LSFG_VK".into(), "1".into()),
+            ("DISABLE_LSFG_SGSR".into(), "true".into()),
+        ])), (true, false));
+        // A true second provider still warrants a warning, while its explicit
+        // disable must prevent a false DualFrameGen warning.
+        let notices = evaluate_plugin_overlaps(&PluginOverlapInput {
+            env: Some(&inherited), launch_options: Some("ENABLE_VELA=1 %command%"),
+            profile, ..Default::default()
+        });
+        assert!(notices.iter().any(|n| n.kind == PluginConflictKind::DualFrameGen
+            && n.severity == PluginConflictSeverity::Warning));
+        let notices = evaluate_plugin_overlaps(&PluginOverlapInput {
+            env: Some(&inherited), launch_options: Some("ENABLE_VELA=1 DISABLE_VELA=TRUE %command%"),
+            profile, ..Default::default()
+        });
+        assert!(notices.iter().all(|n| n.kind != PluginConflictKind::DualFrameGen));
+        let integer = PerformanceProfile { scaling_filter: ScalingFilter::Integer, ..profile };
+        let env = BTreeMap::from([("LSFG_MULTIPLIER".to_owned(), "0".to_owned())]);
+        assert_eq!(export_env(&integer, &env).get("WINE_FULLSCREEN_INTEGER_SCALING").map(String::as_str), Some("1"));
     }
 
     #[test]
