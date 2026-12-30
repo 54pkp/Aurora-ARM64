@@ -1160,6 +1160,7 @@ struct WifiVisitInventory {
     actions: WifiVisitActions,
     prior_actions: WifiVisitActions,
     pressed_actions: WifiVisitActions,
+    connected_press_current: bool,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1169,6 +1170,69 @@ struct WifiVisitActions {
     disconnect: Option<u64>,
     forget_epoch: Option<u64>,
     forget_active_ticket: Option<u64>,
+    connected_card: Option<ConnectedWifiCard>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ConnectedWifiCard {
+    row: Id,
+    scan_epoch: u64,
+    association: Option<u64>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnectedWifiGesture { Other, Stale, Open(u64) }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn connected_wifi_gesture(
+    inventory: &WifiVisitInventory, scope: RadioSettingsVisit, pointer: bool,
+    row: Id, origin: &WifiOrigin, rendered_connected: bool,
+) -> ConnectedWifiGesture {
+    let (presented, previous) = if pointer {
+        (inventory.pressed_actions.connected_card, inventory.pressed.as_ref())
+    } else {
+        (inventory.prior_actions.connected_card, Some(&inventory.prior_rows))
+    };
+    let presented = presented.filter(|card| card.row == row);
+    if !rendered_connected && presented.is_none() { return ConnectedWifiGesture::Other; }
+    // A row that used to be connected never falls through to reconnect or
+    // password handling. The A edge needs the previous frame; the pointer
+    // edge additionally needs the same card on every held frame.
+    let contiguous = if pointer { inventory.connected_press_current } else {
+        inventory.prior_frame.and_then(|n| n.checked_add(1)) == Some(inventory.action_frame)
+    };
+    if inventory.scope != scope || !rendered_connected || !contiguous
+        || !wifi_pressed_matches(previous, row, origin)
+        || !wifi_pressed_matches(Some(&inventory.rows), row, origin)
+        || presented != inventory.actions.connected_card
+    {
+        return ConnectedWifiGesture::Stale;
+    }
+    presented.and_then(|card| card.association).map_or(ConnectedWifiGesture::Stale, ConnectedWifiGesture::Open)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+pub(super) struct WifiDetailsOrigin {
+    scope: RadioSettingsVisit,
+    ap: WifiOrigin,
+    association: u64,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn connected_wifi_card(status: &crate::bigpicture::system::SystemStatus) -> Option<ConnectedWifiCard> {
+    let live = &status.controls;
+    let index = unique_wifi_index(&live.wifi_networks, |ap| ap.in_use)?;
+    let net = &live.wifi_networks[index];
+    let origin = WifiOrigin::ap(net, &live.wifi_networks);
+    let association = (origin.confirmed_active(&live.wifi_networks)
+        && status.visible_wifi_link() == default_network_details::Wifi::Connected
+        && live.radios.wifi == crate::bigpicture::system::RadioState::On)
+        .then(|| live.connected_details_association(&net.bssid)).flatten();
+    Some(ConnectedWifiCard { row: wifi_row(&wifi_ap_key(index, &net.bssid)),
+        scan_epoch: live.wifi_scan_epoch, association })
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1203,12 +1267,24 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
     let disconnect = live.wifi_disconnect_ticket();
     let forget_active_ticket = forget_epoch.and_then(|_| unique_wifi_index(&live.saved_wifi, |p| p.active))
         .and(disconnect);
-    let actions = WifiVisitActions { retry, disconnect, forget_epoch, forget_active_ticket };
+    let connected_card = (bp.is_steam_skin() && !bp.in_game())
+        .then(|| connected_wifi_card(&bp.sys_status)).flatten();
+    let actions = WifiVisitActions { retry, disconnect, forget_epoch, forget_active_ticket, connected_card };
     let explicit_return = bp.settings.last_row_index.is_none() &&
         bp.focus.current.is_some() && bp.preferred == bp.focus.current &&
         bp.settings.last_focus == bp.focus.current;
-    let reconcile = |id: Id| old.as_ref().and_then(|v|
-        wifi_refreshed_focus(id, &v.rows, &live.wifi_networks, &live.saved_wifi));
+    let reconcile = |id: Id| old.as_ref().and_then(|v| {
+        let target = wifi_refreshed_focus(id, &v.rows, &live.wifi_networks, &live.saved_wifi);
+        if let Some(previous) = v.actions.connected_card.filter(|card| card.row == id)
+            && connected_card.is_none_or(|current| current.row != id)
+            && (bp.focus.controller_press_on(id) || !connected_card.is_some_and(|current|
+                current.association.is_some() && current.association == previous.association
+                    && target == Some(current.row)))
+        {
+            return Some(network_details::entry_id());
+        }
+        target
+    });
     let (target, last_target) = if bp.settings.wifi_modal.is_none() && !explicit_return {
         (bp.focus.current.and_then(&reconcile), bp.settings.last_focus.and_then(&reconcile))
     } else { (None, None) };
@@ -1239,15 +1315,19 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
         if v.action_frame == frame { v.prior_frame } else { Some(v.action_frame) });
     let continuous = old.as_ref().is_some_and(|v|
         v.action_frame == frame || v.action_frame.checked_add(1) == Some(frame));
-    let (mut pressed, pressed_frame, pressed_actions) = if press {
+    let (mut pressed, pressed_frame, pressed_actions, connected_press_current) = if press {
         if old.as_ref().is_some_and(|v| v.pressed_frame == Some(frame)) {
-            old.map(|v| (v.pressed, Some(frame), v.pressed_actions)).unwrap_or_default()
+            old.map(|v| (v.pressed, Some(frame), v.pressed_actions, v.connected_press_current)).unwrap_or_default()
         } else {
-            (old.map(|v| v.rows), Some(frame), prior_actions)
+            (old.map(|v| v.rows), Some(frame), prior_actions, prior_actions.connected_card.is_some())
         }
     } else if held || release {
-        old.map(|v| (v.pressed, v.pressed_frame, v.pressed_actions)).unwrap_or_default()
-    } else { (None, None, WifiVisitActions::default()) };
+        old.map(|v| (v.pressed, v.pressed_frame, v.pressed_actions, v.connected_press_current)).unwrap_or_default()
+    } else { (None, None, WifiVisitActions::default(), false) };
+    // Keep the original connected row as a tombstone for release even after
+    // losing its proof. Otherwise an old press can become a connect action.
+    let connected_press_current = connected_press_current && continuous
+        && pressed_actions.connected_card == actions.connected_card;
     // A disappearing/replaced row or lost authorization during a held press
     // cannot come back to life if the inventory later looks the same again.
     if let Some(pressed) = pressed.as_mut() {
@@ -1256,7 +1336,7 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
     // Temp data is per viewport/visit and never saved or sent.
     ctx.data_mut(|d| d.insert_temp(key, WifiVisitInventory {
         scope, rows, prior_rows, prior_frame, pressed, pressed_frame, action_frame: frame,
-        actions, prior_actions, pressed_actions,
+        actions, prior_actions, pressed_actions, connected_press_current,
     }));
 }
 
@@ -1268,6 +1348,42 @@ fn wifi_pointer_target(ctx: &egui::Context, id: Id, origin: &WifiOrigin) -> bool
     let key = wifi_inventory_key(ctx);
     ctx.data(|d| d.get_temp::<WifiVisitInventory>(key))
         .is_some_and(|v| wifi_pressed_matches(v.pressed.as_ref(), id, origin))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn activate_connected_wifi_card(
+    bp: &mut BigPicture, ctx: &egui::Context, scope: RadioSettingsVisit,
+    row: Id, origin: &WifiOrigin, rendered_connected: bool,
+) -> bool {
+    if !network_details_root(bp) || network_details_open(bp) || bp.in_game() { return true; }
+    let key = wifi_inventory_key(ctx);
+    // Pointer-click dispatch is separate from button A and carries a down snapshot.
+    let pointer = ctx.input(|i| i.pointer.primary_released());
+    let gesture = ctx.data(|d| d.get_temp::<WifiVisitInventory>(key)).map_or(
+        if rendered_connected { ConnectedWifiGesture::Stale } else { ConnectedWifiGesture::Other },
+        |inventory| connected_wifi_gesture(&inventory, scope, pointer, row, origin, rendered_connected),
+    );
+    let association = match gesture {
+        ConnectedWifiGesture::Other => return false,
+        ConnectedWifiGesture::Stale => None,
+        ConnectedWifiGesture::Open(epoch) => {
+            let current = connected_wifi_card(&bp.sys_status);
+            (current.is_some_and(|card| card.row == row && card.association == Some(epoch))
+                && origin.confirmed_active(&bp.sys_status.controls.wifi_networks)).then_some(epoch)
+        }
+    };
+    if let Some(association) = association {
+        let parent = WifiDetailsOrigin { scope, ap: origin.clone(), association };
+        if enter_connected_wifi_details(bp, row, parent) {
+            ctx.request_repaint();
+            return true;
+        }
+    }
+    // This is only a focus destination. A fresh action on the existing entry
+    // can open Details, but the stale AP gesture never opens a different row.
+    reveal_network_return(bp, network_details::entry_id());
+    ctx.request_repaint();
+    true
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -7442,6 +7558,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             ctx,
         );
         let scope = RadioSettingsVisit::current(bp, f, ctx);
+        restore_connected_wifi_return(bp, scope, steam_launcher && !hide_host);
         reconcile_wifi_inventory(bp, ctx, scope);
         let ctrl = &bp.sys_status.controls;
         let now = Instant::now();
@@ -7638,6 +7755,9 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                 } else { in_use },
                 act: act(move |bp, f, ctx| {
                     if !radio_settings_action(bp, f, ctx, INTERNET, scope) { return; }
+                    if steam_launcher && activate_connected_wifi_card(bp, ctx, scope, row_id, &origin, in_use) {
+                        return;
+                    }
                     if !wifi_pointer_target(ctx, row_id, &origin) {
                         restore_wifi_origin(bp, &WifiOrigin::Scan); return;
                     }
@@ -11633,13 +11753,46 @@ pub(super) fn enter_network_details(bp: &mut BigPicture) -> bool {
     if !bp.settings.network_details.enter(eligible, row_index, pos, target) {
         return false;
     }
+    begin_network_details_transition(bp);
+    true
+}
+
+fn begin_network_details_transition(bp: &mut BigPicture) {
     let visit=network_details_visit(bp);
     bp.settings.network_details.bind_visit(visit);
     bp.settings.network_transition_focus = Some((network_details::back_id(), Some(0)));
     let scroller = bp.scroller("network-details");
     scroller.pos = 0.0;
     scroller.target = 0.0;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn enter_connected_wifi_details(bp: &mut BigPicture, row: Id, origin: WifiDetailsOrigin) -> bool {
+    if !network_details_root(bp) || bp.in_game() { return false; }
+    let rows = bp.scroller("rows");
+    let (pos, target) = (rows.pos, rows.target);
+    if !bp.settings.network_details.enter_connected(row, origin, pos, target) { return false; }
+    begin_network_details_transition(bp);
     true
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn reveal_network_return(bp: &mut BigPicture, row: Id) {
+    bp.focus.take_press();
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = None;
+    restore_modal_origin(bp, row);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn restore_connected_wifi_return(bp: &mut BigPicture, scope: RadioSettingsVisit, eligible: bool) {
+    let Some(origin) = bp.settings.network_details.take_connected_return() else { return };
+    let current = connected_wifi_card(&bp.sys_status);
+    let scan = &bp.sys_status.controls.wifi_networks;
+    let row = current.filter(|card| eligible && origin.scope == scope
+        && card.association == Some(origin.association) && origin.ap.confirmed_active(scan))
+        .map_or_else(network_details::entry_id, |card| card.row);
+    reveal_network_return(bp, row);
 }
 
 pub(super) fn close_network_details(bp: &mut BigPicture) -> bool {
@@ -11647,8 +11800,13 @@ pub(super) fn close_network_details(bp: &mut BigPicture) -> bool {
         return false;
     }
     let Some(parent) = bp.settings.network_details.back() else { return false };
-    bp.settings.network_transition_focus = Some((parent.row, parent.row_index));
-    bp.settings.rows_paused = Some(parent.row);
+    // Default to the stable entry until the root has its current account,
+    // viewport and scan witnesses. Only the rebuilt root may restore an AP.
+    let (row, index) = if bp.settings.network_details.has_connected_origin() {
+        (network_details::entry_id(), None)
+    } else { (parent.row, parent.row_index) };
+    bp.settings.network_transition_focus = Some((row, index));
+    bp.settings.rows_paused = Some(row);
     let scroller = bp.scroller("rows");
     scroller.pos = parent.scroll;
     scroller.target = parent.scroll_target;
@@ -12133,7 +12291,7 @@ fn draw_cached_network_details_with_ipv6(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     snapshot: &network_details::CachedNetwork<'_>, ipv6: Option<network_details::CachedIpv6>,
     ethernet: Option<&crate::bigpicture::system::net_diag::EthernetReadback>,
-    route_readouts: Option<(Option<u64>, Option<net_diag::WifiLinkRates>, [Option<String>; 2])>,
+    route_readouts: Option<(Option<u64>, Option<net_diag::WifiLinkRates>, network_details::DefaultRouteDetails<String>)>,
 ) {
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
@@ -12158,11 +12316,11 @@ fn draw_cached_network_details_with_ipv6(
     // Global route evidence is independent of the selected Wi-Fi readout.
     let (wifi_rate_kbps, wifi_directional_rates) = route_readouts.as_ref()
         .map(|(legacy, directions, _)| (*legacy, *directions)).unwrap_or_default();
-    let default_interfaces = route_readouts.as_ref()
-        .map(|(_, _, interfaces)| interfaces.each_ref().map(Option::as_deref));
-    let body_result = network_details::draw_with_default_route_interfaces(ui, &mut bp.focus, body,
+    let default_routes = route_readouts.as_ref()
+        .map(|(_, _, routes)| routes.each_ref().map(|(interface, absent)| (interface.as_deref(), *absent)));
+    let body_result = network_details::draw_with_default_routes(ui, &mut bp.focus, body,
         egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page,
-        snapshot, ipv6, ethernet, wifi_rate_kbps, wifi_directional_rates, default_interfaces);
+        snapshot, ipv6, ethernet, wifi_rate_kbps, wifi_directional_rates, default_routes);
     if body_result.action == Some(network_details::DetailsAction::Back) {
         if close_network_details(bp) {
             ui.ctx().request_repaint();
@@ -12258,7 +12416,7 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
         let wifi_directional_rates = readback.and_then(|group| group.network.detail.directional_link_rates);
         let route_readouts = (!f.app.demo && !f.app.exiting).then(|| (
             wifi_rate_kbps, wifi_directional_rates,
-            control.default_route_interfaces().map(|iface| iface.map(str::to_owned)),
+            control.default_route_details().map(|(interface, absent)| (interface.map(str::to_owned), absent)),
         ));
         draw_cached_network_details_with_ipv6(bp, ui, f.view, f.pad, f.s, &snapshot,
             Some(ipv6), ethernet.as_ref(), route_readouts);
@@ -13206,7 +13364,7 @@ mod wave8_settings_tests {
         let mut inventory = WifiVisitInventory {
             scope, rows: rows.clone(), prior_rows: rows.clone(), prior_frame: Some(6),
             pressed: Some(rows.clone()), pressed_frame: Some(6), action_frame: 7,
-            actions, prior_actions: actions, pressed_actions: actions,
+            actions, prior_actions: actions, pressed_actions: actions, connected_press_current: false,
         };
         for pointer in [false, true] {
             assert!(wifi_forget_presented(&inventory, scope, pointer, id, &origin, evidence));
@@ -13264,13 +13422,157 @@ mod wave8_settings_tests {
     }
 
     #[test]
+    fn m29yr_connected_card_old_release_cannot_become_a_connect_gesture() {
+        let scope = wifi_synthetic_visit();
+        let ap = net_diag::WifiNetwork { ssid: "same-name-fixture".into(), bssid: "02:00:00:00:00:17".into(),
+            security: net_diag::WifiSecurity::Wpa2, signal: None, band: Default::default(),
+            in_use: true, saved: false, saved_uuid: None };
+        let rows = wifi_inventory(std::slice::from_ref(&ap), &[]);
+        let (row, origin) = &rows[0];
+        let actions = WifiVisitActions { connected_card: Some(ConnectedWifiCard {
+            row: *row, scan_epoch: 6, association: Some(12),
+        }), ..Default::default() };
+        // A and pointer release both carry the actual previous row and proof.
+        let mut inv = WifiVisitInventory {
+            scope, rows: rows.clone(), prior_rows: rows.clone(), prior_frame: Some(7),
+            pressed: Some(rows.clone()), pressed_frame: Some(7), action_frame: 8,
+            actions, prior_actions: actions, pressed_actions: actions, connected_press_current: true,
+        };
+        for pointer in [false, true] {
+            assert_eq!(connected_wifi_gesture(&inv, scope, pointer, *row, origin, true), ConnectedWifiGesture::Open(12));
+            assert_eq!(connected_wifi_gesture(&inv, scope, pointer, *row, origin, false), ConnectedWifiGesture::Stale);
+        }
+        inv.connected_press_current = false;
+        assert_eq!(connected_wifi_gesture(&inv, scope, true, *row, origin, true), ConnectedWifiGesture::Stale);
+        inv.prior_frame = Some(6);
+        assert_eq!(connected_wifi_gesture(&inv, scope, false, *row, origin, true), ConnectedWifiGesture::Stale);
+        inv.prior_actions = WifiVisitActions::default();
+        assert_eq!(connected_wifi_gesture(&inv, scope, false, *row, origin, false), ConnectedWifiGesture::Other);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m29yr_connected_wifi_card_opens_readonly_details_and_restores_origin() {
+        use crate::bigpicture::system::SystemMonitor;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(660.0, 420.0));
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || for scale in [1.0, 1.5] {
+                let mut bp = BigPicture::default();
+                bp.system = SystemMonitor::offline_test_monitor();
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.open(Page::Settings, 1.0);
+                bp.settings.section = INTERNET;
+                let scope = RadioSettingsVisit { page_epoch: bp.page_focus_epoch, ..wifi_synthetic_visit() };
+                let ssid = "合成 Étage-012345678测试网".to_owned();
+                assert_eq!(ssid.len(), 32, "full byte-length SSID fixture");
+                let a = net_diag::WifiNetwork { ssid: ssid.clone(), bssid: "02:00:00:00:00:12".into(),
+                    security: net_diag::WifiSecurity::Wpa2, signal: Some(75), band: Default::default(),
+                    in_use: true, saved: false, saved_uuid: None };
+                let b = net_diag::WifiNetwork { bssid: "02:00:00:00:00:34".into(), in_use: false, ..a.clone() };
+                let scan_ab = [a.clone(), b.clone()];
+                let scan_ba = [b.clone(), a.clone()];
+                let origin = WifiOrigin::ap(&a, &scan_ab);
+                let old_row = wifi_row(&wifi_ap_key(0, &a.bssid));
+                let moved_row = wifi_row(&wifi_ap_key(1, &a.bssid));
+                let observe = |bp: &mut BigPicture, scan: &[net_diag::WifiNetwork], peer, activation| {
+                    bp.sys_status = bp.system.seed_offline_connected_card(scan.to_vec(), peer, activation);
+                    assert_eq!(bp.sys_status.controls.wifi_disconnect_ticket(), None, "SSH write guard preserved");
+                };
+                observe(&mut bp, &scan_ab, Some(&a.bssid), 6);
+
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, (100.0 * scale) as u8);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let bounds = Rect::from_min_size(pos2(180.0, 76.0), vec2(245.0, 70.0 * scale));
+                let center = bounds.center();
+                let mut frame = |bp: &mut BigPicture, row, confirm, pointer: Option<bool>| {
+                    let events = pointer.map_or_else(Vec::new, |pressed| vec![egui::Event::PointerMoved(center),
+                        egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary,
+                            pressed, modifiers: egui::Modifiers::NONE }]);
+                    let mut activated = false;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, focused: true,
+                        ..Default::default() }, |ui| {
+                        bp.focus.begin(ui, None, confirm);
+                        apply_network_transition_focus(bp);
+                        restore_connected_wifi_return(bp, scope, true);
+                        reconcile_wifi_inventory(bp, ui.ctx(), scope);
+                        ui.painter().with_clip_rect(bounds).text(bounds.left_center(), Align2::LEFT_CENTER,
+                            steam_wifi_card_title(&ssid, None), w::font(18.0 * scale), egui::Color32::WHITE);
+                        let hit = bp.focus.item(ui, row, bounds, bounds, Place::Page);
+                        if hit.activated {
+                            let connected = origin.confirmed_active(&bp.sys_status.controls.wifi_networks);
+                            assert!(activate_connected_wifi_card(bp, ui.ctx(), scope, row, &origin, connected));
+                            activated = true;
+                        }
+                    });
+                    textures.finish(&mut out);
+                    assert!(bp.settings.wifi_modal.is_none(), "no password modal or write");
+                    assert!(!bp.system.queued_network_reads().2, "fake worker saw no Wi-Fi action");
+                    activated
+                };
+
+                // Paint, press A from the previous frame, and use the same
+                // B-close implementation as the ordinary Network Details entry.
+                bp.focus.current = Some(old_row);
+                bp.scroller("rows").pos = 31.0;
+                bp.scroller("rows").target = 48.0;
+                assert!(!frame(&mut bp, old_row, false, None));
+                assert!(frame(&mut bp, old_row, true, None));
+                assert!(network_details_open(&bp));
+                assert!(bp.settings.network_details.has_connected_origin());
+                apply_network_transition_focus(&mut bp);
+                assert_eq!(bp.focus.current, Some(network_details::back_id()));
+                observe(&mut bp, &scan_ba, Some(&a.bssid), 6);
+                assert!(close_network_details(&mut bp));
+                assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (31.0, 48.0));
+                assert!(!frame(&mut bp, moved_row, true, None), "closing cannot reopen");
+                assert_eq!(bp.focus.current, Some(moved_row), "return to the exact AP after row reordering");
+                assert!(bp.focus.moved);
+
+                // A true down/up on the restored card also opens read-only.
+                assert!(!frame(&mut bp, moved_row, false, Some(true)));
+                assert!(frame(&mut bp, moved_row, false, Some(false)));
+                assert!(network_details_open(&bp));
+                let scan_roamed = [net_diag::WifiNetwork { in_use: true, ..b.clone() },
+                    net_diag::WifiNetwork { in_use: false, ..a.clone() }];
+                observe(&mut bp, &scan_roamed, Some(&b.bssid), 7);
+                assert!(close_network_details(&mut bp));
+                assert!(!frame(&mut bp, moved_row, false, None));
+                assert_eq!(bp.focus.current, Some(network_details::entry_id()), "same SSID is not the original AP");
+
+                // Lose the proof mid-hold and restore the original AP. The
+                // old pointer chain must stay retired, not activate or join.
+                observe(&mut bp, &scan_ba, Some(&a.bssid), 8);
+                assert!(!frame(&mut bp, moved_row, false, None));
+                assert!(!frame(&mut bp, moved_row, false, Some(true)));
+                observe(&mut bp, &scan_ba, None, 8);
+                assert!(!frame(&mut bp, moved_row, false, None));
+                observe(&mut bp, &scan_ba, Some(&a.bssid), 8);
+                assert!(frame(&mut bp, moved_row, false, Some(false)), "stale tap reached the guard");
+                assert!(!network_details_open(&bp));
+                assert_eq!(bp.focus.current, Some(network_details::entry_id()));
+
+                // Now a new A can enter; the logical visit owns the return,
+                // including account/login and viewport in the real scope.
+                bp.focus.current = Some(moved_row);
+                assert!(frame(&mut bp, moved_row, true, None));
+                assert!(close_network_details(&mut bp));
+                apply_network_transition_focus(&mut bp);
+                restore_connected_wifi_return(&mut bp, RadioSettingsVisit { login_epoch: 23, ..scope }, true);
+                assert_eq!(bp.focus.current, Some(network_details::entry_id()));
+            });
+        }
+    }
+
+    #[test]
     fn w52_wifi_gesture_rejects_a_retry_or_disconnect_replaced_since_press() {
         let scope = wifi_synthetic_visit();
         let earlier = WifiVisitActions { retry: Some(11), disconnect: Some(21), ..Default::default() };
         let refreshed = WifiVisitActions { retry: Some(12), disconnect: Some(22), ..Default::default() };
         let mut inventory = WifiVisitInventory {
             scope, rows: Vec::new(), prior_rows: Vec::new(), prior_frame: Some(6), pressed: None, pressed_frame: Some(6), action_frame: 7,
-            actions: refreshed, prior_actions: earlier, pressed_actions: earlier,
+            actions: refreshed, prior_actions: earlier, pressed_actions: earlier, connected_press_current: false,
         };
         for pointer in [false, true] {
             assert_eq!(wifi_gesture_ticket(&inventory, scope, pointer, |a| a.retry), None);
@@ -13339,6 +13641,7 @@ mod wave8_settings_tests {
                 scope,rows:rows.clone(),prior_rows:rows.clone(),prior_frame:frame.checked_sub(1),pressed:Some(ambiguous),pressed_frame:Some(frame),
                 action_frame: frame, actions: WifiVisitActions::default(),
                 prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default(),
+                connected_press_current: false,
             }));
             assert!(!wifi_pointer_target(ctx,id,&origin));
             ctx.data_mut(|d|d.remove::<WifiVisitInventory>(key));

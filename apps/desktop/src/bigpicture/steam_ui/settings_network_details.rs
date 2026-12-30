@@ -44,6 +44,8 @@ pub(super) struct ReturnFocus {
 pub(super) struct Navigation {
     parent: Option<ReturnFocus>,
     visit: Option<(u64,u64)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    connected_origin: Option<super::system::WifiDetailsOrigin>,
 }
 
 fn finite_scroll(value: f32) -> f32 {
@@ -73,7 +75,32 @@ impl Navigation {
             scroll: finite_scroll(scroll),
             scroll_target: finite_scroll(scroll_target),
         });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.connected_origin = None; }
         true
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn enter_connected(&mut self, row: Id, origin: super::system::WifiDetailsOrigin,
+        scroll: f32, scroll_target: f32,
+    ) -> bool {
+        if !self.enter(true, None, scroll, scroll_target) { return false; }
+        if let Some(parent) = &mut self.parent { parent.row = row; }
+        self.connected_origin = Some(origin);
+        true
+    }
+
+    pub(super) fn has_connected_origin(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.connected_origin.is_some() }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { false }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn take_connected_return(&mut self) -> Option<super::system::WifiDetailsOrigin> {
+        if self.is_open() { return None; }
+        self.connected_origin.take()
     }
 
     pub(super) fn bind_visit(&mut self, visit: (u64,u64)) {
@@ -91,6 +118,8 @@ impl Navigation {
     pub(super) fn clear(&mut self) {
         self.parent = None;
         self.visit = None;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.connected_origin = None; }
     }
 }
 
@@ -180,14 +209,20 @@ fn valid_interface(device: Option<&str>) -> Option<&str> {
     device.filter(|name| super::super::system::net_diag::is_valid_net_device(name))
 }
 
-fn default_route_readouts(interfaces: [Option<&str>; 2]) -> [Readout; 2] {
+/// (Verified interface, proved absence). Neither value means Unknown.
+pub(super) type DefaultRouteDetails<T> = [(Option<T>, bool); 2];
+
+fn default_route_readouts(routes: DefaultRouteDetails<&str>) -> [Readout; 2] {
     let label = t!("Default route");
-    // Global defaults are independent observations; show only well-formed
-    // interface names and never promote an interface into Wi-Fi reachability.
-    let interfaces = interfaces.map(valid_interface);
+    // Display evidence only. In particular, no default is not link-down
+    // evidence and does not suppress independently verified LAN data.
+    let values = routes.map(|(interface, absent)| {
+        if interface.is_none() && absent { Some(t!("None")) }
+        else { valid_interface(interface) }
+    });
     [
-        readout("default-iface4", route_label(label, "IPv4"), interfaces[0]),
-        readout("default-iface6", route_label(label, "IPv6"), interfaces[1]),
+        readout("default-iface4", route_label(label, "IPv4"), values[0]),
+        readout("default-iface6", route_label(label, "IPv6"), values[1]),
     ]
 }
 
@@ -945,12 +980,13 @@ pub(super) fn draw_with_ipv6(
     ethernet: Option<&EthernetReadback>,
     wifi_rate_kbps: Option<u64>,
 ) -> BodyResult {
-    draw_with_default_route_interfaces(
+    draw_with_default_routes(
         ui, focus, clip, span, start_y, scale, active, place,
         snapshot, ipv6, ethernet, wifi_rate_kbps, None, None,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_with_default_route_interfaces(
     ui: &Ui,
@@ -968,13 +1004,35 @@ pub(super) fn draw_with_default_route_interfaces(
     wifi_directional_rates: Option<WifiLinkRates>,
     default_interfaces: Option<[Option<&str>; 2]>,
 ) -> BodyResult {
+    draw_with_default_routes(ui, focus, clip, span, start_y, scale, active, place, snapshot,
+        ipv6, ethernet, wifi_rate_kbps, wifi_directional_rates,
+        default_interfaces.map(|families| families.map(|interface| (interface, false))))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_with_default_routes(
+    ui: &Ui,
+    focus: &mut Focus,
+    clip: Rect,
+    span: Rangef,
+    start_y: f32,
+    scale: f32,
+    active: bool,
+    place: Place,
+    snapshot: &CachedNetwork<'_>,
+    ipv6: Option<CachedIpv6>,
+    ethernet: Option<&EthernetReadback>,
+    wifi_rate_kbps: Option<u64>,
+    wifi_directional_rates: Option<WifiLinkRates>,
+    default_routes: Option<DefaultRouteDetails<&str>>,
+) -> BodyResult {
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
     let active = active && ui.is_enabled();
     // clip gates pointer input only; a covered page must not consume controller A.
     let mut passive = Focus::default();
     let focus = if active { focus } else { &mut passive };
-    if active && let Some(target)=retired_route_focus(focus.current,ipv6.is_some(),ethernet,default_interfaces.is_some()){
+    if active && let Some(target)=retired_route_focus(focus.current,ipv6.is_some(),ethernet,default_routes.is_some()){
         // Drop the press aimed at a vanished readout; the safe fallback is
         // navigation only and does not activate Back or any network operation.
         focus.take_press();
@@ -998,12 +1056,12 @@ pub(super) fn draw_with_default_route_interfaces(
     let wifi_owner = current_routes(snapshot).and(ipv6).and_then(|sample| sample.device);
     let wired_owner = ethernet.filter(|sample| ethernet_has_link(sample.status))
         .and_then(|sample| sample.routes.as_ref()?.device.as_deref());
-    let defaults = default_interfaces.unwrap_or_default();
+    let defaults = default_routes.unwrap_or_default().map(|(interface, _)| interface);
     for mut readout in [status, ssid, ipv4, gateway].into_iter()
         .chain(extended.into_iter().flatten())
         .chain([dns, wifi_rate_readout(snapshot, wifi_rate_kbps, wifi_directional_rates)])
         .chain(ethernet.into_iter().flat_map(ethernet_readouts))
-        .chain(default_interfaces.into_iter().flat_map(default_route_readouts))
+        .chain(default_routes.into_iter().flat_map(default_route_readouts))
         .chain([clock])
     {
         let owner = link_readout_owner(readout.key, wifi_owner, wired_owner);
@@ -1342,8 +1400,8 @@ mod tests {
             gateway: Some("fe80::1".parse().unwrap()), device: Some("wlan-fixture") };
         assert_eq!(project_ipv6(&wifi, v6)[0].value, "fe80::17%wlan-fixture/64");
         assert_eq!(project_ipv6(&wifi, v6)[1].value, "fe80::1%wlan-fixture");
-        assert_eq!(default_route_readouts([Some("eth-other"), Some("wlan-fixture")])[0].value, "eth-other");
-        assert_eq!(default_route_readouts([Some("eth-other"), Some("wlan-fixture")])[1].value, "wlan-fixture");
+        assert_eq!(default_route_readouts([(Some("eth-other"), false), (Some("wlan-fixture"), false)])[0].value, "eth-other");
+        assert_eq!(default_route_readouts([(Some("eth-other"), false), (Some("wlan-fixture"), false)])[1].value, "wlan-fixture");
         assert_eq!(project_with_device(&wifi, None)[4].value, "2001:db8::53");
         assert!(project_ipv6(&wifi, CachedIpv6 { device: None, ..v6 }).iter().all(|r| r.value == t!("Unknown")));
         wifi.address_receipt_current = false;
@@ -1409,7 +1467,7 @@ mod tests {
         // Same name but retired receipt during roaming: separate link from
         // Internet, lose old address/DNS/rates even with Ethernet/VPN defaults.
         wifi.address_receipt_current = false;
-        assert_eq!(default_route_readouts([Some("eth-fixture"), Some("wg-fixture")])[1].value, "wg-fixture");
+        assert_eq!(default_route_readouts([(Some("eth-fixture"), false), (Some("wg-fixture"), false)])[1].value, "wg-fixture");
         let wired = EthernetReadback { status: EthernetStatus::Connected, routes: None };
         assert_eq!(ethernet_readouts(&wired)[0].value, t!("Connected"));
         assert_eq!(project(&wifi)[0].value, format!("{} · {} · {}: {}",
@@ -1433,7 +1491,7 @@ mod tests {
         assert_ne!(project_with_family(&wifi, local.device, Some(local))[0].value, full);
         wifi.status_label = Some(&limited);
         assert_eq!(project_with_family(&wifi, local.device, Some(local))[0].value, limited);
-        assert_eq!(default_route_readouts([Some("invalid%iface"), None])[0].value, t!("Unknown"));
+        assert_eq!(default_route_readouts([(Some("invalid%iface"), false), (None, false)])[0].value, t!("Unknown"));
         for key in ["default-iface4", "default-iface6"] {
             assert_eq!(retired_route_focus(Some(info_id(key)), true, Some(&wired), false), Some(info_id("status")));
             assert_eq!(retired_route_focus(Some(info_id(key)), true, Some(&wired), true), None);
@@ -1791,6 +1849,93 @@ mod tests {
         };
         assert_route(&project_ipv6(&wifi, replacement)[0], "ipv6", &wifi_label, "2001:db8::2/64");
         assert_route(&ethernet_readouts(&wired)[4], "wired-ipv6", &wire_label, t!("Unknown"));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m29yr_details_distinguishes_proven_absent_default_by_family() {
+        use crate::bigpicture::{focus::Scroller, system::SystemMonitor};
+        use std::time::{Duration, Instant};
+        let monitor = SystemMonitor::offline_test_monitor();
+        for (case, expected) in [
+            (0, [(None, true), (Some("a-one"), false)]), // real double-empty IPv4
+            (1, [(None, false), (Some("a-one"), false)]), // malformed JSON
+            (2, [(None, false), (Some("a-one"), false)]), // switches inside bracket
+            (3, [(None, false), (Some("a-one"), false)]), // policy selector
+            (4, [(None, false), (Some("a-one"), false)]), // nonempty but unselected table
+            (5, [(Some("b-two"), false), (None, true)]), // prove absent IPv6 independently
+            (6, [(Some("b-two"), false), (None, false)]), // policy changes inside IPv6 bracket
+            (7, [(None, false), (Some("a-one"), false)]), // both command paths fail
+        ] {
+            monitor.execute_offline_default_fixture(case, u64::from(case) + 1);
+            let status = monitor.offline_cached_at(Instant::now());
+            assert_eq!(status.controls.default_route_details(), expected, "fixture {case}");
+            assert_eq!(status.controls.default_route_interfaces(), expected.map(|(port, _)| port));
+        }
+        // A previously verified absence expires exactly like a port receipt.
+        monitor.execute_offline_default_fixture(0, 9);
+        monitor.age_offline_default_route_observation(Duration::from_secs(7));
+        assert_eq!(monitor.offline_cached_at(Instant::now()).controls.default_route_details(), [(None, false); 2]);
+
+        let dns = vec!["192.0.2.53".to_owned()];
+        let wifi = fixture(&dns);
+        let inet6 = CachedIpv6 { device: Some("a-one"),
+            address: Some(("2001:db8::17".parse().unwrap(), 64)), gateway: Some("fe80::1".parse().unwrap()) };
+        assert_eq!(project_with_family(&wifi, inet6.device, Some(inet6))[2].value, "192.0.2.27/24");
+        assert_eq!(project(&wifi)[4].value, "192.0.2.53");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 600.0));
+        let pane = Rect::from_min_size(pos2(160.0, 12.0), vec2(285.0, 390.0));
+        for (lang, none, unknown) in [(i18n::Lang::SimplifiedChinese, "无", "未知"),
+            (i18n::Lang::French, "Aucun", "Inconnu")]
+        {
+            crate::builtin::with_language(lang, || for scale in [1.0, 1.5] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                settings_paint::publish_native_text_scale(&ctx, (scale * 100.0) as u8);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut focus = Focus::default();
+                for (case, generation, four, six) in [(0, 10, none, "a-one"), (1, 11, unknown, "a-one"), (5, 12, "b-two", none)] {
+                    // Use a fresh offline monitor per pass; generation is
+                    // monotonic within a monitor and cached readings are real.
+                    let sample = SystemMonitor::offline_test_monitor();
+                    sample.execute_offline_default_fixture(case, generation);
+                    let status = sample.offline_cached_at(Instant::now());
+                    let routes = status.controls.default_route_details();
+                    for (key, family, value) in [("default-iface4", "IPv4", four), ("default-iface6", "IPv6", six)] {
+                        let id = info_id(key);
+                        let mut render = |offset: f32| {
+                            let mut row = Rect::NOTHING;
+                            let mut extent = 0.0;
+                            focus.current = Some(id);
+                            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                                ..Default::default() }, |ui| {
+                                focus.begin(ui, None, false);
+                                let origin = pane.top() - offset;
+                                let body = draw_with_default_routes(ui, &mut focus, pane, pane.x_range(),
+                                    origin, scale, true, Place::Page, &wifi, Some(inet6), None, None, None, Some(routes));
+                                assert_eq!(body.action, None);
+                                row = focus.focused().expect("real details row registered").0;
+                                extent = body.next_y - origin;
+                                assert_eq!(focus.current, Some(id));
+                            });
+                            textures.finish(&mut output);
+                            (row, extent, output.shapes)
+                        };
+                        let (initial, extent, _) = render(0.0);
+                        let mut scroll = Scroller::default();
+                        scroll.reveal(initial.top() - pane.top(), initial.bottom() - pane.top(), pane.height(), 0.0);
+                        scroll.clamp(extent, pane.height());
+                        let (row, _, shapes) = render(scroll.target);
+                        assert!(pane.expand(0.5).contains_rect(row), "{}% {family}", scale * 100.0);
+                        let label = route_label(t!("Default route"), family);
+                        for content in [label.as_str(), value] {
+                            assert!(shapes.iter().any(|s| s.clip_rect.intersects(row)
+                                && has_value(&s.shape, content)), "{family}: missing {content}");
+                        }
+                    }
+                }
+            });
+        }
     }
 
     #[test]
