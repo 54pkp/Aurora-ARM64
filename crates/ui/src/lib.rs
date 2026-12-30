@@ -9,6 +9,10 @@ pub mod steam_text;
 pub mod theme;
 pub mod widgets;
 
+#[cfg(test)]
+#[path = "../../../apps/desktop/src/test_textures.rs"]
+pub(crate) mod test_textures;
+
 pub use theme::{CustomFonts, Theme, WeightPreset, WidgetStyle, install_fonts, install_fonts_for_theme, install_fonts_with};
 
 use i18n::t;
