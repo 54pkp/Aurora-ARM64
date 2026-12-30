@@ -13,6 +13,7 @@ const MAX_BACKOFF_SECS: u64 = 30;
 enum Choice {
     InstallOptions,
     Update,
+    ReviewLanguage,
     CheckLocation,
 }
 
@@ -396,6 +397,8 @@ struct RetryScope<V> {
     selected: Option<PathBuf>,
     target: Option<PathBuf>,
     volume: Option<V>,
+    language: String,
+    branch: String,
 }
 
 #[derive(Clone, Debug)]
@@ -409,10 +412,20 @@ struct ScopedRetryTracker<V> {
 impl<V: Eq> ScopedRetryTracker<V> {
     fn sample(previous: Option<Self>, scope: RetryScope<V>, frame: u64, revision: u64,
         owner: model::SteamId, lifecycle: TransferLifecycle, failure: Option<FailureKind>, now: f64) -> Self {
+        let settings_changed = previous.as_ref().is_some_and(|old| old.tracker.owner == owner
+            && old.scope.selected == scope.selected && old.scope.target == scope.target
+            && old.scope.volume == scope.volume
+            && (old.scope.language != scope.language || old.scope.branch != scope.branch));
         let mut tracker = previous.filter(|old| old.scope == scope && frame >= old.frame
             && (frame <= old.frame.saturating_add(1) || revision == old.revision))
             .map_or_else(RetryTracker::default, |old| old.tracker);
-        tracker.observe(owner, lifecycle, failure, now);
+        if settings_changed && lifecycle == TransferLifecycle::Failed {
+            // The visible failure is the old request, not a new failure of
+            // the newly selected language/branch. Wait for a new lifecycle.
+            tracker = RetryTracker { owner, in_failure: true, last_kind: failure, ..Default::default() };
+        } else {
+            tracker.observe(owner, lifecycle, failure, now);
+        }
         Self { scope, frame, revision, tracker }
     }
 }
@@ -422,6 +435,7 @@ impl<V: Eq> ScopedRetryTracker<V> {
 fn w52_retry_tracker_target_mount_and_unobserved_job_do_not_reuse_old_cooldown() {
     let scope = |name: &str, volume| RetryScope {
         selected: None, target: Some(PathBuf::from(name)), volume: Some(volume),
+        language: String::new(), branch: String::new(),
     };
     let step = |previous, name, volume, frame, revision, lifecycle, now|
         ScopedRetryTracker::sample(previous, scope(name, volume), frame, revision, 1,
@@ -445,6 +459,38 @@ fn w52_retry_tracker_target_mount_and_unobserved_job_do_not_reuse_old_cooldown()
     let unseen = step(Some(same), "fixture-a", 2, 24, 10, TransferLifecycle::Failed, 9.0);
     assert_eq!(unseen.tracker.attempts, 1);
     assert_eq!(unseen.tracker.cooldown_until, Some(9.0 + backoff_seconds(FailureKind::TransientNetwork, 1).unwrap() as f64));
+}
+
+fn reviewed_retry_choice(choice: Choice, requires_language_review: bool) -> Choice {
+    if choice == Choice::Update && requires_language_review {
+        Choice::ReviewLanguage
+    } else {
+        choice
+    }
+}
+
+#[test]
+fn w53_retry_parameter_change_discards_old_failure_cooldown_and_keeps_review() {
+    let scope = |language: &str, branch: &str| RetryScope {
+        selected: Some(PathBuf::from("copy")), target: Some(PathBuf::from("copy")),
+        volume: Some(1), language: language.into(), branch: branch.into(),
+    };
+    let step = |prior, language, branch, frame, lifecycle| {
+        ScopedRetryTracker::sample(prior, scope(language, branch), frame, 1, 7, lifecycle,
+            Some(FailureKind::TransientNetwork), frame as f64)
+    };
+    let old = step(None, "japanese", "public", 1, TransferLifecycle::Failed);
+    assert_eq!(old.tracker.remaining_cooldown(1.0), 2);
+    let language = step(Some(old), "french", "public", 2, TransferLifecycle::Failed);
+    assert_eq!(language.tracker.remaining_cooldown(2.0), 0);
+    let branch = step(Some(language), "french", "beta", 3, TransferLifecycle::Failed);
+    assert_eq!(branch.tracker.remaining_cooldown(3.0), 0);
+    let active = step(Some(branch), "french", "beta", 4, TransferLifecycle::Active);
+    let new = step(Some(active), "french", "beta", 5, TransferLifecycle::Failed);
+    assert_eq!(new.tracker.remaining_cooldown(5.0), 2);
+    assert_eq!(reviewed_retry_choice(Choice::Update, true), Choice::ReviewLanguage);
+    assert_eq!(reviewed_retry_choice(Choice::Update, false), Choice::Update);
+    assert_eq!(reviewed_retry_choice(Choice::CheckLocation, true), Choice::CheckLocation);
 }
 
 fn offline_retry(online: bool, failed: bool, unhealthy: bool) -> bool {
@@ -604,6 +650,13 @@ pub(super) fn show(
     y: &mut f32,
     width: f32,
 ) -> bool {
+    let settings = with_library(f.app, f.actions, |lib, _| {
+        let snap = lib.game_manage_snapshot(id);
+        (snap.language, snap.branch)
+    });
+    let busy = busy || settings.as_ref().is_none_or(|(language, _)| {
+        super::super::game_language::active_language_hold(f, id, language, None, bp.installation(f.app, id)).is_some()
+    });
     let storage_busy = busy || super::progress::worker_active(&f.app.state, id)
         || f.app.state.playing == Some(id) || f.app.state.launching == Some(id);
     if super::move_ui::missing_source_before_actions(bp, ui, f, id, storage_busy, y, width) {
@@ -623,6 +676,7 @@ pub(super) fn show(
     let lifecycle = lifecycle_from_status(observed, queued || held, transfer_worker);
     let failed = settled_failure(observed, queued || held, worker);
     let failure_kind = failed.map(|d| classify_failure(d.error.as_deref()));
+    let requires_language_review = super::super::game_language::retry_requires_language_review(f, id, path, failed);
 
     let volume = path.and_then(|game| local::odin_storage::scanned_library(&game.library).ok());
     let selected = path.map(|game| game.install_dir.clone());
@@ -634,7 +688,10 @@ pub(super) fn show(
         local::odin_storage::scanned_library(library).ok()
     });
     let input_volume = target_volume.clone();
-    let scope = RetryScope { selected, target, volume: target_volume };
+    let settings = settings.unwrap_or_default();
+    let scope = RetryScope { selected, target, volume: target_volume,
+        language: settings.0.clone(), branch: settings.1.clone(),
+    };
     let tracker_key = Id::unique((
         "bp-manage-retry-tracker", st.steam_id, st.launch_epoch, id,
     ));
@@ -764,7 +821,9 @@ pub(super) fn show(
     } else {
         action
     };
+    let action = reviewed_retry_choice(action, requires_language_review);
     let label = match action {
+        Choice::ReviewLanguage => t!("Game language"),
         Choice::InstallOptions => t!("Choose installation options again"),
         Choice::CheckLocation => {
             *y = paint::wrapped(
@@ -807,11 +866,13 @@ pub(super) fn show(
         .bottom()
             + 10.0 * s;
     }
-    let cooldown = tracker.remaining_cooldown(f.now);
+    let cooldown = if action == Choice::ReviewLanguage { 0 } else { tracker.remaining_cooldown(f.now) };
     if cooldown > 0 {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
-    let row_status = if cooldown > 0 {
+    let row_status = if action == Choice::ReviewLanguage {
+        t!("Download failed").to_owned()
+    } else if cooldown > 0 {
         t!("Retry available in {s} s", s = cooldown)
     } else {
         String::new()
@@ -821,7 +882,7 @@ pub(super) fn show(
     let row = retry_row_id(
         (st.steam_id, st.launch_epoch, bp.page_focus_epoch, st.download_consent_revision(), id),
         action, old_target, path.map(|g| g.install_dir.as_path()),
-    );
+    ).with(&settings);
     let ctx = ui.ctx();
     let stamp_key = focus_key.with(("readback", ctx.viewport_id()));
     let frame = ctx.cumulative_frame_nr();
@@ -894,7 +955,17 @@ pub(super) fn show(
     }
     bp.focus.pause_frame();
     match action {
+        Choice::ReviewLanguage => {
+            bp.open(Page::GameLanguage(id), f.now);
+            true
+        }
         Choice::Update => {
+            // The signal may settle between paint and input routing. Any
+            // exact frozen-language failure goes back through a new review.
+            if super::super::game_language::retry_requires_language_review(f, id, path, failed) {
+                bp.open(Page::GameLanguage(id), f.now);
+                return true;
+            }
             let Some(game) = path else { return false };
             // Match the detail page's last live check before queuing an update.
             if volume.as_ref().is_none_or(|expected|

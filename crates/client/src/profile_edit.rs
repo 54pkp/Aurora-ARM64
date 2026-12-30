@@ -139,6 +139,78 @@ fn startup_movies(items: &[ProfileItem]) -> Vec<ProfileItemChoice> {
     order.into_iter().filter_map(|id| by_id.remove(&id).flatten()).collect()
 }
 
+// Owned identity survives absent, malformed or cross-app media. Preserve
+// both independently validated formats for the later playback policy.
+fn startup_movie_entry(item: &ProfileItem) -> Option<model::StartupMovieEntry> {
+    if item.item_class.is_some_and(|class| class != 17) {
+        return None;
+    }
+    model::StartupMovieEntry::from_owned(ProfileItemChoice {
+        id: item.communityitemid(),
+        name: if item.item_title().is_empty() { item.name() } else { item.item_title() }.to_string(),
+        image: item.image_small().to_string(),
+        app_id: item.appid(),
+        large: item.image_large().to_string(),
+        ..Default::default()
+    }, item.movie_mp4(), item.movie_webm())
+}
+
+fn startup_movie_inventory(items: &[ProfileItem]) -> Result<model::StartupMovieInventory, model::StartupMovieFailure> {
+    use std::collections::{HashMap, hash_map::Entry};
+    let mut by_id = HashMap::new();
+    let mut order = Vec::new();
+    for item in items {
+        let id = item.communityitemid();
+        if id == 0 { continue; }
+        let entry = startup_movie_entry(item);
+        match by_id.entry(id) {
+            Entry::Vacant(e) => { order.push(id); e.insert((item, entry)); }
+            Entry::Occupied(mut e) => {
+                // Compare the full original wire row as well as its validated
+                // projection: two conflicting bad URLs must not become an
+                // apparently exact repeat just because both were rejected.
+                if e.get().0 != item || e.get().1 != entry { e.get_mut().1 = None; }
+            }
+        }
+    }
+    let entries = order.into_iter().filter_map(|id| by_id.remove(&id).and_then(|(_, entry)| entry)).collect();
+    model::StartupMovieInventory::from_entries(entries, items.len())
+}
+
+// The transport-only worker has no Web argument, no PICS, equipped or
+// badge dependencies. The injected future is the real owned RPC in production.
+async fn read_startup_movie_inventory<F, E>(
+    current: impl Fn() -> bool,
+    timeout: std::time::Duration,
+    fetch: F,
+) -> Result<model::StartupMovieInventory, model::StartupMovieFailure>
+where
+    F: std::future::Future<Output = Result<CPlayerGetProfileItemsOwnedResponse, E>>,
+{
+    use model::StartupMovieFailure::*;
+    if !current() { return Err(TransportChanged); }
+    let result = tokio::time::timeout(timeout, fetch).await;
+    if !current() { return Err(TransportChanged); }
+    match result {
+        Ok(Ok(owned)) => startup_movie_inventory(&owned.steam_deck_startup_movies),
+        Ok(Err(_)) => Err(RequestFailed),
+        Err(_) => Err(Timeout),
+    }
+}
+
+pub(crate) async fn load_startup_movies(
+    conn: &Connection, owner: u64, language: &str,
+) -> Result<model::StartupMovieInventory, model::StartupMovieFailure> {
+    let request = CPlayerGetProfileItemsOwnedRequest {
+        language: Some(language.to_string()), ..Default::default()
+    };
+    read_startup_movie_inventory(
+        || owner != 0 && conn.is_logged_on() && conn.steam_id() == owner,
+        std::time::Duration::from_secs(15),
+        conn.call("Player.GetProfileItemsOwned#1", &request),
+    ).await
+}
+
 // Positive evidence only from the protocol's owned categories. An instance
 // identifies duplicate or equipped rows; it is never used as a catalog key.
 type PointRewardOwnedTypes = std::collections::BTreeMap<u64, Option<PointRewardCommunityKey>>;
@@ -614,6 +686,81 @@ mod tests {
         assert!(items[0].image.ends_with("/items/42/poster.png"));
         assert_eq!(items[0].app_id, 42);
         assert_eq!(items[0].name, "Fixture");
+    }
+
+    #[test]
+    fn m29yd_owned_identity_is_independent_of_validated_media_and_conflicts_fail_closed() {
+        let item = |id, app, mp4: &str, webm: &str| ProfileItem {
+            communityitemid: Some(id), appid: Some(app), item_class: Some(17),
+            movie_mp4: Some(mp4.into()), movie_webm: Some(webm.into()),
+            ..Default::default()
+        };
+        let valid = item(1, 42, "items/42/a.mp4", "items/42/a.webm");
+        let missing = item(2, 42, "", "");
+        let crossed = item(3, 42, "items/43/a.mp4", "items/43/a.webm");
+        let conflict = item(4, 42, "items/42/a.mp4", "");
+        let invalid_repeat = item(4, 42, "", "");
+        let wrong_app = item(5, 0, "", "");
+        let wrong_class = ProfileItem { item_class: Some(16), ..item(6, 42, "", "") };
+        let inventory = startup_movie_inventory(&[
+            valid.clone(), missing.clone(), crossed, valid, conflict.clone(), invalid_repeat,
+            conflict, wrong_app.clone(), wrong_class.clone(), item(0, 42, "", ""),
+        ]).unwrap();
+        assert_eq!(inventory.choices().iter().map(|i| i.id).collect::<Vec<_>>(), [1, 2, 3]);
+        let entries = inventory.entries();
+        assert!(entries[0].mp4().unwrap().ends_with("/42/a.mp4"));
+        assert!(entries[0].webm().unwrap().ends_with("/42/a.webm"));
+        assert!(entries[0].choice().movie.ends_with("/42/a.mp4"));
+        for entry in &entries[1..] {
+            assert!(!entry.media_available());
+            assert!(entry.choice().movie.is_empty());
+        }
+        // Absence of media is not absence of ownership.
+        assert_eq!(startup_movie_inventory(&[missing]).unwrap().choices()[0].id, 2);
+        assert!(startup_movie_inventory(&[]).unwrap().choices().is_empty());
+        assert_eq!(startup_movie_inventory(&[wrong_app, wrong_class]),
+            Err(model::StartupMovieFailure::InvalidInventory));
+        let a = item(7, 42, "items/42/a.mp4", "");
+        let b = item(7, 42, "items/42/b.mp4", "");
+        assert_eq!(startup_movie_inventory(&[a, b]), Err(model::StartupMovieFailure::InvalidInventory));
+        let bad_a = item(8, 42, "items/43/a.mp4", "");
+        let bad_b = item(8, 42, "items/44/b.mp4", "");
+        assert_eq!(startup_movie_inventory(&[bad_a, bad_b]), Err(model::StartupMovieFailure::InvalidInventory));
+    }
+
+    #[tokio::test]
+    async fn m29yd_cm_only_owned_worker_reports_empty_failure_timeout_and_transport_change() {
+        use model::StartupMovieFailure::*;
+        let timeout = std::time::Duration::from_secs(1);
+        let empty = read_startup_movie_inventory(|| true, timeout, std::future::ready(
+            Ok::<_, ()>(CPlayerGetProfileItemsOwnedResponse::default()))).await.unwrap();
+        assert!(empty.choices().is_empty());
+        let item = ProfileItem {
+            communityitemid: Some(7), appid: Some(42), item_class: Some(17), ..Default::default()
+        };
+        // No Web/profile result, PICS, badge or equipped dependency is supplied.
+        let receipt = read_startup_movie_inventory(|| true, timeout, std::future::ready(
+            Ok::<_, ()>(CPlayerGetProfileItemsOwnedResponse {
+                steam_deck_startup_movies: vec![item], ..Default::default()
+            }))).await.unwrap();
+        assert_eq!(receipt.choices()[0].id, 7);
+        assert!(!receipt.entries()[0].media_available());
+        assert_eq!(read_startup_movie_inventory(|| true, timeout,
+            std::future::ready(Err::<CPlayerGetProfileItemsOwnedResponse, _>(()))).await,
+            Err(RequestFailed));
+        assert_eq!(read_startup_movie_inventory(|| true, std::time::Duration::ZERO,
+            std::future::pending::<Result<CPlayerGetProfileItemsOwnedResponse, ()>>()).await,
+            Err(Timeout));
+        let live = std::cell::Cell::new(true);
+        assert_eq!(read_startup_movie_inventory(|| live.get(), timeout, async {
+            live.set(false);
+            Ok::<_, ()>(CPlayerGetProfileItemsOwnedResponse::default())
+        }).await, Err(TransportChanged));
+        assert_eq!(read_startup_movie_inventory(|| false, timeout, async {
+            panic!("stale request polled");
+            #[allow(unreachable_code)]
+            Ok::<_, ()>(CPlayerGetProfileItemsOwnedResponse::default())
+        }).await, Err(TransportChanged));
     }
 
     #[test]

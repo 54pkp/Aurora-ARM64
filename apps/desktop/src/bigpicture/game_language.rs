@@ -699,7 +699,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let current_in_options = options.contains(&current);
     let visit = Id::unique(("language-list", f.app.state.steam_id, f.app.state.launch_epoch,
         id, bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id()));
-    let job = language_progress(bp, f, ui, id, has_saved_readback.then_some(saved.as_str()), visit);
+    let job = poll_language_progress(bp, f, ui, id, has_saved_readback.then_some(saved.as_str()), visit);
     let current_catalog = owned.filter(|_| f.app.state.has_current_catalog_license(id));
     let busy = busy || preference_scope(f, id).and_then(|scope|
         active_language_phase(scope, &saved, current_catalog, installed)).is_some();
@@ -1057,15 +1057,80 @@ struct LanguageView {
     signal: client::game_language::PendingContent,
     shown: ContentPhase,
     accepted_mount: AcceptedReadback,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mount_sample: Option<std::time::Instant>,
     submitted_at: std::time::Instant,
 }
 
 type LanguageReceipts = std::collections::HashMap<PreferenceScope, LanguageView>;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+type LanguageRetryStamp = (Option<PathBuf>, Option<String>, u64, u64, u64, u64);
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct LanguageRetryOrigin {
+    dir: PathBuf,
+    library: PathBuf,
+    signal: client::game_language::PendingContent,
+    // This is only a navigation guard. It cannot revive the retired UI
+    // receipt or use the old plan to dispatch a new content operation.
+    observed_failure: Option<LanguageRetryStamp>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+thread_local! {
+    static LANGUAGE_RETRY: std::cell::RefCell<std::collections::HashMap<PreferenceScope, LanguageRetryOrigin>>
+        = std::cell::RefCell::default();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn retry_requires_language_review(
+    f: &Frame<'_>, id: AppId, copy: Option<&InstalledGame>, failure: Option<&model::DownloadStatus>,
+) -> bool {
+    let scope = preference_scope(f, id);
+    LANGUAGE_RETRY.with_borrow_mut(|origins| {
+        origins.retain(|key, _| scope.is_some_and(|current| current.same_login(*key)));
+        let Some(scope) = scope else { return false };
+        let Some(origin) = origins.get_mut(&scope) else { return false };
+        let phase = origin.signal.phase();
+        if (!language_request_active(phase) && phase != ContentPhase::Failed)
+            || copy.is_some_and(|game| origin.dir != game.install_dir || origin.library != game.library)
+        {
+            origins.remove(&scope);
+            return false;
+        }
+        if phase != ContentPhase::Failed || copy.is_none() { return false; }
+        let stamp = failure.filter(|row| row.app_id == id && row.phase == model::DownloadPhase::Failed
+            && row.install_dir.as_ref().is_none_or(|dir| dir == &origin.dir))
+            .map(|row| (row.install_dir.clone(), row.error.clone(), row.downloaded, row.download_total,
+                row.disk_done, row.disk_total));
+        if let Some(seen) = &origin.observed_failure
+            && stamp.as_ref() != Some(seen)
+        {
+            origins.remove(&scope);
+            return false;
+        }
+        if let Some(stamp) = stamp {
+            origin.observed_failure = Some(stamp);
+            true
+        } else {
+            false
+        }
+    })
+}
+
 // Per-copy signals never cross between titles or logins on the desktop UI thread.
 thread_local! { static LANGUAGE_RECEIPT: std::cell::RefCell<LanguageReceipts> = std::cell::RefCell::default(); }
 
 fn retire_other_language_logins(slot: &mut LanguageReceipts, current: Option<PreferenceScope>) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    LANGUAGE_RETRY.with_borrow_mut(|origins| {
+        origins.retain(|key, origin| {
+            let phase = origin.signal.phase();
+            current.is_some_and(|scope| scope.same_login(*key))
+                && (language_request_active(phase) || phase == ContentPhase::Failed)
+        });
+    });
     slot.retain(|scope, view| {
         let keep = current.is_some_and(|now| now.same_login(*scope));
         if !keep {
@@ -1167,9 +1232,65 @@ fn language_phase_status(phase: ContentPhase, accepted_mount: bool) -> Option<&'
 }
 
 #[derive(Default)]
-struct LanguageProgress {
-    status: Option<&'static str>,
-    toast: Option<&'static str>,
+pub(super) struct LanguageProgress {
+    pub(super) status: Option<&'static str>,
+    pub(super) toast: Option<&'static str>,
+    mounted: Option<bool>,
+}
+
+// Both language surfaces consume the same receipt. Refresh only the language
+// cache (not the Properties selection, focus, or unrelated review state).
+pub(super) fn poll_language_progress(
+    bp: &mut BigPicture, f: &Frame<'_>, ui: &Ui, app: AppId, saved: Option<&str>, visit: Id,
+) -> LanguageProgress {
+    let job = language_progress(bp, f, ui, app, saved, visit);
+    if let Some(verified) = job.mounted
+        && bp.manage.app_id == Some(app)
+    {
+        let copy = bp.installation(f.app, app);
+        refresh_language_manifest(&mut bp.manage, verified, app, copy);
+    }
+    job
+}
+
+fn refresh_language_manifest(
+    manage: &mut super::manage::ManageState, verified: bool, app: AppId, copy: Option<&InstalledGame>,
+) {
+    let copy = copy.filter(|copy| verified && copy.app_id == app);
+    manage.language_content = copy.and_then(|copy| client::ipc::manifest_language_content(app, &copy.install_dir));
+    if let Some((copy, receipt)) = copy.zip(manage.language_content.as_ref()) {
+        // The verified manifest already carries the current build and branch;
+        // do not reuse installed_build's separate path/mtime/size cache.
+        manage.installed_build = (receipt.build, receipt.branch.clone());
+        manage.installed_depots = local::manage::installed_depots(copy);
+    }
+}
+
+fn project_language_progress(
+    shown: &mut ContentPhase, accepted_mount: &mut AcceptedReadback, phase: ContentPhase,
+    visit: Id, now: std::time::Instant, check_mount: impl Fn(bool) -> bool,
+) -> LanguageProgress {
+    use ContentPhase::*;
+    let changed = phase != *shown;
+    let first_confirmed_acceptance = phase == Accepted
+        && accepted_mount.observe(visit, now, || check_mount(false));
+    let status = language_phase_status(phase, accepted_mount.current);
+    if !changed && !first_confirmed_acceptance {
+        return LanguageProgress { status, ..LanguageProgress::default() };
+    }
+    *shown = phase;
+    // A terminal actor receipt alone never makes an installation label.
+    let mounted = (phase == Mounted).then(|| check_mount(true));
+    let toast = match phase {
+        Submitted => Some(t!("Download requested")),
+        Accepted if first_confirmed_acceptance => Some(t!("Added to downloads")),
+        Accepted | Cancelled => None, // Downloads already presents normal cancellation
+        Rejected => Some(t!("The game or its installation has changed. Return to the game and try again.")),
+        Failed => Some(t!("Download failed")),
+        Mounted if mounted == Some(true) => Some(t!("Installed")),
+        Unverified | Mounted => Some(t!("Could not confirm the write. Check the saved value before trying again.")),
+    };
+    LanguageProgress { status, toast, mounted }
 }
 
 fn language_progress(
@@ -1185,11 +1306,32 @@ fn language_progress(
         let current_license = f.app.state.has_current_catalog_license(app);
         let preference = saved.map(|saved| u.matches_preference(scope, saved));
         let installation = bp.installation(f.app, app).map(|g| u.matches_installation(g));
+        let phase = view.signal.phase();
+        let now = std::time::Instant::now();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let installation = if current_license && preference == Some(true) && installation == Some(true)
+            && language_request_active(phase)
+            && let Some(copy) = &u.copy
+            && view.mount_sample.is_none_or(|at| now.saturating_duration_since(at) >= LANGUAGE_RECEIPT_POLL)
+        {
+            view.mount_sample = Some(now);
+            // Detect a replaced directory even when the scan kept the same
+            // displayed path. Compare the held native identity, not mtimes.
+            Some(client::download::capture_language_copy(&u.request(&f.app.local.steam_root))
+                .as_ref() == Some(copy))
+        } else {
+            installation
+        };
         let catalog = current_license.then(|| catalog_language_title(&f.app.state, app))
             .flatten().map(|a| u.matches_catalog(a));
         match receipt_visibility(current_license, preference, installation, catalog) {
             ReceiptVisibility::Hidden => {
                 view.accepted_mount.hide();
+                // Do not display an unverified receipt, but stay awake while
+                // the actor still has work (offline or incomplete scan).
+                if language_request_active(phase) {
+                    ui.ctx().request_repaint_after(LANGUAGE_RECEIPT_POLL);
+                }
                 return LanguageProgress::default();
             }
             ReceiptVisibility::Retire => {
@@ -1199,35 +1341,18 @@ fn language_progress(
             }
             ReceiptVisibility::Current => {}
         }
-        let phase = view.signal.phase();
         if language_request_active(phase) {
             ui.ctx().request_repaint_after(LANGUAGE_RECEIPT_POLL);
         }
-        let changed = phase != view.shown;
         let signal = &view.signal;
-        let first_confirmed_acceptance = phase == Accepted
-            && view.accepted_mount.observe(visit, std::time::Instant::now(), || signal.current_mount(false));
-        let status = language_phase_status(phase, view.accepted_mount.current);
-        if !changed && !first_confirmed_acceptance {
-            return LanguageProgress { status, toast: None };
-        }
-        view.shown = phase;
-        // A terminal actor receipt alone never makes an installation label.
-        let toast = match phase {
-            Submitted => Some(t!("Download requested")),
-            Accepted if first_confirmed_acceptance => Some(t!("Added to downloads")),
-            Accepted | Cancelled => None, // Downloads already presents normal cancellation
-            Rejected => Some(t!("The game or its installation has changed. Return to the game and try again.")),
-            Failed => Some(t!("Download failed")),
-            Mounted if view.signal.current_mount(true) => Some(t!("Installed")),
-            Unverified | Mounted => Some(t!("Could not confirm the write. Check the saved value before trying again.")),
-        };
+        let job = project_language_progress(&mut view.shown, &mut view.accepted_mount, phase,
+            visit, now, |mounted| signal.current_mount(mounted));
         // Keep a failed attempt visible until a fresh preview is submitted or
         // the selection changes; it is terminal and never blocks a retry.
         if matches!(phase, Rejected | Unverified | Cancelled | Mounted) {
             slot.remove(&scope);
         }
-        LanguageProgress { status, toast }
+        job
     })
 }
 
@@ -1243,11 +1368,21 @@ fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Op
     if let Some(notice) = submit_review(action, valid, || {
         let Some(signal)=f.app.client.try_submit_language(update.request(&f.app.local.steam_root),
             update.scope.login,update.source.clone(),update.depots.clone(),update.target_build,update.target_depots.clone(),update.copy.clone()) else {return false;};
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        LANGUAGE_RETRY.with_borrow_mut(|origins| {
+            origins.retain(|scope, _| update.scope.same_login(*scope));
+            origins.insert(update.scope, LanguageRetryOrigin {
+                dir: update.install_dir.clone(), library: update.library.clone(),
+                signal: signal.clone(), observed_failure: None,
+            });
+        });
         LANGUAGE_RECEIPT.with_borrow_mut(|slot| remember_language_receipt(slot, LanguageView {
             update: update.clone(),
             signal,
             shown: ContentPhase::Submitted,
             accepted_mount: AcceptedReadback::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            mount_sample: None,
             submitted_at: std::time::Instant::now(),
         }));
         true
@@ -1945,6 +2080,45 @@ mod tests {
     }
 
     #[test]
+    fn w53_language_mounted_readback_reads_changed_manifest_without_waiting_for_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("steamapps/common/Synthetic");
+        std::fs::create_dir_all(&dir).unwrap();
+        let acf = root.path().join("steamapps/appmanifest_42.acf");
+        let old = r#""AppState" { "appid" "42" "installdir" "Synthetic" "StateFlags" "4"
+            "buildid" "11" "LastOwner" "77" "MountedConfig" { "language" "english" "AuroraPlatform" "linux" }
+            "InstalledDepots" { "1" { "manifest" "11" } } }"#;
+        std::fs::write(&acf, old).unwrap();
+        let game = InstalledGame {
+            app_id: 42, name: "Synthetic".into(), library: root.path().into(),
+            install_dir: dir, size_on_disk: 1, state: InstallState::Installed,
+            last_updated: Some(1), last_update_bytes: None, last_played: None, playtime_minutes: None,
+        };
+        let mut manage = super::super::manage::ManageState::default();
+        manage.refresh_if_needed(42, Some(&game), &[], false);
+        let before = manage.language_content.clone().unwrap();
+        assert_eq!(before.mounted.as_deref(), Some("english"));
+        use super::super::steam_ui::game_menus::GamePropertiesTab;
+        manage.property_tab = GamePropertiesTab::InstalledFiles;
+        let updated = old.replace("english", "german").replace(r#""buildid" "11""#, r#""buildid" "12""#)
+            .replace(r#""manifest" "11""#, r#""manifest" "12""#);
+        std::fs::write(&acf, updated).unwrap();
+        refresh_language_manifest(&mut manage, false, 42, Some(&game));
+        assert!(manage.language_content.is_none());
+        refresh_language_manifest(&mut manage, true, 42, Some(&game));
+        let after = manage.language_content.as_ref().unwrap();
+        assert_eq!(after.build, 12);
+        assert_eq!(manage.installed_build.0, 12);
+        assert_eq!(after.depots, vec![(1, 12)]);
+        assert_eq!(manage.installed_depots[0].manifest, 12);
+        assert_eq!(after.mounted.as_deref(), Some("german"));
+        assert!(manage.property_tab == GamePropertiesTab::InstalledFiles);
+        let wrong = InstalledGame { install_dir: game.install_dir.with_file_name("Wrong"), ..game };
+        refresh_language_manifest(&mut manage, true, 42, Some(&wrong));
+        assert!(manage.language_content.is_none());
+    }
+
+    #[test]
     fn w52_language_receipt_rejects_retired_catalog_option_or_release() {
         let update = reviewed_language_update();
         let mut app = OwnedApp {
@@ -1995,6 +2169,28 @@ mod tests {
     #[test]
     fn w52_language_row_uses_only_admitted_progress_and_failure_does_not_block_fresh_review() {
         use ContentPhase::*;
+        let now = std::time::Instant::now();
+        let original = Id::new("language-page");
+        let returned = Id::new("properties-general");
+        for outcome in [Mounted, Failed, Cancelled, Unverified, Rejected] {
+            let mut shown = Submitted;
+            let mut readback = AcceptedReadback::default();
+            let mut project = |phase, visit, tick, verified| {
+                project_language_progress(&mut shown, &mut readback, phase, visit,
+                    now + LANGUAGE_RECEIPT_POLL * tick, |_| verified)
+            };
+            assert_eq!(project(Submitted, original, 0, false).status, Some("Download requested"));
+            assert!(project(Accepted, original, 1, false).status.is_none());
+            let accepted = project(Accepted, returned, 1, true);
+            assert_eq!(accepted.status, Some("Added to downloads"));
+            assert!(accepted.toast.is_some());
+            assert!(project(Accepted, returned, 2, true).toast.is_none());
+            let terminal = project(outcome, returned, 3, true);
+            assert_eq!(terminal.mounted, (outcome == Mounted).then_some(true));
+            assert_eq!(terminal.status, (outcome == Failed).then_some("Download failed"));
+            assert!(project(outcome, returned, 4, true).toast.is_none());
+            assert!(!language_request_active(outcome));
+        }
         assert_eq!(language_phase_status(Submitted, false), Some("Download requested"));
         assert_eq!(language_phase_status(Accepted, false), None);
         assert_eq!(language_phase_status(Accepted, true), Some("Added to downloads"));

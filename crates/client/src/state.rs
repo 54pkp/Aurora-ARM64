@@ -259,6 +259,7 @@ pub struct State {
     // is received. This floor survives full State resets on logout.
     startup_movies_identity: Option<(SteamId, u64)>,
     startup_movies_epoch_floor: u64,
+    startup_movies_receipt: Option<model::StartupMovieReceipt>,
     /// Location lists by (country, state).
     pub locations: HashMap<(Option<String>, Option<String>), Vec<(String, String)>>,
     /// Names of games not in your library.
@@ -998,6 +999,7 @@ impl State {
 
     fn retire_startup_movies(&mut self) {
         self.startup_movies_identity = None;
+        self.startup_movies_receipt = None;
         if let Some(Ok(edit)) = self.profile_edit.as_mut() {
             edit.startup_movies.clear();
             edit.startup_movies_owner = 0;
@@ -1011,14 +1013,57 @@ impl State {
             && self.startup_movies_identity == Some((self.steam_id, epoch))
     }
 
-    /// Current authenticated transport's usable owned startup movie list;
-    /// None is unknown/unavailable, never a catalog or demo fallback.
-    pub fn owned_startup_movies(&self) -> Option<&[model::ProfileItemChoice]> {
-        let edit = self.profile_edit.as_ref()?.as_ref().ok()?;
-        if !self.startup_movies_current(edit.startup_movies_epoch) {
-            return None;
+    fn startup_movie_ticket_current(&self, ticket: model::StartupMovieTicket) -> bool {
+        ticket.owner == self.steam_id && ticket.generation != 0
+            && self.startup_movies_current(ticket.epoch)
+    }
+
+    fn start_startup_movie_read(&mut self, ticket: model::StartupMovieTicket) {
+        if !self.startup_movie_ticket_current(ticket)
+            || self.startup_movies_receipt.as_ref().is_some_and(|old| old.ticket.generation >= ticket.generation)
+        {
+            return;
         }
-        edit.owned_startup_movies(self.steam_id)
+        self.startup_movies_receipt = Some(model::StartupMovieReceipt {
+            ticket, status: model::StartupMovieStatus::Pending,
+        });
+    }
+
+    fn finish_startup_movie_read(
+        &mut self, ticket: model::StartupMovieTicket,
+        result: &Result<model::StartupMovieInventory, model::StartupMovieFailure>,
+    ) {
+        if !self.startup_movie_ticket_current(ticket) { return; }
+        let Some(receipt) = self.startup_movies_receipt.as_mut() else { return; };
+        if receipt.ticket != ticket || !matches!(receipt.status, model::StartupMovieStatus::Pending) { return; }
+        receipt.status = match result {
+            Ok(inventory) => model::StartupMovieStatus::Ready(inventory.clone()),
+            Err(error) => model::StartupMovieStatus::Failed(*error),
+        };
+    }
+
+    /// None means no authenticated current request. Pending, failed and a
+    /// successful empty CM category are different states; none grants old authority.
+    pub fn startup_movies_receipt(&self) -> Option<&model::StartupMovieReceipt> {
+        self.startup_movies_receipt.as_ref().filter(|receipt| self.startup_movie_ticket_current(receipt.ticket))
+    }
+
+    /// Current independent CM inventory (including owned entries whose media
+    /// is unavailable). Consumers must require a validated URL before decode.
+    pub fn owned_startup_movies(&self) -> Option<&[model::ProfileItemChoice]> {
+        match &self.startup_movies_receipt()?.status {
+            model::StartupMovieStatus::Ready(inventory) => Some(inventory.choices()),
+            _ => None,
+        }
+    }
+
+    /// The legacy profile editor's own authenticated readback remains the
+    /// authority for its Point Reward inventory. A movie-only read cannot
+    /// authorize an unrelated profile/points response.
+    pub fn profile_owned_items_current(&self) -> bool {
+        self.profile_edit.as_ref().and_then(|edit| edit.as_ref().ok()).is_some_and(|edit|
+            self.startup_movies_current(edit.startup_movies_epoch)
+                && edit.owned_startup_movies(self.steam_id).is_some())
     }
 
     fn apply_profile_edit(&mut self, r: &Result<model::ProfileEdit, String>) {
@@ -1578,6 +1623,8 @@ impl State {
             Event::MyListings(r) => self.my_listings = Some(r.clone()),
             Event::MarketHistory(r) => self.market_history = Some(r.clone()),
             Event::ProfileEdit(r) => self.apply_profile_edit(r),
+            Event::StartupMoviesStarted { ticket } => self.start_startup_movie_read(*ticket),
+            Event::StartupMoviesFinished { ticket, result } => self.finish_startup_movie_read(*ticket, result),
             Event::Locations { country, state, result: Ok(l) } => {
                 self.locations.insert((country.clone(), state.clone()), l.clone());
             }
@@ -5090,7 +5137,7 @@ mod startup_movie_receipt_tests {
         state.apply(&Event::Link(crate::Link::Online));
     }
 
-    fn response(owner: u64, epoch: u64, id: u64, name: &str) -> Event {
+    fn profile(owner: u64, epoch: u64, id: u64, name: &str) -> Event {
         Event::ProfileEdit(Ok(model::ProfileEdit {
             persona_name: name.into(),
             startup_movies: vec![model::ProfileItemChoice { id, ..Default::default() }],
@@ -5100,11 +5147,37 @@ mod startup_movie_receipt_tests {
         }))
     }
 
+    fn ticket(owner: u64, epoch: u64, generation: u64) -> model::StartupMovieTicket {
+        model::StartupMovieTicket { owner, epoch, generation }
+    }
+
+    fn inventory(id: u64) -> model::StartupMovieInventory {
+        let entry = model::StartupMovieEntry::from_owned(model::ProfileItemChoice {
+            id, app_id: 42, ..Default::default()
+        }, "", "").unwrap();
+        model::StartupMovieInventory::from_entries(vec![entry], 1).unwrap()
+    }
+
+    fn begin(s: &mut State, ticket: model::StartupMovieTicket) {
+        s.apply(&Event::StartupMoviesStarted { ticket });
+    }
+
+    fn finish(s: &mut State, ticket: model::StartupMovieTicket, id: u64) {
+        s.apply(&Event::StartupMoviesFinished { ticket, result: Ok(inventory(id)) });
+    }
+
+    fn publish(s: &mut State, owner: u64, epoch: u64, generation: u64, id: u64, name: &str) {
+        let t = ticket(owner, epoch, generation);
+        s.apply(&profile(owner, epoch, id, name));
+        begin(s, t);
+        finish(s, t, id);
+    }
+
     #[test]
     fn w49_startup_movie_scope_revokes_same_owner_relogin_and_late_replies() {
         let mut s = State::default();
         login(&mut s, 7, 31);
-        s.apply(&response(7, 31, 93, "current profile"));
+        publish(&mut s, 7, 31, 1, 93, "current profile");
         assert_eq!(s.owned_startup_movies().unwrap()[0].id, 93);
         s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         assert!(s.owned_startup_movies().is_none());
@@ -5112,14 +5185,14 @@ mod startup_movie_receipt_tests {
         assert_eq!(current.persona_name, "current profile");
         assert!(current.startup_movies.is_empty());
         assert_eq!(current.startup_movies_owner, 0);
-        s.apply(&response(7, 31, 94, "late profile"));
+        publish(&mut s, 7, 31, 2, 94, "late profile");
         assert!(s.owned_startup_movies().is_none());
         assert_eq!(s.profile_edit.as_ref().unwrap().as_ref().unwrap().persona_name, "current profile");
         s.apply(&Event::LaunchEpoch { owner: 7, epoch: 32 });
-        s.apply(&response(7, 32, 95, "fresh profile"));
+        publish(&mut s, 7, 32, 3, 95, "fresh profile");
         assert_eq!(s.owned_startup_movies().unwrap()[0].id, 95);
-        s.apply(&response(7, 31, 94, "old epoch"));
-        s.apply(&response(8, 32, 97, "wrong owner"));
+        publish(&mut s, 7, 31, 4, 94, "old epoch");
+        publish(&mut s, 8, 32, 5, 97, "wrong owner");
         assert_eq!(s.owned_startup_movies().unwrap()[0].id, 95);
         assert_eq!(s.profile_edit.as_ref().unwrap().as_ref().unwrap().persona_name, "fresh profile");
     }
@@ -5128,29 +5201,29 @@ mod startup_movie_receipt_tests {
     fn w49_startup_movie_reconnect_online_alone_cannot_rearm_old_receipt() {
         let mut s = State::default();
         login(&mut s, 7, 31);
-        s.apply(&response(7, 31, 93, "known"));
+        publish(&mut s, 7, 31, 1, 93, "known");
         s.apply(&Event::Link(crate::Link::Offline));
         assert!(s.owned_startup_movies().is_none());
-        s.apply(&response(7, 31, 94, "late offline"));
+        publish(&mut s, 7, 31, 2, 94, "late offline");
         s.apply(&Event::Link(crate::Link::Online));
-        s.apply(&response(7, 31, 94, "late online"));
+        publish(&mut s, 7, 31, 3, 94, "late online");
         assert!(s.owned_startup_movies().is_none());
         s.apply(&Event::LaunchEpoch { owner: 7, epoch: 32 });
-        s.apply(&response(7, 32, 95, "fresh"));
+        publish(&mut s, 7, 32, 4, 95, "fresh");
         assert_eq!(s.owned_startup_movies().unwrap()[0].id, 95);
         s.apply(&Event::LoggedOut { reason: "fixture".into() });
         s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         s.apply(&Event::LaunchEpoch { owner: 7, epoch: 32 });
         s.apply(&Event::Link(crate::Link::Online));
-        s.apply(&response(7, 32, 95, "replayed epoch"));
+        publish(&mut s, 7, 32, 5, 95, "replayed epoch");
         assert!(s.owned_startup_movies().is_none());
         s.apply(&Event::LaunchEpoch { owner: 7, epoch: 33 });
-        s.apply(&response(7, 33, 96, "new connection"));
+        publish(&mut s, 7, 33, 6, 96, "new connection");
         assert_eq!(s.owned_startup_movies().unwrap()[0].id, 96);
         login(&mut s, 8, 34);
-        s.apply(&response(7, 33, 96, "old account"));
+        publish(&mut s, 7, 33, 7, 96, "old account");
         assert!(s.owned_startup_movies().is_none());
-        s.apply(&response(8, 34, 97, "new account"));
+        publish(&mut s, 8, 34, 8, 97, "new account");
         assert_eq!(s.owned_startup_movies().unwrap()[0].id, 97);
     }
 
@@ -5158,20 +5231,75 @@ mod startup_movie_receipt_tests {
     fn w49_startup_movie_unknown_or_empty_does_not_invent_ownership() {
         let mut s = State::default();
         login(&mut s, 7, 31);
-        s.apply(&response(7, 31, 93, "valid"));
-        s.apply(&Event::ProfileEdit(Ok(model::ProfileEdit {
-            startup_movies_owner: 7, startup_movies_epoch: 31, ..Default::default()
-        })));
+        publish(&mut s, 7, 31, 1, 93, "valid");
+        let t = ticket(7, 31, 2);
+        begin(&mut s, t);
+        assert!(s.owned_startup_movies().is_none());
+        s.apply(&Event::StartupMoviesFinished {
+            ticket: t, result: Ok(model::StartupMovieInventory::from_entries(vec![], 0).unwrap()),
+        });
         assert_eq!(s.owned_startup_movies(), Some(&[][..]));
+        // A generic profile-only result must not override the independent
+        // authenticated empty result. Its own rewards proof is retired.
         s.apply(&Event::ProfileEdit(Ok(model::ProfileEdit {
             persona_name: "profile only".into(), startup_movies_epoch: 31, ..Default::default()
         })));
-        assert!(s.owned_startup_movies().is_none());
+        assert_eq!(s.owned_startup_movies(), Some(&[][..]));
+        assert!(!s.profile_owned_items_current());
         assert_eq!(s.profile_edit.as_ref().unwrap().as_ref().unwrap().persona_name, "profile only");
-        s.apply(&response(7, 0, 94, "legacy payload"));
+        let t = ticket(7, 31, 3);
+        begin(&mut s, t);
+        s.apply(&Event::StartupMoviesFinished { ticket: t, result: Err(model::StartupMovieFailure::Timeout) });
+        assert!(s.owned_startup_movies().is_none());
+        assert!(matches!(s.startup_movies_receipt().unwrap().status,
+            model::StartupMovieStatus::Failed(model::StartupMovieFailure::Timeout)));
+        s.apply(&profile(7, 0, 94, "legacy payload"));
         assert!(s.owned_startup_movies().is_none());
         assert!(s.profile_edit.as_ref().unwrap().as_ref().unwrap().startup_movies.is_empty());
     }
+
+    #[test]
+    fn m29yd_independent_latest_ticket_and_reward_receipts_cannot_cross() {
+        use model::{StartupMovieFailure, StartupMovieStatus};
+        let mut s = State::default();
+        login(&mut s, 7, 31);
+        let (a,b,c) = (ticket(7,31,1),ticket(7,31,2),ticket(7,31,3));
+        begin(&mut s,a);
+        finish(&mut s,a,90);
+        assert_eq!(s.owned_startup_movies().unwrap()[0].id,90);
+        assert!(!s.profile_owned_items_current()); // movie-only never authorizes rewards
+        s.apply(&profile(7,31,90,"reward profile"));
+        assert!(s.profile_owned_items_current());
+        begin(&mut s,b);
+        assert!(s.owned_startup_movies().is_none());
+        assert!(s.profile_owned_items_current()); // movie loading does not revoke rewards
+        begin(&mut s,c);
+        finish(&mut s,b,91);
+        s.apply(&Event::StartupMoviesFinished {ticket:a,result:Err(StartupMovieFailure::RequestFailed)});
+        assert!(matches!(s.startup_movies_receipt().unwrap().status,StartupMovieStatus::Pending));
+        finish(&mut s,c,92);
+        finish(&mut s,c,93);
+        begin(&mut s,c);
+        assert_eq!(s.owned_startup_movies().unwrap()[0].id,92);
+        s.apply(&Event::ProfileEdit(Err("synthetic web parse error".into())));
+        assert_eq!(s.owned_startup_movies().unwrap()[0].id,92);
+        assert!(!s.profile_owned_items_current());
+        login(&mut s,8,32);
+        finish(&mut s,c,92);
+        assert!(s.owned_startup_movies().is_none());
+        let b_owner=ticket(8,32,1);
+        begin(&mut s,b_owner);
+        finish(&mut s,b_owner,95);
+        login(&mut s,7,33);
+        finish(&mut s,c,92);
+        finish(&mut s,b_owner,95);
+        assert!(s.startup_movies_receipt().is_none());
+        let fresh=ticket(7,33,1);
+        begin(&mut s,fresh);
+        finish(&mut s,fresh,96);
+        assert_eq!(s.owned_startup_movies().unwrap()[0].id,96);
+    }
+
 }
 
 #[cfg(test)]

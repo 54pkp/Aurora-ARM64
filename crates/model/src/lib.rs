@@ -958,6 +958,84 @@ pub struct ProfileItemChoice {
     pub app_name: String,
 }
 
+/// The identity witnessed in an owned startup-movie category is distinct from
+/// its optional media. Neither a poster nor a valid URL is ownership proof.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartupMovieEntry {
+    choice: ProfileItemChoice,
+    mp4: Option<String>,
+    webm: Option<String>,
+}
+
+impl StartupMovieEntry {
+    pub fn from_owned(mut choice: ProfileItemChoice, mp4: &str, webm: &str) -> Option<Self> {
+        if choice.id == 0 || choice.app_id == 0 { return None; }
+        let mp4 = art::startup_movie_url(choice.app_id, mp4).filter(|url| url.ends_with(".mp4"));
+        let webm = art::startup_movie_url(choice.app_id, webm).filter(|url| url.ends_with(".webm"));
+        choice.movie = mp4.as_ref().or(webm.as_ref()).cloned().unwrap_or_default();
+        choice.large = art::startup_movie_art_url(choice.app_id, &choice.large).unwrap_or_default();
+        choice.image = art::startup_movie_art_url(choice.app_id, &choice.image)
+            .unwrap_or_else(|| choice.large.clone());
+        Some(Self { choice, mp4, webm })
+    }
+    pub fn choice(&self) -> &ProfileItemChoice { &self.choice }
+    pub fn mp4(&self) -> Option<&str> { self.mp4.as_deref() }
+    pub fn webm(&self) -> Option<&str> { self.webm.as_deref() }
+    pub fn media_available(&self) -> bool { self.mp4.is_some() || self.webm.is_some() }
+}
+
+/// Nonpersistent, CM-only result. Empty is authoritative only when the
+/// original category was empty; rejecting every malformed row is not empty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartupMovieInventory {
+    entries: Vec<StartupMovieEntry>,
+    choices: Vec<ProfileItemChoice>,
+}
+impl StartupMovieInventory {
+    pub fn from_entries(entries: Vec<StartupMovieEntry>, raw_count: usize) -> Result<Self, StartupMovieFailure> {
+        let mut seen = std::collections::HashSet::new();
+        if entries.len() > raw_count
+            || (raw_count != 0 && entries.is_empty())
+            || entries.iter().any(|entry| !seen.insert(entry.choice.id))
+        {
+            return Err(StartupMovieFailure::InvalidInventory);
+        }
+        let choices = entries.iter().map(|entry| entry.choice.clone()).collect();
+        Ok(Self { entries, choices })
+    }
+    pub fn entries(&self) -> &[StartupMovieEntry] { &self.entries }
+    pub fn choices(&self) -> &[ProfileItemChoice] { &self.choices }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupMovieFailure {
+    TransportChanged,
+    Timeout,
+    RequestFailed,
+    InvalidInventory,
+}
+
+/// Actor-issued receipt ticket, tied to the original authenticated transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupMovieTicket {
+    pub owner: SteamId,
+    pub epoch: u64,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartupMovieStatus {
+    Pending,
+    Ready(StartupMovieInventory),
+    Failed(StartupMovieFailure),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartupMovieReceipt {
+    pub ticket: StartupMovieTicket,
+    pub status: StartupMovieStatus,
+}
+
 /// Shared wire identity from the public reward definition and the account's
 /// owned profile item. Neither the catalog defid nor the inventory instance
 /// ID can be substituted for the app-scoped community item type.

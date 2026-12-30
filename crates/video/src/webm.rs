@@ -12,45 +12,14 @@ const MAX_BLOCKS: usize = 16_384;
 const BAD: &str = "Malformed or truncated WebM";
 const LIMIT: &str = "WebM exceeds the startup movie limits";
 const FORMAT: &str = "Requires a WebM VP8/VP9 picture and optional Opus/Vorbis sound";
-const SOURCE: &str = "Requires an official HTTPS Steam CDN startup movie URL";
 type R<T> = Result<T, &'static str>;
 
-const CDN_PREFIXES: [&str; 3] = [
-    "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/",
-    "https://shared.akamai.steamstatic.com/community_assets/images/items/",
-    "https://shared.fastly.steamstatic.com/community_assets/images/items/",
-];
-// Same canonical public identity as model::art::startup_movie_url. CDN
-// migration can only change the recognized prefix, never the item or AppID.
-fn item_key(raw: &str) -> R<&str> {
-    if raw.len() > 2048 {
-        return Err(SOURCE);
-    }
-    let key = CDN_PREFIXES
-        .iter()
-        .find_map(|p| raw.strip_prefix(*p))
-        .ok_or(SOURCE)?;
-    let (app, file) = key.split_once('/').ok_or(SOURCE)?;
-    let n = app.parse::<u32>().map_err(|_| SOURCE)?;
-    let stem = file.strip_suffix(".webm").ok_or(SOURCE)?;
-    if n == 0
-        || n.to_string() != app
-        || stem.is_empty()
-        || file.len() > 255
-        || !stem
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
-        return Err(SOURCE);
-    }
-    Ok(key)
-}
 pub(super) fn source_url(raw: &str) -> R<reqwest::Url> {
-    item_key(raw)?;
-    reqwest::Url::parse(raw).map_err(|_| SOURCE)
+    super::steam_startup_source_url(raw, super::SteamStartupMedia::Webm)
 }
+#[cfg(test)]
 fn same_item(raw: &str, expected: &str) -> bool {
-    item_key(raw).is_ok_and(|key| key == expected)
+    super::steam_startup_same_item(raw, expected, super::SteamStartupMedia::Webm)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -347,9 +316,7 @@ pub(super) async fn start(sh: Arc<Shared>, raw: String) {
     }
 }
 async fn load(sh: Arc<Shared>, raw: String) -> R<()> {
-    let url = source_url(&raw)?;
-    let key = item_key(&raw)?.to_owned();
-    let redirect_key = key.clone();
+    let (url, anchor) = super::SteamStartupAnchor::parse(&raw, super::SteamStartupMedia::Webm)?;
     if !cfg!(target_os = "linux") {
         return Err("WebM playback requires the native Linux FFmpeg backend");
     }
@@ -357,13 +324,7 @@ async fn load(sh: Arc<Shared>, raw: String) -> R<()> {
         .https_only(true)
         .no_proxy()
         .dns_resolver(Arc::new(super::TrustedSteamCdnDnsResolver))
-        .redirect(reqwest::redirect::Policy::custom(move |a| {
-            if a.previous().len() < 3 && same_item(a.url().as_str(), &redirect_key) {
-                a.follow()
-            } else {
-                a.error("Blocked WebM redirect")
-            }
-        }))
+        .redirect(anchor.redirect_policy())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(35))
         .build()
@@ -373,14 +334,7 @@ async fn load(sh: Arc<Shared>, raw: String) -> R<()> {
         .send()
         .await
         .map_err(|_| "WebM HTTPS request failed")?;
-    if res.status() != reqwest::StatusCode::OK
-        || !same_item(res.url().as_str(), &key)
-        || res
-            .remote_addr()
-            .is_none_or(|a| !super::is_allowed_trusted_cdn_ip(a.ip()))
-    {
-        return Err("Rejected WebM HTTPS response");
-    }
+    anchor.verify_final_response(res.status(), res.url(), res.remote_addr())?;
     let length = res.content_length();
     if length.is_some_and(|n| n == 0 || n > BYTES as u64) {
         return Err(LIMIT);
@@ -892,6 +846,38 @@ mod tests {
         ] {
             assert!(source_url(&bad).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn w53_webm_shared_anchor_enforces_bounded_alias_redirects_and_final_receipt() {
+        let u = "https://shared.fastly.steamstatic.com/community_assets/images/items/7/black.webm";
+        let (_parsed, anchor) =
+            super::super::SteamStartupAnchor::parse(u, super::super::SteamStartupMedia::Webm)
+                .unwrap();
+        let alias = reqwest::Url::parse(
+            "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/7/black.webm",
+        )
+        .unwrap();
+        assert!(anchor.allow_redirect(1, &alias));
+        assert!(anchor.allow_redirect(2, &alias));
+        assert!(!anchor.allow_redirect(3, &alias));
+        for blocked in [
+            u.replace("/7/", "/8/"),
+            u.replace("black.webm", "other.webm"),
+            u.replace(".webm", ".mp4"),
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/7/black.webm".into(),
+            format!("{u}?key=1"),
+        ] {
+            let target = reqwest::Url::parse(&blocked).unwrap();
+            assert!(!anchor.allow_redirect(1, &target), "{blocked}");
+        }
+        let ok_ip: std::net::SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let bad_ip: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let mismatched = reqwest::Url::parse(&u.replace("black.webm", "other.webm")).unwrap();
+        assert!(anchor.verify_final_response(reqwest::StatusCode::OK, &alias, Some(ok_ip)).is_ok());
+        assert!(anchor.verify_final_response(reqwest::StatusCode::OK, &mismatched, Some(ok_ip)).is_err());
+        assert!(anchor.verify_final_response(reqwest::StatusCode::PARTIAL_CONTENT, &alias, Some(ok_ip)).is_err());
+        assert!(anchor.verify_final_response(reqwest::StatusCode::OK, &alias, None).is_err());
+        assert!(anchor.verify_final_response(reqwest::StatusCode::OK, &alias, Some(bad_ip)).is_err());
     }
     #[test]
     fn w49_webm_real_silent_vp8_metadata_not_mp4_or_matroska() {

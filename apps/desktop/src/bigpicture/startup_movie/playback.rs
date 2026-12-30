@@ -60,12 +60,10 @@ fn publish_probe_result(tx: SyncSender<bool>, supported: bool, wake: impl FnOnce
 
 /// Called after the original owned item, login epoch and AppID checks, both
 /// while selecting a candidate and immediately before opening its decoder.
-pub(super) fn source(url:&str)->Option<video::Source> {
-    if url.split(['?','#']).next()?.to_ascii_lowercase().ends_with(".mp4") {
-        Some(video::Source::Mp4(url.to_owned()))
-    } else {
-        video::Source::steam_webm(url).ok()
-    }
+pub(super) fn source(url: &str) -> Option<video::Source> {
+    video::Source::steam_mp4(url)
+        .or_else(|_| video::Source::steam_webm(url))
+        .ok()
 }
 
 impl Movie {
@@ -410,5 +408,40 @@ mod tests {
         let r=fitted(screen,egui::vec2(1080.,1080.)).unwrap();
         assert_eq!(r.size(),egui::vec2(1080.,1080.));assert_eq!(r.center(),screen.center());
         assert!(fitted(screen,egui::vec2(f32::NAN,1.)).is_none());
+    }
+
+    #[test]
+    fn w53_startup_movie_source_anchors_mp4_and_rejects_unvalidated_urls() {
+        for mp4 in [
+            "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/10/hero.mp4",
+            "https://shared.akamai.steamstatic.com/community_assets/images/items/10/hero.mp4",
+            "https://shared.fastly.steamstatic.com/community_assets/images/items/10/hero.mp4",
+        ] {
+            assert_eq!(source(mp4), Some(video::Source::SteamMp4(mp4.to_owned())));
+        }
+        for webm in [
+            "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/10/hero.webm",
+            "https://shared.akamai.steamstatic.com/community_assets/images/items/10/hero.webm",
+            "https://shared.fastly.steamstatic.com/community_assets/images/items/10/hero.webm",
+        ] {
+            assert_eq!(source(webm), Some(video::Source::Webm(webm.to_owned())));
+        }
+        for rejected in [
+            "https://shared.fastly.steamstatic.com/community_assets/images/items/10/hero.mp4?token=1",
+            "https://shared.fastly.steamstatic.com/community_assets/images/items/10/hero.mp4#clip",
+            "https://shared.fastly.steamstatic.com/community_assets/images/items/10/hero.MP4",
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/10/hero.mp4",
+            "https://video.fastly.steamstatic.com/community_assets/images/items/10/hero.mp4",
+            "https://cdn.akamai.steamstatic.com/community_assets/images/items/10/hero.mp4",
+            "http://shared.fastly.steamstatic.com/community_assets/images/items/10/hero.mp4",
+            "https://shared.fastly.steamstatic.com:8443/community_assets/images/items/10/hero.mp4",
+            "https://user@shared.fastly.steamstatic.com/community_assets/images/items/10/hero.mp4",
+            "https://evil.example/community_assets/images/items/10/hero.mp4",
+            "https://shared.fastly.steamstatic.com/community_assets/images/items/0/hero.mp4",
+            "https://shared.fastly.steamstatic.com/community_assets/images/items/10/../11/hero.mp4",
+            "file:///tmp/movie.mp4",
+        ] {
+            assert!(source(rejected).is_none(), "must reject unanchored startup movie URL: {rejected}");
+        }
     }
 }

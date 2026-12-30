@@ -695,14 +695,10 @@ impl<H> PreparedSkip<H> {
 }
 
 fn prepare_skip<H>(
-    current_idx: usize, len: usize, action: Transport,
+    plan: &PlaybackPlan, intent: PlaybackIntent, current_idx: usize, action: Transport,
     live: impl Fn() -> bool, open: impl FnOnce(usize) -> io::Result<H>,
 ) -> Option<PreparedSkip<H>> {
-    let idx = match action {
-        Transport::Next => current_idx.checked_add(1),
-        Transport::Previous => current_idx.checked_sub(1),
-        _ => None,
-    }.filter(|&idx| current_idx < len && idx < len)?;
+    let idx = plan.skip_target(intent, current_idx, action)?;
     if !live() { return None; }
     let handle = open(idx).ok()?;
     if !live() { return None; }
@@ -834,13 +830,14 @@ impl Playing {
             .as_mut()
             .filter(|a| a.token == self.token)
             .ok_or_else(denied)?;
-        let rank = self.plan.rank(self.idx).ok_or_else(denied)?;
+        let (can_next, can_previous) = self.plan.skip_availability(self.intent, self.idx)
+            .ok_or_else(denied)?;
         let view = read.map(|(paused,_,_)| Snapshot {
             app_id: self.grant.app_id,
             title: self.album.tracks[self.idx].title.clone(),
             paused,
-            can_next: rank + 1 < self.plan.order.len(),
-            can_previous: rank > 0,
+            can_next,
+            can_previous,
             generation: self.generation,
         });
         let seen = ClockStamp::now();
@@ -955,13 +952,12 @@ impl Playing {
         let preflight_live = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a| {
             a.skip_preflight_current(token, &self.grant, ticket, Instant::now())
         }));
-        let rank = self.plan.rank(self.idx).ok_or_else(denied)?;
-        let prepared = prepare_skip(rank, self.plan.order.len(), ticket.action,
-            &preflight_live, |position| {
-                let idx = *self.plan.order.get(position).ok_or_else(denied)?;
+        if self.plan.rank(self.idx).is_none() { return Err(denied()); }
+        let prepared = prepare_skip(&self.plan, self.intent, self.idx, ticket.action,
+            &preflight_live, |idx| {
                 let track = self.album.tracks.get(idx).ok_or_else(denied)?;
                 self.album.file(&self.grant.root, track)
-            }).and_then(|p| Some(PreparedSkip {idx: *self.plan.order.get(p.idx)?, handle: p.handle}));
+            });
         self.verify_source()?;
         let prepared = prepared.filter(|p| {
             // The same readable descriptor must still have the frozen identity.
@@ -1177,7 +1173,7 @@ mod tests {
         ] {
             let log = RefCell::new(Vec::new());
             let old = Old(&log);
-            let prepared = prepare_skip(index, 3, action, || true, |target| {
+            let prepared = prepare_skip(&PlaybackPlan::new(3), PlaybackIntent::Album, index, action, || true, |target| {
                 assert_eq!(target, expected);
                 log.borrow_mut().push("opened");
                 Ok(Handle(42))
@@ -1200,7 +1196,7 @@ mod tests {
         for failure in [io::ErrorKind::NotFound, io::ErrorKind::InvalidData, io::ErrorKind::PermissionDenied] {
             let log = RefCell::new(Vec::new());
             let old = Old(&log);
-            let out = prepare_skip::<Handle>(0, 2, Transport::Next, || true, |_| {
+            let out = prepare_skip::<Handle>(&PlaybackPlan::new(2), PlaybackIntent::Album, 0, Transport::Next, || true, |_| {
                 log.borrow_mut().push("opened");
                 Err(io::Error::from(failure))
             });
@@ -1213,17 +1209,67 @@ mod tests {
             (usize::MAX, 2, Transport::Next), (0, 0, Transport::Next),
             (0, 2, Transport::Pause),
         ] {
-            assert!(prepare_skip::<Handle>(index, len, action, || true, |_| panic!("invalid neighbour opened")).is_none());
+            assert!(prepare_skip::<Handle>(&PlaybackPlan::new(len), PlaybackIntent::Album, index, action, || true, |_| panic!("invalid neighbour opened")).is_none());
         }
         let allowed = Cell::new(true);
         let opens = Cell::new(0);
-        assert!(prepare_skip(1, 3, Transport::Next, || allowed.get(), |_| {
+        assert!(prepare_skip(&PlaybackPlan::new(3), PlaybackIntent::Album, 1, Transport::Next, || allowed.get(), |_| {
             opens.set(opens.get() + 1);
             allowed.set(false); // expiry or revoke during the preflight
             Ok(Handle(11))
         }).is_none());
         assert_eq!(opens.get(), 1);
-        assert!(prepare_skip::<Handle>(1, 3, Transport::Next, || false, |_| panic!("stale action opened")).is_none());
+        assert!(prepare_skip::<Handle>(&PlaybackPlan::new(3), PlaybackIntent::Album, 1, Transport::Next, || false, |_| panic!("stale action opened")).is_none());
+    }
+
+    #[test]
+    fn m29v_repeat_all_album_wrap_preflights_exact_frozen_handle() {
+        use std::cell::{Cell, RefCell};
+
+        struct Handle(usize);
+        let mut plan = PlaybackPlan::new(3);
+        plan.set_shuffle(1, true, |idx| (3 - idx) as u64);
+        assert_eq!(plan.order, [1, 2, 0]); // Ranks differ from the frozen indices.
+        plan.repeat = RepeatMode::All;
+
+        for (action, index, expected) in [
+            (Transport::Next, 0, 1), (Transport::Previous, 1, 0),
+        ] {
+            let log = RefCell::new(Vec::new());
+            let prepared = prepare_skip(&plan, PlaybackIntent::Album, index, action, || true, |target| {
+                assert_eq!(target, expected);
+                log.borrow_mut().push("opened");
+                Ok(Handle(target))
+            }).unwrap();
+            assert_eq!(prepared.idx, expected);
+            assert_eq!(prepared.handoff((), |_| {
+                assert_eq!(&*log.borrow(), &["opened"]);
+                log.borrow_mut().push("retired");
+                Ok(())
+            }, |target, handle| {
+                assert_eq!(&*log.borrow(), &["opened", "retired"]);
+                assert_eq!((target, handle.0), (expected, expected));
+                Ok(target)
+            }).unwrap(), expected);
+
+            assert!(prepare_skip::<Handle>(&plan, PlaybackIntent::Album, index, action,
+                || false, |_| panic!("expired wrap opened a handle")).is_none());
+            let live = Cell::new(true);
+            let opens = Cell::new(0);
+            assert!(prepare_skip(&plan, PlaybackIntent::Album, index, action, || live.get(), |target| {
+                assert_eq!(target, expected);
+                opens.set(opens.get() + 1);
+                live.set(false);
+                Ok(Handle(target))
+            }).is_none());
+            assert_eq!(opens.get(), 1);
+            assert!(prepare_skip::<Handle>(&plan, PlaybackIntent::Album, index, action, || true, |target| {
+                assert_eq!(target, expected);
+                Err(denied()) // The captured source no longer has the frozen identity.
+            }).is_none());
+            assert!(prepare_skip::<Handle>(&plan, PlaybackIntent::Single, index, action,
+                || true, |_| panic!("single track transport wrapped")).is_none());
+        }
     }
 
     #[test]
@@ -1234,7 +1280,7 @@ mod tests {
             fn drop(&mut self) { self.0.set(true); }
         }
         let stopped = Cell::new(false);
-        let ready = prepare_skip(0, 2, Transport::Next, || true, |_| Ok(9u64)).unwrap();
+        let ready = prepare_skip(&PlaybackPlan::new(2), PlaybackIntent::Album, 0, Transport::Next, || true, |_| Ok(9u64)).unwrap();
         let outcome = ready.handoff(Old(&stopped), |old| {
             drop(old);
             Ok(())
@@ -1246,7 +1292,7 @@ mod tests {
         assert!(outcome.is_err());
         assert!(stopped.get());
         stopped.set(false);
-        let ready = prepare_skip(0, 2, Transport::Next, || true, |_| Ok(9u64)).unwrap();
+        let ready = prepare_skip(&PlaybackPlan::new(2), PlaybackIntent::Album, 0, Transport::Next, || true, |_| Ok(9u64)).unwrap();
         let not_reaped = ready.handoff(Old(&stopped), |old| {
             drop(old); // Cleanup attempted, but no positive termination proof.
             Err(denied())

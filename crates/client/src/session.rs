@@ -7933,6 +7933,8 @@ struct Online {
     // Revoke writes on disconnect and older reads when a fresher snapshot is requested.
     profile_events: login_events::LoginEvents,
     profile_read: Option<login_events::LoginEvents>,
+    startup_movie_read: Option<login_events::LoginEvents>,
+    startup_movie_generation: u64,
     discovery_reads:crate::discovery::QueueReadLane,
     store_preference_changes: store_preferences::ChangeFence,
     chat_policy_reads: crate::chat_policy::Lane,
@@ -10593,6 +10595,8 @@ async fn online(
         workshop_since: download_login,
         profile_events: login_events::LoginEvents::new(sink),
         profile_read: None,
+        startup_movie_read: None,
+        startup_movie_generation: 0,
         discovery_reads:Default::default(),
         store_preference_changes: Default::default(),
         chat_policy_reads: Default::default(),
@@ -12842,6 +12846,25 @@ async fn online(
                 Some(Command::SellItem { ticket: _, currency: _, app_id, context_id, asset_id, amount, receive }) => st.sell_item(app_id, context_id, asset_id, amount, receive, sink),
                 Some(Command::LoadMyListings) => st.my_listings(sink),
                 Some(Command::LoadMarketHistory) => st.market_history(sink),
+                Some(Command::LoadStartupMovies { language }) => {
+                    let (owner, epoch) = (st.me, st.launch_epoch);
+                    let conn = st.conn.clone();
+                    if st.link != Link::Online || owner == 0 || epoch == 0
+                        || st.account == "demo" || !conn.is_logged_on() || conn.steam_id() != owner
+                    { continue; }
+                    let Some(generation) = st.startup_movie_generation.checked_add(1) else { continue; };
+                    st.startup_movie_generation = generation;
+                    // Replace the old worker gate before the new begin can
+                    // publish. Neither profile reads nor saves use this lane.
+                    let lane = st.startup_movie_read.insert(login_events::LoginEvents::new(sink));
+                    let ticket = model::StartupMovieTicket { owner, epoch, generation };
+                    (lane.events)(Event::StartupMoviesStarted { ticket });
+                    let terminal = lane.startup_movie_terminal(ticket);
+                    tokio::spawn(async move {
+                        let result = crate::profile_edit::load_startup_movies(&conn, owner, &language).await;
+                        terminal(Event::StartupMoviesFinished { ticket, result });
+                    });
+                }
                 Some(Command::LoadProfileEdit { language }) => {
                     let conn = st.conn.clone();
                     // Capture the real request authority, not the epoch
@@ -19936,6 +19959,7 @@ impl Online {
         { self.collection_epoch = None; }
         self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
         self.profile_read = None;
+        self.startup_movie_read = None;
         self.profile_events = login_events::LoginEvents::new(sink);
         self.discovery_reads.retire();
         self.chat_policy_reads.retire();
@@ -20032,6 +20056,7 @@ impl Online {
         }
         // Retire any reads issued while disconnected before announcing the new transport.
         self.profile_read = None;
+        self.startup_movie_read = None;
         self.profile_events = login_events::LoginEvents::new(sink);
         self.discovery_reads.retire();
         self.chat_policy_reads.retire();

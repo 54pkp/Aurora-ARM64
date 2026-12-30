@@ -109,6 +109,8 @@ impl Inbox {
             if let Some(runtime) = g.runtime.upgrade() && let Ok(mut summary) = runtime.lock() {
                 summary.active.clear();
                 summary.conflicts.clear();
+                summary.backups = crate::cloud::BackupInventory::Unchecked;
+                summary.backup_apps.clear();
             }
             g.root_lifetime = Arc::default();
         }
@@ -728,6 +730,33 @@ mod tests {
         assert_eq!(current.snapshot().unwrap().owner, 7);
         drop(next);
         assert!(current.snapshot().is_none());
+    }
+
+    #[test]
+    fn w53_backup_inventory_follows_only_an_accepted_root_change() {
+        use crate::cloud::{BackupInventory, CloudRuntimeView};
+        use std::path::Path;
+        let q = Inbox::default();
+        let p = q.login(17);
+        let view = CloudRuntimeView(Arc::downgrade(&p._runtime));
+        let card = Some(Path::new("card-a"));
+        assert_ne!(q.issue_at(Some(17), true, &[], card), 0);
+        {
+            let mut summary = p._runtime.lock().unwrap();
+            summary.backups = BackupInventory::Verified(2);
+            summary.backup_apps.insert(41);
+        }
+        assert_eq!(q.issue_at(Some(99), true, &[], None), 0);
+        assert_ne!(q.issue_at(Some(17), false, &[41], card), 0);
+        let same = view.snapshot().unwrap();
+        assert_eq!(same.backups, BackupInventory::Verified(2));
+        assert_eq!(same.backup_apps, [41].into());
+        for root in [Some(Path::new("card-b")), card, None] {
+            assert_ne!(q.issue_at(Some(17), true, &[], root), 0);
+            let changed = view.snapshot().unwrap();
+            assert_eq!(changed.backups, BackupInventory::Unchecked);
+            assert!(changed.backup_apps.is_empty());
+        }
     }
 
     #[test]

@@ -813,8 +813,13 @@ fn save_game_language_at(
     }
     let path = game_language_file(base, owner)?;
     let mut book = read_game_language_file(&path, owner)?;
-    if book.choices.get(&app).is_some_and(|saved| saved != expected) {
+    if book.choices.get(&app).map_or("", String::as_str) != expected {
         return Err(Error::new(ErrorKind::WouldBlock, "game language changed; reopen properties"));
+    }
+    // Missing and explicitly cleared preferences both mean "follow game".
+    // A no-op returns this verified value without replacing the store.
+    if expected == chosen {
+        return Ok(Some(chosen.to_owned()));
     }
     book.choices.insert(app, chosen.to_owned());
     let bytes = serde_json::to_vec(&book)
@@ -856,6 +861,8 @@ pub fn save_game_language_preference(
 fn w38_language_durable_readback_is_per_owner_and_app_and_rejects_stale_or_failed_save() {
     let root = tempfile::tempdir().unwrap();
     let p = root.path();
+    assert_eq!(save_game_language_at(p, 7, 42, "", "").unwrap().as_deref(), Some(""));
+    assert!(!game_language_file(p, 7).unwrap().exists(), "no-op must not create a store");
     assert_eq!(save_game_language_at(p, 7, 42, "", "japanese").unwrap().as_deref(), Some("japanese"));
     assert_eq!(save_game_language_at(p, 7, 43, "", "french").unwrap().as_deref(), Some("french"));
     assert_eq!(save_game_language_at(p, 8, 42, "", "schinese").unwrap().as_deref(), Some("schinese"));
@@ -864,6 +871,13 @@ fn w38_language_durable_readback_is_per_owner_and_app_and_rejects_stale_or_faile
     let old = std::fs::read(&a).unwrap();
     assert_eq!(save_game_language_at(p, 7, 42, "", "english").unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock);
+    assert_eq!(save_game_language_at(p, 7, 44, "japanese", "french").unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock);
+    assert_eq!(save_game_language_at(p, 7, 44, "japanese", "japanese").unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock);
+    assert_eq!(save_game_language_at(p, 7, 44, "", "").unwrap().as_deref(), Some(""));
+    assert_eq!(save_game_language_at(p, 7, 42, "japanese", "japanese").unwrap().as_deref(),
+        Some("japanese"));
     assert!(save_game_language_at(p, 7, 42, "japanese", "../invalid").is_err());
     assert_eq!(std::fs::read(&a).unwrap(), old);
     assert_eq!(read_game_language_file(&b, 8).unwrap().choices[&42], "schinese");
@@ -872,7 +886,14 @@ fn w38_language_durable_readback_is_per_owner_and_app_and_rejects_stale_or_faile
     std::fs::create_dir(game_language_file(p, 9).unwrap()).unwrap();
     assert!(save_game_language_at(p, 9, 42, "", "english").is_err());
     assert_eq!(save_game_language_at(p, 7, 42, "japanese", "").unwrap().as_deref(), Some(""));
-    assert_eq!(read_game_language_file(&a, 7).unwrap().choices[&43], "french");
+    let cleared = std::fs::read(&a).unwrap();
+    assert_eq!(save_game_language_at(p, 7, 42, "", "").unwrap().as_deref(), Some(""));
+    assert_eq!(std::fs::read(&a).unwrap(), cleared);
+    assert_eq!(save_game_language_at(p, 7, 44, "", "french").unwrap().as_deref(), Some("french"));
+    let book = read_game_language_file(&a, 7).unwrap();
+    assert_eq!(book.choices[&42], "");
+    assert_eq!(book.choices[&43], "french");
+    assert_eq!(book.choices[&44], "french");
 }
 
 /// Copy `src` to `dst` with mode 0600 on Unix inside 0700 parent directories.

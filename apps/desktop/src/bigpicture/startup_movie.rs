@@ -72,6 +72,14 @@ impl FailedSource {
     }
 }
 
+/// The poster is public art from the same admitted inventory item, not a
+/// movie URL, app cover, or evidence of local movie availability.
+pub(crate) fn public_thumbnail(item: &ProfileItemChoice) -> Option<String> {
+    if item.id == 0 { return None; }
+    model::art::startup_movie_art_url(item.app_id, &item.image)
+        .or_else(|| model::art::startup_movie_art_url(item.app_id, &item.large))
+}
+
 /// Shared with the customization row: a valid owner-list item is not
 /// necessarily supported by the current decoder. WebM is separate from MP4.
 pub(crate) fn playable_url(item:&ProfileItemChoice)->Option<String> {
@@ -316,6 +324,15 @@ pub(super) fn route_cover_presses(presses: &[(Press, bool)], mut apply_volume: i
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum FrameResult { Pass, Covered, RestartIntro, Completed, PreviewFailed }
 
+/// Observed current source status, not a local download receipt. A valid
+/// remote decoder URL and a ready poster are not proof of installed media.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CardSourceStatus {
+    Unknown,
+    Missing,
+    RecentFailure(Duration),
+}
+
 #[derive(Default)]
 pub(super) struct Runtime {
     gate:EntryGate,
@@ -327,6 +344,23 @@ pub(super) struct Runtime {
     suppress_legacy:bool,
 }
 impl Runtime {
+    pub(super) fn card_source_status(&self, owner: u64, epoch: u64, id: u64,
+        inventory: Option<&[ProfileItemChoice]>, now: Instant) -> CardSourceStatus
+    {
+        let Some(items) = inventory.filter(|_| owner != 0 && epoch != 0)
+            else { return CardSourceStatus::Unknown; };
+        let mut matching = items.iter().filter(|item| item.id == id);
+        let Some(item) = matching.next() else { return CardSourceStatus::Missing; };
+        if matching.next().is_some() { return CardSourceStatus::Missing; }
+        let Some(url) = playable_url(item) else { return CardSourceStatus::Missing; };
+        if let Some(failed) = self.failed_source.filter(|failed| failed.source == source_key(&url))
+            && let Some(remaining) = failed.remaining(Scope { owner, epoch }, now)
+        {
+            return CardSourceStatus::RecentFailure(remaining);
+        }
+        CardSourceStatus::Unknown
+    }
+
     /// Settings supplies only current, admitted automatic candidates. The
     /// status is a temporary fallback, not a write to the saved selection or
     /// proof that anything is downloaded.
@@ -1240,6 +1274,38 @@ mod tests {
         active.selected = Some(choice);
         assert_eq!(preview.finish_failed_source(now), FrameResult::PreviewFailed);
         assert!(preview.failed_source.is_none());
+    }
+
+    #[test]
+    fn m29u_movie_card_status_never_confuses_poster_with_download_or_stale_failure() {
+        use CardSourceStatus::*;
+        let now = Instant::now();
+        let item = ProfileItemChoice { id: 7, app_id: 42, image: "items/42/poster.png".into(),
+            movie: "items/42/movie.mp4".into(), ..Default::default() };
+        let url = playable_url(&item).expect("synthetic canonical decoder URL");
+        let mut rt = Runtime::default();
+        let status = |rt: &Runtime, owner, epoch, list: Option<&[ProfileItemChoice]>, at|
+            rt.card_source_status(owner, epoch, 7, list, at);
+        assert_eq!(status(&rt, 11, 1, None, now), Unknown);
+        assert_eq!(status(&rt, 11, 1, Some(&[]), now), Missing);
+        assert_eq!(status(&rt, 11, 1, Some(std::slice::from_ref(&item)), now), Unknown);
+        assert_eq!(status(&rt, 11, 1, Some(&[item.clone(), item.clone()]), now), Missing);
+        let mut invalid = item.clone();
+        invalid.movie.clear();
+        assert_eq!(status(&rt, 11, 1, Some(std::slice::from_ref(&invalid)), now), Missing);
+        assert!(public_thumbnail(&invalid).is_some(), "poster is not a playable movie");
+        rt.failed_source = Some(FailedSource { scope: Scope { owner: 11, epoch: 1 },
+            source: source_key(&url), at: now });
+        assert_eq!(status(&rt, 11, 1, Some(std::slice::from_ref(&item)), now),
+            RecentFailure(FAILED_SOURCE_COOLDOWN));
+        assert_eq!(status(&rt, 12, 1, Some(std::slice::from_ref(&item)), now), Unknown);
+        assert_eq!(status(&rt, 11, 2, Some(std::slice::from_ref(&item)), now), Unknown);
+        assert_eq!(status(&rt, 0, 0, Some(std::slice::from_ref(&item)), now), Unknown);
+        assert_eq!(status(&rt, 11, 1, None, now), Unknown);
+        let mut replaced = item.clone();
+        replaced.movie = "items/42/replacement.mp4".into();
+        assert_eq!(status(&rt, 11, 1, Some(std::slice::from_ref(&replaced)), now), Unknown);
+        assert_eq!(status(&rt, 11, 1, Some(std::slice::from_ref(&item)), now + FAILED_SOURCE_COOLDOWN), Unknown);
     }
 
     #[test]
