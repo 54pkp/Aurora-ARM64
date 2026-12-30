@@ -658,6 +658,10 @@ pub(super) struct Drafts {
     // If a private recovery directory is locked/unwritable during sign-out,
     // never reopen that prior account's unretired data within this process.
     blocked_recovery: std::collections::BTreeSet<SteamId>,
+    // A proven membership/friend loss retires only this remembered target.
+    // Its independently opted-in old disk checkpoint is left untouched and
+    // must never be reloaded/overwritten by a re-added room in this process.
+    retired_restore_targets: std::collections::HashSet<ChatTarget>,
     target: Option<ChatTarget>,
     pub(super) text: String,
     // A local queue rejection belongs to the editable draft, never to a
@@ -690,6 +694,44 @@ pub(super) struct Drafts {
 
 impl Drafts {
     fn key(&self, target: ChatTarget) -> DraftKey { DraftKey { owner: self.owner, target } }
+
+    // The existing actor/bookmark reducer supplies only confirmed access
+    // loss for an exact opt-in owner/target; unknown or reconnect is not loss.
+    // Drop volatile old content and restore authority, not user disk files
+    // or existing delivery receipts (which cannot be unsent).
+    pub(super) fn retire_restored_target(&mut self, owner: SteamId, target: ChatTarget) -> bool {
+        if owner == 0 || self.owner != owner { return false; }
+        self.retired_restore_targets.insert(target);
+        let key = self.key(target);
+        self.saved.retain(|(saved, ..)| *saved != key);
+        for entry in &mut self.tracked {
+            if entry.key == key { entry.original.clear(); }
+        }
+        if self.target != Some(target) { return false; }
+        self.text.clear();
+        self.suspended = None;
+        self.caret = None;
+        self.rejected = false;
+        self.sanitized_caret = None;
+        self.overlay_opener = None;
+        self.emoticon_search = Default::default();
+        self.emoticon_variants = None;
+        self.quick_picker = None;
+        self.quick_undo = None;
+        self.composer_input.retired_ime |= self.system_preedit;
+        self.system_preedit = false;
+        self.reader = None;
+        self.reader_needs_paint = true;
+        self.navigation_blocked = true;
+        self.retire_chat_handoff();
+        if let Some(disk) = self.disk.as_mut() {
+            disk.read_failed = true;
+            disk.seen.clear();
+            disk.checked = None;
+            self.checkpoint_problem = Some(DraftProblem::CheckpointUnavailable);
+        }
+        true
+    }
 
     pub(super) fn remember_overlay_opener(
         &mut self, target: ChatTarget, visit: u64, overlay: ChatOverlay, focus: Option<egui::Id>,
@@ -757,6 +799,7 @@ impl Drafts {
     }
 
     fn checkpoint(&mut self, force: bool) {
+        if self.target.is_some_and(|target| self.retired_restore_targets.contains(&target)) { return; }
         if let (Some(disk), Some(target)) = (self.disk.as_mut(), self.target) {
             let text = self.suspended.as_ref().map_or(self.text.as_str(), |(draft, _)| draft.as_str());
             match disk.checkpoint(target, text, force) {
@@ -1279,6 +1322,12 @@ impl Drafts {
     // unavailable. This does not authorize physical edits to the composer.
     pub(super) fn accepts_picker_owner(&self, state: &client::State) -> bool {
         self.owner != 0 && self.owner == state.steam_id && self.suspended.is_none()
+            && self.target.is_none_or(|target| !self.retired_restore_targets.contains(&target)
+                || state.phase == client::state::Phase::LoggedIn && state.online()
+                    && match target {
+                        ChatTarget::Friend(peer) => state.friends.get(&peer) == Some(&model::Relationship::Friend),
+                        ChatTarget::Group(group, room) => crate::builtin::group_chat::visible_text_history(state, group, room),
+                    })
             && self.reader.is_none_or(|view| view.owner == state.steam_id && self.target == Some(view.target)
                 && state.phase == client::state::Phase::LoggedIn && view.epoch == state.launch_epoch)
             && !self.navigation_blocked && match self.target {
@@ -1398,7 +1447,15 @@ impl Drafts {
         self.checkpoint(true);
         let prior_seen = self.disk.as_ref().filter(|disk| !disk.read_failed).map(|disk| disk.seen.clone());
         let prior_problem = self.checkpoint_problem.take();
-        let recovered = next.and_then(|target| self.disk.as_mut().map(|disk| disk.open(target)));
+        let retired_destination = next.is_some_and(|target| self.retired_restore_targets.contains(&target));
+        let recovered = next.and_then(|target| self.disk.as_mut().and_then(|disk| {
+            if retired_destination {
+                disk.read_failed = true;
+                disk.seen.clear();
+                disk.checked = None;
+                None
+            } else { Some(disk.open(target)) }
+        }));
         let load_problem = self.disk.as_ref().is_some_and(|disk| disk.read_failed)
             .then_some(DraftProblem::CheckpointUnavailable);
         let (restored, rejected, problem, caret) = next.and_then(|target| {
@@ -1854,6 +1911,38 @@ mod tests {
         d.observe_reader_frame(ReaderView { visit: 8, ..view }, frame, false);
         assert_eq!(d.take_sanitized_caret(target, egui::ViewportId::ROOT, frame, 3), None);
         assert_eq!(d.text, "甲中乙");
+    }
+
+    #[test]
+    fn w52_restore_access_loss_retires_only_matching_parked_and_live_drafts() {
+        let (room,dm,other)=(Group(3,4),Friend(4),Group(3,5));
+        let mut d=Drafts::default();
+        d.bind(1);
+        assert!(d.try_select(Some(room)));
+        d.text="synthetic room".into();
+        d.remember_caret(room,2);
+        assert!(d.try_select(Some(other)));
+        d.text="synthetic other".into();
+        assert!(d.try_select(Some(dm)));
+        d.text="synthetic dm".into();
+        assert!(!d.retire_restored_target(2,room)); // different owner
+        assert!(d.has(room));
+        assert!(!d.retire_restored_target(1,room)); // parked; no current view reset
+        assert!(!d.has(room));
+        assert_eq!(d.text,"synthetic dm");
+        assert!(d.has(other));
+        assert!(d.try_select(Some(room)));
+        assert!(d.text.is_empty()); // re-add does not revive old draft
+        d.text="fresh room".into();
+        assert!(d.try_select(Some(dm)));
+        assert_eq!(d.text,"synthetic dm");
+        assert!(d.try_select(Some(room)));
+        assert_eq!(d.text,"fresh room");
+        d.suspend(2);
+        assert!(d.retire_restored_target(1,room));
+        assert!(d.text.is_empty() && d.suspended.is_none() && d.caret.is_none());
+        assert!(d.reader_edge_retired());
+        assert!(d.has(dm) && d.has(other));
     }
 
     #[test]

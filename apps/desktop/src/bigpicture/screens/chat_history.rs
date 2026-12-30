@@ -542,6 +542,10 @@ struct History {
     prepend: Option<PrependPosition>,
     reading: Option<ReadingPosition>,
     interrupted_reading: bool,
+    bookmark: Option<crate::app::chat_tab_restore::ReaderPosition>,
+    bookmark_checked: bool,
+    bookmark_waiting: bool,
+    bookmark_read_hold: bool,
     painted_head: Option<u64>,
 }
 
@@ -555,11 +559,7 @@ struct AnchorRow {
     height: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct VisibleAnchor {
-    row: RowKey,
-    inset: f32,
-}
+type VisibleAnchor = crate::app::chat_tab_restore::ReaderAnchor;
 
 // Keep a small ordered set from the actual old viewport. A deletion or
 // an unconfirmed live echo must not discard the entire scroll position.
@@ -756,6 +756,22 @@ impl History {
         (frame == ready && !keep_input).then_some(anchors)
     }
 
+    fn bookmark_candidate(&mut self, current: Option<crate::app::chat_tab_restore::ReaderPosition>,
+        dormant: bool, explicit_scroll: bool) -> Option<crate::app::chat_tab_restore::ReaderPosition> {
+        if explicit_scroll {
+            self.bookmark = None;
+            self.bookmark_checked = true;
+            self.bookmark_waiting = false;
+            self.bookmark_read_hold = false;
+        } else if self.bookmark.is_some() && self.bookmark != current {
+            self.bookmark = None;
+            self.bookmark_waiting = dormant;
+            self.bookmark_checked = !dormant;
+            self.bookmark_read_hold = dormant;
+        }
+        self.bookmark
+    }
+
     fn remember_reading(&mut self, frame: u64, pos: f32, anchors: VisibleAnchors, following: bool) {
         self.reading = (!following && pos.is_finite() && anchors.iter().any(Option::is_some))
             .then_some(ReadingPosition { frame, pos, anchors });
@@ -912,15 +928,44 @@ fn transcript_clip(ui: &super::Ui, area: egui::Rect) -> Option<(f32, f32)> {
 
 pub(super) fn restore_prepend(
     bp: &super::BigPicture, ui: &super::Ui, f: &super::Frame, target: super::ChatTarget,
-    area: egui::Rect, keep_input: bool,
+    area: egui::Rect, keep_input: bool, explicit_scroll: bool,
 ) -> Option<f32> {
     if f.app.demo || !is_signed_in(&f.app.state) { return None; }
     let ctx = ui.ctx();
     let key = history_key(bp, ctx);
     let scope = visit_scope(bp, f, target);
     let frame = ctx.cumulative_frame_nr();
-    let keep_input = keep_input || !bp.chat_visible(target, ctx)
-        || !super::super::handoff::focused(ctx) || ui.opacity() < 0.99;
+    let visible = bp.chat_visible(target, ctx) && super::super::handoff::focused(ctx)
+        && ui.opacity() >= 0.99 && ui.is_enabled() && ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let keep_input = keep_input || !visible;
+    // A parked bookmark is not an old gesture or a request. Let only a
+    // current authorized transcript resolve it; explicit wheel/D-pad input
+    // wins over restoration and a covered pass does not spend it.
+    let current = f.app.chat_tab_restore_session.reader_position(
+        &f.app.state, &f.app.prefs.chat_tab_restore, target.into());
+    let bookmark = ctx.data_mut(|d| {
+        let mut history = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope))?;
+        let dormant = f.app.chat_tab_restore_session.has_dormant_reader(
+            &f.app.state, &f.app.prefs.chat_tab_restore, target.into());
+        let pending = history.bookmark_candidate(current, dormant, explicit_scroll && visible);
+        d.insert_temp(key, history);
+        pending
+    });
+    if let Some(bookmark) = bookmark {
+        if !visible { return None; }
+        let clip = transcript_clip(ui, area)?;
+        let rows = laid_reader_rows(bp, &f.app.state, target)?;
+        // Older data may arrive later. Never turn an unresolved short
+        // transcript into an automatic tail-read, or guess another row.
+        let offset = relocated_scroll(rows.into_iter(), bookmark.anchors, clip)?;
+        ctx.data_mut(|d| {
+            if let Some(mut history) = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope)) {
+                history.bookmark = None;
+                d.insert_temp(key, history);
+            }
+        });
+        return Some(offset);
+    }
     let (prepend, reading) = ctx.data_mut(|d| {
         let mut history = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope))?;
         let prepend = history.take_prepend(frame, keep_input);
@@ -935,6 +980,15 @@ pub(super) fn restore_prepend(
         return relocated_scroll(rows.into_iter(), anchor, clip);
     }
     relocated_reading(rows.into_iter(), reading?, clip)
+}
+
+pub(super) fn reader_bookmark_pending(
+    bp: &super::BigPicture, ctx: &egui::Context, f: &super::Frame, target: super::ChatTarget,
+) -> bool {
+    let scope = visit_scope(bp, f, target);
+    ctx.data(|d| d.get_temp::<History>(history_key(bp, ctx)))
+        .is_some_and(|history| history.scope == Some(scope)
+            && (history.bookmark.is_some() || history.bookmark_waiting || history.bookmark_read_hold))
 }
 
 pub(super) fn record_prepend(
@@ -976,6 +1030,17 @@ pub(super) fn record_prepend(
     };
     history.remember_prepend(anchors);
     history.remember_reading(ctx.cumulative_frame_nr(), pos, anchors, following);
+    if visible && ui.is_enabled() && ctx.current_pass_index() == 0
+        && history.bookmark.is_none() && !history.bookmark_waiting {
+        let position = (!following && pos.is_finite() && anchors.iter().any(Option::is_some))
+            .then_some(crate::app::chat_tab_restore::ReaderPosition { pos, anchors });
+        // An incomplete/non-tail projection cannot erase the last known
+        // reader just because no unique anchor was painted this frame.
+        if following || position.is_some() {
+            f.app.chat_tab_restore_session.remember_reader(
+                &f.app.state, &f.app.prefs.chat_tab_restore, target.into(), position);
+        }
+    }
     ctx.data_mut(|d| d.insert_temp(key, history));
 }
 
@@ -1292,6 +1357,20 @@ pub(super) fn header(
         bp.chat_follow = false;
     }
     let fresh_view = changed_scope || opened;
+    if fresh_view { history.bookmark_checked = false; history.bookmark_read_hold = false; }
+    if !history.bookmark_checked {
+        history.bookmark = f.app.chat_tab_restore_session.reader_position(
+            state, &f.app.prefs.chat_tab_restore, target.into());
+        history.bookmark_waiting = history.bookmark.is_none()
+            && f.app.chat_tab_restore_session.has_dormant_reader(state, &f.app.prefs.chat_tab_restore, target.into());
+        history.bookmark_checked = !history.bookmark_waiting;
+        if history.bookmark.is_some() || history.bookmark_waiting {
+            bp.chat_follow = false;
+            // Even after relocation, a smaller/clamped viewport does not
+            // automatically acknowledge unread messages on a reopened tab.
+            history.bookmark_read_hold = true;
+        } else { history.bookmark_read_hold = false; }
+    }
     let mut step = history.step(now, fresh_view, online, false);
     let rejected = bp.drafts.not_sent(target);
     let pending = history.older;
@@ -1814,6 +1893,34 @@ mod tests {
         let _ = history.earlier(now, &Step::Ready, Some(before), false);
         history.reconcile_prepend(true, pending, Some(before), now, 9);
         assert_eq!(history.take_prepend(9, false), None);
+    }
+
+    #[test]
+    fn w52_restore_bookmark_waits_for_exact_relocated_row_and_user_scroll_wins() {
+        let bookmark = crate::app::chat_tab_restore::ReaderPosition {pos:54.0,
+            anchors:[Some(VisibleAnchor {row:((30,2),7),inset:-5.0}),None,None,None]};
+        let row = |time,ordinal,top| AnchorRow {key:Some(((time,ordinal),7)),top,height:50.0};
+        let mut history=History::default();
+        let visit=super::super::Id::unique("synthetic-bookmarked-reader");
+        assert!(history.bind_scope(visit));
+        history.bookmark=Some(bookmark);
+        history.bookmark_checked=true;
+        history.bookmark_read_hold=true;
+        assert_eq!(history.bookmark_candidate(Some(bookmark),true,false),Some(bookmark));
+        let short=[row(31,1,0.0)];
+        assert_eq!(relocated_scroll(short.into_iter(),bookmark.anchors,(2.0,94.0)),None);
+        assert!(history.bookmark_read_hold);
+        let prepend=[row(29,1,0.0),row(30,1,51.0),row(30,2,101.0),row(31,1,152.0)];
+        assert_eq!(relocated_scroll(prepend.into_iter(),bookmark.anchors,(2.0,94.0)),Some(104.0));
+        // Explicit user input wins even when the previously unavailable row arrives.
+        assert_eq!(history.bookmark_candidate(Some(bookmark),true,true),None);
+        assert!(history.bookmark_checked && !history.bookmark_waiting && !history.bookmark_read_hold);
+        history.bookmark=Some(bookmark);
+        assert_eq!(history.bookmark_candidate(None,true,false),None); // transient unknown
+        assert!(history.bookmark_waiting && !history.bookmark_checked && history.bookmark_read_hold);
+        history.bookmark=Some(bookmark);
+        assert_eq!(history.bookmark_candidate(None,false,false),None); // actual retirement
+        assert!(history.bookmark_checked && !history.bookmark_waiting && !history.bookmark_read_hold);
     }
 
     #[test]

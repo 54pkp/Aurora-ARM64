@@ -7603,7 +7603,10 @@ impl SteamApp {
             // Local inactive chat bookmarks only: observe the admitted FIFO
             // event and actual post-state, never start a read or navigation.
             if !self.demo && !self.exiting {
-                self.chat_tab_restore_session.observe(&self.state, admitted, &mut self.prefs.chat_tab_restore);
+                let retired = self.chat_tab_restore_session.observe(&self.state, admitted, &mut self.prefs.chat_tab_restore);
+                for target in retired {
+                    self.bigpicture.retire_chat_restore_target(self.state.steam_id, target.into());
+                }
             }
             // Revoke a claimed pending worker in this very account/game event,
             // before the subsequent native layer or Gallery paint.

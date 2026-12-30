@@ -3022,6 +3022,18 @@ impl BigPicture {
         }
     }
 
+    pub(crate) fn retire_chat_restore_target(&mut self, owner: SteamId, target: ChatTarget) {
+        if self.drafts.retire_restored_target(owner, target) {
+            self.chat_for = None;
+            self.chat_follow = true;
+            self.chat_layout_cache = None;
+            self.chat_keys = false;
+            self.chat_emoticon_picker = false;
+            self.osk.reset_focus();
+            self.osk.cancel_confirm();
+        }
+    }
+
     fn try_chat_navigation(&mut self, target: Option<ChatTarget>) -> bool {
         if self.drafts.try_select(target) {
             true
