@@ -452,6 +452,27 @@ impl GalleryCropDraft {
 impl GalleryCropReview {
     pub(crate) fn dimensions(&self) -> (u32, u32) { self.review.dimensions() }
 
+    /// Worker-only, explicit return to adjustment of this very review.
+    /// Reopen the same original binding, directory and content; discard the
+    /// old cropped raster before decoding a fresh bounded original preview.
+    /// This neither arms nor replaces the existing one-shot permit.
+    pub(crate) fn adjust(self) -> Result<(GalleryCropDraft, RgbaImage, CropRect), CropError> {
+        let Self { review, permit } = self;
+        if !permit.may_prepare() { return Err(CropError::Cancelled); }
+        let rect = review.rect;
+        let draft = native::read_adjusted(review)?;
+        raster_len(rect.width, rect.height)?;
+        let (width, height) = draft.dimensions();
+        if rect.x.checked_add(rect.width).is_none_or(|right| right > width)
+            || rect.y.checked_add(rect.height).is_none_or(|bottom| bottom > height) {
+            return Err(CropError::InvalidSelection);
+        }
+        if !permit.may_prepare() { return Err(CropError::Cancelled); }
+        let preview = small_preview(&draft.pixels);
+        if !permit.may_prepare() { return Err(CropError::Cancelled); }
+        Ok((GalleryCropDraft { draft, permit }, preview, rect))
+    }
+
     /// Worker-only; final source reopen, hash and a live one-shot permit are
     /// required before the anonymous staged file is made visible.
     pub(crate) fn publish(self) -> Result<CropCopy, CropError> {
@@ -603,20 +624,31 @@ mod native {
             app_id: source.app, filter_app: Some(source.app), filter_kind: Some(MediaKind::Screenshot),
             view_epoch: source.login, ticket: source.instance,
         };
-        read_draft_bound(binding, Some(album_dir))
+        read_draft_bound(binding, Some(album_dir), None)
     }
 
     pub(super) fn read_draft(binding: Binding) -> Result<CropDraft, CropError> {
-        read_draft_bound(binding, None)
+        read_draft_bound(binding, None, None)
     }
 
-    fn read_draft_bound(binding: Binding, parent: Option<(u64, u64)>) -> Result<CropDraft, CropError> {
+    pub(super) fn read_adjusted(review: CropReview) -> Result<CropDraft, CropError> {
+        let CropReview { binding, directory, source_hash, pixels, .. } = review;
+        drop(pixels);
+        read_draft_bound(binding, Some(directory.parent), Some((directory, source_hash)))
+    }
+
+    fn read_draft_bound(binding: Binding, parent: Option<(u64, u64)>,
+        exact: Option<(DirectoryWitness, [u8; 32])>) -> Result<CropDraft, CropError> {
         let source = open_source(&binding)?;
-        if parent.is_some_and(|expected| expected != source.directory.parent) {
+        if parent.is_some_and(|expected| expected != source.directory.parent)
+            || exact.is_some_and(|(expected, _)| expected != source.directory) {
             return Err(CropError::Stale);
         }
         let bytes = exact_bytes(&source.file, binding.lease.source.stamp)?;
         let source_hash = Sha256::digest(&bytes).into();
+        if exact.is_some_and(|(_, expected)| expected != source_hash) {
+            return Err(CropError::Stale);
+        }
         let pixels = decode_pixels(&bytes)?;
         // Reopen, rather than trusting stale bytes or directory name.
         let live = open_source(&binding)?;
@@ -716,6 +748,109 @@ mod native {
             assert_eq!(os_error(io::Error::from_raw_os_error(errno), CropError::Stale), CropError::Stale);
         }
         assert_eq!(os_error(io::Error::from_raw_os_error(libc::EIO), CropError::WriteFailed), CropError::WriteFailed);
+    }
+
+    #[cfg(test)]
+    fn synthetic_gallery_review() -> (tempfile::TempDir, PathBuf, Vec<u8>, GalleryCropReview,
+        std::sync::Arc<GalleryCropPermit>, CropRect) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let owner = 76561197960265729;
+        let parent = root.join("userdata").join(model::account_id(owner).to_string())
+            .join("760").join("remote").join("42").join("screenshots");
+        std::fs::create_dir_all(&parent).unwrap();
+        let path = parent.join("synthetic.png");
+        let original = RgbaImage::from_fn(8, 6, |x, y| image::Rgba([x as u8, y as u8, 37, 255]));
+        let bytes = encode_pixels(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let meta=std::fs::metadata(&path).unwrap();
+        let source=GalleryCropSource {
+            owner, root, app:42, path:path.clone(),
+            directory:std::sync::Arc::new(File::open(&parent).unwrap()),
+            version:(meta.dev(),meta.ino(),meta.len(),meta.mtime(),meta.mtime_nsec(),(meta.ctime(),meta.ctime_nsec())),
+            login:1,visit:2,instance:3,
+        };
+        let permit=std::sync::Arc::new(GalleryCropPermit::new());
+        permit.pulse_current_owner();
+        let (draft, preview)=source.read(permit.clone()).unwrap();
+        assert_eq!(preview, original);
+        permit.pulse_current_owner();
+        let rect=CropRect{x:1,y:2,width:4,height:3};
+        let (review, preview)=draft.review(rect).unwrap();
+        assert_eq!(preview,crop_pixels(&original,rect).unwrap());
+        (temp,path,bytes,review,permit,rect)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w52_gallery_crop_adjust_retains_exact_original_rect_and_rechecks_revocation_and_replacement() {
+        let (_temp,path,bytes,review,permit,rect)=synthetic_gallery_review();
+        permit.pulse_current_owner();
+        let (draft,preview,retained)=review.adjust().unwrap();
+        assert_eq!(retained,rect);
+        assert_eq!(preview,decode_pixels(&bytes).unwrap());
+        assert_eq!(draft.dimensions(),(8,6));
+        assert!(permit.is_open());
+        let revised=CropRect{x:0,y:0,width:2,height:2};
+        permit.pulse_current_owner();
+        let (review,preview)=draft.review(revised).unwrap();
+        assert_eq!(preview,crop_pixels(&decode_pixels(&bytes).unwrap(),revised).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(),1);
+        permit.revoke();
+        assert!(matches!(review.adjust(),Err(CropError::Cancelled)));
+
+        let (_temp,path,bytes,review,permit,_)=synthetic_gallery_review();
+        let replacement=path.with_file_name("synthetic-replacement.png");
+        std::fs::write(&replacement,&bytes).unwrap();
+        std::fs::rename(&replacement,&path).unwrap();
+        permit.pulse_current_owner();
+        assert!(matches!(review.adjust(),Err(CropError::Stale)));
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(),1);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w52_gallery_crop_cancel_before_claim_vs_after_claim_and_verified_publication() {
+        let (_temp,path,bytes,review,permit,_)=synthetic_gallery_review();
+        permit.pulse_current_owner();
+        assert!(permit.arm());
+        // In-flight staging may finish, but the original irreversible claim
+        // loses to explicit cancellation before link. No copy becomes visible.
+        let GalleryCropReview {review,permit}=review;
+        assert!(matches!(publish_copy(review,|| {
+            permit.revoke();
+            permit.claim_link()
+        }),Err(CropError::Cancelled)));
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(),1);
+        assert!(!permit.arm());
+
+        let (_temp,path,bytes,review,permit,rect)=synthetic_gallery_review();
+        permit.pulse_current_owner();
+        assert!(permit.arm());
+        let GalleryCropReview {review,permit}=review;
+        // The existing claim, once won, is the authorized publication
+        // boundary; revoke racing AFTER that claim cannot fake a rollback.
+        let receipt=publish_copy(review,|| {
+            // Model the still-current synthetic owner at the exact claim,
+            // not elapsed host scheduling during the preceding tiny fsync.
+            permit.pulse_current_owner();
+            assert!(permit.claim_link());
+            permit.revoke();
+            true
+        }).unwrap();
+        permit.revoke(); // also after actual link and verified publication
+        assert_eq!(receipt.dimensions,(rect.width,rect.height));
+        assert_ne!(receipt.path,path);
+        assert_eq!(receipt.path.parent(),path.parent());
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        let saved=std::fs::read(&receipt.path).unwrap();
+        assert_eq!(decode_pixels(&saved).unwrap(),crop_pixels(&decode_pixels(&bytes).unwrap(),rect).unwrap());
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(),2);
+        assert!(!permit.claim_link());
+        assert!(!permit.arm());
     }
 
     pub(super) fn publish_copy(review: CropReview, allow_link: impl FnOnce() -> bool) -> Result<CropCopy, CropError> {
