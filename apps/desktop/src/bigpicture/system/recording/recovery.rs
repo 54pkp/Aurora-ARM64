@@ -341,4 +341,76 @@ mod tests {
         assert_eq!(summary.details.map(|entry| entry.map(|detail| detail.job)),
             [Some(11), Some(9), Some(8), Some(7)]);
     }
+
+    #[test]
+    fn m28o_recovery_note_and_classify_never_overwrite_existing_media_or_cross_wire_stages() {
+        use Candidate::Unavailable;
+        use FileEvidence::{Exact, Missing, Other, SameLink};
+
+        let manual_mp4 = Note {
+            duration_ms: 45_000,
+            work: ".capture-export-Ab12".into(),
+            stage: "remux.mp4".into(),
+            destination: "aurora_clip_17_10_0.mp4".into(),
+            ..note()
+        };
+        assert!(manual_mp4.binds((11, 22), 1, 5));
+
+        let manual_mkv = Note {
+            duration_ms: 45_000,
+            work: ".capture-Cd34".into(),
+            stage: "capture.mkv".into(),
+            destination: "aurora_clip_17_10_0.mkv".into(),
+            ..note()
+        };
+        assert!(manual_mkv.binds((11, 22), 1, 5));
+
+        // Cross-wired stage/work/destination pairs must never bind.
+        for bad in [
+            Note { work: ".capture-Ab12".into(), ..manual_mp4 },
+            Note { destination: "aurora_replay_17_10_0.mp4".into(), ..manual_mkv },
+            Note { stage: "capture.mkv".into(), ..note() },
+            Note { destination: "aurora_clip_17_10_0.mp4".into(), ..note() },
+        ] {
+            assert!(!bad.binds((11, 22), 1, 5));
+        }
+
+        // An occupied destination or conflicting manifest is never eligible for
+        // restoration or treated as already saved, regardless of stage state.
+        for stage in [Missing, Exact, SameLink, Other] {
+            assert_eq!(classify(stage, Other, IndexEvidence::Missing), Unavailable);
+            for target in [Missing, Exact, SameLink, Other] {
+                assert_eq!(classify(stage, target, IndexEvidence::Other), Unavailable);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m28o_persist_note_is_noclobber_and_keeps_original_journal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let work = root.join(".replay-Ab127");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stage = work.join("tail.mp4");
+        std::fs::write(&stage, b"synthetic staged bytes").unwrap();
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let stamp = TrimSourceStamp::read(&stage).unwrap();
+        let target = root.join("aurora_replay_17_10_0.mp4");
+        let scope = RecordingScope {
+            account: 1,
+            app_id: 17,
+            session: 9,
+            output: "synthetic".into(),
+        };
+        persist_note(root, &stage, stamp, &target, &scope, 5, 12_000).unwrap();
+        let note_path = root.join(".assets-v1").join("recovery-1-5.json");
+        let original = std::fs::read(&note_path).unwrap();
+        // A second journal for the same owner/job must never clobber the first.
+        let other_target = root.join("aurora_replay_17_10_1.mp4");
+        assert!(persist_note(root, &stage, stamp, &other_target, &scope, 5, 9_000).is_err());
+        assert_eq!(std::fs::read(&note_path).unwrap(), original);
+    }
 }
