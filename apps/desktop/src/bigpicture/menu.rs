@@ -7498,11 +7498,78 @@ mod power_tests {
         assert!(menu.confirmed_stop(42, &state, 120.0, true).is_none());
     }
 
+    // A native account without an actor-minted ticket draws only Back.
+    // Exercise the real widgets and disclosure gate before delivering pad
+    // edges; never mint a ticket or turn a missing Stop widget into authority.
+    fn focus_drawn_stop_action(menu: &mut Menu, state: &client::State, ctx: &egui::Context) {
+        let stop = menu.view.confirm_id().expect("Stop view");
+        let back = menu_id("stop-information-back");
+        let information = GameStopReview::native_ticket_required(state, 42);
+        assert!(state.stop_review_ticket(42).is_none());
+        assert_eq!(menu.stop_information(), information);
+        if information {
+            assert_eq!(state.game_exit_status(42), client::GameExitStatus::Unavailable);
+            menu.focus.current = Some(stop);
+            assert!(!menu.capture_pad(Press::A), "an absent Stop cannot own a down");
+            assert!(!menu.release_pad(Some(Duration::from_millis(40))));
+            assert!(menu.confirmed_stop(42, state, 0.6, true).is_none());
+        }
+
+        let action = if information { back } else { stop };
+        assert_eq!(menu.confirm_control_id(), Some(action));
+        let spec = steam_ui::modals::SpConfirmModalSpec {
+            title: "Exit game".into(), body_lines: vec!["Fixture game".into()],
+            warning_callout: None, cancel_id: if information { back } else { menu_id("cancel") },
+            cancel_label: if information { "Back" } else { "Cancel" }.into(),
+            confirm_id: stop, confirm_icon: None, confirm_label: "Stop".into(),
+            destructive: !information,
+        };
+        let opened = menu.stop_review.unwrap().opened;
+        menu.stop_review.as_mut().unwrap().presented = None;
+        paint::set_reduced_motion_ctx(ctx, true);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 650.0));
+        let mut witnessed = false;
+        for offset in [0.0, 0.55, 0.6, 0.65] {
+            let now = opened + offset;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+            }, |ui| {
+                let review = menu.stop_review.unwrap();
+                let frame = ui.ctx().cumulative_frame_nr();
+                let fresh = review.fresh(Some(review.scope), frame);
+                menu.focus.begin(ui, None, false);
+                let (outcome, visible) = if information {
+                    steam_ui::modals::draw_stop_information_modal(ui, &mut menu.focus,
+                        &mut menu.scroll, screen, 1.0, 1.0, 0.0, true, &spec, review.paint_scope(), fresh)
+                } else {
+                    steam_ui::modals::draw_stop_confirm_modal(ui, &mut menu.focus,
+                        &mut menu.scroll, screen, 1.0, 1.0, 0.0, true, &spec, Some(review.paint_scope()))
+                };
+                assert!(!outcome.cancel_activated && !outcome.confirm_activated);
+                if information { assert!(ui.ctx().read_response(stop).is_none()); }
+                if fresh && visible {
+                    let response = ui.ctx().read_response(action).expect("current rendered action");
+                    assert!(response.rect.is_positive() && screen.contains_rect(response.interact_rect));
+                    witnessed = true;
+                }
+                menu.stop_review.as_mut().unwrap().observe(Some(review.scope), frame, now, visible, true);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(witnessed, "require a later neutral draw with the current action");
+        menu.focus.current = Some(action);
+    }
+
     #[test]
     fn w52_guide_information_back_requires_current_pad_and_b_wins_mixed_input() {
+        // Keep both the ticketless native Back and the explicit demo Stop path.
+        for account in ["exit-fixture", "demo"] { check_information_back_and_mixed_input(account); }
+    }
+
+    fn check_information_back_and_mixed_input(account: &str) {
         let mut state = client::State::default();
         state.steam_id = 7;
-        state.account = "exit-fixture".into();
+        state.account = account.into();
         state.phase = client::state::Phase::LoggedIn;
         state.launch_epoch = 9;
         state.playing = Some(42);
@@ -7513,7 +7580,7 @@ mod power_tests {
         seed_stop_route(&mut m, &state);
         m.reviewed = Some(review_snapshot(m.view, &state, &PowerStatus::default()).0);
         let original = m.view.confirm_id();
-        m.focus.current = original;
+        focus_drawn_stop_action(&mut m, &state, &egui::Context::default());
         let r = m.stop_review.as_mut().unwrap();
         r.observe(Some(r.scope), 2, 0.6, true, true);
         assert!(m.capture_pad(Press::A));
@@ -7621,23 +7688,33 @@ mod power_tests {
 
     #[test]
     fn w52_exit_wait_reopen_rejects_old_launcher_and_native_confirm_edges() {
+        // Keep both the ticketless native Back and the explicit demo Stop path.
+        for account in ["exit-fixture", "demo"] { check_reopened_stop_edges(account); }
+    }
+
+    fn check_reopened_stop_edges(account: &str) {
         let mut state = client::State::default();
         state.steam_id = 7;
-        state.account = "exit-fixture".into();
+        state.account = account.into();
         state.phase = client::state::Phase::LoggedIn;
         state.launch_epoch = 9;
         state.playing = Some(42);
         state.playing_revision = 1;
         let review_state = review_snapshot(View::ConfirmStop(42), &state, &PowerStatus::default()).0;
-        let open = |menu: &mut Menu| {
+        let ctx = egui::Context::default();
+        let open = |menu: &mut Menu, now: f64| {
             menu.set_view(View::ConfirmStop(42));
             assert_eq!(menu.focus.current, Some(menu_id("cancel")));
             seed_stop_route(menu, &state);
             menu.reviewed = Some(review_state.clone());
-            menu.focus.current = menu.view.confirm_id();
+            let r = menu.stop_review.as_mut().unwrap();
+            r.opened = now;
+            r.opened_frame = ctx.cumulative_frame_nr();
+            r.presented = None;
         };
         let mut m = Menu::new(0.0);
-        open(&mut m);
+        open(&mut m, 0.0);
+        focus_drawn_stop_action(&mut m, &state, &ctx);
         let original = m.stop_review.unwrap();
         let paint = original.paint_scope();
         assert_ne!(paint, StopReview {
@@ -7674,6 +7751,7 @@ mod power_tests {
             submitted: true, receipt: None,
         };
         assert!(m.confirmed_stop(42, &state, 120.0, true).is_none());
+        m.focus.current = m.view.confirm_id(); // a delayed focus for the old Stop row
         assert!(!m.capture_pad(Press::A), "old Stop is not the Back target");
         assert!(m.leave_to_parent());
         assert_eq!(m.view, View::Main);
@@ -7685,17 +7763,21 @@ mod power_tests {
         assert!(!m.release_pad(Some(Duration::from_millis(50))));
         m.take_frame_cancellation();
         assert!(!m.pointer_quarantined(false, false));
-        open(&mut m);
-        m.stop_review.as_mut().unwrap().opened_frame = 20;
-        m.stop_review.as_mut().unwrap().presented = None;
+        open(&mut m, 120.2);
+        let reopened = m.stop_review.unwrap();
+        assert!(reopened.opened_frame > original.opened_frame);
+        assert_ne!(reopened.paint_scope(), paint);
+        assert!(reopened.presented.is_none());
+        // Even the correct focus ID is not a receipt from this new visit.
+        m.focus.current = m.confirm_control_id();
         m.input(&[(Press::A, false)], 120.2);
         assert!(!m.press);
+        focus_drawn_stop_action(&mut m, &state, &ctx);
         let r = m.stop_review.as_mut().unwrap();
-        r.observe(Some(r.scope), 21, 120.3, true, true);
-        assert!(r.fresh(Some(r.scope), 22));
+        assert!(r.fresh(Some(r.scope), ctx.cumulative_frame_nr()));
         assert!(m.capture_pad(Press::A));
         assert!(m.release_pad(Some(Duration::from_millis(50))));
-        m.input(&[(Press::A, false)], 120.4);
+        m.input(&[(Press::A, false)], 120.9);
         assert!(m.press);
 
         // Natural exit and same-AppId relaunch cannot use the old review.
@@ -9590,8 +9672,14 @@ mod power_tests {
 
     #[test]
     fn w11_native_confirm_binds_physical_edge_drawer_game_and_time() {
+        // Keep both the ticketless native Back and the explicit demo Stop path.
+        for account in ["exit-fixture", "demo"] { check_native_stop_edge_identity(account); }
+    }
+
+    fn check_native_stop_edge_identity(account: &str) {
         use std::time::{Duration, Instant};
         let mut state = client::State::default();
+        state.account = account.into();
         state.steam_id = 17; state.playing = Some(42); state.playing_revision = 9;
         let start = Instant::now();
         let open = || {
@@ -9600,7 +9688,7 @@ mod power_tests {
             let (review, _) = review_snapshot(m.view, &state, &PowerStatus::default());
             m.review(&review, true);
             seed_stop_route(&mut m, &state);
-            m.focus.current = m.view.confirm_id();
+            focus_drawn_stop_action(&mut m, &state, &egui::Context::default());
             m
         };
         for presented in [None, Some(1)] {

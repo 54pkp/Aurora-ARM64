@@ -4147,8 +4147,17 @@ impl LibraryGridFocusObservation {
 }
 
 fn loading_local_collection(model: &LibraryModel) -> bool {
-    model.loading_library && !model.offline_library_empty && model.active_tab==LibraryTab::Collections
-        && matches!(model.drilled_collection.as_ref(), Some((CollectionKey::LocalGroup {..}, _)))
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        model.loading_library && !model.offline_library_empty && model.active_tab==LibraryTab::Collections
+            && matches!(model.drilled_collection.as_ref(), Some((CollectionKey::LocalGroup {..}, _)))
+    }
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    {
+        // Ordinary desktop has no LocalGroup source or identity to retain.
+        let _ = model;
+        false
+    }
 }
 
 // A verified surviving LocalGroup can have a temporarily unavailable current

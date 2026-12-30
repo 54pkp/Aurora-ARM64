@@ -14058,6 +14058,7 @@ struct ControllerCalibrationVisit {
     login: u64,
     actor_login: u64,
     playing_revision: Option<u64>,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     wake: Option<crate::odin_resume::InputStamp>,
 }
 
@@ -14090,11 +14091,18 @@ fn controller_calibration_context(
     } else {
         Some(running_calibration_revision(bp.playback, app.state.playing, app.state.playing_revision, id)?)
     };
-    let source = ui.ctx().data(|data| data.get_temp::<crate::odin_resume::Input>(Id::NULL));
-    let wake = source.as_ref().map(crate::odin_resume::Input::stamp);
-    if source.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp)) {
-        return None;
-    }
+    // Only Odin (or its synthetic test source) can own a wake receipt.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    let wake = {
+        let source = ui.ctx().data(|data| data.get_temp::<crate::odin_resume::Input>(Id::NULL));
+        let wake = source.as_ref().map(crate::odin_resume::Input::stamp);
+        if source.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp)) {
+            return None;
+        }
+        wake
+    };
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    let _ = ui;
     let login = app.qam_identity_epochs().0;
     let opened = bp.page_since.to_bits();
     if login == 0 || opened == 0 {
@@ -14102,7 +14110,10 @@ fn controller_calibration_context(
     }
     Some(ControllerCalibrationVisit { owner, app: id, opened, login,
         actor_login: if app.state.online() { app.state.launch_epoch } else { 0 },
-        playing_revision, wake })
+        playing_revision,
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        wake,
+    })
 }
 
 fn controller_calibration_uncovered(bp: &BigPicture, ui: &Ui) -> bool {

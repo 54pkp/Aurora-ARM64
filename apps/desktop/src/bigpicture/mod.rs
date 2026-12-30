@@ -9685,22 +9685,33 @@ mod reader_boundary_tests {
         pending: Option<String>,
         admitted: Vec<String>,
         cancellations: usize,
+        // Metadata only. As in the mailbox, an already handed-off label
+        // cannot be admitted again by a same-row reflow pickup.
+        clipped_pending: bool,
     }
 
     impl FakeReaderSink {
         fn consume(&mut self, effect: Effect) {
-            match effect {
-                Effect::None => {}
-                Effect::Speak(label) | Effect::RecoverClipped(label) => {
-                    self.admitted.push(label.clone());
-                    self.pending = Some(label);
+            let label = match effect {
+                Effect::None => return,
+                Effect::Speak(label) => {
+                    self.clipped_pending = false;
+                    label
+                }
+                Effect::RecoverClipped(label) => {
+                    if !std::mem::take(&mut self.clipped_pending) { return; }
+                    label
                 }
                 Effect::Cancel | Effect::CancelClipped => {
+                    self.clipped_pending = effect == Effect::CancelClipped && self.pending.is_some();
                     self.active = None;
                     self.pending = None;
                     self.cancellations += 1;
+                    return;
                 }
-            }
+            };
+            self.admitted.push(label.clone());
+            self.pending = Some(label);
         }
     }
 
@@ -9807,10 +9818,14 @@ mod reader_boundary_tests {
         let ctx = egui::Context::default();
         let mut sink = FakeReaderSink::default();
         privacy_paint(&ctx, &mut sink, "Public alpha", Public);
+        sink.active = sink.pending.take(); // the backend already took this offer
+        assert_eq!(sink.active.as_deref(), Some("Public alpha"));
         privacy_paint(&ctx, &mut sink, "Public alpha", ClippedSameFocus);
+        assert!(sink.active.is_none() && sink.pending.is_none());
         privacy_paint(&ctx, &mut sink, "Public alpha", Public);
         assert_eq!(sink.cancellations, 1);
         assert_eq!(sink.admitted.len(), 1);
+        assert!(sink.pending.is_none(), "never replay an already handed-off label");
 
         privacy_paint(&ctx, &mut sink, "Public alpha", ClippedSameFocus);
         privacy_paint(&ctx, &mut sink, "Public alpha", Covered);
@@ -9818,6 +9833,17 @@ mod reader_boundary_tests {
         privacy_paint(&ctx, &mut sink, "Public alpha", Public);
         assert_eq!(sink.cancellations, 2);
         assert_eq!(sink.admitted.len(), 2);
+
+        // In contrast, the new offer after the cover is still pending:
+        // clipping cancels it, and one fresh retained paint can recover it.
+        assert_eq!(sink.pending.as_deref(), Some("Public alpha"));
+        privacy_paint(&ctx, &mut sink, "Public alpha", ClippedSameFocus);
+        assert!(sink.active.is_none() && sink.pending.is_none());
+        privacy_paint(&ctx, &mut sink, "Public alpha", Public);
+        assert_eq!(sink.pending.as_deref(), Some("Public alpha"));
+        privacy_paint(&ctx, &mut sink, "Public alpha", Public);
+        assert_eq!(sink.cancellations, 3);
+        assert_eq!(sink.admitted.len(), 3, "the pending offer may be recovered only once");
     }
 
     #[test]

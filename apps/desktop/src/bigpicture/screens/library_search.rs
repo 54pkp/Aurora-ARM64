@@ -336,7 +336,7 @@ pub(crate) fn copy_titles<'a>(rows: impl Iterator<Item = (u32, &'a str)>) -> std
 }
 
 // Keep the base array allocation-free when this AppID has no additional names.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+// This is a platform-neutral projection, including the ordinary library path.
 pub(super) fn expand_titles<'a, 'name>(base: &'a [&'name str], extra: Option<&[&'name str]>) -> Cow<'a, [&'name str]> {
     let mut names = Cow::Borrowed(base);
     for &name in extra.unwrap_or_default() {

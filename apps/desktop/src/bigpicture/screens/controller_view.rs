@@ -2410,7 +2410,10 @@ mod tests {
         let mut desktop = ctx.run_ui(fixture_input(vec![footer_edge(egui::Key::F6, true, false)]), |ui| {
             let mut batch = Vec::new();
             assert!(capture(&mut bp, ui.ctx(), &mut batch, true));
-            assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().selection.surface, ViewSurface::Desktop);
+            let view = bp.settings.layout_view.active.as_ref().unwrap();
+            assert_eq!(view.selection, ViewSelection { surface: ViewSurface::Desktop, group: 0 });
+            assert_eq!(view.gamepad_group, 1);
+            assert_eq!(bp.focus.current, Some(view.scope.surface_id(ViewSurface::Desktop)));
         });
         desktop.textures_delta.clear();
         let mut gamepad = ctx.run_ui(fixture_input(vec![
@@ -2418,7 +2421,11 @@ mod tests {
         ]), |ui| {
             let mut batch = Vec::new();
             assert!(capture(&mut bp, ui.ctx(), &mut batch, true));
-            assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().selection, ViewSelection::default());
+            // A surface change keeps the same Gamepad action-set group.
+            let view = bp.settings.layout_view.active.as_ref().unwrap();
+            assert_eq!(view.selection, ViewSelection { surface: ViewSurface::Gamepad, group: 1 });
+            assert_eq!(view.gamepad_group, 1);
+            assert_eq!(bp.focus.current, Some(view.scope.surface_id(ViewSurface::Gamepad)));
         });
         gamepad.textures_delta.clear();
         let mut back = ctx.run_ui(fixture_input(vec![footer_edge(egui::Key::F6, true, false)]), |ui| {

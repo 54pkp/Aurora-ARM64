@@ -465,8 +465,13 @@ mod tests {
         assert_eq!(settle(&mut a, 2, true, true),
             Effect::Speak(ReaderLanguage::French.settings_caption_for_reader(i18n::language())));
         assert_eq!(settle(&mut a, 3, true, true), Effect::None);
-        assert_eq!(settle(&mut a, 4, false, true), Effect::Cancel);
-        assert_eq!(settle(&mut a, 5, true, true), Effect::None);
+        // The same logical option is offscreen, not revoked. The gap must
+        // stop output; only the next fully painted French label may recover
+        // an unhanded offer. Recovery is not a second Speak.
+        assert_eq!(settle(&mut a, 4, false, true), Effect::CancelClipped);
+        assert_eq!(settle(&mut a, 5, true, true),
+            Effect::RecoverClipped(ReaderLanguage::French.settings_caption_for_reader(i18n::language())));
+        assert_eq!(a.end(stamp(5, 5), true, true), Effect::None);
         let t = stamp(6, 6);
         a.begin(t, true);
         assert_eq!(a.revoke_frame(t), Effect::Cancel);

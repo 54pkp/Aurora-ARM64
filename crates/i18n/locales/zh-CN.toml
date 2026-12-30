@@ -7582,3 +7582,12 @@
 "Progress" = "进度"
 "Play Album" = "播放专辑"
 "Seek" = "跳转"
+
+# M25T native playback, privacy, Decky search and hotkey feedback
+"Playback" = "播放"
+"This does not change Steam profile visibility or Steam Networking." = "这不会更改 Steam 个人资料的可见性或 Steam 网络。"
+"Searched {count} fetched plugins" = "已搜索 {count} 个获取到的插件"
+"Shortcut unchanged" = "热键未更改"
+"Release the modifier keys to continue." = "请松开修饰键以继续。"
+"Choose a different key combination." = "请选择其他按键组合。"
+"Not marked as private" = "未标记为私密"

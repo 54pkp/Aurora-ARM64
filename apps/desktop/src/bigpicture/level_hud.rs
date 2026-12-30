@@ -32,15 +32,28 @@ fn measured_percent(value: Option<u8>) -> Option<u8> {
     value.filter(|&pct| pct <= 100)
 }
 
-// A visible level may be ahead of the last confirmed baseline (held keys
-// and coalesced slider gestures). Reconcile against that visible value
-// first: a failed write can read back exactly the previous baseline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LevelReceipt {
+    Quiet,
+    MatchedPreview,
+    Changed,
+}
+
+// Reconcile against the visible value first: a failed write can read back
+// exactly the previous baseline. A successful match instead consumes the
+// preview without replaying it, and protects its card for this sample only.
 fn update_observed_level<T: Copy + Eq>(
     baseline: &mut Option<T>, displayed: Option<T>, observed: Option<T>,
-) -> bool {
-    let changed = displayed.or(*baseline).zip(observed).is_some_and(|(old, new)| old != new);
+) -> LevelReceipt {
+    let receipt = if displayed.or(*baseline).zip(observed).is_some_and(|(old, new)| old != new) {
+        LevelReceipt::Changed
+    } else if displayed.is_some() && displayed == observed && *baseline != observed {
+        LevelReceipt::MatchedPreview
+    } else {
+        LevelReceipt::Quiet
+    };
     *baseline = observed;
-    changed
+    receipt
 }
 
 impl Kind {
@@ -486,27 +499,32 @@ impl LevelHud {
         // Do not promote pending projections to readback or renew the
         // entrance on an unchanged receipt. Both settled drags and keys
         // update the same card through publish below.
-        let light = if !light_pending {
+        let (light_receipt, light) = if !light_pending {
             let observed = light_route.then_some(measured_percent(s.brightness_percent)).flatten();
-            update_observed_level(&mut self.light, shown_light, observed).then_some(Kind::Brightness {
+            let receipt = update_observed_level(&mut self.light, shown_light, observed);
+            (receipt, (receipt == LevelReceipt::Changed).then_some(Kind::Brightness {
                 percent: observed,
                 available: observed.is_some() || s.can_set_brightness,
-            })
-        } else { None };
-        let volume = if !audio_pending {
+            }))
+        } else { (LevelReceipt::Quiet, None) };
+        let (volume_receipt, volume) = if !audio_pending {
             let observed = audio_route.then_some(measured_percent(s.volume_percent)).flatten()
                 .map(|pct| (pct, s.volume_muted));
-            update_observed_level(&mut self.volume, shown_volume, observed).then_some(Kind::Volume {
+            let receipt = update_observed_level(&mut self.volume, shown_volume, observed);
+            (receipt, (receipt == LevelReceipt::Changed).then_some(Kind::Volume {
                 percent: observed.map(|(pct, _)| pct),
                 muted: observed.is_some_and(|(_, muted)| muted),
                 available: shown_volume.is_some() || s.can_set_volume,
-            })
-        } else { None };
+            }))
+        } else { (LevelReceipt::Quiet, None) };
 
-        // When both levels change in one sample, update the visible lane
-        // instead of cutting off its gesture or rollback. Independent
-        // later changes and explicit keys can still select the other lane.
+        // A matching completion keeps the active card exactly as it was.
+        // Both baselines are already updated, so a concurrent change on the
+        // other lane is not replayed on the next sample. Independent later
+        // changes and explicit keys can still select that lane.
         let change = match active {
+            Some(Kind::Brightness { .. }) if light_receipt == LevelReceipt::MatchedPreview => None,
+            Some(Kind::Volume { .. }) if volume_receipt == LevelReceipt::MatchedPreview => None,
             Some(Kind::Brightness { .. }) => light.or(volume),
             _ => volume.or(light),
         };
@@ -1150,6 +1168,12 @@ mod tests {
             s.volume_percent = Some(40);
             s.brightness_percent = Some(40);
             h.observe(&s, 0.2, false);
+            let card = h.entry.unwrap();
+            assert_eq!(card.kind, kind(40, false));
+            assert_eq!((card.start, card.last, card.pop_in), (0.1, 0.1, (0.1, 1.0)));
+            assert_eq!((h.volume, h.light), (Some((40, false)), Some(40)));
+            h.observe(&s, 0.25, false);
+            assert_eq!(h.entry.unwrap().kind, kind(40, false));
             assert_eq!(h.entry.unwrap().last, 0.1);
 
             // Several real readbacks on the same lane advance the card;
@@ -1180,6 +1204,16 @@ mod tests {
             assert_eq!((card.start, card.last), (0.1, 0.6));
             h.observe(&s, 0.7, false);
             assert_eq!(h.entry.unwrap().last, 0.6);
+
+            // Once a completion is settled an independent change on the
+            // other lane is not blocked, even if the old card is still up.
+            if is_volume { s.brightness_percent = Some(71); }
+            else { s.volume_percent = Some(71); }
+            h.observe(&s, 0.8, false);
+            let other = h.entry.unwrap();
+            assert_ne!(std::mem::discriminant(&other.kind), std::mem::discriminant(&card.kind));
+            assert_eq!(other.kind.display().2, Some(71));
+            assert_eq!((other.start, other.last), (0.8, 0.8));
 
             // The retired card doesn't replay the discarded notice.
             h.observe(&s, 3.0, false);
