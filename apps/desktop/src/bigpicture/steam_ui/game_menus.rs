@@ -11704,23 +11704,24 @@ fn draw_properties_inner(
                     || owned.as_ref().is_some_and(|a| a.categories.contains(&30)))
             {
                 let owner = f.app.state.steam_id;
+                let source = super::super::screens::workshop::management_row_id(owner, id);
                 let ws_act = if odin_body {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                     y += card_detail_h + card_gap;
                     paint_properties_card_action(
-                        ui, &mut bp.focus, Id::unique(("ws-history", owner, id)), r, clip,
-                        t!("Workshop activity"), None, Some(t!("Read only")), false, s,
-                    )
+                        ui, &mut bp.focus, source, r, clip,
+                        t!("View subscribed items"), None, None, false, s,
+                    ) && clip.contains_rect(r)
                 } else {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                     y += row_h;
                     primitives::sp_row_action(
-                        ui, &mut bp.focus, Id::unique(("ws-history", owner, id)), r, clip,
-                        t!("Workshop activity"), None, Some(t!("Read only")), false, s,
-                    ).activated
+                        ui, &mut bp.focus, source, r, clip,
+                        t!("View subscribed items"), None, None, false, s,
+                    ).activated && clip.contains_rect(r)
                 };
-                if ws_act {
-                    bp.open(Page::Workshop(owner, id, None), f.now);
+                if ws_act && property_view_clear(bp, ui, id, has_inline_confirm) {
+                    super::super::screens::workshop::open_subscribed(bp, ui, f, id, source);
                 }
             }
 
@@ -11739,7 +11740,7 @@ fn draw_properties_inner(
                     t!("Workshop page"), None, Some(t!("Open on Steam")), false, s,
                 ).activated
             };
-            if ws_web_act {
+            if ws_web_act && bp.page() == Page::GameManage(id) {
                 bp.open(
                     Page::Embedded(
                         format!("https://steamcommunity.com/app/{id}/workshop/"),
