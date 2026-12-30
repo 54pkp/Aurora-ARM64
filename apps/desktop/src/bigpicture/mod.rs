@@ -3164,6 +3164,12 @@ impl BigPicture {
         self.stack.last().cloned().unwrap_or(Page::Tab(self.tab))
     }
 
+    // A failure overlay can uncover its existing detail visit without a new
+    // navigation. Match the actual top route, never the last-selected tile.
+    pub(crate) fn launch_failure_on_game_detail(&self, app_id: AppId) -> bool {
+        matches!(self.stack.last(), Some(Page::Game(id)) if *id == app_id)
+    }
+
     // One active editor across the two native entry points. Parked text is
     // session/source-bound; UI and receipt witnesses are always visit-bound.
     fn status_draft_session(&self, app: &SteamApp) -> Option<(SteamId, u64)> {

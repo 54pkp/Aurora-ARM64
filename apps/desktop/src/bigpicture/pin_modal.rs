@@ -234,6 +234,7 @@ enum PinFeedback {
     WrongAttempts { remaining: u32 },
     Cooldown { remaining_secs: u64 },
     ConfirmStepPrompt,
+    IncompleteEntry,
     ConfirmMismatch,
     ProtectionRetained,
 }
@@ -924,7 +925,7 @@ impl PinLockModal {
     }
 
     fn clear_entry_error(&mut self) {
-        if matches!(self.feedback, Some(PinFeedback::WrongAttempts { .. } | PinFeedback::ConfirmMismatch)) {
+        if matches!(self.feedback, Some(PinFeedback::WrongAttempts { .. } | PinFeedback::ConfirmMismatch | PinFeedback::IncompleteEntry)) {
             self.feedback = None;
         }
         self.error_started_at = None;
@@ -1385,11 +1386,22 @@ impl PinLockModal {
         else { (PinModalOutcome::Pending, None) }
     }
 
-    fn apply_steam_presented_press(
+    fn apply_reviewed_pin_press(
         &mut self, press: Press, reviewed: bool, confirm: &mut PinConfirmOnPaint,
         ctrl: &mut PinLockController, now_secs: u64,
     ) -> (PinModalOutcome, Option<Cue>) {
-        if pin_pad_submits(self.input_mode, self.focus, press) && !confirm.claim(reviewed) {
+        if pin_pad_submits(self.input_mode, self.focus, press) && !confirm.claim_pad(reviewed) {
+            if self.digits.len() < MIN_PIN_LEN && !self.is_in_cooldown(ctrl, now_secs)
+                && confirm.claim_short_feedback(reviewed)
+            {
+                // Presentation only: the disabled shortcut cannot spend an
+                // attempt, change a setup stage, or replace a real error.
+                if matches!(self.feedback, None | Some(PinFeedback::ConfirmStepPrompt
+                    | PinFeedback::IncompleteEntry)) {
+                    self.feedback = Some(PinFeedback::IncompleteEntry);
+                }
+                return (PinModalOutcome::Pending, Some(Cue::Back));
+            }
             return (PinModalOutcome::Pending, None);
         }
         self.apply_presented_press(press, reviewed, ctrl, now_secs)
@@ -1434,6 +1446,12 @@ impl PinLockModal {
                     secs = remaining_secs.max(1)
                 ),
                 danger,
+            )),
+            Some(PinFeedback::IncompleteEntry) => Some((
+                format!("{} ({}/{})", pin_purpose_prompt(self.purpose,
+                    matches!(self.stage, ConfigureStage::ConfirmSecond { .. }), self.input_mode),
+                    self.digits.len(), MIN_PIN_LEN),
+                body_fg,
             )),
             Some(PinFeedback::ConfirmMismatch) => {
                 Some((t!("The PINs do not match. Start again.").to_owned(), danger))
@@ -1792,12 +1810,18 @@ impl PinLockModal {
                 opened_frame, active: !bp.chat_input_blocked, allow_motion: !reduced_motion, feedback_scroll,
             }))
         } else { None };
-        let painted_pad_cancel = armed && steam_view.as_ref().is_some_and(|(_, ready)| {
-            pin_pad_cancel_on_paint(painted_layout.0, painted_focus, *ready, &presses)
-        });
+        let native_layout = if steam { None } else { native_pin_layout(screen, s, painted_layout.0) };
+        let painted_pad_cancel = armed && pin_pad_cancel_on_paint(
+            painted_layout.0, painted_focus,
+            steam_view.as_ref().map_or(native_layout.is_some(), |(_, ready)| *ready),
+            &presses,
+        );
         let pointer_cancel = steam_view.is_some_and(|(e, _)| {
             e.dismissed_outside || e.clicked_cell == Some(KeypadCell::Cancel)
-        });
+        }) || (pointer_armed && native_layout.is_some_and(|layout| {
+            ctx.input(|i| i.pointer.primary_clicked())
+                && aim.released_outside(screen, layout.card)
+        }));
         if pointer_cancel || painted_pad_cancel {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
@@ -1810,7 +1834,6 @@ impl PinLockModal {
         }
         // Native input must also have room for a complete keypad. Recovery actions
         // retain their existing path when a keyboard leaves only the footer.
-        let native_layout = if steam { None } else { native_pin_layout(screen, s, painted_layout.0) };
         let layout_reviewed = |modal: &Self| modal.pin_layout() == painted_layout
             && steam_view.as_ref().map_or(native_layout.is_some(), |(_, ready)| *ready);
         let reviewed = layout_reviewed(self);
@@ -1827,6 +1850,12 @@ impl PinLockModal {
             !input_locked && self.digits.len() >= MIN_PIN_LEN,
             painted_layout.0, painted_focus, &presses, raw_edit || pointer_edit,
         );
+        // The native view reports pointer intents after pad dispatch. It
+        // cannot prove a simultaneous contact is not editing/cancelling the
+        // entry. Keep the ordinary touch path, but defer pad Confirm.
+        if !steam {
+            confirm.block_pending_pointer(ctx.input(|i| native_pin_contact(i.pointer.primary_down(), &i.events)));
+        }
         if let Some(cue) = self.apply_batch_clear(frame_nr, clear_requested, reviewed, cooldown_secs, primary_down) {
             nav_sound::play_with_policy(cue, nav_policy);
         }
@@ -1858,12 +1887,9 @@ impl PinLockModal {
                 armed = false;
                 break;
             }
-            let (outcome, cue) = if steam {
-                self.apply_steam_presented_press(press, reviewed, &mut confirm, ctrl, now_secs)
-            } else {
-                self.apply_presented_press(press, reviewed, ctrl, now_secs)
-            };
-            if steam { ctx.request_repaint(); }
+            let (outcome, cue) =
+                self.apply_reviewed_pin_press(press, reviewed, &mut confirm, ctrl, now_secs);
+            if steam || cue.is_some() { ctx.request_repaint(); }
             if let Some(c) = cue {
                 nav_sound::play_with_policy(c, nav_policy);
             }
@@ -1874,7 +1900,7 @@ impl PinLockModal {
             // A reviewed confirmation may leave the modal open (wrong PIN,
             // cooldown or setup step one). Do not let held/repeated controls
             // from that attempt start filling the next draft.
-            if steam && self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down) {
+            if self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down) {
                 bp.retire_pin_input();
                 ctx.stop_dragging();
                 ctx.request_repaint();
@@ -1982,14 +2008,10 @@ impl PinLockModal {
             PinModalPurpose::VerifyToDisable => t!("Remove PIN"),
         };
         let title_line = format!("{}  {}", icons::LOCK, title_text);
-        paint::line(
-            &p,
-            pos2(inner.center().x, y + compact.map_or(14.0 * s, |l| l.title_h * 0.5)),
-            Align2::CENTER_CENTER,
-            &title_line,
-            w::font_bold(22.0 * s),
-            header_fg,
-            inner.width(),
+        super::steam_ui::modals::paint_pin_label(
+            &p, Rect::from_min_size(pos2(inner.left(), y),
+                vec2(inner.width(), compact.map_or(28.0 * s, |l| l.title_h))),
+            &title_line, w::font_bold(22.0 * key_text_scale), header_fg,
         );
         y += compact.map_or(34.0 * s, |l| l.title_h);
 
@@ -2083,14 +2105,8 @@ impl PinLockModal {
             );
         }
         let mode_label = format!("{}  ·  {}", self.input_mode.label(), t!("Switch input mode"));
-        paint::line(
-            &p,
-            mode_rect.center(),
-            Align2::CENTER_CENTER,
-            &mode_label,
-            w::font_semibold(14.5 * s),
-            m_fg,
-            mode_rect.width() - 16.0 * s,
+        super::steam_ui::modals::paint_pin_label(
+            &p, mode_rect, &mode_label, w::font_semibold(14.5 * key_text_scale), m_fg,
         );
         y += compact.map_or(mode_h + gap, |l| l.mode_h);
 
@@ -2276,14 +2292,8 @@ impl PinLockModal {
             );
         }
         let confirm_label = format!("{}  {}", icons::CHECK, t!("Confirm"));
-        paint::line(
-            &p,
-            confirm_rect.center(),
-            Align2::CENTER_CENTER,
-            &confirm_label,
-            w::font_bold(17.0 * s),
-            c_fg,
-            confirm_rect.width() - 12.0 * s,
+        super::steam_ui::modals::paint_pin_label(
+            &p, confirm_rect, &confirm_label, w::font_bold(17.0 * key_text_scale), c_fg,
         );
 
         if let Some(key) = clicked_quick_key {
@@ -2294,25 +2304,31 @@ impl PinLockModal {
         }
 
         if let Some(cell) = clicked_cell.filter(|cell| entry_ready || cell.is_recovery_action()) {
+            if cell == KeypadCell::Cancel {
+                let outcome = self.back_batch(frame_nr, primary_down);
+                if outcome == PinModalOutcome::Pending {
+                    bp.retire_pin_input();
+                    ctx.stop_dragging();
+                }
+                nav_sound::play_with_policy(Cue::Back, nav_policy);
+                ctx.request_repaint();
+                return outcome;
+            }
+            if cell == KeypadCell::Confirm && !confirm.claim(
+                armed && entry_ready && layout_reviewed(self) && pointer_confirm_reviewed,
+            ) {
+                return PinModalOutcome::Pending;
+            }
             let (outcome, cue) = self.activate_cell(cell, ctrl, now_secs);
+            if self.fence_pending_confirmation(&confirm, outcome, frame_nr, primary_down) {
+                bp.retire_pin_input();
+                ctx.stop_dragging();
+            }
             if let Some(c) = cue {
                 nav_sound::play_with_policy(c, nav_policy);
             }
             ctx.request_repaint();
             return outcome;
-        }
-
-        if armed
-            && ctx.input(|i| {
-                i.pointer.primary_clicked()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|pos| screen.contains(pos) && !card.contains(pos))
-            })
-        {
-            nav_sound::play_with_policy(Cue::Back, nav_policy);
-            ctx.request_repaint();
-            return self.handle_back();
         }
 
         PinModalOutcome::Pending
@@ -2325,13 +2341,33 @@ impl PinLockModal {
 struct PinConfirmOnPaint {
     available: bool,
     claimed: bool,
+    unchanged: bool,
+    pending_pointer: bool,
+    short_feedback: bool,
 }
 
 impl PinConfirmOnPaint {
     fn new(visible_enabled: bool, mode: PinInputMode, focus: KeypadCell,
         presses: &[(Press, bool)], other_edit: bool) -> Self {
-        Self { available: visible_enabled && !other_edit && !presses.iter()
-            .any(|&(press, _)| pin_pad_edits_draft(mode, focus, press)), claimed: false }
+        let unchanged = !other_edit && !presses.iter()
+            .any(|&(press, _)| pin_pad_edits_draft(mode, focus, press));
+        Self { available: visible_enabled && unchanged, claimed: false,
+            unchanged, pending_pointer: false, short_feedback: false }
+    }
+
+    fn block_pending_pointer(&mut self, contact: bool) {
+        self.pending_pointer |= contact;
+    }
+
+    fn claim_pad(&mut self, reviewed: bool) -> bool {
+        !self.pending_pointer && self.claim(reviewed)
+    }
+
+    fn claim_short_feedback(&mut self, reviewed: bool) -> bool {
+        let accepted = reviewed && self.unchanged && !self.pending_pointer
+            && !self.claimed && !self.short_feedback;
+        self.short_feedback |= accepted;
+        accepted
     }
 
     fn claim(&mut self, reviewed: bool) -> bool {
@@ -2345,6 +2381,12 @@ impl PinConfirmOnPaint {
             events.clicked_cell = None;
         }
     }
+}
+
+fn native_pin_contact(primary_down: bool, events: &[egui::Event]) -> bool {
+    primary_down || events.iter().any(|e| matches!(e,
+        egui::Event::PointerButton { button: egui::PointerButton::Primary, .. }
+            | egui::Event::Touch { .. }))
 }
 
 fn pin_pad_submits(mode: PinInputMode, focus: KeypadCell, press: Press) -> bool {
@@ -2607,6 +2649,12 @@ impl PinPointerAim {
             None => d.remove::<Hold>(key),
         });
         aim
+    }
+
+    fn released_outside(self, screen: Rect, card: Rect) -> bool {
+        self.release.is_some_and(|path| screen.contains_rect(path)
+            && (path.right() < card.left() || path.left() > card.right()
+                || path.bottom() < card.top() || path.top() > card.bottom()))
     }
 
     pub(in crate::bigpicture) fn target(self, ui: &Ui, clip: Rect, rect: Rect, id: Id, enabled: bool) -> (bool, bool) {
@@ -4045,7 +4093,7 @@ mod tests {
                 );
                 for (press, _) in presses {
                     assert_eq!(
-                        modal.apply_steam_presented_press(press, true, &mut permit, &mut ctrl, 0).0,
+                        modal.apply_reviewed_pin_press(press, true, &mut permit, &mut ctrl, 0).0,
                         PinModalOutcome::Pending,
                     );
                 }
@@ -4056,7 +4104,7 @@ mod tests {
                 let mut permit = PinConfirmOnPaint::new(
                     true, modal.input_mode, modal.focus, &[(Press::Y, false)], false,
                 );
-                modal.apply_steam_presented_press(Press::Y, true, &mut permit, &mut ctrl, 1);
+                modal.apply_reviewed_pin_press(Press::Y, true, &mut permit, &mut ctrl, 1);
                 assert!(modal.pin_layout().1);
                 assert!(!ctrl.is_configured(), "step one does not store a PIN");
             }
@@ -4158,7 +4206,7 @@ mod tests {
             for _ in 0..MIN_PIN_LEN { assert!(modal.push_key(key, &ctrl, 0)); }
             let shortcut = if mode == PinInputMode::Numeric { Press::Y } else { Press::Start };
             let mut permit = PinConfirmOnPaint::new(true, mode, modal.focus, &[(shortcut, false)], false);
-            let outcome = modal.apply_steam_presented_press(shortcut, true, &mut permit, &mut ctrl, 1).0;
+            let outcome = modal.apply_reviewed_pin_press(shortcut, true, &mut permit, &mut ctrl, 1).0;
             assert_eq!(outcome, PinModalOutcome::Pending);
             assert!(modal.fence_pending_confirmation(&permit, outcome, 4, true));
             assert!(matches!(&modal.stage, ConfigureStage::ConfirmSecond { first_digits } if first_digits.as_slice() == vec![key; MIN_PIN_LEN].as_slice()));
@@ -4181,7 +4229,7 @@ mod tests {
             let fresh = std::mem::take(&mut modal.pending_presses);
             assert_eq!(fresh, vec![(Press::A, false)]);
             let mut permit = PinConfirmOnPaint::new(false, mode, modal.focus, &fresh, false);
-            assert_eq!(modal.apply_steam_presented_press(Press::A, true, &mut permit, &mut ctrl, 2).0, PinModalOutcome::Pending);
+            assert_eq!(modal.apply_reviewed_pin_press(Press::A, true, &mut permit, &mut ctrl, 2).0, PinModalOutcome::Pending);
             assert_eq!(modal.entered_len(), 1, "fresh painted step-two entry still works");
             assert!(!ctrl.is_configured());
         }
@@ -4925,6 +4973,110 @@ mod tests {
                         "scrolling feedback must not move the focused Cancel");
                 }
                 assert!(stable_cancel.is_some(), "Steam Cancel must paint on the settled layout");
+            }
+        }
+    }
+
+    #[test]
+    fn m25h_native_and_steam_confirmation_claims_are_single_and_pointer_safe() {
+        // Pure presentation witness: no credential or verification operation.
+        for mode in [PinInputMode::Numeric, PinInputMode::QuickPin] {
+            let focus = if mode == PinInputMode::Numeric { KeypadCell::Confirm } else { KeypadCell::SwitchMode };
+            let shortcut = if mode == PinInputMode::Numeric { Press::Y } else { Press::Start };
+            let presses = [(shortcut, false), (shortcut, false)];
+            let mut pad = PinConfirmOnPaint::new(true, mode, focus, &presses, false);
+            assert!(pad.claim_pad(true));
+            assert!(!pad.claim_pad(true) && !pad.claim(true));
+            let mut touch = PinConfirmOnPaint::new(true, mode, focus, &presses, false);
+            touch.block_pending_pointer(true);
+            assert!(!touch.claim_pad(true), "unclassified native contact precedes pad submit");
+            assert!(!touch.claim_short_feedback(true));
+            assert!(touch.claim(true), "ordinary reviewed pointer Confirm retains its own claim");
+            assert!(!touch.claim(true));
+            let mut changed = PinConfirmOnPaint::new(true, mode, focus, &presses, true);
+            assert!(!changed.claim_pad(true) && !changed.claim(true));
+            let mut short = PinConfirmOnPaint::new(false, mode, focus, &presses, false);
+            assert!(!short.claim_pad(true));
+            assert!(!short.claim_short_feedback(false));
+            assert!(short.claim_short_feedback(true));
+            assert!(!short.claim_short_feedback(true) && !short.claim(true));
+        }
+    }
+
+    #[test]
+    fn m25h_native_cancel_requires_a_current_wholly_outside_contact() {
+        // Synthetic coordinates only. A release inside the veil must not
+        // reinterpret a drag from the keypad as a Cancel.
+        for scale in [1.0, 1.25, 1.5] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0) * scale);
+            let card = Rect::from_min_size(pos2(100.0 * scale, 80.0 * scale), vec2(400.0, 320.0) * scale);
+            let aim = |a, b| PinPointerAim { hover: None, release: Some(Rect::from_two_pos(a, b)) };
+            assert!(aim(pos2(10.0 * scale, 20.0 * scale), pos2(90.0 * scale, 30.0 * scale)).released_outside(screen, card));
+            assert!(!aim(card.center(), pos2(90.0 * scale, 30.0 * scale)).released_outside(screen, card));
+            assert!(!aim(card.left_top(), pos2(90.0 * scale, 30.0 * scale)).released_outside(screen, card));
+            assert!(!aim(pos2(-2.0, 20.0), pos2(30.0, 30.0)).released_outside(screen, card));
+            assert!(!PinPointerAim::default().released_outside(screen, card));
+        }
+    }
+
+    #[test]
+    fn m25h_cooldown_retry_and_held_contact_require_fresh_ui_frame() {
+        // Virtual frame numbers and an externally supplied cooldown flag.
+        // No PIN, no controller verification, and no account operation.
+        let mut reentry = PinCooldownReentry::default();
+        let mut held = PinHeldConfirm::default();
+        assert_eq!(reentry.present(10, true, false), (true, false));
+        assert!(!held.reviewed(10, true, true));
+        assert_eq!(reentry.present(11, false, false), (false, true));
+        assert!(!held.reviewed(11, false, false), "the pre-expiry contact release is retired");
+        assert_eq!(reentry.present(12, false, true), (false, false));
+        assert_eq!(reentry.present(12, false, true), (false, false));
+        assert_eq!(reentry.present(13, false, false), (true, false));
+        assert!(held.reviewed(13, false, false));
+        let mut permit = PinConfirmOnPaint::new(true, PinInputMode::Numeric,
+            KeypadCell::Confirm, &[], true);
+        assert!(!permit.claim(true));
+        let mut fresh = PinConfirmOnPaint::new(true, PinInputMode::Numeric,
+            KeypadCell::Confirm, &[], false);
+        assert!(fresh.claim(true));
+        assert!(!fresh.claim(true));
+    }
+
+    #[test]
+    fn m25h_long_native_labels_stay_in_current_card_at_manual_scales() {
+        let text = "A long public action title for the controller keypad";
+        for requested in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(340.0, 420.0));
+            let mut rects = None;
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                let (body, footer) = pin_host_layout(screen, requested, None);
+                let layout = native_pin_layout(body, requested, PinInputMode::Numeric).unwrap();
+                let NativePinLayout { card, inner, scale, compact, .. } = layout;
+                let title = Rect::from_min_size(inner.min,
+                    vec2(inner.width(), compact.map_or(28.0 * scale, |l| l.title_h)));
+                let label = compact.map_or_else(|| Rect::from_min_size(
+                    pos2(inner.left(), inner.bottom() - 48.0), vec2(inner.width(), 48.0)),
+                    |l| l.confirm(card));
+                assert!(body.contains_rect(title) && body.contains_rect(label));
+                assert!(title.bottom() < label.top() && label.bottom() <= footer.top());
+                let p = ui.painter().with_clip_rect(body);
+                super::super::steam_ui::modals::paint_pin_label(
+                    &p, title, text, w::font_bold(22.0 * requested), Color32::WHITE);
+                super::super::steam_ui::modals::paint_pin_label(
+                    &p, label, text, w::font_bold(17.0 * requested), Color32::WHITE);
+                rects = Some([title, label]);
+            });
+            let rects = rects.unwrap();
+            for rect in rects {
+                assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => t.galley.job.text == text
+                        && rect.expand(0.5).contains_rect(shape.clip_rect)
+                        && rect.expand(0.5).contains_rect(t.galley.rect.translate(t.pos.to_vec2())),
+                    _ => false,
+                }), "full fitted label remains in its own clip");
             }
         }
     }

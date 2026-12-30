@@ -468,6 +468,8 @@ struct Picker {
     save_failed: bool,
     device_error: bool,
     aux_return: Option<AuxReturn>,
+    dependency_visit: Id,
+    draft_dependency: Option<Id>,
 }
 
 fn source_still_current(painted: Option<&Source>, fresh: Option<&Source>) -> bool {
@@ -855,6 +857,13 @@ fn runtime_row_text(p: &egui::Painter, width: f32, s: f32, label: &str, status: 
 }
 
 fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str, label: &str, status: &str, ready: bool) -> bool {
+    row_with_selection(bp, ui, f, y, key, icon, label, status,
+        !status.is_empty() && status != t!("Unavailable"), ready)
+}
+
+fn row_with_selection(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id,
+    icon: &str, label: &str, status: &str, is_selected: bool, ready: bool) -> bool
+{
     let width = (f.view.width() - 2.0 * f.pad).min(950.0 * f.s);
     let text = f.is_steam_skin().then(|| runtime_row_text(ui.painter(), width, f.s, label, status));
     let h = text.as_ref().map_or((54.0 * f.s).max(44.0), |text| text.height);
@@ -867,7 +876,6 @@ fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str
         suppress_outer_ring_if_steam(bp, true, hit.focused);
         let p = ui.painter();
         let r = zoo::scale_radius(zoo::CARD_RADIUS_CSS, f.s);
-        let is_selected = !status.is_empty() && status != t!("Unavailable");
         let (fill, ink, sub_ink, border, icon_color) = steam_row_colors(hit.focused, is_selected);
         if hit.focused {
             zoo::paint_button_focus_shadow(p, rect, f.s);
@@ -942,6 +950,119 @@ fn pending_operation(state: &client::State, id: AppId) -> bool {
             .downloads
             .get(&id)
             .is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+}
+
+// Download/operation ownership is by the actual registered tool/runtime AppId,
+// not its display name or the game whose properties happen to be open.
+// Copy metadata is included in the witness so Done/replacement can't revive
+// an old confirmation merely because the tool key stayed the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum RuntimeWork {
+    Idle,
+    UpdateRequired,
+    Queued,
+    Busy,
+    Downloading,
+}
+impl RuntimeWork {
+    fn active(self) -> bool { matches!(self, Self::Queued | Self::Busy | Self::Downloading) }
+
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::UpdateRequired => Some(t!("Update required")),
+            Self::Queued => Some(t!("Queued")),
+            Self::Busy => Some(t!("Busy")),
+            Self::Downloading => Some(t!("Downloading")),
+        }
+    }
+}
+
+fn runtime_work(
+    check: &Check, state: &client::State, installed: &[model::InstalledGame],
+    copies: &[model::InstalledGame],
+) -> (RuntimeWork, Id) {
+    let mut status = RuntimeWork::Idle;
+    let mut stamp = Id::new(("runtime-dependency", check.choice.as_deref(), check.witness.as_ref()));
+    if let Some(tool) = &check.tool {
+        let deps = [(tool.app_id, Some(tool.dir.as_path())),
+            (tool.runtime_app, check.runtime.as_deref().and_then(Path::parent))];
+        for (app, dir) in deps {
+            let Some(app) = app.filter(|&id| id != 0) else { continue };
+            let mut work = RuntimeWork::Idle;
+            if pending_operation(state, app) {
+                work = match state.downloads.get(&app).map(|d| d.phase) {
+                    Some(model::DownloadPhase::Downloading) => RuntimeWork::Downloading,
+                    Some(model::DownloadPhase::Queued) => RuntimeWork::Queued,
+                    _ if state.download_queue.contains(&app) || state.download_held(app) => RuntimeWork::Queued,
+                    _ => RuntimeWork::Busy,
+                };
+            }
+            if state.restoring.as_ref().is_some_and(|job| job.app_id == app) {
+                work = work.max(RuntimeWork::Busy);
+            }
+            for copy in installed.iter().chain(copies).filter(|copy|
+                copy.app_id == app && dir.is_some_and(|dir| copy.install_dir == dir))
+            {
+                work = work.max(match copy.state {
+                    model::InstallState::Downloading => RuntimeWork::Downloading,
+                    model::InstallState::UpdateRequired => RuntimeWork::UpdateRequired,
+                    _ => RuntimeWork::Idle,
+                });
+                // Progress byte counters are not a new choice/visit. Only
+                // include completed copy metadata when there is no active work.
+                let completed = (!work.active()).then_some((
+                    copy.last_updated, copy.last_update_bytes, copy.size_on_disk));
+                stamp = stamp.with((app, &copy.install_dir, &copy.library, copy.state.label(), completed));
+            }
+            status = status.max(work);
+            stamp = stamp.with((app, work));
+        }
+    }
+    (status, stamp)
+}
+
+fn review_dependency_current(expected: Option<Id>, activity: (RuntimeWork, Id)) -> bool {
+    !activity.0.active() && expected == Some(activity.1)
+}
+
+fn apply_dependency_review(
+    draft: &Check, fresh: &Check, saved: &Option<String>, current: &Option<String>,
+    expected: Option<Id>, activity: (RuntimeWork, Id), save: impl FnOnce() -> bool,
+) -> ApplyReview {
+    if !review_dependency_current(expected, activity) {
+        ApplyReview::Changed
+    } else {
+        review_secondary(draft, fresh, saved, current, save)
+    }
+}
+
+fn picker_dependencies(
+    picker: &Picker, state: &client::State, installed: &[model::InstalledGame],
+    copies: &[model::InstalledGame],
+) -> Id {
+    let mut stamp = Id::new("picker-dependencies");
+    for check in std::iter::once(&picker.saved).chain(picker.default_check.iter())
+        .chain(picker.catalog.iter().map(|row| &row.check))
+    {
+        stamp = stamp.with(runtime_work(check, state, installed, copies).1);
+    }
+    stamp
+}
+
+fn runtime_row_status(check: Option<&Check>, work: RuntimeWork, selected: bool) -> String {
+    let detail = work.label().or_else(|| check.and_then(|check| match check.issue {
+        Some(Issue::Architecture | Issue::AmbiguousTool) => check.issue.map(issue_text),
+        Some(_) => Some(t!("Unavailable")),
+        None if !selected => Some(t!("Installed")),
+        None => None,
+    }));
+    match (selected, detail) {
+        (true, Some(detail)) => format!("{} · {detail}", t!("Selected")),
+        (true, None) => t!("Selected").to_owned(),
+        (false, Some(detail)) => detail.to_owned(),
+        (false, None) => String::new(),
+    }
 }
 
 fn operation_block(state: &client::State, id: AppId) -> Option<Issue> {
@@ -1040,7 +1161,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
     let origin_key = key.with("review-origin");
     let clip = ui.clip_rect().intersect(f.view);
     let return_visible = clip.is_positive() && picker_controls_visible(bp, ui);
-    catalog::observe_page(ui.ctx(), catalog_key);
+    catalog::observe_page(ui.ctx(), catalog_key, key, origin_key);
     let frame = ui.ctx().cumulative_frame_nr();
     if id == 0 || f.app.state.steam_id == 0 || f.app.state.launch_epoch == 0
         || f.app.state.phase != client::state::Phase::LoggedIn
@@ -1081,9 +1202,29 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
     let prior = ui.ctx().data(|d| d.get_temp::<Picker>(key))
         .filter(|p| picker_continues(p.visit, visit, p.seen_frame, frame));
     let opener = prior.as_ref().and_then(|p| p.opener);
-    let changed = prior.as_ref().is_some_and(|picker| picker.changed && picker.draft.is_none());
+    let dependencies_changed = prior.as_ref().is_some_and(|p| {
+        let state = &f.app.state;
+        let installed = &f.app.local.games;
+        let copies = &f.app.local.installations;
+        p.dependency_visit != picker_dependencies(p, state, installed, copies)
+            || p.draft.as_ref().is_some_and(|draft| {
+                !review_dependency_current(p.draft_dependency, runtime_work(draft, state, installed, copies))
+            })
+    });
+    let changed = prior.as_ref().is_some_and(|picker|
+        (picker.changed && picker.draft.is_none()) || (dependencies_changed && picker.draft.is_some()));
+    if dependencies_changed {
+        let _ = bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        // Drop the old picker once, so the new bounded job isn't discarded
+        // again on each waiting frame. Its exact opener is retained below.
+        ui.ctx().data_mut(|d| {
+            d.remove::<Picker>(key);
+            d.remove::<catalog::Job>(catalog_key);
+        });
+    }
     let mut picker = if let Some(picker) = prior
-        .filter(|p| p.saved.choice == current && bp.compat_cache.as_ref().is_some_and(|c| c.0 == id))
+        .filter(|p| !dependencies_changed && p.saved.choice == current && bp.compat_cache.as_ref().is_some_and(|c| c.0 == id))
     {
         picker
     } else {
@@ -1170,12 +1311,25 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
         // never rebind/auto-apply a replacement registration.
         let draft = catalog::unchanged_review(job.request.review.as_ref(), snapshot.review);
         let changed = job.changed || (job.request.review.is_some() && draft.is_none());
-        Picker {
+        let mut picker = Picker {
             visit, first_frame: frame, seen_frame: frame, review_opened: frame,
             opener: job.opener, review_scroll: 0.0, saved: snapshot.saved,
             catalog: snapshot.catalog, default_check: snapshot.default_check, draft,
             changed, save_failed: false, device_error: false, aux_return: None,
+            dependency_visit: Id::new("runtime-dependencies-unset"), draft_dependency: None,
+        };
+        picker.dependency_visit = picker_dependencies(&picker, &f.app.state,
+            &f.app.local.games, &f.app.local.installations);
+        if let Some(draft) = &picker.draft {
+            let (work, stamp) = runtime_work(draft, &f.app.state, &f.app.local.games, &f.app.local.installations);
+            if work.active() {
+                picker.draft = None;
+                picker.changed = true;
+            } else {
+                picker.draft_dependency = Some(stamp);
+            }
         }
+        picker
     };
 
     let mut refresh = false;
@@ -1346,14 +1500,17 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
             refresh = true;
         } else if secondary_activated {
             let fresh = Check::read(id, source(bp, f, id, dir), draft.choice.clone());
-            match review_secondary(draft, &fresh, &picker.saved.choice, &client::app_proton(id), || {
+            let activity = runtime_work(&fresh, &f.app.state, &f.app.local.games, &f.app.local.installations);
+            let outcome = apply_dependency_review(draft, &fresh, &picker.saved.choice, &client::app_proton(id),
+                picker.draft_dependency, activity, || {
                 client::runtime_config::set_compat_tool_if_current(
                     id,
                     picker.saved.choice.as_deref(),
                     draft.choice.as_deref(),
                 )
                 .is_ok_and(|applied| applied.compat_tool == draft.choice)
-            }) {
+            });
+            match outcome {
                 ApplyReview::Saved => refresh = true,
                 ApplyReview::Failed => {
                     picker.save_failed = true;
@@ -1387,7 +1544,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
         if picker.save_failed {
             note(ui, f, y, t!("Launch options could not be saved; try again."));
         }
-        if let Some(warning) = missing_compat_tool_warning(&picker.saved) {
+        let (saved_work, _) = runtime_work(&picker.saved, &f.app.state, &f.app.local.games, &f.app.local.installations);
+        if let Some(warning) = missing_compat_tool_warning(&picker.saved).filter(|_| !saved_work.active()) {
             paint_missing_tool_banner(ui, f, y, &warning);
             let reset_id = visit.with("reset-to-automatic");
             bp.preferred = Some(reset_id);
@@ -1409,7 +1567,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
                 }
             }
         }
-        let selected = format!("{} · {}", t!("Selected"), description(&picker.saved));
+        let selected = format!("{} · {}", runtime_row_status(None, saved_work, true), description(&picker.saved));
         note(ui, f, y, &selected);
         if let Some(text) = dependency_notice(picker.saved.issue, f.app.state.link) {
             note(ui, f, y, text);
@@ -1445,11 +1603,14 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
             if picker.saved.prefer_choice(choice) {
                 bp.preferred = Some(item);
             }
-            let unavailable=shown.is_some_and(|r|r.issue.is_some());
-            let icon = if unavailable || (selected && picker.saved.issue.is_some()) {icons::WARNING}
+            let status_check = shown.or_else(|| selected.then_some(&picker.saved));
+            let work = status_check.map_or(RuntimeWork::Idle, |check|
+                runtime_work(check, &f.app.state, &f.app.local.games, &f.app.local.installations).0);
+            let unavailable=status_check.is_some_and(|r|r.issue.is_some());
+            let icon = if work.active() || unavailable {icons::WARNING}
                 else if selected {icons::CHECK} else {icons::GEAR};
-            let status=if selected {t!("Selected")}else if unavailable {t!("Unavailable")}else{""};
-            if row(bp, ui, f, y, item, icon, &label, status, input_ready)
+            let status=runtime_row_status(status_check, work, selected);
+            if row_with_selection(bp, ui, f, y, item, icon, &label, &status, selected, input_ready && !work.active())
                 && !selected {
                 let fresh = Check::read(id, source(bp, f, id, dir), choice.map(String::from));
                 picker.opener = Some(item);
@@ -1463,7 +1624,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
                     if let Some(origin) = origin { d.insert_temp(origin_key, origin); }
                 });
                 let same_source = source_still_current(picker.saved.source.as_ref(), fresh.source.as_ref());
-                if selection_still_shown(shown, &fresh, same_source) {
+                let (fresh_work, stamp) = runtime_work(&fresh, &f.app.state, &f.app.local.games, &f.app.local.installations);
+                if !fresh_work.active() && selection_still_shown(shown, &fresh, same_source) {
+                    picker.draft_dependency = Some(stamp);
                     picker.changed = false;
                     picker.save_failed = false;
                     picker.review_scroll = 0.0;
@@ -1551,6 +1714,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
     }
     if refresh {
         picker.draft = None;
+        picker.draft_dependency = None;
         picker.save_failed = false;
         bp.compat_cache = None;
         bp.odin_display_cache = None;
@@ -1613,6 +1777,102 @@ mod tests {
         let label=catalog_label(&tool,arm64);
         CatalogChoice{check:Check{choice:Some(key.into()),tool:Some(tool),runtime:None,witness:Some(witness),
             linux:false,issue,source:None},label}
+    }
+
+    #[test]
+    fn w52_runtime_dependency_queue_and_update_never_rebind_same_label_or_old_review() {
+        use model::{DownloadPhase, DownloadStatus, InstallState};
+        let arm = synthetic_registration("proton_11-arm64", 4628740, true, 1, None);
+        let x86 = synthetic_registration("proton_11", 4628710, false, 2, Some(Issue::Architecture));
+        let mut state = client::State::default();
+        let app = arm.check.tool.as_ref().unwrap().app_id.unwrap();
+        let xapp = x86.check.tool.as_ref().unwrap().app_id.unwrap();
+        assert_eq!(arm.check.tool.as_ref().unwrap().display, x86.check.tool.as_ref().unwrap().display);
+        assert!(arm.label.contains("ARM64") && x86.label.contains("x86-64"));
+        let mut copy = model::InstalledGame {
+            app_id: app, name: "Synthetic".into(),
+            install_dir: arm.check.tool.as_ref().unwrap().dir.clone(),
+            library: "/synthetic/library".into(), size_on_disk: 4096,
+            last_updated: Some(1), last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: InstallState::Installed,
+        };
+        let first = runtime_work(&arm.check, &state, std::slice::from_ref(&copy), &[]);
+        assert_eq!(first.0, RuntimeWork::Idle);
+        assert!(review_dependency_current(Some(first.1), first));
+        assert_eq!(runtime_row_status(Some(&arm.check), first.0, false), t!("Installed"));
+        assert_eq!(runtime_row_status(Some(&x86.check), RuntimeWork::Idle, false), issue_text(Issue::Architecture));
+        let pin = Some("old-pin".to_owned());
+        assert_eq!(apply_dependency_review(&arm.check,&arm.check,&pin,&pin,Some(first.1),first,||true),
+            ApplyReview::Saved);
+        // A queued runtime is covered before any progress receipt and cannot
+        // be confused with the other architecture or the owning game (42).
+        state.download_queue.push(app);
+        state.downloads.insert(app, DownloadStatus {app_id:app,phase:DownloadPhase::Failed,..Default::default()});
+        let queued = runtime_work(&arm.check,&state,std::slice::from_ref(&copy),&[]);
+        assert_eq!(queued.0, RuntimeWork::Queued);
+        assert_eq!(runtime_work(&x86.check,&state,&[],&[]).0, RuntimeWork::Idle);
+        assert!(!pending_operation(&state,42));
+        assert_eq!(apply_dependency_review(&arm.check,&arm.check,&pin,&pin,Some(first.1),queued,
+            ||panic!("old selected runtime cannot be applied")), ApplyReview::Changed);
+        state.download_queue.clear();
+        state.downloads.get_mut(&app).unwrap().phase=DownloadPhase::Downloading;
+        let downloading=runtime_work(&arm.check,&state,std::slice::from_ref(&copy),&[]);
+        assert_eq!(downloading.0,RuntimeWork::Downloading);
+        assert!(runtime_row_status(Some(&arm.check),downloading.0,true).contains(t!("Downloading")));
+        copy.size_on_disk=8192; // in-flight bytes don't reset the catalog every paint
+        assert_eq!(runtime_work(&arm.check,&state,std::slice::from_ref(&copy),&[]),downloading);
+        state.downloads.get_mut(&app).unwrap().phase=DownloadPhase::Done;
+        copy.last_updated=Some(2);
+        let completed=runtime_work(&arm.check,&state,std::slice::from_ref(&copy),&[]);
+        assert_eq!(completed.0,RuntimeWork::Idle);
+        assert!(!review_dependency_current(Some(first.1),completed));
+        assert!(review_dependency_current(Some(completed.1),completed));
+        // Fresh A against the new exact item is possible; old confirmation
+        // (even on a sibling with the same friendly label) cannot call save.
+        let visit=Id::new(("game",42,1));
+        let other_visit=Id::new(("game",43,2));
+        assert_ne!(catalog_focus_id(visit,arm.check.choice.as_deref(),arm.check.witness.as_ref()),
+            catalog_focus_id(visit,x86.check.choice.as_deref(),x86.check.witness.as_ref()));
+        assert!(!picker_continues(visit,other_visit,8,9));
+        assert!(!picker_input_ready(0,9,9,false));
+        assert_eq!(apply_dependency_review(&arm.check,&x86.check,&pin,&pin,Some(completed.1),
+            runtime_work(&x86.check,&state,&[],&[]),||panic!("sibling app not selected")),ApplyReview::Changed);
+        state.download_queue.push(xapp);
+        copy.state=InstallState::UpdateRequired;
+        assert_eq!(runtime_work(&arm.check,&state,std::slice::from_ref(&copy),&[]).0,RuntimeWork::UpdateRequired);
+        assert_eq!(runtime_row_status(Some(&arm.check),RuntimeWork::UpdateRequired,false),t!("Update required"));
+    }
+
+    #[test]
+    fn w52_runtime_dependency_uses_exact_container_copy_and_distinguishes_manifest_update() {
+        use model::InstallState;
+        let mut chosen=synthetic_registration("synthetic-container", 700,true,1,None).check;
+        chosen.tool.as_mut().unwrap().runtime_app=Some(701);
+        chosen.witness.as_mut().unwrap().runtime_app=Some(701);
+        chosen.runtime=Some("/synthetic/slr/_v2-entry-point".into());
+        let mut runtime=model::InstalledGame {
+            app_id:701, name:"Synthetic container".into(), install_dir:"/synthetic/slr".into(),
+            library:"/synthetic/library".into(), size_on_disk:100, last_updated:Some(1),
+            last_update_bytes:None,last_played:None,playtime_minutes:None,state:InstallState::UpdateRequired,
+        };
+        let mut adjacent=runtime.clone();
+        adjacent.install_dir="/synthetic/sibling-slr".into();
+        adjacent.state=InstallState::Downloading;
+        let mut state=client::State::default();
+        let update=runtime_work(&chosen,&state,std::slice::from_ref(&runtime),std::slice::from_ref(&adjacent));
+        assert_eq!(update.0,RuntimeWork::UpdateRequired);
+        state.download_queue.push(701);
+        assert_eq!(runtime_work(&chosen,&state,std::slice::from_ref(&runtime),&[]).0,RuntimeWork::Queued);
+        state.download_queue.clear();
+        runtime.state=InstallState::Downloading;
+        assert_eq!(runtime_work(&chosen,&state,std::slice::from_ref(&runtime),&[]).0,RuntimeWork::Downloading);
+        runtime.state=InstallState::Installed;
+        runtime.last_updated=Some(2);
+        let ready=runtime_work(&chosen,&state,std::slice::from_ref(&runtime),std::slice::from_ref(&adjacent));
+        assert_eq!(ready.0,RuntimeWork::Idle); // adjacent copy is not the chosen container
+        assert_ne!(ready.1,update.1);
+        let removed=synthetic_registration("synthetic-container",700,true,2,Some(Issue::Runtime)).check;
+        assert_eq!(runtime_row_status(Some(&removed),RuntimeWork::Idle,false),t!("Unavailable"));
     }
 
     #[test]

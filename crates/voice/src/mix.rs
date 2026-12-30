@@ -333,6 +333,11 @@ impl Speaker {
         let samples = self.decoded.len().min(FRAME);
         let short_tail = samples < FRAME;
         if samples == 0 {
+            // This tick really contributed silence (e.g. a damaged packet
+            // with a still-live predictor). Do not jump from an old full
+            // gain on the first sample that recovers. Do not advance another
+            // speaker, discard a fresh queue or change the sequence floor.
+            self.applied_gain = 0.0;
             return false;
         }
         // The missing tail contributes zero only for this speaker. Ease the
@@ -497,6 +502,13 @@ impl Mixer {
         self.control_leases.retain(|id, _| ssrcs.contains(id));
         self.muted.retain(|id| ssrcs.contains(id));
     }
+    /// One exact output callback returned silence without consuming a frame.
+    /// Ramp the aggregate from that actual silence on its next owned pull,
+    /// preserving per-speaker gain, decoder, queue and replay ownership.
+    pub(crate) fn resume_after_output_gap(&mut self) {
+        self.applied_master = 0.0;
+    }
+
     /// Exact playback frame; incompatible backend shape is silent without advancing.
     pub fn pull(&mut self, out: &mut [f32]) {
         self.pull_at(out, Instant::now());
@@ -1387,6 +1399,63 @@ mod tests {
         assert!(s.decoder.is_none() && s.decoded.is_empty());
         assert!((0..4).any(|_| rms(&pull(&mut m)) > 0.0));
         assert!(m.speakers[&7].decoder.is_some());
+    }
+
+    #[test]
+    fn w52_m25j_zero_sample_tick_ramps_only_recovered_speaker_with_staggered_mute() {
+        let packets = packets(5);
+        let mut mix = Mixer::new(1.0);
+        mix.push(7, 1, &packets[0]);
+        mix.push(7, 2, &packets[1]);
+        pull(&mut mix);
+        assert!(rms(&pull(&mut mix)) > 0.0);
+        assert_eq!(mix.speakers[&7].applied_gain, 1.0);
+        for (id, sample) in [(8, 0.125), (9, 0.0625)] {
+            let mut peer = Speaker::new(1.0);
+            peer.decoded.extend([sample; FRAME]);
+            mix.speakers.insert(id, peer);
+        }
+
+        // Actual invalid Opus frame advances only this confirmed sequence;
+        // decoder remains live but this entire playout tick contributes zero.
+        mix.push(7, 3, &[0x03]); // code 3 without required count
+        assert_eq!(pull(&mut mix), [0.1875; FRAME]);
+        let a = &mix.speakers[&7];
+        assert!(a.decoder.is_some() && a.decoded.is_empty());
+        assert_eq!(a.played_through, Some(3));
+        assert_eq!(a.applied_gain, 0.0);
+
+        // While A recovers from the gap, B is muted; C must stay continuous.
+        mix.set_muted(8, true);
+        mix.push(8, 40, &packets[0]);
+        mix.push(7, 4, &packets[3]);
+        let a = mix.speakers.get_mut(&7).unwrap();
+        assert!(a.decode_next()); // real decoder output for the exact next tick
+        assert_eq!(a.played_through, Some(4));
+        assert_eq!(a.decoded.len(), FRAME);
+        let raw: Vec<_> = a.decoded.iter().copied().collect();
+        mix.speakers.get_mut(&9).unwrap().decoded.extend([0.0625; FRAME]);
+        let resumed = pull(&mut mix);
+        assert!(rms(&raw) > 0.0);
+        for (index, (&actual, &sample)) in resumed.iter().zip(&raw).enumerate() {
+            let bounded = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+            let expected = soft_clip(0.0625 + bounded * frame_gain(0.0, 1.0, index));
+            assert!((actual - expected).abs() < 1e-6, "sample {index}");
+        }
+        assert_eq!(mix.speakers[&9].applied_gain, 1.0);
+        assert!(mix.speakers[&8].decoded.is_empty());
+
+        // Next staggered cut: B reopens but its muted sequence never replays;
+        // A departs and all previous PCM and predictor state are retired.
+        mix.set_muted(8, false);
+        mix.push(8, 40, &packets[0]);
+        assert!(mix.speakers[&8].queue.is_empty());
+        mix.retain(&[8, 9]);
+        assert!(!mix.speakers.contains_key(&7));
+        mix.push(7, 1, &packets[4]); // newly admitted low-sequence incarnation
+        mix.speakers.get_mut(&9).unwrap().decoded.extend([0.0625; FRAME]);
+        assert_eq!(pull(&mut mix), [0.0625; FRAME]); // lone short packet cannot start
+        assert!(mix.speakers[&7].decoded.is_empty());
     }
 
     #[test]

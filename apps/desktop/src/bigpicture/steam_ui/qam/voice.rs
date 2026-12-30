@@ -100,7 +100,15 @@ impl Action {
     }
 
     pub(super) fn dispatch(self, client: &Client, state: &State, ui: &Ui, now: f64) -> Option<Effect> {
-        match self.resolve(state)? {
+        let resolved = self.resolve(state)?;
+        if let Self::OpenParty(scope) = self {
+            let CallTarget::Room { group, room } = scope.target else { return None; };
+            // The actor's live ticket can retire between painting and dispatch.
+            if !crate::bigpicture::screens::live_voice_room(client, scope.session, group, room) {
+                return None;
+            }
+        }
+        match resolved {
             Resolved::Mute(scope) => {
                 input::reset_voice_ptt();
                 // One-way safety action: no SetMuted(false), Grant, Answer or Join.
@@ -262,6 +270,19 @@ fn phase_label(phase: CallPhase) -> &'static str {
     }
 }
 
+// Focus identity remains the scoped Action, but a press witness belongs to the
+// phase and live-room presentation observed before activation. Reconnecting can
+// keep the scope and row rectangles unchanged while retiring the old UI context.
+fn call_action_owner(owner: Id, phase: CallPhase, live_target: bool) -> Id {
+    owner.with(("qam-call-phase", phase as u8, live_target))
+}
+
+fn fallback_sound_caption(deaf: bool, media_visible: bool) -> Option<&'static str> {
+    // Media projection drops off during connect/reconnect. A current call's
+    // explicit deafen is still known, but absent media never proves sound is on.
+    (deaf && !media_visible).then(|| t!("Sound off"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MicrophoneState {
     Pending,
@@ -417,6 +438,7 @@ pub(super) fn paint(
                     live_room(scope.session, group, room),
                 CallTarget::Friend(_) => true,
             };
+            let owner = call_action_owner(owner, current.phase, live_target);
             if live_target && let Some(name) = call_name(state, scope.target) {
                 qa_caption(rows, &name);
             }
@@ -434,12 +456,15 @@ pub(super) fn paint(
             // cannot shift the Leave hit target under an active gesture.
             if let Some(status) = feedback { qa_caption(rows, status.label); }
             if let Some(status) = mic.secondary_label() { paint_mic_caption(rows, status); }
+            if let Some(status) = fallback_sound_caption(current.deaf, media.is_some()) {
+                paint_mic_caption(rows, status);
+            }
             // Leave stays above optional media details even at 150% and after
             // room retirement. Navigation uses the existing QAM return owner;
             // opening the page never accepts, joins or unmutes a call.
             let party = if party_call {
                 let action = Action::OpenParty(*scope);
-                let open = if can_open_page && action.resolve(state).is_some() {
+                let open = if live_target && can_open_page && action.resolve(state).is_some() {
                     action_row(rows, gestures, owner, action,
                         t!("People in voice chat"), "", true, presented, can_act)
                 } else { None };
@@ -616,6 +641,33 @@ mod tests {
             assert_eq!(frame(2, next, true, false, down()), None);
             assert_eq!(frame(2, next, true, false, up()), Some(Action::Leave(next)), "next fresh contact remains usable");
         }
+    }
+
+    #[test]
+    fn m25j_qam_voice_retires_input_on_same_call_phase_and_room_lease_edges() {
+        let (mut state, session) = session();
+        let scope = with_call(&mut state, session, 10, CallPhase::InCall);
+        let action = Action::Leave(scope);
+        let owner = Id::new("same-qam-drawer");
+        let rect = Rect::from_min_size(pos2(10., 20.), vec2(300., 48.));
+        let mut gestures = Gestures::default();
+        let mut observe = |frame, phase, live| {
+            gestures.observe(action.id(), call_action_owner(owner, phase, live), rect, frame, true).unwrap()
+        };
+        let (first, false) = observe(1, CallPhase::InCall, true) else { panic!("carried press on entry"); };
+        assert_eq!(observe(2, CallPhase::InCall, true), (first, true));
+        let (reconnect, false) = observe(3, CallPhase::Reconnecting, true) else { panic!("old press survived reconnect"); };
+        assert_ne!(reconnect, first);
+        assert_eq!(observe(4, CallPhase::Reconnecting, true), (reconnect, true));
+        let (recovered, false) = observe(5, CallPhase::InCall, true) else { panic!("old press survived recovery"); };
+        assert_ne!(recovered, first, "returning to the same phase does not reuse its press key");
+        let (retired, false) = observe(6, CallPhase::InCall, false) else { panic!("old press survived lease retirement"); };
+        assert_ne!(retired, recovered);
+        assert_eq!(observe(7, CallPhase::InCall, false), (retired, true), "fresh safety action remains available");
+        assert!(matches!(action.resolve(&state), Some(Resolved::Leave(current)) if current == scope));
+        assert_eq!(fallback_sound_caption(true, false), Some(t!("Sound off")));
+        assert_eq!(fallback_sound_caption(false, false), None, "no evidence is not sound-on");
+        assert_eq!(fallback_sound_caption(true, true), None, "normal media owns the caption");
     }
 
     fn party_fixture() -> (State, VoiceCallScope) {
@@ -915,7 +967,8 @@ mod tests {
             assert!(text.iter().any(|label| label.contains(t!("Microphone mute"))));
             assert!(text.iter().any(|label| label.contains(t!("Leave voice chat"))));
             assert!(!text.iter().any(|label| label.contains("Synthetic member") || label.contains("Studio")
-                || label.starts_with(t!("Talking"))), "retired admission cannot present cached names/activity");
+                || label.starts_with(t!("Talking")) || label.contains(t!("People in voice chat"))),
+                "retired admission keeps safety controls, not cached identity, activity or roster navigation");
             assert_eq!(s.voice, before, "navigation and B never dial, leave, mute or join");
         }
     }

@@ -4,7 +4,7 @@
 use super::{BigPicture, Frame, Page, paint};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use super::compact_row;
-use crate::bigpicture::{Dir, Press, focus::Place, handoff, steam_ui::primitives};
+use crate::bigpicture::{Dir, Press, focus::{Hit, Place}, handoff, steam_ui::primitives};
 use crate::bigpicture::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use crate::odin_resume::{Input, InputStamp};
 use client::pads::templates::{ControllerTemplateId, InputBinding, InputSource};
@@ -411,9 +411,21 @@ fn template_option(
     bp: &mut BigPicture, ui: &Ui, id: Id, left: f32, top: f32, width: f32,
     hit_clip: Rect, title: &str, note: Option<&str>, s: f32,
 ) -> (Rect, bool) {
+    let (rect, hit) = preview_action(bp, ui, id, left, top, width, hit_clip,
+        icons::CONTROLLER, title, note, s);
+    (rect, hit.activated)
+}
+
+/// The same measured rectangle owns text, focus and the original action
+/// proof; the picker still decides whether a save is authorized.
+pub(super) fn preview_action(
+    bp: &mut BigPicture, ui: &Ui, id: Id, left: f32, top: f32, width: f32,
+    hit_clip: Rect, icon_label: &str, title: &str, note: Option<&str>, scale: f32,
+) -> (Rect, Hit) {
+    let s = primitives::sanitize_scale(scale);
     let p = ui.painter();
     let pad = (14.0 * s).min(width * 0.18);
-    let icon = p.layout_no_wrap(icons::CONTROLLER.to_owned(),
+    let icon = p.layout_no_wrap(icon_label.to_owned(),
         w::font(SpTypography::ACTIVITY_META * s), SpPalette::GREYNEUTRAL_11);
     let icon_w = icon.size().x.min((width - 2.0 * pad).max(0.0) * 0.45);
     let gap = (12.0 * s).min(width * 0.12);
@@ -443,14 +455,14 @@ fn template_option(
     {
         let rect = Rect::from_min_size(pos2(left, top), vec2(width, normal_h));
         let hit = primitives::sp_row_action(ui, &mut bp.focus, id, rect, hit_clip,
-            title, note, Some(icons::CONTROLLER), false, s);
-        return (rect, hit.activated);
+            title, note, Some(icon_label), false, s);
+        return (rect, hit);
     }
     let h = normal_h.max(content_h + 14.0 * s);
     let rect = Rect::from_min_size(pos2(left, top), vec2(width, h));
     let mut hit = bp.focus.item(ui, id, rect, hit_clip, Place::Page);
     if let Some(response) = hit.response.take() {
-        let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        hit.response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand));
     }
     let row_p = p.with_clip_rect(rect.intersect(p.clip_rect()));
     let radius = paint::radius(SpMetrics::RADIUS_SM * s);
@@ -481,8 +493,8 @@ fn template_option(
     }
     let icon_p = row_p.with_clip_rect(Rect::from_min_max(pos2(rect.right()-pad-icon_w,top),pos2(rect.right()-pad,rect.bottom())));
     paint::line_galley(&icon_p,pos2(rect.right()-pad,rect.center().y),egui::Align2::RIGHT_CENTER,
-        icons::CONTROLLER,icon,note_ink);
-    (rect, hit.activated)
+        icon_label,icon,note_ink);
+    (rect, hit)
 }
 
 fn draw(
@@ -500,15 +512,23 @@ fn draw(
     }
     let (screen, game, panel, preferred, phase_frame) =
         (active.screen, active.origin.game, active.panel_id, active.preferred, active.phase_frame);
+    let s = primitives::sanitize_scale(scale);
+    let clip = view.intersect(ui.clip_rect());
+    let Some((left, width)) = preview_column(left, width, clip) else { return Some(0.0) };
+    let outgoing_scroll = get_scroll(bp).0;
     let returning = restore_list(bp, origin);
-    if returning { ui.ctx().request_repaint(); }
+    // The caller computed `top` using the outgoing preview scroll. Draw
+    // this first list frame in the restored coordinate space immediately.
+    let top = if returning {
+        ui.ctx().request_repaint();
+        top + outgoing_scroll - get_scroll(bp).0
+    } else {
+        top
+    };
     bp.preferred = Some(preferred);
     let armed = !returning && frame > phase_frame && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard();
-    let s = primitives::sanitize_scale(scale);
-    let clip = view.intersect(ui.clip_rect());
-    let hit_clip = if armed && clip.is_positive() { clip } else { Rect::NOTHING };
-    let Some((left, width)) = preview_column(left, width, clip) else { return Some(0.0) };
+    let hit_clip = if armed { clip } else { Rect::NOTHING };
     let back_h = (53.0 * s).max(paint::MIN_HIT_TARGET_PX);
     let footer_h = back_h + 12.0 * s;
     // The detail pane has just one action. Keep it fully visible while the
@@ -538,8 +558,18 @@ fn draw(
         Screen::List => for option in ControllerTemplateId::ALL {
             let title = i18n::tr(option.name_en());
             let badge = PreviewKind::of(option).badge();
-            let (rect, activated) = template_option(bp,ui,template_id(panel,option),left,y,width,
+            let id = template_id(panel, option);
+            let (rect, activated) = template_option(bp,ui,id,left,y,width,
                 hit_clip,title,Some(badge),s);
+            // The captured offset was measured in the old layout. A new
+            // width or text scale can move this exact card off screen. Only
+            // reveal the verified opener; selection still needs a new edge
+            // on a fully visible card.
+            if returning && id == preferred && !clip.contains_rect(rect) {
+                let scroll = bp.scroller("page");
+                let start = rect.top() - clip.top() + scroll.pos;
+                scroll.reveal(start, start + rect.height(), clip.height(), 4.0 * s);
+            }
             y = rect.bottom() + 6.0*s;
             if armed && !bp.focus.moved && activated && hit_clip.contains_rect(rect) && picked.is_none() {
                 picked = Some(Intent::Preview(option));
@@ -559,9 +589,8 @@ fn draw(
     }
     if let Some(intent) = picked {
         update(bp, intent);
-        // A painted click already holds this frame's matching origin. Captured
-        // and direct Back instead settle at the start of a validated list draw.
-        restore_list(bp, origin);
+        // Pointer and controller Back both settle on the first validated list
+        // paint. This frame still reports the outgoing preview's extent.
     }
     let scroll_reserve = if fixed_back { footer_h } else { 0.0 };
     Some((y - top).max(0.0) + 24.0 * s + scroll_reserve)
@@ -630,6 +659,34 @@ mod tests {
         assert!(text.pos.y+text.galley.size().y<=first.bottom()+0.5
             && text.pos.x+text.galley.size().x<=first.right()+0.5);
         assert!(!is_open(&bp));
+    }
+
+    #[test]
+    fn w52_community_copy_action_wraps_title_and_provenance_at_150_percent() {
+        let ctx = Context::default();
+        let owner = origin(54321);
+        let mut bp = virtual_controller(&ctx, owner.game);
+        let id = Id::unique("synthetic-community-copy");
+        let title = "Eine vollständige lokale Kopie für diesen ausgewählten Controller speichern";
+        let note = "Die derzeit aktive Belegung bleibt dabei vollständig unverändert.";
+        let mut row = Rect::NOTHING;
+        let shapes = frame(&ctx, |ui| {
+            bp.focus.begin(ui, None, false);
+            let clip = Rect::from_min_size(pos2(12.0, 0.0), vec2(264.0, 450.0)).intersect(ui.clip_rect());
+            let (rect, hit) = preview_action(&mut bp, ui, id, clip.left(), 32.0, clip.width(),
+                clip, icons::CHECK, title, Some(note), 1.5);
+            assert!(!hit.activated && bp.focus.exists(id) && hit.response.is_some());
+            row = rect;
+        });
+        assert!(row.height() > 53.0 * 1.5);
+        for label in [title, note] {
+            let text = shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label => Some(text),
+                _ => None,
+            }).expect("complete measured label");
+            let bounds = Rect::from_min_size(text.pos, text.galley.size());
+            assert!(text.galley.rows.len() > 1 && row.expand(0.5).contains_rect(bounds));
+        }
     }
 
     #[test]
@@ -862,8 +919,53 @@ mod tests {
             assert!(handle_direct_back(&mut bp), "same-frame Back cannot leave this returned list");
             assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
         });
+        frame(&ctx, |ui| {
+            bp.focus.begin(ui, None, false);
+            draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1.,
+                egui::Color32::WHITE).unwrap();
+        });
         assert_eq!(bp.focus.current, Some(template_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, template)));
         assert_eq!(get_scroll(&mut bp), (13., 37.));
+    }
+
+    #[test]
+    fn w52_template_back_reveals_exact_card_after_reflow() {
+        let ctx = Context::default();
+        let current = origin(54321);
+        let mut bp = virtual_controller(&ctx, current.game);
+        let template = ControllerTemplateId::ALL[ControllerTemplateId::ALL.len() - 1];
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        frame(&ctx, |_| {
+            set_scroll(&mut bp, (80.0, 80.0));
+            assert!(update(&mut bp, Intent::Preview(template)));
+        });
+        set_scroll(&mut bp, (260.0, 260.0));
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(410.0, 220.0));
+        let card = template_id(bp.settings.controller_templates.active.as_ref().unwrap().panel_id, template);
+        let mut previous_top = None;
+        frame(&ctx, |ui| {
+            bp.focus.begin(ui, None, false);
+            let mut presses = vec![(Press::B, false), (Press::A, false)];
+            assert!(capture(&mut bp, ui.ctx(), &mut presses, true) && presses.is_empty());
+            draw(&mut bp, ui, Some(&current), compact, 30.0, -260.0, 350.0, 1.5, egui::Color32::WHITE).unwrap();
+            assert_eq!(bp.focus.current, Some(card));
+            let (row, _) = bp.focus.focused().expect("exact returned card");
+            assert!(!compact.contains_rect(row));
+            previous_top = Some(row.top());
+        });
+        let (position, target) = get_scroll(&mut bp);
+        assert_eq!(position, 80.0);
+        assert!(target > position);
+        set_scroll(&mut bp, (target, target)); // the existing scroller reaches its requested target
+        frame(&ctx, |ui| {
+            bp.focus.begin(ui, None, false);
+            draw(&mut bp, ui, Some(&current), compact, 30.0, -target, 350.0, 1.5, egui::Color32::WHITE).unwrap();
+            assert_eq!(bp.focus.current, Some(card));
+            let (row, _) = bp.focus.focused().expect("same card after reflow");
+            assert!(compact.intersect(ui.clip_rect()).contains_rect(row));
+            assert!((previous_top.unwrap() - row.top() - (target - position)).abs() < 0.5);
+        });
+        assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
     }
 
     #[test]

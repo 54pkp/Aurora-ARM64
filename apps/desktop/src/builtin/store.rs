@@ -20,7 +20,7 @@ use ui::{Theme, icons, widgets as w};
 
 #[path = "store_more.rs"]
 mod more;
-pub(crate) use more::{NativeShelf,NativeShelfScope,NativeShelfStamp,NativeShelfPage,NativeShelfStatus,NativeShelfAction};
+pub(crate) use more::{NativeShelf,NativeShelfScope,NativeShelfStamp,NativeShelfPage,NativeShelfStatus,NativeShelfAction,native_query_offer};
 #[path = "store_discovery.rs"]
 mod discovery;
 #[path = "store_suggest.rs"]
@@ -630,6 +630,9 @@ pub struct Store {
     hide_owned: bool,
     wish: more::WishView,
     wish_items: Option<(Vec<AppId>, Arc<Mutex<WishItemsProgress>>)>,
+    // Raw market identity also covers unsupported/unknown wallet codes for
+    // which the narrower monetary-ceiling BrowsePriceScope is absent.
+    wish_market: Option<(String, Option<i32>)>,
     cart_names: Option<(Vec<u32>, Shared<Vec<(u32, String, String, AppId)>>)>,
     /// Steam's "Added to your cart!" popup, for one game.
     cart_popup: Option<more::CartPopup>,
@@ -736,6 +739,7 @@ impl Store {
             hide_owned: false,
             wish: Default::default(),
             wish_items: None,
+            wish_market: None,
             cart_names: None,
             cart_popup: None,
             gift: None,
@@ -1015,6 +1019,7 @@ impl Store {
     fn sync_locale(&mut self, ctx: &Ctx) -> bool {
         self.sync_detail_session(ctx.state);
         let wallet = ctx.state.wallet.map(|w| w.1);
+        self.observe_wishlist_market(&ctx.state.country, wallet);
         let Some(country) = model::store_country(wallet, ctx.state.country.trim()) else {
             self.sync_browse_price_scope(None);
             if ctx.state.steam_id != 0 {
@@ -1037,10 +1042,21 @@ impl Store {
         true
     }
 
+    fn observe_wishlist_market(&mut self, country: &str, wallet: Option<i32>) {
+        let market = (country.trim().to_ascii_lowercase(),wallet);
+        if self.wish_market.as_ref() != Some(&market) {
+            self.wish_market = Some(market);
+            self.wish_items = None;
+        }
+    }
+
     fn sync_browse_price_scope(&mut self, scope: Option<more::BrowsePriceScope>) {
         if self.browse_price_scope != scope {
             self.browse_price_scope = scope;
             self.invalidate_native_shelf();
+            // The wishlist batch is priced too. Dropping its strong slot
+            // retires the old weak worker even if locale country is unchanged.
+            self.wish_items = None;
             // Never carry a monetary ceiling into another wallet/market, or
             // leave its old worker attached to the new Browse view.
             if self.filters.max_price.take().is_some()
@@ -2002,6 +2018,9 @@ impl Extension for Store {
         self.online = ctx.state.online();
         self.sync_micro_scope(ctx.state);
         if matches!(event,client::Event::Wallet{..}|client::Event::AccountInfo{..}) {
+            // Observe market boundaries while a wishlist batch exists, not
+            // only on its next paint. A -> B -> A cannot inherit that quote.
+            if self.wish_items.is_some() { let _ = self.sync_locale(ctx); }
             self.reconcile_native_shelf_market(ctx);
         }
         if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
@@ -4545,6 +4564,29 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let store = super::Store::new(rt.handle().clone(), egui::Context::default());
         (rt, store)
+    }
+
+    #[test]
+    fn w52_m25h_wishlist_market_aba_discards_weak_batch_even_without_ceiling_scope() {
+        use std::sync::{Arc,Mutex};
+        let (_rt,mut store)=offline_store();
+        // Unsupported synthetic wallet codes leave BrowsePriceScope absent;
+        // nevertheless the actual raw market event invalidates hydration.
+        store.observe_wishlist_market("US",Some(900));
+        let slot=Arc::new(Mutex::new(super::WishItemsProgress::new(2)));
+        let old=Arc::downgrade(&slot);
+        store.wish_items=Some((vec![42,43],slot));
+        store.observe_wishlist_market(" us ",Some(900));
+        assert!(old.upgrade().is_some());
+        store.observe_wishlist_market("US",Some(901));
+        assert!(store.wish_items.is_none() && old.upgrade().is_none());
+        store.observe_wishlist_market("US",Some(900));
+        assert!(store.wish_items.is_none());
+        let slot=Arc::new(Mutex::new(super::WishItemsProgress::new(2)));
+        let old=Arc::downgrade(&slot);
+        store.wish_items=Some((vec![42,43],slot));
+        store.observe_wishlist_market("CN",Some(900));
+        assert!(old.upgrade().is_none());
     }
 
     #[cfg(target_os = "linux")]
