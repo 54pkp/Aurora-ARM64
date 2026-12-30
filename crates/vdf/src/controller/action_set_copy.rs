@@ -109,12 +109,13 @@ impl LayoutDocument {
         let key=draft.add_action_set(title)?;
         if contains_key(&self.0,&key){return Err("A pre-existing reference uses the new set key; nothing was copied.");}
         draft.with_set_edit(|m|{
-            let p=m.0.iter_mut().filter(|(k,_)|k=="preset").find_map(|(_,v)|match v {
-                Value::Obj(o) if o.str("name")==Some(key.as_str()) => Some(o), _ => None
-            }).ok_or("New set did not round trip.")?;
+            let at=m.0.iter().position(|(tag,v)|tag=="preset" && v.as_obj().and_then(|p|p.str("name"))==Some(key.as_str()))
+                .ok_or("New set did not round trip.")?;
+            let Value::Obj(p)=&mut m.0[at].1 else{return Err("New set did not round trip.");};
             *edit_obj(p,"group_source_bindings")?=new_links;
             if let Some(o)=ordinary { *edit_obj(p,ORDINARY_BINDINGS)?=o; }
-            m.0.extend(new_groups);
+            // The client summary reads groups in order; definitions must precede the preset that uses them.
+            m.0.splice(at..at,new_groups);
             Ok(())
         })?;
         *self=draft;
@@ -159,6 +160,8 @@ mod tests {
         assert_eq!(links.str("51"),Some("button_diamond active")); assert_eq!(links.str("52"),Some("switch active"));
         let old=groups(&before); let actual=groups(&doc);
         assert_eq!(actual.len(),4); assert_eq!(&actual[..2],&old[..]);
+        let prefix=doc.mappings().iter().take_while(|(tag,v)|*tag!="preset" || v.as_obj().and_then(|p|p.str("name"))!=Some(key.as_str()));
+        assert_eq!(prefix.filter(|(tag,_)|*tag=="group").count(),4);
         for (i,fresh) in ["51","52"].iter().enumerate(){
             let mut expected=old[i].clone();edit_text(&mut expected,"id",fresh);
             assert_eq!(actual[i+2],&expected);

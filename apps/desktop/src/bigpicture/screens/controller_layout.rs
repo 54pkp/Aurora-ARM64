@@ -7876,7 +7876,10 @@ fn draw_steam_configurator_editor(
                 let label=action_set_editor::base_set_caption(rows,key,title);
                 (PrivateSetOperation::Rename(key.clone()),label,true)
             }).collect::<Vec<_>>()).unwrap_or_default();
-            let author_rows=action_sets.map(|ctx| action_set_editor::rows(ctx)).unwrap_or_default();
+            let mut author_rows=action_sets.map(|ctx| action_set_editor::rows(ctx)).unwrap_or_default();
+            if let Some(row)=action_sets.and_then(|ctx|action_set_editor::copy_row(ctx,cfg)){
+                author_rows.insert(0,row);
+            }
             if !matches!(&display,DisplayState::Checking) {
                 let return_op=picker.private_set_return.clone();
                 let resolved=match return_op.as_ref(){
@@ -10948,7 +10951,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         if let PrivateSetOperation::Author(author)=&edit.op{
             action_set_editor::paint_target(ui, f, &mut y, author, &edit.source.document);
         }
-        let field_label=if matches!(&edit.op,PrivateSetOperation::Author(_)){t!("Action layer name")}else{t!("Action set name")};
+        let field_label=match &edit.op {
+            PrivateSetOperation::Author(action_set_editor::Operation::CopyBase{..})=>t!("Action set name"),
+            PrivateSetOperation::Author(_)=>t!("Action layer name"), _=>t!("Action set name"),
+        };
         if let Some(error) = edit.failure { note(ui, f, &mut y, error); }
         note(ui, f, &mut y, &edit.draft);
         let field = rect(y);
@@ -11014,8 +11020,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 bp.focus.moved = true;
                 ui.ctx().request_repaint();
             } else if personal_action_ready(ui, f, can_confirm, &save, save_rect) {
-                if !private_set_draft_valid(&edit.source,&edit.op,&edit.draft) {
-                    edit.failure = Some(t!("Invalid or duplicate action-set title"));
+                let error=match &edit.op {
+                    PrivateSetOperation::Author(author @ action_set_editor::Operation::CopyBase{..})=>
+                        if !matches!(edit.source.choice,BindingChoice::Custom(_)){Some(t!("Read only"))}
+                        else{author.edit(&mut edit.source.document.clone(),&edit.draft).err()},
+                    _=>(!private_set_draft_valid(&edit.source,&edit.op,&edit.draft))
+                        .then(||t!("Invalid or duplicate action-set title")),
+                };
+                if let Some(error)=error {
+                    edit.failure=Some(error);
                 } else {
                     picker.private_save=personal_save::Pending::begin(&edit,bp,ui,f,scope,&saved,
                         picker.native_endpoint.as_ref(),picker.epoch,picker.input_roster.as_ref().and_then(Option::as_ref),input.as_ref(),wake);
@@ -13946,6 +13959,46 @@ mod tests {
         assert_eq!(base.behavior, "dpad");
         assert!(base.base_editable);
         assert!(selected_set_is_base(&ctx.document, "Walk"));
+    }
+
+    #[test]
+    fn m24z_copy_base_current_private_row_cancel_discards_draft_and_stale_source(){
+        use action_set_editor::{Operation,copy_allowed,copy_row};
+        let document=LayoutDocument::parse(r#""controller_mappings" {
+            "preset" {"id" "0" "name" "Walk"} "preset" {"id" "1" "name" "Drive"}
+        }"#).unwrap();
+        let original=document.write();
+        let (_,sets)=client::parse_vdf_summary(&original);
+        let choice=BindingChoice::Custom(client::LayoutId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap());
+        let ctx=ActionSetContext {document,digest:"fixture".into(),device:None,endpoint:None,
+            sets,choice:choice.clone(),revision:8,scope:serde_json::json!({"game":42,"device":{"generation":2},"layout_sha256":"fixture"}),
+            install:None,root:PathBuf::from("synthetic-only"),preferences:3,actor_login:4,ui_login:5};
+        let mut cfg=GameControllerConfig::default();
+        assert!(copy_row(&ctx,&cfg).is_none());
+        cfg.action_set_scope=ctx.identity(1);
+        assert!(copy_allowed(&ctx,&cfg,"Drive")); assert!(!copy_allowed(&ctx,&cfg,"Walk"));
+        let (op,caption,enabled)=copy_row(&ctx,&cfg).unwrap();
+        assert!(enabled&&caption.contains("Drive")&&op.starts_keyboard());
+        assert_eq!(op,Operation::CopyBase{parent:"Drive".into()});
+        assert!(op.draft(&ctx.document).unwrap().is_empty());
+        let mut read_only=ctx.clone();read_only.choice=BindingChoice::Auto;
+        assert!(copy_row(&read_only,&cfg).is_none());assert!(!copy_allowed(&read_only,&cfg,"Drive"));
+        let mut ambiguous=cfg.clone();ambiguous.action_set_history.push(ctx.identity(0).unwrap());
+        assert!(!copy_allowed(&ctx,&ambiguous,"Drive"));
+        let visit=Visit{owner:76561197960265729,game:42,opened:1};
+        let proof=DisplayKey{visit,actor_login:4,ui_login:5,preferences:3,revision:8,root:ctx.root.clone(),
+            copy:None,choice,selected:None,endpoint:None,roster:vec![],auto_source:None,personal_turn:None};
+        let action=PrivateSetOperation::Author(op.clone());
+        let mut picker=Picker{view:View::PrivateActionSetEdit,..Default::default()};
+        picker.private_set_edit=Some(PrivateSetEdit{save_owner:std::sync::Arc::new(()),op:action.clone(),
+            source:ctx.clone(),proof,draft:"Never written".into(),startup_choice:None,field:Id::new("synthetic-copy"),
+            keyboard:None,confirm_after:1,failure:None});
+        assert!(picker.back());assert!(picker.private_save.is_none()&&picker.private_set_edit.is_none());
+        assert!(picker.view==View::Browse);assert_eq!(picker.private_set_return,Some(action));
+        assert_eq!(ctx.document.write(),original);
+        cfg.action_set_scope=ctx.identity(0);
+        let different=[copy_row(&ctx,&cfg).unwrap()];
+        assert!(op.return_target(&different).is_none());assert!(!copy_allowed(&ctx,&cfg,"Drive"));
     }
 
     #[test]
