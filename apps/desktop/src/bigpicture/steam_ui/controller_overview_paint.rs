@@ -907,6 +907,7 @@ mod tests {
                     QUICK_CARD_INK,QUICK_CARD_SURFACE);
             }
         });
+        textures.finish(&mut output);
         let cards=output.shapes.iter().filter(|c|matches!(&c.shape,
             egui::Shape::Rect(r) if r.fill==QUICK_CARD_SURFACE)).count();
         let gears=output.shapes.iter().filter(|c|matches!(&c.shape,
@@ -915,7 +916,6 @@ mod tests {
         assert_eq!(gears,4,"Eight-tooth vector with independent center opening at every legal scale");
         assert!(!output.shapes.iter().any(|c|matches!(&c.shape,
             egui::Shape::LineSegment{stroke,..} if stroke.color==SpPalette::FIELD_SEPARATOR)));
-        textures.finish(&mut output);
     }
 
     #[test]
