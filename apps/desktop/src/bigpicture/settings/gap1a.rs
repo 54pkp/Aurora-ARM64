@@ -1350,7 +1350,7 @@ pub(super) mod rail {
                             effect = focus_reader::end(ui.ctx(), true);
                         },
                     );
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&reader_ctx, &mut out);
                     effect
                 };
                 assert_eq!(run_pass(None, clip), focus_reader::Effect::None);
@@ -1499,7 +1499,7 @@ pub(super) mod rail {
                                 }
                             },
                         );
-                        out.textures_delta.clear();
+                        crate::test_textures::finish_frame(&ctx, &mut out);
                         (effect, discarded)
                     };
 
