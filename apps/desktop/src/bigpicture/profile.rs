@@ -11,7 +11,10 @@ use super::{BigPicture, ChatTarget, Frame, Page, Tab};
 use crate::builtin::profile::{
     card_set_of, edit::community_badge_id, profile_persona, project_profile_presence, themes,
 };
-use crate::builtin::profile::edit::{Lease, SaveBatch, cancel_general, complete_privacy, observed_privacy, privacy_scope, refresh_draft, restrict_children};
+use crate::builtin::profile::edit::{
+    AvatarPicker, AvatarPickerScope, Lease, SaveBatch, cancel_general, complete_privacy,
+    observed_privacy, privacy_scope, refresh_draft, restrict_children,
+};
 use client::{Command, Event};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Stroke, Ui, pos2, vec2};
 use extensions::Action;
@@ -305,6 +308,9 @@ pub(crate) struct EditState {
     pub filter: String,
     see_all: [bool; 2],
     badges_asked: bool,
+    avatar_picker: AvatarPicker,
+    avatar_picker_epoch: u64,
+    focused_grid_item: Option<(Id, usize)>,
     pub rail_scroll: Scroller,
     pub body_scroll: Scroller,
 }
@@ -312,6 +318,13 @@ pub(crate) struct EditState {
 impl EditState {
     fn saving(&self) -> bool {
         self.batch.active() || self.reloading || self.privacy_write.is_pending()
+    }
+
+    fn cancel_avatar_picker(&mut self) {
+        if self.avatar_picker.pending() {
+            self.avatar_picker.cancel();
+            self.avatar_picker_epoch = self.avatar_picker_epoch.wrapping_add(1);
+        }
     }
 
     fn bind_privacy(&mut self, scope: Option<(SteamId, u64)>) -> bool {
@@ -625,6 +638,7 @@ impl ProfileState {
     }
 
     pub(crate) fn on_open_page(&mut self, page: &Page) {
+        self.edit.cancel_avatar_picker();
         match page {
             Page::Profile(_) => {
                 self.comment_open = false;
@@ -652,6 +666,7 @@ impl ProfileState {
             }
             Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => self.card_reads.bind(None),
             Event::LaunchEpoch { owner, epoch } => {
+                self.edit.cancel_avatar_picker();
                 if self.card_reads.owner_epoch.is_some_and(|binding| binding != (*owner, *epoch)) {
                     self.card_reads.bind(None);
                 }
@@ -687,6 +702,7 @@ impl ProfileState {
                 self.edit.badges_asked = false;
             }
             Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => {
+                self.edit.cancel_avatar_picker();
                 self.edit.asked = false;
                 self.edit.reloading = false;
                 let privacy_interrupted = self.edit.bind_privacy(None);
@@ -3524,6 +3540,7 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
             }
             rail_focused = Some(r);
             if !bp.focus.by_pointer && bp.profile.edit.section != sec {
+                bp.profile.edit.cancel_avatar_picker();
                 bp.profile.edit.section = sec;
                 bp.profile.edit.active_field = None;
                 bp.profile.edit.filter.clear();
@@ -3532,6 +3549,7 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
         }
         if hit.activated {
             if bp.profile.edit.section != sec {
+                bp.profile.edit.cancel_avatar_picker();
                 bp.profile.edit.section = sec;
                 bp.profile.edit.active_field = None;
                 bp.profile.edit.filter.clear();
@@ -3657,6 +3675,9 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
     }
 
     let sec = bp.profile.edit.section;
+    if sec != EditSection::Avatar {
+        bp.profile.edit.cancel_avatar_picker();
+    }
     y = match sec {
         EditSection::General => edit_general(bp, &mut body_ui, f, body_left, y, body_w, body_clip),
         EditSection::Avatar => edit_avatar(bp, &mut body_ui, f, body_left, y, body_w, body_clip, me),
@@ -4050,30 +4071,40 @@ fn edit_avatar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let skin_t = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
+    let frame_nr = ui.ctx().cumulative_frame_nr();
+    let picker_scope = AvatarPickerScope::current(&f.app.state, bp.page_focus_epoch, bp.profile.edit.avatar_picker_epoch);
+    if let Some(path) = bp.profile.edit.avatar_picker.poll(picker_scope, frame_nr) {
+        bp.profile.send_saves(f, vec![Command::UploadAvatar { path }], vec![]);
+    }
     let saving = bp.profile.edit.saving();
+    let picking = bp.profile.edit.avatar_picker.pending();
     let me = f.app.state.persona(me_id);
     let still = art::avatar_full(me.avatar_hash.as_deref());
-    let mut d = match bp.profile.edit.draft.clone() {
+    // Move draft out and restore at the end to avoid deep-copying large item catalogs per frame.
+    let mut d = match bp.profile.edit.draft.take() {
         Some(d) => d,
         None => return y,
     };
 
     edit_section_header(ui, f, left, &mut y, width, t!("Avatar"), t!("Choose a picture for your profile. It's shown at 184×184."));
 
-    let animated = d.animated_avatars.iter().find(|i| i.id == d.equipped[3]).map(|i| i.image.clone());
-    let frame = d.frames.iter().find(|i| i.id == d.equipped[2]).map(|i| i.image.clone());
-    let shown = animated.unwrap_or_else(|| still.clone());
+    let animated = d.animated_avatars.iter().find(|i| i.id == d.equipped[3]).map(|i| i.image.as_str());
+    let frame = d.frames.iter().find(|i| i.id == d.equipped[2]).map(|i| i.image.as_str());
+    let shown = animated.unwrap_or(still.as_str());
 
     // Preview + Upload
     let preview_r = Rect::from_min_size(pos2(left, y), vec2(128.0 * s, 128.0 * s));
     if preview_r.intersects(clip) {
         let pt = skin_t.as_ref().unwrap_or(&f.t);
-        paint_avatar_with_frame(ui, pt, preview_r, &shown, frame.as_deref(), s, steam_skin);
+        paint_avatar_with_frame(ui, pt, preview_r, shown, frame, s, steam_skin);
     }
-    let (up_r, up_hit) = profile_button(bp, ui, f, Id::unique("bp-pedit-upload"), pos2(preview_r.right() + 24.0 * s, y + 6.0 * s), 0.0, Some(icons::IMAGE), t!("Upload your avatar"), Kind::Primary);
-    if up_hit.activated && !saving {
-        if let Some(path) = rfd::FileDialog::new().add_filter(t!("Images").to_string(), &["jpg", "jpeg", "png"]).pick_file() {
-            bp.profile.send_saves(f, vec![Command::UploadAvatar { path }], vec![]);
+    let upload_kind = if saving || picking { Kind::Secondary } else { Kind::Primary };
+    let (up_r, up_hit) = profile_button(bp, ui, f, Id::unique("bp-pedit-upload"), pos2(preview_r.right() + 24.0 * s, y + 6.0 * s), 0.0, Some(icons::IMAGE), t!("Upload your avatar"), upload_kind);
+    if up_hit.activated && !saving && !picking {
+        if let Some(scope) = picker_scope {
+            bp.profile.edit.avatar_picker.open_native(scope, frame_nr, t!("Images").to_string(), ui.ctx().clone());
+        } else {
+            f.actions.push(Action::Toast(t!("Reconnect before saving your profile.").into()));
         }
     }
     let note_r = paint::wrapped(
@@ -4108,15 +4139,15 @@ fn edit_avatar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y
     bp.profile.edit.see_all[0] = see_anim;
 
     // Avatar frames
+    let shown_for_frames = d.animated_avatars.iter().find(|i| i.id == d.equipped[3]).map(|i| i.image.as_str()).unwrap_or(still.as_str());
     let mut see_frames = bp.profile.edit.see_all[1];
     y = edit_item_section(bp, ui, f, left, y, width, clip, "av-frame", t!("Avatar frame"), &d.frames, &mut d.equipped[2], vec2(104.0 * s, 104.0 * s), &mut see_frames, |ui, r, it| {
         let pt = skin_t.as_ref().unwrap_or(&f.t);
-        paint_avatar_with_frame(ui, pt, r.shrink(6.0 * s), &shown, it.map(|i| i.image.as_str()), s, steam_skin);
+        paint_avatar_with_frame(ui, pt, r.shrink(6.0 * s), shown_for_frames, it.map(|i| i.image.as_str()), s, steam_skin);
     });
     bp.profile.edit.see_all[1] = see_frames;
 
-    let orig = bp.profile.edit.base.clone();
-    let o = orig.as_ref().map(|o| o.equipped).unwrap_or_default();
+    let o = bp.profile.edit.base.as_ref().map(|o| o.equipped).unwrap_or_default();
     let changed = o[2] != d.equipped[2] || o[3] != d.equipped[3];
     let (save, cancel) = edit_save_bar(bp, ui, f, left, &mut y, changed, saving, true, "avatar");
     if cancel {
@@ -4618,6 +4649,39 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
     y
 }
 
+fn edit_item_row_ranges(
+    total_rows: usize,
+    grid_top: f32,
+    row_step: f32,
+    clip: Rect,
+    focused_row: Option<usize>,
+) -> [std::ops::Range<usize>; 4] {
+    if total_rows == 0 {
+        return [0..0, 0..0, 0..0, 0..0];
+    }
+    let visible = if clip.is_positive() && grid_top.is_finite() && row_step > 0.0 {
+        let grid_bottom = grid_top + total_rows as f32 * row_step;
+        if grid_bottom <= clip.top() || grid_top >= clip.bottom() {
+            0..0
+        } else {
+            let start = (((clip.top() - grid_top) / row_step).floor().max(0.0) as usize)
+                .saturating_sub(1)
+                .min(total_rows);
+            let end = (((clip.bottom() - grid_top) / row_step).ceil().max(0.0) as usize + 1)
+                .min(total_rows);
+            start..end.max(start)
+        }
+    } else {
+        0..0
+    };
+    let first = 0..1.min(total_rows);
+    let last = total_rows.saturating_sub(1)..total_rows;
+    let focused = focused_row
+        .filter(|&r| r < total_rows)
+        .map_or(0..0, |r| r.saturating_sub(1)..(r + 2).min(total_rows));
+    [first, visible, focused, last]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn edit_item_section(
     bp: &mut BigPicture,
@@ -4658,38 +4722,62 @@ fn edit_item_section(
     }
     let tile_r = if steam_skin { 2.0 * s } else { 10.0 * s };
     let accent = if steam_skin { STEAM_ACCENT_BLUE } else { f.t.accent };
-    let mut entries: Vec<Option<&ProfileItemChoice>> = vec![None];
-    entries.extend(items.iter().map(Some));
-    let limit = if *see_all { entries.len() } else { cols };
+    let total_entries = items.len() + 1;
+    let limit = if *see_all { total_entries } else { total_entries.min(cols) };
+    let total_rows = limit.div_ceil(cols);
     let card_h = tile.y + 34.0 * s;
-    for (row_i, row) in entries[..limit.min(entries.len())].chunks(cols).enumerate() {
-        for (c_i, entry) in row.iter().enumerate() {
-            let r = Rect::from_min_size(pos2(left + c_i as f32 * (tile.x + gap), y), vec2(tile.x, card_h));
-            let id_val = entry.map_or(0, |i| i.id);
-            let on = id_val == *selected;
-            let hit = bp.focus.item(ui, Id::unique(("bp-pedit-item", salt, row_i * cols + c_i)), r, clip, Place::Page);
-            if r.intersects(clip) {
-                ui.painter().rect_filled(r, paint::radius(tile_r), surface_row_fill(&f.t, steam_skin, 0.82, hit.glow));
-                if on {
-                    ui.painter().rect_stroke(r, paint::radius(tile_r), Stroke::new(2.5 * s, accent), egui::StrokeKind::Inside);
-                } else if steam_skin {
-                    ui.painter().rect_stroke(r, paint::radius(tile_r), surface_border(true, 0), egui::StrokeKind::Inside);
+    let row_step = card_h + gap;
+    let grid_top = y;
+    let focused_row = bp.profile.edit.focused_grid_item.and_then(|(saved_id, saved_idx)| {
+        (bp.focus.current == Some(saved_id)
+            && saved_idx < limit
+            && Id::unique(("bp-pedit-item", salt, saved_idx)) == saved_id)
+            .then_some(saved_idx / cols)
+    });
+    let mut ranges = edit_item_row_ranges(total_rows, grid_top, row_step, clip, focused_row);
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut next_row = 0usize;
+    for range in ranges {
+        let start = range.start.max(next_row);
+        if start >= range.end {
+            continue;
+        }
+        for row_i in start..range.end {
+            let row_y = grid_top + row_i as f32 * row_step;
+            let row_start = row_i * cols;
+            let row_end = (row_start + cols).min(limit);
+            for idx in row_start..row_end {
+                let c_i = idx - row_start;
+                let entry = idx.checked_sub(1).and_then(|i| items.get(i));
+                let r = Rect::from_min_size(pos2(left + c_i as f32 * (tile.x + gap), row_y), vec2(tile.x, card_h));
+                let id_val = entry.map_or(0, |i| i.id);
+                let on = id_val == *selected;
+                let item_id = Id::unique(("bp-pedit-item", salt, idx));
+                let hit = bp.focus.item(ui, item_id, r, clip, Place::Page);
+                if r.intersects(clip) {
+                    ui.painter().rect_filled(r, paint::radius(tile_r), surface_row_fill(&f.t, steam_skin, 0.82, hit.glow));
+                    if on {
+                        ui.painter().rect_stroke(r, paint::radius(tile_r), Stroke::new(2.5 * s, accent), egui::StrokeKind::Inside);
+                    } else if steam_skin {
+                        ui.painter().rect_stroke(r, paint::radius(tile_r), surface_border(true, 0), egui::StrokeKind::Inside);
+                    }
+                    let pic = Rect::from_min_size(r.min + vec2(4.0 * s, 4.0 * s), vec2(tile.x - 8.0 * s, tile.y - 8.0 * s));
+                    draw_pic(ui, pic, entry);
+                    let label = entry.map(|i| i.name.as_str()).unwrap_or(t!("None"));
+                    paint::line(ui.painter(), pos2(r.center().x, r.bottom() - 10.0 * s), Align2::CENTER_BOTTOM, label, w::font_medium(14.5 * s), if on { title_col } else { dim_col }, tile.x - 14.0 * s);
                 }
-                let pic = Rect::from_min_size(r.min + vec2(4.0 * s, 4.0 * s), vec2(tile.x - 8.0 * s, tile.y - 8.0 * s));
-                draw_pic(ui, pic, *entry);
-                let label = entry.map(|i| i.name.as_str()).unwrap_or(t!("None"));
-                paint::line(ui.painter(), pos2(r.center().x, r.bottom() - 10.0 * s), Align2::CENTER_BOTTOM, label, w::font_medium(14.5 * s), if on { title_col } else { dim_col }, tile.x - 14.0 * s);
-            }
-            if hit.focused {
-                apply_profile_focus_ring(bp, ui, r, tile_r, Some(clip), steam_skin, s);
-            }
-            if hit.activated {
-                *selected = id_val;
+                if hit.focused {
+                    bp.profile.edit.focused_grid_item = Some((item_id, idx));
+                    apply_profile_focus_ring(bp, ui, r, tile_r, Some(clip), steam_skin, s);
+                }
+                if hit.activated {
+                    *selected = id_val;
+                }
             }
         }
-        y += card_h + gap;
+        next_row = range.end;
     }
-    y + 10.0 * s
+    grid_top + total_rows as f32 * row_step + 10.0 * s
 }
 
 fn paint_avatar_with_frame(ui: &Ui, t: &Theme, r: Rect, avatar: &str, frame: Option<&str>, s: f32, steam_skin: bool) {
@@ -5705,6 +5793,148 @@ mod tests {
         let (aurora_rect, aurora_strokes, _) = measure(false);
         assert_eq!(aurora_rect.height(), 72.0);
         assert!(aurora_strokes > 0, "AuroraDefault button must preserve outer focus ring");
+    }
+
+    #[test]
+    fn avatar_editor_large_inventory_and_late_picker() {
+        use std::path::PathBuf;
+        use std::sync::mpsc;
+
+        // 1. Large synthetic inventory: 5,000 animated avatars + 5,000 frames.
+        let make_items = |prefix: &str, count: usize| -> Vec<ProfileItemChoice> {
+            (1..=count)
+                .map(|i| ProfileItemChoice {
+                    id: i as u64,
+                    name: format!("{prefix} #{i}"),
+                    image: format!("fixture://{prefix}/{i}.png"),
+                    app_id: 0,
+                    large: String::new(),
+                    movie: String::new(),
+                    app_name: String::new(),
+                })
+                .collect()
+        };
+        let draft = ProfileEdit {
+            animated_avatars: make_items("anim", 5_000),
+            frames: make_items("frame", 5_000),
+            equipped: [0, 0, 42, 7],
+            ..Default::default()
+        };
+        let mut bp = BigPicture::default();
+        bp.profile.edit.draft = Some(draft.clone());
+        bp.profile.edit.base = Some(draft);
+        let anim_ptr = bp.profile.edit.draft.as_ref().unwrap().animated_avatars.as_ptr();
+        let frame_ptr = bp.profile.edit.draft.as_ref().unwrap().frames.as_ptr();
+        let base_ptr = bp.profile.edit.base.as_ref().unwrap().animated_avatars.as_ptr();
+
+        // Moving draft out & borrowing base never deep-copies the catalog Vecs.
+        {
+            let mut d = bp.profile.edit.draft.take().unwrap();
+            let o = bp.profile.edit.base.as_ref().map(|b| b.equipped).unwrap_or_default();
+            assert_eq!(o[2], 42);
+            d.equipped[3] = 99;
+            bp.profile.edit.draft = Some(d);
+        }
+        assert_eq!(bp.profile.edit.draft.as_ref().unwrap().animated_avatars.as_ptr(), anim_ptr);
+        assert_eq!(bp.profile.edit.draft.as_ref().unwrap().frames.as_ptr(), frame_ptr);
+        assert_eq!(bp.profile.edit.base.as_ref().unwrap().animated_avatars.as_ptr(), base_ptr);
+
+        // Collapsed section only enumerates 1 row (cols items); expanded only visits visible + boundary + focused rows.
+        let cols = 6usize;
+        let total_entries = bp.profile.edit.draft.as_ref().unwrap().animated_avatars.len() + 1;
+        let collapsed_rows = total_entries.min(cols).div_ceil(cols);
+        assert_eq!(collapsed_rows, 1);
+
+        let expanded_rows = total_entries.div_ceil(cols);
+        let row_step = 152.0f32;
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 720.0));
+        let grid_top = -300.0 * row_step; // Scrolled to row ~300
+        let mut ranges = edit_item_row_ranges(expanded_rows, grid_top, row_step, clip, Some(302));
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut visited_rows = Vec::new();
+        let mut next_row = 0usize;
+        for range in ranges {
+            let start = range.start.max(next_row);
+            for r in start..range.end {
+                visited_rows.push(r);
+            }
+            next_row = next_row.max(range.end);
+        }
+        assert!(visited_rows.len() <= 16, "expanded grid must process visible window only, visited {}", visited_rows.len());
+        assert!(visited_rows.contains(&0), "first row kept for D-pad entry from above");
+        assert!(visited_rows.contains(&302), "focused row kept");
+        assert!(visited_rows.contains(&(expanded_rows - 1)), "last row kept for D-pad entry from below");
+
+        // 2. Delayed portal lifecycle: non-blocking, page-switchable, bound to owner/session/page.
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 100, account: "acct-one".into() });
+        state.apply(&Event::LaunchEpoch { owner: 100, epoch: 1 });
+        state.apply(&Event::Link(client::Link::Online));
+        let mut actions = Vec::new();
+        let mut uploads: Vec<PathBuf> = Vec::new();
+
+        // Case A: Page switch while picker is open -> zero upload on late portal reply.
+        bp.page_focus_epoch = 10;
+        let scope_a = AvatarPickerScope::current(&state, bp.page_focus_epoch, bp.profile.edit.avatar_picker_epoch).unwrap();
+        let (tx_a, rx_a) = mpsc::sync_channel(1);
+        assert!(bp.profile.edit.avatar_picker.start_with(scope_a, 1, rx_a));
+        assert!(bp.profile.edit.avatar_picker.pending());
+        // User can navigate away immediately while portal is pending.
+        bp.profile.on_open_page(&Page::Profile(100));
+        assert!(!bp.profile.edit.avatar_picker.pending());
+        let _ = tx_a.send(Some(PathBuf::from("synthetic/late-page-switch.png")));
+        bp.page_focus_epoch = 11;
+        let scope_after_nav = AvatarPickerScope::current(&state, bp.page_focus_epoch, bp.profile.edit.avatar_picker_epoch);
+        if let Some(p) = bp.profile.edit.avatar_picker.poll(scope_after_nav, 3) {
+            uploads.push(p);
+        }
+        assert!(uploads.is_empty(), "late picker after page switch must emit zero uploads");
+
+        // Case B: Portal cancel (None) -> zero upload.
+        let scope_b = AvatarPickerScope::current(&state, bp.page_focus_epoch, bp.profile.edit.avatar_picker_epoch).unwrap();
+        let (tx_b, rx_b) = mpsc::sync_channel(1);
+        assert!(bp.profile.edit.avatar_picker.start_with(scope_b, 10, rx_b));
+        assert_eq!(bp.profile.edit.avatar_picker.poll(Some(scope_b), 11), None);
+        tx_b.send(None).unwrap();
+        if let Some(p) = bp.profile.edit.avatar_picker.poll(Some(scope_b), 12) {
+            uploads.push(p);
+        }
+        assert!(!bp.profile.edit.avatar_picker.pending());
+        assert!(uploads.is_empty(), "cancelled picker must emit zero uploads");
+
+        // Case C: Account switch while picker is open -> zero upload on late portal reply.
+        let scope_c = AvatarPickerScope::current(&state, bp.page_focus_epoch, bp.profile.edit.avatar_picker_epoch).unwrap();
+        let (tx_c, rx_c) = mpsc::sync_channel(1);
+        assert!(bp.profile.edit.avatar_picker.start_with(scope_c, 20, rx_c));
+        let login_two = Event::LoggedIn { steam_id: 200, account: "acct-two".into() };
+        state.apply(&login_two);
+        state.apply(&Event::LaunchEpoch { owner: 200, epoch: 2 });
+        state.apply(&Event::Link(client::Link::Online));
+        bp.profile.on_event(&login_two, &client, 200, &mut actions);
+        let _ = tx_c.send(Some(PathBuf::from("synthetic/wrong-account.png")));
+        let scope_two = AvatarPickerScope::current(&state, bp.page_focus_epoch, bp.profile.edit.avatar_picker_epoch);
+        if let Some(p) = bp.profile.edit.avatar_picker.poll(scope_two, 21) {
+            uploads.push(p);
+        }
+        assert!(uploads.is_empty(), "account switch must emit zero uploads");
+
+        // Case D: Same page, same account, same session -> delayed confirm emits exactly one upload.
+        let scope_d = AvatarPickerScope::current(&state, bp.page_focus_epoch, bp.profile.edit.avatar_picker_epoch).unwrap();
+        let (tx_d, rx_d) = mpsc::sync_channel(1);
+        assert!(bp.profile.edit.avatar_picker.start_with(scope_d, 30, rx_d));
+        assert_eq!(bp.profile.edit.avatar_picker.poll(Some(scope_d), 31), None);
+        assert!(bp.profile.edit.avatar_picker.pending());
+        tx_d.send(Some(PathBuf::from("synthetic/confirmed-avatar.png"))).unwrap();
+        if let Some(path) = bp.profile.edit.avatar_picker.poll(Some(scope_d), 32) {
+            let cmd = Command::UploadAvatar { path: path.clone() };
+            bp.profile.edit.batch.begin(&state, std::slice::from_ref(&cmd), vec![]).unwrap();
+            uploads.push(path);
+        }
+        assert!(!bp.profile.edit.avatar_picker.pending());
+        assert_eq!(bp.profile.edit.avatar_picker.poll(Some(scope_d), 33), None);
+        assert_eq!(uploads, vec![PathBuf::from("synthetic/confirmed-avatar.png")]);
     }
 }
 
