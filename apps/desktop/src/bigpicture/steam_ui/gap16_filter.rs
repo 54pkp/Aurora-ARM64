@@ -62,6 +62,8 @@ pub(super) struct Navigation {
     live_scope: Option<FilterDrawerScope>,
     live_input: FilterDrawerInput,
     footer_front_frame: Option<u64>,
+    manual_scroll: bool,
+    scroll_extent: Option<(Rect, f32)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1717,6 +1719,19 @@ fn paint_filter_intro(p: &Painter, at: Pos2, intro: FilterIntro, s: f32, ink: Co
     rect
 }
 
+// An oversized localized row reveals its leading control AND as much of its
+// label as fits, rather than making the bottom of the label the input target.
+// Touch/wheel may then read the rest without automatic focus snapping back.
+fn follow_centered_filter_row(scroll: &mut Scroller, row: Rect, viewport: Rect, pos: f32) {
+    let top = row.top() - viewport.top() + pos;
+    let view = viewport.height();
+    if row.height() > view {
+        scroll.target = top.max(0.0);
+    } else {
+        scroll.reveal(top, top + row.height(), view, 10.0);
+    }
+}
+
 fn apply_anchor_reflow(scroll: &mut Scroller, shift: f32, content: f32, view: f32) {
     scroll.pos += shift;
     scroll.target += shift;
@@ -1756,14 +1771,36 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let first=steamos_filter_id(selection.steamos);
     let opening=!state.gap16.started;
     if opening{state.gap16.started=true;state.focus.current=Some(first);state.scroll=Scroller::default();}
-    let touch=if state.w08_controls { state.w08_touch.read(ui,panel) } else { W08TouchSample::default() };
-    touch.apply(&mut state.scroll);
     let first_pass = ui.ctx().current_pass_index() == 0;
     let active = ui.is_enabled() && crate::bigpicture::handoff::focused(ui.ctx())
         && ui.is_visible() && ui.opacity() >= 0.99;
     let suppress_input = first_pass && std::mem::take(&mut state.gap16.suppress_input);
     if first_pass {
         state.gap16.live_input.begin(ui.ctx().cumulative_frame_nr(), active, &selection);
+    }
+    let inset=(width*0.059).max(12.0*s).min(width*0.13);
+    let viewport=Rect::from_min_max(panel.min+vec2(inset,18.0*s),
+        pos2(panel.right()-inset,panel.bottom()-2.0*s)).intersect(bounds);
+    if !viewport.is_positive(){return (None,false);}
+    // The true body excludes the caller's persistent footer. A touch that
+    // starts on the frame/scrim isn't a scroll for this sheet.
+    let touch = if state.w08_controls && first_pass && active && !opening && !suppress_input {
+        state.w08_touch.read(ui, viewport)
+    } else {
+        if first_pass { state.w08_touch = W08Touch::default(); }
+        W08TouchSample::default()
+    };
+    if touch.blocks_tap {
+        state.gap16.manual_scroll = true;
+        let old_pos = state.scroll.pos;
+        // A held drag owns position before paint and cannot overshoot the
+        // last known extent for a frame when it reaches the bottom.
+        state.scroll.target = state.scroll.pos;
+        touch.apply(&mut state.scroll);
+        if let Some((_, height)) = state.gap16.scroll_extent.filter(|(clip, _)| *clip == viewport) {
+            state.scroll.clamp(height, viewport.height());
+        }
+        if state.scroll.pos != old_pos { ui.ctx().request_repaint(); }
     }
     let dialog_receipt = library_dialog_contrast(ui);
     let dialog_high = dialog_receipt.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
@@ -1795,13 +1832,9 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     }
     let p=ui.painter().with_clip_rect(panel.intersect(bounds));
     p.rect_filled(panel,CornerRadius::ZERO,Color32::from_rgb(16,22,29));
-    let inset=(width*0.059).max(12.0*s).min(width*0.13);
     let row_h=(29.0*s).max(paint::MIN_HIT_TARGET_PX);
     let radio_h=(40.0*s).max(paint::MIN_HIT_TARGET_PX);
     let footer_h=(40.0*s).max(paint::MIN_HIT_TARGET_PX);
-    let viewport=Rect::from_min_max(panel.min+vec2(inset,18.0*s),
-        pos2(panel.right()-inset,panel.bottom()-2.0*s)).intersect(bounds);
-    if !viewport.is_positive(){return (None,false);}
     let body=menu::clipped_child(ui,viewport,viewport);
     let paintp=body.painter().with_clip_rect(viewport);
     // Input from the first wheel frame arrives before the scroller has
@@ -1894,10 +1927,11 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     }
     blocked |= reconcile;
     let edit = state.gap16.edit;
-    state.focus.begin_drawer(&body,dir.filter(|_|!blocked),
+    let step_direction = dir.filter(|_| !blocked && !manual_wheel);
+    state.focus.begin_drawer(&body,step_direction,
         !blocked&&!scroll_in_motion&&!manual_wheel&&raw_dir.is_none()&&press,
         |id| Navigation::pad_skips(edit, &groups, id), false);
-    if manual_wheel || reconcile {
+    if manual_wheel || touch.blocks_tap || reconcile {
         // Keep clipped hit geometry registered for the next fresh tap,
         // but do not let this frame claim a click or its focus cue.
         state.focus.retire_drawer_pointer_for_repaint();
@@ -1905,7 +1939,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     if reconcile { ui.ctx().request_repaint(); }
     // The scroll tail is a two-button row. Override the tentative horizontal
     // move before any item consumes input, including when the tail is clipped.
-    if !blocked && in_footer && matches!(raw_dir, Some(Dir::Left | Dir::Right)) {
+    if in_footer && matches!(step_direction, Some(Dir::Left | Dir::Right)) {
         let target = match (current, raw_dir) {
             (Some(id), Some(Dir::Right)) if id == cancel_id() && state.draft_dirty() => centered_apply_id(),
             (Some(id), Some(Dir::Left)) if id == centered_apply_id() => cancel_id(),
@@ -1914,6 +1948,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         };
         state.focus.redirect_direction(target);
     }
+    let moved_by_pad = step_direction.is_some() && state.focus.moved;
     // Directions still navigate while revealing a target; an old A/pointer
     // edge must not authorize a partially animated tail or facet.
     blocked |= scroll_in_motion || manual_wheel;
@@ -2144,6 +2179,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     if state.focus.current==Some(centered_apply_id()) && !dirty {
         state.focus.current=Some(cancel_id());
         state.focus.by_pointer=false;
+        state.gap16.reveal=Some(cancel_id());
     }
     state.focus.end(&[first,cancel_id()],cancel_id());
     if first_pass && active {
@@ -2175,8 +2211,21 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         current.map(|id|(id,r.top()-viewport.top()+scroll)));
     let shift=state.gap16.anchor_shift(focused_content);
     let content=(y-start).max(0.0);
-    let reveal=state.gap16.reveal.take().filter(|id|Some(*id)==current);
-    let reflow = !touch.blocks_tap && !manual_wheel && shift.is_finite() && shift.abs()>0.5;
+    if first_pass { state.gap16.scroll_extent = Some((viewport, content)); }
+    let reveal = if first_pass && active && !touch.blocks_tap && !manual_wheel {
+        state.gap16.reveal.take().filter(|id| Some(*id) == current)
+    } else { None };
+    if manual_wheel {
+        state.gap16.manual_scroll = true;
+    } else if first_pass && !touch.blocks_tap
+        && (reveal.is_some() || moved_by_pad || (!blocked && press && !state.focus.by_pointer))
+    {
+        // A deliberate pad edge regains focus-follow. Merely lifting a
+        // finger, leaving the pointer hovering or refreshing rows doesn't.
+        state.gap16.manual_scroll = false;
+    }
+    let reflow = first_pass && !state.gap16.manual_scroll && !moved_by_pad && reveal.is_none()
+        && shift.is_finite() && shift.abs()>0.5;
     // Apply the signed content delta to the old coordinates before the
     // scroller clamps them to the NEW extent. A shrinking tail otherwise
     // loses the removed height twice. Do not additionally follow focus;
@@ -2185,22 +2234,18 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         apply_anchor_reflow(&mut state.scroll, shift, content, viewport.height());
         ui.ctx().request_repaint();
     }
-    menu::scroll_body_with_follow(&body,&state.focus,&mut state.scroll,viewport,content,0.0,true,
-        !touch.blocks_tap&&!reflow);
-    if !touch.blocks_tap && !manual_wheel
-        && (reveal.is_some() || (!blocked && (press || state.focus.moved)))
-        && let Some((r, _)) = state.focus.focused()
+    if first_pass && active && !state.gap16.manual_scroll && !reflow
+        && (!state.focus.by_pointer || reveal.is_some())
+        && let Some((row, Place::Page)) = state.focus.focused()
     {
-        let top = r.top() - viewport.top() + scroll;
-        let full_height = r.height() <= viewport.height();
-        let height = if full_height { r.height() }
-            else { viewport.height().min(paint::MIN_HIT_TARGET_PX) };
-        if reveal.is_some() || FilterControlPaint::visible(r, viewport).is_none() {
-            state.scroll.reveal(top, top + height, viewport.height(), if full_height { 10.0 } else { 0.0 });
-            state.scroll.clamp(content, viewport.height());
-            ui.ctx().request_repaint();
-        }
+        // Resolve the live target before stepping/drawing the thumb. New
+        // directional edges remain legal even while the previous reveal is
+        // moving; only activation must wait for settled painted geometry.
+        follow_centered_filter_row(&mut state.scroll, row, viewport, scroll);
     }
+    // Don't add synthetic wheel movement on top of the same owned touch.
+    menu::scroll_body_with_follow(&body,&state.focus,&mut state.scroll,viewport,content,0.0,
+        first_pass && active && !touch.blocks_tap,false);
     if !blocked && !toggle_advanced && enter_group.is_none() {
         if let Some(action)=action {
             state.stage_filter(action);
@@ -2769,6 +2814,125 @@ mod w40_library_filter_tests {
             assert!(!drawer.draft_dirty());
             assert!(m.gap16_facets.categories.is_empty(),"X discards all staged changes");
         }
+    }
+
+    #[test]
+    fn w52_filter_150_percent_continuous_down_reveals_status_and_long_final_tag() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 620.0));
+        let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), 540.0));
+        let mut m = model(LibraryTab::AllGames, "");
+        let long_tag = "Édition internationale avec interfaces et sous-titres localisés ".repeat(60);
+        m.available_tags = vec!["A".into(), "B".into(), long_tag.clone()];
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        let now = std::cell::Cell::new(1.0);
+        let frame = |drawer: &mut LibraryFilterDrawerState, input: Option<Press>| {
+            now.set(now.get() + 0.1);
+            if let Some(input) = input { assert!(!drawer.handle_press(input, now.get())); }
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(now.get()), ..Default::default()
+            }, |ui| assert_eq!(draw_centered_live(drawer, ui, drawer_screen, 1.5, &m), (None, false)));
+            out.textures_delta.clear();
+        };
+        let down = |drawer: &mut LibraryFilterDrawerState| frame(drawer, Some(Press::Move(Dir::Down)));
+        let settled = |drawer: &mut LibraryFilterDrawerState, id: Id| {
+            for _ in 0..96 {
+                frame(drawer, None);
+                if drawer.focus.current == Some(id)
+                    && (drawer.scroll.pos - drawer.scroll.target).abs() <= 0.5
+                    && let Some((receipt, _, _)) = drawer.gap16.live_input.painted.get(&id)
+                {
+                    assert!(receipt.clip.bottom() < drawer_screen.bottom());
+                    return *receipt;
+                }
+            }
+            panic!("actual focus target must settle in a painted band above the footer");
+        };
+        frame(&mut drawer, None);
+        assert_eq!(drawer.focus.current, Some(steamos_filter_id(SteamOsFilter::All)));
+        for expected in [deck_options_id(), Group::Mode.id(), Group::Status.id()] {
+            down(&mut drawer);
+            assert_eq!(drawer.focus.current, Some(expected));
+        }
+        settled(&mut drawer, Group::Status.id());
+        frame(&mut drawer, Some(Press::A));
+        assert_eq!(drawer.gap16.edit, Some(Group::Status));
+        for _ in 0..8 { down(&mut drawer); }
+        let last_status = Id::unique(("gap16-played", false));
+        let status = settled(&mut drawer, last_status);
+        assert!(status.clip.contains_rect(status.rect));
+        frame(&mut drawer, Some(Press::B));
+        settled(&mut drawer, Group::Status.id());
+        for group in [Group::Hardware, Group::Features, Group::Language, Group::Genre] {
+            down(&mut drawer);
+            assert_eq!(drawer.focus.current, Some(group.id()));
+        }
+        settled(&mut drawer, Group::Genre.id());
+        frame(&mut drawer, Some(Press::A));
+        assert_eq!(drawer.gap16.edit, Some(Group::Genre));
+        for _ in 0..8 { down(&mut drawer); }
+        let tag = settled(&mut drawer, drawer_tag_id(&long_tag));
+        assert!(tag.rect.height() > tag.clip.height());
+        assert!((tag.rect.top() - tag.clip.top()).abs() < 1.0);
+        assert!(tag.clip.contains_rect(FilterControlPaint::leading_rect(tag.rect, tag.clip)));
+        frame(&mut drawer, Some(Press::B));
+        settled(&mut drawer, Group::Genre.id());
+        assert!(!drawer.draft_dirty());
+        assert_eq!(m.sort_mode, LibrarySortMode::Title);
+    }
+
+    #[test]
+    fn w52_filter_touch_tail_stays_put_and_does_not_admit_release_or_footer() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 620.0));
+        let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), 540.0));
+        let mut m = model(LibraryTab::AllGames, "");
+        m.available_tags = vec!["Synthetic A".into(), "Synthetic B".into(), "Synthetic tail".into()];
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        drawer.w08_controls = true;
+        let now = std::cell::Cell::new(1.0);
+        let frame = |drawer: &mut LibraryFilterDrawerState, events: Vec<egui::Event>| {
+            now.set(now.get() + 0.1);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(now.get()), events, ..Default::default()
+            }, |ui| assert_eq!(draw_centered_live(drawer, ui, drawer_screen, 1.5, &m), (None, false)));
+            out.textures_delta.clear();
+        };
+        frame(&mut drawer, vec![]);
+        frame(&mut drawer, vec![]);
+        let (clip, height) = drawer.gap16.scroll_extent.unwrap();
+        let maximum = height - clip.height();
+        let start = pos2(clip.center().x, clip.bottom() - 2.0);
+        let end = pos2(start.x, clip.top() + 2.0);
+        let touch = |phase, pos| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+        };
+        for _ in 0..((maximum / (start.y - end.y)).ceil() as usize + 1) {
+            frame(&mut drawer, vec![touch(egui::TouchPhase::Start, start)]);
+            frame(&mut drawer, vec![touch(egui::TouchPhase::Move, end)]);
+            assert!(!drawer.handle_press(Press::A, now.get()));
+            frame(&mut drawer, vec![touch(egui::TouchPhase::End, end)]);
+            assert!(!drawer.draft_dirty(), "drag release cannot donate A to a staged facet");
+        }
+        for _ in 0..8 { frame(&mut drawer, vec![]); }
+        assert!((drawer.scroll.pos - maximum).abs() < 0.5);
+        let cancel = drawer.gap16.live_input.painted.get(&cancel_id()).unwrap().0;
+        assert!(cancel.clip.contains_rect(cancel.rect));
+        assert!(cancel.rect.bottom() < drawer_screen.bottom());
+
+        let global_footer = pos2(clip.center().x, drawer_screen.bottom() + 20.0);
+        frame(&mut drawer, vec![touch(egui::TouchPhase::Start, global_footer)]);
+        frame(&mut drawer, vec![touch(egui::TouchPhase::Move, end)]);
+        frame(&mut drawer, vec![touch(egui::TouchPhase::End, end)]);
+        assert!((drawer.scroll.pos - maximum).abs() < 0.5);
+        assert!(!drawer.draft_dirty());
+        assert!(!drawer.handle_press(Press::Move(Dir::Down), now.get()));
+        frame(&mut drawer, vec![]);
+        assert_eq!(drawer.focus.current, Some(deck_options_id()));
+        assert!(!drawer.gap16.manual_scroll, "a new D-pad edge owns reveal again");
+        assert!(drawer.scroll.target < maximum);
     }
 
     #[test]
