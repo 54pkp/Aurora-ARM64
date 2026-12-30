@@ -197,7 +197,7 @@ impl LayoutDraft {
 
 // Use only a coherent, currently published root snapshot. A transient copy
 // mismatch never closes the owner's sheet or changes its on-disk CAS witness.
-pub(super) fn published_prefs<'a>(bp: &'a BigPicture, ctx: &egui::Context) -> Option<&'a OskPreferences> {
+pub(in crate::bigpicture::settings) fn published_prefs<'a>(bp: &'a BigPicture, ctx: &egui::Context) -> Option<&'a OskPreferences> {
     let prefs = &bp.settings.osk_prefs;
     (bp.settings.osk_prefs_loaded
         && ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))).as_ref() == Some(prefs))

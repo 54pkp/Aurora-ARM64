@@ -2399,17 +2399,39 @@ mod card_activation_tests {
                 if open {
                     bp.focus.current=Some(top_search_id());
                 }else if tick==3 {
-                    assert!(ext.observe_keyboard(false,true,false));
-                    restore_search_after_keyboard(&mut bp,&visit,tab);
+                    // Production closes through a one-shot semantic result
+                    // hint, not the old direct restore helper. An admitted
+                    // current paint can replace the provisional tab focus.
+                    assert_eq!(bp.focus.current,Some(top_search_id()));
+                    assert_eq!(ext.tab,tab);
+                    let hint=ext.observe_keyboard_result(false,true,true,None)
+                        .expect("keyboard return").expect("retained result hint");
+                    assert_eq!(hint,EditorResult::App(Source::Library,42));
+                    let fallback=tab_focus_id(ext.tab);
+                    bp.preferred=Some(fallback);
+                    bp.focus.redirect_direction(fallback);
+                    assert_eq!(bp.focus.current,Some(fallback));
+                    let store_twin=FocusAnchor::Row(visit.key(Source::Store,42));
+                    assert_eq!(visit.resolve_editor_result(hint,[neighbour,store_twin]),None);
+                    let restored=visit.resolve_editor_result(hint,[neighbour,store_twin,anchor])
+                        .expect("current exact result");
+                    bp.focus.redirect_direction(focus_id(restored));
                     assert_eq!(bp.focus.current,Some(id));
+                    assert_eq!(ext.observe_keyboard_result(false,true,true,None),None,
+                        "a later reply cannot restore the one-shot editor result");
                 }else if tick==8{
                     let next=selected_search_tab(SearchTab::All,Some(tab),None);
                     settle_switched_tab_focus(&mut bp,next,true);
+                    ext.tab=next;
                     visit.clear_focus();
+                    assert_eq!(ext.observe_keyboard_result(false,true,true,None),None);
                 }else{
                     bp.focus.current=Some(scope_id);
                 }
-                if open {assert!(!ext.observe_keyboard(true,false,false));}
+                if open {
+                    assert_eq!(ext.observe_keyboard_result(true,false,true,
+                        if tick==1 {visit.editor_result()}else{None}),None);
+                }
                 // After the explicit close frame, no stale A is accepted
                 // until one actual newly settled paint. On resize reveal the
                 // same controller-focused row, not its neighbouring slot.

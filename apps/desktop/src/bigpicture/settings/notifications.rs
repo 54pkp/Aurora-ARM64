@@ -2029,7 +2029,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
     if !launcher { notification_provider::append(&mut rows, bp, f, ctx); }
     // The forced privacy fallback must not be attributed to a saved choice.
     // Diagnostic rows remain non-selectable, preserving cell indices.
-    if read == NotifRead::Saved && policy.hide_chat_previews {
+    if read == NotifRead::Saved && bp.settings.notif_policy.hide_chat_previews {
         rows.push(Row::Info {
             label: t!("Chat previews").into(),
             value: t!("The saved notification policy also hides previews.").into(),

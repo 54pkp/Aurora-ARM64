@@ -1035,14 +1035,16 @@ mod tests {
             assert_eq!(player.observed_pulse_mute(), Some(true));
             assert_eq!(sample.gains.len(), 2);
         };
-        let sample = |sink, gain, mute| {
-            row(41, sink, 410, 101, gain, gain, mute, "game", "game")
-                + &row(42, sink, 420, 102, 16384, 16384, "yes", "player", "player")
+        let sample = |sink, gain, mute| -> String {
+            let mut text = row(41, sink, 410, 101, gain, gain, mute, "game", "game");
+            text.push_str(row(42, sink, 420, 102, 16384, 16384, "yes", "player", "player").as_str());
+            text
         };
         verify(&sample(5, 32768, "no"), 5, 50, false);
         // Mono inlet is a routing node, not a third independently mutable app.
-        let active = sample(9, 32768, "no") + &row(43, 5, 430, 44, 65536, 65536, "no",
-            "aurora.accessibility.mono.44-1.out", "aurora.accessibility.mono.44-1");
+        let mut active = sample(9, 32768, "no");
+        active.push_str(row(43, 5, 430, 44, 65536, 65536, "no",
+            "aurora.accessibility.mono.44-1.out", "aurora.accessibility.mono.44-1").as_str());
         verify(&active, 9, 50, false);
         // Explicit user adjustment while routed via mono is actual data, not
         // an activation-time volume/mute snapshot to replay at Off.
