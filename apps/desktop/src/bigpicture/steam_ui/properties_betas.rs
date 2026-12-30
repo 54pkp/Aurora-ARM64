@@ -462,6 +462,14 @@
         clip:Rect,
     }
 
+    // A changed subscription/build/manifest retires input authority, not a
+    // still-selectable row's navigation identity. Keep reflow tracking scoped
+    // to the same account, login, page visit and app; the per-row widget ID
+    // already carries the branch name. No gesture uses this placement key.
+    fn beta_branch_placement_scope(visit: BetaChoiceVisit, app: AppId, eligible: Option<Id>) -> Option<Id> {
+        eligible.map(|_| Id::new(("beta-branch-placement", visit, app)))
+    }
+
     fn beta_placement_changed(old:BetaRowPlacement,next:BetaRowPlacement)->bool {
         if old.scope!=next.scope||old.frame.checked_add(1)!=Some(next.frame){return false;}
         let moved=|a:Rect,b:Rect| (a.min-b.min).length()>0.25||(a.max-b.max).length()>0.25;
@@ -1123,6 +1131,61 @@
         }
     }
 
+    #[cfg(test)]
+    fn w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 700.0));
+        let clip = Rect::from_min_size(pos2(20.0, 10.0), vec2(220.0, 180.0));
+        let visit = (Some(7), 3, (11, 19));
+        let id = Id::new(("bp-manage-beta", 10_u32, "synthetic-same-branch"));
+        let mut catalog = model::OwnedApp {
+            app_id: 10,
+            branches: vec![model::Branch {
+                name: "synthetic-same-branch".into(), build_id: 101, ..Default::default()
+            }],
+            depots: vec![model::DepotInfo {
+                id: 11, manifests: vec![("public".into(), 3, 45),
+                    ("synthetic-same-branch".into(), 31, 45)], ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let actor = Id::new("m24c synthetic current subscription");
+        let first_signature = public_beta_pick_signature(&catalog, 10, "synthetic-same-branch", actor, "public").unwrap();
+        catalog.branches[0].build_id = 102;
+        catalog.branches[0].description = "Synthetic release notes changed".into();
+        let next_signature = public_beta_pick_signature(&catalog, 10, "synthetic-same-branch", actor, "synthetic-same-branch").unwrap();
+        let first = beta_branch_placement_scope(visit, 10, Some(first_signature));
+        let next = beta_branch_placement_scope(visit, 10, Some(next_signature));
+        assert_ne!(first_signature, next_signature);
+        catalog.depots[0].manifests[1].1 = 0;
+        assert!(public_beta_pick_signature(&catalog, 10, "synthetic-same-branch", actor, "public").is_none());
+        assert_eq!(first, next);
+        assert_ne!(next, beta_branch_placement_scope((Some(8), 3, (11, 19)), 10, Some(next_signature)));
+        assert_ne!(next, beta_branch_placement_scope((Some(7), 4, (11, 19)), 10, Some(next_signature)));
+        assert_eq!(beta_branch_placement_scope(visit, 10, None), None);
+        let mut focus = Focus::default();
+        focus.current = Some(id);
+        for (scope, description, press, reflow) in [
+            (first, "Known".to_owned(), false, false),
+            (next, "Long asynchronous synthetic subscription readback ".repeat(12), true, true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, press);
+                let prior = beta_readonly_details(ui.painter(), clip.min, clip.width(), 1.5,
+                    48.0, "Synthetic installed version", &description);
+                let target = Rect::from_min_size(pos2(clip.left(), prior.bottom()), vec2(clip.width(), 48.0));
+                assert_eq!(complete_row_clip(target, clip), !reflow);
+                beta_reveal_changed_placement(ui, &mut focus, id, target, clip, scope,
+                    0.0, false, true);
+                assert_eq!(focus.current, Some(id));
+                assert_eq!(focus.moved, reflow);
+                if reflow { assert!(!focus.controller_press_on(id)); }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
     // This source is an included block expression. Test builds exercise the
     // same transaction once when a fixture draws Betas. Only synthetic receipts.
     #[cfg(test)]
@@ -1239,6 +1302,7 @@
             }
             w52_beta_manual_scale_missing_readbacks();
             w52_beta_manual_scale_footer_reflow();
+            w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible();
             let mut depot = model::DepotInfo {
                 manifests: vec![("public".to_owned(), 10, 0), ("branch".to_owned(), 0, 20)],
                 ..Default::default()
@@ -1972,7 +2036,8 @@
         let permit=signature.filter(|_|enabled&&!no_reuse&&!picked&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard())
             .zip(branch_view).map(|(sig,view)|sig.with(view));
         beta_reveal_changed_placement(ui,&mut bp.focus,branch_id,target,clip,
-            signature.filter(|_|enabled),scroll_pos,scrolling,permit.is_some());
+            beta_branch_placement_scope(note_scope, id, signature.filter(|_| enabled)),
+            scroll_pos,scrolling,permit.is_some());
         beta_reveal_clipped_press(ui,&mut bp.focus,branch_id,target,clip,permit.is_some());
         let activated=beta_guarded_public_row(ui,&mut bp.focus,branch_id,target,clip,permit,draw);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]

@@ -1707,6 +1707,90 @@ mod tests {
     }
 
     #[test]
+    fn w52_m24c_network_dualstack_async_interface_reflow_reveals_current_focus() {
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+        let short_dns = vec!["192.0.2.53".to_owned()];
+        let long_dns: Vec<_> = (1..=8).map(|i| format!("2001:db8:abcd:ffff:eeee:dddd:cccc:{i:x}")).collect();
+        let old_wifi = fixture(&short_dns);
+        let mut new_wifi = fixture(&long_dns);
+        new_wifi.addresses = Some(CachedAddresses { ipv4: "", gateway: "", dns: &long_dns });
+        let old_v6 = CachedIpv6 {
+            device: Some("wlan-old"), address: Some(("2001:db8::10".parse().unwrap(), 64)),
+            gateway: Some("fe80::1".parse().unwrap()),
+        };
+        let new_v6 = CachedIpv6 {
+            device: Some("wlan-new"), address: Some(("2001:db8::11".parse().unwrap(), 64)),
+            gateway: Some("fe80::2".parse().unwrap()),
+        };
+        let wired = |device: &str, ipv4: &str, gateway4: &str| EthernetReadback {
+            status: EthernetStatus::Connected,
+            routes: Some(EthernetRoutes {
+                device: Some(device.into()), ipv4: ipv4.into(), gateway4: gateway4.into(),
+                ipv6: Some(("2001:db8:1::11".parse().unwrap(), 64)),
+                gateway6: Some("fe80::3".parse().unwrap()), dns: vec!["2001:db8::53".into()],
+                ..Default::default()
+            }),
+        };
+        let old_wire = wired("eth-old", "198.51.100.4/24", "198.51.100.1");
+        let new_wire = wired("eth-new", "", "");
+        let old_defaults = [Some("eth-old"), Some("wlan-old")];
+        let new_defaults = [None, Some("wlan-new")]; // independent IPv4 outage
+        let [_, _, ip4, gw4, _, _] = project_with_family(&new_wifi, new_v6.device, Some(new_v6));
+        assert_eq!(ip4.value, t!("Unknown"));
+        assert_eq!(gw4.value, t!("Unknown"));
+        let mut wifi_gateway6 = project_ipv6(&new_wifi, new_v6)[1].clone();
+        settle_readout_gateway(&mut wifi_gateway6, new_v6.device, new_defaults);
+        assert_eq!(wifi_gateway6.value, "fe80::2%wlan-new");
+        assert_eq!(ethernet_readouts(&new_wire)[1].value, t!("Unknown"));
+        assert_eq!(ethernet_readouts(&new_wire)[3].value, "2001:db8:1::11/64");
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        settings_paint::publish_native_text_scale(&ctx, 150);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 2800.0));
+        let large = Rect::from_min_size(pos2(200.0, 20.0), vec2(220.0, 2200.0));
+        let target = info_id("clock");
+        let mut focus = Focus::default();
+        focus.current = Some(target);
+        let mut frame = |pane: Rect, origin: f32, wifi: &CachedNetwork<'_>, v6: CachedIpv6<'_>,
+                         wire: &EthernetReadback, defaults: [Option<&str>; 2]| {
+            let mut rect = Rect::NOTHING;
+            let mut extent = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let result = draw_with_default_route_interfaces(
+                    ui, &mut focus, pane, pane.x_range(), origin, 1.5, true, Place::Page,
+                    wifi, Some(v6), Some(wire), None, None, Some(defaults),
+                );
+                assert_eq!(result.action, None);
+                assert_eq!(focus.current, Some(target));
+                rect = focus.focused().expect("real focused clock row").0;
+                extent = result.next_y - origin;
+            });
+            out.textures_delta.clear();
+            (rect, extent, focus.moved)
+        };
+        let (row, _, _) = frame(large, large.top(), &old_wifi, old_v6, &old_wire, old_defaults);
+        let pane = Rect::from_min_size(large.min, vec2(large.width(), row.height() + 12.0));
+        let old_offset = row.top() - large.top() - 4.0;
+        let origin = pane.top() - old_offset;
+        let (settled, _, _) = frame(pane, origin, &old_wifi, old_v6, &old_wire, old_defaults);
+        assert!(pane.contains_rect(settled));
+        let (changed, extent, moved) = frame(pane, origin, &new_wifi, new_v6, &new_wire, new_defaults);
+        assert!(!reached_row(changed, pane), "async wrapped leases moved the same row");
+        assert!(moved, "reflow should reveal without another controller press");
+        let mut scroll = crate::bigpicture::focus::Scroller::default();
+        scroll.pos = old_offset;
+        scroll.target = old_offset;
+        scroll.reveal(changed.top() - origin, changed.bottom() - origin, pane.height(), 0.0);
+        scroll.clamp(extent, pane.height());
+        let (revealed, _, moved_again) = frame(pane, pane.top() - scroll.target,
+            &new_wifi, new_v6, &new_wire, new_defaults);
+        assert!(reached_row(revealed, pane));
+        assert!(!moved_again, "ordinary settled scroll does not re-arm the reveal");
+    }
+
+    #[test]
     fn w44_readout_reflow_preserves_stable_identity_without_fighting_scroll() {
         let row = info_id("clock");
         let clip = Rect::from_min_max(pos2(240.0, 80.0), pos2(500.0, 220.0));
