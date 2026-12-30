@@ -14,6 +14,14 @@ pub(in crate::bigpicture::settings) mod wishlist_category_picker;
 #[cfg(test)]
 pub(super) use crate::bigpicture::steam_skin_switch::ACTIVE_SKIN_CTX_KEY;
 
+/// Share the native option sheet's fitted text without exposing its picker internals.
+pub(super) fn fitted_option_label(
+    painter: &egui::Painter, text: &str, font: egui::FontId, color: egui::Color32,
+    width: f32, room: f32,
+) -> std::sync::Arc<egui::Galley> {
+    option_sheet::fitted_label(painter, text, font, color, width, room)
+}
+
 /// Minimum pointer/touch hit target width for Choice row step arrows (`>= 46.0 * s`).
 pub(crate) const CHOICE_ARROW_HIT_WIDTH: f32 = 48.0;
 
