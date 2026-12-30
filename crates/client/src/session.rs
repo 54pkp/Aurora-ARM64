@@ -1293,6 +1293,7 @@ mod login_events;
 mod friend_groups;
 mod workshop_sync;
 pub(super) mod notifications;
+mod wishlist_categories;
 pub(super) mod private_apps;
 mod discovery_preferences;
 mod store_preferences;
@@ -3196,6 +3197,7 @@ impl Cmds {
                             request.reject();
                             continue;
                         }
+                        Command::WishlistCategoryNotifications(request) => {request.reject();continue;}
                         Command::WorkshopFavorite(request) => { request.reject(); continue; }
                         Command::WorkshopVote(request) => { request.reject(); continue; }
                         Command::DiscoveryPreferences { reply, .. } => {
@@ -4500,6 +4502,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 request.reject();
                 continue;
             }
+            Command::WishlistCategoryNotifications(request) => {request.reject();continue;}
             Command::WorkshopFavorite(request) => { request.reject(); continue; }
             Command::WorkshopVote(request) => { request.reject(); continue; }
             Command::DiscoveryPreferences { reply, .. } => {
@@ -5688,6 +5691,7 @@ async fn guard_flow(
                 }
                 Some(Command::WorkshopFavorite(request)) => { request.reject(); }
                 Some(Command::WorkshopVote(request)) => { request.reject(); }
+                Some(Command::WishlistCategoryNotifications(request)) => { request.reject(); }
                 Some(Command::DiscoveryPreferences { reply, .. }) => {
                     reply.reject(discovery_preferences::EXPIRED);
                 }
@@ -7217,6 +7221,7 @@ struct Online {
     download_settings_seen: [u64; 2],
     peer_content_settings: crate::peer_content::Gate,
     notification_preferences: notifications::Gate,
+    wishlist_category_notifications: wishlist_categories::Gate,
     private_apps: private_apps::Gate,
     cloud_runs: HashMap<AppId, crate::cloud::ownership::Run>,
     cloud_reviews: HashMap<AppId, crate::cloud::Review>,
@@ -9788,6 +9793,7 @@ async fn online(
         download_settings_seen: [0; 2],
         peer_content_settings: Default::default(),
         notification_preferences: Default::default(),
+        wishlist_category_notifications: Default::default(),
         private_apps: Default::default(),
         cloud_runs: HashMap::new(),
         cloud_reviews: HashMap::new(),
@@ -10558,6 +10564,10 @@ async fn online(
             result = st.notification_preferences.next() => {
                 let scope = st.notification_preferences_scope();
                 st.notification_preferences.complete(result, scope, &st.conn);
+            }
+            result = st.wishlist_category_notifications.next() => {
+                let scope=st.wishlist_category_scope();
+                st.wishlist_category_notifications.complete(result,scope,&st.conn);
             }
             (origin, result) = st.inbox.next() => st.inbox.finish(origin, result, st.me, st.launch_epoch, sink),
             Some((ticket, permit, result)) = quota_rx.recv() => {
@@ -12375,6 +12385,10 @@ async fn online(
                 Some(Command::NotificationPreferences(request)) => {
                     let scope = st.notification_preferences_scope();
                     st.notification_preferences.submit(request, scope, &st.conn);
+                }
+                Some(Command::WishlistCategoryNotifications(request)) => {
+                    let scope=st.wishlist_category_scope();
+                    st.wishlist_category_notifications.submit(request,scope,&st.conn);
                 }
                 Some(Command::LoadNotifications) => st.load_notifications(),
                 Some(Command::MarkNotificationsRead { ticket, ids, read }) => {
@@ -14830,6 +14844,12 @@ impl Online {
     fn notification_preferences_scope(&self) -> Option<notifications::Scope> {
         notifications::Scope::new(self.me, self.launch_epoch, self.generation,
             self.live_social() && self.account != "demo")
+    }
+
+    fn wishlist_category_scope(&self)->Option<crate::wishlist_categories::Scope> {
+        crate::wishlist_categories::Scope::new(self.me,self.launch_epoch,self.generation,
+            self.live_social() && self.account!="demo" && !self.account.is_empty()
+                && !offline::is_ephemeral(self.me))
     }
 
     // Dormant, explicit-command-only integration seam. The next lane must
@@ -18445,6 +18465,7 @@ impl Online {
                 self.download_settings_seen = [0; 2];
                 self.peer_content_settings.retire();
                 self.notification_preferences.retire();
+                self.wishlist_category_notifications.retire_transport();
                 self.private_apps.retire();
                 self.retire_manual_intent();
                 self.manual_catalog.retire();
@@ -18531,6 +18552,7 @@ impl Online {
         crate::state::retire_presence(self.me, self.personas.values_mut());
         self.conn = Connection::closed();
         let _ = self.conn_tx.send(self.conn.clone());
+        self.wishlist_category_notifications.retire_transport();
         self.generation += 1;
         self.legacy_link_floor = legacy_link_order();
         self.handoffs.invalidate();
@@ -18561,6 +18583,7 @@ impl Online {
         self.inspection_epoch.retire();
         self.conn = conn;
         let _ = self.conn_tx.send(self.conn.clone());
+        self.wishlist_category_notifications.retire_transport();
         self.generation += 1;
         self.handoffs.invalidate();
         self.join_epoch.on_reconnect(self.me);
@@ -18605,6 +18628,7 @@ impl Online {
         self.download_settings_seen = [0; 2];
         self.peer_content_settings.retire();
         self.notification_preferences.retire();
+        self.wishlist_category_notifications.retire_transport();
         self.cloud_review_origins.clear();
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
