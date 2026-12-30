@@ -1,7 +1,8 @@
 //! Deterministic ordinary NativeSource activators. No hardware or global
 //! state is touched here; the admitted host supplies one monotonic sample.
 use std::time::{Duration, Instant};
-use super::{NativeActivator, NativeCommandProgram, NativeTarget, MAX_NATIVE_COMMANDS};
+use super::{NativeActivator, NativeCommand, NativeCommandProgram, NativeTarget,
+    MAX_NATIVE_COMMANDS, MAX_NATIVE_SUBCOMMANDS};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Targets {
@@ -31,15 +32,64 @@ impl Targets {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct DoubleClock {
+    cmd_id: u32,
+    window_ms: u16,
+    target: NativeTarget,
+    subcommands: [NativeTarget; MAX_NATIVE_SUBCOMMANDS],
+    sub_len: u8,
     first_release: Option<Instant>,
     second: bool,
+    await_release: bool,
+}
+
+impl Default for DoubleClock {
+    fn default() -> Self {
+        Self {
+            cmd_id: 0,
+            window_ms: 0,
+            target: NativeTarget::Unbound,
+            subcommands: [NativeTarget::Unbound; MAX_NATIVE_SUBCOMMANDS],
+            sub_len: 0,
+            first_release: None,
+            second: false,
+            await_release: false,
+        }
+    }
+}
+
+impl DoubleClock {
+    fn matches(&self, cmd: &NativeCommand, window_ms: u16) -> bool {
+        self.cmd_id == cmd.id
+            && self.window_ms == window_ms
+            && self.target == cmd.target
+            && usize::from(self.sub_len) == cmd.subcommands.len()
+            && self.subcommands[..cmd.subcommands.len()] == cmd.subcommands[..]
+    }
+
+    fn for_command(cmd: &NativeCommand, window_ms: u16, await_release: bool) -> Self {
+        let mut subcommands = [NativeTarget::Unbound; MAX_NATIVE_SUBCOMMANDS];
+        for (slot, &target) in subcommands.iter_mut().zip(&cmd.subcommands) {
+            *slot = target;
+        }
+        Self {
+            cmd_id: cmd.id,
+            window_ms,
+            target: cmd.target,
+            subcommands,
+            sub_len: cmd.subcommands.len() as u8,
+            first_release: None,
+            second: false,
+            await_release,
+        }
+    }
 }
 
 /// A source has its own physical press instant. Double Press has independent
-/// per-main-command pairing windows; long/repeat derive absolute elapsed
-/// time, never frame count, enqueue/catch-up or the previous frame's budget.
+/// per-main-command pairing windows keyed by stable command identity and
+/// parameters (never slice index); long/repeat derive absolute elapsed time,
+/// never frame count, enqueue/catch-up or the previous frame's budget.
 #[derive(Clone, Copy, Default)]
 pub(super) struct SourceClock {
     pressed: Option<Instant>,
@@ -62,25 +112,32 @@ impl SourceClock {
         let falling = !down && self.pressed.is_some();
         if rising { self.pressed = Some(now); }
         let elapsed = self.pressed.and_then(|at| age(now, at)).unwrap_or_default();
-        for (i, cmd) in program.commands.iter().enumerate() {
-            let clock = &mut self.double[i];
+        let previous = self.double;
+        let mut next = [DoubleClock::default(); MAX_NATIVE_COMMANDS];
+        for (slot, cmd) in program.commands.iter().enumerate() {
             let active = match cmd.activator {
                 NativeActivator::Press => down,
                 NativeActivator::LongPress { hold_ms } => down && elapsed >= Duration::from_millis(u64::from(hold_ms)),
                 NativeActivator::DoublePress { window_ms } => {
                     let window = Duration::from_millis(u64::from(window_ms));
+                    let mut clock = previous.iter().copied()
+                        .find(|entry| entry.matches(cmd, window_ms))
+                        .unwrap_or_else(|| DoubleClock::for_command(cmd, window_ms, self.pressed.is_some() && !rising));
                     if rising {
                         clock.second = clock.first_release.take().and_then(|at| age(now, at))
                             .is_some_and(|gap| gap <= window);
                     }
                     if falling {
                         // Nonoverlapping pairs: the second release cannot
-                        // seed a third press. A long first hold is not a click.
-                        clock.first_release = (!clock.second && elapsed <= window).then_some(now);
+                        // seed a third press. A long first hold is not a click,
+                        // and a hold that began before this command cannot arm it.
+                        clock.first_release = (!clock.second && !clock.await_release && elapsed <= window).then_some(now);
                         clock.second = false;
+                        clock.await_release = false;
                     } else if !down && clock.first_release.is_some_and(|at| age(now, at).is_none_or(|gap| gap > window)) {
                         clock.first_release = None;
                     }
+                    next[slot] = clock;
                     down && clock.second
                 }
                 NativeActivator::HoldRepeat { period_ms } => {
@@ -91,6 +148,7 @@ impl SourceClock {
             };
             if active { for target in cmd.targets() { out.add(target); } }
         }
+        self.double = next;
         if falling { self.pressed = None; }
         out
     }
@@ -99,7 +157,6 @@ impl SourceClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::NativeCommand;
     fn program(activator: NativeActivator) -> NativeCommandProgram {
         NativeCommandProgram { commands: vec![NativeCommand { id: 1, target: NativeTarget::A,
             activator, subcommands: vec![NativeTarget::Lt] }] }
@@ -137,5 +194,54 @@ mod tests {
         assert_eq!(source.sample(&turbo, true, at(275)), Targets::default());
         assert_eq!(source.sample(&turbo, false, at(276)), Targets::default());
         assert!(source.sample(&turbo, true, at(280)).has(NativeTarget::A));
+    }
+
+    #[test]
+    fn m29r_double_clock_binds_stable_command_id_and_resets_on_param_change() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let cmd = |id, target, activator, subcommands| NativeCommand { id, target, activator, subcommands };
+
+        // 1. Reorder [id=1, id=2] -> [id=2, id=1] within <=250ms:
+        //    First tap lasts 150ms: arms id=1 (window 300ms) but NOT id=2 (window 100ms).
+        let c1 = cmd(1, NativeTarget::A, NativeActivator::DoublePress { window_ms: 300 }, vec![]);
+        let c2 = cmd(2, NativeTarget::B, NativeActivator::DoublePress { window_ms: 100 }, vec![]);
+        let order_12 = NativeCommandProgram { commands: vec![c1.clone(), c2.clone()] };
+        let order_21 = NativeCommandProgram { commands: vec![c2.clone(), c1.clone()] };
+        let mut source = SourceClock::default();
+        assert_eq!(source.sample(&order_12, true, at(0)), Targets::default());
+        assert_eq!(source.sample(&order_12, false, at(150)), Targets::default());
+        // Swap order before second tap (50ms gap <= 100ms and <= 250ms):
+        // id=2 must NOT inherit id=1's first_release, while id=1 still fires A.
+        let second = source.sample(&order_21, true, at(200));
+        assert!(second.has(NativeTarget::A));
+        assert!(!second.has(NativeTarget::B));
+        // Swapping back while still held must keep A on id=1 and never leak second=true to id=2.
+        let held_swap = source.sample(&order_12, true, at(220));
+        assert!(held_swap.has(NativeTarget::A));
+        assert!(!held_swap.has(NativeTarget::B));
+        assert_eq!(source.sample(&order_12, false, at(230)), Targets::default());
+
+        // 2. Modifying DoublePress window_ms on the same cmd.id invalidates the prior pairing window.
+        let wide = NativeCommandProgram {
+            commands: vec![cmd(1, NativeTarget::A, NativeActivator::DoublePress { window_ms: 500 }, vec![])],
+        };
+        let narrow = NativeCommandProgram {
+            commands: vec![cmd(1, NativeTarget::A, NativeActivator::DoublePress { window_ms: 100 }, vec![])],
+        };
+        let mut source = SourceClock::default();
+        assert_eq!(source.sample(&wide, true, at(0)), Targets::default());
+        assert_eq!(source.sample(&wide, false, at(200)), Targets::default());
+        // 50ms later under narrow window: must NOT false-trigger, starts fresh tap 1.
+        assert_eq!(source.sample(&narrow, true, at(250)), Targets::default());
+        // Release after 30ms (<= 100ms) and press 60ms later (<= 100ms): triggers cleanly under narrow window.
+        assert_eq!(source.sample(&narrow, false, at(280)), Targets::default());
+        assert!(source.sample(&narrow, true, at(340)).has(NativeTarget::A));
+        // Editing window_ms while still held stops output and releasing that prior hold cannot seed tap 1.
+        assert_eq!(source.sample(&wide, true, at(360)), Targets::default());
+        assert_eq!(source.sample(&wide, false, at(380)), Targets::default());
+        assert_eq!(source.sample(&wide, true, at(420)), Targets::default());
+        assert_eq!(source.sample(&wide, false, at(440)), Targets::default());
+        assert!(source.sample(&wide, true, at(500)).has(NativeTarget::A));
     }
 }
