@@ -2221,7 +2221,7 @@ fn paint_header_battery_mark(p: &Painter, layout: &TopBarLayout, battery: Header
     if !battery.visible() { return; }
     let no_level = battery.percent.is_none();
     if !no_level && !matches!(battery.kind, Unknown | External | Stopped | Fault)
-        && !(battery.kind == Full && !battery.external)
+        && !(matches!(battery.kind, Full | Charging) && !battery.external)
     {
         return; // already painted by the unchanged measured battery painter
     }
@@ -2628,7 +2628,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let bluetooth = HeaderBluetooth::Hidden;
-    let battery = super::super::system::power::header_battery_display(&bp.sys_status);
+    let battery = super::super::system::power::frame_battery_snapshot(ui.ctx(), &bp.sys_status).display;
     let battery_percent = battery.percent;
     let battery_charging = battery.green();
     let battery_full = battery_charging && battery.kind == HeaderBatteryKind::Full;
