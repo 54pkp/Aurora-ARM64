@@ -82,8 +82,12 @@ fn distinct_copies(entry: &StorageEntry) -> Vec<&CachedCopy> {
     if !super::storage_details::entry_is_observed(entry) {
         return Vec::new();
     }
+    distinct_observed_copies(&entry.cached_copies)
+}
+
+fn distinct_observed_copies(copies: &[CachedCopy]) -> Vec<&CachedCopy> {
     let mut by_library_app: BTreeMap<AppId, Option<&CachedCopy>> = BTreeMap::new();
-    for copy in &entry.cached_copies {
+    for copy in copies {
         if copy.app_id == 0 {
             continue;
         }
@@ -135,7 +139,26 @@ pub(super) fn first_volume_games(entry: &StorageEntry) -> Vec<super::storage_det
 }
 
 pub(super) fn detail_games(entry: &StorageEntry) -> (Vec<super::storage_details::GameLine>, usize) {
-    let copies = distinct_copies(entry);
+    measured_detail_games(entry, distinct_copies(entry))
+}
+
+/// Read-only projection for an exact accounted root whose shared volume
+/// intentionally withholds the legacy action sentinel on secondary roots.
+pub(super) fn accounted_detail_games(
+    entry: &StorageEntry, complete: bool,
+) -> Option<(Vec<super::storage_details::GameLine>, usize)> {
+    if !complete || entry.path.as_os_str().is_empty()
+        || entry.path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || entry.breakdown.library != entry.path
+    {
+        return None;
+    }
+    Some(measured_detail_games(entry, distinct_observed_copies(&entry.cached_copies)))
+}
+
+fn measured_detail_games(
+    entry: &StorageEntry, copies: Vec<&CachedCopy>,
+) -> (Vec<super::storage_details::GameLine>, usize) {
     let omitted = entry.cached_copies.len().saturating_sub(copies.len());
     let games = copies.into_iter().map(|copy| {
         let aux = entry.per_game.get(&copy.app_id).filter(|value| value.app_id == copy.app_id);
@@ -441,6 +464,27 @@ mod tests {
         state.steam_id = 0;
         VolumeTitles::current(&state, true).apply(11, &mut name);
         assert_eq!(name, "Manifest");
+    }
+
+    #[test]
+    fn complete_secondary_volume_projects_copies_without_making_them_actionable() {
+        let mut other = copy(44, 900, "Conflicting");
+        other.install_dir.push("replacement");
+        let mut volume = entry("/fixture/b/Games", vec![
+            copy(41, 50, "Repeated"), copy(41, 50, "Repeated"), copy(42, 100, "Larger"),
+            copy(44, 900, "Old"), other,
+        ], [(41, aux(41, 2, 3, 5)), (44, aux(44, 999, 0, 0))]);
+        volume.free_bytes = None;
+        volume.breakdown.free_space_bytes = None;
+        assert!(accounted_detail_games(&volume, false).is_none());
+        let (mut games, omitted) = accounted_detail_games(&volume, true).unwrap();
+        assert_eq!(omitted, 3);
+        sort_volume_games(&mut games, RootOrder::Largest, &Default::default());
+        assert_eq!(games.iter().map(|g| (g.app_id, g.bytes)).collect::<Vec<_>>(), [(42, 100), (41, 60)]);
+        assert!(copy_by_app(&volume).is_empty());
+        assert!(unambiguous_copy(&volume, 41).is_none());
+        volume.breakdown.library = PathBuf::from("/fixture/a/Games");
+        assert!(accounted_detail_games(&volume, true).is_none());
     }
 
     #[test]
