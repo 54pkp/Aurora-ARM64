@@ -3517,6 +3517,7 @@ pub struct QuickAccess {
     reopening_input: bool,
     bluetooth_recall: Option<BluetoothQamRecall>,
     audio_recall: Option<AudioQamRecall>,
+    game_audio_recall_stamp:Option<(u64,u64)>,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     native_recall: Option<NativeQamRecall>,
     pending: PendingInput,
@@ -3657,6 +3658,7 @@ impl QuickAccess {
             reopening_input: false,
             bluetooth_recall: None,
             audio_recall: None,
+            game_audio_recall_stamp:None,
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             native_recall: None,
             pending: PendingInput::default(),
@@ -3689,6 +3691,7 @@ impl QuickAccess {
     pub(super) fn arm_audio_recall(&mut self, recall: AudioQamRecall) {
         if self.section != Section::System || !recall.scroll.is_finite() || recall.scroll < 0.0 { return; }
         self.audio_recall = Some(recall);
+        self.game_audio_recall_stamp=None;
         let section = &mut self.sections[Section::System.index()];
         section.scroll.pos = recall.scroll;
         section.scroll.target = recall.scroll;
@@ -4871,8 +4874,19 @@ impl QuickAccess {
                     }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Press::B if !self.help_active && self.section == Section::System && self.controls.game_audio_open() => {
+                    if let Some((recall,instance,wake))=self.controls.dismiss_game_audio(){
+                        self.arm_audio_recall(recall);
+                        self.game_audio_recall_stamp=Some((instance,wake));
+                    }
+                    self.pending=PendingInput{block_activate:true,..Default::default()};
+                    self.pending_sound=Some(Cue::Back);
+                    return;
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Press::B if !self.help_active && self.section == Section::System && self.controls.dismiss_mixer() => {
-                    self.sections[Section::System.index()].focus.current = Some(host_controls::Panel::mixer_button_id());
+                    app_volume_target::restore_mixer_parent(&mut self.sections[Section::System.index()],
+                        host_controls::Panel::mixer_button_id());
                     self.pending = PendingInput { block_activate: true, ..Default::default() };
                     return;
                 }
@@ -6852,16 +6866,28 @@ fn show_with_geometry(
         ui.ctx().request_repaint();
     }
     if drawer.audio_recall.is_some_and(|recall| !steam_skin || help_active || voice_active
-        || active_section != Section::System || !bp.active || bp.in_game()
+        || active_section != Section::System || !bp.active
+        || (recall.scope.game.is_some() && (!bp.in_game_normal_play() || scope_game_instance==0
+            || drawer.game_audio_recall_stamp!=Some((scope_game_instance,current_wake_epoch()))
+            || recall.scope.drawer!=drawer.instance || recall.scope.visit!=drawer.visit
+            || recall.scope.page_visit!=bp.page_focus_epoch
+            || recall.scope.configure!=super::qam_visible_configure_generation(ui.ctx(),true)))
+        || (recall.scope.game.is_none() && bp.in_game())
         || !native_qam_uncovered(bp, ui.ctx()) || !super::handoff::focused(ui.ctx())
         || f.app.demo || f.app.exiting || f.app.login.cancelling || f.app.login.signing_in.is_some()
         || !recall.same_identity(&f.app.state, scope_login, ui.ctx().viewport_id(), ui.ctx().pixels_per_point().to_bits()))
     {
         drawer.audio_recall = None;
+        drawer.game_audio_recall_stamp=None;
         section.scroll = Scroller::default();
         section.focus.current = None;
         drawer.reopening_input = true;
         ui.ctx().request_repaint();
+    }else if let Some(recall)=drawer.audio_recall.filter(|recall|recall.scope.game.is_some()){
+        // A touch Cancel was painted inside the child last frame. Its short
+        // list could clamp the scroll; recover the original parent bookmark.
+        section.scroll.pos=recall.scroll;
+        section.scroll.target=recall.scroll;
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if drawer.native_recall.as_ref().is_some_and(|recall|
@@ -7193,7 +7219,12 @@ fn show_with_geometry(
         place: Place::Page,
         open_style: true,
     };
-    if !pinned {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let game_audio_layer=drawer.controls.game_audio_open();
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let game_audio_layer=false;
+    if game_audio_layer {drawer.stop.0=None;}
+    if !pinned&&!game_audio_layer {
         let destructive_ready = active && !animating && !body_input_blocked && bp.active && modal_clear
             && !f.app.exiting && drawer.closing.is_none() && !drawer.report.owns_input()
             && rows.ui.opacity() >= 0.99;
@@ -7378,6 +7409,8 @@ fn show_with_geometry(
                     };
                     quick_settings::begin_row_reveal_pass(rows.ui.ctx(), section.scroll.pos, manual_scroll);
                     let mut system_action_admitted = settings_recalling;
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                    let was_game_audio=drawer.controls.game_audio_open();
                     let navigate = steam_quick_settings_rows(
                         &mut rows,
                         bp,
@@ -7411,6 +7444,22 @@ fn show_with_geometry(
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         &mut drawer.recording_notice,
                     );
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                    if let Some((recall,instance,wake))=drawer.controls.take_game_audio_return(){
+                        drawer.audio_recall=Some(recall);
+                        drawer.game_audio_recall_stamp=Some((instance,wake));
+                        section.scroll.pos=recall.scroll;
+                        section.scroll.target=recall.scroll;
+                        rows.focus.current=None;
+                        section.steam_manual_row=None;
+                        drawer.reopening_input=true;
+                        rows.ui.ctx().request_repaint();
+                    }else if !was_game_audio&&drawer.controls.game_audio_open(){
+                        section.scroll=Scroller::default();
+                        rows.focus.current=None;
+                        section.steam_manual_row=None;
+                        rows.ui.ctx().request_repaint();
+                    }
                     navigate
                 } else {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7873,6 +7922,7 @@ fn show_with_geometry(
         && !close && !animating && !editing && !ui.ctx().will_discard()
         && drawer.tab_motion.slide.is_none() && let Some(recall) = drawer.audio_recall.take()
     {
+        drawer.game_audio_recall_stamp=None;
         let neutral = ui.input(|i| !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released());
         let id = recall.direction.row_id();
         if neutral && viewport == recall.scope.bounds && section.focus.exists(id) {
@@ -12321,7 +12371,7 @@ pub(super) enum QamOutputOutcome {
 // The badge is an ephemeral UI number. A transport name, serial, port string
 // or list index must never become the label or the command's routing key.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn qam_friendly_output_label(raw: &str, fallback: &str) -> String {
+pub(super) fn qam_friendly_output_label(raw: &str, fallback: &str) -> String {
     let label: String = raw.chars().filter(|c| {
         !c.is_control() && !matches!(*c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     }).take(96).collect();
@@ -12873,6 +12923,21 @@ fn steam_quick_settings_rows(
         QuickSettingsSectionIntent, QuickSettingsSectionsModel, observe_qam_endpoint};
 
     let ctx = rows.ui.ctx().clone();
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    if controls.game_audio_open(){
+        let game_instance=f.app.qam_identity_epochs().1;
+        let configure=super::qam_visible_configure_generation(&ctx,true);
+        let game_scope=(audio_ready&&input_clear&&!navigation_only&&bp.active&&bp.in_game_normal_play()
+            &&!f.app.demo&&!f.app.exiting&&!f.app.login.cancelling&&f.app.login.signing_in.is_none()
+            &&native_qam_uncovered(bp,&ctx)&&super::handoff::focused(&ctx)&&!ctx.will_discard()
+            &&configure.is_some()&&game_instance!=0).then_some(QuickSettingsDragScope{
+                account:f.app.state.steam_id,login,launch_epoch:f.app.state.launch_epoch,game:f.app.state.playing,
+                launch_revision:f.app.state.playing_revision,drawer:drawer_instance,visit:drawer_visit,page_visit:bp.page_focus_epoch,
+                configure,viewport:ctx.viewport_id(),pixels_per_point:ctx.pixels_per_point().to_bits(),bounds:viewport,
+            });
+        controls.draw_game_audio(rows,bp,f,game_scope,game_instance,current_wake_epoch(),audio_ready);
+        return false;
+    }
     let _ = bp.settings.ensure_accessibility_loaded();
     let accepts_quick_writes = rows.active && input_clear && !f.app.demo && !f.app.exiting
         && super::handoff::focused(&ctx) && !ctx.will_discard();
@@ -13085,9 +13150,8 @@ fn steam_quick_settings_rows(
         && login != 0 && f.app.state.launch_epoch != 0 && f.app.state.playing.is_none()
         && f.app.state.launching.is_none() && !f.app.login.cancelling && f.app.login.signing_in.is_none()
         && native_qam_uncovered(bp, &ctx);
-    // This is permission to express a navigation intent, not a Settings
-    // authorization. In a running game the existing output review stays
-    // available; the launcher-only picker route can answer truthfully.
+    // This expresses navigation only. The game owns a contained audio child;
+    // the independent launcher Settings visit retains its original gate.
     let audio_navigation_available = cfg!(all(target_os = "linux", target_arch = "aarch64"))
         && accepts_quick_writes && !navigation_only && bp.active
         && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.steam_id != 0
@@ -13176,7 +13240,7 @@ fn steam_quick_settings_rows(
                 let readback = reader_quick_settings_label(id, &model).unwrap_or_else(||
                     format!("{}, {}", direction.gain_label(), t!("Unknown")));
                 if bp.in_game() || bp.playback != super::Playback::Idle {
-                    format!("{readback} · {}", t!("Available in the launcher"))
+                    format!("{readback} · {}", t!("Audio"))
                 } else {
                     format!("{readback} · {} > {}", t!("Settings"), t!("Audio"))
                 }
@@ -13439,9 +13503,19 @@ fn steam_quick_settings_rows(
                     return false;
                 }
                 if bp.in_game() || bp.playback != super::Playback::Idle || scope.game.is_some() {
-                    // A Drawer cannot acquire a launcher Settings visit or
-                    // capture authority just because its local gain is live.
-                    f.actions.push(Action::Toast(t!("Available in the launcher").into()));
+                    // The contained child is admitted only for this exact
+                    // managed game and invocation; it never visits Settings.
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                    if audio_ready&&bp.in_game_normal_play()
+                        && matches!(bp.playback,super::Playback::Steam(id) if Some(id)==scope.game)
+                        && controls.open_game_audio(recall,f.app.qam_identity_epochs().1,current_wake_epoch()){
+                        qam_output.cancel_preview();
+                        *mic_gain_request=None;
+                        play_sound(rows.ui.ctx(),bp,f,Cue::Confirm);
+                        rows.ui.ctx().request_repaint();
+                        return false;
+                    }
+                    f.actions.push(Action::Toast(t!("Unavailable").into()));
                 } else if bp.open_audio_settings_from_qam(recall, f.now) {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {

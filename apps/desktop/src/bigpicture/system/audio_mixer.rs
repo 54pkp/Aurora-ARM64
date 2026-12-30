@@ -217,8 +217,31 @@ pub(crate) struct PulseTrackOwner {
     pub sink_serial: u64,
 }
 
+/// Read-only navigation identity of a positively observed Pulse track.
+/// A route change on the *same* track can keep a focused row; this type is
+/// deliberately not a command receipt and contains no sink/write target.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(in crate::bigpicture) struct PulseTrackFocus {
+    pub(in crate::bigpicture) serial:u64,
+    daemon_cookie:u32,
+    process_pid:u32,
+    process_start:u64,
+    secure_pid:Option<u32>,
+    game:Option<u32>,
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl PulseStreamReceipt {
+    pub(in crate::bigpicture) fn focus_identity(self)->Option<PulseTrackFocus>{
+        let owner=self.track_owner?;
+        let process_pid=self.process_pid.filter(|pid|*pid>1)?;
+        (self.serial!=0 && owner.daemon_cookie!=0 && owner.process_start!=0 && owner.sink_serial!=0
+            && self.secure_pid.is_none_or(|pid|pid==process_pid)).then_some(PulseTrackFocus{
+            serial:self.serial,daemon_cookie:owner.daemon_cookie,process_pid,
+            process_start:owner.process_start,secure_pid:self.secure_pid,game:self.game,
+        })
+    }
     // A dedicated game target needs a server-supplied PID, not merely the
     // client's self-reported application.process.id. The independently
     // observed process birth and sink/server incarnation must be present.
