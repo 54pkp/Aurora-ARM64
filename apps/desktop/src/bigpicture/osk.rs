@@ -1029,7 +1029,7 @@ pub struct OskState {
     pub alt: bool,
     pub master_bar: bool,
     pub fn_keys_page: bool,
-    /// Enable light touchpad haptic ticks when crossing OSK keys (touch click feedback is always on).
+    /// Extra legacy Controller preference for touchpad crossings only.
     pub hover_haptics: bool,
     /// When true, collapses OSK slide-in and key-pop animations (`bigpicture_instant_menus`).
     pub instant_menus: bool,
@@ -1189,19 +1189,27 @@ impl Default for OskState {
     }
 }
 
-fn ui_haptics_allowed(strength: client::pads::haptics::HapticUiStrength) -> bool {
-    strength != client::pads::haptics::HapticUiStrength::Off
+fn dispatch_osk_feedback(
+    live: bool,
+    strength: client::pads::haptics::HapticUiStrength,
+    side: client::HapticSide,
+    kind: client::TouchpadHaptic,
+    dispatch: impl FnOnce(client::HapticSide, client::TouchpadHaptic, client::pads::haptics::HapticUiStrength),
+) {
+    if live && strength != client::pads::haptics::HapticUiStrength::Off {
+        dispatch(side, kind, strength);
+    }
 }
 
-fn emit_osk_haptic(side: client::HapticSide, kind: client::TouchpadHaptic) {
-    // Virtual input tests must not queue an OS/hardware haptic, even when a
-    // controller happens to be attached to the build host.
+fn emit_osk_haptic(
+    live: bool, strength: client::pads::haptics::HapticUiStrength,
+    side: client::HapticSide, kind: client::TouchpadHaptic,
+) {
+    // Virtual input tests never reach an OS or a hardware queue.
     #[cfg(test)]
-    let _ = (side, kind);
+    dispatch_osk_feedback(live, strength, side, kind, |_, _, _| {});
     #[cfg(not(test))]
-    if ui_haptics_allowed(client::pads::ergonomics().rumble.ui_haptics) {
-        client::trigger_touchpad_haptic(side, kind);
-    }
+    dispatch_osk_feedback(live, strength, side, kind, client::pads::trigger_osk_haptic);
 }
 
 impl OskState {
@@ -1601,9 +1609,13 @@ impl OskState {
     }
 
     /// Apply persisted OSK preferences (theme, dock position, scale, opacity,
-    /// trackpad sensitivity, hover haptics, and enabled language rotation).
+    /// trackpad sensitivity, keyboard haptics, and enabled language rotation).
     pub fn apply_preferences(&mut self, prefs: OskPreferences) {
         let prefs = prefs.sanitized();
+        #[cfg(not(test))]
+        if self.prefs_initialized && self.prefs.haptic_strength() != prefs.haptic_strength() {
+            client::pads::retire_osk_haptics();
+        }
         // Layout/trackpad remapping invalidates a held key and its old hit map.
         // Cosmetic changes (opacity/haptics) do not interrupt normal holds.
         let layout_selected = !self.prefs_initialized || self.prefs.current_layout != prefs.current_layout;
@@ -1621,7 +1633,6 @@ impl OskState {
             self.reanchor_layout_navigation(self.focus.current);
         }
         self.theme_preset = prefs.theme;
-        self.hover_haptics = prefs.key_hover_haptics;
         self.prefs = prefs;
         self.prefs_initialized = true;
         let cycle = self.allowed_layout_cycle();
@@ -1677,7 +1688,7 @@ impl OskState {
     }
 
     fn effective_hover_haptics(&self) -> bool {
-        self.hover_haptics && self.prefs.key_hover_haptics
+        self.hover_haptics && self.prefs.haptic_strength() != client::pads::haptics::HapticUiStrength::Off
     }
 
     fn current_language(&self) -> OskInputLanguage {
@@ -5875,6 +5886,8 @@ fn draw_panel(
         && !popup_at_start && !modifier_transition;
     let trigger_frame_live = pad_frame_live && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard() && !physical_draft;
+    let haptic_strength = state.prefs.haptic_strength();
+    let feedback = |side, kind| emit_osk_haptic(trigger_frame_live, haptic_strength, side, kind);
     let pad_pos = |idx, finger| visible_trackpad_pos(keys_rect, live_clip, idx, finger, tp_sensitivity);
     let pad_positions = [0, 1].map(|idx| pad_pos(idx, state.touchpads[idx]));
     let pad_sides = [client::HapticSide::Left, client::HapticSide::Right];
@@ -5893,7 +5906,7 @@ fn draw_panel(
             }
             if hovered_id != state.last_hovered_key[idx] {
                 if hovered_id.is_some() && state.effective_hover_haptics() {
-                    emit_osk_haptic(pad_sides[idx], client::TouchpadHaptic::KeyCross);
+                    feedback(pad_sides[idx], client::TouchpadHaptic::KeyCross);
                 }
                 state.last_hovered_key[idx] = hovered_id;
             }
@@ -6321,7 +6334,7 @@ fn draw_panel(
                 } else {
                     operations.push((hold.id, hold.secondary));
                 }
-                emit_osk_haptic(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
+                feedback(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
             } else if !hold.long_fired {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((threshold - elapsed).max(0.016)));
             }
@@ -6412,7 +6425,7 @@ fn draw_panel(
                 } else {
                     operations.push((hold.id, hold.secondary));
                 }
-                emit_osk_haptic(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
+                feedback(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
             } else if !hold.long_fired {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((threshold - elapsed).max(0.016)));
             }
@@ -6449,7 +6462,7 @@ fn draw_panel(
             operations.push((prev.value.id, prev.value.primary));
         }
         state.focus.current = Some(cap.id);
-        emit_osk_haptic(pad_sides[index], client::TouchpadHaptic::PressClick);
+        feedback(pad_sides[index], client::TouchpadHaptic::PressClick);
         if pad_shine && state.extended_popup.is_none() && cap.rect.intersect(ui.clip_rect()).is_positive() {
             state.launcher_key_shine = Some((cap.id, now));
             // The pad is resolved after the cap paint; show the first sample next frame.
@@ -6484,7 +6497,7 @@ fn draw_panel(
                 if !hold.long_fired && elapsed >= LONG_PRESS_SECS {
                     hold.long_fired = true;
                     operations.push((hold.id, hold.secondary));
-                    emit_osk_haptic(pad_sides[idx], client::TouchpadHaptic::LongPress);
+                    feedback(pad_sides[idx], client::TouchpadHaptic::LongPress);
                 } else if !hold.long_fired {
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((LONG_PRESS_SECS - elapsed).max(0.016)));
                 }
@@ -6567,8 +6580,7 @@ fn draw_panel(
                 state.focus.by_pointer = false;
                 if pad_shine { state.launcher_key_shine = Some((id, now)); }
                 operations.push((id, op));
-                emit_osk_haptic(if idx == 0 { client::HapticSide::Left } else { client::HapticSide::Right },
-                    client::TouchpadHaptic::PressClick);
+                feedback(pad_sides[idx], client::TouchpadHaptic::PressClick);
             }
         }
     }
@@ -13177,12 +13189,35 @@ mod tests {
     }
 
     #[test]
-    fn ui_haptics_off_gates_all_osk_haptic_emissions() {
+    fn keyboard_feedback_gates_every_event_and_preserves_the_selected_side() {
+        use client::{HapticSide, TouchpadHaptic};
         use client::pads::haptics::HapticUiStrength;
-        assert!(!ui_haptics_allowed(HapticUiStrength::Off));
-        assert!(ui_haptics_allowed(HapticUiStrength::Low));
-        assert!(ui_haptics_allowed(HapticUiStrength::Medium));
-        assert!(ui_haptics_allowed(HapticUiStrength::High));
+        let events = [
+            (HapticSide::Left, TouchpadHaptic::KeyCross),
+            (HapticSide::Right, TouchpadHaptic::KeyCross),
+            (HapticSide::Left, TouchpadHaptic::PressClick),
+            (HapticSide::Right, TouchpadHaptic::PressClick),
+            (HapticSide::Both, TouchpadHaptic::LongPress),
+            (HapticSide::Right, TouchpadHaptic::LongPress),
+        ];
+        let mut state = OskState::default();
+        state.hover_haptics = false;
+        for strength in HapticUiStrength::ALL {
+            let mut prefs = OskPreferences::default();
+            prefs.set_haptic_strength(strength);
+            state.apply_preferences(prefs);
+            assert!(!state.effective_hover_haptics(), "legacy touchpad hover switch remains independent");
+            for (side, kind) in events {
+                let mut seen = Vec::new();
+                for live in [true, false, false] {
+                    dispatch_osk_feedback(live, state.prefs.haptic_strength(), side, kind, |s, k, v| {
+                        seen.push((s, k, v));
+                    });
+                }
+                let expected = if strength == HapticUiStrength::Off { vec![] } else { vec![(side, kind, strength)] };
+                assert_eq!(seen, expected);
+            }
+        }
     }
 
     #[test]

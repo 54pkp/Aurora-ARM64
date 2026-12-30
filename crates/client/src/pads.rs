@@ -4091,7 +4091,7 @@ pub enum HapticSide {
 pub enum TouchpadHaptic {
     /// Light tick when a finger crosses into a new OSK key (optional setting).
     KeyCross,
-    /// Firm click feedback when a touchpad is pressed to activate a key (always on).
+    /// Firm click feedback when a touchpad or trigger activates a key.
     PressClick,
     /// Distinct pulse when a long-press triggers a secondary symbol.
     LongPress,
@@ -4112,11 +4112,90 @@ impl TouchpadHaptic {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HapticOrigin {
+    GlobalUi,
+    Keyboard(haptics::HapticUiStrength, u64),
+}
+
+impl HapticOrigin {
+    fn is_keyboard(self) -> bool { matches!(self, Self::Keyboard(..)) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HapticIntent {
+    side: HapticSide,
+    kind: TouchpadHaptic,
+    origin: HapticOrigin,
+}
+
+#[derive(Clone, Copy)]
+struct HapticPlayback {
+    motors: (u16, u16, u32),
+    keyboard_revision: Option<u64>,
+    #[cfg(any(target_os = "linux", test))]
+    side: HapticSide,
+    #[cfg(any(target_os = "linux", test))]
+    hidraw_gain_db: i8,
+}
+
+impl HapticPlayback {
+    fn current(self) -> bool {
+        self.keyboard_revision.is_none_or(|revision| {
+            revision == OSK_HAPTIC_REVISION.load(std::sync::atomic::Ordering::Acquire)
+                && ui_haptics_enabled()
+        })
+    }
+}
+
+impl HapticIntent {
+    fn prepare(self, global: haptics::HapticUiStrength, revision: u64, sdl: bool) -> Option<HapticPlayback> {
+        use haptics::HapticUiStrength::Off;
+        if global == Off { return None; }
+        let (strength, keyboard_revision) = match self.origin {
+            HapticOrigin::GlobalUi => (global, None),
+            HapticOrigin::Keyboard(strength, stamp) if stamp == revision && strength != Off =>
+                (strength, Some(stamp)),
+            HapticOrigin::Keyboard(..) => return None,
+        };
+        let nominal = self.kind.pulse(self.side);
+        // The pre-existing native UI path used its nominal pulse. Only
+        // keyboard requests add their separately selected amplitude there.
+        let motors = if sdl || keyboard_revision.is_some() {
+            scale_haptic_pulse(nominal, strength)?
+        } else { nominal };
+        #[cfg(any(target_os = "linux", test))]
+        let hidraw_gain_db = {
+            let nominal_db: i8 = match self.kind {
+                TouchpadHaptic::KeyCross => -12,
+                TouchpadHaptic::PressClick => 0,
+                TouchpadHaptic::LongPress => 4,
+            };
+            // Existing Steam-pad report expresses gain in signed dB.
+            // Low/Medium use the nearest whole dB to the SDL gains .35/.70.
+            use haptics::HapticUiStrength::{Low, Medium};
+            nominal_db + match self.origin {
+                HapticOrigin::Keyboard(Low, _) => -9,
+                HapticOrigin::Keyboard(Medium, _) => -3,
+                _ => 0,
+            }
+        };
+        Some(HapticPlayback {
+            motors, keyboard_revision,
+            #[cfg(any(target_os = "linux", test))]
+            side: self.side,
+            #[cfg(any(target_os = "linux", test))]
+            hidraw_gain_db,
+        })
+    }
+}
+
 #[derive(Default)]
 struct HapticQueue {
     target: Option<String>,
-    pending: std::collections::VecDeque<(HapticSide, TouchpadHaptic)>,
-    last_cross: [Option<std::time::Instant>; 2],
+    pending: std::collections::VecDeque<HapticIntent>,
+    // The keyboard setting/revocation must not affect other UI pulses.
+    last_cross: [[Option<std::time::Instant>; 2]; 2],
 }
 
 impl HapticQueue {
@@ -4124,34 +4203,42 @@ impl HapticQueue {
         if self.target != target {
             self.target = target;
             self.pending.clear();
-            self.last_cross = [None; 2];
+            self.last_cross = [[None; 2]; 2];
         }
     }
 
-    fn push(&mut self, mut side: HapticSide, kind: TouchpadHaptic, now: std::time::Instant) {
-        if kind == TouchpadHaptic::KeyCross {
-            let ready = |i: usize| self.last_cross[i].is_none_or(|last| now.duration_since(last).as_millis() >= 28);
+    fn retire_keyboard(&mut self) {
+        self.pending.retain(|request| !request.origin.is_keyboard());
+        self.last_cross[1] = [None; 2];
+    }
+
+    fn push(&mut self, mut intent: HapticIntent, now: std::time::Instant) {
+        let mut side = intent.side;
+        if intent.kind == TouchpadHaptic::KeyCross {
+            let bank = if intent.origin.is_keyboard() { 1 } else { 0 };
+            let last_cross = &mut self.last_cross[bank];
+            let ready = |i: usize| last_cross[i].is_none_or(|last| now.duration_since(last).as_millis() >= 28);
             side = match (side != HapticSide::Right && ready(0), side != HapticSide::Left && ready(1)) {
                 (true, true) => HapticSide::Both,
                 (true, false) => HapticSide::Left,
                 (false, true) => HapticSide::Right,
                 (false, false) => return,
             };
-            if self.pending.len() == 16 || self.pending.contains(&(side, kind)) {
-                return;
-            }
-            if side != HapticSide::Right { self.last_cross[0] = Some(now); }
-            if side != HapticSide::Left { self.last_cross[1] = Some(now); }
+            intent.side = side;
+            if self.pending.len() == 16 || self.pending.contains(&intent) { return; }
+            if side != HapticSide::Right { last_cross[0] = Some(now); }
+            if side != HapticSide::Left { last_cross[1] = Some(now); }
         } else if self.pending.len() == 16 {
-            let oldest_cross = self.pending.iter().position(|(_, k)| *k == TouchpadHaptic::KeyCross);
+            let oldest_cross = self.pending.iter().position(|request| request.kind == TouchpadHaptic::KeyCross);
             self.pending.remove(oldest_cross.unwrap_or(0));
         }
-        self.pending.push_back((side, kind));
+        self.pending.push_back(intent);
     }
 }
 
 static HAPTICS: std::sync::LazyLock<Mutex<HapticQueue>> = std::sync::LazyLock::new(Default::default);
 static HAPTICS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OSK_HAPTIC_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(not(windows))]
 fn haptics_pending() -> bool {
@@ -4192,12 +4279,38 @@ fn sdl_haptic_priority(sdl: &sdl_dyn::Sdl, gp: sdl_dyn::Gp, vendor: u16,
 
 /// Queue feedback for the controller reader. Device I/O stays on its polling thread.
 pub fn trigger_touchpad_haptic(side: HapticSide, kind: TouchpadHaptic) {
-    if !ui_haptics_enabled() {
+    enqueue_touchpad_haptic(side, kind, None);
+}
+
+/// OSK feedback still goes through the admitted native connection and motor
+/// owner. The keyboard level does not change global UI or game rumble.
+pub fn trigger_osk_haptic(side: HapticSide, kind: TouchpadHaptic, strength: haptics::HapticUiStrength) {
+    enqueue_touchpad_haptic(side, kind, Some(strength));
+}
+
+/// Invalidate only the keyboard queue at a confirmed setting transition,
+/// including a pulse taken from the queue but not yet submitted to a motor.
+pub fn retire_osk_haptics() {
+    let mut q = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
+    OSK_HAPTIC_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    q.retire_keyboard();
+    HAPTICS_PENDING.store(!q.pending.is_empty(), std::sync::atomic::Ordering::Release);
+}
+
+fn enqueue_touchpad_haptic(
+    side: HapticSide, kind: TouchpadHaptic, keyboard: Option<haptics::HapticUiStrength>,
+) {
+    if keyboard == Some(haptics::HapticUiStrength::Off) || !ui_haptics_enabled() {
         return;
     }
     {
         let mut q = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
-        if q.target.is_some() { q.push(side, kind, std::time::Instant::now()); }
+        if q.target.is_some() {
+            let origin = keyboard.map_or(HapticOrigin::GlobalUi, |strength| HapticOrigin::Keyboard(
+                strength, OSK_HAPTIC_REVISION.load(std::sync::atomic::Ordering::Acquire),
+            ));
+            q.push(HapticIntent { side, kind, origin }, std::time::Instant::now());
+        }
         if !q.pending.is_empty() {
             HAPTICS_PENDING.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -4206,26 +4319,26 @@ pub fn trigger_touchpad_haptic(side: HapticSide, kind: TouchpadHaptic) {
     platform::ensure_ui_reader();
 }
 
-fn next_haptic() -> Option<(String, HapticSide, TouchpadHaptic)> {
+fn next_haptic(sdl: bool) -> Option<(String, HapticPlayback)> {
     if !HAPTICS_PENDING.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    let mut q = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
-    let item = q.pending.pop_front();
-    if q.pending.is_empty() {
-        HAPTICS_PENDING.store(false, std::sync::atomic::Ordering::Release);
-    }
-    let (side, kind) = item?;
-    q.target.clone().map(|id| (id, side, kind))
+    let (target, intent) = {
+        let mut q = HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
+        let item = q.pending.pop_front();
+        if q.pending.is_empty() {
+            HAPTICS_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        }
+        (q.target.clone()?, item?)
+    };
+    let revision = OSK_HAPTIC_REVISION.load(std::sync::atomic::Ordering::Acquire);
+    Some((target, intent.prepare(ergonomics().rumble.ui_haptics, revision, sdl)?))
 }
 
-fn dispatch_sdl_haptic(mut deliver: impl FnMut(&str, u16, u16, u32, HapticSide, TouchpadHaptic) -> bool) -> bool {
-    let Some((target, side, kind)) = next_haptic() else { return false; };
-    let Some((low, high, ms)) = scale_haptic_pulse(kind.pulse(side), ergonomics().rumble.ui_haptics) else {
-        return false;
-    };
+fn dispatch_sdl_haptic(mut deliver: impl FnMut(&str, HapticPlayback) -> bool) -> bool {
+    let Some((target, playback)) = next_haptic(true) else { return false; };
     // Readers route to this exact connection ID and revalidate it before I/O.
-    deliver(&target, low, high, ms, side, kind)
+    deliver(&target, playback)
 }
 
 pub fn diagnostic_pulse_feedback(id: &str) -> Option<haptics::PulseFeedback> {
@@ -4964,9 +5077,11 @@ mod platform {
             super::publish_action_input_devices(action_devices);
             for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
             super::update_haptic_scope(haptic_targets);
-            let _ = super::dispatch_sdl_haptic(|id, low, high, ms, _, _| {
+            let _ = super::dispatch_sdl_haptic(|id, playback| {
+                let (low, high, ms) = playback.motors;
                 pads.iter().find(|pad| pad.conn_id == id && unsafe { (sdl.connected)(pad.gp) })
-                    .is_some_and(|pad| super::other_sdl_motor(&pad.motor_owner, sdl, pad.gp, low, high, ms))
+                    .is_some_and(|pad| playback.current()
+                        && super::other_sdl_motor(&pad.motor_owner, sdl, pad.gp, low, high, ms))
             });
             for pad in &pads { super::release_sdl_motor(&pad.motor_owner, sdl, pad.gp, false); }
             if summary_dirty {
@@ -8029,13 +8144,15 @@ mod platform {
             }
             for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
             super::update_haptic_scope(haptic_targets);
-            let dispatched_haptic = super::dispatch_sdl_haptic(|id, low, high, ms, side, kind| {
+            let dispatched_haptic = super::dispatch_sdl_haptic(|id, playback| {
                 let Some(pad) = pads.iter().find(|pad| !pair.defer_input(pad.kernel_input.as_deref())
                     && pad.scoped_id(&pair) == id
                     && unsafe { (sdl.connected)(pad.gp) }) else { return false; };
+                if !playback.current() { return false; }
+                let (low, high, ms) = playback.motors;
                 if super::other_sdl_motor(&pad.motor_owner, sdl, pad.gp, low, high, ms) { return true; }
                 pad.kernel_input.as_deref().is_some_and(|kernel|
-                    other_hidraw_motor(&pad.motor_owner, kernel, side, kind, (low, high), ms))
+                    other_hidraw_motor(&pad.motor_owner, kernel, playback))
             });
             release_linux_motors(&pads, &pair, sdl);
             if summary_dirty {
@@ -8530,32 +8647,27 @@ mod platform {
     }
 
     #[cfg(target_os = "linux")]
-    fn other_hidraw_motor(owner: &super::haptics::MotorOwner, kernel: &Path,
-        side: super::HapticSide, kind: super::TouchpadHaptic, motors: (u16, u16), ms: u32,
-    ) -> bool {
+    fn other_hidraw_motor(owner: &super::haptics::MotorOwner, kernel: &Path, playback: super::HapticPlayback) -> bool {
+        let (low, high, ms) = playback.motors;
         owner.lock().unwrap_or_else(|e| e.into_inner()).write(super::haptics::MotorSource::Other,
-            super::haptics::MotorTransport::Hidraw, motors, ms, Instant::now(),
-            || hidraw_haptic(kernel, side, kind).then(Instant::now)).accepted()
+            super::haptics::MotorTransport::Hidraw, (low, high), ms, Instant::now(),
+            || hidraw_haptic(kernel, playback).then(Instant::now)).accepted()
     }
 
     #[cfg(target_os = "linux")]
-    fn hidraw_haptic(kernel: &Path, side: super::HapticSide, kind: super::TouchpadHaptic) -> bool {
-        use super::{HapticSide, TouchpadHaptic};
+    fn hidraw_haptic(kernel: &Path, playback: super::HapticPlayback) -> bool {
+        use super::HapticSide;
 
         // hid-steam's 0x8f feature report uses swapped pad indices, a pulse
         // period in microseconds, repeat count and signed gain in dB.
         let mut report = [0u8; 65];
-        report[1..4].copy_from_slice(&[0x8f, 8, match side {
+        report[1..4].copy_from_slice(&[0x8f, 8, match playback.side {
             HapticSide::Left => 1, HapticSide::Right => 0, HapticSide::Both => 2,
         }]);
         report[4..6].copy_from_slice(&500u16.to_le_bytes());
         report[6..8].copy_from_slice(&500u16.to_le_bytes());
-        report[8..10].copy_from_slice(&(kind.pulse(side).2 as u16).to_le_bytes());
-        report[10] = match kind {
-            TouchpadHaptic::KeyCross => (-12i8) as u8,
-            TouchpadHaptic::PressClick => 0,
-            TouchpadHaptic::LongPress => 4,
-        };
+        report[8..10].copy_from_slice(&(playback.motors.2 as u16).to_le_bytes());
+        report[10] = playback.hidraw_gain_db as u8;
         let Ok(nodes) = std::fs::read_dir("/sys/class/hidraw") else { return false; };
         let mut target = None;
         for node in nodes.flatten().take(128) {
@@ -8573,7 +8685,7 @@ mod platform {
         let Some((sysfs, name, identity)) = target else { return false; };
         let Ok(fd) = File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK)
             .open(Path::new("/dev").join(name)) else { return false; };
-        if sysfs.canonicalize().ok().as_ref() != Some(&identity) { return false; }
+        if sysfs.canonicalize().ok().as_ref() != Some(&identity) || !playback.current() { return false; }
         let request = libc::_IOWR::<[u8; 65]>(u32::from(b'H'), 6);
         unsafe { libc::ioctl(fd.as_raw_fd(), request, report.as_mut_ptr()) >= 0 }
     }
@@ -9041,17 +9153,15 @@ mod platform {
             for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
             super::update_haptic_scope(haptic_targets);
             #[cfg(target_os = "linux")]
-            if let Some((target, side, kind)) = super::next_haptic()
-                && super::ui_haptics_enabled()
+            if let Some((target, playback)) = super::next_haptic(false)
                 && let Some((generation, kernel)) = nodes.iter().find_map(|(pad, _)| {
                     let (_, id) = pad_keys.get(&pad.launcher_id)?;
                     let kernel = pad.kernel_path.as_deref()?;
                     (pair.bound_id(Some(kernel), id) == target).then_some((pad.launcher_id, kernel))
                 })
             {
-                let (low, high, ms) = kind.pulse(side);
                 let owner = motor_owners.entry(generation).or_default();
-                let _ = other_hidraw_motor(owner, kernel, side, kind, (low, high), ms);
+                let _ = other_hidraw_motor(owner, kernel, playback);
             }
             if summary_dirty {
                 summary_dirty = false;
@@ -9775,20 +9885,84 @@ mod tests {
         use TouchpadHaptic::*;
         let mut q = HapticQueue::default();
         let now = std::time::Instant::now();
-        q.push(Left, KeyCross, now);
-        q.push(Both, KeyCross, now);
-        q.push(Both, KeyCross, now);
-        q.push(Left, KeyCross, now + std::time::Duration::from_millis(28));
+        let request = |side, kind| HapticIntent { side, kind, origin: HapticOrigin::GlobalUi };
+        q.push(request(Left, KeyCross), now);
+        q.push(request(Both, KeyCross), now);
+        q.push(request(Both, KeyCross), now);
+        q.push(request(Left, KeyCross), now + std::time::Duration::from_millis(28));
         assert_eq!(q.pending.len(), 2);
-        assert_eq!(q.pending.pop_front(), Some((Left, KeyCross)));
-        assert_eq!(q.pending.pop_front(), Some((Right, KeyCross)));
-        q.push(Both, KeyCross, now + std::time::Duration::from_millis(29));
-        assert_eq!(q.pending.front(), Some(&(Both, KeyCross)));
-        for _ in 0..15 { q.push(Left, PressClick, now); }
-        q.push(Right, LongPress, now);
+        assert_eq!(q.pending.pop_front(), Some(request(Left, KeyCross)));
+        assert_eq!(q.pending.pop_front(), Some(request(Right, KeyCross)));
+        q.push(request(Both, KeyCross), now + std::time::Duration::from_millis(29));
+        assert_eq!(q.pending.front(), Some(&request(Both, KeyCross)));
+        for _ in 0..15 { q.push(request(Left, PressClick), now); }
+        q.push(request(Right, LongPress), now);
         assert_eq!(q.pending.len(), 16);
-        assert_eq!(q.pending.front(), Some(&(Left, PressClick)));
-        assert_eq!(q.pending.back(), Some(&(Right, LongPress)));
+        assert_eq!(q.pending.front(), Some(&request(Left, PressClick)));
+        assert_eq!(q.pending.back(), Some(&request(Right, LongPress)));
+    }
+
+    #[test]
+    fn keyboard_haptic_gain_is_independent_in_sdl_and_hidraw_and_global_off_still_wins() {
+        use haptics::HapticUiStrength::{High, Low, Medium, Off};
+        use HapticSide::{Both, Left, Right};
+        use TouchpadHaptic::{KeyCross, LongPress, PressClick};
+        for kind in [KeyCross, PressClick, LongPress] {
+            for side in [Left, Right, Both] {
+                let keyboard = |strength| HapticIntent { side, kind, origin: HapticOrigin::Keyboard(strength, 12) };
+                let ordinary = HapticIntent { side, kind, origin: HapticOrigin::GlobalUi };
+                let (left, right, ms) = kind.pulse(side);
+                for sdl in [false, true] {
+                    assert!(keyboard(Off).prepare(Medium, 12, sdl).is_none());
+                    assert!(keyboard(High).prepare(Off, 12, sdl).is_none());
+                    assert!(keyboard(High).prepare(High, 13, sdl).is_none());
+                    assert!(ordinary.prepare(Off, 12, sdl).is_none());
+                    let [low, medium, high] = [Low, Medium, High].map(|level| {
+                        let output = keyboard(level).prepare(Medium, 12, sdl).unwrap();
+                        for global in [Low, High] {
+                            let another = keyboard(level).prepare(global, 12, sdl).unwrap();
+                            assert_eq!(output.motors, another.motors);
+                            assert_eq!(output.hidraw_gain_db, another.hidraw_gain_db);
+                        }
+                        assert_eq!(output.motors, scale_haptic_pulse((left, right, ms), level).unwrap());
+                        assert_eq!(output.side, side);
+                        output
+                    });
+                    assert!(low.motors.0.max(low.motors.1) < medium.motors.0.max(medium.motors.1));
+                    assert!(medium.motors.0.max(medium.motors.1) < high.motors.0.max(high.motors.1));
+                    let control = ordinary.prepare(Medium, 13, sdl).unwrap();
+                    assert_eq!(control.hidraw_gain_db, high.hidraw_gain_db);
+                    assert_eq!(low.hidraw_gain_db, high.hidraw_gain_db - 9);
+                    assert_eq!(medium.hidraw_gain_db, high.hidraw_gain_db - 3);
+                    assert_eq!(control.motors, if sdl {
+                        scale_haptic_pulse((left, right, ms), Medium).unwrap()
+                    } else { (left, right, ms) });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retiring_keyboard_queue_cancels_only_keyboard_and_rebind_cancels_every_pending_pulse() {
+        use haptics::HapticUiStrength::High;
+        use HapticSide::Left;
+        use TouchpadHaptic::KeyCross;
+        let mut q = HapticQueue::default();
+        q.bind(Some("same-model-old".into()));
+        let now = std::time::Instant::now();
+        let ui = HapticIntent { side: Left, kind: KeyCross, origin: HapticOrigin::GlobalUi };
+        let key = HapticIntent { side: Left, kind: KeyCross, origin: HapticOrigin::Keyboard(High, 7) };
+        q.push(ui, now);
+        q.push(key, now);
+        q.push(key, now);
+        assert_eq!(q.pending.iter().copied().collect::<Vec<_>>(), [ui, key]);
+        q.retire_keyboard();
+        q.push(ui, now); // ordinary throttling remains
+        assert_eq!(q.pending.iter().copied().collect::<Vec<_>>(), [ui]);
+        q.push(key, now);
+        assert_eq!(q.pending.len(), 2);
+        q.bind(Some("same-model-reconnected".into()));
+        assert!(q.pending.is_empty());
     }
 
     #[test]
@@ -10697,7 +10871,9 @@ mod tests {
         let mut queue = HapticQueue::default();
         queue.bind(unique_haptic_target(touch));
         assert_eq!(queue.target.as_deref(), Some("sdl-2-b"));
-        queue.push(HapticSide::Left, TouchpadHaptic::PressClick, std::time::Instant::now());
+        queue.push(HapticIntent {
+            side: HapticSide::Left, kind: TouchpadHaptic::PressClick, origin: HapticOrigin::GlobalUi,
+        }, std::time::Instant::now());
         assert_eq!(queue.pending.len(), 1);
         queue.bind(Some("sdl-2-c".into())); // same controller model or SDL ID, new connection
         assert!(queue.pending.is_empty());
