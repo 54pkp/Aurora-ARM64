@@ -395,7 +395,7 @@ fn settings_final_scroll_paint_scope(display_pane: bool, root: bool, steam_launc
     section: usize) -> bool
 {
     display_pane || (root && steam_launcher
-        && matches!(section,host::SYSTEM | host::POWER | host::NOTIFICATIONS | host::FRIENDS_CHAT))
+        && matches!(section,host::SYSTEM | host::POWER | host::NOTIFICATIONS | host::FRIENDS_CHAT | host::KEYBOARD))
 }
 
 // Reader controls are range/reveal-only, never an A/Select action.
@@ -1935,6 +1935,16 @@ mod tests {
                 assert!(SettingsPageLayout::display_scale_reveal_span(track, area, too_short, 0.0).is_none());
             }
         }
+    }
+
+    #[test]
+    fn w52_keyboard_focus_settles_complete_field_after_fast_navigation_and_return() {
+        host::dropdowns::keyboard_rails::assert_settled_field(|painted, next, moving| {
+            super::settings_final_scroll_paint_scope(false, true, true, host::KEYBOARD)
+                && host::SettingsPageLayout::display_needs_final_scroll_paint(painted, next, moving)
+        });
+        assert!(!super::settings_final_scroll_paint_scope(false, false, true, host::KEYBOARD));
+        assert!(!super::settings_final_scroll_paint_scope(false, true, false, host::KEYBOARD));
     }
 
     #[test]

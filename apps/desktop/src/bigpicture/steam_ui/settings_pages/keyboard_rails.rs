@@ -364,3 +364,147 @@ fn w52_keyboard_rail_footer_and_pointer_retire_exact_visit_value_and_frame() {
         });out.textures_delta.clear();
     }
 }
+
+// Exercise the body's paint -> reveal -> step order with a synthetic sequence of
+// focused rows. Drive idle frames only when the scroller or its caller owes one;
+// blindly drawing a fixed number of frames hides the missing last-frame wake.
+#[cfg(test)]
+pub(in crate::bigpicture::settings) fn assert_settled_field(
+    final_paint: impl Fn(f32, f32, bool) -> bool,
+) {
+    use crate::bigpicture::{focus::Scroller, settings::SettingsPageLayout};
+    use egui::{Event, Modifiers, PointerButton};
+
+    let kind = Kind::Sensitivity;
+    let id = Id::unique(("bp-set-row", KEYBOARD, kind.key()));
+    let slider = WideSlider { kind: WideSliderKind::Keyboard(kind), steps: kind.steps().len(), enabled: true };
+    let fraction = kind.fraction(100);
+    for scale in [1.0, 1.25, 1.42, 1.5] {
+        for (width, reduced) in [(840.0, false), (310.0, false), (310.0, true)] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            paint::set_reduced_motion_ctx(&ctx, reduced);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1650.0, 1000.0));
+            let clip = Rect::from_min_size(pos2(52.0, 43.0), vec2(width * scale, 320.0 * scale));
+            let view = clip.height() - 8.0 * scale;
+            let mut sc = Scroller::default();
+            let mut paused = None;
+            let mut now = 1.0;
+            let mut last = None;
+            let mut saw_animation = false;
+            let mut saw_final_paint = false;
+
+            // A twelve-row projection without a live preference store. Row 9
+            // is the last active layout; the unregistered Trackpad Input heading
+            // precedes 10 (trigger click) and 11 (sensitivity).
+            let visits = (0..12).map(|i| (i, false)).chain([
+                (10, false), (9, true), (10, true), (11, true),
+                (10, false), (9, true), (10, false), (11, true),
+            ]);
+            for (slot, settle) in visits {
+                for frame in 0..100 {
+                    now += 1.0 / 60.0;
+                    let mut wake = false;
+                    let mut whole_row = false;
+                    let mut arrows = (false, false);
+                    let mut out = ctx.run_ui(egui::RawInput { time: Some(now),
+                        screen_rect: Some(screen), focused: true, ..Default::default()
+                    }, |ui| {
+                        let card = |i| match i {
+                            11 => id,
+                            10 => Id::unique(("bp-set-row", KEYBOARD, "osk-trigger-clicks")),
+                            _ => id.with(("synthetic layout/setting", i)),
+                        };
+                        let rail_height = height(ui.painter(), clip.width(), scale,
+                            "Dual-trackpad sensitivity", "Pointer speed when typing with trackpads",
+                            &FontId::proportional(16.0 * scale), &FontId::proportional(12.0 * scale));
+                        let y = |i: usize| 18.0 * scale + i as f32 * 73.0 * scale
+                            + if i >= 10 { 48.0 * scale } else { 0.0 };
+                        let h = if slot == 11 { rail_height } else { 64.0 * scale };
+                        let row = Rect::from_min_size(pos2(clip.left(), clip.top() + y(slot) - sc.pos),
+                            vec2(clip.width(), h));
+                        whole_row = clip.contains_rect(row);
+                        let scrolling = (sc.pos - sc.target).abs() > 0.5;
+                        if slot == 11 {
+                            let g = geometry(row, scale).expect("measured rail and value");
+                            let painter = ui.painter().with_clip_rect(clip);
+                            let painted_field = draw(&painter, row, slider, fraction, "Dual-trackpad sensitivity",
+                                "Pointer speed when typing with trackpads", &kind.value(100), true, scale,
+                                &FontId::proportional(16.0 * scale), &FontId::proportional(12.0 * scale), None);
+                            assert_eq!(painted_field, g.field);
+                            let body = super::W21BodyInput { native: true, active: true, scrolling,
+                                direction: None, clip, reveal: std::cell::Cell::new(None) };
+                            let steps = directions(!scrolling && body.visible(row, Some(g.field)), kind,
+                                slider, fraction, (false, false), g.control, clip);
+                            publish(ui.ctx(), id, 7, 1, g.control, clip, steps);
+                            arrows = read(ui.ctx(), id, 7, 1).unwrap();
+                            if scrolling || !whole_row {
+                                assert_eq!(arrows, (false, false), "no actionable arrows in transit");
+                            }
+                            if whole_row && !scrolling {
+                                assert!(clip.contains_rect(g.value) && clip.contains_rect(g.control));
+                                last = Some((row, g));
+                            }
+                        }
+                        let (a, b) = SettingsPageLayout::follow_row(&mut paused,
+                            Some((card(slot), y(slot), y(slot) + h)), false, frame == 0).unwrap();
+                        let painted = sc.pos;
+                        sc.reveal(a, b, view, 20.0 * scale);
+                        sc.clamp(y(11) + rail_height + 60.0 * scale, view);
+                        if reduced { sc.pos = sc.target; }
+                        let moving = sc.step(ui);
+                        let final_wake = final_paint(painted, sc.pos, moving);
+                        saw_animation |= moving;
+                        saw_final_paint |= final_wake;
+                        wake = moving || final_wake;
+                        if settle && !wake {
+                            assert_eq!(painted, sc.target, "the frame at the destination was never painted");
+                        }
+                    });
+                    out.textures_delta.clear();
+                    if !settle { break; }
+                    if !wake {
+                        assert!(whole_row, "focus must fit after settling in either direction");
+                        if slot == 11 {
+                            assert_eq!(arrows, (true, true), "settled interior value");
+                            let (_, g) = last.unwrap();
+                            let track = primitives::compute_sp_slider_geometry(g.field, fraction.unwrap(), scale).track;
+                            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                                if r.rect == track && s.clip_rect.contains_rect(track))), "whole painted track");
+                            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                                if t.galley.job.text == "1x" && !t.galley.elided
+                                    && clip.contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
+                                    && s.clip_rect.contains_rect(t.galley.rect.translate(t.pos.to_vec2())))),
+                                "complete, unelided value in real paint output");
+                        }
+                        break;
+                    }
+                    assert!(frame < 99, "no perpetual repaint");
+                }
+            }
+            assert_eq!(saw_animation, !reduced);
+            assert!(saw_final_paint);
+            let (row, g) = last.expect("settled sensitivity geometry");
+            let rail = primitives::compute_sp_slider_geometry(g.field, fraction.unwrap(), scale);
+            let range = pointer_id(id, kind, 7, 1, 3, 4, 5, fraction);
+            for (x, expect) in [(rail.track.left(), 0), (rail.track.right(), slider.steps - 1)] {
+                let pos = pos2(x, g.field.center().y);
+                let button = |pressed| Event::PointerButton { pos, pressed,
+                    button: PointerButton::Primary, modifiers: Modifiers::NONE };
+                let mut picks = Vec::new();
+                for events in [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)]] {
+                    now += 1.0 / 60.0;
+                    let mut out = ctx.run_ui(egui::RawInput { time: Some(now),
+                        screen_rect: Some(screen), focused: true, events, ..Default::default()
+                    }, |ui| {
+                        let body = super::W21BodyInput { native: true, active: true, scrolling: false,
+                            direction: None, clip, reveal: std::cell::Cell::new(None) };
+                        picks.push(pick_pointer(&body, ui, range, row, row, g.field, clip, slider, fraction, scale));
+                    });
+                    out.textures_delta.clear();
+                }
+                assert_eq!(picks, [None, None, Some(expect)], "fresh settled rail click, exactly once");
+            }
+        }
+    }
+}
