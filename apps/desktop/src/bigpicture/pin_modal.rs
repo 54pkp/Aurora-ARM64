@@ -5649,46 +5649,6 @@ mod tests {
         assert_eq!(ctx.data(|d| d.get_temp::<(Id, f32)>(key)), Some((Id::new("cooldown"), 36.0_f32)));
     }
 
-    // This branch predates the shared FrameTextures fixture. Keep a CPU atlas
-    // for each real egui context: apply full and partial uploads, verify the
-    // tessellated meshes against their live texture, then apply frees.
-    #[derive(Default)]
-    struct PinPaintTextures(std::collections::HashMap<egui::TextureId, egui::ColorImage>);
-
-    impl PinPaintTextures {
-        fn finish(&mut self, ctx: &egui::Context, out: &mut egui::FullOutput) {
-            let sets = std::mem::take(&mut out.textures_delta.set);
-            let frees = std::mem::take(&mut out.textures_delta.free);
-            for (id, updates) in sets {
-                for update in updates {
-                    let egui::ImageData::Color(source) = update.image;
-                    if let Some([x, y]) = update.pos {
-                        let target = self.0.get_mut(&id).expect("partial upload needs its atlas");
-                        let [w, h] = source.size;
-                        let [tw, th] = target.size;
-                        assert!(x + w <= tw && y + h <= th);
-                        for row in 0..h {
-                            let start = (y + row) * tw + x;
-                            target.pixels[start..start + w]
-                                .copy_from_slice(&source.pixels[row * w..(row + 1) * w]);
-                        }
-                    } else {
-                        self.0.insert(id, (*source).clone());
-                    }
-                }
-            }
-            for entry in ctx.tessellate(out.shapes.clone(), out.pixels_per_point) {
-                if let egui::epaint::Primitive::Mesh(mesh) = entry.primitive {
-                    let image = self.0.get(&mesh.texture_id).expect("rendered mesh needs a live texture");
-                    assert!(!image.pixels.is_empty());
-                }
-            }
-            for id in frees {
-                self.0.remove(&id);
-            }
-        }
-    }
-
     #[test]
     fn m29r_pin_mandatory_paints_clear_and_cancel_keeps_the_challenge() {
         use super::super::steam_ui::modals::{PinHostEntrance, draw_pin_modal};
@@ -5717,7 +5677,7 @@ mod tests {
                     assert_eq!(spec.input_mode, mode);
                     assert_eq!(spec.focused_cell, KeypadCell::Cancel);
                     let ctx = egui::Context::default();
-                    let mut textures = PinPaintTextures::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     let mut reviewed = false;
                     for frame in 0..3 {
                         let mut out = ctx.run_ui(egui::RawInput {
@@ -5736,7 +5696,14 @@ mod tests {
                                 reviewed = true;
                             }
                         });
-                        textures.finish(&ctx, &mut out);
+                        textures.with_frame(&mut out, |frame, output| {
+                            for entry in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                                if let egui::epaint::Primitive::Mesh(mesh) = entry.primitive {
+                                    let image = frame.image(mesh.texture_id).expect("rendered mesh needs a live texture");
+                                    assert!(!image.pixels.is_empty());
+                                }
+                            }
+                        });
                         if !reviewed { continue; }
                         let has_label = |label: &str| out.shapes.iter().any(|shape| {
                             matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == label)
@@ -5822,6 +5789,7 @@ mod tests {
                     let mut recorded: Vec<[f32; 5]> = Vec::new();
                     for pct in [100_u8, 125, 150] {
                         let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
                         ui::install_fonts(&ctx);
                         paint::set_reduced_motion_ctx(&ctx, true);
                         settings_paint::publish_native_text_scale(&ctx, pct);
@@ -5879,7 +5847,7 @@ mod tests {
                                 );
                                 footer_font_size = back_galley.job.sections[0].format.font_id.size;
                             });
-                            out.textures_delta.clear();
+                            textures.finish(&mut out);
                             final_out = Some(out);
                         }
                         assert!(settled_ready, "PIN modal must settle on frame 1 ({tag} @{vp_size:?} {pct}%)");
@@ -5951,6 +5919,7 @@ mod tests {
             let full = Rect::from_min_size(pos2(0.0, 0.0), vp_size);
             let feedback = &cases[0].2;
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             paint::set_reduced_motion_ctx(&ctx, true);
             settings_paint::publish_native_text_scale(&ctx, 150);
@@ -5990,7 +5959,7 @@ mod tests {
                     let key = Id::new(("bp-pin-feedback-offset", ui.layer_id()));
                     offset = ui.ctx().data(|d| d.get_temp::<(Id, f32)>(key)).map_or(0.0, |(_, y)| y);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 (drawn, offset, out)
             };
             let _ = run_pin(vec![]);
@@ -6061,6 +6030,7 @@ mod tests {
 
         // 3. Cancelled exit path retires pending PIN input, clears PinPointerAim, and stops dragging.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
         let drag_rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(220.0, 120.0));
         let p0 = drag_rect.center();
@@ -6075,17 +6045,18 @@ mod tests {
         let aim_surface = Id::new("m29h-cancel-fence-aim");
 
         // Warmup frame: register drag_rect in egui's hit-test tree before pointer down.
-        ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen),
             time: Some(0.01),
             focused: true,
             ..Default::default()
         }, |ui| {
             let _ = ui.interact(drag_rect, drag_id, Sense::drag());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         // Frame 0: pointer down starts drag + arms PinPointerAim.
-        ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen),
             time: Some(0.02),
             focused: true,
@@ -6094,12 +6065,13 @@ mod tests {
         }, |ui| {
             let _ = ui.interact(drag_rect, drag_id, Sense::drag());
             let _ = PinPointerAim::sample(ui, "bp-pin-steam-contact", aim_surface, true);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
 
         // Frame 1: pointer moves (drag is live), then Cancelled exit runs finish_back_batch.
         let mut was_dragged = false;
         let mut cancel_outcome = PinModalOutcome::Pending;
-        ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen),
             time: Some(0.04),
             focused: true,
@@ -6110,7 +6082,8 @@ mod tests {
             let _ = PinPointerAim::sample(ui, "bp-pin-steam-contact", aim_surface, true);
             let frame_nr = ui.ctx().cumulative_frame_nr();
             cancel_outcome = modal.finish_back_batch(&mut bp, ui, frame_nr, true);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(was_dragged, "fixture must establish an active drag before Cancel");
         assert_eq!(cancel_outcome, PinModalOutcome::Cancelled);
         assert!(bp.queued.is_empty() && bp.modal_keys.is_empty() && bp.pin_input_boundary);
@@ -6119,7 +6092,7 @@ mod tests {
         let mut post_dragged = true;
         let mut post_stopped = true;
         let mut post_aim_clicked = true;
-        ctx.run_ui(egui::RawInput {
+        let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen),
             time: Some(0.06),
             focused: true,
@@ -6131,7 +6104,8 @@ mod tests {
             post_stopped = resp.drag_stopped();
             let aim = PinPointerAim::sample(ui, "bp-pin-steam-contact", aim_surface, true);
             post_aim_clicked = aim.target(ui, screen, drag_rect, Id::new("m29h-post-cancel-btn"), true).1;
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(!post_dragged && !post_stopped, "stop_dragging on Cancelled must cancel active drag");
         assert!(!post_aim_clicked, "cleared PinPointerAim must not click after Cancelled release");
     }

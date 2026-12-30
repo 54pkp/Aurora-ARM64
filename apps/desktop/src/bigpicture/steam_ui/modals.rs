@@ -10102,6 +10102,7 @@ mod tests {
                 let mut button_sizes = Vec::new();
                 for text_pct in [100_u8, 150] {
                     let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     ui::install_fonts(&ctx);
                     crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
                     let mut focus = Focus::default();
@@ -10120,7 +10121,7 @@ mod tests {
                         );
                         confirm_rect = ctx.read_response(spec.confirm_id).expect("confirm btn").rect;
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     let confirm_text = flat_shapes(&out).into_iter().find_map(|s| match s {
                         egui::Shape::Text(t)
                             if t.galley.job.text == *confirm_lbl
@@ -10141,6 +10142,7 @@ mod tests {
                 // 2. Card shield blocks click-through, wheel is scoped to body_clip,
                 //    and reading (wheel / PageDown / stick) prevents Confirm misfire.
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
                 crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
                 let scope = Id::new(("m29h-uninst-live", *tag, size.x as i32));
@@ -10203,7 +10205,7 @@ mod tests {
                         cancel_rect = ctx.read_response(spec.cancel_id).map_or(Rect::NOTHING, |r| r.rect);
                         confirm_rect = ctx.read_response(spec.confirm_id).map_or(Rect::NOTHING, |r| r.rect);
                     });
-                    out.textures_delta.clear();
+                    textures.finish(&mut out);
                     UninstallFrameSample {
                         outcome,
                         body_clip,
@@ -10303,6 +10305,7 @@ mod tests {
                 //    when confirm_touch_rect extends outside live_clip.
                 let clipped_screen = Rect::from_min_size(Pos2::ZERO, vec2(size.x, 36.0));
                 let clip_ctx = egui::Context::default();
+                let mut clip_textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&clip_ctx);
                 crate::bigpicture::paint::set_reduced_motion_ctx(&clip_ctx, true);
                 let mut clip_focus = Focus::default();
@@ -10328,7 +10331,7 @@ mod tests {
                                 "sub-MIN_HIT_TARGET_PX clipped button must not activate ({tag} @{size:?})"
                             );
                         });
-                        out.textures_delta.clear();
+                        clip_textures.finish(&mut out);
                     }
                 }
             }
@@ -10342,6 +10345,7 @@ mod tests {
         // 1. Official 100% parity at CSS 1353.5x761.5 @ 1.0 and 1920x1080 @ 1.42 ROOT.
         {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
             let drawer = Rect::from_min_max(viewport.min, pos2(viewport.right(), 719.5));
@@ -10374,7 +10378,7 @@ mod tests {
                 first_row = ctx.read_response(power_row_id(PowerAction::Sleep)).expect("Sleep row").rect;
                 cancel_row = ctx.read_response(menu_id("power-cancel")).expect("Cancel row").rect;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = flat_shapes(&out);
             assert_finite(&shapes);
             assert!((first_row.width() - 280.0).abs() < 0.01, "100% width must stay 280, got {}", first_row.width());
@@ -10399,6 +10403,7 @@ mod tests {
 
             // 1920x1080 @ 1.42 ROOT parity.
             let root_ctx = egui::Context::default();
+            let mut root_textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&root_ctx);
             let full_1080 = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
             let drawer_1080 = Rect::from_min_max(full_1080.min, pos2(1920.0, 1021.0));
@@ -10425,7 +10430,7 @@ mod tests {
                 );
                 root_row = root_ctx.read_response(power_row_id(PowerAction::Sleep)).unwrap().rect;
             });
-            out_root.textures_delta.clear();
+            root_textures.finish(&mut out_root);
             assert!((root_row.width() - 397.6).abs() < 0.5, "1.42x width must stay 397.6, got {}", root_row.width());
             assert!((root_row.height() - 68.16).abs() < 0.5, "1.42x height must stay 68.16, got {}", root_row.height());
         }
@@ -10510,6 +10515,7 @@ mod tests {
         for (tag, title, expects_wider, labels) in &i18n_menus {
             let rows = build_rows(labels);
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
@@ -10530,7 +10536,7 @@ mod tests {
                 );
                 first_rect = ctx.read_response(rows[0].id).expect("top power row").rect;
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let shapes = flat_shapes(&out);
             assert_finite(&shapes);
             let max_safe_w = desktop_vp.width() - 32.0;
@@ -10577,6 +10583,7 @@ mod tests {
         let de_rows = build_rows(&i18n_menus[0].3);
         let cancel_id = menu_id("power-cancel");
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
@@ -10598,7 +10605,7 @@ mod tests {
                     "Energie", &[], &de_rows, de_rows[0].id, Some(1.0), None, false,
                 );
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (result, scroll.pos, out)
         };
         let _ = run_compact(0.0, vec![]);

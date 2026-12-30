@@ -2196,6 +2196,7 @@ mod tests {
 
         // Measured toggle heights stay identical across Loading/Failed/Empty/Ready states.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
             for scale in [1.0f32, 1.25, 1.42, 1.5] {
                 for width in [400.0f32, 1007.0] {
@@ -2231,6 +2232,6 @@ mod tests {
                 }
             }
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 }

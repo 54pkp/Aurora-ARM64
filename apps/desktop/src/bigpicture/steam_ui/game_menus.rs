@@ -20646,7 +20646,6 @@ mod tests {
     #[test]
     fn w53_m29p_steam_properties_family_summary_and_block_sheet_handoff() {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
-        use std::collections::HashMap;
         const CHILD: &str = "AURORA_W53_M29P_FAMILY_PROPS_CHILD";
         const DONE: &str = "W53_M29P_FAMILY_PROPS_OK";
         if std::env::var_os(CHILD).is_none() {
@@ -20681,6 +20680,7 @@ mod tests {
         store::disable_for_preview().unwrap();
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         paint::set_reduced_motion_ctx(&ctx, true);
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -20747,19 +20747,6 @@ mod tests {
             model::Persona { steam_id: player, name: "PlayerBob".into(), ..Default::default() },
         );
 
-        fn consume_textures(
-            live: &mut HashMap<egui::TextureId, egui::ImageDelta>,
-            delta: &mut egui::TexturesDelta,
-        ) {
-            for (id, image) in std::mem::take(&mut delta.set) {
-                live.insert(id, image);
-            }
-            for id in std::mem::take(&mut delta.free) {
-                live.remove(&id);
-            }
-        }
-        let mut live_textures: HashMap<egui::TextureId, egui::ImageDelta> = HashMap::new();
-
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 280.0));
         let view = screen.shrink2(vec2(0.0, 30.0));
         let fam_key = (owner, app_id);
@@ -20767,7 +20754,7 @@ mod tests {
 
         let run_page = |app: &mut crate::app::SteamApp,
                         bp: &mut BigPicture,
-                        live: &mut HashMap<egui::TextureId, egui::ImageDelta>| -> Vec<String> {
+                        textures: &mut crate::test_textures::FrameTextures| -> Vec<String> {
             let now = 2.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() },
@@ -20798,7 +20785,7 @@ mod tests {
                     assert!(actions.is_empty(), "isolated family properties fixture must not dispatch side effects");
                 },
             );
-            consume_textures(live, &mut out.textures_delta);
+            textures.finish(&mut out);
             collect_text_strings(&out.shapes)
         };
 
@@ -20810,7 +20797,7 @@ mod tests {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         bp.set_family_copy_panel(&ctx, &app.state, fam_key, true);
 
-        let texts = run_page(&mut app, &mut bp, &mut live_textures);
+        let texts = run_page(&mut app, &mut bp, &mut textures);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let summary = manage::family_copy_summary(&bp, &app.state, app_id);
@@ -20831,7 +20818,7 @@ mod tests {
                 !stale_summary.contains("OldLenderAlice"),
                 "stale lender must not leak while !panel.fresh: {stale_summary}"
             );
-            let reload_texts = run_page(&mut app, &mut bp, &mut live_textures);
+            let reload_texts = run_page(&mut app, &mut bp, &mut textures);
             assert!(
                 reload_texts.iter().all(|s| !s.contains("OldLenderAlice")),
                 "Steam Properties must not leak stale lender text above reload status: {reload_texts:?}"
@@ -20865,13 +20852,13 @@ mod tests {
                 open_family_copy_review(&mut bp, ui, &app.state, app_id, 2.5);
             },
         );
-        consume_textures(&mut live_textures, &mut out.textures_delta);
+        textures.finish(&mut out);
         assert_eq!(bp.page(), Page::GameManage(app_id));
         assert_eq!(bp.scroller("page").pos, 0.0);
 
         // Frame 1: on aarch64, set_family_copy_panel opens BlockSheet -> bail out immediately
         // without painting General rows or calling redirect_direction(fam_row).
-        let frame1_texts = run_page(&mut app, &mut bp, &mut live_textures);
+        let frame1_texts = run_page(&mut app, &mut bp, &mut textures);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             assert!(
@@ -20888,7 +20875,7 @@ mod tests {
             );
 
             // Frame 2: BlockSheet renders cleanly without General rows behind it.
-            let frame2_texts = run_page(&mut app, &mut bp, &mut live_textures);
+            let frame2_texts = run_page(&mut app, &mut bp, &mut textures);
             assert!(
                 frame2_texts.iter().any(|s| s.contains(t!("Borrowed copy in use")) || s.contains(t!("All family copies in use"))),
                 "Frame 2 must paint BlockSheet modal: {frame2_texts:?}"
@@ -20897,12 +20884,12 @@ mod tests {
 
             // Frame 3: dismiss BlockSheet via Back -> dismiss_family() + review_return.
             assert!(bp.cancel_family_review());
-            let _frame3_texts = run_page(&mut app, &mut bp, &mut live_textures);
+            let _frame3_texts = run_page(&mut app, &mut bp, &mut textures);
             assert!(!manage::family_block_sheet_open(&bp));
             assert!(bp.family_copy_panel_key().is_none());
 
             // Frame 4: return frame cleans family_panel_key() and sets focus.moved=true when fam_row is off-screen.
-            let _frame4_texts = run_page(&mut app, &mut bp, &mut live_textures);
+            let _frame4_texts = run_page(&mut app, &mut bp, &mut textures);
             assert!(
                 ctx.data(|d| d.get_temp::<FamilyPanelScope>(family_panel_key())).is_none(),
                 "family_panel_key() temp data must be cleaned when family_copy_panel_key() is None"

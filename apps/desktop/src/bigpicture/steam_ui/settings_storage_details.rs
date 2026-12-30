@@ -4362,6 +4362,7 @@ mod tests {
     #[test]
     fn w52_storage_star_requires_known_preference_even_for_internal_drive() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         for preferred in [false, true] {
             for read_only in [false, true] {
                 for kind in [StorageKind::InternalStorage, StorageKind::MicroSd, StorageKind::ExternalUsb] {
@@ -4374,7 +4375,7 @@ mod tests {
                         tab.paint_device(ui.painter(), pos2(30., 30.), 1., Color32::WHITE);
                         tab.paint_preference(ui.painter(), Rect::from_min_max(pos2(50.,20.), pos2(100.,40.)), 1.);
                     });
-                    output.textures_delta.clear();
+                    textures.finish(&mut output);
                     let stars = output.shapes.iter().filter(|s| matches!(&s.shape,
                         egui::Shape::Path(path) if path.fill == Color32::from_rgb(255, 204, 51))).count();
                     assert_eq!(stars, if preferred { 5 } else { 0 });
@@ -5386,6 +5387,7 @@ mod tests {
     fn m29k_storage_details_read_only_residue_distinguishes_unverified_empty_and_zero_byte_sources() {
         use local::storage_breakdown::{OrphanedStorageEvidence as Evidence, VolumeCategoryTotals};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let receipt = Instant::now();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 1080.0));
         let pane = Rect::from_min_size(pos2(40.0, 20.0), egui::vec2(640.0, 1020.0));
@@ -5425,7 +5427,7 @@ mod tests {
             }),
         };
 
-        let render_texts = |selected: &ReadOnlyLibrarySelection, entries: &[StorageEntry], complete: bool| {
+        let mut render_texts = |selected: &ReadOnlyLibrarySelection, entries: &[StorageEntry], complete: bool| {
             let mut focus = Focus::default();
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
@@ -5445,7 +5447,7 @@ mod tests {
                 egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
                 _ => None,
             }).collect();
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             texts
         };
 

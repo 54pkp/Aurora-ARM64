@@ -514,6 +514,7 @@ mod tests {
     #[test]
     fn m29l_intro_and_movie_cards_stay_compact_and_non_overlapping_across_scales_and_states() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let title = "Startup Movie";
         let ready_help = "Choose a custom movie to play when Steam starts.";
         let loading_help = format!("{ready_help}\n{}", t!("Loading…"));
@@ -580,7 +581,7 @@ mod tests {
                         }
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
 
                 // Ready intro aligns flush-left with the column origin.
                 let intro_title = out.shapes.iter().find_map(|s| match &s.shape {

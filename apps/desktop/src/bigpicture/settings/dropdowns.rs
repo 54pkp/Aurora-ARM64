@@ -6223,6 +6223,7 @@ mod w53_m29k_dropdown_modal_tests {
         assert!(covering_modal_flags(false, false, false, false, false, false, true));
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
 
@@ -6243,7 +6244,7 @@ mod w53_m29k_dropdown_modal_tests {
                 assert!(presses.is_empty());
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let preview = bp.settings.listed_dropdown.mode_preview.as_ref().unwrap();
         assert!(!preview.detached && !preview.cancel_requested);
 
@@ -6292,7 +6293,7 @@ mod w53_m29k_dropdown_modal_tests {
                     assert_eq!(presses, expected, "case {case} must not swallow covering modal presses");
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             let preview = bp.settings.listed_dropdown.mode_preview.as_ref().unwrap();
             assert!(preview.detached, "case {case} must detach mode_preview");
             assert!(preview.cancel_requested, "case {case} must cancel mode_preview");
@@ -6321,7 +6322,7 @@ mod w53_m29k_dropdown_modal_tests {
                 assert!(!bp.settings.listed_dropdown.closed_this_frame(&ctx));
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(bp.settings.listed_dropdown.mode_preview.is_none());
         assert_eq!(bp.focus.current, Some(modal_focus));
 
@@ -6340,7 +6341,7 @@ mod w53_m29k_dropdown_modal_tests {
                 route_listed_setting_row(&mut bp, &ctx, bt_row, "Bluetooth audio profile", "A2DP", true, true, step);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(bp.settings.listed_dropdown.is_open());
         bp.pin_controller = Some(locked_pin_controller());
         bp.focus.current = Some(modal_focus);
@@ -6354,7 +6355,7 @@ mod w53_m29k_dropdown_modal_tests {
                 assert_eq!(presses, expected);
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!bp.settings.listed_dropdown.is_open());
         assert_eq!(bp.focus.current, Some(modal_focus));
 
@@ -6371,6 +6372,7 @@ mod w53_m29k_dropdown_modal_tests {
     #[test]
     fn w53_m29k_hotplug_disconnect_falls_back_to_surviving_section_root_row() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
@@ -6417,7 +6419,7 @@ mod w53_m29k_dropdown_modal_tests {
                     }
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             closed
         };
 
@@ -6480,7 +6482,7 @@ mod w53_m29k_dropdown_modal_tests {
                     }
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             closed
         };
 
@@ -6534,7 +6536,7 @@ mod w53_m29k_dropdown_modal_tests {
                 assert!(presses.is_empty());
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(bp.settings.listed_dropdown.mode_preview.is_none());
         assert_eq!(bp.focus.current, Some(disp_cap));
         assert_eq!(bp.settings.last_focus, Some(disp_cap));

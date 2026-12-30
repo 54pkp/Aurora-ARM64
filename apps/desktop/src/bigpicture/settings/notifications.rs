@@ -5024,6 +5024,7 @@ mod w53_m29k_notify_policy_tests {
         use egui::{Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
 
         with_isolated_notif_host(|ctx, app| {
+            let mut textures = crate::test_textures::FrameTextures::default();
             const OWNER: model::SteamId = 76561198000000077;
             const SHARED_TITLE: &str =
                 "Chronicle of the Distant Horizon: Definitive Remastered Edition";
@@ -5120,7 +5121,7 @@ mod w53_m29k_notify_policy_tests {
 
             // Drive real ListedDropdown for controller and touch selection.
             let game_row_id = Id::unique(("bp-set-row", NOTIFICATIONS, "notif-game"));
-            let drive_picker = |bp: &mut BigPicture,
+            let drive_picker = |textures: &mut crate::test_textures::FrameTextures, bp: &mut BigPicture,
                                 app: &mut crate::app::SteamApp,
                                 viewport: Rect,
                                 clock: &mut f64,
@@ -5164,7 +5165,7 @@ mod w53_m29k_notify_policy_tests {
                     }
                     assert!(actions.is_empty());
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let mut texts = Vec::new();
                 for clipped in &out.shapes {
                     collect_text_shapes(&clipped.shape, &mut texts);
@@ -5173,15 +5174,15 @@ mod w53_m29k_notify_policy_tests {
             };
 
             // Controller path selects AppId 1001.
-            assert_eq!(drive_picker(&mut bp, app, screen, &mut now, true, vec![], vec![]).0, None);
+            assert_eq!(drive_picker(&mut textures, &mut bp, app, screen, &mut now, true, vec![], vec![]).0, None);
             assert!(bp.settings.listed_dropdown.is_open());
-            assert_eq!(drive_picker(&mut bp, app, screen, &mut now, false, vec![], vec![]).0, None);
+            assert_eq!(drive_picker(&mut textures, &mut bp, app, screen, &mut now, false, vec![], vec![]).0, None);
             assert_eq!(
-                drive_picker(&mut bp, app, screen, &mut now, false, vec![(Press::Move(Dir::Down), false)], vec![]).0,
+                drive_picker(&mut textures, &mut bp, app, screen, &mut now, false, vec![(Press::Move(Dir::Down), false)], vec![]).0,
                 None
             );
             assert_eq!(
-                drive_picker(&mut bp, app, screen, &mut now, false, vec![(Press::A, false)], vec![]).0,
+                drive_picker(&mut textures, &mut bp, app, screen, &mut now, false, vec![(Press::A, false)], vec![]).0,
                 Some(1)
             );
             let (selected_val, selected_step) = take_game_row(inspect_rows(&bp, app, now));
@@ -5191,8 +5192,8 @@ mod w53_m29k_notify_policy_tests {
             assert_eq!(selected_menu.entries[1], ("app:1001".to_owned(), label_1001.clone()));
 
             // Touch path selects distinct AppId 2002.
-            assert_eq!(drive_picker(&mut bp, app, screen, &mut now, true, vec![], vec![]).0, None);
-            let (picked_open, texts) = drive_picker(&mut bp, app, screen, &mut now, false, vec![], vec![]);
+            assert_eq!(drive_picker(&mut textures, &mut bp, app, screen, &mut now, true, vec![], vec![]).0, None);
+            let (picked_open, texts) = drive_picker(&mut textures, &mut bp, app, screen, &mut now, false, vec![], vec![]);
             assert_eq!(picked_open, None);
             let (pos_2002, galley_2002) = texts
                 .iter()
@@ -5218,11 +5219,11 @@ mod w53_m29k_notify_policy_tests {
                 ]
             };
             assert_eq!(
-                drive_picker(&mut bp, app, screen, &mut now, false, vec![], touch_events(TouchPhase::Start, tap_2002)).0,
+                drive_picker(&mut textures, &mut bp, app, screen, &mut now, false, vec![], touch_events(TouchPhase::Start, tap_2002)).0,
                 None
             );
             assert_eq!(
-                drive_picker(&mut bp, app, screen, &mut now, false, vec![], touch_events(TouchPhase::End, tap_2002)).0,
+                drive_picker(&mut textures, &mut bp, app, screen, &mut now, false, vec![], touch_events(TouchPhase::End, tap_2002)).0,
                 Some(2)
             );
             let (touch_val, touch_step) = take_game_row(inspect_rows(&bp, app, now));
@@ -5286,8 +5287,8 @@ mod w53_m29k_notify_policy_tests {
 
             // Narrow text keeps the #1001 vs #2002 distinction in both selector box and dropdown menu.
             let narrow_screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 360.0));
-            assert_eq!(drive_picker(&mut bp, app, narrow_screen, &mut now, true, vec![], vec![]).0, None);
-            let (_, narrow_menu_texts) = drive_picker(&mut bp, app, narrow_screen, &mut now, false, vec![], vec![]);
+            assert_eq!(drive_picker(&mut textures, &mut bp, app, narrow_screen, &mut now, true, vec![], vec![]).0, None);
+            let (_, narrow_menu_texts) = drive_picker(&mut textures, &mut bp, app, narrow_screen, &mut now, false, vec![], vec![]);
             let narrow_1001 = narrow_menu_texts
                 .iter()
                 .find(|(_, g)| g.text() == label_1001)
@@ -5334,7 +5335,7 @@ mod w53_m29k_notify_policy_tests {
                         );
                     },
                 );
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 let mut texts = Vec::new();
                 for clipped in &out.shapes {
                     collect_text_shapes(&clipped.shape, &mut texts);

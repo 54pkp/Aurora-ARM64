@@ -7730,6 +7730,7 @@ mod volume_snapshot_tests {
         let now = Instant::now();
         let roots = [PathBuf::from("/fixture/internal"), PathBuf::from("/fixture/removable")];
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
         let mut bp = BigPicture::default();
         bp.open_settings_at(STORAGE, 0.0);
@@ -7753,7 +7754,7 @@ mod volume_snapshot_tests {
                     bp.focus.begin(ui, None, false);
                     draw_cached_storage_details(&mut bp, ui, screen, 20.0, v, &roots, now);
                 });
-                output.textures_delta.clear();
+                textures.finish(&mut output);
                 let heading = output.shapes.iter().find_map(|entry| match &entry.shape {
                     egui::Shape::Text(text) if text.galley.job.text == t!("Library details") => Some(text),
                     _ => None,
@@ -7871,7 +7872,7 @@ mod volume_snapshot_tests {
             egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
             _ => None,
         }).collect();
-        compat_out.textures_delta.clear();
+        textures.finish(&mut compat_out);
         assert!(compat_texts.contains(&t!("Library details").to_owned()));
         assert!(compat_texts.contains(&t!("This drive is read-only").to_owned()));
         assert!(compat_texts.contains(&"Compat ReadOnly Game".to_owned()));
@@ -7902,7 +7903,7 @@ mod volume_snapshot_tests {
             egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
             _ => None,
         }).collect();
-        mismatch_out.textures_delta.clear();
+        textures.finish(&mut mismatch_out);
         assert!(!mismatch_texts.contains(&"Compat ReadOnly Game".to_owned()),
             "same-path replacement mount must not read old mount's details");
         assert!(consume_active_settings_back(&mut bp));
@@ -7939,7 +7940,7 @@ mod volume_snapshot_tests {
             egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
             _ => None,
         }).collect();
-        expired_out.textures_delta.clear();
+        textures.finish(&mut expired_out);
         assert!(storage_details_open(&bp), "stale A on non-back row must not fire on expired details");
         assert!(expired_texts.contains(&t!("Storage changed").to_owned()));
         assert!(expired_texts.contains(&t!("Refresh storage info").to_owned()));
@@ -7979,7 +7980,7 @@ mod volume_snapshot_tests {
         let mut stale_press_frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, true);
         });
-        stale_press_frame.textures_delta.clear();
+        textures.finish(&mut stale_press_frame);
         assert!(settle_storage_detail_return(&mut bp, &ctx, return_scope, true, None, &fresh_rows));
         assert!(bp.settings.storage_copy_return.is_none(), "one-shot anchor consumed on settle");
         assert_eq!(bp.focus.current, Some(sel_b_t1.row_id()));
@@ -8007,7 +8008,7 @@ mod volume_snapshot_tests {
         let mut stale_press_frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, true);
         });
-        stale_press_frame.textures_delta.clear();
+        textures.finish(&mut stale_press_frame);
         assert!(settle_storage_detail_return(&mut bp, &ctx, return_scope, true, None, &replaced_rows));
         assert!(bp.settings.storage_copy_return.is_none());
         assert_eq!(bp.focus.current, Some(nav_id(STORAGE)));
@@ -8139,6 +8140,7 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
     use egui::{Event, Modifiers, PointerButton, pos2};
 
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0));
     let body = Rect::from_min_max(pos2(80.0, 100.0), pos2(710.0, 550.0));
     let row = Rect::from_min_max(pos2(80.0, 200.0), pos2(710.0, 340.0));
@@ -8153,7 +8155,6 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
     };
     // This headless gesture fixture still owns a renderer's texture lifetime
     // across frames (including the warm-up that uploads the font atlas).
-    let mut textures = std::collections::HashMap::<_, std::sync::Arc<egui::ColorImage>>::new();
     let mut draw = |events| {
         let mut motion = 0.0;
         let mut clicked = false;
@@ -8164,32 +8165,17 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
                 clicked |= ui.interact(row, id.with("row"), egui::Sense::click()).clicked();
             },
         );
-        let sets = std::mem::take(&mut output.textures_delta.set);
-        let frees = std::mem::take(&mut output.textures_delta.free);
-        for (id, patches) in sets {
-            for patch in patches {
-                let egui::ImageData::Color(image) = patch.image;
-                if let Some([x, y]) = patch.pos {
-                    let target = std::sync::Arc::make_mut(textures.get_mut(&id).expect("patch before upload"));
-                    let [w, h] = image.size;
-                    assert!(w > 0 && x + w <= target.size[0] && y + h <= target.size[1]);
-                    for (row, src) in image.pixels.chunks_exact(w).enumerate() {
-                        let offset = (y + row) * target.size[0] + x;
-                        target.pixels[offset..offset + w].copy_from_slice(src);
-                    }
-                } else {
-                    textures.insert(id, image);
+        textures.with_frame(&mut output, |frame, output| {
+            for primitive in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                    assert!(frame.image(mesh.texture_id).is_some(), "mesh used an unbound texture");
                 }
             }
-        }
-        for primitive in ctx.tessellate(output.shapes, output.pixels_per_point) {
-            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
-                assert!(textures.contains_key(&mesh.texture_id), "mesh used an unbound texture");
+            let mut retiring = std::collections::HashSet::new();
+            for &id in &output.textures_delta.free {
+                assert!(retiring.insert(id) && frame.image(id).is_some(), "free before upload");
             }
-        }
-        for id in frees {
-            assert!(textures.remove(&id).is_some(), "free before upload");
-        }
+        });
         (motion, clicked)
     };
 

@@ -13718,20 +13718,10 @@ mod tests {
         assert!(client::family::inspect(&state, app).is_borrowed());
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
-        let mut live_textures: std::collections::BTreeMap<egui::TextureId, [usize; 2]> =
-            std::collections::BTreeMap::new();
-        let mut consume_textures = |out: &mut egui::FullOutput| {
-            for (id, delta) in std::mem::take(&mut out.textures_delta.set) {
-                live_textures.insert(id, delta.image.size());
-            }
-            for id in std::mem::take(&mut out.textures_delta.free) {
-                live_textures.remove(&id);
-            }
-        };
-
         let mut bp = BigPicture::default();
         let mut model = sample_game_model(DetailTab::Activity);
         model.app_id = app;
@@ -13856,7 +13846,7 @@ mod tests {
                     );
                 },
             );
-            consume_textures(&mut out);
+            textures.finish(&mut out);
             result
         };
 

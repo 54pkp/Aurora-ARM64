@@ -4755,46 +4755,23 @@ mod tests {
         assert_eq!(bp.focus.current, Some(Id::unique(("family-source", key))));
 
         // 3. BlockSheet scoped Recheck across AllCopiesInUse, contradictory report, and localized layouts
-        //    (consuming egui textures_delta with a real BTreeMap consumer; ready to wire to FrameTextures).
         family.preferred = vec![(key.1, 8)];
         deliver_family(&mut state, &mut bp.manage, &family);
         w47_copy_running(&mut state, key.1, vec![hold_8, hold_9]);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         bp.set_family_copy_panel(&ctx, &state, key, true);
         let sheet = bp.manage.family_block_sheet.as_mut().unwrap();
         assert_eq!(sheet.secondary_action(&state, false), Some(BlockAction::Recheck));
         let busy_offer = sheet.recheck_offer(&state).expect("BlockSheet exposes BorrowedBusy recheck");
 
-        let mut textures = std::collections::BTreeMap::<egui::TextureId, egui::ColorImage>::new();
-        let mut consume_textures = |delta: egui::TexturesDelta| {
-            for (id, change) in delta.set {
-                let egui::ImageData::Color(patch) = change.image;
-                if let Some([ox, oy]) = change.pos {
-                    let base = textures.get_mut(&id).expect("partial texture update targets live texture");
-                    let [pw, ph] = patch.size;
-                    let [bw, bh] = base.size;
-                    assert!(ox + pw <= bw && oy + ph <= bh);
-                    for y in 0..ph {
-                        let dst = (oy + y) * bw + ox;
-                        let src = y * pw;
-                        base.pixels[dst..dst + pw].copy_from_slice(&patch.pixels[src..src + pw]);
-                    }
-                } else {
-                    textures.insert(id, (*patch).clone());
-                }
-            }
-            assert!(textures.values().all(|img| img.size[0] > 0 && img.size[1] > 0
-                && img.pixels.len() == img.size[0] * img.size[1]));
-            for id in delta.free {
-                textures.remove(&id);
-            }
-        };
+        let mut resident_ids = std::collections::BTreeSet::new();
         for lang in [i18n::Lang::English, i18n::Lang::French, i18n::Lang::Spanish, i18n::Lang::Russian, i18n::Lang::SimplifiedChinese] {
             crate::builtin::with_language(lang, || {
                 let (title, details, can_review) = sheet.presentation(&state);
                 assert!(!can_review);
                 let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     for s in [1.0_f32, 1.42, 1.5] {
                         let view = Rect::from_min_size(pos2(10.0, 10.0), vec2(760.0, 540.0));
                         let (_, measure, _, _) = block_sheet_layout_measured(view, s, 1.0, true, [48.0 * s; 2]);
@@ -4816,7 +4793,17 @@ mod tests {
                         ));
                     }
                 });
-                consume_textures(out.textures_delta);
+                textures.with_frame(&mut out, |frame, output| {
+                    resident_ids.extend(output.textures_delta.set.keys().copied());
+                    for &id in &resident_ids {
+                        let image = frame.image(id).expect("resident family-sheet texture");
+                        assert!(image.size[0] > 0 && image.size[1] > 0
+                            && image.pixels.len() == image.size[0] * image.size[1]);
+                    }
+                    for id in &output.textures_delta.free {
+                        resident_ids.remove(id);
+                    }
+                });
             });
         }
 
