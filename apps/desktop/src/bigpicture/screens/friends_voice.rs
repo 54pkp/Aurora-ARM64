@@ -3175,7 +3175,10 @@ pub(super) fn self_speaking(state: &State, scope: VoiceCallScope, call: &Call) -
 }
 
 fn speaking_input(state: &State, scope: VoiceCallScope, call: &Call) -> bool {
-    call.mic_problem.is_none() && audible_gain(state.voice_settings.input_volume)
+    // Friendship/room withdrawal can arrive before the voice State update.
+    // A retained participant sample and capture route do not outlive that grant.
+    microphone_permission_current(state, scope)
+        && call.mic_problem.is_none() && audible_gain(state.voice_settings.input_volume)
         && activity_route_current(state, scope, true)
 }
 
@@ -4687,6 +4690,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m25f_local_activity_retires_when_voice_target_withdraws_before_state() {
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, scope, _) = w40_mic_state(target);
+            // Open-mic fixture isolates the target withdrawal from PTT input.
+            state.voice_settings.push_to_talk = false;
+            state.voice_settings.readback.capture = Some((scope, 8));
+            state.voice_settings.readback.input_device.verified_route = Some((scope, "a".into()));
+            state.voice_settings.readback.output_device.verified_route = Some((scope, "a".into()));
+            let call = state.voice.call.as_mut().unwrap();
+            call.muted = false;
+            call.people.push(model::voice::Participant {
+                steam_id: session.account, talking: true, ..Default::default()
+            });
+            let speaking = |s: &State| {
+                let call = s.voice.call.as_ref().unwrap();
+                (self_speaking(s, scope, call), participant_activity(s, scope, call, &call.people[0]))
+            };
+            assert!(speaking(&state).0);
+            assert!(speaking(&state).1 == ParticipantActivity::Talking);
+
+            match target {
+                CallTarget::Friend(peer) => { state.friends.remove(&peer); }
+                CallTarget::Room { group, .. } => { state.chat_groups.remove(&group); }
+            }
+            assert!(activity_route_current(&state, scope, true), "old media route still present");
+            assert!(!microphone_permission_current(&state, scope));
+            assert!(!speaking(&state).0);
+            assert!(speaking(&state).1 == ParticipantActivity::InCall);
+            assert!(state.voice.call.as_ref().unwrap().people[0].talking,
+                "fixture retains the stale actor sample; rendering alone rejects it");
+        }
+    }
+
+    #[test]
     fn w52_direct_endpoint_fault_retry_and_reentry_never_reuse_grant_or_focus() {
         use CallPlaybackReadout::*;
         let (mut state, session, scope, view) = w40_mic_state(CallTarget::Friend(9));
@@ -5334,7 +5371,8 @@ mod tests {
     #[test]
     fn w46_voice_activity_requires_the_current_direction_and_room_receipt() {
         for target in [CallTarget::Friend(9), w36_room()] {
-            let (mut state, session, old) = w17_state(target);
+            let (mut state, session, old, _) = w40_mic_state(target);
+            state.voice_settings.push_to_talk = false;
             let own = model::voice::Participant { steam_id: session.account, talking: true,
                 ..Default::default() };
             let remote = model::voice::Participant { steam_id: 9, stream_revision: 4,
@@ -5572,7 +5610,8 @@ mod tests {
     #[test]
     fn w52_voice_listening_and_microphone_readouts_are_independent() {
         for target in [CallTarget::Friend(9), w36_room()] {
-            let (mut state, session, scope) = w17_state(target);
+            let (mut state, session, scope, _) = w40_mic_state(target);
+            state.voice_settings.push_to_talk = false;
             let own = model::voice::Participant { steam_id: session.account, talking: true,
                 ..Default::default() };
             let mut remote = model::voice::Participant { steam_id: 9, stream_revision: 4,
@@ -6829,7 +6868,8 @@ mod tests {
 
     #[test]
     fn w52_voice_default_reopen_never_borrows_the_previous_direction_proof() {
-        let (mut state, session, call) = w17_state(CallTarget::Friend(9));
+        let (mut state, session, call, _) = w40_mic_state(CallTarget::Friend(9));
+        state.voice_settings.push_to_talk = false;
         let own = model::voice::Participant { steam_id: session.account, talking: true,
             ..Default::default() };
         let peer = model::voice::Participant { steam_id: 9, stream_revision: 4, talking: true,
