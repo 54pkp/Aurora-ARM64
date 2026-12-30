@@ -229,27 +229,39 @@ impl Graph {
         }
         Some(Target { node, device_id, device_serial, ports })
     }
-    fn playback_readback(&self, target: &Target, outlet: &Node) -> Readback {
-        // A playing application can be moving to another output while both
-        // default APIs still name our inlet. A dangling playback edge neither
-        // proves a bypass nor proves that playback still traverses mono.
+    fn playback_readback(&self, target: &Target, inlet: &Node, outlet: &Node) -> Readback {
+        // The owned pair is already proven. Prove the *upstream* side as
+        // well: the default is not evidence for an independently routed app.
+        let mut nodes = BTreeMap::new();
         let mut hardware = BTreeSet::new();
         let mut players = BTreeSet::new();
-        let mut destinations = BTreeMap::new();
-        for row in self.rows.iter().filter(|r| interface(r, "Node")) {
-            let Some(node) = id(row) else { continue };
+        let mut running = BTreeSet::new();
+        let mut monitors = BTreeSet::new();
+        let mut complete = true;
+        for row in &self.rows {
             let p = props(row);
-            let class = p["media.class"].as_str().filter(|s| !s.is_empty());
-            // Duplicate node IDs have no unambiguous destination class.
-            destinations.entry(node).and_modify(|known| *known = false).or_insert(class.is_some());
-            if matches!(class, Some("Audio/Sink" | "Audio/Duplex")) && !flag(&p["node.virtual"]) {
+            if interface(row, "Port") && flag(&p["port.monitor"]) {
+                if let Some(port) = id(row) { monitors.insert(port); }
+            }
+            if !interface(row, "Node") { continue; }
+            let player = p["media.class"] == "Stream/Output/Audio";
+            let live = row["info"]["state"] == "running";
+            let Some(node) = id(row) else {
+                if player && live { complete = false; }
+                continue;
+            };
+            nodes.entry(node).and_modify(|known| *known = None).or_insert(Some(row));
+            if matches!(p["media.class"].as_str(), Some("Audio/Sink" | "Audio/Duplex"))
+                && !flag(&p["node.virtual"]) {
                 hardware.insert(node);
             }
-            if class == Some("Stream/Output/Audio") {
+            if player && node != outlet.id {
                 players.insert(node);
+                if live { running.insert(node); }
             }
         }
-        let mut readback = Readback::Confirmed;
+
+        let mut outputs: BTreeMap<u32, Vec<&Value>> = BTreeMap::new();
         for link in self.rows.iter().filter(|r| interface(r, "Link")) {
             let info = &link["info"];
             let source = integer(&info["output-node-id"]);
@@ -257,17 +269,76 @@ impl Graph {
             if sink == Some(target.node.id) {
                 if source != Some(outlet.id) { return Readback::Revoked; }
             } else if sink.is_some_and(|id| hardware.contains(&id)) {
-                // Active, paused and negotiating foreign hardware edges all
-                // disprove the graph, even if another edge is unresolved.
+                // Preserve decisive foreign hardware edges even when another
+                // destination is torn, regardless of enumeration order.
                 return Readback::Revoked;
-            } else if source.is_some_and(|id| players.contains(&id))
-                && !sink.is_some_and(|id| destinations.get(&id) == Some(&true)) {
-                // Loss of a destination during hot unplug: withdraw On for
-                // the existing bounded resample. Never select or mute here.
-                readback = Readback::Unavailable;
+            }
+            if let Some(source) = source {
+                outputs.entry(source).or_default().push(info);
             }
         }
-        readback
+
+        // Follow all witnessed playback branches to the exact inlet. An
+        // iterative walk bounds repeated work on shared filters; an unresolved
+        // branch or cycle cannot confirm, nor can it mask a definite bypass.
+        let mut work: Vec<_> = players.iter().copied()
+            .filter(|id| running.contains(id) || outputs.contains_key(id))
+            .map(|id| (id, false)).collect();
+        let mut visiting = BTreeSet::new();
+        let mut done = BTreeSet::new();
+        while let Some((node, leave)) = work.pop() {
+            if leave {
+                visiting.remove(&node);
+                done.insert(node);
+                continue;
+            }
+            if done.contains(&node) { continue; }
+            if !visiting.insert(node) {
+                complete = false;
+                continue;
+            }
+            work.push((node, true));
+            let Some(row) = nodes.get(&node).copied().flatten() else {
+                complete = false;
+                continue;
+            };
+            let p = props(row);
+            let mut has_playback_edge = false;
+            for &info in outputs.get(&node).into_iter().flatten() {
+                // A monitor tap/capture client is not an audible downstream
+                // route and cannot turn a terminal network sink into a relay.
+                if integer(&info["output-port-id"]).is_some_and(|port| monitors.contains(&port)) {
+                    continue;
+                }
+                let sink = integer(&info["input-node-id"]);
+                let class = sink.and_then(|id| nodes.get(&id).copied().flatten())
+                    .and_then(|r| props(r)["media.class"].as_str());
+                if matches!(class, Some("Stream/Input/Audio" | "Audio/Source" | "Audio/Source/Virtual")) {
+                    continue;
+                }
+                has_playback_edge = true;
+                if !matches!(info["state"].as_str(), Some("active" | "paused")) {
+                    complete = false;
+                } else if sink == Some(inlet.id) {
+                    continue; // the unique, owned generation checked by pair/owned
+                } else if let (Some(next), Some("Audio/Filter" | "Audio/Sink" | "Audio/Duplex"
+                    | "Audio/Sink/Virtual" | "Stream/Filter/Audio")) = (sink, class) {
+                    work.push((next, false));
+                } else {
+                    complete = false;
+                }
+            }
+            if !has_playback_edge {
+                if matches!(p["media.class"].as_str(), Some("Audio/Sink" | "Audio/Duplex" | "Audio/Sink/Virtual"))
+                    && flag(&p["node.network"]) {
+                    return Readback::Revoked;
+                }
+                // A running player with no link or an opaque local filter
+                // is insufficient evidence (including during a device move).
+                complete = false;
+            }
+        }
+        if complete { Readback::Confirmed } else { Readback::Unavailable }
     }
     fn any_mono(&self) -> bool {
         self.rows.iter().any(|r| interface(r,"Node")
@@ -452,7 +523,7 @@ impl Plan {
         if self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet {
             if let Some((i, o)) = graph.pair(self, pid, &self.target) {
                 if inlet == Some(&i) && outlet == Some(&o) {
-                    return graph.playback_readback(&self.target, &o);
+                    return graph.playback_readback(&self.target, &i, &o);
                 }
             }
         }
@@ -486,12 +557,12 @@ impl Plan {
             };
         }
         *saw_inlet_default = true;
-        if graph.pair(self, pid, &self.target).is_some()
-            && graph.playback_readback(&self.target, outlet) == Readback::Confirmed {
-            Readback::Confirmed
+        let playback = graph.playback_readback(&self.target, inlet, outlet);
+        if playback == Readback::Revoked || graph.pair(self, pid, &self.target).is_some() {
+            playback
         } else {
-            // Same graph and owners; permit links to settle without reasserting
-            // the default. Only an exact, complete, unbypassed route can win.
+            // The owned pair can still be settling. An explicit third-party
+            // bypass above is decisive, even if an outlet link is also torn.
             Readback::Unavailable
         }
     }
@@ -824,10 +895,10 @@ mod tests {
         let seen = graph(&rows,&p.inlet).unwrap();
         let (inlet,outlet) = seen.pair(&p,44,&p.target).unwrap();
         assert!(p.can_restore(&seen,44,Some(&inlet)));
-        assert_eq!(seen.playback_readback(&p.target,&outlet), Readback::Confirmed);
+        assert_eq!(seen.playback_readback(&p.target,&inlet,&outlet), Readback::Confirmed);
         let mut bypass = rows.clone();
         bypass.push(json!({"id":17,"type":"PipeWire:Interface:Link","info":{"output-node-id":777,"output-port-id":778,"input-node-id":5,"input-port-id":6,"state":"active"}}));
-        assert_eq!(graph(&bypass,&p.inlet).unwrap().playback_readback(&p.target,&outlet), Readback::Revoked);
+        assert_eq!(graph(&bypass,&p.inlet).unwrap().playback_readback(&p.target,&inlet,&outlet), Readback::Revoked);
         assert!(Plan::new(&seen,"second").is_none()); // no stacked loopback
         assert!(seen.pair(&p,45,&p.target).is_none());
         let mut broken = rows.clone();
@@ -958,6 +1029,86 @@ mod tests {
         }
         assert!(!authority.permits_probe());
         assert!(authority.release_target(&plan, &old, 44, Some(&i), Some(&o)).is_none());
+    }
+
+    #[test]
+    fn m29yr_mono_active_track_cannot_confirm_foreign_virtual_sink_or_gap() {
+        let mut rows = graph_rows();
+        let plan = Plan::new(&graph(&rows, "alsa_output.card.stereo").unwrap(), "coverage").unwrap();
+        create(&mut rows, &plan);
+        let prepared = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = prepared.pair(&plan, 44, &plan.target).unwrap();
+        let node = |id: u32, class: &str, state: &str| json!({
+            "id":id, "type":"PipeWire:Interface:Node", "info":{
+                "state":state,"props":{"object.serial":id*10,"node.name":format!("fixture-{id}"),"media.class":class}
+            }
+        });
+        let edge = |id:u32, src:u32, op:u32, dst:u32, ip:u32| json!({
+            "id":id,"type":"PipeWire:Interface:Link","info":{
+                "state":"active","output-node-id":src,"output-port-id":op,"input-node-id":dst,"input-port-id":ip
+            }
+        });
+        let verify = |rows:&[Value], expected| {
+            for reverse in [false, true] {
+                let mut sample = rows.to_vec();
+                if reverse { sample.reverse(); }
+                let g = graph(&sample, &plan.inlet).unwrap();
+                assert_eq!(plan.readback(Some(&g),44,Some(&inlet),Some(&outlet)), expected);
+                let mut saw = false;
+                assert_eq!(plan.activation_readback(Some(&g),44,Some(&inlet),Some(&outlet),&mut saw), expected);
+                assert!(saw);
+                assert_eq!(g.rows.iter().find(|r| id(r)==Some(24)).unwrap()
+                    ["info"]["params"]["Props"][0]["channelVolumes"], json!([0.25,0.75]));
+            }
+        };
+
+        let mut game = node(24,"Stream/Output/Audio","running");
+        game["info"]["params"]["Props"] = json!([{"channelVolumes":[0.25,0.75]}]);
+        let mut network = node(50,"Audio/Sink","running");
+        network["info"]["props"]["node.virtual"] = json!(true);
+        network["info"]["props"]["node.network"] = json!(true);
+        rows.extend([game, node(25,"Stream/Output/Audio","running"),
+            port(26,24,"FL","out"),port(27,24,"FR","out"),port(28,25,"FL","out"),port(29,25,"FR","out"),
+            edge(30,24,26,9,11),edge(31,24,27,9,12),
+            network,port(51,50,"FL","in"),port(52,50,"FR","in"),
+            node(60,"Stream/Output/Audio","idle"),node(61,"Audio/Source","running"),
+            node(62,"Stream/Input/Audio","running"),edge(63,61,64,62,65)]);
+        verify(&rows, Readback::Unavailable); // A is good, B is running but temporarily unlinked.
+        let mut quiet = rows.clone();
+        quiet.iter_mut().find(|r| id(r)==Some(25)).unwrap()["info"]["state"] = json!("idle");
+        verify(&quiet, Readback::Confirmed); // no audible B route while idle is not a gap
+        let mut current = rows.clone();
+        current.extend([edge(32,25,28,9,11),edge(33,25,29,9,12)]);
+        verify(&current, Readback::Confirmed);
+        let mut bypass = rows.clone();
+        bypass.extend([edge(32,25,28,50,51),edge(33,25,29,50,52)]);
+        verify(&bypass, Readback::Revoked); // no dangling edge needed to prove the foreign output
+        let mut tapped = bypass.clone();
+        let mut monitor = port(53,50,"FL","out");
+        monitor["info"]["props"]["port.monitor"] = json!(true);
+        tapped.extend([monitor,edge(54,50,53,9,11)]);
+        verify(&tapped, Readback::Revoked); // a copied monitor signal is not the playback route
+        bypass.push(edge(34,25,28,404,405));
+        verify(&bypass, Readback::Revoked); // a torn edge cannot mask the other destination
+        let mut authority = RestoreAuthority::default();
+        authority.published();
+        let g = graph(&bypass,&plan.inlet).unwrap();
+        authority.observe(plan.readback(Some(&g),44,Some(&inlet),Some(&outlet)));
+        let recovered = graph(&current,&plan.inlet).unwrap();
+        assert!(authority.release_target(&plan,&recovered,44,Some(&inlet),Some(&outlet)).is_none());
+
+        // A local intermediate with authoritative links into this inlet is
+        // neither a bypass nor a reason to retire the lease.
+        let mut relay = rows.clone();
+        relay.extend([node(70,"Audio/Filter","running"),port(71,70,"FL","in"),port(72,70,"FL","out"),
+            port(73,70,"FR","in"),port(74,70,"FR","out"),
+            edge(75,25,28,70,71),edge(76,25,29,70,73),edge(77,70,72,9,11),edge(78,70,74,9,12)]);
+        verify(&relay, Readback::Confirmed);
+        let mut settling = relay.clone();
+        settling.last_mut().unwrap()["info"]["state"] = json!("negotiating");
+        verify(&settling, Readback::Unavailable);
+        relay.push(edge(79,70,72,70,71)); // cyclic/insufficient proof
+        verify(&relay, Readback::Unavailable);
     }
 
     #[test]
