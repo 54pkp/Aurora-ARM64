@@ -11,11 +11,7 @@ type BuildSample = (Instant, (u64, String));
 type Volume = Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>;
 
 fn public_beta_release<'a>(app: &'a model::OwnedApp, id: AppId, name: &str) -> Option<&'a model::Branch> {
-    if id == 0 || app.app_id != id || app.is_dlc() || name.is_empty() || name.trim() != name {
-        return None;
-    }
-    let mut matches = app.branches.iter().filter(|b| b.name == name);
-    matches.next().filter(|b| !b.password && b.build_id != 0 && matches.next().is_none())
+    super::copy_update_plans::public_release_for_branch(app, id, name)
 }
 
 // A private metadata-only code check does not authorize an install. Only the
@@ -191,6 +187,19 @@ impl Probe {
         (now.saturating_duration_since(*at) < VISIBLE_FOR).then_some(value)
     }
 
+    pub(super) fn get_fresh(&self, owner: SteamId, epoch: u64, game: &InstalledGame, now: Instant) -> Option<&(u64, String)> {
+        if owner == 0 || epoch == 0 || self.owner != Some(owner) || self.epoch != epoch {
+            return None;
+        }
+        let mut matches = self.input.iter().enumerate().filter(|(_, row)| same_copy(row, game));
+        let (index, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let (at, value) = self.ready.get(index)?.as_ref()?;
+        (now.saturating_duration_since(*at) < VISIBLE_FOR).then_some(value)
+    }
+
     fn expiry_repaint_after(&self, now: Instant) -> Option<Duration> {
         self.ready.iter().flatten().filter_map(|(at, _)| {
             VISIBLE_FOR.checked_sub(now.saturating_duration_since(*at))
@@ -205,7 +214,7 @@ type UpdateRow = (AppId, String, u64, PathBuf, bool);
 // when there is no preference. A different selection belongs to Properties'
 // explicit branch-switch review, not the generic update button.
 fn generic_branch_matches(selected: &str, observed: Option<&(u64, String)>) -> bool {
-    selected.is_empty() || observed.is_some_and(|(build, branch)| *build != 0 && branch == selected)
+    super::copy_update_plans::generic_branch_matches(selected, observed)
 }
 
 // Presentation-only identity. A changed build, preference, manifest or copy
@@ -347,6 +356,9 @@ impl super::Library {
         if !live.auto_updates_enabled || live.allowed_window != Some(window) { return out; }
         let now = Instant::now();
         let probe = &self.download_builds;
+        let mut planned_apps = std::collections::HashSet::new();
+        let mut unbooked_by_app: std::collections::HashMap<AppId, Vec<PathBuf>> =
+            std::collections::HashMap::new();
         for (index, game) in probe.input.iter().enumerate() {
             let id = game.app_id;
             let pref = self.games.get(&id);
@@ -357,11 +369,22 @@ impl super::Library {
             if *installed == 0 || pref.is_some_and(|s| !s.branch.is_empty() && s.branch != *branch) { continue; }
             let Some(app) = state.apps.as_ref().and_then(|apps| apps.get(&id)).filter(|a| a.app_id == id && !a.is_dlc()) else { continue; };
             let Some(release) = client::download::auto_guard::Release::lookup(branch, &app.branches) else { continue; };
+            if game.state != InstallState::UpdateRequired && release.build_id == *installed { continue; }
             if state.held.skip_auto(id, Some(&release)) { continue; }
             let Some(volume) = probe.volumes.iter().find(|(p, _)| p == &game.library).and_then(|(_, vol)| vol.as_ref().ok()) else { continue; };
-            let timing = self.auto_queued.planned_local_time(rules.owner, rules.epoch, id, &game.library, &release, window, volume)
-                .map(super::DownloadTiming::Planned).unwrap_or(super::DownloadTiming::AvailableWindow(from, to));
-            out.insert((id, game.library.clone()), timing);
+            if let Some(at) = self.auto_queued.planned_local_time(rules.owner, rules.epoch, id, &game.library, &release, window, volume) {
+                planned_apps.insert(id);
+                out.insert((id, game.library.clone()), super::DownloadTiming::Planned(at));
+            } else {
+                unbooked_by_app.entry(id).or_default().push(game.library.clone());
+            }
+        }
+        // Only advertise an unbooked window on a copy when no sibling copy is
+        // already booked and the automatic target copy is unambiguous.
+        for (id, libs) in unbooked_by_app {
+            if !planned_apps.contains(&id) && libs.len() == 1 {
+                out.insert((id, libs[0].clone()), super::DownloadTiming::AvailableWindow(from, to));
+            }
         }
         out
     }
@@ -401,25 +424,49 @@ impl super::Library {
     pub(crate) fn games_needing_update(&mut self, ctx: &extensions::Ctx) -> Vec<(AppId, String, u64, PathBuf, bool)> {
         let state = ctx.state;
         let now = Instant::now();
-        let mut observed_rows: Vec<(UpdateRow, egui::Id)> = Vec::new();
-        let mut rows = Vec::new();
-        let push = |g: &InstalledGame| {
-            let name = state.app_name(g.app_id).unwrap_or(&g.name).to_owned();
-            (g.app_id, name, g.size_on_disk, g.library.clone(), g.state == InstallState::UpdateRequired)
+        let inventory = if !ctx.local.installations.is_empty() {
+            &ctx.local.installations
+        } else {
+            &ctx.local.games
         };
-        for g in &ctx.local.games {
-            let id = g.app_id;
-            if crate::builtin::is_soundtrack_app(&ctx.state, &ctx.local, id) {
-                continue;
+        let mut volume_ids: std::collections::HashMap<&std::path::Path, local::odin_storage::LibraryId> =
+            std::collections::HashMap::new();
+        for g in inventory {
+            if !volume_ids.contains_key(g.library.as_path())
+                && let Ok(vol) = local::odin_storage::scanned_library(&g.library)
+            {
+                volume_ids.insert(g.library.as_path(), vol);
             }
-            if state.download_queue.contains(&id)
+        }
+        let volume_of = |root: &std::path::Path| {
+            volume_ids.get(root).map(super::copy_update_plans::volume_witness)
+        };
+        let is_excluded_app = |id: AppId| {
+            crate::builtin::is_soundtrack_app(&ctx.state, &ctx.local, id)
+                || state.download_queue.contains(&id)
                 || state.download_held(id)
                 || state.held.worker().is_some_and(|(app, _)| app == id)
                 || state
                     .downloads
                     .get(&id)
                     .is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
-                || (ctx.local.incomplete_scans.contains(&g.library) && !ctx.local.libraries.contains(&g.library))
+        };
+        let mut rows = Vec::new();
+        for g in inventory {
+            let id = g.app_id;
+            if is_excluded_app(id) {
+                continue;
+            }
+            if super::copy_update_plans::validate_copy_identity(
+                inventory,
+                &ctx.local.libraries,
+                &ctx.local.incomplete_scans,
+                g,
+                true,
+                true,
+                &volume_of,
+            )
+            .is_err()
             {
                 continue;
             }
@@ -456,40 +503,55 @@ impl super::Library {
                 ctx.request_repaint_after(delay);
             }
         }
-        for (index, game) in rows.iter().enumerate() {
-            let observed = self.download_builds.get(probe_owner, probe_epoch, index, game, now);
-            let app = state.apps.as_ref().and_then(|apps| apps.get(&game.app_id));
-            let selected = self.games.get(&game.app_id).map(|settings| settings.branch.as_str()).unwrap_or("");
-            let required = game.state == InstallState::UpdateRequired;
-            // The explicit local required marker is still truthful offline,
-            // where update_controls cannot admit any action. Online, a
-            // different/unconfirmed selected branch must use Properties review.
-            if state.online() {
-                let copies = if ctx.local.installations.iter().any(|g| g.app_id == game.app_id) {
-                    &ctx.local.installations
-                } else { &ctx.local.games };
-                if !exact_beta_copy(copies, game) || ctx.local.incomplete_scans.contains(&game.library)
-                    || !generic_branch_matches(selected, observed) {
-                    continue;
-                }
-            }
-            // Compare current catalog metadata to the actual installed release,
-            // never the desired branch. Unknown is not a positive update.
-            let available = observed.is_some_and(|(build, branch)| {
-                probe_owner != 0 && *build != 0
-                    && app.and_then(|app| public_beta_release(app, game.app_id, branch))
-                        .is_some_and(|release| release.build_id != *build)
-            });
-            if required || available {
-                observed_rows.push((push(game), update_target_id(game, selected, observed, app)));
-            }
+        let probe_index: std::collections::HashMap<(AppId, &std::path::Path, &std::path::Path), usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(idx, g)| ((g.app_id, g.library.as_path(), g.install_dir.as_path()), idx))
+            .collect();
+        let plan_input = super::copy_update_plans::CopyPlanInput {
+            all_copies: inventory,
+            preferred_games: &ctx.local.games,
+            libraries: &ctx.local.libraries,
+            incomplete_scans: &ctx.local.incomplete_scans,
+            steam_root: &ctx.local.steam_root,
+            online: state.online(),
+            strict_layout: true,
+            require_volume: true,
+            allow_catalog_available: probe_owner != 0,
+        };
+        let candidates = super::copy_update_plans::plan_copy_updates(
+            &plan_input,
+            is_excluded_app,
+            |id| state.apps.as_ref().and_then(|apps| apps.get(&id)),
+            |id, fallback| state.app_name(id).unwrap_or(fallback).to_owned(),
+            |id| self.games.get(&id).map(|settings| settings.branch.as_str()).unwrap_or(""),
+            &volume_of,
+            |game| {
+                probe_index
+                    .get(&(game.app_id, game.library.as_path(), game.install_dir.as_path()))
+                    .and_then(|&idx| self.download_builds.get(probe_owner, probe_epoch, idx, game, now))
+                    .cloned()
+            },
+        );
+        let mut out = Vec::with_capacity(candidates.len());
+        let mut targets = Vec::with_capacity(candidates.len());
+        for candidate in &candidates {
+            out.push(candidate.to_update_row());
+            let target_id = probe_index
+                .get(&(candidate.app_id, candidate.library.as_path(), candidate.install_dir.as_path()))
+                .map(|&idx| {
+                    let game = rows[idx];
+                    let observed = self.download_builds.get(probe_owner, probe_epoch, idx, game, now);
+                    let app = state.apps.as_ref().and_then(|apps| apps.get(&game.app_id));
+                    let selected = self.games.get(&game.app_id).map(|s| s.branch.as_str()).unwrap_or("");
+                    egui::Id::new((
+                        update_target_id(game, selected, observed, app),
+                        candidate.receipt_fingerprint(),
+                    ))
+                })
+                .unwrap_or_else(|| candidate.receipt_fingerprint());
+            targets.push(target_id);
         }
-        observed_rows.sort_by(|(a, _), (b, _)| {
-            model::cmp_ignore_case(&a.1, &b.1)
-                .then_with(|| a.0.cmp(&b.0))
-                .then_with(|| a.3.cmp(&b.3))
-        });
-        let (out, targets): (Vec<_>, Vec<_>) = observed_rows.into_iter().unzip();
         if let Some(ctx) = egui {
             let frame = ctx.cumulative_frame_nr();
             let pass = ctx.cumulative_pass_nr();
@@ -811,5 +873,190 @@ mod tests {
         p.poll(0, 0, &[&first], later, |_| panic!("signed-out probe"));
         p.poll(8, 1, &[&first], later, |request| request.run(|_| (404, "new".into()), || later, || {}));
         assert!(p.get(8, 1, 0, &first, later).is_none());
+    }
+
+    #[test]
+    fn m29d_probe_get_fresh_and_receipt_fingerprint_track_each_copy_and_volume() {
+        let main_lib = PathBuf::from("/fixture/main");
+        let sd_lib = PathBuf::from("/run/media/player/SD1/SteamLibrary");
+        let copy_a = InstalledGame {
+            app_id: 42,
+            name: "Game".into(),
+            library: main_lib.clone(),
+            install_dir: main_lib.join("steamapps/common/Game"),
+            size_on_disk: 40_000_000_000,
+            last_updated: Some(10),
+            last_update_bytes: Some(500_000),
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::Installed,
+        };
+        let copy_b = InstalledGame {
+            library: sd_lib.clone(),
+            install_dir: sd_lib.join("steamapps/common/Game"),
+            state: InstallState::UpdateRequired,
+            ..copy_a.clone()
+        };
+        let at = Instant::now();
+        let probe = Probe {
+            owner: Some(7),
+            epoch: 3,
+            input: Arc::new(vec![copy_a.clone(), copy_b.clone()]),
+            ready: vec![
+                Some((at, (200, "public".into()))),
+                Some((at, (300, "beta".into()))),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(probe.get_fresh(7, 3, &copy_a, at), Some(&(200, "public".into())));
+        assert_eq!(probe.get_fresh(7, 3, &copy_b, at), Some(&(300, "beta".into())));
+        assert!(probe.get_fresh(7, 4, &copy_b, at).is_none());
+        assert!(probe.get_fresh(7, 3, &copy_b, at + VISIBLE_FOR).is_none());
+
+        // Duplicate entries in probe fail closed rather than picking one arbitrarily.
+        let dup_probe = Probe {
+            owner: Some(7),
+            epoch: 3,
+            input: Arc::new(vec![copy_b.clone(), copy_b.clone()]),
+            ready: vec![Some((at, (300, "beta".into()))), Some((at, (301, "beta".into())))],
+            ..Default::default()
+        };
+        assert!(dup_probe.get_fresh(7, 3, &copy_b, at).is_none());
+
+        // Candidate receipt fingerprint distinguishes volumes, preferred bit, and delta evidence.
+        let vol_a: local::odin_storage::LibraryId = serde_json::from_value(serde_json::json!({
+            "root": "/fixture/main",
+            "canonical": "/fixture/main",
+            "boot": "boot-1",
+            "mount": 11,
+            "unique_mount": 101,
+            "mount_point": "/",
+            "device": 1,
+            "root_inode": 2,
+            "apps_inode": 3,
+            "apps_device": 1
+        })).unwrap();
+        let vol_b: local::odin_storage::LibraryId = serde_json::from_value(serde_json::json!({
+            "root": "/run/media/player/SD1/SteamLibrary",
+            "canonical": "/run/media/player/SD1/SteamLibrary",
+            "boot": "boot-1",
+            "mount": 22,
+            "unique_mount": 202,
+            "mount_point": "/run/media/player/SD1",
+            "device": 9,
+            "root_inode": 4,
+            "apps_inode": 5,
+            "apps_device": 9
+        })).unwrap();
+        let cand_b = super::super::copy_update_plans::CopyUpdateCandidate {
+            app_id: 42,
+            base_title: "Game".into(),
+            display_title: "Game · Additional library · SD1".into(),
+            library: sd_lib.clone(),
+            install_dir: copy_b.install_dir.clone(),
+            volume_label: "Additional library · SD1".into(),
+            volume: Some(super::super::copy_update_plans::volume_witness(&vol_b)),
+            preferred_copy: false,
+            required: true,
+            installed_build: Some((300, "beta".into())),
+            target_build: Some(305),
+            delta_bytes: None,
+        };
+        assert_eq!(cand_b.to_update_row().2, 0);
+        let fp1 = cand_b.receipt_fingerprint();
+        let mut moved_vol = cand_b.clone();
+        moved_vol.volume = Some(super::super::copy_update_plans::volume_witness(&vol_a));
+        assert_ne!(fp1, moved_vol.receipt_fingerprint());
+        let mut pref_flipped = cand_b.clone();
+        pref_flipped.preferred_copy = true;
+        assert_ne!(fp1, pref_flipped.receipt_fingerprint());
+    }
+
+    #[test]
+    fn m29d_arm64_update_all_rejects_unmounted_duplicate_held_and_active_conflicts() {
+        let main_lib = PathBuf::from("/fixture/main");
+        let sd_lib = PathBuf::from("/run/media/player/SD1/SteamLibrary");
+        let dup_lib = PathBuf::from("/run/media/player/SD2/SteamLibrary");
+        let copy_main = InstalledGame {
+            app_id: 42,
+            name: "Game".into(),
+            library: main_lib.clone(),
+            install_dir: main_lib.join("steamapps/common/Game"),
+            size_on_disk: 10_000,
+            last_updated: Some(1),
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::UpdateRequired,
+        };
+        let copy_sd = InstalledGame {
+            library: sd_lib.clone(),
+            install_dir: sd_lib.join("steamapps/common/Game"),
+            ..copy_main.clone()
+        };
+        let copy_dup = InstalledGame {
+            app_id: 55,
+            name: "Dup".into(),
+            library: dup_lib.clone(),
+            install_dir: dup_lib.join("steamapps/common/Dup"),
+            ..copy_main.clone()
+        };
+
+        let mut lib = super::super::Library::default();
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.launch_epoch = 5;
+        state.link = client::Link::Online;
+        state.account = "fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.download_queue.push(99);
+        let mut local = local::LocalState::default();
+        local.steam_root = main_lib.clone();
+        local.libraries = vec![main_lib.clone(), dup_lib.clone()];
+        local.incomplete_scans = vec![main_lib.clone()];
+        local.games = vec![copy_main.clone(), copy_dup.clone()];
+        local.installations = vec![copy_main.clone(), copy_sd.clone(), copy_dup.clone(), copy_dup.clone()];
+
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        let outcomes = lib.queue_update_all(
+            &mut ctx,
+            &[
+                (42, "Game · Main".into(), 0, main_lib.clone(), true),
+                (42, "Game · SD1".into(), 0, sd_lib.clone(), true),
+                (55, "Dup".into(), 0, dup_lib.clone(), true),
+                (99, "Queued".into(), 0, main_lib.clone(), true),
+            ],
+        );
+        assert_eq!(
+            outcomes,
+            vec![
+                super::super::CopyUpdateOutcome::Rejected {
+                    app_id: 42,
+                    library: main_lib.clone(),
+                    reason: super::super::CopyUpdateReject::IncompleteScan,
+                },
+                super::super::CopyUpdateOutcome::Rejected {
+                    app_id: 42,
+                    library: sd_lib,
+                    reason: super::super::CopyUpdateReject::MissingMount,
+                },
+                super::super::CopyUpdateOutcome::Rejected {
+                    app_id: 55,
+                    library: dup_lib,
+                    reason: super::super::CopyUpdateReject::DuplicateOrAmbiguousCopy,
+                },
+                super::super::CopyUpdateOutcome::DeferredSameAppActive {
+                    app_id: 99,
+                    library: main_lib,
+                    active_library: None,
+                },
+            ]
+        );
+        assert!(commands.try_recv().is_err(), "rejected and deferred copies must dispatch zero Install commands");
     }
 }

@@ -18,6 +18,605 @@ pub(crate) enum DownloadTiming {
     AvailableWindow(u8, u8),
     Planned(String),
 }
+
+pub(crate) use copy_update_plans::{CopyUpdateCandidate, CopyUpdateOutcome, CopyUpdateReject};
+
+mod copy_update_plans {
+    use i18n::t;
+    use model::{AppId, InstallState, InstalledGame, OwnedApp};
+    use std::collections::HashMap;
+    use std::path::{Component, Path, PathBuf};
+
+    /// Read-only volume witness for an installed copy's library root.
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct VolumeWitness {
+        pub mount_point: PathBuf,
+        pub canonical_root: PathBuf,
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn volume_witness(id: &local::odin_storage::LibraryId) -> VolumeWitness {
+        VolumeWitness {
+            mount_point: id.mount_point().to_path_buf(),
+            canonical_root: id.canonical_root().to_path_buf(),
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum CopyUpdateReject {
+        Soundtrack,
+        HeldRequiresReview,
+        AppBusy,
+        IncompleteScan,
+        MissingMount,
+        DuplicateOrAmbiguousCopy,
+        CopyMissing,
+        BranchMismatch,
+        UnsafeDirectory,
+        TargetUnavailable,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum CopyUpdateOutcome {
+        Queued {
+            app_id: AppId,
+            library: PathBuf,
+        },
+        DeferredSameAppActive {
+            app_id: AppId,
+            library: PathBuf,
+            active_library: Option<PathBuf>,
+        },
+        Rejected {
+            app_id: AppId,
+            library: PathBuf,
+            reason: CopyUpdateReject,
+        },
+    }
+
+    /// Read-only per-installation update candidate.
+    /// Unknown update delta bytes stay `None` and never borrow `size_on_disk`
+    /// or historical `last_update_bytes`.
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct CopyUpdateCandidate {
+        pub app_id: AppId,
+        pub base_title: String,
+        pub display_title: String,
+        pub library: PathBuf,
+        pub install_dir: PathBuf,
+        pub volume_label: String,
+        pub volume: Option<VolumeWitness>,
+        pub preferred_copy: bool,
+        pub required: bool,
+        pub installed_build: Option<(u64, String)>,
+        pub target_build: Option<u64>,
+        pub delta_bytes: Option<u64>,
+    }
+
+    impl CopyUpdateCandidate {
+        /// Project onto the Downloads row tuple `(AppId, title, delta_bytes, library, required)`.
+        /// Unknown delta projects to `0` so the UI leaves the byte subtitle blank.
+        pub(crate) fn to_update_row(&self) -> (AppId, String, u64, PathBuf, bool) {
+            (
+                self.app_id,
+                self.display_title.clone(),
+                self.delta_bytes.unwrap_or(0),
+                self.library.clone(),
+                self.required,
+            )
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(super) fn receipt_fingerprint(&self) -> egui::Id {
+            egui::Id::new((
+                self.app_id,
+                &self.library,
+                &self.install_dir,
+                &self.volume_label,
+                self.volume.as_ref().map(|v| (&v.mount_point, &v.canonical_root)),
+                self.preferred_copy,
+                self.required,
+                self.installed_build.as_ref(),
+                self.target_build,
+                self.delta_bytes,
+            ))
+        }
+    }
+
+    pub(super) fn same_copy(a: &InstalledGame, b: &InstalledGame) -> bool {
+        a.app_id == b.app_id
+            && a.library == b.library
+            && a.install_dir == b.install_dir
+            && a.state == b.state
+            && a.last_updated == b.last_updated
+            && a.last_update_bytes == b.last_update_bytes
+            && a.size_on_disk == b.size_on_disk
+    }
+
+    pub(super) fn valid_copy_layout(game: &InstalledGame) -> bool {
+        if game.app_id == 0
+            || game.library.as_os_str().is_empty()
+            || game.install_dir.as_os_str().is_empty()
+            || game.library.components().any(|c| matches!(c, Component::ParentDir))
+            || game.install_dir.components().any(|c| matches!(c, Component::ParentDir))
+            || !game.library.to_str().is_some_and(|s| !s.chars().any(char::is_control))
+            || !game.install_dir.to_str().is_some_and(|s| !s.chars().any(char::is_control))
+        {
+            return false;
+        }
+        let Some(folder) = game
+            .install_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        game.install_dir == game.library.join("steamapps").join("common").join(folder)
+    }
+
+    pub(super) fn generic_branch_matches(selected: &str, observed: Option<&(u64, String)>) -> bool {
+        selected.is_empty()
+            || observed.is_some_and(|(build, branch)| *build != 0 && branch == selected)
+    }
+
+    pub(super) fn public_release_for_branch<'a>(
+        app: &'a OwnedApp,
+        id: AppId,
+        name: &str,
+    ) -> Option<&'a model::Branch> {
+        if id == 0 || app.app_id != id || app.is_dlc() || name.is_empty() || name.trim() != name {
+            return None;
+        }
+        let mut matches = app.branches.iter().filter(|b| b.name == name);
+        matches
+            .next()
+            .filter(|b| !b.password && b.build_id != 0 && matches.next().is_none())
+    }
+
+    pub(super) fn validate_copy_identity(
+        all_copies: &[InstalledGame],
+        libraries: &[PathBuf],
+        incomplete_scans: &[PathBuf],
+        target: &InstalledGame,
+        strict_layout: bool,
+        require_volume: bool,
+        volume_of: &impl Fn(&Path) -> Option<VolumeWitness>,
+    ) -> Result<Option<VolumeWitness>, CopyUpdateReject> {
+        if target.app_id == 0 {
+            return Err(CopyUpdateReject::CopyMissing);
+        }
+        if incomplete_scans.iter().any(|p| p == &target.library) {
+            return Err(CopyUpdateReject::IncompleteScan);
+        }
+        if !libraries.iter().any(|p| p == &target.library) {
+            return Err(CopyUpdateReject::MissingMount);
+        }
+        if strict_layout && !valid_copy_layout(target) {
+            return Err(CopyUpdateReject::UnsafeDirectory);
+        }
+        let mut same_app_hits = all_copies.iter().filter(|row| {
+            row.app_id == target.app_id
+                && (row.library == target.library || row.install_dir == target.install_dir)
+        });
+        if !same_app_hits.next().is_some_and(|row| same_copy(row, target))
+            || same_app_hits.next().is_some()
+        {
+            return Err(CopyUpdateReject::DuplicateOrAmbiguousCopy);
+        }
+        if all_copies
+            .iter()
+            .any(|row| row.app_id != target.app_id && row.install_dir == target.install_dir)
+        {
+            return Err(CopyUpdateReject::DuplicateOrAmbiguousCopy);
+        }
+        let volume = volume_of(&target.library);
+        if require_volume && volume.is_none() {
+            return Err(CopyUpdateReject::MissingMount);
+        }
+        if let Some(ref vol) = volume {
+            let target_folder = target.install_dir.file_name();
+            for row in all_copies {
+                if row.app_id == target.app_id && row.library != target.library {
+                    if let Some(other_vol) = volume_of(&row.library)
+                        && other_vol.canonical_root == vol.canonical_root
+                        && other_vol.mount_point == vol.mount_point
+                    {
+                        return Err(CopyUpdateReject::DuplicateOrAmbiguousCopy);
+                    }
+                } else if row.app_id != target.app_id
+                    && target_folder.is_some()
+                    && row.install_dir.file_name() == target_folder
+                    && let Some(other_vol) = volume_of(&row.library)
+                    && other_vol.canonical_root == vol.canonical_root
+                    && other_vol.mount_point == vol.mount_point
+                {
+                    return Err(CopyUpdateReject::DuplicateOrAmbiguousCopy);
+                }
+            }
+        }
+        Ok(volume)
+    }
+
+    pub(super) fn resolve_exact_copy<'a>(
+        all_copies: &'a [InstalledGame],
+        libraries: &[PathBuf],
+        incomplete_scans: &[PathBuf],
+        app_id: AppId,
+        library: &Path,
+        strict_layout: bool,
+        require_volume: bool,
+        volume_of: &impl Fn(&Path) -> Option<VolumeWitness>,
+    ) -> Result<(&'a InstalledGame, Option<VolumeWitness>), CopyUpdateReject> {
+        if incomplete_scans.iter().any(|p| p == library) {
+            return Err(CopyUpdateReject::IncompleteScan);
+        }
+        if !libraries.iter().any(|p| p == library) {
+            return Err(CopyUpdateReject::MissingMount);
+        }
+        let mut matches = all_copies
+            .iter()
+            .filter(|g| g.app_id == app_id && g.library == library);
+        let Some(copy) = matches.next() else {
+            return Err(CopyUpdateReject::CopyMissing);
+        };
+        if matches.next().is_some() {
+            return Err(CopyUpdateReject::DuplicateOrAmbiguousCopy);
+        }
+        let volume = validate_copy_identity(
+            all_copies,
+            libraries,
+            incomplete_scans,
+            copy,
+            strict_layout,
+            require_volume,
+            volume_of,
+        )?;
+        Ok((copy, volume))
+    }
+
+    fn sanitized_component(path: &Path) -> Option<&str> {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && !n.chars().any(char::is_control))
+    }
+
+    pub(super) fn base_volume_label(
+        library: &Path,
+        steam_root: &Path,
+        mount_point: Option<&Path>,
+    ) -> String {
+        let role = if !steam_root.as_os_str().is_empty() && library == steam_root {
+            t!("Main library")
+        } else {
+            t!("Additional library")
+        };
+        match mount_point.and_then(sanitized_component) {
+            Some(name) => format!("{role} · {name}"),
+            None => role.into(),
+        }
+    }
+
+    fn disambiguate_path_tail(library: &Path, depth: usize) -> String {
+        let parts: Vec<&str> = library
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => s.to_str().filter(|s| !s.is_empty() && !s.chars().any(char::is_control)),
+                _ => None,
+            })
+            .collect();
+        if parts.is_empty() {
+            return String::new();
+        }
+        let start = parts.len().saturating_sub(depth.max(1));
+        parts[start..].join("/")
+    }
+
+    pub(super) fn volume_labels_for_app(
+        copies: &[(&Path, Option<&Path>)],
+        steam_root: &Path,
+    ) -> HashMap<PathBuf, String> {
+        let mut labels: Vec<(PathBuf, String)> = copies
+            .iter()
+            .map(|(lib, mount)| ((*lib).to_path_buf(), base_volume_label(lib, steam_root, *mount)))
+            .collect();
+        let count_collisions = |items: &[(PathBuf, String)]| {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for (_, label) in items {
+                *counts.entry(label.as_str()).or_insert(0) += 1;
+            }
+            counts
+                .into_iter()
+                .filter(|(_, count)| *count > 1)
+                .map(|(label, _)| label.to_owned())
+                .collect::<Vec<_>>()
+        };
+        for depth in [1usize, 2, 4, usize::MAX] {
+            let collisions = count_collisions(&labels);
+            if collisions.is_empty() {
+                break;
+            }
+            for (lib, label) in &mut labels {
+                if collisions.iter().any(|c| c == label) {
+                    let base = copies
+                        .iter()
+                        .find(|(p, _)| *p == lib.as_path())
+                        .map(|(p, m)| base_volume_label(p, steam_root, *m))
+                        .unwrap_or_else(|| label.clone());
+                    let tail = disambiguate_path_tail(lib, depth);
+                    if !tail.is_empty() && !base.ends_with(&tail) {
+                        *label = format!("{base} · {tail}");
+                    }
+                }
+            }
+        }
+        labels.into_iter().collect()
+    }
+
+    pub(super) fn format_update_row_title(
+        base_title: &str,
+        volume_label: &str,
+        include_volume: bool,
+    ) -> String {
+        if !include_volume || volume_label.is_empty() {
+            base_title.to_owned()
+        } else if base_title.trim().is_empty() {
+            volume_label.to_owned()
+        } else {
+            format!("{base_title} · {volume_label}")
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct CopyPlanInput<'a> {
+        pub all_copies: &'a [InstalledGame],
+        pub preferred_games: &'a [InstalledGame],
+        pub libraries: &'a [PathBuf],
+        pub incomplete_scans: &'a [PathBuf],
+        pub steam_root: &'a Path,
+        pub online: bool,
+        pub strict_layout: bool,
+        pub require_volume: bool,
+        pub allow_catalog_available: bool,
+    }
+
+    pub(super) fn plan_copy_updates<'a, 'b, 'c>(
+        input: &CopyPlanInput<'a>,
+        is_excluded_app: impl Fn(AppId) -> bool,
+        app_info: impl Fn(AppId) -> Option<&'b OwnedApp>,
+        app_name: impl Fn(AppId, &str) -> String,
+        selected_branch: impl Fn(AppId) -> &'c str,
+        volume_of: &impl Fn(&Path) -> Option<VolumeWitness>,
+        mut observed_build: impl FnMut(&InstalledGame) -> Option<(u64, String)>,
+    ) -> Vec<CopyUpdateCandidate> {
+        let mut total_copies: HashMap<AppId, usize> = HashMap::new();
+        let mut app_volume_inputs: HashMap<AppId, Vec<(&Path, Option<PathBuf>)>> = HashMap::new();
+        for g in input.all_copies {
+            *total_copies.entry(g.app_id).or_insert(0) += 1;
+            let mount = volume_of(&g.library).map(|v| v.mount_point);
+            let entries = app_volume_inputs.entry(g.app_id).or_default();
+            if !entries.iter().any(|(lib, _)| *lib == g.library.as_path()) {
+                entries.push((g.library.as_path(), mount));
+            }
+        }
+        let app_labels: HashMap<AppId, HashMap<PathBuf, String>> = app_volume_inputs
+            .iter()
+            .map(|(&id, list)| {
+                let refs: Vec<(&Path, Option<&Path>)> =
+                    list.iter().map(|(lib, m)| (*lib, m.as_deref())).collect();
+                (id, volume_labels_for_app(&refs, input.steam_root))
+            })
+            .collect();
+
+        let mut candidates = Vec::new();
+        for game in input.all_copies {
+            let id = game.app_id;
+            if is_excluded_app(id)
+                || !matches!(game.state, InstallState::Installed | InstallState::UpdateRequired)
+            {
+                continue;
+            }
+            let Ok(volume) = validate_copy_identity(
+                input.all_copies,
+                input.libraries,
+                input.incomplete_scans,
+                game,
+                input.strict_layout,
+                input.require_volume,
+                volume_of,
+            ) else {
+                continue;
+            };
+            let observed = observed_build(game);
+            let selected = selected_branch(id);
+            let required = game.state == InstallState::UpdateRequired;
+            if input.online && !generic_branch_matches(selected, observed.as_ref()) {
+                continue;
+            }
+            let app = app_info(id);
+            let target_build = observed.as_ref().and_then(|(build, branch)| {
+                (*build != 0)
+                    .then(|| {
+                        app.and_then(|a| public_release_for_branch(a, id, branch))
+                            .map(|r| r.build_id)
+                    })
+                    .flatten()
+            });
+            let available = input.allow_catalog_available
+                && observed
+                    .as_ref()
+                    .zip(target_build)
+                    .is_some_and(|((build, _), latest)| *build != 0 && latest != *build);
+            if required || available {
+                let base_title = app_name(id, &game.name);
+                let volume_label = app_labels
+                    .get(&id)
+                    .and_then(|map| map.get(&game.library))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        base_volume_label(
+                            &game.library,
+                            input.steam_root,
+                            volume.as_ref().map(|v| v.mount_point.as_path()),
+                        )
+                    });
+                let include_volume = total_copies.get(&id).copied().unwrap_or(0) > 1
+                    || (!input.steam_root.as_os_str().is_empty()
+                        && game.library.as_path() != input.steam_root);
+                let display_title =
+                    format_update_row_title(&base_title, &volume_label, include_volume);
+                let preferred_copy = input.preferred_games.iter().any(|p| same_copy(p, game));
+                candidates.push(CopyUpdateCandidate {
+                    app_id: id,
+                    base_title,
+                    display_title,
+                    library: game.library.clone(),
+                    install_dir: game.install_dir.clone(),
+                    volume_label,
+                    volume,
+                    preferred_copy,
+                    required,
+                    installed_build: observed,
+                    target_build,
+                    delta_bytes: None,
+                });
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            model::cmp_ignore_case(&a.base_title, &b.base_title)
+                .then_with(|| a.app_id.cmp(&b.app_id))
+                .then_with(|| b.preferred_copy.cmp(&a.preferred_copy))
+                .then_with(|| b.required.cmp(&a.required))
+                .then_with(|| {
+                    (a.library.as_path() != input.steam_root)
+                        .cmp(&(b.library.as_path() != input.steam_root))
+                })
+                .then_with(|| a.library.cmp(&b.library))
+                .then_with(|| a.install_dir.cmp(&b.install_dir))
+        });
+        candidates
+    }
+
+    /// Explicit automatic-update copy selection policy for one AppID:
+    /// - At most ONE copy per AppID (never bypasses the single-writer queue).
+    /// - Never implicitly switches a copy whose installed branch differs from `selected_branch`.
+    /// - Preferred copy wins whenever it is valid, branch-compatible, and due.
+    /// - Explicit exception: when preferred is not due (up-to-date, unmounted,
+    ///   branch-incompatible, or ambiguous) and exactly one other valid copy is due,
+    ///   update that unique copy.
+    /// - If two or more non-preferred copies are due, fail closed (`AmbiguousNonPreferred`).
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum AutoCopySelection<'a> {
+        None,
+        Preferred(&'a InstalledGame),
+        ExceptionUnique(&'a InstalledGame),
+        AmbiguousNonPreferred,
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    impl<'a> AutoCopySelection<'a> {
+        pub(super) fn selected(self) -> Option<&'a InstalledGame> {
+            match self {
+                Self::Preferred(g) | Self::ExceptionUnique(g) => Some(g),
+                Self::None | Self::AmbiguousNonPreferred => None,
+            }
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_automatic_update_copy<'a>(
+        all_copies: &'a [InstalledGame],
+        preferred: Option<&InstalledGame>,
+        libraries: &[PathBuf],
+        incomplete_scans: &[PathBuf],
+        app_id: AppId,
+        selected_branch: &str,
+        app: Option<&OwnedApp>,
+        strict_layout: bool,
+        require_volume: bool,
+        volume_of: &impl Fn(&Path) -> Option<VolumeWitness>,
+        read_build: &mut impl FnMut(&InstalledGame) -> Option<(u64, String)>,
+        is_release_skipped: &impl Fn(&str, u64) -> bool,
+    ) -> AutoCopySelection<'a> {
+        let mut due: Vec<&'a InstalledGame> = Vec::new();
+        for g in all_copies.iter().filter(|g| g.app_id == app_id) {
+            if !matches!(g.state, InstallState::Installed | InstallState::UpdateRequired) {
+                continue;
+            }
+            if validate_copy_identity(
+                all_copies,
+                libraries,
+                incomplete_scans,
+                g,
+                strict_layout,
+                require_volume,
+                volume_of,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let observed = read_build(g);
+            if !selected_branch.is_empty()
+                && !observed
+                    .as_ref()
+                    .is_some_and(|(build, branch)| *build != 0 && branch == selected_branch)
+            {
+                continue;
+            }
+            let copy_due = match g.state {
+                InstallState::UpdateRequired => {
+                    if let Some((build, branch)) = observed.as_ref().filter(|(b, _)| *b != 0) {
+                        let eff_branch = if !selected_branch.is_empty() {
+                            selected_branch
+                        } else {
+                            branch.as_str()
+                        };
+                        match app.and_then(|a| public_release_for_branch(a, app_id, eff_branch)) {
+                            Some(rel) => !is_release_skipped(eff_branch, rel.build_id),
+                            None => *build != 0,
+                        }
+                    } else {
+                        true
+                    }
+                }
+                InstallState::Installed => observed.as_ref().is_some_and(|(build, branch)| {
+                    if *build == 0 {
+                        return false;
+                    }
+                    let eff_branch = if !selected_branch.is_empty() {
+                        selected_branch
+                    } else {
+                        branch.as_str()
+                    };
+                    app.and_then(|a| public_release_for_branch(a, app_id, eff_branch))
+                        .is_some_and(|rel| {
+                            rel.build_id != *build && !is_release_skipped(eff_branch, rel.build_id)
+                        })
+                }),
+                InstallState::Downloading | InstallState::Unknown => false,
+            };
+            if copy_due {
+                due.push(g);
+            }
+        }
+        if let Some(pref_due) =
+            preferred.and_then(|pref| due.iter().copied().find(|g| same_copy(g, pref)))
+        {
+            return AutoCopySelection::Preferred(pref_due);
+        }
+        match due.as_slice() {
+            [] => AutoCopySelection::None,
+            [only] => AutoCopySelection::ExceptionUnique(only),
+            _ => AutoCopySelection::AmbiguousNonPreferred,
+        }
+    }
+}
 #[path = "library_news.rs"]
 mod news;
 #[path = "library_sort.rs"]
@@ -3622,6 +4221,9 @@ pub struct Library {
     auto_queued: client::download::AutomaticUpdateBook,
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     auto_queued: BTreeSet<AppId>,
+    /// Manual update requests dispatched in the current frame window so
+    /// multi-copy "Update all" preserves the actor's per-AppID single-writer queue.
+    update_dispatch_inflight: HashMap<AppId, (SteamId, u64, u64, PathBuf)>,
     /// Games whose cloud usage was looked up this session.
     cloud_checked: BTreeSet<AppId>,
     /// A right-click menu choice, applied after the frame's drawing.
@@ -3850,6 +4452,21 @@ impl Extension for Library {
                     ctx.toast(t!("The request could not be sent. Review the changes and try again."));
                 }
             }
+        }
+
+        match event {
+            client::Event::DownloadFinished { app_id, .. } => {
+                self.update_dispatch_inflight.remove(app_id);
+            }
+            client::Event::LoggedIn { .. }
+            | client::Event::LoggedOut { .. }
+            | client::Event::LoginFailed(_)
+            | client::Event::ConnectionError { .. }
+            | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })
+            | client::Event::LaunchEpoch { .. } => {
+                self.update_dispatch_inflight.clear();
+            }
+            _ => {}
         }
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5465,40 +6082,122 @@ impl Library {
                 }
             }
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut due: Vec<(AppId, std::path::PathBuf)> = {
+            let inventory = if !ctx.local.installations.is_empty() {
+                &ctx.local.installations
+            } else {
+                &ctx.local.games
+            };
+            let mut app_ids: Vec<AppId> = Vec::new();
+            for g in ctx.local.games.iter().chain(inventory.iter()) {
+                if !app_ids.contains(&g.app_id) {
+                    app_ids.push(g.app_id);
+                }
+            }
+            let probe_now = std::time::Instant::now();
+            let mut volume_ids: HashMap<&std::path::Path, local::odin_storage::LibraryId> =
+                HashMap::new();
+            for g in inventory {
+                if !volume_ids.contains_key(g.library.as_path())
+                    && let Ok(vol) = local::odin_storage::scanned_library(&g.library)
+                {
+                    volume_ids.insert(g.library.as_path(), vol);
+                }
+            }
+            let volume_of = |root: &std::path::Path| {
+                volume_ids.get(root).map(copy_update_plans::volume_witness)
+            };
+            let mut selected_due = Vec::new();
+            for id in app_ids {
+                // Soundtracks are not games to update through the game pipeline.
+                if is_soundtrack_app(ctx, id) {
+                    continue;
+                }
+                if !Self::automatic_update_admitted(
+                    flags.auto_updates,
+                    self.games.get(&id).map_or(0, |s| s.auto_update),
+                    self.default_auto_updates,
+                ) {
+                    continue;
+                }
+                if ctx.state.download_queue.contains(&id)
+                    || ctx.state.held.has(id)
+                    || ctx.state.held.unreadable
+                    || ctx.state.downloads.get(&id).is_some_and(|d| {
+                        !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)
+                    })
+                {
+                    continue;
+                }
+                let preferred = ctx.local.games.iter().find(|g| g.app_id == id);
+                let selected_branch = self
+                    .games
+                    .get(&id)
+                    .map(|s| s.branch.as_str())
+                    .unwrap_or("");
+                let app = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
+                let has_skip = ctx.state.held.has_skip(id);
+                let mut read_build = |g: &InstalledGame| -> Option<(u64, String)> {
+                    if let Some(observed) = self.download_builds.get_fresh(
+                        ctx.state.steam_id,
+                        ctx.state.launch_epoch,
+                        g,
+                        probe_now,
+                    ) {
+                        return Some(observed.clone());
+                    }
+                    // Read disk manifest only when required for branch/skip safety;
+                    // never perform blanket blocking disk I/O across every installed app.
+                    if (g.state == model::InstallState::UpdateRequired
+                        && (!selected_branch.is_empty() || has_skip))
+                        || (g.state == model::InstallState::Installed && has_skip)
+                    {
+                        Some(local::manage::installed_build(g))
+                    } else {
+                        None
+                    }
+                };
+                let is_skipped = |branch: &str, build_id: u64| {
+                    let release = client::download::auto_guard::Release {
+                        branch: branch.to_owned(),
+                        build_id,
+                    };
+                    ctx.state.held.skip_auto(id, Some(&release))
+                };
+                if let Some(chosen) = copy_update_plans::select_automatic_update_copy(
+                    inventory,
+                    preferred,
+                    &ctx.local.libraries,
+                    &ctx.local.incomplete_scans,
+                    id,
+                    selected_branch,
+                    app,
+                    true,
+                    true,
+                    &volume_of,
+                    &mut read_build,
+                    &is_skipped,
+                )
+                .selected()
+                {
+                    selected_due.push((id, chosen.library.clone()));
+                }
+            }
+            selected_due
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let mut due: Vec<(AppId, std::path::PathBuf)> = ctx
             .local
             .games
             .iter()
             // Soundtracks are not games to update through the game pipeline.
             .filter(|g| !is_soundtrack_app(ctx, g.app_id))
-            .filter(|g| {
-                if g.state == model::InstallState::UpdateRequired { return true; }
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if g.state == model::InstallState::Installed && ctx.state.held.has_skip(g.app_id) {
-                    // A canceled update can leave StateFlags at Installed.
-                    // Compare this installation with its exact configured branch.
-                    let (build, installed) = local::manage::installed_build(g);
-                    let branch = self.games.get(&g.app_id).map(|s| s.branch.as_str())
-                        .filter(|s| !s.is_empty()).unwrap_or(&installed);
-                    let next = ctx.state.apps.as_ref().and_then(|a| a.get(&g.app_id))
-                        .and_then(|app| client::download::auto_guard::Release::lookup(branch, &app.branches));
-                    return build != 0 && next.is_some_and(|r| r.build_id != build || r.branch != installed);
-                }
-                false
-            })
+            .filter(|g| g.state == model::InstallState::UpdateRequired)
             .filter(|g| Self::automatic_update_admitted(flags.auto_updates,
                 self.games.get(&g.app_id).map_or(0, |s| s.auto_update), self.default_auto_updates))
             .filter(|g| !ctx.state.download_queue.contains(&g.app_id))
-            .filter(|g| {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                {
-                    !ctx.state.held.has(g.app_id) && !ctx.state.held.unreadable &&
-                        ctx.state.downloads.get(&g.app_id).is_none_or(|d|
-                            matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
-                }
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                { !ctx.state.downloads.contains_key(&g.app_id) && self.auto_queued.insert(g.app_id) }
-            })
+            .filter(|g| !ctx.state.downloads.contains_key(&g.app_id) && self.auto_queued.insert(g.app_id))
             .map(|g| (g.app_id, g.library.clone()))
             .collect();
         self.prioritize_updates(&mut due);
@@ -8730,12 +9429,49 @@ impl Library {
         }
         let installed = ctx.local.games.iter().find(|g| g.app_id == id && library.as_ref().is_none_or(|root| &g.library == root));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let installed = match library.as_ref() {
-            Some(root) if !automatic && selection.is_none() && ctx.local.installations.iter().any(|g| g.app_id == id) => {
-                let mut copies = ctx.local.installations.iter().filter(|g| g.app_id == id && &g.library == root);
-                copies.next().filter(|_| copies.next().is_none())
+        let installed_result: Result<Option<&InstalledGame>, &'static str> = match library.as_ref() {
+            Some(root) if selection.is_none() => {
+                let inventory = if ctx.local.installations.iter().any(|g| g.app_id == id) {
+                    &ctx.local.installations
+                } else {
+                    &ctx.local.games
+                };
+                match copy_update_plans::resolve_exact_copy(
+                    inventory,
+                    &ctx.local.libraries,
+                    &ctx.local.incomplete_scans,
+                    id,
+                    root,
+                    true,
+                    true,
+                    &|p| local::odin_storage::scanned_library(p).ok().map(copy_update_plans::volume_witness),
+                ) {
+                    Ok((copy, _)) => Ok(Some(copy)),
+                    Err(CopyUpdateReject::IncompleteScan | CopyUpdateReject::DuplicateOrAmbiguousCopy) => {
+                        Err(t!("The library changed. Review your selection and try again."))
+                    }
+                    Err(CopyUpdateReject::MissingMount) => Err(install_storage::message(
+                        local::odin_storage::scanned_library(root)
+                            .err()
+                            .unwrap_or(local::odin_storage::StorageError::Unavailable),
+                    )),
+                    Err(CopyUpdateReject::UnsafeDirectory) => {
+                        Err(install_storage::message(local::odin_storage::StorageError::UnsafeDirectory))
+                    }
+                    Err(_) => Err(install_storage::message(local::odin_storage::StorageError::GameMissing)),
+                }
             }
-            _ => installed,
+            _ => Ok(installed),
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let installed = match installed_result {
+            Ok(copy) => copy,
+            Err(reason) => {
+                if !automatic {
+                    ctx.toast(reason);
+                }
+                return false;
+            }
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
@@ -8754,10 +9490,15 @@ impl Library {
         if automatic {
             let next = owned.and_then(|app| client::download::auto_guard::Release::lookup(&branch, &app.branches));
             if ctx.state.held.skip_auto(id, next.as_ref()) || self.auto_queued.seen(id, &next) { return false; }
-            if s.branch.is_empty() && ctx.state.held.has_skip(id) {
-                let Some(game) = installed else { return false };
+            let Some(game) = installed else { return false };
+            if !s.branch.is_empty() || ctx.state.held.has_skip(id) {
                 let (build, installed_branch) = local::manage::installed_build(game);
-                if build == 0 || branch != installed_branch { return false; }
+                if !s.branch.is_empty() && (build == 0 || installed_branch != s.branch) {
+                    return false;
+                }
+                if s.branch.is_empty() && ctx.state.held.has_skip(id) && (build == 0 || branch != installed_branch) {
+                    return false;
+                }
             }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8786,7 +9527,9 @@ impl Library {
             match attempt() {
                 Ok(value) => value,
                 Err(reason) => {
-                    ctx.toast(reason);
+                    if !automatic {
+                        ctx.toast(reason);
+                    }
                     return false;
                 }
             }
@@ -14704,6 +15447,735 @@ mod themed_library_tests {
         assert_eq!(due, [(4, "main".into()), (2, "sd".into()), (3, "sd".into()), (1, "main".into())]);
     }
 
+    fn m29d_copy(
+        app_id: AppId,
+        name: &str,
+        library: &str,
+        folder: &str,
+        state: model::InstallState,
+        size_on_disk: u64,
+        last_update_bytes: Option<u64>,
+    ) -> InstalledGame {
+        let lib = PathBuf::from(library);
+        InstalledGame {
+            app_id,
+            name: name.into(),
+            install_dir: lib.join("steamapps").join("common").join(folder),
+            library: lib,
+            size_on_disk,
+            last_updated: Some(1_700_000_000),
+            last_update_bytes,
+            last_played: None,
+            playtime_minutes: None,
+            state,
+        }
+    }
+
+    fn m29d_app(app_id: AppId, name: &str, branches: &[(&str, u64)]) -> model::OwnedApp {
+        model::OwnedApp {
+            app_id,
+            name: name.into(),
+            branches: branches
+                .iter()
+                .map(|(b, build_id)| model::Branch {
+                    name: (*b).into(),
+                    build_id: *build_id,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn m29d_witness(mount: &str, canonical: &str) -> copy_update_plans::VolumeWitness {
+        copy_update_plans::VolumeWitness {
+            mount_point: PathBuf::from(mount),
+            canonical_root: PathBuf::from(canonical),
+        }
+    }
+
+    #[test]
+    fn m29d_two_libraries_primary_current_secondary_outdated_and_auto_policy() {
+        let main_lib = "/fixture/main";
+        let sd1_lib = "/run/media/player/SD1/SteamLibrary";
+        let sd2_lib = "/run/media/player/SD2/SteamLibrary";
+        let copy_a = m29d_copy(42, "Half-Life 2", main_lib, "Half-Life 2", model::InstallState::Installed, 18_000_000_000, Some(500_000_000));
+        let copy_b_req = m29d_copy(42, "Half-Life 2", sd1_lib, "Half-Life 2", model::InstallState::UpdateRequired, 18_000_000_000, Some(250_000_000));
+        let copy_b_old = m29d_copy(42, "Half-Life 2", sd1_lib, "Half-Life 2", model::InstallState::Installed, 18_000_000_000, None);
+        let copy_c_old = m29d_copy(42, "Half-Life 2", sd2_lib, "Half-Life 2", model::InstallState::UpdateRequired, 18_000_000_000, None);
+        let app = m29d_app(42, "Half-Life 2", &[("public", 200)]);
+        let libs = vec![PathBuf::from(main_lib), PathBuf::from(sd1_lib), PathBuf::from(sd2_lib)];
+        let vol = |p: &std::path::Path| -> Option<copy_update_plans::VolumeWitness> {
+            match p.to_str() {
+                Some("/fixture/main") => Some(m29d_witness("/", "/fixture/main")),
+                Some("/run/media/player/SD1/SteamLibrary") => Some(m29d_witness("/run/media/player/SD1", "/run/media/player/SD1/SteamLibrary")),
+                Some("/run/media/player/SD2/SteamLibrary") => Some(m29d_witness("/run/media/player/SD2", "/run/media/player/SD2/SteamLibrary")),
+                _ => None,
+            }
+        };
+
+        // Case 1: Primary A is up-to-date (build 200), secondary B has UpdateRequired.
+        let all = vec![copy_a.clone(), copy_b_req.clone()];
+        let preferred = vec![copy_a.clone()];
+        let input = copy_update_plans::CopyPlanInput {
+            all_copies: &all,
+            preferred_games: &preferred,
+            libraries: &libs,
+            incomplete_scans: &[],
+            steam_root: std::path::Path::new(main_lib),
+            online: true,
+            strict_layout: true,
+            require_volume: true,
+            allow_catalog_available: true,
+        };
+        let planned = copy_update_plans::plan_copy_updates(
+            &input,
+            |_| false,
+            |id| (id == 42).then_some(&app),
+            |_, fallback| fallback.to_owned(),
+            |_| "",
+            &vol,
+            |g| {
+                if g.library == std::path::Path::new(main_lib) {
+                    Some((200, "public".into()))
+                } else {
+                    Some((150, "public".into()))
+                }
+            },
+        );
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].library, PathBuf::from(sd1_lib));
+        assert!(!planned[0].preferred_copy);
+        assert!(planned[0].required);
+        assert!(planned[0].volume_label.contains("SD1"), "volume_label={}", planned[0].volume_label);
+        assert!(planned[0].display_title.contains("Half-Life 2") && planned[0].display_title.contains("SD1"));
+        assert_eq!(planned[0].delta_bytes, None);
+        assert_eq!(planned[0].to_update_row().2, 0);
+
+        // Automatic policy: primary A current, unique secondary B due -> explicit exception selects B.
+        let auto_b = copy_update_plans::select_automatic_update_copy(
+            &all,
+            Some(&copy_a),
+            &libs,
+            &[],
+            42,
+            "",
+            Some(&app),
+            true,
+            true,
+            &vol,
+            &mut |g| Some(if g.library == std::path::Path::new(main_lib) { (200, "public".into()) } else { (150, "public".into()) }),
+            &|_, _| false,
+        );
+        assert_eq!(auto_b, copy_update_plans::AutoCopySelection::ExceptionUnique(&all[1]));
+
+        // Case 2: Primary A current, secondary B is Installed at older build 150 (not UpdateRequired).
+        let all_old = vec![copy_a.clone(), copy_b_old.clone()];
+        let input_old = copy_update_plans::CopyPlanInput { all_copies: &all_old, ..input };
+        let planned_old = copy_update_plans::plan_copy_updates(
+            &input_old,
+            |_| false,
+            |id| (id == 42).then_some(&app),
+            |_, fallback| fallback.to_owned(),
+            |_| "",
+            &vol,
+            |g| Some(if g.library == std::path::Path::new(main_lib) { (200, "public".into()) } else { (150, "public".into()) }),
+        );
+        assert_eq!(planned_old.len(), 1);
+        assert_eq!(planned_old[0].library, PathBuf::from(sd1_lib));
+        assert!(!planned_old[0].required);
+        assert_eq!(planned_old[0].target_build, Some(200));
+        assert_eq!(planned_old[0].to_update_row().2, 0);
+
+        // Case 3: Both A and B outdated -> preferred A ordered first, distinct volume labels, auto picks Preferred(A).
+        let planned_both = copy_update_plans::plan_copy_updates(
+            &input,
+            |_| false,
+            |id| (id == 42).then_some(&app),
+            |_, fallback| fallback.to_owned(),
+            |_| "",
+            &vol,
+            |_| Some((150, "public".into())),
+        );
+        assert_eq!(planned_both.len(), 2);
+        assert_eq!(planned_both[0].library, PathBuf::from(main_lib));
+        assert!(planned_both[0].preferred_copy);
+        assert_eq!(planned_both[1].library, PathBuf::from(sd1_lib));
+        assert!(!planned_both[1].preferred_copy);
+        assert_ne!(planned_both[0].volume_label, planned_both[1].volume_label);
+        assert_ne!(planned_both[0].display_title, planned_both[1].display_title);
+
+        let auto_pref = copy_update_plans::select_automatic_update_copy(
+            &all,
+            Some(&copy_a),
+            &libs,
+            &[],
+            42,
+            "",
+            Some(&app),
+            true,
+            true,
+            &vol,
+            &mut |_| Some((150, "public".into())),
+            &|_, _| false,
+        );
+        assert_eq!(auto_pref, copy_update_plans::AutoCopySelection::Preferred(&all[0]));
+
+        // Case 4: Primary A current, TWO non-preferred copies (B and C) due -> both listed, auto fails closed.
+        let all_three = vec![copy_a.clone(), copy_b_req.clone(), copy_c_old.clone()];
+        let input_three = copy_update_plans::CopyPlanInput { all_copies: &all_three, ..input };
+        let planned_three = copy_update_plans::plan_copy_updates(
+            &input_three,
+            |_| false,
+            |id| (id == 42).then_some(&app),
+            |_, fallback| fallback.to_owned(),
+            |_| "",
+            &vol,
+            |g| Some(if g.library == std::path::Path::new(main_lib) { (200, "public".into()) } else { (150, "public".into()) }),
+        );
+        assert_eq!(planned_three.len(), 2);
+        assert_ne!(planned_three[0].volume_label, planned_three[1].volume_label);
+
+        let auto_ambig = copy_update_plans::select_automatic_update_copy(
+            &all_three,
+            Some(&copy_a),
+            &libs,
+            &[],
+            42,
+            "",
+            Some(&app),
+            true,
+            true,
+            &vol,
+            &mut |g| Some(if g.library == std::path::Path::new(main_lib) { (200, "public".into()) } else { (150, "public".into()) }),
+            &|_, _| false,
+        );
+        assert_eq!(auto_ambig, copy_update_plans::AutoCopySelection::AmbiguousNonPreferred);
+        assert!(auto_ambig.selected().is_none());
+
+        // Same-mount multi-library disambiguation keeps distinct labels.
+        let same_mount_labels = copy_update_plans::volume_labels_for_app(
+            &[
+                (std::path::Path::new("/run/media/player/SD1/LibA"), Some(std::path::Path::new("/run/media/player/SD1"))),
+                (std::path::Path::new("/run/media/player/SD1/LibB"), Some(std::path::Path::new("/run/media/player/SD1"))),
+            ],
+            std::path::Path::new(main_lib),
+        );
+        assert_ne!(
+            same_mount_labels[std::path::Path::new("/run/media/player/SD1/LibA")],
+            same_mount_labels[std::path::Path::new("/run/media/player/SD1/LibB")],
+        );
+    }
+
+    #[test]
+    fn m29d_two_copies_different_branches_plan_and_auto_isolation() {
+        let main_lib = "/fixture/main";
+        let sd1_lib = "/run/media/player/SD1/SteamLibrary";
+        let copy_a = m29d_copy(42, "Portal", main_lib, "Portal", model::InstallState::Installed, 5_000_000_000, None);
+        let copy_a_req = m29d_copy(42, "Portal", main_lib, "Portal", model::InstallState::UpdateRequired, 5_000_000_000, None);
+        let copy_b = m29d_copy(42, "Portal", sd1_lib, "Portal", model::InstallState::Installed, 5_000_000_000, None);
+        let app = m29d_app(42, "Portal", &[("public", 200), ("beta", 305)]);
+        let libs = vec![PathBuf::from(main_lib), PathBuf::from(sd1_lib)];
+        let vol = |p: &std::path::Path| -> Option<copy_update_plans::VolumeWitness> {
+            match p.to_str() {
+                Some("/fixture/main") => Some(m29d_witness("/", "/fixture/main")),
+                Some("/run/media/player/SD1/SteamLibrary") => Some(m29d_witness("/run/media/player/SD1", "/run/media/player/SD1/SteamLibrary")),
+                _ => None,
+            }
+        };
+
+        // No saved app branch: A is current on "public" (200), B is outdated on "beta" (300 -> 305).
+        let all = vec![copy_a.clone(), copy_b.clone()];
+        let preferred = vec![copy_a.clone()];
+        let input = copy_update_plans::CopyPlanInput {
+            all_copies: &all,
+            preferred_games: &preferred,
+            libraries: &libs,
+            incomplete_scans: &[],
+            steam_root: std::path::Path::new(main_lib),
+            online: true,
+            strict_layout: true,
+            require_volume: true,
+            allow_catalog_available: true,
+        };
+        let planned = copy_update_plans::plan_copy_updates(
+            &input,
+            |_| false,
+            |id| (id == 42).then_some(&app),
+            |_, fallback| fallback.to_owned(),
+            |_| "",
+            &vol,
+            |g| Some(if g.library == std::path::Path::new(main_lib) { (200, "public".into()) } else { (300, "beta".into()) }),
+        );
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].library, PathBuf::from(sd1_lib));
+        assert_eq!(planned[0].installed_build, Some((300, "beta".into())));
+        assert_eq!(planned[0].target_build, Some(305));
+
+        // Saved app branch = "beta": Copy A on "public" (even UpdateRequired!) is excluded online;
+        // only branch-matching Copy B is emitted and eligible for auto-update.
+        let all_req_a = vec![copy_a_req.clone(), copy_b.clone()];
+        let pref_req_a = vec![copy_a_req.clone()];
+        let input_beta = copy_update_plans::CopyPlanInput {
+            all_copies: &all_req_a,
+            preferred_games: &pref_req_a,
+            ..input
+        };
+        let planned_beta = copy_update_plans::plan_copy_updates(
+            &input_beta,
+            |_| false,
+            |id| (id == 42).then_some(&app),
+            |_, fallback| fallback.to_owned(),
+            |_| "beta",
+            &vol,
+            |g| Some(if g.library == std::path::Path::new(main_lib) { (190, "public".into()) } else { (300, "beta".into()) }),
+        );
+        assert_eq!(planned_beta.len(), 1);
+        assert_eq!(planned_beta[0].library, PathBuf::from(sd1_lib));
+
+        let auto_beta = copy_update_plans::select_automatic_update_copy(
+            &all_req_a,
+            Some(&copy_a_req),
+            &libs,
+            &[],
+            42,
+            "beta",
+            Some(&app),
+            true,
+            true,
+            &vol,
+            &mut |g| Some(if g.library == std::path::Path::new(main_lib) { (190, "public".into()) } else { (300, "beta".into()) }),
+            &|_, _| false,
+        );
+        assert_eq!(auto_beta, copy_update_plans::AutoCopySelection::ExceptionUnique(&all_req_a[1]));
+
+        // Saved app branch = "beta", A is current on "beta" (305), B is outdated on "public" (190):
+        // generic/auto update must NOT silently switch B onto "beta".
+        let planned_none = copy_update_plans::plan_copy_updates(
+            &input,
+            |_| false,
+            |id| (id == 42).then_some(&app),
+            |_, fallback| fallback.to_owned(),
+            |_| "beta",
+            &vol,
+            |g| Some(if g.library == std::path::Path::new(main_lib) { (305, "beta".into()) } else { (190, "public".into()) }),
+        );
+        assert!(planned_none.is_empty());
+
+        // Release skip on A's branch ("public"@200) does not suppress B's distinct branch ("beta"@305).
+        let auto_skip_branch = copy_update_plans::select_automatic_update_copy(
+            &all_req_a,
+            Some(&copy_a_req),
+            &libs,
+            &[],
+            42,
+            "",
+            Some(&app),
+            true,
+            true,
+            &vol,
+            &mut |g| Some(if g.library == std::path::Path::new(main_lib) { (190, "public".into()) } else { (300, "beta".into()) }),
+            &|branch, build| branch == "public" && build == 200,
+        );
+        assert_eq!(auto_skip_branch, copy_update_plans::AutoCopySelection::ExceptionUnique(&all_req_a[1]));
+    }
+
+    #[test]
+    fn m29d_lost_mount_and_incomplete_scan_exclude_copy_without_blocking_live_sibling() {
+        let main_lib = "/fixture/main";
+        let sd1_lib = "/run/media/player/SD1/SteamLibrary";
+        let copy_a = m29d_copy(42, "Hades", main_lib, "Hades", model::InstallState::UpdateRequired, 9_000_000_000, None);
+        let copy_b = m29d_copy(42, "Hades", sd1_lib, "Hades", model::InstallState::UpdateRequired, 9_000_000_000, None);
+        let app = m29d_app(42, "Hades", &[("public", 200)]);
+        let all = vec![copy_a.clone(), copy_b.clone()];
+        let preferred = vec![copy_a.clone()];
+        let main_vol = |p: &std::path::Path| -> Option<copy_update_plans::VolumeWitness> {
+            (p == std::path::Path::new(main_lib)).then(|| m29d_witness("/", main_lib))
+        };
+        let both_vols = |p: &std::path::Path| -> Option<copy_update_plans::VolumeWitness> {
+            match p.to_str() {
+                Some("/fixture/main") => Some(m29d_witness("/", main_lib)),
+                Some("/run/media/player/SD1/SteamLibrary") => Some(m29d_witness("/run/media/player/SD1", sd1_lib)),
+                _ => None,
+            }
+        };
+
+        // 1. Missing from live libraries list.
+        let only_main_libs = vec![PathBuf::from(main_lib)];
+        assert_eq!(
+            copy_update_plans::resolve_exact_copy(&all, &only_main_libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &both_vols),
+            Err(CopyUpdateReject::MissingMount),
+        );
+        // 2. Present in incomplete_scans.
+        let all_libs = vec![PathBuf::from(main_lib), PathBuf::from(sd1_lib)];
+        let incomplete = vec![PathBuf::from(sd1_lib)];
+        assert_eq!(
+            copy_update_plans::resolve_exact_copy(&all, &all_libs, &incomplete, 42, std::path::Path::new(sd1_lib), true, true, &both_vols),
+            Err(CopyUpdateReject::IncompleteScan),
+        );
+        // 3. Volume witness vanished (mount lost).
+        assert_eq!(
+            copy_update_plans::resolve_exact_copy(&all, &all_libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &main_vol),
+            Err(CopyUpdateReject::MissingMount),
+        );
+
+        // Both online and offline, lost-mount Copy B is excluded while live Copy A survives.
+        for online in [true, false] {
+            let input = copy_update_plans::CopyPlanInput {
+                all_copies: &all,
+                preferred_games: &preferred,
+                libraries: &all_libs,
+                incomplete_scans: &[],
+                steam_root: std::path::Path::new(main_lib),
+                online,
+                strict_layout: true,
+                require_volume: true,
+                allow_catalog_available: online,
+            };
+            let planned = copy_update_plans::plan_copy_updates(
+                &input,
+                |_| false,
+                |id| (id == 42).then_some(&app),
+                |_, fallback| fallback.to_owned(),
+                |_| "",
+                &main_vol,
+                |_| Some((150, "public".into())),
+            );
+            assert_eq!(planned.len(), 1);
+            assert_eq!(planned[0].library, PathBuf::from(main_lib));
+        }
+
+        // If preferred Copy A lost its mount while Copy B is live and due, auto selects Copy B.
+        let sd_only_vol = |p: &std::path::Path| -> Option<copy_update_plans::VolumeWitness> {
+            (p == std::path::Path::new(sd1_lib)).then(|| m29d_witness("/run/media/player/SD1", sd1_lib))
+        };
+        let auto = copy_update_plans::select_automatic_update_copy(
+            &all,
+            Some(&copy_a),
+            &all_libs,
+            &[],
+            42,
+            "",
+            Some(&app),
+            true,
+            true,
+            &sd_only_vol,
+            &mut |_| Some((150, "public".into())),
+            &|_, _| false,
+        );
+        assert_eq!(auto, copy_update_plans::AutoCopySelection::ExceptionUnique(&all[1]));
+    }
+
+    #[test]
+    fn m29d_duplicate_same_path_and_volume_alias_fail_closed() {
+        let main_lib = "/fixture/main";
+        let sd1_lib = "/run/media/player/SD1/SteamLibrary";
+        let sd1_slash = "/run/media/player/SD1/SteamLibrary/";
+        let sd1_alias = "/mnt/alias_sd1/SteamLibrary";
+        let copy_main = m29d_copy(42, "Celeste", main_lib, "Celeste", model::InstallState::UpdateRequired, 2_000_000_000, None);
+        let copy_sd = m29d_copy(42, "Celeste", sd1_lib, "Celeste", model::InstallState::UpdateRequired, 2_000_000_000, None);
+        let copy_sd_slash = m29d_copy(42, "Celeste", sd1_slash, "Celeste", model::InstallState::UpdateRequired, 2_000_000_000, None);
+        let copy_sd_alias = m29d_copy(42, "Celeste", sd1_alias, "Celeste", model::InstallState::UpdateRequired, 2_000_000_000, None);
+        let app = m29d_app(42, "Celeste", &[("public", 200)]);
+        let libs = vec![PathBuf::from(main_lib), PathBuf::from(sd1_lib), PathBuf::from(sd1_alias)];
+        let vol = |p: &std::path::Path| -> Option<copy_update_plans::VolumeWitness> {
+            match p.to_str() {
+                Some("/fixture/main") => Some(m29d_witness("/", main_lib)),
+                Some("/run/media/player/SD1/SteamLibrary")
+                | Some("/run/media/player/SD1/SteamLibrary/")
+                | Some("/mnt/alias_sd1/SteamLibrary") => {
+                    Some(m29d_witness("/run/media/player/SD1", sd1_lib))
+                }
+                _ => None,
+            }
+        };
+
+        // Exact & trailing-slash duplicate paths on SD1 fail closed; clean Main copy still survives.
+        let dup_paths = vec![copy_main.clone(), copy_sd.clone(), copy_sd_slash.clone()];
+        let pref = vec![copy_main.clone()];
+        assert_eq!(
+            copy_update_plans::resolve_exact_copy(&dup_paths, &libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &vol),
+            Err(CopyUpdateReject::DuplicateOrAmbiguousCopy),
+        );
+        let input = copy_update_plans::CopyPlanInput {
+            all_copies: &dup_paths,
+            preferred_games: &pref,
+            libraries: &libs,
+            incomplete_scans: &[],
+            steam_root: std::path::Path::new(main_lib),
+            online: true,
+            strict_layout: true,
+            require_volume: true,
+            allow_catalog_available: true,
+        };
+        let planned = copy_update_plans::plan_copy_updates(
+            &input,
+            |_| false,
+            |id| (id == 42).then_some(&app),
+            |_, fallback| fallback.to_owned(),
+            |_| "",
+            &vol,
+            |_| Some((100, "public".into())),
+        );
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].library, PathBuf::from(main_lib));
+
+        // Symlink/bind-mount alias resolving to identical (canonical_root, mount_point) fails closed for both.
+        let alias_only = vec![copy_sd.clone(), copy_sd_alias.clone()];
+        assert_eq!(
+            copy_update_plans::resolve_exact_copy(&alias_only, &libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &vol),
+            Err(CopyUpdateReject::DuplicateOrAmbiguousCopy),
+        );
+        assert_eq!(
+            copy_update_plans::resolve_exact_copy(&alias_only, &libs, &[], 42, std::path::Path::new(sd1_alias), true, true, &vol),
+            Err(CopyUpdateReject::DuplicateOrAmbiguousCopy),
+        );
+        let auto_alias = copy_update_plans::select_automatic_update_copy(
+            &alias_only,
+            Some(&copy_sd),
+            &libs,
+            &[],
+            42,
+            "",
+            Some(&app),
+            true,
+            true,
+            &vol,
+            &mut |_| Some((100, "public".into())),
+            &|_, _| false,
+        );
+        assert_eq!(auto_alias, copy_update_plans::AutoCopySelection::None);
+
+        // Cross-app install_dir collision rejects both apps.
+        let other_app_same_dir = m29d_copy(99, "Other", sd1_lib, "Celeste", model::InstallState::UpdateRequired, 2_000_000_000, None);
+        let cross = vec![copy_sd.clone(), other_app_same_dir];
+        assert_eq!(
+            copy_update_plans::resolve_exact_copy(&cross, &libs, &[], 42, std::path::Path::new(sd1_lib), true, true, &vol),
+            Err(CopyUpdateReject::DuplicateOrAmbiguousCopy),
+        );
+    }
+
+    #[test]
+    fn m29d_unknown_delta_never_masquerades_as_size_on_disk_or_last_update_bytes() {
+        let main_lib = "/fixture/main";
+        let copy = m29d_copy(
+            42,
+            "BigGame",
+            main_lib,
+            "BigGame",
+            model::InstallState::UpdateRequired,
+            85_000_000_000,
+            Some(3_200_000_000),
+        );
+        let app = m29d_app(42, "BigGame", &[("public", 200)]);
+        let all = vec![copy.clone()];
+        let libs = vec![PathBuf::from(main_lib)];
+        let vol = |p: &std::path::Path| -> Option<copy_update_plans::VolumeWitness> {
+            (p == std::path::Path::new(main_lib)).then(|| m29d_witness("/", main_lib))
+        };
+        let input = copy_update_plans::CopyPlanInput {
+            all_copies: &all,
+            preferred_games: &all,
+            libraries: &libs,
+            incomplete_scans: &[],
+            steam_root: std::path::Path::new(main_lib),
+            online: true,
+            strict_layout: true,
+            require_volume: true,
+            allow_catalog_available: true,
+        };
+        let planned = copy_update_plans::plan_copy_updates(
+            &input,
+            |_| false,
+            |id| (id == 42).then_some(&app),
+            |_, fallback| fallback.to_owned(),
+            |_| "",
+            &vol,
+            |_| Some((150, "public".into())),
+        );
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].delta_bytes, None);
+        let row = planned[0].to_update_row();
+        assert_eq!(row.2, 0, "unknown delta must never substitute size_on_disk or last_update_bytes");
+        assert!(row.4);
+
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let mut lib = Library::default();
+            let mut state = client::State::default();
+            state.steam_id = 7;
+            state.launch_epoch = 1;
+            state.link = client::Link::Online;
+            state.apps = Some(BTreeMap::from([(42, app)]));
+            let mut local = local::LocalState::default();
+            local.steam_root = PathBuf::from(main_lib);
+            local.libraries = libs;
+            local.games = all;
+            let theme = Theme::default();
+            let mut registry = extensions::Registry::default();
+            let mut actions = Vec::new();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let client = client::Client::from_sender(tx);
+            let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            let rows = lib.games_needing_update(&ctx);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, 42);
+            assert_eq!(rows[0].2, 0, "non-ARM64 games_needing_update must never report size_on_disk as delta");
+            assert!(rows[0].4);
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn m29d_update_all_and_single_copy_enforce_single_writer_and_reject_bad_copy() {
+        let main_lib = "/fixture/main";
+        let sd1_lib = "/fixture/sd1";
+        let lost_lib = "/fixture/lost";
+        let dup_lib = "/fixture/dup";
+        let copy_42_a = m29d_copy(42, "Alpha", main_lib, "Alpha", model::InstallState::UpdateRequired, 10_000, None);
+        let copy_42_b = m29d_copy(42, "Alpha", sd1_lib, "Alpha", model::InstallState::UpdateRequired, 10_000, None);
+        let copy_77_lost = m29d_copy(77, "Lost", lost_lib, "Lost", model::InstallState::UpdateRequired, 10_000, None);
+        let copy_55_dup1 = m29d_copy(55, "Dup", dup_lib, "Dup", model::InstallState::UpdateRequired, 10_000, None);
+        let copy_55_dup2 = copy_55_dup1.clone();
+        let copy_99 = m29d_copy(99, "Beta", main_lib, "Beta", model::InstallState::UpdateRequired, 10_000, None);
+
+        let mut lib = Library::default();
+        for id in [42, 55, 77, 99] {
+            lib.games.entry(id).or_default().language = "english".into();
+        }
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.launch_epoch = 3;
+        state.link = client::Link::Online;
+        state.account = "fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        let mut local = local::LocalState::default();
+        local.steam_root = PathBuf::from(main_lib);
+        local.libraries = vec![PathBuf::from(main_lib), PathBuf::from(sd1_lib), PathBuf::from(dup_lib)];
+        local.games = vec![
+            copy_42_a.clone(),
+            copy_42_b.clone(),
+            copy_77_lost.clone(),
+            copy_55_dup1.clone(),
+            copy_55_dup2,
+            copy_99.clone(),
+        ];
+
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            let batch = vec![
+                (42, "Alpha · Main library".into(), 0, PathBuf::from(main_lib), true),
+                (42, "Alpha · Additional library".into(), 0, PathBuf::from(sd1_lib), true),
+                (77, "Lost".into(), 0, PathBuf::from(lost_lib), true),
+                (55, "Dup".into(), 0, PathBuf::from(dup_lib), true),
+                (99, "Beta".into(), 0, PathBuf::from(main_lib), true),
+            ];
+            let outcomes = lib.queue_update_all(&mut ctx, &batch);
+            assert_eq!(
+                outcomes,
+                vec![
+                    CopyUpdateOutcome::Queued { app_id: 42, library: PathBuf::from(main_lib) },
+                    CopyUpdateOutcome::DeferredSameAppActive {
+                        app_id: 42,
+                        library: PathBuf::from(sd1_lib),
+                        active_library: Some(PathBuf::from(main_lib)),
+                    },
+                    CopyUpdateOutcome::Rejected {
+                        app_id: 77,
+                        library: PathBuf::from(lost_lib),
+                        reason: CopyUpdateReject::MissingMount,
+                    },
+                    CopyUpdateOutcome::Rejected {
+                        app_id: 55,
+                        library: PathBuf::from(dup_lib),
+                        reason: CopyUpdateReject::DuplicateOrAmbiguousCopy,
+                    },
+                    CopyUpdateOutcome::Queued { app_id: 99, library: PathBuf::from(main_lib) },
+                ]
+            );
+        }
+        // Exactly two Command::Install requests emitted: never concurrent second copy for App 42,
+        // never rejected copies 77/55, and rejection did not abort App 99.
+        let mut sent = Vec::new();
+        while let Ok(cmd) = commands.try_recv() {
+            if let Command::Install(req) = cmd {
+                sent.push((req.app_id, req.library));
+            }
+        }
+        assert_eq!(sent, vec![(42, PathBuf::from(main_lib)), (99, PathBuf::from(main_lib))]);
+        assert!(
+            actions.iter().any(|a| matches!(a, extensions::Action::Toast(msg) if msg.contains(t!("Wait for the download to finish first.")))),
+            "expected same-app multi-copy conflict feedback toast"
+        );
+
+        // DownloadFinished clears App 42's in-flight slot so sibling Copy B can now be explicitly queued.
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&client::Event::DownloadFinished { app_id: 42, result: Ok(String::new()) }, &mut ctx);
+            let retry_b = lib.try_queue_update_copy(&mut ctx, 42, PathBuf::from(sd1_lib));
+            assert_eq!(retry_b, CopyUpdateOutcome::Queued { app_id: 42, library: PathBuf::from(sd1_lib) });
+        }
+        assert!(matches!(commands.try_recv(), Ok(Command::Install(req)) if req.app_id == 42 && req.library == PathBuf::from(sd1_lib)));
+        assert!(commands.try_recv().is_err());
+
+        // When FIRST copy of App 42 is rejected (lost mount), it does not lock App 42,
+        // so the SECOND valid copy in the same UpdateAll batch still queues cleanly.
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&client::Event::DownloadFinished { app_id: 42, result: Ok(String::new()) }, &mut ctx);
+            let outcomes = lib.queue_update_all(
+                &mut ctx,
+                &[
+                    (42, "Alpha · Lost".into(), 0, PathBuf::from(lost_lib), true),
+                    (42, "Alpha · SD1".into(), 0, PathBuf::from(sd1_lib), true),
+                ],
+            );
+            assert_eq!(
+                outcomes,
+                vec![
+                    CopyUpdateOutcome::Rejected {
+                        app_id: 42,
+                        library: PathBuf::from(lost_lib),
+                        reason: CopyUpdateReject::MissingMount,
+                    },
+                    CopyUpdateOutcome::Queued { app_id: 42, library: PathBuf::from(sd1_lib) },
+                ]
+            );
+        }
+        assert!(matches!(commands.try_recv(), Ok(Command::Install(req)) if req.app_id == 42 && req.library == PathBuf::from(sd1_lib)));
+        assert!(commands.try_recv().is_err());
+
+        // Active download in ctx.state blocks updating a sibling copy of the same AppID.
+        state.downloads.insert(
+            42,
+            model::DownloadStatus {
+                app_id: 42,
+                phase: model::DownloadPhase::Downloading,
+                install_dir: Some(copy_42_a.install_dir.clone()),
+                ..Default::default()
+            },
+        );
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&client::Event::DownloadFinished { app_id: 42, result: Ok(String::new()) }, &mut ctx);
+            let blocked = lib.try_queue_update_copy(&mut ctx, 42, PathBuf::from(sd1_lib));
+            assert_eq!(
+                blocked,
+                CopyUpdateOutcome::DeferredSameAppActive {
+                    app_id: 42,
+                    library: PathBuf::from(sd1_lib),
+                    active_library: Some(PathBuf::from(main_lib)),
+                }
+            );
+        }
+        assert!(commands.try_recv().is_err());
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn protocol_detail_cannot_retarget_a_deferred_action() {
@@ -15727,8 +17199,289 @@ impl Library {
         true
     }
 
+    fn current_update_dispatch_frame(&self) -> u64 {
+        self.egui.as_ref().map(|e| e.cumulative_frame_nr()).unwrap_or(0)
+    }
+
+    fn prune_update_dispatch_inflight(&mut self, state: &client::State, frame: u64) {
+        let has_egui = self.egui.is_some();
+        self.update_dispatch_inflight.retain(|_, (owner, epoch, recorded, _)| {
+            *owner == state.steam_id
+                && *epoch == state.launch_epoch
+                && (!has_egui || (*recorded..=recorded.saturating_add(1)).contains(&frame))
+        });
+    }
+
+    fn copy_volume_hint(&self, ctx: &Ctx, library: &std::path::Path) -> String {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mount = local::odin_storage::scanned_library(library)
+            .ok()
+            .map(|id| id.mount_point().to_path_buf());
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let mount: Option<PathBuf> = None;
+        copy_update_plans::base_volume_label(library, &ctx.local.steam_root, mount.as_deref())
+    }
+
+    fn toast_copy_update_outcome(&self, ctx: &mut Ctx, outcome: &CopyUpdateOutcome) {
+        match outcome {
+            CopyUpdateOutcome::Queued { app_id: _, library: _ } => {}
+            CopyUpdateOutcome::DeferredSameAppActive {
+                app_id,
+                library,
+                active_library,
+            } => {
+                if ctx.state.downloads.get(app_id).is_some_and(|d| d.verifying()) {
+                    ctx.toast(t!("Review the pending task in Downloads first."));
+                } else if active_library
+                    .as_deref()
+                    .is_some_and(|active| active != library.as_path())
+                {
+                    let hint = self.copy_volume_hint(ctx, library);
+                    ctx.toast(format!(
+                        "{hint} · {}",
+                        t!("Wait for the download to finish first."),
+                    ));
+                } else {
+                    ctx.toast(t!("Wait for the download to finish first."));
+                }
+            }
+            CopyUpdateOutcome::Rejected {
+                app_id: _,
+                library,
+                reason,
+            } => match reason {
+                CopyUpdateReject::Soundtrack => ctx.toast(soundtrack_notice()),
+                CopyUpdateReject::HeldRequiresReview => {
+                    ctx.toast(t!("Review the pending task in Downloads first."));
+                }
+                CopyUpdateReject::AppBusy => ctx.toast(t!("Busy")),
+                CopyUpdateReject::IncompleteScan | CopyUpdateReject::DuplicateOrAmbiguousCopy => {
+                    ctx.toast(t!("The library changed. Review your selection and try again."));
+                }
+                CopyUpdateReject::MissingMount => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    ctx.toast(install_storage::message(
+                        local::odin_storage::scanned_library(library)
+                            .err()
+                            .unwrap_or(local::odin_storage::StorageError::Unavailable),
+                    ));
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    {
+                        let _ = library;
+                        ctx.toast(t!("The library changed. Review your selection and try again."));
+                    }
+                }
+                CopyUpdateReject::CopyMissing => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    ctx.toast(install_storage::message(
+                        local::odin_storage::StorageError::GameMissing,
+                    ));
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    ctx.toast(t!("The library changed. Review your selection and try again."));
+                }
+                CopyUpdateReject::UnsafeDirectory => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    ctx.toast(install_storage::message(
+                        local::odin_storage::StorageError::UnsafeDirectory,
+                    ));
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    ctx.toast(t!("The library changed. Review your selection and try again."));
+                }
+                CopyUpdateReject::BranchMismatch => {
+                    ctx.toast(t!(
+                        "The game or its installation has changed. Return to the game and try again."
+                    ));
+                }
+                // `queue_install_as` already emitted the exact `Target::update` storage error.
+                CopyUpdateReject::TargetUnavailable => {}
+            },
+        }
+    }
+
+    /// Validate and enqueue a single explicit copy update while preserving the
+    /// actor's per-AppID single-writer queue and giving clear conflict or rejection
+    /// feedback across multi-copy single-update and Update-All flows.
+    pub(crate) fn try_queue_update_copy(
+        &mut self,
+        ctx: &mut Ctx,
+        id: AppId,
+        library: std::path::PathBuf,
+    ) -> CopyUpdateOutcome {
+        let outcome = self.try_queue_update_copy_inner(ctx, id, library);
+        self.toast_copy_update_outcome(ctx, &outcome);
+        outcome
+    }
+
+    fn try_queue_update_copy_inner(
+        &mut self,
+        ctx: &mut Ctx,
+        id: AppId,
+        library: std::path::PathBuf,
+    ) -> CopyUpdateOutcome {
+        if is_soundtrack_app(ctx, id) {
+            return CopyUpdateOutcome::Rejected {
+                app_id: id,
+                library,
+                reason: CopyUpdateReject::Soundtrack,
+            };
+        }
+        if ctx.state.download_held(id) {
+            return CopyUpdateOutcome::Rejected {
+                app_id: id,
+                library,
+                reason: CopyUpdateReject::HeldRequiresReview,
+            };
+        }
+        let frame = self.current_update_dispatch_frame();
+        self.prune_update_dispatch_inflight(ctx.state, frame);
+        if let Some((_, _, _, active_lib)) = self.update_dispatch_inflight.get(&id).cloned() {
+            return CopyUpdateOutcome::DeferredSameAppActive {
+                app_id: id,
+                library,
+                active_library: Some(active_lib),
+            };
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let active_worker = ctx.state.held.worker().is_some_and(|(app, _)| app == id);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let active_worker = false;
+        let active_transfer = ctx.state.downloads.get(&id).is_some_and(|d| {
+            !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)
+        });
+        if ctx.state.download_queue.contains(&id) || active_transfer || active_worker {
+            let active_library = ctx
+                .state
+                .downloads
+                .get(&id)
+                .and_then(|d| d.install_dir.as_deref())
+                .and_then(local::library_of_install_dir);
+            return CopyUpdateOutcome::DeferredSameAppActive {
+                app_id: id,
+                library,
+                active_library,
+            };
+        }
+        if self.is_app_busy(ctx, id) {
+            return CopyUpdateOutcome::Rejected {
+                app_id: id,
+                library,
+                reason: CopyUpdateReject::AppBusy,
+            };
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let inventory = if ctx.local.installations.iter().any(|g| g.app_id == id) {
+                &ctx.local.installations
+            } else {
+                &ctx.local.games
+            };
+            let copy = match copy_update_plans::resolve_exact_copy(
+                inventory,
+                &ctx.local.libraries,
+                &ctx.local.incomplete_scans,
+                id,
+                &library,
+                true,
+                true,
+                &|p| local::odin_storage::scanned_library(p).ok().map(copy_update_plans::volume_witness),
+            ) {
+                Ok((copy, _)) => copy,
+                Err(reason) => {
+                    return CopyUpdateOutcome::Rejected { app_id: id, library, reason };
+                }
+            };
+            let selected = self.games.get(&id).map(|s| s.branch.as_str()).unwrap_or("");
+            if !selected.is_empty() {
+                let observed = local::manage::installed_build(copy);
+                if !copy_update_plans::generic_branch_matches(selected, Some(&observed)) {
+                    return CopyUpdateOutcome::Rejected {
+                        app_id: id,
+                        library,
+                        reason: CopyUpdateReject::BranchMismatch,
+                    };
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let fallback_libs: Vec<PathBuf>;
+            let libraries: &[PathBuf] = if ctx.local.libraries.is_empty() {
+                fallback_libs = ctx.local.games.iter().map(|g| g.library.clone()).collect();
+                &fallback_libs
+            } else {
+                &ctx.local.libraries
+            };
+            let copy = match copy_update_plans::resolve_exact_copy(
+                &ctx.local.games,
+                libraries,
+                &[],
+                id,
+                &library,
+                false,
+                false,
+                &|_| None,
+            ) {
+                Ok((copy, _)) => copy,
+                Err(reason) => {
+                    return CopyUpdateOutcome::Rejected { app_id: id, library, reason };
+                }
+            };
+            let selected = self.games.get(&id).map(|s| s.branch.as_str()).unwrap_or("");
+            if !selected.is_empty() {
+                let observed = local::manage::installed_build(copy);
+                if observed.0 != 0
+                    && !copy_update_plans::generic_branch_matches(selected, Some(&observed))
+                {
+                    return CopyUpdateOutcome::Rejected {
+                        app_id: id,
+                        library,
+                        reason: CopyUpdateReject::BranchMismatch,
+                    };
+                }
+            }
+        }
+
+        let queued = self.queue_install_as(
+            ctx,
+            id,
+            Some(library.clone()),
+            String::new(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            None,
+        );
+        if queued {
+            self.update_dispatch_inflight.insert(
+                id,
+                (ctx.state.steam_id, ctx.state.launch_epoch, frame, library.clone()),
+            );
+            CopyUpdateOutcome::Queued { app_id: id, library }
+        } else {
+            CopyUpdateOutcome::Rejected {
+                app_id: id,
+                library,
+                reason: CopyUpdateReject::TargetUnavailable,
+            }
+        }
+    }
+
     pub(crate) fn queue_update_game(&mut self, ctx: &mut Ctx, id: AppId, library: std::path::PathBuf) {
-        self.queue_install(ctx, id, Some(library));
+        let _ = self.try_queue_update_copy(ctx, id, library);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_update_all(
+        &mut self,
+        ctx: &mut Ctx,
+        rows: &[(AppId, String, u64, std::path::PathBuf, bool)],
+    ) -> Vec<CopyUpdateOutcome> {
+        rows.iter()
+            .map(|(id, _, _, path, _)| self.try_queue_update_copy(ctx, *id, path.clone()))
+            .collect()
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -15741,16 +17494,52 @@ impl Library {
                 || ctx.state.download_queue.contains(&id)
                 || ctx.state.download_held(id)
         };
-        let games: Vec<InstalledGame> = ctx.local.games.iter().filter(|g| !is_soundtrack_app(ctx, g.app_id)).cloned().collect();
-        let mut out = Vec::new();
-        for g in games {
-            if !busy(g.app_id) && self.needs_update(ctx, &g) {
-                let name = ctx.state.app_name(g.app_id).map(String::from).unwrap_or(g.name);
-                out.push((g.app_id, name, g.size_on_disk, g.library, true));
-            }
-        }
-        out.sort_by(|a, b| model::cmp_ignore_case(&a.1, &b.1));
-        out
+        let fallback_libs: Vec<PathBuf>;
+        let libraries: &[PathBuf] = if ctx.local.libraries.is_empty() {
+            fallback_libs = ctx.local.games.iter().map(|g| g.library.clone()).collect();
+            &fallback_libs
+        } else {
+            &ctx.local.libraries
+        };
+        let observed_by_copy: Vec<((AppId, PathBuf, PathBuf), Option<(u64, String)>)> = ctx
+            .local
+            .games
+            .iter()
+            .filter(|g| !is_soundtrack_app(ctx, g.app_id) && !busy(g.app_id))
+            .map(|g| {
+                let (build, branch) = self.cached_build(g);
+                let sample = (build != 0).then(|| (build, branch.to_owned()));
+                ((g.app_id, g.library.clone(), g.install_dir.clone()), sample)
+            })
+            .collect();
+        let input = copy_update_plans::CopyPlanInput {
+            all_copies: &ctx.local.games,
+            preferred_games: &ctx.local.games,
+            libraries,
+            incomplete_scans: &[],
+            steam_root: &ctx.local.steam_root,
+            online: ctx.state.online(),
+            strict_layout: false,
+            require_volume: false,
+            allow_catalog_available: true,
+        };
+        let candidates = copy_update_plans::plan_copy_updates(
+            &input,
+            |id| is_soundtrack_app(ctx, id) || busy(id),
+            |id| ctx.state.apps.as_ref().and_then(|apps| apps.get(&id)),
+            |id, fallback| ctx.state.app_name(id).unwrap_or(fallback).to_owned(),
+            |id| self.games.get(&id).map(|s| s.branch.as_str()).unwrap_or(""),
+            &|_| None,
+            |g| {
+                observed_by_copy
+                    .iter()
+                    .find(|((id, lib, dir), _)| {
+                        *id == g.app_id && lib == &g.library && dir == &g.install_dir
+                    })
+                    .and_then(|(_, sample)| sample.clone())
+            },
+        );
+        candidates.iter().map(CopyUpdateCandidate::to_update_row).collect()
     }
 }
 
