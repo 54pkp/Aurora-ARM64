@@ -2314,6 +2314,33 @@ impl History {
             .map(SyncFailure::label)
     }
 
+    // Read-only source admission uses the very same viewer/owner gate as the
+    // destination. Cache evidence additionally belongs to this login and app.
+    pub(super) fn detail_entry(&self, exiting: bool, demo: bool, viewer: Option<SteamId>,
+        session: SteamId, epoch: u64, app: AppId, link: &client::Link, declared: bool)
+        -> Option<(SteamId, bool)> {
+        let owner = viewer?;
+        if access_state(exiting, demo, viewer, owner, app, self.allows(demo, session, owner, app)) != AccessState::Ready
+            || epoch == 0 || self.detail_launch_epoch != epoch { return None; }
+        let cached = self.detail_cached_entry(viewer, epoch, app);
+        match link {
+            client::Link::Online if !self.disconnected && (declared || cached) => Some((owner, false)),
+            client::Link::Offline if cached => Some((owner, true)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn detail_cached_entry(&self, viewer: Option<SteamId>, epoch: u64, app: AppId) -> bool {
+        self.owner != 0 && viewer == Some(self.owner) && epoch != 0 && self.detail_launch_epoch == epoch && app != 0
+            && self.items.iter().any(|(&file, record)| file != 0 && record.app == app
+                && !self.blocked.contains_key(&(app, file)) && (record.detail_cached || record.subscription().is_some()))
+    }
+
+    pub(super) fn show_cached_entry(&mut self, app: AppId) {
+        self.reset_catalog_for_app(app);
+        self.active_tab = WorkshopTab::History;
+    }
+
     pub(crate) fn has(&self, app: AppId) -> bool {
         app != 0 && (self.sync_notice(app).is_some() || self.items.values().any(|r| r.app == app))
     }
@@ -5639,6 +5666,35 @@ mod tests {
             assert!(h.detail(11, 7).unwrap().kept_files);
             assert_eq!(h.local_inventory.snapshot(11).unwrap().state(7), Some(true));
         }
+    }
+
+    #[test]
+    fn m29g_detail_workshop_entry_shares_viewer_epoch_and_readonly_history_gate() {
+        let mut h = History::default();
+        h.bind(41);
+        h.observe_detail_epoch(41, 3);
+        let entry = |h: &History, viewer, session, epoch, app, link, catalog|
+            h.detail_entry(false, false, viewer, session, epoch, app, &link, catalog);
+        assert_eq!(entry(&h, Some(41), 41, 3, 11, client::Link::Online, true), Some((41, false)));
+        assert_eq!(entry(&h, Some(41), 41, 3, 11, client::Link::Offline, true), None);
+        assert_eq!(entry(&h, None, 41, 3, 11, client::Link::Online, true), None);
+        assert_eq!(entry(&h, Some(42), 42, 3, 11, client::Link::Online, true), None);
+        assert_eq!(entry(&h, Some(41), 42, 3, 11, client::Link::Online, true), None);
+        assert_eq!(entry(&h, Some(41), 41, 4, 11, client::Link::Online, true), None);
+        assert!(h.detail_entry(true, false, Some(41), 41, 3, 11, &client::Link::Online, true).is_none());
+        assert!(h.detail_entry(false, true, Some(41), 41, 3, 11, &client::Link::Online, true).is_none());
+        h.fixture_item(&detail());
+        h.event(&Event::Link(client::Link::Offline));
+        assert_eq!(entry(&h, Some(41), 41, 3, 11, client::Link::Offline, false), Some((41, true)));
+        assert_eq!(entry(&h, Some(41), 41, 3, 12, client::Link::Offline, true), None);
+        assert_eq!(entry(&h, Some(41), 41, 3, 11, client::Link::Online, true), None);
+        assert_eq!(entry(&h, Some(41), 41, 3, 11,
+            client::Link::Reconnecting { attempt: 2, retry_in: 5 }, true), None);
+        h.show_cached_entry(11);
+        assert_eq!(h.active_tab, WorkshopTab::History);
+        h.event(&Event::LoggedIn { steam_id: 41, account: "synthetic".into() });
+        h.observe_detail_epoch(41, 4);
+        assert_eq!(entry(&h, Some(41), 41, 4, 11, client::Link::Offline, false), None);
     }
 
     #[test]

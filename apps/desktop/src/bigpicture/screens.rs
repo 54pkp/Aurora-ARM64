@@ -11458,13 +11458,7 @@ pub(crate) fn build_game_detail_model(
     #[cfg(not(target_os = "linux"))]
     let has_media_page = false;
 
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let has_workshop_page = !soundtrack
-        && !f.app.demo
-        && f.app.state.steam_id != 0
-        && (bp.workshop.has(id) || owned_app.is_some_and(|a| a.categories.contains(&30)));
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let has_workshop_page = false;
+    let has_workshop_page = !soundtrack && detail_workshop_source(bp, f, id).0.is_some();
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let has_community_news_page =
@@ -11907,6 +11901,30 @@ pub(in crate::bigpicture) fn submit_detail_entry(
 }
 
 
+/// Source, return-time dispatch and Workshop's destination share the current
+/// viewer/history check. No mutation, fetch or login is performed by this probe.
+pub(super) fn detail_workshop_source(bp: &BigPicture, f: &Frame, app: AppId)
+    -> (Option<(model::SteamId, bool)>, Option<&'static str>) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let state = &f.app.state;
+        let declared = state.has_current_catalog_license(app)
+            && state.apps.as_ref().and_then(|a| a.get(&app))
+                .is_some_and(|a| a.app_id == app && a.categories.contains(&30));
+        let viewer = super::identity::viewer(state);
+        let entry = bp.workshop.detail_entry(f.app.exiting, f.app.demo, viewer,
+            state.steam_id, state.launch_epoch, app, &state.link, declared);
+        let notice = match entry {
+            Some((_, true)) => Some(t!("Offline. Showing cached Workshop records only.")),
+            None if declared || bp.workshop.detail_cached_entry(viewer, state.launch_epoch, app) => Some(t!("Unavailable")),
+            _ => None,
+        };
+        (entry, notice)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (bp, f, app); (None, None) }
+}
+
 fn dispatch_game_detail_action(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -12086,8 +12104,9 @@ fn dispatch_game_detail_action(
         GameDetailAction::OpenWorkshop => {
             if !soundtrack && id != 0 {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if !f.app.demo && f.app.state.steam_id != 0 {
-                    bp.open(Page::Workshop(f.app.state.steam_id, id, None), f.now);
+                if let (Some((owner, cached)), _) = detail_workshop_source(bp, f, id) {
+                    if cached { bp.workshop.show_cached_entry(id); }
+                    bp.open(Page::Workshop(owner, id, None), f.now);
                     return;
                 }
                 f.actions.push(Action::Toast(t!("Unavailable").into()));
