@@ -480,17 +480,26 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     let retired=surface.choice_retired;
     surface.focus.begin_drawer(ui,input.dir.filter(|_|navigating&&!retired),
         actionable&&!contact&&!retired&&input.confirm&&!input.raw_move, |_|false,false);
+    let reselect=retired&&navigating&&surface.reselection_frame==Some(frame);
     if retired {
         // No logical focus on idle, A, or hover. A direction starts a new
         // selection, never a write; an independent pointer click can also
         // choose one exact row through the existing pointer/geometry guard.
         surface.focus.current=None;
-        if navigating&&surface.reselection_frame==Some(frame) {surface.choice_retired=false;}
+        if reselect {surface.choice_retired=false;}
     }
     if !surface.choice_retired
         && !items.iter().any(|row|Some(row.choice.id(root))==surface.focus.current)
     {
-        surface.focus.current=items.iter().find(|row|matches!(row.choice,Choice::Category(_)))
+        // This is a new selection, not a match for the retired ID. Start
+        // near the current viewport rather than jumping a long list to the
+        // top. Clamp against the new extent when a refresh removes many rows.
+        let start=if reselect {
+            (surface.offset.clamp(0.0,(total-body_h).max(0.0))/row_h).floor() as usize
+        } else {0};
+        let is_category=|row: &&RowModel|matches!(row.choice,Choice::Category(_));
+        surface.focus.current=items.iter().skip(start).find(is_category)
+            .or_else(||items.iter().find(is_category))
             .or_else(||items.first()).map(|row|row.choice.id(root));
         surface.focus.by_pointer=false;
     }
@@ -1092,6 +1101,64 @@ mod tests {
         assert_eq!(pass(5,&[9],&[],edge(true)),(None,None));
         assert_eq!(pass(5,&[9],&[],edge(false)),(Some(WishlistCategoryEdit::Flip(9)),id(9)));
     }
+
+    #[test]
+    fn w52_m28e_removed_wishlist_focus_reselects_near_the_scrolled_window() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,360.0));
+        let opened=ctx.cumulative_frame_nr();
+        let root=opener().with(("wishlist-checklist",opened));
+        let mut surface=Surface::default();
+        let mut time=0.0;
+        let mut pass=|surface:&mut Surface,version:u64,len:u64,presses:&[(Press,bool)]| {
+            time+=1.0/120.0;
+            let (back,input)=input_batch(presses,false);
+            let mut edit=None;
+            let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
+                time:Some(time),..Default::default()},|ui|{
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
+                if !back {
+                    surface.observe_reselection(ctx.cumulative_frame_nr(),presses);
+                    if len==0 {message(surface,ui,screen,1.5,"Synthetic unavailable");}
+                    else {
+                        let rows=project_values((1..=len).map(|id|(id,42,false))).unwrap();
+                        edit=draw_list(surface,ui,screen,1.5,opened,version,rows,
+                            |_|Some("Identically named synthetic category"),&input).and_then(Choice::edit);
+                    }
+                }
+            });
+            out.textures_delta.clear();
+            edit
+        };
+
+        let down=[(Press::Move(Dir::Down),false)];
+        let confirm=[(Press::A,false)];
+        assert_eq!(pass(&mut surface,1,64,&[]),None);
+        assert_eq!(pass(&mut surface,1,64,&[]),None);
+        for _ in 1..64 {
+            assert_eq!(pass(&mut surface,1,64,&down),None);
+            assert_eq!(pass(&mut surface,1,64,&[]),None);
+        }
+        assert_eq!(surface.focus.current,Some(Choice::Category(64).id(root)));
+        let old_offset=surface.offset;
+        assert!(old_offset>0.0);
+
+        // The old selection vanishes after an unavailable frame. Neither
+        // A nor a held direction can pick another group while data settles.
+        assert_eq!(pass(&mut surface,1,0,&confirm),None);
+        assert_eq!(pass(&mut surface,2,60,&confirm),None);
+        assert_eq!(pass(&mut surface,2,60,&[(Press::Move(Dir::Down),true)]),None);
+        assert_eq!(surface.focus.current,None);
+        assert_eq!(pass(&mut surface,2,60,&confirm),None);
+
+        // Move+A selects, but only a later independent A can edit.
+        assert_eq!(pass(&mut surface,2,60,&[(Press::Move(Dir::Down),false),(Press::A,false)]),None);
+        let focus=(56..=60).find(|&id|surface.focus.current==Some(Choice::Category(id).id(root))).unwrap();
+        assert!(surface.offset>old_offset*0.85);
+        assert_eq!(pass(&mut surface,2,60,&confirm),Some(WishlistCategoryEdit::Flip(focus)));
+        assert_eq!(pass(&mut surface,2,60,&[(Press::B,false),(Press::A,false)]),None);
+    }
+
 
     #[test]
     fn w52_wish_category_picker_256_long_names_150_scroll_and_reorder() {
