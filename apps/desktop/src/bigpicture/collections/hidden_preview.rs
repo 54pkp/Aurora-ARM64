@@ -197,6 +197,9 @@ pub(super) struct View {
     sort: Sort,
     detail: Option<Detail>,
     reveal: Option<Reveal>,
+    // Only a focus observed in this visit. Never retain a title or reuse
+    // this as an activation ticket when its row is absent.
+    browse_card: Option<AppId>,
     last_frame: Option<u64>,
     input: PreviewInput,
     previous: BTreeMap<Node, Seen>,
@@ -265,6 +268,18 @@ impl View {
         hit.activated && ready && if pointer { released }
             else { hit.focused && old.is_some_and(|p| p.focused) }
     }
+}
+
+fn lost_browse_focus(
+    scope: Scope, current: Option<Id>, previous_card: Option<AppId>,
+    projection: &[&AccountHiddenRow], has_controls: bool,
+) -> bool {
+    let Some(current) = current else { return false; };
+    if !has_controls && [Node::Filter, Node::Sort].into_iter().any(|node| scope.id(node) == current) {
+        return true;
+    }
+    previous_card.is_some_and(|app| scope.id(Node::Card(app)) == current
+        && !projection.iter().any(|row| row.id == app))
 }
 
 pub(super) fn browse_id(scope: Scope) -> Id { scope.id(Node::Back) }
@@ -380,9 +395,17 @@ pub(super) fn draw(
             let target = scope.id(reveal.target(&projection, has_controls));
             focus.redirect_direction(target);
             *preferred = Some(target);
+        } else if lost_browse_focus(scope, focus.current, state.browse_card, &projection, has_controls) {
+            // Do not let geometric fallback choose another hidden title (or
+            // reuse a press from the removed card/control) after a refresh.
+            // Keep the new geometry eligible for the next independent tap.
+            let _ = focus.take_press();
+            focus.retire_drawer_pointer_for_repaint();
+            focus.redirect_direction(back);
         }
     }
 
+    let mut focused_card = None;
     let all_controls = [
         (Node::Filter, t!("Filter"), Some(state.filter.label())),
         (Node::Sort, t!("Sort"), Some(state.sort.label())),
@@ -444,6 +467,7 @@ pub(super) fn draw(
                 }
                 let hit = if browse { focus.item(ui, scope.id(node), card, clip, Place::Page) }
                     else { Hit { focused: false, activated: false, glow: 0.0, response: None } };
+                if hit.focused { focused_card = Some(row.id); }
                 if let Some(response) = &hit.response {
                     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &row.name));
                 }
@@ -501,6 +525,9 @@ pub(super) fn draw(
         }
     }
 
+    if browse && first {
+        state.browse_card = focused_card.filter(|&app| focus.current == Some(scope.id(Node::Card(app))));
+    }
     match action {
         Some(Node::Back) => return (y, Outcome::Back),
         Some(Node::Filter) | Some(Node::Sort) => {
@@ -711,6 +738,47 @@ mod tests {
         assert!(!v.detail_open());
         assert_eq!(focus.current, Some(a.id(Node::Filter)));
         assert!(labels.iter().any(|s| s.contains(t!("No matching hidden games"))));
+    }
+
+    #[test]
+    fn w52_hidden_refresh_retires_selected_identity_before_same_title_can_take_focus() {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut v = View::default();
+        let a = scope(41, 2, 3, 10, PreviewParent::LibraryRoot);
+        let rows = [fixture(7, "Same fixture", History::Never), fixture(8, "Same fixture", History::Unknown)];
+        focus.current = Some(a.id(Node::Card(7)));
+        frame(&ctx, &mut focus, &mut v, a, 1, Some(&rows), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 2, Some(&rows), false, vec![], true, false);
+        assert_eq!(focus.current, Some(a.id(Node::Card(7))));
+        let (outcome, _) = frame(&ctx, &mut focus, &mut v, a, 3, Some(&rows[1..]), true, vec![], true, false);
+        assert_eq!(outcome, Outcome::Stay);
+        assert_eq!(focus.current, Some(a.id(Node::Back)));
+        assert!(!v.detail_open());
+        frame(&ctx, &mut focus, &mut v, a, 4, Some(&rows), false, vec![], true, false);
+        assert_eq!(focus.current, Some(a.id(Node::Back)), "refill must not steal the fallback focus");
+    }
+
+    #[test]
+    fn w52_hidden_empty_snapshot_retires_filter_but_not_a_tab_or_new_visit() {
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut v = View::default();
+        let a = scope(41, 2, 3, 10, PreviewParent::Manager);
+        let b = scope(41, 4, 5, 12, PreviewParent::Manager);
+        let rows = [fixture(7, "Fixture", History::Never)];
+        focus.current = Some(a.id(Node::Filter));
+        frame(&ctx, &mut focus, &mut v, a, 1, Some(&rows), false, vec![], true, false);
+        frame(&ctx, &mut focus, &mut v, a, 2, None, true, vec![], true, false);
+        assert_eq!(focus.current, Some(a.id(Node::Back)));
+        assert_eq!(v.filter, Filter::All);
+        let tab = Id::new("fixture-tab");
+        focus.current = Some(tab);
+        frame(&ctx, &mut focus, &mut v, a, 3, Some(&[]), false, vec![], true, false);
+        assert_eq!(focus.current, Some(tab));
+        focus.current = Some(a.id(Node::Sort));
+        frame(&ctx, &mut focus, &mut v, b, 4, Some(&[]), false, vec![], true, false);
+        assert_eq!(focus.current, Some(a.id(Node::Sort)), "only the current visit may redirect its controls");
     }
 
     #[test]
