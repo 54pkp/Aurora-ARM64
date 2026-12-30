@@ -11,7 +11,7 @@ use super::{BigPicture, ChatTarget, Frame, Page, Tab};
 use crate::builtin::profile::{
     card_set_of, edit::community_badge_id, profile_can_open_chat, profile_persona, project_profile_presence, themes,
 };
-use crate::builtin::profile::edit::{SaveBatch, cancel_general, refresh_draft, restrict_children};
+use crate::builtin::profile::edit::{Lease, SaveBatch, cancel_general, complete_privacy, observed_privacy, privacy_scope, refresh_draft, restrict_children};
 use client::{Command, Event};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Stroke, Ui, pos2, vec2};
 use extensions::Action;
@@ -297,6 +297,8 @@ pub(crate) struct EditState {
     // A state snapshot from a previous login is not a new editor response.
     awaiting_current_read: bool,
     privacy_write: ProfilePrivacyWrite,
+    privacy_binding: Option<(SteamId, u64)>,
+    privacy_lease: Option<Lease>,
     batch: SaveBatch,
     asked_locations: HashSet<(Option<String>, Option<String>)>,
     pub active_field: Option<EditField>,
@@ -310,6 +312,17 @@ pub(crate) struct EditState {
 impl EditState {
     fn saving(&self) -> bool {
         self.batch.active() || self.reloading || self.privacy_write.is_pending()
+    }
+
+    fn bind_privacy(&mut self, scope: Option<(SteamId, u64)>) -> bool {
+        if self.privacy_binding == scope { return false; }
+        let interrupted = self.privacy_write.is_pending();
+        self.privacy_binding = scope;
+        self.privacy_lease = None;
+        self.privacy_write = ProfilePrivacyWrite::NeedsRead;
+        self.awaiting_current_read = true;
+        self.asked = false;
+        interrupted
     }
 
     fn cached<'a>(&self, state: &'a client::State) -> Option<&'a Result<ProfileEdit, String>> {
@@ -638,9 +651,15 @@ impl ProfileState {
                 self.retire_session(actions);
             }
             Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => self.card_reads.bind(None),
-            Event::LaunchEpoch { owner, epoch }
-                if self.card_reads.owner_epoch.is_some_and(|binding| binding != (*owner, *epoch)) =>
-                    self.card_reads.bind(None),
+            Event::LaunchEpoch { owner, epoch } => {
+                if self.card_reads.owner_epoch.is_some_and(|binding| binding != (*owner, *epoch)) {
+                    self.card_reads.bind(None);
+                }
+                if self.edit.privacy_binding.is_some_and(|binding| binding != (*owner, *epoch))
+                    && self.edit.bind_privacy(None) {
+                    actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
+                }
+            }
             _ => {}
         }
         match event {
@@ -670,11 +689,12 @@ impl ProfileState {
             Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => {
                 self.edit.asked = false;
                 self.edit.reloading = false;
+                let privacy_interrupted = self.edit.bind_privacy(None);
                 if self.edit.draft.is_some() {
                     self.edit.privacy_write = ProfilePrivacyWrite::NeedsRead;
                     self.edit.awaiting_current_read = true;
                 }
-                if self.edit.batch.interrupt() {
+                if self.edit.batch.interrupt() || privacy_interrupted {
                     actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
                 }
             }
@@ -684,16 +704,19 @@ impl ProfileState {
                     self.edit.awaiting_current_read = false;
                     let prior_privacy = self.edit.draft.as_ref().map(|draft| draft.privacy);
                     let awaiting_ack = matches!(self.edit.privacy_write, ProfilePrivacyWrite::AwaitingSave { .. });
+                    let observed = res.as_ref().ok().and_then(|edit| observed_privacy(edit, self.edit.privacy_binding));
                     if let Ok(e) = res {
                         refresh_draft(&mut self.edit.base, &mut self.edit.draft, e);
-                        // A profile response before this save's receipt does
-                        // not confirm the submitted options.
-                        if awaiting_ack && let Some(prior) = prior_privacy {
+                        // Don't show an early result, a different session, or
+                        // incomplete privacy settings as the observed choices.
+                        if awaiting_ack || observed.is_none() {
+                            let prior = prior_privacy.unwrap_or_default();
                             if let Some(draft) = &mut self.edit.draft { draft.privacy = prior; }
                             if let Some(base) = &mut self.edit.base { base.privacy = prior; }
                         }
                     }
-                    if self.edit.privacy_write.received_read(res.as_ref().ok().map(|edit| edit.privacy)) == Some(false) {
+                    if !awaiting_ack { self.edit.privacy_lease = None; }
+                    if self.edit.privacy_write.received_read(observed) == Some(false) {
                         actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
                     }
                 }
@@ -702,7 +725,8 @@ impl ProfileState {
                 if *what == ProfileSave::Privacy {
                     // Both success and failure need a readback. The server
                     // may have applied a write whose response was lost.
-                    if self.edit.asked && self.edit.privacy_write.received_save(std::time::Instant::now()) {
+                    if self.edit.asked && self.edit.privacy_binding.is_some()
+                        && self.edit.privacy_write.received_save(std::time::Instant::now()) {
                         client.send(Command::LoadProfileEdit { language: lang() });
                     }
                     return;
@@ -3385,7 +3409,13 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
         return f.view.height();
     }
     let online = can_fetch(&f.app.state);
-    if bp.profile.edit.privacy_write.expire(std::time::Instant::now()) {
+    let privacy_interrupted = bp.profile.edit.bind_privacy(privacy_scope(&f.app.state));
+    let privacy_expired = bp.profile.edit.privacy_write.expire(std::time::Instant::now());
+    if privacy_expired {
+        bp.profile.edit.privacy_lease = None;
+        bp.profile.edit.asked = false;
+    }
+    if privacy_interrupted || privacy_expired {
         f.actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
     }
     if bp.profile.edit.privacy_write.is_pending() {
@@ -3399,6 +3429,8 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
     if bp.profile.edit.draft.is_none() && !bp.profile.edit.reloading {
         if let Some(Ok(e)) = bp.profile.edit.cached(&f.app.state) {
             refresh_draft(&mut bp.profile.edit.base, &mut bp.profile.edit.draft, e);
+            if let Some(d) = &mut bp.profile.edit.draft { d.privacy = ProfilePrivacy::default(); }
+            if let Some(base) = &mut bp.profile.edit.base { base.privacy = ProfilePrivacy::default(); }
         }
     }
 
@@ -3771,6 +3803,23 @@ fn edit_choice_row(
     sub: &str,
     value: &str,
 ) -> i32 {
+    paint_edit_choice_row(bp, ui, f, left, y, width, clip, id, label, sub, value, false)
+}
+
+fn paint_edit_choice_row(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    left: f32,
+    y: &mut f32,
+    width: f32,
+    clip: Rect,
+    id: Id,
+    label: &str,
+    sub: &str,
+    value: &str,
+    privacy: bool,
+) -> i32 {
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let row_r = if steam_skin { 2.0 * s } else { 10.0 * s };
@@ -3829,6 +3878,12 @@ fn edit_choice_row(
         }
     }
     *y += h + 8.0 * s;
+    if privacy && !r.intersect(clip).intersect(ui.clip_rect()).is_positive() {
+        // Keep the logical row so focus can reveal it on a short screen,
+        // but never commit a privacy gesture to a completely clipped row.
+        if hit.focused && (hit.activated || bp.focus.last_dir.is_some()) { bp.focus.moved = true; }
+        return 0;
+    }
     if hit.focused && bp.focus.last_dir == Some(Dir::Left) {
         -1
     } else if hit.focused && bp.focus.last_dir == Some(Dir::Right) {
@@ -4418,6 +4473,23 @@ fn edit_badge(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
     y
 }
 
+fn privacy_focus_return(current: Id, privacy: Option<ProfilePrivacy>, refresh: bool) -> Option<Id> {
+    let id = |key| Id::unique(key);
+    let fields = ["bp-priv-profile", "bp-priv-games", "bp-priv-playtime", "bp-priv-friends",
+        "bp-priv-inv", "bp-priv-gifts", "bp-priv-comments"];
+    let rail = Id::unique(("bp-pedit-sec", EditSection::Privacy as usize));
+    if current == id("bp-priv-refresh") && !refresh {
+        return Some(if privacy.is_some() { id("bp-priv-profile") } else { rail });
+    }
+    if let Some(p) = privacy {
+        if current == id("bp-priv-playtime") && p.games <= 1 { return Some(id("bp-priv-games")); }
+        if current == id("bp-priv-gifts") && p.inventory <= 1 { return Some(id("bp-priv-inv")); }
+    } else if fields.into_iter().any(|field| current == id(field)) {
+        return Some(if refresh { id("bp-priv-refresh") } else { rail });
+    }
+    None
+}
+
 fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, clip: Rect) -> f32 {
     let mut d = match bp.profile.edit.draft.clone() {
         Some(d) => d,
@@ -4425,18 +4497,30 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
     };
     let write = bp.profile.edit.privacy_write;
     let online = can_fetch(&f.app.state);
-    let note = match write {
-        ProfilePrivacyWrite::Ready => t!("Choose who can see your profile and its parts. Changes are saved right away."),
-        ProfilePrivacyWrite::NeedsRead if !online => t!("Offline"),
-        ProfilePrivacyWrite::NeedsRead => t!("Could not confirm the write. Check the saved value before trying again."),
-        _ => t!("Pending"),
-    };
+    let observed = complete_privacy(d.privacy).then_some(d.privacy);
+    let refresh = (write == ProfilePrivacyWrite::NeedsRead || observed.is_none())
+        && online && !bp.profile.edit.saving();
+    let retarget = bp.focus.current.and_then(|current| privacy_focus_return(current, observed, refresh));
+    if let Some(target) = retarget {
+        // Do not transfer the same input edge to the row exposed by a
+        // refresh, or to the parent of a privacy child that just disappeared.
+        bp.focus.take_press();
+        bp.focus.current = Some(target);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+        bp.preferred = Some(target);
+    }
+    let note = if !online { t!("Offline") }
+        else if write.is_pending() { t!("Pending") }
+        else if write == ProfilePrivacyWrite::Ready && observed.is_some() {
+            t!("Choose who can see your profile and its parts. Changes are saved right away.")
+        } else { t!("Could not confirm the write. Check the saved value before trying again.") };
     edit_section_header(ui, f, left, &mut y, width, t!("Privacy settings"), note);
-    if write == ProfilePrivacyWrite::NeedsRead && online && !bp.profile.edit.saving() {
+    if refresh {
         let (row, hit) = profile_button(bp, ui, f, Id::unique("bp-priv-refresh"), pos2(left, y),
             0.0, None, t!("Refresh"), Kind::Secondary);
         y = row.bottom() + 8.0 * f.s;
-        if hit.activated && row.intersects(clip) {
+        if retarget.is_none() && hit.activated && row.intersects(clip) {
             bp.profile.edit.asked = true;
             bp.profile.edit.privacy_write = ProfilePrivacyWrite::AwaitingRead {
                 desired: None, since: std::time::Instant::now(),
@@ -4444,6 +4528,7 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
             f.app.client.send(Command::LoadProfileEdit { language: lang() });
         }
     }
+    if observed.is_none() { return y; }
     let before = d.privacy;
     let p: &mut ProfilePrivacy = &mut d.privacy;
 
@@ -4460,37 +4545,37 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
         *val = opts[next];
     };
 
-    let d1 = edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-profile"), t!("My profile"), t!("Your level, badges, friends, groups and summary."), vis_label(p.profile));
+    let d1 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-profile"), t!("My profile"), t!("Your level, badges, friends, groups and summary."), vis_label(p.profile), true);
     if d1 != 0 {
         step_vis(&mut p.profile, 3, d1);
     }
     let top = p.profile;
 
-    let d2 = edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-games"), t!("Game details"), t!("The games you own, your playtime and achievements."), vis_label(p.games));
+    let d2 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-games"), t!("Game details"), t!("The games you own, your playtime and achievements."), vis_label(p.games), true);
     if d2 != 0 {
         step_vis(&mut p.games, top, d2);
     }
     let mut hide_time = p.playtime == 1;
     if p.games > 1 {
-        let dt = edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-playtime"), t!("Always keep my total playtime private"), "", if hide_time { t!("On") } else { t!("Off") });
+        let dt = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-playtime"), t!("Always keep my total playtime private"), "", if hide_time { t!("On") } else { t!("Off") }, true);
         if dt != 0 {
             hide_time = !hide_time;
             p.playtime = if hide_time { 1 } else { p.games };
         }
     }
 
-    let d3 = edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-friends"), t!("Friends list"), t!("Who can see your friends."), vis_label(p.friends));
+    let d3 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-friends"), t!("Friends list"), t!("Who can see your friends."), vis_label(p.friends), true);
     if d3 != 0 {
         step_vis(&mut p.friends, top, d3);
     }
 
-    let d4 = edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-inv"), t!("Inventory"), t!("Your items, trading cards and gifts."), vis_label(p.inventory));
+    let d4 = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-inv"), t!("Inventory"), t!("Your items, trading cards and gifts."), vis_label(p.inventory), true);
     if d4 != 0 {
         step_vis(&mut p.inventory, top, d4);
     }
     let mut hide_gifts = p.gifts == 1;
     if p.inventory > 1 {
-        let dg = edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-gifts"), t!("Always keep Steam Gifts private"), "", if hide_gifts { t!("On") } else { t!("Off") });
+        let dg = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-gifts"), t!("Always keep Steam Gifts private"), "", if hide_gifts { t!("On") } else { t!("Off") }, true);
         if dg != 0 {
             hide_gifts = !hide_gifts;
             p.gifts = if hide_gifts { 1 } else { p.inventory };
@@ -4499,22 +4584,25 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
 
     let comment_opts = [(1u8, t!("Public")), (0u8, t!("Friends only")), (2u8, t!("Private"))];
     let c_idx = comment_opts.iter().position(|(v, _)| *v == p.comments).unwrap_or(0);
-    let dc = edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-comments"), t!("Can post comments on my profile"), "", comment_opts[c_idx].1);
+    let dc = paint_edit_choice_row(bp, ui, f, left, &mut y, width, clip, Id::unique("bp-priv-comments"), t!("Can post comments on my profile"), "", comment_opts[c_idx].1, true);
     if dc != 0 {
         let next = super::settings::step_index(comment_opts.len(), c_idx, dc, dc > 1);
         p.comments = comment_opts[next].0;
     }
 
     restrict_children(before, &mut d.privacy);
-    if d.privacy != before && bp.profile.edit.privacy_write == ProfilePrivacyWrite::Ready
-        && !bp.profile.edit.saving() {
-        if can_fetch(&f.app.state) {
+    if retarget.is_none() && d.privacy != before && complete_privacy(d.privacy)
+        && bp.profile.edit.privacy_write == ProfilePrivacyWrite::Ready && !bp.profile.edit.saving() {
+        if !online || bp.profile.edit.privacy_binding != privacy_scope(&f.app.state) {
+            f.actions.push(Action::Toast(t!("Reconnect before saving your profile.").into()));
+        } else if let Some(lease) = Lease::acquire(&f.app.state) {
+            bp.profile.edit.privacy_lease = Some(lease);
             bp.profile.edit.privacy_write = ProfilePrivacyWrite::AwaitingSave {
                 desired: d.privacy, since: std::time::Instant::now(),
             };
             f.app.client.send(Command::SaveProfilePrivacy(d.privacy));
         } else {
-            f.actions.push(Action::Toast(t!("Reconnect before saving your profile.").into()));
+            f.actions.push(Action::Toast(i18n::tr("Another save is in progress. Try again later.").into()));
         }
     }
     // Keep the last verified options and switches until the read returns.
@@ -4785,14 +4873,32 @@ mod tests {
     }
 
     #[test]
+    fn m26e_privacy_focus_returns_to_current_parent_or_refresh() {
+        let p = ProfilePrivacy { games: 1, inventory: 1, ..Default::default() };
+        assert_eq!(privacy_focus_return(Id::unique("bp-priv-playtime"), Some(p), false),
+            Some(Id::unique("bp-priv-games")));
+        assert_eq!(privacy_focus_return(Id::unique("bp-priv-gifts"), Some(p), false),
+            Some(Id::unique("bp-priv-inv")));
+        assert_eq!(privacy_focus_return(Id::unique("bp-priv-refresh"), Some(p), false),
+            Some(Id::unique("bp-priv-profile")));
+        assert_eq!(privacy_focus_return(Id::unique("bp-priv-games"), None, true),
+            Some(Id::unique("bp-priv-refresh")));
+        assert_eq!(privacy_focus_return(Id::unique("bp-priv-games"), None, false),
+            Some(Id::unique(("bp-pedit-sec", EditSection::Privacy as usize))));
+        assert_eq!(privacy_focus_return(Id::unique("unrelated"), None, true), None);
+    }
+
+    #[test]
     fn m24l_profile_privacy_ack_and_rejected_read_do_not_replace_observed_switches() {
         let mut profile = ProfileState::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let client = client::Client::from_sender(tx);
         let mut actions = Vec::new();
-        let before = ProfilePrivacy { games: 3, playtime: 1, ..Default::default() };
+        let before = ProfilePrivacy { profile: 3, games: 3, playtime: 1, friends: 2,
+            inventory: 2, gifts: 1, comments: 0 };
         let desired = ProfilePrivacy { games: 2, ..before };
-        let edit = |privacy| ProfileEdit { privacy, ..Default::default() };
+        let edit = |privacy| ProfileEdit { privacy, startup_movies_epoch: 9, ..Default::default() };
+        profile.edit.privacy_binding = Some((42, 9));
         profile.edit.asked = true;
         profile.edit.draft = Some(edit(before));
         profile.edit.base = Some(edit(before));
@@ -4813,8 +4919,12 @@ mod tests {
         profile.on_event(&Event::Link(client::Link::Offline), &client, 42, &mut actions);
         profile.on_event(&Event::ProfileEdit(Ok(edit(desired))), &client, 42, &mut actions);
         assert_eq!(profile.edit.draft.as_ref().unwrap().privacy, before);
-        profile.edit.asked = true; // the existing reconnect read was requested
+        profile.edit.bind_privacy(Some((42, 10)));
+        profile.edit.asked = true;
         profile.on_event(&Event::ProfileEdit(Ok(edit(desired))), &client, 42, &mut actions);
+        assert_eq!(profile.edit.draft.as_ref().unwrap().privacy, before); // old epoch is not proof
+        let fresh = ProfileEdit { startup_movies_epoch: 10, ..edit(desired) };
+        profile.on_event(&Event::ProfileEdit(Ok(fresh)), &client, 42, &mut actions);
         assert_eq!(profile.edit.draft.as_ref().unwrap().privacy, desired);
         assert!(profile.edit.privacy_write == ProfilePrivacyWrite::Ready);
         assert!(rx.try_recv().is_err()); // no auto-retry of the write
