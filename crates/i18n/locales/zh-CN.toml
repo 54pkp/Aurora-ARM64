@@ -7566,3 +7566,7 @@
 "Available only in the active launcher" = "仅在前台启动器中可用"
 "Display control unavailable in this test session" = "本次测试会话不提供显示控制"
 "Leave request processed locally. Remote departure not confirmed." = "退出请求已在本机处理，远端退出尚未确认。"
+"Analog deadzone end" = "模拟死区终点"
+"Analog deadzone start" = "模拟死区起点"
+"Restore both trigger outputs" = "恢复两个扳机输出"
+"Swap triggers" = "交换左右扳机"

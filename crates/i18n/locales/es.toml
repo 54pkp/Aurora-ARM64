@@ -7572,3 +7572,7 @@
 "Available only in the active launcher" = "Solo disponible en el iniciador activo"
 "Display control unavailable in this test session" = "Control de pantalla no disponible en esta sesión de prueba"
 "Leave request processed locally. Remote departure not confirmed." = "Salida procesada en este dispositivo. Salida remota sin confirmar."
+"Analog deadzone end" = "Fin de la zona muerta analógica"
+"Analog deadzone start" = "Inicio de la zona muerta analógica"
+"Restore both trigger outputs" = "Restaurar ambas salidas de gatillo"
+"Swap triggers" = "Intercambiar gatillos"
