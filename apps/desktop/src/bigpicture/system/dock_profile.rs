@@ -1282,6 +1282,7 @@ impl DockReceipt {
 impl DockReceipt {
     /// A rounded profile is presentation only. The independent Sway
     /// observation and the receipt must agree on the full mode, not just Hz.
+    /// An unknown power state is not an editable external output.
     pub(crate) fn image_output_generation(
         &self, output: &super::display_ergonomics::live_output::Output,
     ) -> Option<u64> {
@@ -1292,7 +1293,7 @@ impl DockReceipt {
             (same_managed_mode(source, source)
                 && is_external_connector_name(&source.connector)
                 && output.id.0 == source.connector
-                && output.power != Some(false)
+                && output.power == Some(true)
                 && output.mode == Some((mode.width, mode.height, mode.mhz)))
                 .then_some(source.generation)
         }
@@ -1492,7 +1493,11 @@ fn scoped_image_output(
     use super::display_ergonomics::live_output::{parse, unique_image_output};
     if id.0 != source.connector { return None; }
     exact_active_sway_output(outputs, source)?;
-    unique_image_output(&parse(outputs), id).cloned()
+    // Topology reads tolerate older replies without power. An image-scale
+    // edit cannot carry its powered witness forward from the review.
+    unique_image_output(&parse(outputs), id)
+        .filter(|output| output.power == Some(true))
+        .cloned()
 }
 
 #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
@@ -2068,7 +2073,10 @@ mod tests {
             "scale":1.0,"scale_filter":"nearest"
         });
         let read = |row: &serde_json::Value| scoped_image_output(&serde_json::json!([row]), &snap, &id);
-        let reviewed = read(&row).expect("known external exact mode");
+        let reviewed = read(&row).expect("known powered external exact mode");
+        let receipt = DockReceipt::for_source(&snap);
+        assert_eq!(receipt.image_output_generation(&reviewed), Some(7));
+
         let mut changed = row.clone();
         changed["serial"] = "panel-2".into();
         assert!(read(&changed).is_none());
@@ -2081,9 +2089,21 @@ mod tests {
         changed = row.clone();
         changed["scale_filter"] = "linear".into();
         assert!(!read(&changed).unwrap().same_image_as(&reviewed));
-        changed = row.clone();
-        changed["power"] = false.into();
-        assert!(read(&changed).is_none());
+        // Simulate a confirm-time reread with exactly the same connector,
+        // EDID and mode but an off, malformed, or missing power witness.
+        for power in [Some(serde_json::json!(false)), Some(serde_json::json!("true")), None] {
+            changed = row.clone();
+            if let Some(power) = power {
+                changed["power"] = power;
+            } else {
+                changed.as_object_mut().unwrap().remove("power");
+                assert!(exact_active_sway_output(&serde_json::json!([&changed]), &snap).is_some(),
+                    "passive topology may still identify an older Sway output");
+            }
+            let parsed = super::super::display_ergonomics::live_output::parse(&serde_json::json!([&changed]));
+            assert_eq!(receipt.image_output_generation(&parsed[0]), None);
+            assert!(read(&changed).is_none());
+        }
         assert!(scoped_image_output(&serde_json::json!([]), &snap, &id).is_none());
     }
 
