@@ -110,6 +110,18 @@ fn command_label(c:&NativeCommand) -> String {
     label
 }
 
+// IDs from a checked program are opaque nonzero u32s, not a contiguous
+// counter. At the numeric boundary, skip live IDs and original IDs removed
+// in this draft: a replacement must never impersonate a saved command.
+fn next_command_id(after: u32, live: &[NativeCommand], original: &[NativeCommand]) -> u32 {
+    let mut id = after;
+    loop {
+        id = id.wrapping_add(1).max(1);
+        if !live.iter().chain(original).any(|c| c.id == id) { return id; }
+        // Each validated list has at most MAX_NATIVE_COMMANDS entries.
+    }
+}
+
 impl Draft {
     pub(super) fn new(single:Option<NativeTarget>,program:Option<&NativeCommandProgram>) -> Option<Self> {
         let edit=match (single,program) {
@@ -120,8 +132,8 @@ impl Draft {
             (None,None)=>NativeCommandEdit::Inherit,
             _=>return None,
         };
-        let next_id=match &edit {NativeCommandEdit::Program(p)=>p.commands.iter().map(|c|c.id).max()
-            .unwrap_or(0).checked_add(1).unwrap_or(0),_=>1};
+        let next_id=match &edit {NativeCommandEdit::Program(p)=>next_command_id(
+            p.commands.iter().map(|c|c.id).max().unwrap_or(0), &p.commands, &[]),_=>1};
         Some(Self{original:edit.clone(),edit,remembered_timings:Vec::new(),page:Page::List,focus:None,revision:1,next_id,before_first_paint:true,armed:false})
     }
     pub(super) fn revision(&self)->u64 {self.revision}
@@ -198,7 +210,7 @@ impl Draft {
         NativeTarget::CHOICES.into_iter().filter(|&target| {
             if target==NativeTarget::Unbound {return false;}
             match slot {
-                Slot::New=>self.commands().len()<MAX_NATIVE_COMMANDS && self.next_id!=0,
+                Slot::New=>self.commands().len()<MAX_NATIVE_COMMANDS,
                 Slot::Main(id)=>self.command(id).is_some_and(|c|!c.subcommands.contains(&target)),
                 Slot::AddSub(id)=>self.command(id).is_some_and(|c|c.target!=target
                     && c.subcommands.len()<MAX_NATIVE_SUBCOMMANDS && !c.subcommands.contains(&target)),
@@ -214,7 +226,7 @@ impl Draft {
         let title=match self.page {
             Page::List=>{
                 for c in self.commands() {rows.push((Main(c.id),command_label(c)));}
-                if self.commands().len()<MAX_NATIVE_COMMANDS && self.next_id!=0 {rows.push((AddMain,t!("Add command").into()));}
+                if self.commands().len()<MAX_NATIVE_COMMANDS {rows.push((AddMain,t!("Add command").into()));}
                 rows.push((Inherit,t!("Use layout default").into()));
                 rows.push((Unbound,t!("Clear this source binding").into()));
                 rows.push((Save,t!("Save").into()));
@@ -318,7 +330,8 @@ impl Draft {
                 match slot {
                     Slot::New=>{
                         let id=self.next_id;
-                        self.next_id=self.next_id.checked_add(1).unwrap_or(0);
+                        let original = match &self.original {NativeCommandEdit::Program(p)=>p.commands.as_slice(),_=>&[]};
+                        self.next_id=next_command_id(id,self.commands(),original);
                         if !matches!(&self.edit,NativeCommandEdit::Program(_)){
                             self.edit=NativeCommandEdit::Program(NativeCommandProgram{commands:vec![]});
                         }
@@ -379,7 +392,7 @@ impl Draft {
                 }
                 self.remembered_timings.retain(|(command,_)|*command!=id);
                 if self.commands().is_empty(){self.edit=NativeCommandEdit::Inherit;}
-                self.go(Page::List,neighbor.or(Some(if self.next_id!=0 {AddMain}else{Cancel})));
+                self.go(Page::List,neighbor.or(Some(AddMain)));
             }
             MoveSub(id,i,down)=>{
                 let j=if down{i.checked_add(1)}else{i.checked_sub(1)};
@@ -662,6 +675,55 @@ mod tests {
         let mut committed=Draft::new(None,Some(&p)).unwrap();
         committed.choose(Main(7));committed.choose(EditTiming(7));
         assert_eq!(selected(&committed),ChooseTiming(750),"saved exact value survives reopen");
+    }
+
+    #[test]
+    fn m26a_sparse_back_grip_ids_keep_both_activators_subcommand_order_and_cancel_scope() {
+        use NativeTarget as T;
+        use Row::*;
+        let mk=|id,target| NativeCommand {id,target,activator:NativeActivator::Press,subcommands:vec![]};
+        let saved=NativeCommandProgram {commands:vec![mk(1,T::A),mk(u32::MAX-1,T::B)]};
+        let other=NativeCommandProgram {commands:vec![mk(1,T::Y)]};
+        let mut draft=Draft::new(None,Some(&saved)).unwrap();
+        let mut other_draft=Draft::new(None,Some(&other)).unwrap();
+        let step=|d:&mut Draft,row|{
+            assert!(d.options().1.iter().any(|(r,_)|*r==row),"missing live row: {row:?}");
+            assert_eq!(d.choose(row),Decision::Continue);
+        };
+        // Remove a saved ID, then allocate on either side of u32::MAX. A
+        // command created after wrap must not take the removed command's ID.
+        step(&mut draft,Main(1)); step(&mut draft,RemoveMain(1));
+        step(&mut draft,AddMain); step(&mut draft,ChooseTarget(T::X));
+        step(&mut draft,EditActivator(u32::MAX));
+        step(&mut draft,ChooseActivator(NativeActivator::LongPress{hold_ms:500}));
+        for target in [T::A,T::B,T::Y] {
+            step(&mut draft,AddSub(u32::MAX)); step(&mut draft,ChooseTarget(target));
+        }
+        step(&mut draft,OpenSub(u32::MAX,2));
+        step(&mut draft,MoveSub(u32::MAX,2,false));
+        assert!(draft.back()); assert!(draft.back());
+        step(&mut draft,AddMain); step(&mut draft,ChooseTarget(T::Y));
+        step(&mut draft,EditActivator(2));
+        step(&mut draft,ChooseActivator(NativeActivator::DoublePress{window_ms:300}));
+        assert!(draft.back());
+        let Decision::Save(NativeCommandEdit::Program(proposal))=draft.choose(Save)
+            else {panic!("explicit save required")};
+        assert!(proposal.valid());
+        assert_eq!(proposal.commands.iter().map(|c|c.id).collect::<Vec<_>>(),
+            vec![u32::MAX-1,u32::MAX,2]);
+        assert_eq!(proposal.commands[1].targets().collect::<Vec<_>>(),vec![T::X,T::A,T::Y,T::B]);
+        assert_eq!(proposal.commands[1].activator,NativeActivator::LongPress{hold_ms:500});
+        assert_eq!(proposal.commands[2].activator,NativeActivator::DoublePress{window_ms:300});
+        // Other action-set/source with the same ID remains independent.
+        step(&mut other_draft,Main(1)); step(&mut other_draft,EditActivator(1));
+        step(&mut other_draft,ChooseActivator(NativeActivator::LongPress{hold_ms:500}));
+        assert!(other_draft.back()); assert_eq!(other_draft.choose(Cancel),Decision::Cancel);
+        assert_eq!(Draft::new(None,Some(&other)).unwrap().choose(Save),Decision::Unchanged);
+        assert_eq!(saved.commands.len(),2);
+        // A reopened valid program already containing MAX must also expose Add.
+        let mut again=Draft::new(None,Some(&proposal)).unwrap();
+        step(&mut again,AddMain); step(&mut again,ChooseTarget(T::X));
+        assert!(again.command(1).is_some()); // not reserved by the reopened program
     }
 
     #[test]
