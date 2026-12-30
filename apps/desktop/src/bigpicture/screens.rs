@@ -155,6 +155,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         ui.ctx().data_mut(|d| d.remove::<WishlistGroupsHandle>(wishlist_groups_key(ui)));
     }
     retire_friend_category_return_elsewhere(bp, ui.ctx());
+    recent_players::retire_return_elsewhere(bp, ui.ctx());
     store_shelf::retire_detail_return_elsewhere(bp, ui.ctx(), f.app.state.online());
     if bp.store_shelf_live.is_some() && !bp.stack.iter().any(|page|matches!(page,Page::StoreShelf(..))) {
         bp.store_shelf_live=None;
@@ -28192,6 +28193,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 
 #[path = "screens/friend_categories.rs"]
 mod friend_categories;
+mod recent_players;
 
 /// Steam Game Mode friend sections on `Tab::Friends`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -28967,18 +28969,20 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let mut sy = top + 12.0 * vs;
 
         let tab_key = Id::unique("bp-friends-steam-tab");
-        let mut active_tab = ui.ctx().data(|d| d.get_temp::<usize>(tab_key)).unwrap_or(0).min(1);
+        let tab_count = 3usize;
+        let mut active_tab = ui.ctx().data(|d| d.get_temp::<usize>(tab_key)).unwrap_or(0).min(tab_count - 1);
         let returned = restore_friend_category_return(bp, ui, &f.app.state, &roster, &custom, active_tab);
         if active && !returned {
             if f.lb {
-                active_tab = if active_tab == 0 { 1 } else { 0 };
+                active_tab = (active_tab + tab_count - 1) % tab_count;
             } else if f.rb {
-                active_tab = (active_tab + 1) % 2;
+                active_tab = (active_tab + 1) % tab_count;
             }
         }
         let tab_items = [
             SpTabItem { id: Id::unique("bp-friends-tab-friends"), label: t!("Friends"), count: Some(roster.online), unread_dot: false },
             SpTabItem { id: Id::unique("bp-friends-tab-groups"), label: t!("Group chats"), count: Some(f.app.state.chat_groups.len()), unread_dot: false },
+            SpTabItem { id: recent_players::tab_id(), label: t!("Players"), count: Some(recent_players::count(&f.app.state)), unread_dot: false },
         ];
         let tab_rect = Rect::from_min_size(pos2(f.view.left(), sy), vec2(f.view.width(), (46.0 * vs).max(paint::MIN_HIT_TARGET_PX)));
         let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
@@ -29019,6 +29023,10 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         ui.ctx().data_mut(|d| d.insert_temp(tab_key, active_tab));
         sy = tab_rect.bottom() + 14.0 * vs;
+        if active_tab == 2 {
+            chat_invites::close_group_management_tab(bp, ui);
+            return recent_players::draw(bp, ui, f, f_left, sy, f_width, vs, active, top);
+        }
         // Both Friends and Group chats can explicitly reveal the same owner's
         // inactive bookmarks; switching the native tab never requests them.
         let (next, acted) = remembered_chats(bp,ui,f,f_left,sy,f_width,vs);
