@@ -80,6 +80,48 @@ struct Reader {
     access: Option<HomeFriendThreadAccess>,
     revision: u64,
     actions: Actions,
+    intent: Option<ActionIntent>,
+    suspended: Option<SuspendedReply>,
+}
+
+// An exact reader whose access witness was retired or pre-flight failed may
+// retain only local, never-submitted text until its next explicit read.
+struct SuspendedReply {
+    text: String,
+    cursor: Option<crate::bigpicture::osk::ActivityCursor>,
+    scroll: (Scroller, f32),
+}
+
+fn may_suspend_draft(actions: &Actions) -> bool {
+    !actions.sending && actions.pending.is_none() && actions.offer.is_none()
+        && card::valid_reply(&actions.draft)
+}
+
+fn may_restore_suspended_reply(can_post: Option<bool>, verified_read: bool, reading: bool) -> bool {
+    can_post == Some(true) && verified_read && !reading
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionIntent { Reply, Rating(bool) }
+impl ActionIntent {
+    fn matches(self, intent: &FriendThreadIntent, draft: &str) -> bool {
+        match (self, intent) {
+            (Self::Reply, FriendThreadIntent::Reply(text)) => card::valid_reply(draft) && text.as_str() == draft,
+            (Self::Rating(wanted), FriendThreadIntent::SetUpvoted(actual)) => wanted == *actual,
+            _ => false,
+        }
+    }
+    fn accepts_review(self, sending: bool, live: bool, intent: &FriendThreadIntent, draft: &str) -> bool {
+        !sending && live && self.matches(intent, draft)
+    }
+    fn accepts(self, sending: bool, effect: FriendThreadActionEffect) -> bool {
+        if !sending { return false; }
+        match (self, effect) {
+            (Self::Reply, FriendThreadActionEffect::ReplyPosted { comment_id, .. }) => comment_id != 0,
+            (Self::Rating(wanted), FriendThreadActionEffect::RatingChanged { upvoted, .. }) => wanted == upvoted,
+            _ => false,
+        }
+    }
 }
 
 // Small, in-memory, visit-local cache. Store only committed local text,
@@ -210,7 +252,7 @@ pub(super) fn open(bp: &mut BigPicture, ui: &Ui, f: &Frame, nav: DetailNavScope,
         origin, visit, parent_scroll, parent_key, scale: f.s, last_focus: None, first_draw: true,
         resume_pending: true, editor_scroll: None,
         stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
-        access: None, revision: 0, actions: Actions::default(),
+        access: None, revision: 0, actions: Actions::default(), intent: None, suspended: None,
     }))));
     ctx.request_repaint();
 }
@@ -247,16 +289,33 @@ impl Reader {
         self.visit.cancel_actions();
         self.actions.cancel();
         self.actions.availability=(None,None);
+        self.intent=None;
+        if stage == Stage::Unavailable {
+            self.suspended = None;
+        }
         self.rows.clear(); self.cursor = None; self.pending = None; self.access = None;
         self.stage = stage;
     }
 
+    fn suspend_for_readback(&mut self, fallback_scroll: (Scroller, f32)) {
+        let suspended = may_suspend_draft(&self.actions).then(|| SuspendedReply {
+            text: std::mem::take(&mut self.actions.draft),
+            cursor: self.actions.cursor.take(),
+            scroll: self.editor_scroll.unwrap_or(fallback_scroll),
+        }).or_else(|| self.suspended.take());
+        self.fail(Stage::Unknown);
+        self.suspended = suspended;
+    }
+
     fn begin(&mut self, f: &Frame, ctx: &Context, older: bool) {
-        if self.pending.is_some() || !current_source(self, f.app) { return; }
+        if self.pending.is_some() || self.actions.busy() || !current_source(self, f.app) { return; }
         let cursor = if older {
             let Some(cursor) = self.cursor.clone() else { return; };
             Some(cursor)
         } else { None };
+        self.visit.cancel_actions();
+        self.actions.advance();
+        self.intent = None;
         let wake = ctx.clone();
         self.pending = f.app.client.try_read_detail_friend_thread(&self.visit, cursor, move || wake.request_repaint());
         if self.pending.is_some() {
@@ -279,7 +338,14 @@ impl Reader {
                         let next_actions=page.action_state();
                         if self.actions.availability!=next_actions {
                             self.visit.cancel_actions();
-                            if self.actions.engaged() { self.actions.cancel(); }
+                            self.intent=None;
+                            if self.actions.busy() || (next_actions.0 != Some(true) && !self.actions.draft.is_empty()) {
+                                if !self.actions.sending && next_actions.0 == Some(true) {
+                                    self.actions.cancel_transient(None);
+                                } else {
+                                    self.actions.cancel();
+                                }
+                            }
                             self.actions.availability=next_actions;
                             self.actions.advance();
                         }
@@ -302,56 +368,80 @@ impl Reader {
     }
 
     fn action_poll(&mut self, bp:&mut BigPicture, f:&Frame, ctx:&Context) {
+        let screen = self.origin.screen();
         if self.actions.offer.as_ref().is_some_and(|offer| !offer.is_live()) {
             self.visit.cancel_actions();
-            self.actions.cancel();
-            self.actions.feedback=Some("Review expired. Check the thread again.");
-            bp.focus.current=Some(self.actions.focus(self.origin.screen()));
+            self.intent=None;
+            self.actions.cancel_transient(Some("Review expired. Check the thread again."));
+            bp.focus.current=Some(self.actions.focus(screen));
             bp.focus.by_pointer=false;
+            bp.focus.take_press();
+            bp.recording_fresh_a=false;
+            ctx.request_repaint();
+            return;
         }
         let Some(post)=self.origin.source(&f.app.state) else {return;};
-        let Some(reply)=self.actions.pending.as_mut().and_then(|pending|
-            pending.poll_detail(&self.visit,&f.app.state,post,self.origin.nav.language)) else {return;};
+        let Some(pending)=self.actions.pending.as_mut() else {return;};
+        let reply=pending.poll_detail(&self.visit,&f.app.state,post,self.origin.nav.language);
+        if reply.is_none() && !pending.is_finished() { return; }
         self.actions.pending=None;
         let sending=std::mem::take(&mut self.actions.sending);
         self.actions.advance();
         match reply {
-            FriendThreadActionReply::Review(offer) if !sending && offer.is_live()=>{
+            Some(FriendThreadActionReply::Review(offer)) if self.intent.is_some_and(|kind|
+                kind.accepts_review(sending, offer.is_live(), offer.intent(), &self.actions.draft))=>{
                 self.actions.offer=Some(offer);
                 self.actions.feedback=None;
-                bp.focus.current=Some(self.origin.screen().with(("thread-action-card","confirm")));
+                bp.focus.current=Some(screen.with(("thread-action-card","confirm")));
                 bp.focus.by_pointer=false;
                 bp.focus.take_press();
+                bp.recording_fresh_a=false;
             }
-            FriendThreadActionReply::Confirmed(FriendThreadActionEffect::ReplyPosted{..}) if sending=>{
-                self.actions.draft.clear();
-                self.actions.cursor=None;
-                self.actions.feedback=Some("Reply posted");
-                bp.focus.current=Some(self.actions.focus(self.origin.screen()));
+            Some(FriendThreadActionReply::Confirmed(effect)) if self.intent.is_some_and(|kind| kind.accepts(sending, effect))=>{
+                self.intent=None;
+                match effect {
+                    FriendThreadActionEffect::ReplyPosted{..}=>{
+                        self.actions.draft.clear();
+                        self.actions.cursor=None;
+                        self.suspended=None;
+                        // The action receipt is authoritative; only the ordinary
+                        // scoped reader may fetch and display the actual new row.
+                        self.rows.clear(); self.cursor=None; self.access=None;
+                        self.actions.availability=(None,None);
+                        self.revision=self.revision.saturating_add(1);
+                        self.begin(f,ctx,false);
+                        self.actions.feedback=Some("Reply posted");
+                        bp.focus.current=Some(screen.with("heading"));
+                    }
+                    FriendThreadActionEffect::RatingChanged{upvoted,upvotes}=>{
+                        self.actions.availability.1=Some(FriendThreadRating{upvoted,upvotes});
+                        self.actions.feedback=Some("Rating confirmed");
+                        bp.focus.current=Some(self.actions.focus(screen));
+                    }
+                }
                 bp.focus.by_pointer=false;
-                // The action receipt is authoritative; only the ordinary
-                // scoped reader may fetch and display the actual new row.
-                self.rows.clear(); self.cursor=None; self.access=None;
-                self.actions.availability=(None,None);
-                self.revision=self.revision.saturating_add(1);
-                self.begin(f,ctx,false);
-            }
-            FriendThreadActionReply::Confirmed(FriendThreadActionEffect::RatingChanged{upvoted,upvotes}) if sending=>{
-                self.actions.availability.1=Some(FriendThreadRating{upvoted,upvotes});
-                self.actions.feedback=Some("Rating confirmed");
-                bp.focus.current=Some(self.actions.focus(self.origin.screen()));
-                bp.focus.by_pointer=false;
+                bp.focus.take_press();
+                bp.recording_fresh_a=false;
             }
             _=>{
-                self.visit.cancel_actions();
-                self.actions.cancel();
-                self.actions.availability=(None,None);
-                self.actions.feedback=Some(if sending {"Action unconfirmed. Reload before trying again."}
-                    else {"Could not verify the thread action."});
+                let scroll = (*bp.scroller("page"), self.scale);
+                let reason = if sending {
+                    self.suspended=None;
+                    self.fail(Stage::Unknown);
+                    "Action unconfirmed. Reload before trying again."
+                } else {
+                    self.actions.offer=None;
+                    self.suspend_for_readback(scroll);
+                    "Could not verify the thread action."
+                };
                 // Read-only reload, not a mutation or retry of that action.
-                self.rows.clear(); self.cursor=None; self.access=None;
                 self.revision=self.revision.saturating_add(1);
+                bp.focus.current=Some(screen.with("heading"));
+                bp.focus.by_pointer=false;
+                bp.focus.take_press();
+                bp.recording_fresh_a=false;
                 self.begin(f,ctx,false);
+                self.actions.feedback=Some(reason);
             }
         }
         ctx.request_repaint();
@@ -360,56 +450,90 @@ impl Reader {
     fn action_choice(&mut self, choice:Choice, bp:&mut BigPicture, f:&Frame,ctx:&Context) {
         if !current_source(self,f.app) || !self.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
             || self.pending.is_some() {return;}
+        let screen=self.origin.screen();
         if choice==Choice::Cancel {
             let uncertain=self.actions.sending;
             self.visit.cancel_actions();
             self.actions.cancel();
+            self.intent=None;
+            self.suspended=None;
             if uncertain {
                 self.rows.clear(); self.cursor=None; self.access=None;
                 self.stage=Stage::Unknown;
                 self.revision=self.revision.saturating_add(1);
+                bp.focus.current=Some(screen.with("heading"));
+            } else {
+                bp.focus.current=Some(self.actions.focus(screen));
             }
-            bp.focus.current=Some(self.actions.focus(self.origin.screen()));
             bp.focus.by_pointer=false;
+            bp.focus.take_press();
+            bp.recording_fresh_a=false;
             return;
         }
         if self.actions.editor.is_some() || self.actions.pending.is_some() {return;}
-        let screen=self.origin.screen();
         if choice==Choice::Edit && self.actions.availability.0==Some(true) && self.actions.offer.is_none() {
             self.visit.cancel_actions();
+            self.intent=None;
             self.actions.set_return(Choice::Edit);
             self.editor_scroll=Some((*bp.scroller("page"),f.s));
             self.actions.open_editor(ctx,screen);
             self.actions.feedback=None;
+            bp.focus.take_press();
+            bp.recording_fresh_a=false;
+            crate::overlay::revoke_pending_screenshot();
+            ctx.request_repaint();
             return;
         }
         let Some(post)=self.origin.source(&f.app.state) else{return;};
         let language=self.origin.nav.language;
         let wake=ctx.clone();
-        let mut sending=false;
-        let pending=match choice {
+        let (pending, intent, sending) = match choice {
             Choice::Confirm=>{
-                let Some(offer)=self.actions.offer.take().filter(|offer|offer.is_live()) else{return;};
-                sending=true;
-                f.app.client.try_confirm_detail_friend_thread_action(&self.visit,&f.app.state,post,language,offer,
-                    move || wake.request_repaint())
+                let Some(kind)=self.intent else{return;};
+                let Some(offer)=self.actions.offer.take().filter(|offer|offer.is_live()
+                    && kind.matches(offer.intent(), &self.actions.draft)) else {
+                    self.visit.cancel_actions();
+                    self.intent=None;
+                    self.actions.cancel_transient(Some("Review expired. Check the thread again."));
+                    bp.focus.current=Some(self.actions.focus(screen));
+                    bp.focus.by_pointer=false;
+                    bp.focus.take_press();
+                    bp.recording_fresh_a=false;
+                    ctx.request_repaint();
+                    return;
+                };
+                (f.app.client.try_confirm_detail_friend_thread_action(&self.visit,&f.app.state,post,language,offer,
+                    move || wake.request_repaint()), kind, true)
             }
-            Choice::PrepareReply if self.actions.availability.0==Some(true) && self.actions.offer.is_none()=>{
-                f.app.client.try_prepare_detail_friend_thread_action(&self.visit,&f.app.state,post,language,
-                    FriendThreadIntent::Reply(self.actions.draft.clone()),move || wake.request_repaint())
+            Choice::PrepareReply if self.actions.availability.0==Some(true) && self.actions.offer.is_none()
+                && card::valid_reply(&self.actions.draft)=>{
+                (f.app.client.try_prepare_detail_friend_thread_action(&self.visit,&f.app.state,post,language,
+                    FriendThreadIntent::Reply(self.actions.draft.clone()),move || wake.request_repaint()), ActionIntent::Reply, false)
             }
             Choice::PrepareRating(v) if self.actions.offer.is_none() && self.actions.availability.1.is_some_and(|r|r.upvoted!=v)=>{
-                f.app.client.try_prepare_detail_friend_thread_action(&self.visit,&f.app.state,post,language,
-                    FriendThreadIntent::SetUpvoted(v),move || wake.request_repaint())
+                (f.app.client.try_prepare_detail_friend_thread_action(&self.visit,&f.app.state,post,language,
+                    FriendThreadIntent::SetUpvoted(v),move || wake.request_repaint()), ActionIntent::Rating(v), false)
             }
             _=>return,
         };
         if !sending {self.actions.set_return(choice);}
+        if pending.is_none() {
+            self.intent=None;
+            self.actions.feedback=Some("Could not verify the thread action.");
+            self.actions.advance();
+            bp.focus.take_press();
+            bp.recording_fresh_a=false;
+            ctx.request_repaint();
+            return;
+        }
+        self.intent=Some(intent);
         self.actions.pending=pending;
-        self.actions.sending=sending && self.actions.pending.is_some();
-        self.actions.feedback=self.actions.pending.is_none().then_some("Could not verify the thread action.");
+        self.actions.sending=sending;
+        self.actions.feedback=None;
         self.actions.advance();
+        crate::overlay::revoke_pending_screenshot();
         bp.focus.take_press();
+        bp.recording_fresh_a=false;
         ctx.request_repaint();
     }
 
@@ -437,17 +561,37 @@ pub(super) fn capture_editor(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,
     if reader.actions.editor.is_none() {return;}
     let cover=presses.iter().find(|(p,_)|matches!(p,Press::Guide|Press::QuickAccess)).copied();
     let owned=allowed && reader.origin.same_page(bp,app) && current_source(&reader,app)
-        && reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
         && bp.active && bp.is_steam_skin() && !bp.in_game()
         && !app.overlay.is_visible() && !bp.osk_open()
         && !bp.is_lock_screen_active() && !bp.guide_chord_sheet
         && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
         && crate::bigpicture::handoff::focused(ctx);
+    let access=reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
+    if owned && cover.is_none() && !access {
+        let scroll = (*bp.scroller("page"), reader.scale);
+        reader.suspend_for_readback(scroll);
+        reader.revision = reader.revision.saturating_add(1);
+        bp.focus.current = Some(reader.origin.screen().with("heading"));
+        bp.focus.by_pointer = false;
+        bp.focus.take_press();
+        bp.recording_fresh_a = false;
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e,
+            egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_)
+            | egui::Event::Copy | egui::Event::Cut)));
+        presses.clear();
+        ctx.request_repaint();
+        return;
+    }
     if !owned || cover.is_some() {
         reader.visit.cancel_actions();
+        reader.intent = None;
+        reader.suspended = None;
         reader.actions.cancel();
         bp.focus.take_press();
-        ctx.input_mut(|i|i.events.retain(|e|!matches!(e,egui::Event::Text(_)|egui::Event::Ime(_)|egui::Event::Paste(_))));
+        bp.recording_fresh_a = false;
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e,
+            egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_)
+            | egui::Event::Copy | egui::Event::Cut)));
         // Retired editor edges never dispatch into the newly uncovered
         // owner. Preserve only the intentional parent cover command.
         presses.clear();
@@ -541,21 +685,26 @@ pub(super) fn consume_back(bp: &mut BigPicture, ctx: &Context, app: &SteamApp, f
         let uncertain=reader.actions.sending;
         reader.visit.cancel_actions();
         reader.actions.cancel();
-        if uncertain {
+        reader.intent=None;
+        reader.suspended=None;
+        let restore=if uncertain {
             reader.rows.clear(); reader.cursor=None; reader.access=None;
             reader.stage=Stage::Unknown;
             reader.revision=reader.revision.saturating_add(1);
-        }
-        let restore=reader.actions.focus(reader.origin.screen());
+            reader.origin.screen().with("heading")
+        } else {
+            reader.actions.focus(reader.origin.screen())
+        };
         let fence=BackFence {nav: reader.origin.nav, frame, keyboard:from_keys};
         ctx.data_mut(|d|d.insert_temp(back_key,fence));
         bp.focus.take_press();
+        bp.recording_fresh_a=false;
         bp.focus.moved=true;
         return Some(FriendOverflowBack::Collapsed(restore));
     }
     // Back from the reader parks only a still-authorized local draft for
     // this exact thread in this parent visit. Cancel on the card still erases it.
-    if !reader.actions.draft.is_empty() && current_source(&reader,app)
+    if reader.pending.is_none() && card::valid_reply(&reader.actions.draft) && current_source(&reader,app)
         && reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
         && reader.actions.availability.0 == Some(true)
         && let Some(family)=HomeFriendThreadVisit::verified_home_family(&app.state) {
@@ -638,7 +787,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
     if real_pass(ctx) {
         reader.last_focus = bp.focus.current;
         if reader.access.as_ref().is_some_and(|access| !access.is_current()) {
-            reader.fail(Stage::Unknown);
+            let scroll = (*bp.scroller("page"), reader.scale);
+            reader.suspend_for_readback(scroll);
+            if was_editing {
+                ctx.input_mut(|i| i.events.retain(|e| !matches!(e,
+                    egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_)
+                    | egui::Event::Copy | egui::Event::Cut)));
+            }
             reader.revision = reader.revision.saturating_add(1);
         }
         let previous=reader.stage;
@@ -678,12 +833,28 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         bp.focus.by_pointer = false;
         bp.focus.moved = true;
     }
+    if real_pass(ctx) && display && let Some(suspended) = reader.suspended.take() {
+        if may_restore_suspended_reply(reader.actions.availability.0,
+            reader.stage.has_verified_content(), reader.pending.is_some())
+        {
+            reader.actions.draft = suspended.text;
+            reader.actions.cursor = suspended.cursor.filter(|c| c.current(&reader.actions.draft));
+            reader.actions.set_return(Choice::Edit);
+            reader.editor_scroll = Some(suspended.scroll);
+            reader.actions.advance();
+            bp.focus.current = Some(reader.actions.focus(screen));
+            bp.focus.by_pointer = false;
+            bp.focus.moved = true;
+            bp.focus.take_press();
+            bp.recording_fresh_a = false;
+        }
+    }
     if real_pass(ctx) && display && reader.resume_pending {
         reader.resume_pending=false;
         if let Some(parked)=take_parked(ctx,reader.origin,HomeFriendThreadVisit::verified_home_family(&f.app.state))
             && reader.actions.availability.0==Some(true) {
             reader.actions.draft=parked.text;
-            reader.actions.cursor=parked.cursor;
+            reader.actions.cursor=parked.cursor.filter(|c| c.current(&reader.actions.draft));
             reader.actions.set_return(Choice::Edit);
             let mut scroll=Scroller::default(); scroll.pos=parked.pos; scroll.target=parked.target;
             reader.editor_scroll=Some((scroll,parked.scale));
@@ -709,11 +880,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
     // The editor temporarily reports a viewport-sized page. Restore the
     // underlying scroll only when the reader can paint its real content.
     let mut top=top;
-    if real_pass(ctx) && display && let Some((scroll,old_scale))=reader.editor_scroll.take() {
-        let before=bp.scroller("page").pos;
-        let restored=restored_scroll(scroll,old_scale,Some(f.s));
-        *bp.scroller("page")=restored;
-        top += before-restored.pos;
+    if real_pass(ctx) && display {
+        reader.scale = f.s;
+        if let Some((scroll,old_scale))=reader.editor_scroll.take() {
+            let before=bp.scroller("page").pos;
+            let restored=restored_scroll(scroll,old_scale,Some(f.s));
+            *bp.scroller("page")=restored;
+            top += before-restored.pos;
+        }
     }
     let rows = if display { &reader.rows[..] } else { &[] };
     let stage = if !display && reader.stage.has_verified_content() { Stage::Unknown } else { reader.stage };
@@ -726,7 +900,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
     let mut selection=None;
     let action_active=display && real_pass(ctx) && reader.pending.is_none();
     let (height, action) = painter::draw_scoped_with_prefix(bp, ui, f, top, screen, revision,
-        stage, rows, display && reader.cursor.is_some(), real_pass(ctx) && !reader.actions.engaged(),
+        stage, rows, display && reader.cursor.is_some(), real_pass(ctx) && !reader.actions.busy(),
         |bp,ui,f,left,width,y,bounds|{
             if let (Some(author),Some(status))=(author,target_status) {
                 if display || reader.actions.feedback.is_some() {
@@ -747,7 +921,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         } else { match action {
             Some(Action::Older) if display && matches!(stage, Stage::Ready | Stage::Filtered) =>
                 reader.begin(f, ctx, true),
-            Some(Action::Retry) if stage.retryable() => reader.begin(f, ctx, false),
+            Some(Action::Retry) if stage.retryable() => {
+                reader.actions.feedback = None;
+                reader.begin(f, ctx, false);
+            }
             _ => {}
         }}
     }
@@ -896,5 +1073,90 @@ mod tests {
         assert!(!can_append(&[row(1), row(2)], &[row(2)]));
         assert!(!can_append(&[row(1)], &[row(3), row(3)]));
         assert!(!can_append(&[row(1)], &[row(0)]));
+    }
+
+    #[test]
+    fn w52_m28o_detail_action_intent_and_suspended_draft_readback_rules() {
+        let reply = FriendThreadIntent::Reply("synthetic 中文".into());
+        let reply_effect = FriendThreadActionEffect::ReplyPosted { comment_id: 9, total: 4 };
+        let forged = FriendThreadActionEffect::ReplyPosted { comment_id: 0, total: 4 };
+        let rating = FriendThreadActionEffect::RatingChanged { upvoted: true, upvotes: 7 };
+        assert!(ActionIntent::Reply.accepts_review(false, true, &reply, "synthetic 中文"));
+        assert!(!ActionIntent::Reply.accepts_review(false, false, &reply, "synthetic 中文"));
+        assert!(!ActionIntent::Reply.accepts_review(true, true, &reply, "synthetic 中文"));
+        assert!(!ActionIntent::Reply.accepts_review(false, true, &reply, "other"));
+        assert!(!ActionIntent::Reply.accepts(false, reply_effect));
+        assert!(ActionIntent::Reply.accepts(true, reply_effect));
+        assert!(!ActionIntent::Reply.accepts(true, forged));
+        assert!(!ActionIntent::Reply.accepts(true, rating));
+        assert!(ActionIntent::Rating(true).accepts(true, rating));
+        assert!(!ActionIntent::Rating(false).accepts(true, rating));
+
+        let mut actions = Actions::default();
+        assert!(!may_suspend_draft(&actions));
+        actions.draft = "unsent local detail draft".into();
+        assert!(may_suspend_draft(&actions));
+        actions.sending = true;
+        assert!(!may_suspend_draft(&actions));
+        actions.cancel();
+        assert!(!may_suspend_draft(&actions));
+        for post in [None, Some(false), Some(true)] {
+            for verified in [false, true] {
+                for reading in [false, true] {
+                    assert_eq!(may_restore_suspended_reply(post, verified, reading),
+                        post == Some(true) && verified && !reading);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_m28o_detail_settled_draft_allows_history_and_retry_across_scales() {
+        let scope = Id::new("w52-m28o-detail-history-retry");
+        let anchor = painter::history_anchor(scope);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let mut actions = Actions::default();
+        actions.draft = "settled draft".into();
+        assert!(actions.engaged() && !actions.busy());
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let ctx = Context::default();
+            ui::install_fonts(&ctx);
+            let mut bp = BigPicture::default();
+            let rect = Rect::from_min_size(pos2(24.0, 80.0), vec2(280.0, (48.0 * scale).max(crate::bigpicture::paint::MIN_HIT_TARGET_PX)));
+            for (rev, sending, expected) in [
+                (1u64, false, false),
+                (1, false, true),
+                (2, false, false),
+                (2, false, true),
+                (3, true, false),
+                (3, true, false),
+            ] {
+                actions.sending = sending;
+                let active = !actions.busy();
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.current = Some(anchor);
+                    bp.focus.by_pointer = false;
+                    bp.recording_fresh_a = true;
+                    bp.focus.begin(ui, None, true);
+                    let controller = active && bp.recording_fresh_a && bp.focus.controller_press_on(anchor)
+                        && bp.focus.last_dir.is_none() && !bp.focus.moved;
+                    let hit = bp.focus.item(ui, anchor, rect, if active { view } else { Rect::NOTHING }, Place::Page);
+                    let accepted = observe_detail_gesture(ui, ("detail-thread-action", anchor),
+                        Some(scope.with((anchor, rev))), rect, view, &hit, active, controller);
+                    assert_eq!(accepted, expected, "rev={rev} sending={sending} scale={scale}");
+                    bp.focus.end(&[anchor], anchor);
+                });
+                out.textures_delta.clear();
+            }
+        }
+        let rows = [
+            FriendThreadComment { id: 10, author: 7, timestamp: 1, text: "a".into() },
+            FriendThreadComment { id: 20, author: 7, timestamp: 2, text: "b".into() },
+        ];
+        assert_eq!(painter::history_receipt_focus(scope, Stage::LoadingOlder, 1, Stage::Ready, &rows, true),
+            Some(scope.with((20u64, 0i32))));
+        assert_eq!(painter::history_receipt_focus(scope, Stage::LoadingFirst, 0, Stage::Error, &[], true),
+            Some(scope.with("heading")));
     }
 }
