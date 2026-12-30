@@ -7,6 +7,8 @@
 //! ARM64 and Windows CI without touching live host audio daemons.
 
 pub(crate) mod mono;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) mod route_change;
 
 use std::fmt;
 use std::path::{Path, PathBuf};

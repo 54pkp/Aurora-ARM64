@@ -1498,6 +1498,13 @@ impl Gate {
         self.focus_hold=Default::default();
     }
 
+    // A route can leave and return between paints. Keep only navigation
+    // and independently validated launch evidence, never the old gesture.
+    pub(super) fn retire_route_gestures(&mut self) {
+        self.reset_single();
+        self.clear_group_rows();
+    }
+
     pub(super) fn retire_steam_launch(&mut self) {
         self.steam_launch_readback.clear();
         self.reset();
@@ -2415,6 +2422,10 @@ fn mixer_track_labels<'a>(tracks: &[&'a AppAudioStream]) -> Vec<std::borrow::Cow
 }
 
 impl Mixer {
+    pub(super) fn retire_route_gestures(&mut self) {
+        self.rows.clear();
+    }
+
     pub(super) fn reset(&mut self) {
         self.rows.clear();
         self.focus_hold=Default::default();
@@ -3852,6 +3863,29 @@ mod tests {
             ("/usr/bin/cat",["/proc/20/stat"])=>Some(w15_start(20,733)),
             _=>panic!("unexpected synthetic hotplug command"),
         },None).unwrap()
+    }
+
+    #[test]
+    fn m24p_unpainted_route_return_retires_old_gain_gesture_even_with_same_row() {
+        let streams = hotplug_tracks(&w37_secure_game_track(41, 74, 19, 38));
+        let publication = w37_live_game(&streams);
+        let binding = select_stream(None, publication, &streams[0]).unwrap();
+        let id = binding.row_id();
+        let pad = Gesture::Pad { previous: Some(id), current: Some(id) };
+        let pressed = Gesture::Pointer { pressed: true, down: true, released: false, captured: true };
+        let released = Gesture::Pointer { pressed: false, down: false, released: true, captured: true };
+        let mut gate = Gate::default();
+        assert!(gate.reduce(1, Some(&binding), pad, false, None).is_none());
+        let old = gate.reduce(2, Some(&binding), pressed, false, Some(45)).unwrap();
+        // A -> B -> A in the monitor before the next paint. The route
+        // revision is consumed by Panel even if all final row fields match.
+        gate.retire_route_gestures();
+        assert!(!old.active() && old.authorize(publication).is_none());
+        assert!(gate.reduce(3, Some(&binding), released, false, Some(5)).is_none());
+        assert!(gate.reduce(4, Some(&binding), released, false, Some(5)).is_none());
+        let fresh = gate.reduce(5, Some(&binding), pressed, false, Some(50)).unwrap();
+        assert_eq!(fresh.authorize(publication), Some(("41", TrackChange::Volume(50))));
+        assert!(!Arc::ptr_eq(&old.visit, &fresh.visit));
     }
 
     #[test]
