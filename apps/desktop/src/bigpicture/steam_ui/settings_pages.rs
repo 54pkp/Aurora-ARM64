@@ -4886,8 +4886,11 @@ mod row_renderer {
                 {
                     steam_skin_settings::paint_settings_field_card(&q, r, hit.focused, row_scale);
                     if steam_launcher && child.is_visible() {
-                        crate::shell::protect_visible_form_field(child.ctx(),
-                            Some(r.intersect(row_clip).intersect(q.clip_rect())), None);
+                        let visible = r.intersect(row_clip).intersect(q.clip_rect());
+                        crate::shell::protect_visible_form_field(child.ctx(), Some(visible), None);
+                        if hit.focused && body_input.active && child.is_enabled() && !skin_overlay {
+                            crate::shell::protect_visible_settings_target(child.ctx(), visible);
+                        }
                     }
                 }
                 if hit.focused {
