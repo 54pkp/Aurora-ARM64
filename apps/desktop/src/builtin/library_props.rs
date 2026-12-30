@@ -843,7 +843,7 @@ impl Library {
         }
     }
 
-    /// File management uses the native check, never a browser or a sync.
+    /// Browse remote metadata without scanning saves. Management requires a separate copy check.
     fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, dir: &std::path::Path) {
         use super::cloud_browser::{Readback, RefreshScroll, Selection, date_order, file_size_label, with_file_row};
         let state = ctx.state;
@@ -851,13 +851,19 @@ impl Library {
         let live = crate::offline_ui::cloud_live(state);
         let busy = self.is_app_busy(ctx, app) || state.launching == Some(app) || state.restoring.is_some()
             || self.cloud_hold.as_ref().is_some_and(|h| h.app == app);
-        let auto = self.cloud_enabled(app) && report.is_none() && !self.cloud_checked.contains(&app);
+        let enabled = self.cloud_enabled(app);
+        let auto = enabled && !self.cloud_checked.contains(&app);
         let Some(props) = self.props.as_mut() else { return };
         if app == 0 || props.app != app {
             props.browser = Default::default();
             return;
         }
         let browser = &mut props.browser;
+        if !enabled && live {
+            *browser = Default::default();
+            ui.label(w::text(t!("Not verified"), 12.5, t.text_dim));
+            return;
+        }
         if !live {
             *browser = Default::default();
             ui.label(w::text(t!("Cloud files are unavailable offline."), 12.5, t.text_dim));
@@ -868,7 +874,7 @@ impl Library {
             && i.viewport().minimized != Some(true));
         browser.bind_current(state, app, dir, frame, focused);
         let now = std::time::Instant::now();
-        if let Some(wait) = browser.waiting(now) {
+        if let Some(wait) = browser.remote_wait(now) {
             ui.ctx().request_repaint_after(wait);
             ui.label(w::text(t!("Checking cloud files…"), 12.5, t.text_dim));
             return;
@@ -884,20 +890,77 @@ impl Library {
         let refresh = ui.add_enabled_ui(focused, |ui| {
             w::button(ui, t, Some(icons::REFRESH), t!("Refresh cloud files"), w::Kind::Ghost, w::Size::Sm).clicked()
         }).inner;
-        if auto || refresh {
-            self.cloud_checked.insert(app);
-            if refresh { browser.refresh(now); } else { browser.request(now); }
-            ui.ctx().request_repaint();
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
-            ctx.send(Command::CloudSync { app_id: app, install_dir: dir.to_path_buf(), mode: client::cloud::Mode::Check, keep_local: vec![], keep_cloud: vec![], then_launch: None });
+        if focused && (auto || refresh) {
+            if let Some(command) = browser.browse(now) {
+                self.cloud_checked.insert(app);
+                ctx.send(command);
+                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
+            }
             return;
         }
         if browser.submitted {
             ui.label(w::text(t!("Refresh the list to check the deletion result."), 12.5, t.text_dim));
             return;
         }
-        if browser.failed() || report.is_some_and(|r| !r.errors.is_empty()) {
-            ui.label(w::text(t!("Could not check cloud files. Refresh to try again."), 12.5, t.away));
+        if !browser.management_current(state, now) {
+            let Some((request, expanded, rows)) = browser.remote_rows() else {
+                let label = if browser.remote_failed() { t!("Could not check cloud files. Refresh to try again.") } else { t!("Not verified") };
+                ui.label(w::text(label, 12.5, t.text_dim));
+                return;
+            };
+            if let Some((path, result)) = browser.remote_readback() {
+                let count = match result {
+                    Readback::Present => t!("Files in the cloud ({n})", n = 1),
+                    Readback::Missing => t!("Files in the cloud ({n})", n = 0),
+                    Readback::Unverified => t!("Not verified").to_string(),
+                };
+                let detail = ui.id().with(("remote-readback", request));
+                Self::cloud_path_detail(ui, t, detail, path);
+                ui.label(w::text(count, 12.5, t.text_dim));
+            }
+            if rows.is_empty() {
+                ui.label(w::text(t!("No files in Steam Cloud."), 12.5, t.text_dim));
+                return;
+            }
+            let list = ui.id().with(("properties-remote-list", request));
+            ui.push_id(list, |ui| {
+                let label = t!("Files in the cloud ({n})", n = rows.len());
+                if w::button(ui, t, Some(if expanded { icons::CARET_DOWN } else { icons::CARET_RIGHT }),
+                    &label, w::Kind::Ghost, w::Size::Sm).clicked() { browser.toggle_remote(); }
+                if expanded {
+                    let now_unix = now_unix_secs();
+                    let order = date_order(&rows, now_unix);
+                    let row_h = ui.text_style_height(&egui::TextStyle::Body).max(20.0);
+                    let mut area = egui::ScrollArea::vertical().id_salt("read-only").max_height(260.0);
+                    if let Some(target) = browser.take_remote_scroll()
+                        && let Some(index) = order.iter().position(|row| *row == target) {
+                        area = area.vertical_scroll_offset(index as f32 * (row_h + ui.spacing().item_spacing.y));
+                    }
+                    area.show_rows(ui, row_h, order.len(), |ui, range| {
+                            if let Some(index) = range.clone().next() { browser.remember_remote_row(&rows[order[index]]); }
+                            for i in range {
+                                let f = &rows[order[i]];
+                                with_file_row(ui, list, f, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(w::text(file_size_label(f), 12.0, t.text_dim));
+                                        let when = if Self::cloud_time_is_known(f.time, now_unix) { ui::ago(f.time) } else { "—".into() };
+                                        ui.label(w::text(when, 12.0, t.text_faint));
+                                        ui.add(egui::Label::new(w::text(&f.name, 12.5, t.text)).truncate()).on_hover_text(&f.name);
+                                    });
+                                });
+                            }
+                        });
+                    if browser.comparison_failed() { ui.label(w::text(t!("Could not check cloud files. Refresh to try again."), 12.5, t.away)); }
+                    let waiting = browser.management_waiting();
+                    let manage = ui.add_enabled_ui(focused && !waiting, |ui|
+                        w::button(ui, t, Some(icons::GEAR), t!("Manage"), w::Kind::Ghost, w::Size::Sm).clicked()).inner;
+                    if manage && let Some(command) = browser.begin_management(state, dir, now) {
+                        ctx.send(command);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs(12));
+                    }
+                }
+            });
             return;
         }
         let Some(r) = report.filter(|r| browser.listed_current(state,r)) else {

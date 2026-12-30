@@ -2345,6 +2345,212 @@ async fn sync_reviewed_inner(
     ).await
 }
 
+/// Same full-changelist projection for transfer planning and read-only browsing.
+/// The caller chooses whether to continue with a local comparison; this decoder never does.
+fn decode_remote_list(
+    list: &CCloudGetAppFileChangelistResponse,
+    remote: &mut HashMap<String, RemoteFile>,
+    unavailable: &mut HashMap<String, Vec<Tombstone>>,
+    report: &mut CloudReport,
+) -> Result<(), &'static str> {
+    if list.is_only_delta() {
+        return Err(ownership::PAUSED);
+    }
+    for f in &list.files {
+        let prefix = match f.path_prefix_index {
+            Some(i) => match list.path_prefixes.get(i as usize) {
+                Some(prefix) => prefix.as_str(),
+                None => return Err(ownership::PAUSED),
+            },
+            None => "",
+        };
+        let name = format!("{prefix}{}", f.file_name());
+        let key = clean_name(&name);
+        if f.persist_state() != ECloudStoragePersistState::KECloudStoragePersistStatePersisted {
+            unavailable.entry(key).or_default().push(Tombstone {
+                raw: name,
+                state: f.persist_state(),
+                time: f.time_stamp,
+                size: f.raw_file_size,
+                sha: f.sha_file.clone(),
+            });
+            continue;
+        }
+        let file = RemoteFile::from_changelist(name, f);
+        let size = file.size;
+        report.cloud_list_size_incomplete |= !file.size_reported;
+        if let Err(reason) = insert_remote(remote, key, file) {
+            return Err(reason);
+        }
+        let Some(total) = report.cloud_bytes.checked_add(size) else {
+            return Err("Invalid Steam Cloud byte count.");
+        };
+        report.cloud_bytes = total;
+    }
+    report.cloud_files = remote.len() as u32;
+    report.files = remote.iter().map(|(name, r)| r.report_file(name)).collect();
+    report.files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(())
+}
+
+/// A read-only receipt for one visit. The same weak-lease identity as Properties
+/// quota gates it; the domain type and request number cannot grant a comparison.
+#[derive(Clone, Debug)]
+pub struct BrowseTicket { pub(crate) scope: PropertiesQuotaTicket, request: u64 }
+
+/// Broadcast event envelopes never expose remote names to a different consumer.
+#[derive(Clone)]
+pub struct BrowseReceipt {
+    ticket: BrowseTicket,
+    files: Option<std::sync::Arc<Vec<model::CloudFile>>>,
+}
+impl std::fmt::Debug for BrowseReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowseReceipt").field("request", &self.ticket.request).finish_non_exhaustive()
+    }
+}
+impl BrowseReceipt {
+    pub(crate) fn new(ticket: BrowseTicket, files: Option<Vec<model::CloudFile>>) -> Self {
+        Self { ticket, files: files.map(std::sync::Arc::new) }
+    }
+}
+pub struct BrowseVisit {
+    ticket: BrowseTicket,
+    _live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl BrowseVisit {
+    pub fn new(owner: u64, epoch: u64, app: AppId) -> Option<Self> {
+        if owner == 0 || epoch == 0 || app == 0 { return None; }
+        let request = crate::next_cloud_copy_request();
+        if request == 0 { return None; }
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let scope = PropertiesQuotaTicket { owner, epoch, app, lease: std::sync::Arc::downgrade(&live) };
+        Some(Self { ticket: BrowseTicket { scope, request }, _live: live })
+    }
+    pub fn read(&self, receipt: &BrowseReceipt, owner: u64, epoch: u64, app: AppId)
+        -> Option<(BrowseTicket, Option<std::sync::Arc<Vec<model::CloudFile>>>)> {
+        self.accepts(&receipt.ticket, owner, epoch, app)
+            .then(|| (receipt.ticket.clone(), receipt.files.clone()))
+    }
+    pub fn ticket(&self) -> BrowseTicket { self.ticket.clone() }
+    pub fn retire(&self) { self._live.store(false, std::sync::atomic::Ordering::Release); }
+    pub fn accepts(&self, receipt: &BrowseTicket, owner: u64, epoch: u64, app: AppId) -> bool {
+        self.ticket.request == receipt.request && self.ticket.scope.same(&receipt.scope)
+            && receipt.scope.app == app && receipt.scope.current(owner, epoch)
+    }
+}
+impl Drop for BrowseVisit {
+    fn drop(&mut self) { self.retire(); }
+}
+#[cfg(test)]
+mod w53_remote_cloud_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::future::{pending, ready};
+    use prost::Message;
+
+    async fn browse_packet(bytes: Vec<u8>, code: i32) -> Option<Vec<model::CloudFile>> {
+        let packet = net::Packet { emsg: 0, header: CMsgProtoBufHeader { eresult: Some(code), ..Default::default() }, body: bytes };
+        let calls = Cell::new(0);
+        let result = browse_files_once(77, Duration::from_secs(2), || true, |method, request| {
+            assert_eq!(method, "Cloud.GetAppFileChangelist#1");
+            assert_eq!((request.appid, request.synced_change_number), (Some(77), Some(0)));
+            calls.set(calls.get()+1);
+            ready(packet.check().and_then(|p| p.body::<CCloudGetAppFileChangelistResponse>()))
+        }).await;
+        // No upload, download, delete, local directory access or second RPC.
+        assert_eq!(calls.get(), 1);
+        result
+    }
+
+    #[test]
+    fn w53_cloud_browse_receipt_opens_only_for_exact_visible_request() {
+        let a = BrowseVisit::new(7, 9, 77).unwrap();
+        let other = BrowseVisit::new(7, 9, 77).unwrap();
+        let ticket = a.ticket();
+        let files = Some(vec![model::CloudFile { raw: "fixture.sav".into(), ..Default::default() }]);
+        let receipt = BrowseReceipt::new(ticket.clone(), files);
+        assert!(a.read(&receipt, 7, 9, 77).unwrap().1.is_some());
+        assert!(other.read(&receipt, 7, 9, 77).is_none());
+        assert!(a.read(&receipt, 8, 9, 77).is_none());
+        assert!(a.read(&receipt, 7, 10, 77).is_none());
+        assert!(a.read(&receipt, 7, 9, 78).is_none());
+        drop(a);
+        assert!(!ticket.scope.current(7, 9));
+        assert!(other.read(&receipt, 7, 9, 77).is_none());
+    }
+
+    #[tokio::test]
+    async fn w53_cloud_browse_full_empty_timeout_delta_and_truncated_wire() {
+        let mut list = CCloudGetAppFileChangelistResponse {
+            current_change_number: Some(0), is_only_delta: Some(false), ..Default::default()
+        };
+        assert!(browse_packet(list.encode_to_vec(), net::eresult::OK).await.unwrap().is_empty());
+        list.path_prefixes.push("remote/".into());
+        list.files.push(CCloudAppFileInfo { file_name: Some("slot.sav".into()), path_prefix_index: Some(0),
+            raw_file_size: Some(7), time_stamp: Some(19), ..Default::default() });
+        let fixture = tempfile::tempdir().unwrap();
+        let target = Target {
+            app_id: 77, steam_id: 1, cell_id: 0, prefix_user: None,
+            steam_root: Some(fixture.path().join("steam")), install_dir: fixture.path().join("game"),
+            config: Some(CloudConfig { quota: 1000, max_files: 8, save_files: vec![model::SaveRule {
+                root: "GameInstall".into(), path: "saves/sub".into(), pattern: "*.sav".into(),
+                recursive: false, platforms: vec![],
+            }], root_overrides: vec![] }),
+        };
+        std::fs::create_dir_all(&target.install_dir).unwrap();
+        let occupied = target.install_dir.join("saves");
+        std::fs::write(&occupied, b"fixture-not-a-directory").unwrap();
+        assert!(target.scan_local().is_err(), "an incomplete local folder is not an empty comparison");
+        let rows = browse_packet(list.encode_to_vec(), net::eresult::OK).await.unwrap();
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"fixture-not-a-directory");
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&*rows[0].raw, rows[0].size_for_display(), rows[0].time), ("remote/slot.sav", Some(7), 19));
+        assert!(browse_packet(list.encode_to_vec(), net::eresult::ACCESS_DENIED).await.is_none());
+        list.is_only_delta = Some(true);
+        assert!(browse_packet(list.encode_to_vec(), net::eresult::OK).await.is_none());
+        list.is_only_delta = Some(false);
+        list.files[0].path_prefix_index = Some(3);
+        assert!(browse_packet(list.encode_to_vec(), net::eresult::OK).await.is_none());
+        assert!(browse_packet(vec![0x12, 4, 0x0a], net::eresult::OK).await.is_none());
+        assert!(browse_packet(Vec::new(), net::eresult::OK).await.is_none());
+        assert!(browse_files_once(77, Duration::ZERO, || true, |_, _| pending()).await.is_none());
+    }
+}
+
+/// A separate deliberate comparison. Do not derive it from a list response.
+pub fn properties_compare_command(source: crate::CloudReportSource) -> Option<(crate::Command, u64)> {
+    let request = crate::next_cloud_copy_request();
+    (request != 0).then_some((crate::Command::CheckCloudCopy { source, request }, request))
+}
+impl BrowseTicket {
+    pub fn number(&self) -> u64 { self.request }
+}
+
+/// A full response, not a default proto, delta or failed parse. Never scans a
+/// local save directory, publishes a CloudReport, or obtains a transfer review.
+async fn browse_files_once<F>(
+    app: AppId, deadline: Duration, current: impl Fn() -> bool,
+    call: impl FnOnce(&'static str, CCloudGetAppFileChangelistRequest) -> F,
+) -> Option<Vec<model::CloudFile>>
+where F: std::future::Future<Output = net::Result<CCloudGetAppFileChangelistResponse>> {
+    if !current() { return None; }
+    let request = CCloudGetAppFileChangelistRequest { appid: Some(app), synced_change_number: Some(0) };
+    let list = tokio::time::timeout(deadline, call("Cloud.GetAppFileChangelist#1", request)).await.ok()?.ok()?;
+    if !current() || list.is_only_delta() || (list.current_change_number.is_none() && list.is_only_delta != Some(false))
+        || list.files.iter().any(|f| f.file_name().is_empty()
+            || f.persist_state.is_some_and(|s| ECloudStoragePersistState::try_from(s).is_err())) { return None; }
+    let mut report = CloudReport::default();
+    decode_remote_list(&list, &mut HashMap::new(), &mut HashMap::new(), &mut report).ok()?;
+    Some(report.files)
+}
+
+pub(crate) async fn browse_files(conn: &Connection, ticket: &BrowseTicket, valid: impl Fn() -> bool) -> Option<Vec<model::CloudFile>> {
+    browse_files_once(ticket.scope.app, Duration::from_secs(10),
+        || valid() && properties_quota_scope(&ticket.scope, conn.steam_id(), conn.is_logged_on(), conn.is_closed()).is_ok(),
+        |method, request| async move { conn.call(method, &request).await }).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn sync_reviewed_inner_with_quota(
     transport: CloudTransport<'_>,
@@ -2416,43 +2622,9 @@ async fn sync_reviewed_inner_with_quota(
                     return report;
                 }
             };
-            if list.is_only_delta() {
-                return ownership::pause(report, ownership::PAUSED);
+            if let Err(reason) = decode_remote_list(&list, &mut remote, &mut unavailable, &mut report) {
+                return ownership::pause(report, reason);
             }
-            for f in &list.files {
-                let prefix = match f.path_prefix_index {
-                    Some(i) => match list.path_prefixes.get(i as usize) {
-                        Some(prefix) => prefix.as_str(),
-                        None => return ownership::pause(report, ownership::PAUSED),
-                    },
-                    None => "",
-                };
-                let name = format!("{prefix}{}", f.file_name());
-                let key = clean_name(&name);
-                if f.persist_state() != ECloudStoragePersistState::KECloudStoragePersistStatePersisted {
-                    unavailable.entry(key).or_default().push(Tombstone {
-                        raw: name,
-                        state: f.persist_state(),
-                        time: f.time_stamp,
-                        size: f.raw_file_size,
-                        sha: f.sha_file.clone(),
-                    });
-                    continue;
-                }
-                let file = RemoteFile::from_changelist(name, f);
-                let size = file.size;
-                report.cloud_list_size_incomplete |= !file.size_reported;
-                if let Err(reason) = insert_remote(&mut remote, key, file) {
-                    return ownership::pause(report, reason);
-                }
-                let Some(total) = report.cloud_bytes.checked_add(size) else {
-                    return ownership::pause(report, "Invalid Steam Cloud byte count.");
-                };
-                report.cloud_bytes = total;
-            }
-            report.cloud_files = remote.len() as u32;
-            report.files = remote.iter().map(|(name, r)| r.report_file(name)).collect();
-            report.files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
             if revoked(&mut report, valid) {
                 return report;
             }
