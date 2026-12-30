@@ -262,7 +262,6 @@ fn fit_pixels(area: Rect, (w, h): (u32, u32)) -> Option<Rect> {
     (canvas.is_finite() && canvas.is_positive()).then_some(canvas)
 }
 
-const MIN_IMAGE_VISUAL_PX: f32 = 3.0;
 const MIN_GUIDE_PX: f32 = 8.0;
 const MIN_SELECTION_FRAME_PX: f32 = 6.0;
 const DRAG_THRESHOLD_PX: f32 = 4.0;
@@ -758,10 +757,13 @@ mod geometry_tests {
                 let guide = surface.guide_rect();
                 assert!(stage.contains_rect(guide));
                 assert!(guide.width() >= MIN_GUIDE_PX && guide.height() >= MIN_GUIDE_PX);
-                let visual = image_visual_rect(canvas, stage);
-                assert!(stage.contains_rect(visual));
-                assert!(visual.width() >= MIN_IMAGE_VISUAL_PX && visual.height() >= MIN_IMAGE_VISUAL_PX);
-                assert_eq!(image_guide_rect(canvas, stage).is_some(), size != (3840, 2160));
+                assert!(stage.contains_rect(canvas));
+                let painted_guide = image_guide_rect(canvas, stage);
+                assert_eq!(painted_guide.is_some(), size != (3840, 2160));
+                if let Some(painted_guide) = painted_guide {
+                    assert!(stage.contains_rect(painted_guide) && painted_guide.contains_rect(canvas));
+                    assert!(painted_guide.width() >= MIN_GUIDE_PX && painted_guide.height() >= MIN_GUIDE_PX);
+                }
 
                 let mut selection = Selection::whole(size).unwrap();
                 let frame = selection.frame_rect(surface);
@@ -1259,10 +1261,6 @@ impl Geometry {
     }
 }
 
-fn image_visual_rect(canvas: Rect, clip: Rect) -> Rect {
-    min_visible_rect(canvas, clip, MIN_IMAGE_VISUAL_PX)
-}
-
 fn image_guide_rect(canvas: Rect, clip: Rect) -> Option<Rect> {
     (canvas.width() < MIN_GUIDE_PX || canvas.height() < MIN_GUIDE_PX)
         .then(|| min_visible_rect(canvas, clip, MIN_GUIDE_PX))
@@ -1276,9 +1274,18 @@ fn visible_image(p: &egui::Painter, clip: Rect, texture: &egui::TextureHandle, c
         clipped.rect_stroke(guide, egui::CornerRadius::ZERO,
             egui::Stroke::new(1.5, Color32::from_white_alpha(128)), egui::StrokeKind::Middle);
     }
-    let visual = image_visual_rect(canvas, clip);
-    clipped.image(texture.id(), visual,
-        Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    // The guide alone may grow. Pixel snapping can collapse a subpixel rect;
+    // rect feathering can invert its interior. Use an exact, unfeathered quad
+    // for thin textures; a missing raster sample is represented by the guide.
+    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    if canvas.size().min_elem() * clipped.ctx().pixels_per_point() <= 2.0 {
+        let mut quad = egui::Mesh::with_texture(texture.id());
+        quad.add_rect_with_uv(canvas, uv, Color32::WHITE);
+        clipped.add(egui::Shape::mesh(quad));
+    } else {
+        clipped.add(egui::epaint::RectShape::filled(canvas, egui::CornerRadius::ZERO, Color32::WHITE)
+            .with_round_to_pixels(false).with_texture(texture.id(), uv));
+    }
     true
 }
 
@@ -1827,6 +1834,121 @@ mod review_tests {
     }
 
     #[test]
+    fn w53_m30h_crop_review_keeps_texture_aspect_and_source_pixels() {
+        use egui::epaint::Primitive;
+        use egui::{Event, RawInput, Shape, TextureId, ViewportId};
+
+        fn walk<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+            if let Shape::Vec(shapes) = shape {
+                for shape in shapes { walk(shape, out); }
+            } else {
+                out.push(shape);
+            }
+        }
+
+        // Both stages call visible_image with their own production geometry.
+        // Keep the same renderer across Edit/Review and all uploads at each DPR.
+        for (locale, dpr) in [(i18n::Lang::SimplifiedChinese, 1.42), (i18n::Lang::English, 1.5)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1240.0, 850.0));
+            let card = Rect::from_center_size(screen.center(), vec2(765.0, 530.0));
+            let clip = card.shrink(5.0);
+            let sample = |x: usize, y: usize| {
+                Color32::from_rgb((x.wrapping_mul(37) % 251) as u8,
+                    (y.wrapping_mul(61) % 251) as u8, ((x+3*y+31) % 253) as u8)
+            };
+            // Already transposed after orientation decoding, mirroring the
+            // dimensions delivered by the crop service for an EXIF 90-deg source.
+            let rotated = image::imageops::rotate90(&image::RgbImage::new(360, 640)).dimensions();
+            for (w, h) in [(1,1080), (1080,1), (2,4096), (640,360), rotated] {
+                let (wu, hu) = (w as usize, h as usize);
+                let mut pixels = Vec::with_capacity(wu*hu);
+                for y in 0..hu { for x in 0..wu { pixels.push(sample(x,y)); } }
+                let texture = ctx.load_texture("synthetic crop aspect",
+                    egui::ColorImage::new([wu,hu], pixels), egui::TextureOptions::LINEAR);
+                let id = texture.id();
+                for edit in [true, false] {
+                    let g = geometry(card, clip, 1.0, edit);
+                    let canvas = fit_pixels(g.image, (w,h)).unwrap();
+                    let guide = image_guide_rect(canvas, g.clip);
+                    let thin = canvas.size().min_elem() * dpr <= 2.0;
+                    let mut input = RawInput { screen_rect: Some(screen), events: Vec::<Event>::new(),
+                        ..Default::default() };
+                    input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                    let mut output = ctx.run_ui(input, |ui| {
+                        let label = if edit { "Crop screenshot" } else { "Save cropped copy" };
+                        ui.label(i18n::tr_for_language(locale, label));
+                        assert!(visible_image(ui.painter(), g.clip, &texture, canvas));
+                    });
+                    textures.with_frame(&mut output, |frame, output| {
+                        let uploaded = frame.image(id).expect("crop texture uploaded via actual egui delta");
+                        assert_eq!(uploaded.size, [wu,hu]);
+                        for (x,y) in [(0,0), (wu-1,0), (0,hu-1), (wu-1,hu-1), (wu/3,hu/3)] {
+                            assert_eq!(uploaded.pixels[y*wu+x], sample(x,y));
+                        }
+                        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0,1.0));
+                        let mut raster_count = 0;
+                        let mut guide_found = false;
+                        for entry in &output.shapes {
+                            let mut shapes = Vec::new();
+                            walk(&entry.shape, &mut shapes);
+                            for shape in shapes {
+                                if shape.texture_id() == id {
+                                    raster_count += 1;
+                                    assert_eq!(entry.clip_rect, g.clip);
+                                    match shape {
+                                        Shape::Rect(rect) if !thin => {
+                                            assert_eq!(rect.rect, canvas);
+                                            assert_eq!(rect.brush.as_ref().unwrap().uv, uv);
+                                            assert_eq!(rect.round_to_pixels, Some(false));
+                                        }
+                                        Shape::Mesh(mesh) if thin => {
+                                            assert_eq!(mesh.vertices.len(), 4);
+                                            assert_eq!(mesh.calc_bounds(), canvas);
+                                        }
+                                        _ => panic!("expected an unsnapped brush or a thin exact quad"),
+                                    }
+                                } else if let Shape::Rect(rect) = shape
+                                    && shape.texture_id() == TextureId::default()
+                                    && Some(rect.rect) == guide
+                                    && entry.clip_rect == g.clip
+                                {
+                                    guide_found = true;
+                                }
+                            }
+                        }
+                        assert_eq!(raster_count, 1);
+                        assert_eq!(guide_found, guide.is_some());
+                        let design_scale = canvas.height()/h as f32;
+                        assert!((canvas.width() - design_scale*w as f32).abs() < 0.002);
+                        // Every resulting vertex (including a rectangle's AA
+                        // fringe) lies on the same inverse position→UV map.
+                        let prims = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                        let mut rasters = prims.iter().filter_map(|prim| match &prim.primitive {
+                            Primitive::Mesh(mesh) if mesh.texture_id == id => Some((prim.clip_rect,mesh)),
+                            _ => None,
+                        });
+                        let (actual_clip, mesh) = rasters.next().expect("textured primitive survives tessellation");
+                        assert!(rasters.next().is_none());
+                        assert_eq!(actual_clip, g.clip);
+                        assert!(!mesh.indices.is_empty());
+                        for v in &mesh.vertices {
+                            let tx = (v.pos.x-canvas.left()) / canvas.width();
+                            let ty = (v.pos.y-canvas.top()) / canvas.height();
+                            assert!((v.uv.x-tx).abs()<0.001 && (v.uv.y-ty).abs()<0.001);
+                            if thin {
+                                assert!([0.0,1.0].contains(&v.uv.x) && [0.0,1.0].contains(&v.uv.y));
+                                assert!(canvas.contains(v.pos));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w53_crop_hit_targets_meet_44pt_without_overlap_across_scales_and_small_viewports() {
         assert_ne!(button_id(7, 2, "reset"), button_id(7, 2, "cancel"));
         assert_ne!(button_id(7, 2, "reset"), button_id(7, 2, "positive"));
@@ -1867,9 +1989,11 @@ mod review_tests {
             for size in [(1, 8192), (8192, 1), (2, 4096), (3840, 2160), (1, 1080)] {
                 let img = fit_pixels(g_edit.image, size).unwrap();
                 assert!(g_edit.clip.contains_rect(img));
-                let visual = image_visual_rect(img, g_edit.clip);
-                assert!(g_edit.clip.contains_rect(visual));
-                assert!(visual.width() >= MIN_IMAGE_VISUAL_PX && visual.height() >= MIN_IMAGE_VISUAL_PX);
+                if let Some(guide) = image_guide_rect(img, g_edit.clip) {
+                    assert!(g_edit.clip.contains_rect(guide) && guide.contains_rect(img));
+                    assert!(guide.width() >= MIN_GUIDE_PX && guide.height() >= MIN_GUIDE_PX);
+                    assert!(footer_edit.iter().all(|button| !guide.intersects(*button)));
+                }
             }
         }
     }
