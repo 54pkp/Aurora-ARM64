@@ -348,30 +348,30 @@ fn m28e_properties_language_card_transitions_and_picker_scroll_focus_isolation()
     let sig_v2 = Id::new("m28e-lang-picker-v2");
 
     // Frame 1: initial open blocks activation and focuses selected item (1).
-    let mut step = |sig: Id, opts: &[&str], dir: Option<Dir>, press: bool| {
+    let mut step = |focus: &mut Focus, sig: Id, opts: &[&str], dir: Option<Dir>, press: bool| {
         let mut outcome = SpDropdownOutcome::Open;
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() },
             |ui| {
                 focus.begin(ui, dir, press);
                 outcome = show_properties_adaptive_picker(
-                    ui, &mut focus, view, sig, Menu::Language, opts, Some(1), 1.42, "Language", &mut input,
+                    ui, focus, view, sig, Menu::Language, opts, Some(1), 1.42, "Language", &mut input,
                 );
             },
         );
         out.textures_delta.clear();
         outcome
     };
-    assert_eq!(step(sig_v1, &base_options, None, true), SpDropdownOutcome::Open);
+    assert_eq!(step(&mut focus, sig_v1, &base_options, None, true), SpDropdownOutcome::Open);
     assert_eq!(focus.current, Some(sig_v1.with(1_usize)));
     // Scroll down several items to exercise scrolling & focus tracking.
     for expected in 2..=6_usize {
-        assert_eq!(step(sig_v1, &base_options, Some(Dir::Down), false), SpDropdownOutcome::Open);
+        assert_eq!(step(&mut focus, sig_v1, &base_options, Some(Dir::Down), false), SpDropdownOutcome::Open);
         assert_eq!(focus.current, Some(sig_v1.with(expected)));
     }
     // Option list changes (newly added language arrives): held press must NOT select.
     let mut updated_options = base_options.to_vec();
     updated_options.insert(3, "Italian / Pending");
-    assert_eq!(step(sig_v2, &updated_options, None, true), SpDropdownOutcome::Open);
+    assert_eq!(step(&mut focus, sig_v2, &updated_options, None, true), SpDropdownOutcome::Open);
     assert_eq!(focus.current, Some(sig_v2.with(1_usize)));
 }
