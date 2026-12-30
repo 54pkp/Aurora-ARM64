@@ -1179,6 +1179,9 @@ pub struct OskState {
     // on extra pages. Standalone launcher/Web keyboards keep their own policy.
     game_layer_back: bool,
     pinyin: super::pinyin::Pinyin,
+    // Live extra-page visit only: bounded spelling/page, never committed text.
+    // The exact field owns it; owner/policy/close changes discard it.
+    extra_spelling: Option<(Id, super::pinyin::Spelling)>,
     // Physical edits precede pad dispatch. Keep only the affected frame,
     // never the spelling or the contents of the edited field.
     preedit_edit_frame: Option<u64>,
@@ -1186,9 +1189,9 @@ pub struct OskState {
     // composition, Back still belongs to that frame's inner layer.
     chat_preedit_retired_on: Option<(egui::ViewportId, u64)>,
     chat_keyboard_epoch: u64,
-    // A discarded/replayed pass must not consume the inner layer's
-    // Back, confirm or trigger again against the underlying keyboard.
-    layer_back_on: Option<(egui::ViewportId, u64)>,
+    // A discarded/replayed pass must not reuse a sublayer's transition
+    // or accepted emoji edit against newly restored candidate slots.
+    layer_transition_on: Option<(egui::ViewportId, u64)>,
     physical_draft_frame: Option<u64>,
     /// Effective modifier retained for existing callers and key legend code.
     pub shift: bool,
@@ -1317,10 +1320,11 @@ impl Default for OskState {
             cancel_owner: false,
             game_layer_back: false,
             pinyin: Default::default(),
+            extra_spelling: None,
             preedit_edit_frame: None,
             chat_preedit_retired_on: None,
             chat_keyboard_epoch: 0,
-            layer_back_on: None,
+            layer_transition_on: None,
             physical_draft_frame: None,
             shift: false,
             shift_locked: false,
@@ -1612,6 +1616,11 @@ impl OskState {
     }
 
     fn cancel_preedit(&mut self) {
+        self.extra_spelling = None;
+        self.cancel_active_preedit();
+    }
+
+    fn cancel_active_preedit(&mut self) {
         self.physical_backspace = None;
         self.reset_preedit_keys();
         if self.composing() {
@@ -1667,6 +1676,19 @@ impl OskState {
         if self.steam_extra_page == page {
             return;
         }
+        // The picker is a temporary visit, not a language change or commit.
+        // Keep one bounded, owner-bound spelling off the active input path.
+        if self.steam_extra_page == SteamExtraPage::Keyboard {
+            self.extra_spelling = if self.pinyin_enabled && self.chinese_layout
+                && !self.cancel_owner && !self.preview_only
+            {
+                self.active_target.zip(self.pinyin.spelling())
+            } else {
+                None
+            };
+            self.cancel_active_preedit();
+            self.emoji_mode = false;
+        }
         // Direct "123" and rail entry must share the same category index.
         if page == SteamExtraPage::Symbols {
             self.steam_emoji_category = EMOJI_SYMBOL_CATEGORY;
@@ -1693,6 +1715,14 @@ impl OskState {
             }
         };
         self.steam_extra_page = page;
+        if page == SteamExtraPage::Keyboard {
+            if let Some((owner, spelling)) = self.extra_spelling.take()
+                && self.active_target == Some(owner) && self.pinyin_enabled
+                && self.chinese_layout && !self.cancel_owner && !self.preview_only
+            {
+                self.pinyin.restore(spelling);
+            }
+        }
         self.retire_activity_ime();
         self.reset_preedit_keys();
         self.cancel_confirm();
@@ -1774,6 +1804,7 @@ impl OskState {
     }
 
     fn reset_edit_state(&mut self) {
+        self.extra_spelling = None;
         self.launcher_paste = None;
         if self.steam_extra_page != SteamExtraPage::Keyboard {
             self.set_steam_extra_page(SteamExtraPage::Keyboard);
@@ -2003,6 +2034,7 @@ impl OskState {
             }
         }
         if prior != self.current_language() {
+            self.extra_spelling = None;
             self.retire_activity_ime();
             self.native_layout_revision = self.native_layout_revision.wrapping_add(1);
         }
@@ -2059,6 +2091,7 @@ impl OskState {
     }
 
     fn set_pinyin_policy(&mut self, allowed: bool, prefer_pinyin: bool) {
+        if !allowed { self.extra_spelling = None; }
         if allowed != self.chinese_layout {
             self.reset_edit_state();
             self.chinese_layout = allowed;
@@ -2089,6 +2122,7 @@ impl OskState {
     }
 
     fn switch_layout(&mut self) {
+        self.extra_spelling = None;
         self.physical_backspace = None;
         self.set_steam_extra_page(SteamExtraPage::Keyboard);
         self.emoji_mode = false;
@@ -3525,7 +3559,7 @@ fn edit_physical_with_managed_paste(
             let inserted = insert_text_at_caret_with_linebreaks(state,text,literal,limit,
                 !multiline && guard_code,multiline);
             if inserted {
-                if state.composing() { state.cancel_preedit(); }
+                if state.composing() || state.extra_spelling.is_some() { state.cancel_preedit(); }
                 handled = true;
                 ctx.request_repaint();
             }
@@ -3566,6 +3600,10 @@ fn edit_physical_with_managed_paste(
             }
             state.cancel_preedit();
         }
+        // Physical edits belong to the live field, not the parked soft word.
+        // Navigation changes its insertion anchor as well; never restore an old
+        // word over a different physical selection/caret.
+        if state.extra_spelling.is_some() { state.cancel_preedit(); }
         handled = true;
         match edit {
             PhysicalEdit::Paste(_) | PhysicalEdit::ChatPaste(_) => continue,
@@ -3825,12 +3863,15 @@ pub fn apply_overlay_action(
         && edit.item.0[edit.offset..].starts_with(ch)
     {
         if edit.offset == 0 {
-            let used = if state.selected_all { 0 } else { text.chars().count() };
+            let selection = state.chat_selection_range(text);
+            let used = if state.selected_all { 0 } else {
+                text.chars().count().saturating_sub(selection.as_ref().map_or(0, |span| span.len()))
+            };
             let required = edit.item.0.chars().count();
             // No prefix, selection clearing or history update when a whole
             // grapheme does not fit the owner's existing character limit.
             if max_chars.is_none_or(|max| required <= max.saturating_sub(used)) {
-                if !state.selected_all
+                if !state.selected_all && selection.is_none()
                     && let Some((start, end)) = osk_cluster(text, state.caret, false)
                     && state.caret > start
                 {
@@ -4863,6 +4904,7 @@ impl OskState {
         }
         let steam_extra_pages = self.steam_extra_pages(ctx);
         if !steam_extra_pages && self.steam_extra_page != SteamExtraPage::Keyboard {
+            self.extra_spelling = None;
             self.set_steam_extra_page(SteamExtraPage::Keyboard);
             self.focus.current = None;
         }
@@ -5171,7 +5213,7 @@ fn soft_paste_request(state:&OskState, action:OverlayAction)->bool {
 }
 
 fn emit_emoji_choice(state:&mut OskState,id:Id,item:EmojiItem,now:f64,actions:&mut Vec<OverlayAction>) {
-    state.cancel_preedit();
+    state.cancel_active_preedit();
     state.key_pop=Some((id,now));
     // Same established scalar protocol; only full accepted owner insertion
     // acknowledges the cluster for recent history.
@@ -5197,6 +5239,16 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
         // that fails the owner's current character/selection limit. Keep
         // the word, page and selection until the accepted physical payload.
         out.push(action);
+        return;
+    }
+    // Extra-page caps are literal. A Done/RT while a word is parked must
+    // return to its candidate rail, never submit the incomplete draft.
+    if state.steam_extra_page != SteamExtraPage::Keyboard {
+        match action {
+            Submit if state.extra_spelling.is_some() => state.set_steam_extra_page(SteamExtraPage::Keyboard),
+            Escape | Hide => { state.cancel_preedit(); out.push(action); }
+            _ => out.push(action),
+        }
         return;
     }
     // Finish or edit a pending composition before interpreting shortcuts.
@@ -5513,7 +5565,7 @@ fn draw_overlay_pass(
     // any egui re-pass, is paint-only: the old sublayer's B, A, RT, or touch
     // release must not dismiss, edit, or submit the new field.
     let overlay_frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
-    let replayed_back = state.layer_back_on == Some(overlay_frame);
+    let replayed_back = state.layer_transition_on == Some(overlay_frame);
     let draining_layer = state.draining_steam_layer(ui.ctx(), owner_visible) || replayed_back;
     let paint_armed = owner_visible && steam_progress.is_none_or(|progress| {
         progress >= 1.0 && steam_panel.is_some_and(|panel| panel.intersect(surface_clip).is_positive())
@@ -5582,7 +5634,7 @@ fn draw_overlay_pass(
             state.cancel_confirm();
             return vec![OverlayAction::Hide];
         }
-        state.layer_back_on = Some(overlay_frame);
+        state.layer_transition_on = Some(overlay_frame);
         if state.extended_popup_cancel() {
             ui.ctx().request_repaint();
             return Vec::new();
@@ -6389,6 +6441,7 @@ fn draw_panel(
     };
     let extra_page = state.steam_extra_page;
     let in_steam_extra = extra_page != SteamExtraPage::Keyboard;
+    let extra_spelling_parked = state.extra_spelling.is_some();
     let emoji_mode = state.emoji_mode && !steam_extra_pages;
     let pinyin_enabled = state.pinyin_enabled;
     let draft = state.local_draft;
@@ -6591,7 +6644,8 @@ fn draw_panel(
             CapStyle::Modifier, KeyOp::Action(OverlayAction::Backspace), None, None,
         );
         push_cap(
-            extra_page.done_id(), bot[3], go_label, None, Some("R2"),
+            extra_page.done_id(), bot[3],
+            if extra_spelling_parked { t!("Back") } else { go_label }, None, Some("R2"),
             CapStyle::Modifier, KeyOp::Action(OverlayAction::Submit), None, None,
         );
         for (next, available, rect, label) in [(false, emoji_prev, bot[4], "◀"), (true, emoji_next, bot[5], "▶")] {
@@ -6631,7 +6685,9 @@ fn draw_panel(
         );
         // Submit through the same owner path as the main keyboard, with
         // a page-specific touch ID so a press cannot migrate between tabs.
-        let extra_submit = if !go_label.trim().is_empty() && !go_label.eq_ignore_ascii_case("enter") {
+        let extra_submit = if extra_spelling_parked {
+            t!("Back")
+        } else if !go_label.trim().is_empty() && !go_label.eq_ignore_ascii_case("enter") {
             go_label
         } else {
             &steam_enter
@@ -8133,6 +8189,7 @@ fn draw_panel(
             state.cancel_confirm();
             if !popup_navigation_batch && let Some((id,item))=tint_chosen {
                 emit_emoji_choice(state,id,item,now,&mut actions);
+                state.layer_transition_on = Some((ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr()));
             }
         } else {
             state.pointer_hold = None;
@@ -8173,13 +8230,9 @@ fn draw_panel(
         KeyOp::SteamPage(page) => Some(page),
         _ => None,
     }) {
-        // The visible smiley can be selected directly from a Chinese
-        // candidate frame. Cancel the old spelling once, then bind the
-        // actual Steam page/focus rather than toggling the hidden legacy flag.
-        if page != SteamExtraPage::Keyboard && state.composing() {
-            state.cancel_preedit();
-            state.emoji_mode = false;
-        }
+        // The actual page transition parks the same owner's word, retires
+        // the old input batch and restores only on an explicit return.
+        state.layer_transition_on = Some((ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr()));
         state.set_steam_extra_page(page);
         ui.ctx().request_repaint();
         return actions;
@@ -8251,7 +8304,7 @@ fn draw_panel(
             && index >= emoji_start && panel_ui.ctx().current_pass_index() == 0
             && !panel_ui.ctx().will_discard()
         {
-            state.cancel_preedit();
+            state.cancel_active_preedit();
             state.discard_presses();
             state.cancel_confirm();
             state.key_pop = Some((id, now));
@@ -8265,6 +8318,7 @@ fn draw_panel(
         _ => None,
     }) {
         emit_emoji_choice(state,id,item,now,&mut actions);
+        state.layer_transition_on = Some((ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr()));
         ui.ctx().request_repaint();
         return actions;
     }
@@ -8327,6 +8381,9 @@ fn draw_panel(
         shortcut = None;
     }
     if let Some(action) = shortcut {
+        if in_steam_extra && extra_spelling_parked && action == OverlayAction::Submit {
+            state.layer_transition_on = Some((ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr()));
+        }
         compose(state, action, &mut actions);
         ui.ctx().request_repaint();
         // A second activation was drawn for the previous candidate page.
@@ -8360,7 +8417,12 @@ fn draw_panel(
         ui.ctx().request_repaint();
         state.key_pop = Some((id, now));
         match op {
-            KeyOp::Action(action) => compose(state, action, &mut actions),
+            KeyOp::Action(action) => {
+                if in_steam_extra && extra_spelling_parked && action == OverlayAction::Submit {
+                    state.layer_transition_on = Some((ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr()));
+                }
+                compose(state, action, &mut actions)
+            }
             KeyOp::InsertText(text) => {
                 if alias_can_emit_chunk(state, &actions, text) {
                     state.cancel_preedit();
@@ -13693,6 +13755,116 @@ mod tests {
         assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
         assert!(frame(&mut state, 1.5, OskInput::default()).is_empty());
         assert_eq!(state.focus.current, Some(emoji));
+        assert_eq!(state.pinyin.preedit(), "da");
+        assert!(state.composing() && state.extra_spelling.is_none());
+    }
+
+    #[test]
+    fn m26a_pinyin_extra_rail_roundtrip_reversed_selection_zwj_and_fresh_word() {
+        use SteamExtraPage::{Emoji, Keyboard, Symbols};
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        let mut text = "AabcdZ".to_owned();
+        let owner = Id::unique("m26a-extra-synthetic");
+        state.sync_target(owner, &text);
+        state.allow_pinyin(true);
+        state.set_emoji_learning(true);
+        state.caret = 1;
+        state.chat_selection = Some(ChatSelection { anchor:5, active:1, revision:Id::new(&text) });
+        let mut out = Vec::new();
+        for ch in "he".chars() { compose(&mut state, OverlayAction::Char(ch), &mut out); }
+        assert!(out.is_empty() && state.pinyin.next_page());
+        let page = state.pinyin.page();
+        let candidates = state.pinyin.candidates().to_vec();
+        assert!(!candidates.is_empty());
+        let frame = |state:&mut OskState, t, input| w112_tail_frame(&ctx, state, t, input, vec![], true);
+        let confirm = OskInput { confirm:true, ..Default::default() };
+        assert!(frame(&mut state,1.0,OskInput::default()).is_empty());
+        assert!(frame(&mut state,1.1,OskInput::default()).is_empty());
+        state.focus.current=Some(Emoji.entry_id());
+        assert!(frame(&mut state,1.2,OskInput { confirm:true,rt:true,..Default::default() }).is_empty());
+        assert_eq!(state.steam_extra_page,Emoji);
+        assert!(state.extra_spelling.is_some() && !state.composing());
+        assert_eq!(state.chat_selection_range(&text),Some(1..5));
+        assert!(frame(&mut state,1.3,OskInput::default()).is_empty());
+        state.focus.current=Some(emoji_category_id(12));
+        assert!(frame(&mut state,1.4,confirm).is_empty());
+        assert!(frame(&mut state,1.5,OskInput::default()).is_empty());
+        assert!(state.focus.exists(EMOJI_RAINBOW.id()));
+        state.focus.current=Some(EMOJI_RAINBOW.id());
+        let edits = frame(&mut state,1.6,OskInput {confirm:true,rt:true,..Default::default()});
+        assert_eq!(edits,EMOJI_RAINBOW.0.chars().map(OverlayAction::Char).collect::<Vec<_>>());
+        for action in edits { apply_overlay_action(&mut state,&mut text,action,Some(6),false); }
+        assert_eq!(text,format!("A{}Z",EMOJI_RAINBOW.0));
+        assert_eq!(state.caret,1+EMOJI_RAINBOW.0.chars().count());
+        assert!(state.extra_spelling.is_some());
+        assert_eq!(state.chat_selection_range(&text),None);
+        assert!(frame(&mut state,1.7,OskInput::default()).is_empty());
+        state.focus.current=Some(Symbols.tab_id());
+        assert!(frame(&mut state,1.8,confirm).is_empty());
+        assert!(frame(&mut state,1.9,OskInput::default()).is_empty());
+        assert_eq!(state.steam_extra_page,Symbols);
+        state.focus.current=Some(Symbols.key_id(0,0));
+        let edits=frame(&mut state,2.0,confirm);
+        assert_eq!(edits,[OverlayAction::Char('7')]);
+        for action in edits { apply_overlay_action(&mut state,&mut text,action,None,false); }
+        let before=text.clone();
+        assert!(frame(&mut state,2.1,OskInput {back:true,rt:true,..Default::default()}).is_empty());
+        assert_eq!(state.steam_extra_page,Keyboard);
+        assert_eq!((state.pinyin.preedit(),state.pinyin.page()),("he",page));
+        assert_eq!(state.pinyin.candidates(),candidates.as_slice());
+        assert!(state.extra_spelling.is_none());
+        assert!(frame(&mut state,2.2,OskInput::default()).is_empty());
+        assert_eq!(state.focus.current,Some(Emoji.entry_id()));
+        assert_eq!(text,before);
+        let edits=frame(&mut state,2.3,OskInput {rt:true,..Default::default()});
+        assert_eq!(edits,candidates[0].chars().map(OverlayAction::Char).collect::<Vec<_>>());
+        assert!(!state.composing());
+        assert!(frame(&mut state,2.4,OskInput::default()).is_empty());
+    }
+
+    #[test]
+    fn m26a_parked_spelling_is_owner_local_done_returns_and_rejected_cluster_is_atomic() {
+        use SteamExtraPage::{Emoji, Keyboard, Symbols};
+        let mut state=OskState::default();
+        let mut text="AabcdZ".to_owned();
+        let owner=Id::unique("m26a-owner-local");
+        state.sync_target(owner,&text);
+        state.allow_pinyin(true);
+        state.set_emoji_learning(true);
+        state.caret=1;
+        state.chat_selection=Some(ChatSelection {anchor:5,active:1,revision:Id::new(&text)});
+        let mut out=Vec::new();
+        for ch in "ni".chars() { compose(&mut state,OverlayAction::Char(ch),&mut out); }
+        state.set_steam_extra_page(Emoji);
+        emit_emoji_choice(&mut state,EMOJI_RAINBOW.id(),EMOJI_RAINBOW,1.0,&mut out);
+        for action in out.drain(..) { assert!(!apply_overlay_action(&mut state,&mut text,action,Some(5),false).changed); }
+        assert_eq!(text,"AabcdZ");
+        assert_eq!(state.chat_selection_range(&text),Some(1..5));
+        assert!(state.steam_emoji_recent.is_empty());
+        state.set_steam_extra_page(Symbols);
+        compose(&mut state,OverlayAction::Submit,&mut out);
+        assert!(out.is_empty() && state.extra_spelling.is_none());
+        assert_eq!(state.steam_extra_page,Keyboard);
+        assert_eq!(state.pinyin.preedit(),"ni");
+        state.set_steam_extra_page(Emoji);
+        state.sync_target(Id::unique("m26a-new-owner"),"");
+        assert!(state.extra_spelling.is_none() && !state.composing());
+        state.set_steam_extra_page(Emoji);
+        state.allow_pinyin(false); // Protected input does not keep the word or history.
+        assert!(state.extra_spelling.is_none() && state.steam_emoji_recent.is_empty());
+        assert!(!state.pinyin_enabled);
+        state.set_steam_extra_page(Keyboard);
+        assert!(!state.composing());
+
+        state.allow_pinyin(true);
+        compose(&mut state,OverlayAction::Char('n'),&mut out);
+        state.set_steam_extra_page(Emoji);
+        assert!(state.extra_spelling.is_some());
+        state.allow_pinyin(false);
+        assert!(state.extra_spelling.is_none() && !state.composing());
+        state.set_steam_extra_page(Keyboard);
+        assert!(!state.composing());
     }
 
     #[test]
