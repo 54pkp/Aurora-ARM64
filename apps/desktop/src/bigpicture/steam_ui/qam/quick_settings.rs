@@ -829,7 +829,41 @@ struct QamLevelDrag {
     contact: QamContact,
     position: egui::Pos2,
     volume_mute: Option<bool>,
+    output_request: Option<u64>,
     frame: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn bind_quick_output_drag(ui: &Ui, request: u64) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let key = ui.id().with("qam-quick-level-pointer");
+    ui.ctx().data_mut(|data| {
+        if let Some(mut hold) = data.get_temp::<QamLevelDrag>(key)
+            .filter(|hold| hold.row == row_id("volume")
+                && hold.frame == frame)
+        {
+            hold.output_request = Some(request);
+            data.insert_temp(key, hold);
+        }
+    });
+}
+
+// Admission failure is current and row-local; delayed failures may only
+// retire the contact that actually queued that exact output request.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn retire_quick_level_drag(ui: &Ui, row: &'static str, request: Option<u64>) {
+    let key = ui.id().with("qam-quick-level-pointer");
+    ui.ctx().data_mut(|data| {
+        if data.get_temp::<QamLevelDrag>(key).is_some_and(|hold|
+            hold.row == row_id(row)
+                && request.is_none_or(|id| hold.output_request == Some(id)))
+        {
+            data.remove::<QamLevelDrag>(key);
+        }
+        if row == "brightness" {
+            data.remove::<BacklightTouchFocus>(ui.id().with("qam-quick-backlight-touch-focus"));
+        }
+    });
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1844,7 +1878,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                     ui.input(|i| new_level_motion(&i.events, contact, p.position, pos)));
                 if pointer_down {
                     drag_owner = Some(QamLevelDrag {
-                        row: id, endpoint, scope, geometry, contact, position: pos, volume_mute, frame,
+                        row: id, endpoint, scope, geometry, contact, position: pos, volume_mute,
+                        output_request: admitted.and_then(|hold| hold.output_request), frame,
                     });
                 }
                 true
@@ -2552,6 +2587,8 @@ mod tests {
         tab: Id,
         volume_endpoint: Option<u64>,
         native_output: bool,
+        rejected_level: Option<(&'static str, Option<u64>)>,
+        bind_output_request: Option<u64>,
     }
 
     impl RevealHarness {
@@ -2574,6 +2611,7 @@ mod tests {
                 },
                 scale, visit: 1, now: 2.0, tab: Id::new("w21-quick-settings-test-tab"),
                 volume_endpoint: None, native_output: false,
+                rejected_level: None, bind_output_request: None,
             }
         }
 
@@ -2611,6 +2649,9 @@ mod tests {
                     drawer: 6, visit: self.visit, page_visit: 7, configure: Some(8),
                     viewport: ctx.viewport_id(), pixels_per_point: ctx.pixels_per_point().to_bits(), bounds: view,
                 };
+                if let Some((row, request)) = self.rejected_level.take() {
+                    retire_quick_level_drag(ui, row, request);
+                }
                 let (end, intent) = draw_scoped_quick_settings_sections(
                     ui, &mut self.focus, frame.step.0, frame.step.1, view, view, view.top() - pos,
                     self.scale, true, pos > 0.5, Place::Page, &self.model, self.availability,
@@ -2618,6 +2659,9 @@ mod tests {
                         scope: Some(scope), volume: self.volume_endpoint, ..Default::default()
                     },
                 );
+                if let Some(request) = self.bind_output_request.take() {
+                    bind_quick_output_drag(ui, request);
+                }
                 let settled = row_reveal_focus_committed(&ctx);
                 let offer = take_row_reveal(&ctx);
                 assert!(take_row_reveal(&ctx).is_none(), "one offer per paint pass");
@@ -3928,6 +3972,48 @@ mod tests {
             assert_eq!(h.frame_with_events(0.0, None, false, false, up(start)).2, None);
             assert!(matches!(h.frame_with_events(0.0, None, false, false, down(start)).2,
                 Some(QuickSettingsSectionIntent::SetVolume(_))));
+        }
+    }
+
+    #[test]
+    fn m28j_qam_matching_output_rejection_retires_only_its_held_contact() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        for width in [420.0, 570.0] {
+            let mut h = RevealHarness::new(true, 280.0, width);
+            h.volume_endpoint = Some(9);
+            h.focus.current = Some(row_id("volume"));
+            assert_eq!(h.frame(0.0, None, false, false).2, None);
+            let control = h.focus.focused().expect("visible real volume rail").0;
+            let start = egui::pos2(control.left() + 0.78 * control.width(), control.center().y);
+            let near = egui::pos2(control.left() + 0.3 * control.width(), control.center().y);
+            let far = egui::pos2(control.left() + 0.95 * control.width(), control.center().y);
+            let touch = |pos, phase| Event::Touch {
+                device_id: TouchDeviceId(1), id: TouchId(1), phase, pos, force: None,
+            };
+            let button = |pos, pressed| Event::PointerButton {
+                pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+            };
+            let down = || vec![touch(start, TouchPhase::Start), Event::PointerMoved(start), button(start, true)];
+            let move_to = |pos| vec![touch(pos, TouchPhase::Move), Event::PointerMoved(pos)];
+            h.bind_output_request = Some(12);
+            assert!(matches!(h.frame_with_events(0.0, None, false, false, down()).2,
+                Some(QuickSettingsSectionIntent::SetVolume(_))));
+            h.rejected_level = Some(("volume", Some(11)));
+            assert!(matches!(h.frame_with_events(0.0, None, false, false, move_to(near)).2,
+                Some(QuickSettingsSectionIntent::SetVolume(_))), "an older receipt does not own this contact");
+            h.rejected_level = Some(("brightness", None));
+            assert!(matches!(h.frame_with_events(0.0, None, false, false, move_to(start)).2,
+                Some(QuickSettingsSectionIntent::SetVolume(_))), "other rows cannot retire this contact");
+            h.rejected_level = Some(("volume", Some(12)));
+            assert_eq!(h.frame_with_events(0.0, None, false, false, move_to(far)).2, None);
+            assert_eq!(h.frame_with_events(0.0, None, false, false, move_to(near)).2, None);
+            assert_eq!(h.frame_with_events(0.0, None, false, false,
+                vec![touch(near, TouchPhase::End), button(near, false), Event::PointerGone]).2, None);
+            assert!(matches!(h.frame_with_events(0.0, None, false, false, down()).2,
+                Some(QuickSettingsSectionIntent::SetVolume(_))), "fresh contact uses the actual readback");
+            h.rejected_level = Some(("volume", None));
+            assert_eq!(h.frame_with_events(0.0, None, false, false, move_to(near)).2, None,
+                "synchronously rejected admission also retires its row");
         }
     }
 

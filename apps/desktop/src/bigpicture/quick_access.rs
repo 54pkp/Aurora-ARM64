@@ -14222,6 +14222,13 @@ fn steam_quick_settings_rows(
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let drag = QuickSettingsDragTargets { scope: drag_scope, ..Default::default() };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(key) = qam_output.receipt.as_ref()
+        && matches!(sys.controls.qam_output_outcome(key),
+            Some(QamOutputOutcome::Stale | QamOutputOutcome::Unconfirmed))
+    {
+        quick_settings::retire_quick_level_drag(rows.ui, "volume", Some(key.id));
+    }
     let (end_y, action) = quick_settings::draw_scoped_quick_settings_sections(
         rows.ui,
         rows.focus,
@@ -14367,12 +14374,16 @@ fn steam_quick_settings_rows(
             {
                 let current = Some(seen.percent);
                 let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
-                if let Some(target) = seen.key.level_target(current, pct, pointer_active).filter(|target| Some(*target) != current)
-                    && bp.system.set_light_from_readback(seen, target, &ctx)
-                {
-                    play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
+                if let Some(target) = seen.key.level_target(current, pct, pointer_active).filter(|target| Some(*target) != current) {
+                    if bp.system.set_light_from_readback(seen, target, &ctx) {
+                        play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
+                    } else {
+                        quick_settings::retire_quick_level_drag(rows.ui, "brightness", None);
+                    }
                     ctx.request_repaint();
                 }
+            } else {
+                quick_settings::retire_quick_level_drag(rows.ui, "brightness", None);
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if can_set_brightness && accepts_quick_writes
@@ -14395,13 +14406,19 @@ fn steam_quick_settings_rows(
                     &output, seen, muted, pct.min(100), &ctx)
                 {
                     Ok(key) => {
+                        quick_settings::bind_quick_output_drag(rows.ui, key.id);
                         qam_output.receipt = Some(key);
                         play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                     }
-                    Err(outcome) => rows.note(if outcome == QamOutputOutcome::Pending { t!("Audio change pending.") }
-                        else { t!("Audio source changed.") }),
+                    Err(outcome) => {
+                        quick_settings::retire_quick_level_drag(rows.ui, "volume", None);
+                        rows.note(if outcome == QamOutputOutcome::Pending { t!("Audio change pending.") }
+                            else { t!("Audio source changed.") });
+                    }
                 }
                 ctx.request_repaint();
+            } else {
+                quick_settings::retire_quick_level_drag(rows.ui, "volume", None);
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if can_set_volume && accepts_quick_writes {
