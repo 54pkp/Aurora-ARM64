@@ -5457,10 +5457,11 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     for event in events {
         // Restore the exact original X press before any existing owner makes
         // a routing decision. Only the ordinary launcher branch may use its hold.
-        let (event, physical_osk_x, fps_receipt) = match event {
-            PadEvent::OskHeldXPress => (PadEvent::Press(Press::X), true, None),
-            PadEvent::QamFpsMove(dir, receipt) => (PadEvent::Press(Press::Move(dir)), false, Some(receipt)),
-            event => (event, false, None),
+        let (event, physical_osk_x, fps_receipt, _movement) = match event {
+            PadEvent::OskHeldXPress => (PadEvent::Press(Press::X), true, None, None),
+            PadEvent::NavigationMove { dir, source, repeated, fps } =>
+                (PadEvent::Press(Press::Move(dir)), false, fps, Some((dir, source, repeated))),
+            event => (event, false, None, None),
         };
         if pad_event_counts_as_user_activity(&event) {
             had_pad_activity = true;
@@ -5643,9 +5644,15 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 {
                     input::receive_qam_fps_pad(ctx, fps_receipt);
                 }
+                #[cfg(target_os = "linux")]
+                if focused && bp.active && signed_in && !playing && !app.exiting && !app.demo
+                    && let Some((dir, source, repeated)) = _movement
+                {
+                    bp.media.note_crop_pad_direction(dir, source, repeated);
+                }
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);
             }
-            PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::QamFpsMove(..)
+            PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::NavigationMove { .. }
             | PadEvent::QuickTestStamped(..) => {}
         }
     }
@@ -5739,7 +5746,7 @@ fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     match event {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         PadEvent::Replay(_) | PadEvent::Screenshot(_) => true,
-        PadEvent::Press(_) | PadEvent::QamFpsMove(..) | PadEvent::OskHeldXPress | PadEvent::ReaderViewChord(_)
+        PadEvent::Press(_) | PadEvent::NavigationMove { .. } | PadEvent::OskHeldXPress | PadEvent::ReaderViewChord(_)
             | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
         PadEvent::ConfirmDown(true, _, _) => true,
         PadEvent::GuideChordSheet(true) => true,
@@ -11450,6 +11457,8 @@ impl BigPicture {
         let quick_chat_home = input::route_quick_chat_home(&ctx,
             quick_chat_owned && settings::quick_chat::is_editing(self, &ctx)
                 && !root_return_replay && !restoring_running_controller && menu_web_normal);
+        #[cfg(target_os = "linux")]
+        self.media.capture_crop_direction(&ctx, &self.queued, self.pointer_hint.is_some());
         let mut presses = if pin_open {
             // A new mandatory challenge covers the old launch/editor as well:
             // its keyboard confirm and Back are routed solely to the PIN.

@@ -4,6 +4,7 @@
 //! dimensions. This module does not acquire source or publication authority.
 use crate::builtin::screenshots::crop::CropRect;
 use egui::{Pos2, Rect, pos2, vec2};
+use crate::bigpicture::{focus::Dir, input::Press};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Edge {
@@ -11,6 +12,121 @@ enum Edge {
     Top,
     Right,
     Bottom,
+}
+
+impl Edge {
+    fn index(self) -> usize {
+        match self { Self::Left => 0, Self::Top => 1, Self::Right => 2, Self::Bottom => 3 }
+    }
+
+    fn buttons(self) -> [&'static str; 2] {
+        match self {
+            Self::Left => ["left-", "left+"],
+            Self::Top => ["top-", "top+"],
+            Self::Right => ["right-", "right+"],
+            Self::Bottom => ["bottom-", "bottom+"],
+        }
+    }
+
+    fn horizontal(self) -> bool { matches!(self, Self::Left | Self::Right) }
+
+    fn direction(self, dir: Dir) -> Option<i32> {
+        match (self.horizontal(), dir) {
+            (true, Dir::Left) | (false, Dir::Up) => Some(-1),
+            (true, Dir::Right) | (false, Dir::Down) => Some(1),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirectionSource { Pad(u32), Key(egui::Key) }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CropDirection { dir: Dir, source: DirectionSource, repeated: bool }
+
+fn crop_direction_key(key: egui::Key) -> Option<Dir> {
+    use egui::Key;
+    match key {
+        Key::ArrowLeft | Key::A => Some(Dir::Left),
+        Key::ArrowRight | Key::D => Some(Dir::Right),
+        Key::ArrowUp | Key::W => Some(Dir::Up),
+        Key::ArrowDown | Key::S => Some(Dir::Down),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct PadDirections {
+    count: usize,
+    pulse: Option<CropDirection>,
+}
+
+impl PadDirections {
+    fn push(&mut self, pulse: CropDirection) {
+        self.pulse = match self.pulse {
+            _ if self.count == 0 => Some(pulse),
+            Some(previous) if previous.dir == pulse.dir && previous.source == pulse.source => {
+                // Coalesce a slow paint's duplicate ticks; an actual tap
+                // sharing that paint still gets a single one-pixel step.
+                Some(CropDirection { repeated: previous.repeated && pulse.repeated, ..pulse })
+            }
+            _ => None,
+        };
+        self.count += 1;
+    }
+}
+
+fn crop_direction_batch(
+    events: &[egui::Event], queued: &[Press], pad: PadDirections, pointer_hint: bool,
+) -> Option<CropDirection> {
+    if pointer_hint { return None; }
+    let mut keys = events.iter().filter_map(|event| match *event {
+        egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
+            if modifiers == egui::Modifiers::NONE => crop_direction_key(key)
+                .map(|dir| CropDirection { dir, source: DirectionSource::Key(key), repeated: repeat }),
+        _ => None,
+    });
+    let key = keys.next();
+    if keys.next().is_some() { return None; }
+    match (pad.pulse, key) {
+        (Some(pulse), None) if pad.count == queued.len()
+            && queued.iter().all(|press| matches!(press, Press::Move(dir) if *dir == pulse.dir)) => Some(pulse),
+        (None, Some(key)) if pad.count == 0 && queued.is_empty() => Some(key),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct EdgeKeys {
+    armed: Option<(Edge, usize)>,
+    hold: Option<(Dir, DirectionSource)>,
+}
+
+impl EdgeKeys {
+    fn arm(&mut self, edge: Edge, button: usize) {
+        self.armed = Some((edge, button));
+        self.hold = None;
+    }
+
+    fn retire(&mut self) { *self = Self::default(); }
+
+    /// Only a fresh direction in this exact edge visit may start a hold.
+    /// Repeats from before selecting another edge (or an old pad) do nothing.
+    fn step(&mut self, pulse: CropDirection, extent: (u32, u32)) -> Option<i32> {
+        let (edge, _) = self.armed?;
+        let sign = edge.direction(pulse.dir)?;
+        let owner = (pulse.dir, pulse.source);
+        let magnitude = if pulse.repeated {
+            if self.hold != Some(owner) { return None; }
+            let axis = if edge.horizontal() { extent.0 } else { extent.1 };
+            (axis / 80).max(1) as i32
+        } else {
+            self.hold = Some(owner);
+            1
+        };
+        Some(sign * magnitude)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,6 +263,107 @@ impl EditPointer {
 #[cfg(test)]
 mod geometry_tests {
     use super::*;
+
+    fn pad(dir: Dir, source: u32, repeated: bool) -> CropDirection {
+        CropDirection { dir, source: DirectionSource::Pad(source), repeated }
+    }
+
+    #[test]
+    fn w52_crop_edges_hold_is_bound_to_the_current_edge_sign_and_source() {
+        let mut keys = EdgeKeys::default();
+        keys.arm(Edge::Left, 1);
+        let size = (3840, 523);
+        assert_eq!(keys.step(pad(Dir::Right, 7, true), size), None);
+        assert_eq!(keys.step(pad(Dir::Right, 7, false), size), Some(1));
+        assert_eq!(keys.step(pad(Dir::Right, 7, true), size), Some(48));
+        assert_eq!(keys.step(pad(Dir::Right, 8, true), size), None);
+        assert_eq!(keys.step(pad(Dir::Left, 7, true), size), None);
+        assert_eq!(keys.step(pad(Dir::Left, 7, false), size), Some(-1));
+        assert_eq!(keys.step(pad(Dir::Left, 7, true), size), Some(-48));
+        keys.arm(Edge::Right, 0);
+        assert_eq!(keys.step(pad(Dir::Left, 7, true), size), None);
+        keys.arm(Edge::Bottom, 0);
+        assert_eq!(keys.step(pad(Dir::Left, 7, false), size), None);
+        assert_eq!(keys.step(pad(Dir::Up, 7, false), size), Some(-1));
+        assert_eq!(keys.step(pad(Dir::Up, 7, true), size), Some(-6));
+        keys.retire();
+        assert_eq!(keys.step(pad(Dir::Up, 7, true), size), None);
+    }
+
+    #[test]
+    fn w52_crop_edges_saturate_and_reverse_on_wide_tall_and_single_axis() {
+        for size in [(3840, 521), (301, 4096), (1, 20), (20, 1)] {
+            for edge in [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom] {
+                let mut selection = Selection::whole(size).unwrap();
+                let mut keys = EdgeKeys::default();
+                keys.arm(edge, 0);
+                let (shrink, expand) = match edge {
+                    Edge::Left => (Dir::Right, Dir::Left),
+                    Edge::Top => (Dir::Down, Dir::Up),
+                    Edge::Right => (Dir::Left, Dir::Right),
+                    Edge::Bottom => (Dir::Up, Dir::Down),
+                };
+                selection.nudge(edge, keys.step(pad(shrink, 2, false), size).unwrap());
+                for _ in 0..100 {
+                    selection.nudge(edge, keys.step(pad(shrink, 2, true), size).unwrap());
+                }
+                let axis = |s: Selection| if edge.horizontal() { s.rect.width } else { s.rect.height };
+                let full = axis(Selection::whole(size).unwrap());
+                assert_eq!(axis(selection), 1);
+                assert!(Selection::restore(size, selection.rect).is_some());
+                selection.nudge(edge, keys.step(pad(expand, 2, false), size).unwrap());
+                assert_eq!(axis(selection), 2.min(full));
+                for _ in 0..100 {
+                    selection.nudge(edge, keys.step(pad(expand, 2, true), size).unwrap());
+                }
+                assert_eq!(selection, Selection::whole(size).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn w52_crop_edges_real_egui_retains_freshness_and_rejects_competing_commands() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+        let ctx = Context::default();
+        let event = |key, pressed| Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE,
+        };
+        let mut observed = Vec::new();
+        for events in [
+            vec![event(Key::ArrowRight, true)],
+            vec![event(Key::ArrowRight, true)], // egui marks a second down repeat
+            vec![event(Key::ArrowRight, false)],
+            vec![event(Key::ArrowRight, true)],
+        ] {
+            let mut input = RawInput { events, ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+            ctx.run_ui(input, |root| {
+                assert_eq!(root.ctx().pixels_per_point(), 1.5);
+                observed.push(ctx.input(|i| crop_direction_batch(&i.events, &[], PadDirections::default(), false)));
+            }).textures_delta.clear();
+        }
+        let key = DirectionSource::Key(Key::ArrowRight);
+        assert_eq!(observed, [
+            Some(CropDirection { dir: Dir::Right, source: key, repeated: false }),
+            Some(CropDirection { dir: Dir::Right, source: key, repeated: true }),
+            None,
+            Some(CropDirection { dir: Dir::Right, source: key, repeated: false }),
+        ]);
+        let physical = pad(Dir::Right, 5, true);
+        let one = || { let mut batch = PadDirections::default(); batch.push(physical); batch };
+        let right = Press::Move(Dir::Right);
+        assert_eq!(crop_direction_batch(&[], &[right], one(), false), Some(physical));
+        assert!(crop_direction_batch(&[], &[Press::Move(Dir::Up)], one(), false).is_none());
+        assert!(crop_direction_batch(&[], &[right, Press::B], one(), false).is_none());
+        assert!(crop_direction_batch(&[], &[right], one(), true).is_none());
+        assert!(crop_direction_batch(&[event(Key::ArrowRight, true)], &[right], one(), false).is_none());
+        let mut two = one();
+        two.push(pad(Dir::Right, 5, false));
+        assert_eq!(crop_direction_batch(&[], &[right, right], two, false), Some(pad(Dir::Right, 5, false)));
+        let mut two = one();
+        two.push(pad(Dir::Right, 6, true));
+        assert!(crop_direction_batch(&[], &[right, right], two, false).is_none());
+    }
 
     #[test]
     fn w52_gallery_crop_letterboxed_drag_uses_raw_pixels_at_all_scales() {
@@ -429,6 +646,9 @@ pub(super) struct Modal {
     fence: MediaD01KeyFence,
     shown_as: Option<Id>,
     seen_review: Option<u64>,
+    edge_keys: EdgeKeys,
+    pad_directions: PadDirections,
+    direction: Option<(u64, CropDirection)>,
 }
 
 impl Drop for Modal {
@@ -436,6 +656,21 @@ impl Drop for Modal {
 }
 
 impl Modal {
+    pub(super) fn note_pad_direction(&mut self, dir: Dir, source: u32, repeated: bool) {
+        if !matches!(self.stage, Stage::Edit { .. }) { return; }
+        self.pad_directions.push(CropDirection { dir, source: DirectionSource::Pad(source), repeated });
+    }
+
+    pub(super) fn capture_direction(&mut self, ctx: &egui::Context, queued: &[Press], pointer_hint: bool) {
+        let pad = std::mem::take(&mut self.pad_directions);
+        self.direction = if matches!(self.stage, Stage::Edit { .. })
+            && ctx.viewport_id() == egui::ViewportId::ROOT && ctx.current_pass_index() == 0
+        {
+            let pulse = ctx.input(|i| crop_direction_batch(&i.events, queued, pad, pointer_hint));
+            pulse.map(|pulse| (ctx.cumulative_frame_nr(), pulse))
+        } else { None };
+    }
+
     fn current(&self, g: &Gallery, app: &SteamApp, page: AppId, visit: u64) -> bool {
         CurrentShot::inspect(g, app, page, visit).is_some_and(|(key, _)| key == self.key)
     }
@@ -514,6 +749,7 @@ pub(super) fn begin(
     let state = Modal {
         key, instance, return_focus: origin, stage, permit,
         fence: MediaD01KeyFence::default(), shown_as: None, seen_review: None,
+        edge_keys: EdgeKeys::default(), pad_directions: PadDirections::default(), direction: None,
     };
     restore_focus(&mut bp.focus, state.action("cancel"));
     bp.focus.take_press();
@@ -570,6 +806,16 @@ fn geometry(card: Rect, clip: Rect, scale: f32, edit: bool) -> Geometry {
 }
 
 impl Geometry {
+    fn nudge_button(&self, scale: f32, edge: Edge, button: usize) -> Rect {
+        let gap = 7.0 * scale;
+        let width = (self.controls.width() - gap * 3.0) / 4.0;
+        let x = self.controls.left() + edge.index() as f32 * (width + gap);
+        let top = self.controls.top() + 22.0 * scale;
+        let part = (width - gap) * 0.5;
+        Rect::from_min_size(pos2(x + button as f32 * (part + gap), top),
+            vec2(part, self.controls.bottom() - top))
+    }
+
     // Only the actual confirmation card gains Adjust. Keep the separate
     // Cancel and Save controls and the original two-button layout elsewhere.
     fn review_adjust(&mut self, scale: f32) -> Rect {
@@ -727,6 +973,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
         area.intersect(ui.clip_rect()));
     if modal.shown_as != Some(shown_as) {
         modal.seen_review = None;
+        modal.edge_keys.retire();
         modal.shown_as = Some(shown_as);
     }
     let cancel_id = modal.action("cancel");
@@ -772,6 +1019,42 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
             if let Some(canvas) = canvas.filter(|at| visible_image(&p, g.clip, image, *at)) {
                 full_editor = true;
                 consumed_pointer = pulse_input(ui, pointer, selection, canvas, ready);
+                if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+                    let pulse = modal.direction.take().filter(|(frame, _)| *frame == ui.ctx().cumulative_frame_nr());
+                    if let Some((edge, button)) = modal.edge_keys.armed {
+                        let id = button_id(modal.instance, phase, edge.buttons()[button]);
+                        let rect = g.nudge_button(scale, edge, button);
+                        let nav = bp.focus.last_dir;
+                        let from = bp.focus.direction_source_id();
+                        if !ready || consumed_pointer || pointer.blocked() || bp.focus.by_pointer
+                            || !media_d01_visible(ui, rect, g.clip)
+                        {
+                            modal.edge_keys.retire();
+                        } else if let Some(dir) = nav {
+                            if from == Some(id) && edge.direction(dir).is_some() {
+                                // Do not let the generic geometry move change owner.
+                                // Mixed or stale input may never resize or confirm.
+                                bp.focus.redirect_direction(id);
+                                bp.focus.take_press();
+                                consumed_pointer = true;
+                                if let Some((_, pulse)) = pulse.filter(|(_, p)| p.dir == dir)
+                                    && let Some(step) = modal.edge_keys.step(pulse, selection.size)
+                                {
+                                    selection.nudge(edge, step);
+                                    ui.ctx().request_repaint();
+                                } else {
+                                    modal.edge_keys.hold = None;
+                                }
+                            } else {
+                                // Moving perpendicular leaves this edge and uses
+                                // ordinary navigation; select the next edge with A.
+                                modal.edge_keys.retire();
+                            }
+                        } else if bp.focus.current != Some(id) {
+                            modal.edge_keys.retire();
+                        }
+                    }
+                }
                 let inside = selection.screen_rect(canvas);
                 let shade = Color32::from_black_alpha(154);
                 for outside in [
@@ -786,38 +1069,43 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
                     egui::Stroke::new(2.0 * scale, SpPalette::HIGH_EMPHASIS), egui::StrokeKind::Inside);
             } else {
                 pointer.cancel(selection);
+                modal.edge_keys.retire();
+                modal.direction = None;
             }
             selected_dims = Some((selection.rect.width, selection.rect.height));
             let gap = 7.0 * scale;
             let width = (g.controls.width() - gap * 3.0) / 4.0;
             let coarse = f.lt || f.rt;
-            for (i, (edge, label, ids)) in [
-                (Edge::Left, t!("Left"), ["left-", "left+"]),
-                (Edge::Top, t!("Top"), ["top-", "top+"]),
-                (Edge::Right, t!("Right"), ["right-", "right+"]),
-                (Edge::Bottom, t!("Bottom"), ["bottom-", "bottom+"]),
-            ].into_iter().enumerate() {
-                let x = g.controls.left() + i as f32 * (width + gap);
+            for (edge, label) in [
+                (Edge::Left, t!("Left")),
+                (Edge::Top, t!("Top")),
+                (Edge::Right, t!("Right")),
+                (Edge::Bottom, t!("Bottom")),
+            ] {
+                let x = g.controls.left() + edge.index() as f32 * (width + gap);
+                let armed = modal.edge_keys.armed.is_some_and(|(e, _)| e == edge);
+                let cue = armed.then(|| if edge.horizontal() { "\u{2194}" } else { "\u{2195}" });
+                let adornment = cue.map(|cue| format!("{label}  {cue}"));
                 paint::line(&p, pos2(x + width * 0.5, g.controls.top() + 8.0 * scale),
-                    Align2::CENTER_CENTER, label, w::font(15.0 * scale),
-                    steam_skin_views::STEAM_TEXT_SECONDARY, width);
-                let top = g.controls.top() + 22.0 * scale;
-                let part = (width - gap) * 0.5;
+                    Align2::CENTER_CENTER, adornment.as_deref().unwrap_or(label), w::font(15.0 * scale),
+                    if armed { SpPalette::HIGH_EMPHASIS } else { steam_skin_views::STEAM_TEXT_SECONDARY }, width);
                 let magnitude = if coarse {
-                    let axis = if matches!(edge, Edge::Left | Edge::Right) { selection.size.0 } else { selection.size.1 };
+                    let axis = if edge.horizontal() { selection.size.0 } else { selection.size.1 };
                     (axis / 80).max(1) as i32
                 } else { 1 };
-                for (j, name) in ids.into_iter().enumerate() {
-                    let rect = Rect::from_min_size(pos2(x + j as f32 * (part + gap), top),
-                        vec2(part, g.controls.bottom() - top));
-                    let help = if j == 0 { "−" } else { "+" };
-                    let hit = sp_button(ui, &mut bp.focus, button_id(modal.instance, phase, name),
-                        rect, g.clip, None, help, SpButtonKind::Neutral, None, scale);
+                for (j, name) in edge.buttons().into_iter().enumerate() {
+                    let rect = g.nudge_button(scale, edge, j);
+                    let id = button_id(modal.instance, phase, name);
+                    let controller = bp.focus.controller_press_on(id);
+                    let help = if j == 0 { "\u{2212}" } else { "+" };
+                    let hit = sp_button(ui, &mut bp.focus, id, rect, g.clip, None,
+                        help, SpButtonKind::Neutral, None, scale);
                     if full_editor && !consumed_pointer && !pointer.blocked()
                         && media_d01_affirmative(ui, ready, rect, g.clip, hit.activated, bp.focus.moved) {
                         selection.nudge(edge, if j == 0 { -magnitude } else { magnitude });
-                        // Geometry changes from this input batch need a new
-                        // explicit Preview action, not a carried A/release.
+                        if controller { modal.edge_keys.arm(edge, j); }
+                        else { modal.edge_keys.retire(); }
+                        // A new preview still needs an independent confirmation.
                         consumed_pointer = true;
                         ui.ctx().request_repaint();
                     }
@@ -963,6 +1251,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
             other => other,
         };
         modal.seen_review = None;
+        modal.edge_keys.retire();
+        modal.direction = None;
         restore_focus(&mut bp.focus, modal.action("cancel"));
         ui.ctx().request_repaint();
     } else if !ready {
@@ -975,6 +1265,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId,
 #[cfg(test)]
 mod review_tests {
     use super::*;
+
+    #[test]
+    fn w52_crop_edge_buttons_at_150_percent_do_not_overlap_image_or_footer() {
+        let scale = 1.5;
+        let card = Rect::from_center_size(pos2(800.0,540.0),vec2(745.0,450.0)*scale);
+        let g = geometry(card, card, scale, true);
+        let buttons: Vec<_> = [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom]
+            .into_iter().flat_map(|edge| [g.nudge_button(scale, edge, 0), g.nudge_button(scale, edge, 1)])
+            .collect();
+        for (idx, rect) in buttons.iter().enumerate() {
+            assert!(rect.is_positive() && g.clip.contains_rect(*rect));
+            assert!(!rect.intersects(g.image) && !rect.intersects(g.yes) && !rect.intersects(g.cancel));
+            assert!(!buttons[..idx].iter().any(|other| rect.intersects(*other)));
+        }
+    }
 
     fn fake_save() -> (oneshot::Sender<Result<CropCopy,CropError>>, SaveJob) {
         let (tx, job)=oneshot::channel();

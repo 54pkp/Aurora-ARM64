@@ -6119,6 +6119,18 @@ impl Gallery {
         self.fullscreen || self.media_modal_open()
     }
 
+    pub(in crate::bigpicture) fn note_crop_pad_direction(
+        &mut self, dir: crate::bigpicture::focus::Dir, source: u32, repeated: bool,
+    ) {
+        if let Some(crop) = &mut self.crop { crop.note_pad_direction(dir, source, repeated); }
+    }
+
+    pub(in crate::bigpicture) fn capture_crop_direction(
+        &mut self, ctx: &egui::Context, queued: &[crate::bigpicture::input::Press], pointer_hint: bool,
+    ) {
+        if let Some(crop) = &mut self.crop { crop.capture_direction(ctx, queued, pointer_hint); }
+    }
+
     /// Dismiss any active confirmation modal (Delete / Share), clip trim modal,
     /// D01 context menu overlay, or fullscreen preview without exiting the Media page,
     /// clearing any armed destructive flag and scheduling focus restoration to the triggering control (Q-P0-4).
