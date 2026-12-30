@@ -1,6 +1,8 @@
 //! Browse-only package editions from the existing AppDetails response.
 //! Nothing here selects a cart target or proves checkout eligibility.
 
+mod offer;
+
 use crate::{RawDetails, html};
 use model::AppId;
 use serde_json::Value;
@@ -112,21 +114,7 @@ impl EditionOptions {
                     .map(|sub| EditionPackage {
                         package_id: sub.packageid,
                         name: provider_text(&sub.option_text),
-                        // Currency is the denomination in this same regional
-                        // response. Never reuse the app's amount or parse a
-                        // caption. An explicit conflicting row currency vetoes
-                        // the quote, not the identity of the option.
-                        price: (sub.currency.is_null()
-                            || sub.currency.as_str().is_some_and(|code| {
-                                code.trim().eq_ignore_ascii_case(&scope.currency)
-                            }))
-                        .then(|| unsigned(&sub.price_in_cents_with_discount))
-                        .flatten()
-                        .filter(|&amount| i64::try_from(amount).is_ok())
-                        .map(|amount| EditionPrice {
-                            final_in_minor_units: amount,
-                            currency: scope.currency.clone(),
-                        }),
+                        price: offer::from_app_details_row(sub, &scope.currency),
                     })
                     .collect::<Vec<_>>();
                 (!packages.is_empty()).then(|| EditionGroup {
@@ -232,6 +220,47 @@ mod tests {
         no_currency["price_overview"] = json!({});
         assert!(project(no_currency, "US").for_current(42,"US","USD").is_none());
         assert!(project(base, "").for_current(42,"US","USD").is_none());
+    }
+
+    #[test]
+    fn m24t_edition_source_keeps_app_promos_and_duplicate_package_quotes_out() {
+        // Exact App match and coincident final amount are intentionally not
+        // evidence of the app promo applying to any package row.
+        let data = json!({
+            "steam_appid":42,
+            "price_overview":{"currency":"USD","initial":2999,"final":1199,
+                "discount_percent":60,"final_formatted":"$11.99"},
+            "packages":[11,12,13,14,15,16,17],"dlc":[99,100],
+            "package_groups":[{"name":"default","subs":[
+                {"packageid":11,"option_text":"Deluxe - Expansion","price_in_cents_with_discount":1199},
+                {"packageid":12,"option_text":"Pack claims 60% off but no quote"},
+                {"packageid":13,"price_in_cents_with_discount":1199},
+                {"packageid":14,"price_in_cents_with_discount":1199,"currency":"EUR"},
+                {"packageid":15,"price_in_cents_with_discount":"+1199"},
+                {"packageid":16,"price_in_cents_with_discount":1800,"currency":"usd"},
+                {"packageid":17,"price_in_cents_with_discount":0}
+            ]},{"name":"other","subs":[
+                {"packageid":13,"price_in_cents_with_discount":1199}
+            ]}]
+        });
+        let us = project(data.clone(),"US");
+        let groups = us.for_current(42,"US","USD").unwrap();
+        let result = groups.iter().flat_map(|g| &g.packages).map(|p|
+            (p.package_id, p.price.as_ref().and_then(|q| q.amount_for_currency("USD")))
+        ).collect::<Vec<_>>();
+        assert_eq!(result, [
+            (11,Some(1199)), (12,None), (14,None), (15,None), (16,Some(1800)), (17,Some(0)),
+        ]);
+        assert_eq!(groups[0].packages[0].name.as_deref(), Some("Deluxe - Expansion"));
+        assert!(us.for_current(42,"DE","USD").is_none());
+        assert!(us.for_current(42,"US","EUR").is_none());
+
+        let mut de = data;
+        de["price_overview"]["currency"] = json!("EUR");
+        let de = project(de,"DE");
+        let rows = &de.for_current(42,"DE","EUR").unwrap()[0].packages;
+        assert_eq!(rows[2].price.as_ref().unwrap().amount_for_currency("EUR"), Some(1199));
+        assert!(rows[4].price.is_none()); // explicit USD on the same DE resource
     }
 
     #[test]

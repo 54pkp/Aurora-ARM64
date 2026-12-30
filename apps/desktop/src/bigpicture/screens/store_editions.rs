@@ -95,13 +95,7 @@ impl<'a> Comparison<'a> {
 // including currencies whose general UI formatting rounds to whole numbers.
 // Include the denomination, not an ambiguous dollar/yen symbol.
 fn row_price(package: &EditionPackage, currency: &str) -> Option<String> {
-    let price = package.price.as_ref()?;
-    if !price.currency.eq_ignore_ascii_case(currency) || !currency.bytes().all(|c| c.is_ascii_alphabetic())
-        || currency.len() != 3 || i64::try_from(price.final_in_minor_units).is_err()
-    {
-        return None;
-    }
-    let amount = price.final_in_minor_units;
+    let amount = package.price.as_ref()?.amount_for_currency(currency)?;
     Some(format!("{}.{:02} {}", amount / 100, amount % 100, currency.to_ascii_uppercase()))
 }
 

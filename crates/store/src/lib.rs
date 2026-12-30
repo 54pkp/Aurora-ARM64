@@ -1039,6 +1039,8 @@ struct RawPackageGroup {
     subs: Vec<RawSub>,
 }
 
+// Only this row supplies the package identity, caption and final amount.
+// RawPrice is App-level and does not supply any missing package fields.
 #[derive(Deserialize)]
 struct RawSub {
     #[serde(default, deserialize_with = "u32_str_or_num")]
