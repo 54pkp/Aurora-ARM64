@@ -3533,9 +3533,20 @@ mod row_renderer {
             let (mut band, title) = accessible_body_heading_layout(p, band, s, text, label);
             let at = pos2(band.left(), band.center().y - 0.5 * (title.size().y + s));
             let note = (!value.is_empty()).then(|| {
+                let font = settings_paint::with_text_scale(w::font(12.0 * s), text);
+                let ink = steam_skin_settings::COLOR_SETTING_SECONDARY;
+                let inline = p.layout_no_wrap(value.to_owned(), font.clone(), ink);
+                let inline_left = band.right() - inline.size().x;
+                if inline_left >= at.x + title.size().x + 12.0 * s
+                    && inline.size().y + 8.0 * s <= band.height()
+                {
+                    let top = band.center().y - 0.5 * (inline.size().y + s);
+                    return (pos2(inline_left, top), inline);
+                }
+                // Narrow / large-text fallback gets its own measure and
+                // never spends width from either the Edit control or a layout row.
                 let mut job = egui::text::LayoutJob::simple(value.to_owned(),
-                    settings_paint::with_text_scale(w::font(12.0 * s), text),
-                    steam_skin_settings::COLOR_SETTING_SECONDARY, band.width().max(1.0));
+                    font, ink, band.width().max(1.0));
                 job.wrap.max_rows = usize::MAX;
                 job.wrap.break_anywhere = true;
                 let galley = p.layout_job(job);
@@ -3576,7 +3587,15 @@ mod row_renderer {
                         let shown = KeyboardLayoutHeading::measure(ui.painter(),band,s,text,&title,automatic);
                         let (at,g) = shown.note.as_ref().unwrap();
                         assert!(!g.elided && !shown.title.1.elided);
-                        assert!(at.y >= shown.title.0.y + shown.title.1.size().y);
+                        if at.x > shown.title.0.x {
+                            assert!(at.x >= shown.title.0.x + shown.title.1.size().x + 12.0 * s);
+                            assert_eq!(shown.band, explicit.band);
+                        } else {
+                            assert!(at.y >= shown.title.0.y + shown.title.1.size().y);
+                        }
+                        if width == 720.0 {
+                            assert!(at.x > shown.title.0.x, "wide body keeps the stock one-line band");
+                        }
                         assert!(at.y + g.size().y <= shown.band.bottom());
                         assert!(g.size().x <= shown.band.width()+0.5);
                         assert!(shown.band.bottom() >= explicit.band.bottom());
