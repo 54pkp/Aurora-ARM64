@@ -2597,17 +2597,18 @@ fn controller_notice_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w50-protected-controller-row", viewport))
 }
 
-/// The actual help button and either painted shoulder hint are independent:
-/// neither their intervening gap nor the lower gyro/binding rows is occupied.
+/// The actual help button, either painted shoulder hint and Browse arrow
+/// are independent. Their intervening gaps and the rest of the card are free.
 #[derive(Clone, Copy, Hash)]
 pub(crate) enum ControllerNoticeTop {
     Help,
     LeftShoulder,
     RightShoulder,
+    BrowseArrow,
 }
 
 impl ControllerNoticeTop {
-    const ALL: [Self; 3] = [Self::Help, Self::LeftShoulder, Self::RightShoulder];
+    const ALL: [Self; 4] = [Self::Help, Self::LeftShoulder, Self::RightShoulder, Self::BrowseArrow];
 }
 
 fn controller_top_notice_key(viewport: egui::ViewportId, control: ControllerNoticeTop) -> egui::Id {
@@ -2745,7 +2746,7 @@ pub(crate) fn protect_visible_controller_top(ctx: &egui::Context, control: Contr
     reserve_toast_paint_rect(ctx, controller_top_notice_key(ctx.viewport_id(), control), clipped);
 }
 
-fn painted_controller_notice_top(ctx: &egui::Context) -> [Option<Rect>; 3] {
+pub(crate) fn painted_controller_notice_top(ctx: &egui::Context) -> [Option<Rect>; 4] {
     let viewport = ctx.viewport_id();
     ControllerNoticeTop::ALL.map(|control| current_toast_paint_rect(ctx, controller_top_notice_key(viewport, control)))
 }
@@ -3008,7 +3009,7 @@ fn render_toasts(
         .filter(|rect| rect.is_finite() && rect.is_positive());
     let qam = steam_skin.then(|| painted_qam_panel_rect(ctx)).flatten();
     let controller = steam_skin.then(|| painted_controller_notice_row(ctx)).flatten();
-    let controller_top = if steam_skin { painted_controller_notice_top(ctx) } else { [None; 3] };
+    let controller_top = if steam_skin { painted_controller_notice_top(ctx) } else { [None; 4] };
     let clock = steam_skin.then(|| painted_clock_toggle(ctx)).flatten();
     let storage = if steam_skin { painted_storage_capacity_rects(ctx) } else { Vec::new() };
     let form = steam_skin.then(|| painted_notice_form(ctx)).flatten();
@@ -3355,7 +3356,7 @@ fn w52_notice_header_form_footprints_follow_current_viewport_pass() {
         let mut out = ctx.run_ui(raw, |ui| {
             assert!(painted_launcher_notice_header(ui.ctx()).is_none());
             assert!(painted_notice_form(ui.ctx()).is_none());
-            assert_eq!(painted_controller_notice_top(ui.ctx()), [None; 3]);
+            assert_eq!(painted_controller_notice_top(ui.ctx()), [None; 4]);
             if paint {
                 set_launcher_notice_header(ui.ctx(), header);
                 protect_visible_form_field(ui.ctx(), Some(row), Some(row));
@@ -3364,7 +3365,7 @@ fn w52_notice_header_form_footprints_follow_current_viewport_pass() {
                 protect_visible_controller_top(ui.ctx(), ControllerNoticeTop::LeftShoulder, left);
                 protect_visible_controller_top(ui.ctx(), ControllerNoticeTop::RightShoulder, right);
                 protect_visible_controller_top(ui.ctx(), ControllerNoticeTop::Help, Rect::NOTHING);
-                assert_eq!(painted_controller_notice_top(ui.ctx()), [None, Some(left), Some(right)]);
+                assert_eq!(painted_controller_notice_top(ui.ctx()), [None, Some(left), Some(right), None]);
                 protect_visible_form_field(ui.ctx(), Some(Rect::NOTHING), Some(Rect::NOTHING));
                 assert_eq!(painted_launcher_notice_header(ui.ctx()), Some(header));
                 let f = painted_notice_form(ui.ctx()).unwrap();
@@ -3598,6 +3599,52 @@ fn w50_controller_protected_painted_row_avoids_toast_without_focus_or_deadline_c
 
 #[cfg(test)]
 #[test]
+fn w52_controller_actual_browse_arrow_alone_moves_toast_and_retires_off_page() {
+    use crate::app::Toast;
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let theme=Theme::default();
+    let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1920.0,1080.0));
+    let title="Synthetic arrow collision";
+    let mut cards=vec![Toast::feedback_for_test(title,"Same lifetime",5.0)];
+    let mut frame=|now,arrow:Option<Rect>| {
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),..Default::default()},|ui|{
+            assert_eq!(painted_controller_notice_top(ui.ctx()),[None;4]);
+            set_launcher_notice_header(ui.ctx(),Rect::from_min_max(egui::pos2(0.0,0.0),egui::pos2(1920.0,60.0)));
+            set_steam_chrome_footprint(ui.ctx(),Rect::from_min_max(egui::pos2(0.0,1010.0),egui::pos2(1920.0,1080.0)),1.0,None,false);
+            if let Some(arrow)=arrow {
+                protect_visible_controller_top(ui.ctx(),ControllerNoticeTop::BrowseArrow,arrow);
+                assert_eq!(painted_controller_notice_top(ui.ctx()),[None,None,None,Some(arrow)]);
+            }
+            let focused=ui.ctx().memory(|mem|mem.focused());
+            render_toasts(&mut cards,ui.ctx(),&theme,48.0,1.42,true,true,true,ToastCorner::TopRight,now,None);
+            assert_eq!(ui.ctx().memory(|mem|mem.focused()),focused);
+        });
+        let found=out.shapes.iter().find_map(|shape|{
+            if let egui::Shape::Text(text)=&shape.shape && text.galley.job.text==title {
+                assert!(!text.galley.elided);
+                Some(shape.clip_rect)
+            }else{None}
+        });
+        out.textures_delta.clear();
+        found
+    };
+    let _=frame(0.5,None);
+    let initial=frame(1.0,None).expect("actual baseline toast");
+    let arrow=Rect::from_center_size(initial.center(),egui::vec2(16.0,24.0));
+    let moved=frame(2.0,Some(arrow)).expect("actual toast outside the arrow");
+    assert!(!moved.shrink(0.01).intersects(arrow));
+    assert_ne!(initial,moved);
+    let _=frame(3.0,None);
+    assert_eq!(frame(4.0,None).unwrap(),initial);
+    assert!(frame(5.0,None).is_none());
+    drop(frame);
+    assert!(cards.is_empty());
+}
+
+#[cfg(test)]
+#[test]
 fn w52_controller_top_notice_avoids_help_and_both_hints_without_union_or_new_focus() {
     use crate::app::Toast;
     use crate::bigpicture::system::notif_rules::ToastCorner;
@@ -3611,6 +3658,7 @@ fn w52_controller_top_notice_avoids_help_and_both_hints_without_union_or_new_foc
     let left = rect(36.0, 94.0, 84.0, 126.0);
     let right = rect(1840.0, 94.0, 1888.0, 126.0);
     let lower = rect(1050.0, 760.0, 1900.0, 844.0);
+    let arrow = rect(1500.0, 255.0, 1521.0, 281.0);
     let footer = rect(0.0, 1010.0, 1920.0, 1080.0);
     let title = "W52 synthetic controller top";
     let body = "Complete status remains visible";
@@ -3620,7 +3668,7 @@ fn w52_controller_top_notice_avoids_help_and_both_hints_without_union_or_new_foc
             screen_rect: Some(screen), time: Some(now), ..Default::default()
         }, |ui| {
             let ctx = ui.ctx();
-            assert_eq!(painted_controller_notice_top(ctx), [None; 3]);
+            assert_eq!(painted_controller_notice_top(ctx), [None; 4]);
             assert_eq!(painted_controller_notice_row(ctx), None);
             set_launcher_notice_header(ctx, header);
             set_steam_chrome_footprint(ctx, footer, 1.0, None, false);
@@ -3628,8 +3676,9 @@ fn w52_controller_top_notice_avoids_help_and_both_hints_without_union_or_new_foc
                 protect_visible_controller_top(ctx, ControllerNoticeTop::Help, help);
                 protect_visible_controller_top(ctx, ControllerNoticeTop::LeftShoulder, left);
                 protect_visible_controller_top(ctx, ControllerNoticeTop::RightShoulder, right);
+                protect_visible_controller_top(ctx, ControllerNoticeTop::BrowseArrow, arrow);
                 protect_visible_controller_row(ctx, lower);
-                assert_eq!(painted_controller_notice_top(ctx), [Some(help), Some(left), Some(right)]);
+                assert_eq!(painted_controller_notice_top(ctx), [Some(help), Some(left), Some(right), Some(arrow)]);
                 assert_eq!(painted_controller_notice_row(ctx), Some(lower));
             }
             let before = ctx.memory(|mem| mem.focused());
@@ -3645,7 +3694,7 @@ fn w52_controller_top_notice_avoids_help_and_both_hints_without_union_or_new_foc
                     assert!(!text.galley.elided);
                     assert!(shape.clip_rect.expand(0.01).contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())));
                     if protected {
-                        for blocked in [help, left, right, lower, header, footer] {
+                        for blocked in [help, left, right, arrow, lower, header, footer] {
                             assert!(!shape.clip_rect.shrink(0.01).intersects(blocked));
                         }
                     }
