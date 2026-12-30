@@ -15346,6 +15346,26 @@ mod tests {
             for scale in [1.0, 1.25, 1.42, 1.5] {
                 let prefs = OskPreferences { enabled_languages: vec![lang], current_layout: Some(lang), ..Default::default() };
                 let ctx = m5_steam_context();
+                // The strict extra-character painter requires a real glyph
+                // cmap and ink. Bare egui's 0.37 default fonts omit U+037E
+                // and U+0387, while the app's bundled Inter contains both
+                // (and every tested scalar). Pin that production asset in
+                // this fixture, never the machine's fonts or user theme.
+                let mut fonts = egui::FontDefinitions::default();
+                let default_fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+                let faces: [(&str, &[u8], egui::FontFamily); 4] = [
+                    ("alt-direct-regular", include_bytes!("../../../../crates/ui/assets/fonts/Inter-Regular.ttf"), egui::FontFamily::Proportional),
+                    ("alt-direct-medium", include_bytes!("../../../../crates/ui/assets/fonts/Inter-Medium.ttf"), egui::FontFamily::Name("medium".into())),
+                    ("alt-direct-semibold", include_bytes!("../../../../crates/ui/assets/fonts/Inter-SemiBold.ttf"), egui::FontFamily::Name("semibold".into())),
+                    ("alt-direct-bold", include_bytes!("../../../../crates/ui/assets/fonts/Inter-Bold.ttf"), egui::FontFamily::Name("bold".into())),
+                ];
+                for (name, bytes, family) in faces {
+                    fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+                    fonts.families.entry(family).or_insert_with(|| default_fallback.clone()).insert(0, name.into());
+                }
+                fonts.families.entry(egui::FontFamily::Name("regular".into()))
+                    .or_insert_with(|| default_fallback.clone()).insert(0, "alt-direct-regular".into());
+                ctx.set_fonts(fonts.clone());
                 let mut state = w41_steam_fixture();
                 state.apply_preferences(prefs.clone());
                 state.sync_target(Id::unique("alt-direct-symbol-anonymous"), "");
@@ -15358,9 +15378,14 @@ mod tests {
                 let id = SteamExtraPage::Symbols.key_id(row,col);
                 let hit = w41_cap_rect(&state,id);
                 assert!(hit.is_positive());
-                assert!(shapes.iter().any(|painted| matches!(&painted.shape,
-                    egui::Shape::Text(t) if t.galley.job.text == expected.to_string()
-                    && hit.contains(t.pos+t.galley.size()*0.5))));
+                assert!(shapes.iter().any(|painted| {
+                    let egui::Shape::Text(t) = &painted.shape else { return false };
+                    let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    t.galley.job.text == expected.to_string() && !t.galley.elided
+                        && hit.contains(t.pos+t.galley.size()*0.5)
+                        && ink.is_positive() && ink.is_finite()
+                        && hit.contains_rect(ink) && painted.clip_rect.contains_rect(ink)
+                }), "{lang:?} at {scale}: exact U+{:04X} visible inside its real cap", expected as u32);
                 assert!(frame(&mut state,1.2,w18_osk_pointer_edge(hit.center(),true)).0.is_empty());
                 assert_eq!(frame(&mut state,1.3,w18_osk_pointer_edge(hit.center(),false)).0,[OverlayAction::Char(expected)]);
                 assert!(!state.composing());
@@ -15373,6 +15398,7 @@ mod tests {
                 let i = row*8+col;
                 assert_eq!(compact.rows()[i/6].chars().nth(i%6),Some(expected));
                 let cctx=egui::Context::default();
+                cctx.set_fonts(fonts);
                 let screen=Rect::from_min_size(Pos2::ZERO,vec2(720.0,260.0));
                 let cap=compact.compact_cap_id(i/6,i%6);
                 let mut draw=|at,events|{
@@ -15387,6 +15413,45 @@ mod tests {
                 assert!(screen.contains_rect(rect)&&rect.is_positive());
                 assert!(draw(2.1,w18_osk_pointer_edge(rect.center(),true)).is_none());
                 assert_eq!(draw(2.2,w18_osk_pointer_edge(rect.center(),false)),Some(Key::Char(expected)));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_alt_direct_missing_default_greek_glyph_has_honest_visible_codepoint_and_exact_action() {
+        // Pinned epaint 0.37 default proportional/fallback cmap has neither
+        // Greek punctuation scalar. Don't pretend its lookalike is the glyph.
+        for (col, expected, label) in [(4usize, '\u{037e}', "U+037E"), (5, '\u{0387}', "U+0387")] {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let ctx = m5_steam_context();
+                let mut state = w41_steam_fixture();
+                state.apply_preferences(OskPreferences {
+                    enabled_languages: vec![OskInputLanguage::ElGr],
+                    current_layout: Some(OskInputLanguage::ElGr), ..Default::default()
+                });
+                state.sync_target(Id::unique("alt-direct-missing-symbol-anonymous"), "");
+                state.set_steam_extra_page(SteamExtraPage::Symbols);
+                let frame = |state: &mut OskState, at, events| {
+                    w41_steam_synthetic_frame(&ctx, state, scale, at, events, OskInput::default())
+                };
+                assert!(frame(&mut state, 1.0, vec![]).0.is_empty());
+                let (_, shapes) = frame(&mut state, 1.1, vec![]);
+                let hit = w41_cap_rect(&state, SteamExtraPage::Symbols.key_id(2, col));
+                assert!(hit.is_positive());
+                assert!(shapes.iter().any(|painted| {
+                    let egui::Shape::Text(t) = &painted.shape else { return false };
+                    let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    t.galley.job.text == label && !t.galley.elided && ink.is_positive()
+                        && hit.contains_rect(ink) && painted.clip_rect.contains_rect(ink)
+                }), "exact fallback {label} at {scale}");
+                assert!(!shapes.iter().any(|painted| matches!(&painted.shape,
+                    egui::Shape::Text(t) if t.galley.job.text == expected.to_string()
+                        && hit.contains(t.pos + t.galley.size() * 0.5))));
+                assert!(frame(&mut state, 1.2, w18_osk_pointer_edge(hit.center(), true)).0.is_empty());
+                assert_eq!(frame(&mut state, 1.3, w18_osk_pointer_edge(hit.center(), false)).0,
+                    [OverlayAction::Char(expected)]);
+                assert!(!state.composing());
+                assert!(frame(&mut state, 1.4, vec![]).0.is_empty());
             }
         }
     }
