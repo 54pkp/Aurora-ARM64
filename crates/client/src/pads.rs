@@ -858,6 +858,7 @@ pub fn set_settings(mut next: ControllerSettings) {
         if haptics::diagnostic_calibration_policy_changed(&settings_guard, &next) {
             haptics::diagnostic_gain_changed();
         }
+        haptics::game_calibration_changed(&settings_guard, &next);
         *settings_guard = Arc::new(next);
         SETTINGS_REV.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -1787,6 +1788,9 @@ pub fn reload_ergonomics(profile: haptics::ControllerErgonomicsProfile) {
     if current.rumble.test_motors(true) != next.rumble.test_motors(true) {
         haptics::diagnostic_gain_changed();
     }
+    if current.rumble.test_motors(true) != (0,0) && next.rumble.test_motors(true) == (0,0) {
+        haptics::game_rumble_off();
+    }
     *current = next;
 }
 
@@ -2081,7 +2085,14 @@ fn slot_order_rank_for_live(
         let prefix = format!("{vendor:04x}:{product:04x}:");
         // Keep legacy bindings for a unique model, never guess between two identical pads.
         let mut matches = preferred.iter().enumerate().filter(|(_, k)| k.as_str().starts_with(&prefix));
-        if let Some((pos, _)) = matches.next() && matches.next().is_none() { return pos; }
+        if let Some((pos, binding)) = matches.next() && matches.next().is_none() {
+            // Only historical names and transient connection IDs lack contrary hardware evidence.
+            // An explicit #hw token is stored losslessly as hex, never as an SDL generation.
+            let id = binding.as_str().strip_prefix(&prefix).unwrap_or_default();
+            if id == "unnamed" || ["name:", "id:sdl-", "id:linux-event", "id:xinput-"].iter().any(|tag| id.starts_with(*tag)) {
+                return pos;
+            }
+        }
     }
     usize::MAX
 }
@@ -4911,15 +4922,27 @@ fn pulse_accepted_endpoint(stamp: PulseStamp) -> Option<String> {
 fn write_sdl_motor(owner: &haptics::MotorOwner, sdl: &sdl_dyn::Sdl, gp: sdl_dyn::Gp,
     source: haptics::MotorSource, low: u16, high: u16, ms: u32,
 ) -> haptics::MotorWrite {
+    write_sdl_motor_checked(owner,sdl,gp,source,low,high,ms,false,None,||true)
+}
+
+fn write_sdl_motor_checked(owner: &haptics::MotorOwner, sdl: &sdl_dyn::Sdl, gp: sdl_dyn::Gp,
+    source: haptics::MotorSource, low:u16, high:u16, ms:u32, refresh:bool,
+    signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, policy:impl FnOnce() -> bool,
+) -> haptics::MotorWrite {
     let mut motor = owner.lock().unwrap_or_else(|e| e.into_inner());
-    motor.write(source, haptics::MotorTransport::Sdl, (low, high), ms, std::time::Instant::now(), || {
+    if (refresh && !motor.can_refresh_game(source,std::time::Instant::now())) || !policy() {
+        return haptics::MotorWrite::Blocked;
+    }
+    let result = motor.write(source, haptics::MotorTransport::Sdl, (low, high), ms, std::time::Instant::now(), || {
         let current = match source {
             haptics::MotorSource::Diagnostic(stamp) => pulse_source(Some(stamp), (low, high)) == Some(source),
-            haptics::MotorSource::Other => true,
+            haptics::MotorSource::Game { .. } | haptics::MotorSource::Other => true,
         };
         (current && unsafe { (sdl.connected)(gp) } && unsafe { (sdl.rumble)(gp, low, high, ms) })
             .then(std::time::Instant::now)
-    })
+    });
+    if result.accepted() && let Some(signal) = signal { motor.bind_game(source,signal); }
+    result
 }
 
 fn other_sdl_motor(owner: &haptics::MotorOwner, sdl: &sdl_dyn::Sdl, gp: sdl_dyn::Gp,
@@ -4932,7 +4955,11 @@ fn release_sdl_motor(owner: &haptics::MotorOwner, sdl: &sdl_dyn::Sdl, gp: sdl_dy
     let mut motor = owner.lock().unwrap_or_else(|e| e.into_inner());
     motor.release_sdl(std::time::Instant::now(), |stamp| !retire && pulse_accepted_current(stamp),
         || unsafe { (sdl.connected)(gp) } && unsafe { (sdl.rumble)(gp, 0, 0, 0) });
-    if retire { motor.retire(); }
+    if retire {
+        motor.reconcile_game(std::time::Instant::now(), |_,_| None,
+            |_,_| unsafe { (sdl.connected)(gp) } && unsafe { (sdl.rumble)(gp, 0, 0, 0) });
+        motor.retire();
+    }
 }
 
 #[cfg(not(windows))]
@@ -8131,26 +8158,42 @@ mod platform {
             .is_some_and(|bits| has_cap_bit(&bits, 0x50))
     }
 
+    struct GameAdmission {
+        source: super::haptics::MotorSource,
+        key: String,
+        epoch: (u64,u64,u64),
+        raw: (u16,u16),
+        signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl GameAdmission {
+        fn current(&self,motors:(u16,u16)) -> bool {
+            if !self.signal.load(Ordering::Acquire) { return false; }
+            let (epoch,config,enabled) = super::haptics::game_policy(&self.key);
+            self.epoch == epoch && super::scale_rumble_motors(config,enabled,self.raw.0,self.raw.1) == motors
+        }
+    }
+
     /// Trigger a short rumble pulse directly via Linux evdev `EVIOCSFF` + `EV_FF`
     /// as a fallback when SDL3 rumble returns false (common on Bluetooth Xbox pads).
     fn evdev_rumble_fallback(
         identity: Option<&Path>, vendor: u16, product: u16,
         strong_magnitude: u16, weak_magnitude: u16, stamp: Option<super::PulseStamp>,
-        vpad_feedback: Option<std::sync::Weak<()>>, owner: Option<super::haptics::MotorOwner>,
+        vpad_feedback: Option<std::sync::Weak<()>>, owner: Option<super::haptics::MotorOwner>, game: Option<GameAdmission>,
     ) {
         let Some(kernel) = identity.filter(|p| advertises_ff_rumble(Some(p))) else { super::record_pulse(stamp, false); return; };
         let pads = discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input"));
         let Some(path) = exact_target(&pads, kernel, vendor, product) else { super::record_pulse(stamp, false); return; };
-        bounded_evdev_pulse(path.to_owned(), kernel.to_owned(), strong_magnitude, weak_magnitude, stamp, vpad_feedback, owner);
+        bounded_evdev_pulse(path.to_owned(), kernel.to_owned(), strong_magnitude, weak_magnitude, stamp, vpad_feedback, owner, game);
     }
 
     fn bounded_evdev_pulse(ev_path: PathBuf, kernel: PathBuf, strong_magnitude: u16, weak_magnitude: u16,
-        stamp: Option<super::PulseStamp>, vpad_feedback: Option<std::sync::Weak<()>>, owner: Option<super::haptics::MotorOwner>) {
+        stamp: Option<super::PulseStamp>, vpad_feedback: Option<std::sync::Weak<()>>, owner: Option<super::haptics::MotorOwner>, game: Option<GameAdmission>) {
         if strong_magnitude == 0 && weak_magnitude == 0 { super::record_pulse(stamp, false); return; }
-        let Some(source) = super::pulse_source(stamp, (strong_magnitude, weak_magnitude))
+        let Some(source) = game.as_ref().map(|g|g.source).or_else(|| super::pulse_source(stamp, (strong_magnitude, weak_magnitude)))
         else { super::record_pulse(stamp, false); return; };
         let owner = owner.unwrap_or_default();
-        let generation = owner.lock().unwrap_or_else(|e| e.into_inner()).route_generation();
+        let (generation, pending_serial) = owner.lock().unwrap_or_else(|e| e.into_inner()).cursor();
         // The queued pathname alone does not identify an opened event node.
         // Check the observed node's exact file identity against the original
         // FD after open; cleanup never resolves that path again.
@@ -8174,7 +8217,8 @@ mod platform {
                 }
             }
             let _guard = ClearGuard(kernel.clone(), stamp);
-            let current = || super::pulse_source(stamp, (strong_magnitude, weak_magnitude)) == Some(source)
+            let current = || game.as_ref().map_or_else(|| super::pulse_source(stamp,(strong_magnitude,weak_magnitude)) == Some(source),
+                |g| g.current((strong_magnitude,weak_magnitude)))
                 && vpad_feedback.as_ref().is_none_or(|lease|lease.strong_count()!=0);
             if !current() || !owner.lock().unwrap_or_else(|e| e.into_inner()).route_is_current(generation) { return; }
             use std::io::Write;
@@ -8215,7 +8259,7 @@ mod platform {
             };
             let accepted = {
                 let mut motor = owner.lock().unwrap_or_else(|e| e.into_inner());
-                let result = if !motor.route_is_current(generation) {
+                let result = if !motor.route_is_current(generation) || (game.is_some() && motor.cursor().1 != pending_serial) {
                     super::haptics::MotorWrite::Blocked
                 } else {
                     motor.write(source, super::haptics::MotorTransport::Evdev,
@@ -8225,6 +8269,7 @@ mod platform {
                 // Publish the accepted receipt before releasing the motor
                 // ledger; the reader cannot mistake a just-accepted effect
                 // for a still-pending request and retire it.
+                if result.accepted() && let Some(g) = &game { motor.bind_game(source,g.signal.clone()); }
                 super::record_pulse(stamp, result.accepted());
                 result
             };
@@ -8232,14 +8277,25 @@ mod platform {
                 let until = Instant::now() + Duration::from_millis(u64::from(super::haptics::RumbleConfig::TEST_PULSE_MS) + 50);
                 // Pending admission is no longer live after DriverAccepted.
                 // Poll the exact accepted ticket and retained owner instead.
-                while Instant::now() < until
-                    && owner.lock().unwrap_or_else(|e| e.into_inner()).owns_evdev(serial, Instant::now())
-                    && vpad_feedback.as_ref().is_none_or(|lease| lease.strong_count() != 0)
+                let mut applied = (strong_magnitude,weak_magnitude);
+                while Instant::now() < until && vpad_feedback.as_ref().is_none_or(|lease| lease.strong_count() != 0)
                     && match source {
                         super::haptics::MotorSource::Diagnostic(stamp) => super::pulse_accepted_current(stamp),
-                        super::haptics::MotorSource::Other => true,
+                        _ => true,
+                    } {
+                    {
+                        let owner = owner.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(motors) = owner.evdev_motors(serial,Instant::now()) else { break; };
+                        if motors != applied {
+                            // EVIOCSFF updates the same id on the same open file. No
+                            // second EV_FF play, new lookup or extension of the deadline.
+                            unsafe { eff.u.as_mut_ptr().cast::<libc::ff_rumble_effect>().write(libc::ff_rumble_effect {
+                                strong_magnitude:motors.0, weak_magnitude:motors.1,
+                            }) };
+                            if unsafe { libc::ioctl(f.as_raw_fd(), eviocsff, &raw mut eff) } < 0 { break; }
+                            applied = motors;
+                        }
                     }
-                {
                     std::thread::sleep(Duration::from_millis(10).min(until.saturating_duration_since(Instant::now())));
                 }
                 // Remove only the effect this original FD uploaded. Never
@@ -8435,7 +8491,7 @@ mod platform {
         assert!(!fixed.contains("dpup:b9") && !fixed.contains("dpright:b12"));
     }
 
-    fn release_linux_motors(pads: &[SdlPad], pair: &OdinPair, sdl: &Sdl) {
+    fn release_linux_motors(pads: &[SdlPad], pair: &OdinPair, sdl: &Sdl, game: bool) {
         for target in pads {
             let keep = |stamp| {
                 let Some(endpoint) = super::pulse_accepted_endpoint(stamp) else { return false; };
@@ -8451,6 +8507,19 @@ mod platform {
             motor.release_sdl(Instant::now(), &keep,
                 || unsafe { (sdl.connected)(target.gp) } && unsafe { (sdl.rumble)(target.gp, 0, 0, 0) });
             motor.revoke_evdev(&keep);
+            if game {
+                motor.reconcile_game(Instant::now(), |origin,ticket| {
+                    let source = pads.iter().find(|p| p.launcher_id == origin && p.vpad.is_some()
+                        && !pair.defer_input(p.kernel_input.as_deref()) && unsafe { (sdl.connected)(p.gp) })?;
+                    let actual = if pair.is_primary(source.kernel_input.as_deref()) {
+                        pads.iter().find(|p| pair.is_companion(p.kernel_input.as_deref()) && p.has_rumble)
+                    } else { None }.unwrap_or(source);
+                    if actual.launcher_id != target.launcher_id || !unsafe { (sdl.connected)(target.gp) } { return None; }
+                    let (epoch,raw) = source.vpad_link.game_evidence(ticket)?;
+                    let (current,config,enabled) = super::haptics::game_policy(&source.cal_key);
+                    (epoch == current).then(|| super::scale_rumble_motors(config,enabled,raw.0,raw.1))
+                }, |(low,high),ms| unsafe { (sdl.connected)(target.gp) } && unsafe { (sdl.rumble)(target.gp,low,high,ms) });
+            }
         }
     }
 
@@ -8506,9 +8575,7 @@ mod platform {
                         if let Some(id)=o.native_receipt_owner.take(){retired_receipts.push(id);}
                         super::cancel_pulse(&o.conn_id);
                         super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
-                        if o.vpad_link.disabled() && unsafe { (sdl.connected)(o.gp) } {
-                            super::other_sdl_motor(&o.motor_owner, sdl, o.gp, 0, 0, 0);
-                        }
+                        o.vpad_link.disabled();
                         if let Some(mut vp) = o.vpad { let _ = vp.flush_neutral(); }
                         super::release_sdl_motor(&o.motor_owner, sdl, o.gp, true);
                         unsafe { (sdl.close)(o.gp) };
@@ -8544,9 +8611,7 @@ mod platform {
                     o.gyro_route_clock = None;
                     o.gyro_scope = None;
                     super::revoke_gyro_device(o.launcher_id);
-                    if o.vpad_link.stop_rumble() && unsafe { (sdl.connected)(o.gp) } {
-                        super::other_sdl_motor(&o.motor_owner, sdl, o.gp, 0, 0, 0);
-                    }
+                    o.vpad_link.stop_rumble();
                     if let Some(Err(e)) = o.vpad.as_mut().map(|vp| vp.flush_neutral().and_then(|_| vp.reset_feedback())) {
                         tracing::warn!("controllers: virtual pad neutral flush failed for {} ({e}); retiring handle", o.name);
                         drop(o.vpad.take());
@@ -8574,9 +8639,7 @@ mod platform {
                     super::cancel_pulse(o.scoped_id(&pair).as_ref());
                     super::cancel_pulse(&o.conn_id);
                     super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
-                    if o.vpad_link.disabled() && unsafe { (sdl.connected)(o.gp) } {
-                        super::other_sdl_motor(&o.motor_owner, sdl, o.gp, 0, 0, 0);
-                    }
+                    o.vpad_link.disabled();
                     if let Some(mut vp) = o.vpad { let _ = vp.flush_neutral(); }
                     super::release_sdl_motor(&o.motor_owner, sdl, o.gp, true);
                     unsafe { (sdl.close)(o.gp) };
@@ -8782,9 +8845,10 @@ mod platform {
                 let pair_changed = old != (pair.verified, pair.defer_input(pair.xb.as_deref()), pair.primary.clone(), pair.xb.clone());
                 summary_dirty |= pair_changed || motor_route.0 != pair.source_bound;
                 if pair_changed || motor_route != (pair.source_bound, pair.aux.motor.clone()) {
-                    for pad in pads.iter().filter(|p| p.kernel_input.as_ref().is_some_and(|kernel|
+                    for pad in pads.iter_mut().filter(|p| p.kernel_input.as_ref().is_some_and(|kernel|
                         old.2.as_ref() == Some(kernel) || old.3.as_ref() == Some(kernel)
                         || pair.primary.as_ref() == Some(kernel) || pair.xb.as_ref() == Some(kernel))) {
+                        pad.vpad_link.stop_rumble();
                         pad.motor_owner.lock().unwrap_or_else(|e| e.into_inner()).invalidate_route();
                     }
                 }
@@ -8933,9 +8997,7 @@ mod platform {
                     o.local_buttons.retire();
                     crate::input_config::retire_scoped_r5_device(o.launcher_id);
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
-                    if o.vpad_link.disabled() && unsafe { (sdl.connected)(o.gp) } {
-                        super::other_sdl_motor(&o.motor_owner, sdl, o.gp, 0, 0, 0);
-                    }
+                    o.vpad_link.disabled();
                     if let Some(mut vp) = o.vpad.take() { let _ = vp.flush_neutral(); }
                     o.r5 = Default::default();
                     o.r5_scope = None;
@@ -8957,6 +9019,7 @@ mod platform {
                 let deck_generation = deck_uhid.proof.generation(o.id, o.launcher_id, Instant::now());
                 let deck_changed = o.deck_generation != deck_generation;
                 if deck_changed {
+                    o.vpad_link.stop_rumble();
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     super::cancel_pulse(o.scoped_id(&pair).as_ref());
                     o.deck_generation = deck_generation;
@@ -8998,7 +9061,7 @@ mod platform {
                 if let Some(stamp) = rumble_targets.remove(o.scoped_id(&pair).as_ref()) {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     if low != 0 || high != 0 {
-                        motor_requests.push((o.launcher_id, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS, Some(stamp), None));
+                        motor_requests.push((o.launcher_id, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS, Some(stamp), None, None));
                     } else {
                         super::record_pulse(Some(stamp), false);
                     }
@@ -9311,6 +9374,7 @@ mod platform {
                     }
                     let mut link_failed = false;
                     if let Some(vp) = o.vpad.as_mut() {
+                        let (game_epoch,game_config,game_enabled) = super::haptics::game_policy(&o.cal_key);
                         let c = pad_cal.clamped();
                         let (buttons, paddles, sticks, triggers) = o.wake_fence.physical(
                             buttons, paddles, sticks, triggers,
@@ -9330,6 +9394,7 @@ mod platform {
                             _=>(None,None),
                         };
                         if o.r5_scope.as_ref()!=next_r5_scope{
+                            o.vpad_link.stop_rumble();
                             o.r5=Default::default();
                             o.r5_scope=next_r5_scope.cloned();
                         }
@@ -9560,8 +9625,12 @@ mod platform {
                         // Treat feedback transport loss as a link failure even if
                         // this unchanged input sample was deduplicated. No stale
                         // feedback, receipt or scope can survive that result.
+                        o.vpad_link.game_scope(game_id,native_settings_before);
+                        let game_allowed = allowed && !revoked && connected && game_id == crate::input_config::active_game_app_id()
+                            && game_enabled && game_config.test_motors(true) != (0,0);
+                        let withdraw = o.vpad_link.prepare_game_poll(game_epoch,game_allowed);
                         let (written, feedback) = match vp.update_written(vstate) {
-                            Ok(did_write) => match if flush_neutral { Ok(None) } else { vp.poll_rumble_checked() } {
+                            Ok(did_write) => match if flush_neutral { Ok(None) } else { vp.poll_game_feedback(withdraw,game_allowed) } {
                                 Ok(feedback) => (Ok(did_write), feedback),
                                 Err(err) => (Err(err), None),
                             },
@@ -9662,23 +9731,20 @@ mod platform {
                             && let ScopedActionSet::Ready(_, stamp) = &scoped {
                             stamp.record_kernel_write(o.launcher_id, &device_id);
                         }
-                        if !link_failed && let Some((raw_low, raw_high)) = feedback {
-                            let (low, high) = super::scale_rumble_motors(
-                                ergo.rumble,
-                                pad_cal.rumble_enabled,
-                                raw_low,
-                                raw_high,
-                            );
-                            let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
-                            o.vpad_link.rumble(low, high);
-                            motor_requests.push((o.launcher_id, low, high, ms, None, o.vpad_link.feedback_lease()));
+                        if link_failed || !allowed || revoked || !connected
+                            || game_id != crate::input_config::active_game_app_id() {
+                            o.vpad_link.stop_rumble();
+                        } else {
+                            if let Some((ticket,(low,high),fresh)) = o.vpad_link.observe_game(feedback,game_epoch,
+                                |(lo,hi)| super::scale_rumble_motors(game_config,game_enabled,lo,hi)) {
+                                motor_requests.push((o.launcher_id,low,high,30_000,None,
+                                    o.vpad_link.feedback_lease(),Some((ticket,fresh))));
+                            }
                         }
                     }
                     if link_failed {
                         drop(o.vpad.take());
-                        if o.vpad_link.failed(Instant::now()) {
-                            motor_requests.push((o.launcher_id, 0, 0, 0, None, None));
-                        }
+                        o.vpad_link.failed(Instant::now());
                     }
                     if o.vpad.is_some() {
                         o.vpad_link.healthy();
@@ -9705,9 +9771,7 @@ mod platform {
                     o.native_axis_gate.revoke();o.native_touch_gate.revoke();
                     o.native_dpad_gate.revoke();
                     o.last_action_vpad_buttons = None;
-                    if o.vpad_link.disabled() {
-                        motor_requests.push((o.launcher_id, 0, 0, 0, None, None));
-                    }
+                    o.vpad_link.disabled();
                     if let Some(mut vp) = o.vpad.take() {
                         let _ = vp.flush_neutral();
                         super::revoke_gyro_device(o.launcher_id);
@@ -9849,9 +9913,9 @@ mod platform {
             super::publish_native_gyro_endpoints(gyro_devices);
             // Dispatch after retiring disconnected handles. Never send to a same-model
             // replacement or a purported companion that wasn't verified with this composite.
-            release_linux_motors(&pads, &pair, sdl);
+            release_linux_motors(&pads, &pair, sdl, false);
             let rumble_dispatched = !motor_requests.is_empty();
-            for (id, low, high, ms, stamp, vpad_feedback) in motor_requests {
+            for (id, low, high, ms, stamp, vpad_feedback, game) in motor_requests {
                 if vpad_feedback.as_ref().is_some_and(|lease|lease.strong_count()==0) { continue; }
                 let Some(origin) = pads.iter().find(|p| p.launcher_id == id && unsafe { (sdl.connected)(p.gp) }) else {
                     super::record_pulse(stamp, false);
@@ -9860,7 +9924,8 @@ mod platform {
                 let endpoint = origin.scoped_id(&pair);
                 let source = match stamp {
                     Some(stamp) => super::pulse_source_for(endpoint.as_ref(), stamp),
-                    None => Some(super::haptics::MotorSource::Other),
+                    None => game.and_then(|(ticket,_)| (origin.vpad_link.game_motors(ticket) == Some((low,high)))
+                        .then_some(super::haptics::MotorSource::Game { origin:id,ticket })) ,
                 };
                 let Some(source) = source else {
                     super::record_pulse(stamp, false);
@@ -9869,7 +9934,14 @@ mod platform {
                 let target = if pair.is_primary(origin.kernel_input.as_deref()) {
                     pads.iter().find(|p| pair.is_companion(p.kernel_input.as_deref()) && p.has_rumble)
                 } else { None }.unwrap_or(origin);
-                match super::write_sdl_motor(&target.motor_owner, sdl, target.gp, source, low, high, ms) {
+                let admission = if let Some((ticket,_)) = game {
+                    let (Some((epoch,raw)),Some(signal)) = (origin.vpad_link.game_evidence(ticket),origin.vpad_link.owner_signal())
+                        else { continue };
+                    Some(GameAdmission { source, key:origin.cal_key.clone(), epoch, raw, signal })
+                } else { None };
+                match super::write_sdl_motor_checked(&target.motor_owner,sdl,target.gp,source,low,high,ms,
+                    game.is_some_and(|(_,fresh)| !fresh), admission.as_ref().map(|g| g.signal.clone()),
+                    || admission.as_ref().is_none_or(|g| g.current((low,high)))) {
                     super::haptics::MotorWrite::Accepted(_) => super::record_pulse(stamp, true),
                     // Ownership denial is not a driver failure; a fallback
                     // must not bypass an active game/UI/other pulse owner.
@@ -9878,10 +9950,10 @@ mod platform {
                         let owner = Some(target.motor_owner.clone());
                         if stamp.is_some() && pair.bound_primary(origin.kernel_input.as_deref())
                             && let Some((path, kernel)) = &pair.aux.motor {
-                            bounded_evdev_pulse(path.clone(), kernel.clone(), low, high, stamp, vpad_feedback, owner);
+                            bounded_evdev_pulse(path.clone(), kernel.clone(), low, high, stamp, vpad_feedback, owner, None);
                         } else {
                             evdev_rumble_fallback(target.kernel_input.as_deref(), target.vendor, target.product,
-                                low, high, stamp, vpad_feedback, owner);
+                                low, high, stamp, vpad_feedback, owner, admission);
                         }
                     }
                 }
@@ -9898,7 +9970,7 @@ mod platform {
                 pad.kernel_input.as_deref().is_some_and(|kernel|
                     other_hidraw_motor(&pad.motor_owner, kernel, playback))
             });
-            release_linux_motors(&pads, &pair, sdl);
+            release_linux_motors(&pads, &pair, sdl, true);
             if summary_dirty {
                 summary_dirty = false;
                 let ids = super::wake_inventory(pads.iter()
@@ -10792,11 +10864,11 @@ mod platform {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     let owner = Some(motor_owners.entry(pad.launcher_id).or_default().clone());
                     if pair.is_primary(pad.kernel_path.as_deref()) && let Some((path, vid, pid)) = &companion_ff {
-                        evdev_rumble_fallback(Some(path), *vid, *pid, low, high, pulse_stamp, None, owner);
+                        evdev_rumble_fallback(Some(path), *vid, *pid, low, high, pulse_stamp, None, owner, None);
                     } else if pair.bound_primary(pad.kernel_path.as_deref()) && let Some((path, kernel)) = &pair.aux.motor {
-                        bounded_evdev_pulse(path.clone(), kernel.clone(), low, high, pulse_stamp, None, owner);
+                        bounded_evdev_pulse(path.clone(), kernel.clone(), low, high, pulse_stamp, None, owner, None);
                     } else {
-                        evdev_rumble_fallback(pad.kernel_path.as_deref(), pad.vendor_id, pad.product_id, low, high, pulse_stamp, None, owner);
+                        evdev_rumble_fallback(pad.kernel_path.as_deref(), pad.vendor_id, pad.product_id, low, high, pulse_stamp, None, owner, None);
                     }
                 }
                 let mut launcher_index=None;
@@ -13146,6 +13218,26 @@ mod tests {
         assert_eq!(slot_order_rank_for_live(&order, vid, pid, "sdl-2-1#hw=3132", "Twin", unique), 0);
         assert_eq!(slot_order_rank_for_live(&order, vid, pid, "sdl-3-2#hw=3536", "Twin", unique), usize::MAX);
         assert_eq!(models.get(&(vid, pid)), Some(&2));
+        assert_eq!(slot_order_rank_for_live(&order, vid, pid, "sdl-3-2#hw=3536", "Twin", true), usize::MAX);
+    }
+
+    #[test]
+    fn w53_reorder_rejects_proven_other_twin_after_original_leaves() {
+        use reorder::PhysicalDeviceKey as Key;
+        let (v, p) = (0x054c, 0x0ce6);
+        let order = [Key::from_hardware(v, p, Some("sdl-2-1#hw=3132"), "Twin"),
+            Key::from_hardware(0x28de, 0x1205, Some("sdl-1-1#ip=odin-0"), "Odin")];
+        let rank = |id, unique| slot_order_rank_for_live(&order, v, p, id, "Twin", unique);
+        for unique in [false, true] {
+            assert_eq!(rank("sdl-9-5#hw=3536", unique), usize::MAX);
+            assert_eq!(rank("sdl-9-5#hw=3132", unique), 0);
+        }
+        assert_eq!(slot_order_rank_for_live(&order, 0x28de, 0x1205, "sdl-8-3#ip=odin-0", "Odin", true), 1);
+        let legacy = [Key::from_hardware(v, p, Some("sdl-2-1"), "Twin")];
+        assert_eq!(slot_order_rank_for_live(&legacy, v, p, "sdl-9-5", "Twin", true), 0);
+        assert_eq!(slot_order_rank_for_live(&legacy, v, p, "sdl-9-5", "Twin", false), usize::MAX);
+        let named = [Key::from_hardware(v,p,None,"Old label")];
+        assert_eq!(slot_order_rank_for_live(&named,v,p,"sdl-7-3","New label",true),0);
     }
 
     #[test]

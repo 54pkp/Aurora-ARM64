@@ -18,10 +18,69 @@ pub(crate) struct LinkRecovery {
     retry_at: Option<std::time::Instant>,
     failures: u8,
     rumbling: bool,
+    game_seq: u64,
+    scope: Option<(model::AppId, Option<(u64,u64)>)>,
+    game: Option<GameFeedback>,
+    last_epoch: Option<(u64,u64,u64)>,
+    withdraw_playbacks: bool,
+    game_allowed: Option<bool>,
+    owner_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     feedback_lease: Option<std::sync::Arc<()>>,
 }
 
+#[derive(Clone, Copy)]
+struct GameFeedback {
+    ticket: u64,
+    epoch: (u64,u64,u64),
+    raw: (u16,u16),
+    scaled: (u16,u16),
+}
+
 impl LinkRecovery {
+    pub(crate) fn game_scope(&mut self, game: model::AppId, layout: Option<(u64,u64)>) {
+        let next = Some((game,layout));
+        if self.scope.is_some() && self.scope != next { self.stop_rumble(); }
+        self.scope = next;
+    }
+
+    pub(crate) fn game_evidence(&self, ticket: u64) -> Option<((u64,u64,u64),(u16,u16))> {
+        self.game.filter(|g| g.ticket==ticket).map(|g| (g.epoch,g.raw))
+    }
+
+    pub(crate) fn owner_signal(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> { self.owner_signal.clone() }
+
+    pub(crate) fn prepare_game_poll(&mut self, epoch:(u64,u64,u64), allowed:bool) -> bool {
+        if !allowed || self.game_allowed == Some(false) || self.last_epoch.is_some_and(|old|old != epoch)
+            || self.owner_signal.as_ref().is_some_and(|s| !s.load(std::sync::atomic::Ordering::Acquire)) {
+            self.stop_rumble();
+        }
+        self.last_epoch = Some(epoch);
+        self.game_allowed = Some(allowed);
+        std::mem::take(&mut self.withdraw_playbacks)
+    }
+
+    pub(crate) fn game_motors(&self, ticket: u64) -> Option<(u16,u16)> {
+        self.game.filter(|g| g.ticket == ticket).map(|g| g.scaled)
+    }
+
+    // Only actual source evidence may create an intent. A clock refresh may
+    // maintain that intent, never create one after a permission/route boundary.
+    pub(crate) fn observe_game(&mut self, sample: Option<((u16,u16),bool)>, epoch: (u64,u64,u64),
+        scale: impl Fn((u16,u16)) -> (u16,u16)) -> Option<(u64,(u16,u16),bool)> {
+        if self.game.is_some_and(|g| g.epoch != epoch || scale(g.raw) == (0,0)) { self.stop_rumble(); }
+        if let Some(g) = &mut self.game { g.scaled = scale(g.raw); }
+        let (raw, edge) = sample?;
+        let motors = scale(raw);
+        if motors == (0,0) { self.clear_intent(); return None; }
+        if !edge { return self.game.filter(|g| g.raw == raw).map(|g| (g.ticket,g.scaled,false)); }
+        self.clear_intent(); // fences delayed fallback work carrying a different edge
+        self.game_seq = self.game_seq.checked_add(1)?;
+        self.game = Some(GameFeedback { ticket:self.game_seq, epoch, raw, scaled:motors });
+        self.owner_signal = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        self.rumble(motors.0,motors.1);
+        Some((self.game_seq,motors,true))
+    }
+
     pub(crate) fn may_create(&self, now: std::time::Instant) -> bool {
         self.retry_at.is_none_or(|deadline| now >= deadline)
     }
@@ -52,7 +111,14 @@ impl LinkRecovery {
     }
 
     pub(crate) fn stop_rumble(&mut self) -> bool {
+        self.withdraw_playbacks = true;
+        self.clear_intent()
+    }
+
+    fn clear_intent(&mut self) -> bool {
+        self.owner_signal = None;
         self.feedback_lease = None;
+        self.game = None;
         std::mem::take(&mut self.rumbling)
     }
 
@@ -158,6 +224,8 @@ mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::{VirtualXboxPad, is_available};
+#[cfg(all(test,target_os="linux"))]
+pub(crate) use linux::recorded_feedback;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::RelativePointer;
 #[cfg(windows)]

@@ -110,6 +110,7 @@ impl RumbleEffect {
 struct RumblePlay {
     start: Instant,
     count: u32,
+    announced: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -123,6 +124,8 @@ struct RumbleSchedule {
     slots: [RumbleSlot; FF_SLOTS],
     published: Motors,
     last_publish: Option<Instant>,
+    // Keep a revoke barrier across bounded reads until a genuine EAGAIN.
+    discarding_plays: bool,
 }
 
 impl RumbleSchedule {
@@ -142,7 +145,7 @@ impl RumbleSchedule {
     fn play(&mut self, id: usize, count: i32, now: Instant) {
         if let Some(slot) = self.slots.get_mut(id) {
             slot.play = (count > 0 && slot.uploaded.is_some_and(|e| e.length_ms > 0))
-                .then(|| RumblePlay { start: now, count: count as u32 });
+                .then(|| RumblePlay { start: now, count: count as u32, announced:false });
         }
     }
 
@@ -157,8 +160,21 @@ impl RumbleSchedule {
         *self = Self::default();
     }
 
+    // Retire only active playbacks at an ownership/permission boundary. Keep the
+    // uploaded definitions: an actual later EV_FF play may reuse the very same ID.
+    fn withdraw_playbacks(&mut self) {
+        for slot in &mut self.slots { slot.play = None; }
+        self.published = (0,0);
+        self.last_publish = None;
+    }
+
     fn output(&mut self, now: Instant) -> Option<Motors> {
+        self.observed_output(now).map(|(raw,_)|raw)
+    }
+
+    fn observed_output(&mut self, now: Instant) -> Option<(Motors,bool)> {
         let mut composite: Motors = (0, 0);
+        let mut started = false;
         for slot in &mut self.slots {
             let (Some(effect), Some(play)) = (slot.uploaded, slot.play) else { continue; };
             let active = now.checked_duration_since(play.start)
@@ -167,6 +183,10 @@ impl RumbleSchedule {
                 None => slot.play = None, // expired; cannot resurrect on a subsequent poll
                 Some(false) => {}
                 Some(true) => {
+                    if !play.announced && effect.motors != (0,0) {
+                        started = true;
+                        if let Some(active) = &mut slot.play { active.announced = true; }
+                    }
                     composite.0 = composite.0.saturating_add(effect.motors.0);
                     composite.1 = composite.1.saturating_add(effect.motors.1);
                 }
@@ -175,10 +195,24 @@ impl RumbleSchedule {
         let refresh = composite != (0, 0) && self.last_publish
             .and_then(|at| now.checked_duration_since(at))
             .is_some_and(|age| age >= RUMBLE_REFRESH);
-        if composite == self.published && !refresh { return None; }
+        let edge = started || composite != self.published;
+        if !edge && !refresh { return None; }
         self.published = composite;
         self.last_publish = Some(now);
-        Some(composite)
+        Some((composite,edge))
+    }
+}
+
+// Offline Linux fixture uses the same FF scheduler as poll_game_feedback.
+// No device, file, clock sleeps, SDL or XInput DLL is opened by the fixture.
+#[cfg(test)]
+pub(crate) fn recorded_feedback(raw:Motors) -> impl FnMut(Instant,bool,bool) -> Option<(Motors,bool)> {
+    let mut schedule = RumbleSchedule::default();
+    schedule.upload(0,RumbleEffect{motors:raw,delay_ms:0,length_ms:u16::MAX});
+    move |now,play,withdraw| {
+        if withdraw { schedule.withdraw_playbacks(); }
+        if play { schedule.play(0,1,now); }
+        schedule.observed_output(now)
     }
 }
 
@@ -306,9 +340,15 @@ impl VirtualXboxPad {
     }
 
     pub(crate) fn poll_rumble_checked(&mut self) -> Result<Option<(u16, u16)>, String> {
+        self.poll_game_feedback(false,true).map(|v| v.map(|(raw,_)| raw))
+    }
+
+    pub(crate) fn poll_game_feedback(&mut self, withdraw: bool, allowed: bool) -> Result<Option<(Motors,bool)>, String> {
+        if withdraw || !allowed { self.effects.discarding_plays = true; }
+        let mut empty = false;
         let drained = (|| {
             for _ in 0..32 {
-                let Some(ev) = self.read_feedback()? else { break; };
+                let Some(ev) = self.read_feedback()? else { empty = true; break; };
                 self.handle_feedback(ev, Instant::now())?;
             }
             Ok::<(), String>(())
@@ -319,7 +359,14 @@ impl VirtualXboxPad {
         }
         // An empty nonblocking read does not mean the motors stay unchanged:
         // delay starts, repeat gaps and deadlines are clock-driven too.
-        Ok(self.effects.output(Instant::now()))
+        if self.effects.discarding_plays {
+            // Acknowledge uploads/erases, but a play already waiting at the
+            // boundary cannot be attributed to the new layout/permission.
+            self.effects.withdraw_playbacks();
+            if empty { self.effects.discarding_plays = false; }
+            return Ok(None);
+        }
+        Ok(self.effects.observed_output(Instant::now()))
     }
 
     /// Discard old connection effects without forwarding them. A grace-window
@@ -466,6 +513,27 @@ mod tests {
     use super::*;
     fn effect(low: u16, high: u16, delay_ms: u16, length_ms: u16) -> RumbleEffect {
         RumbleEffect { motors: (low, high), delay_ms, length_ms }
+    }
+
+    #[test]
+    fn w53_linux_ff_distinguishes_same_strength_new_play_from_refresh_and_withdrawn_timer() {
+        let mut s = RumbleSchedule::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        s.upload(0,effect(1000,2000,0,u16::MAX));
+        s.play(0,2,t);
+        assert_eq!(s.observed_output(t),Some(((1000,2000),true)));
+        assert_eq!(s.observed_output(at(100)),None);
+        assert_eq!(s.observed_output(at(20_000)),Some(((1000,2000),false)));
+        s.play(0,1,at(20_010));
+        assert_eq!(s.observed_output(at(20_010)),Some(((1000,2000),true)));
+        s.upload(1,effect(100,100,100,100));
+        s.play(1,2,at(20_100));
+        s.withdraw_playbacks();
+        assert_eq!(s.observed_output(at(20_200)),None);
+        assert_eq!(s.observed_output(at(50_200)),None);
+        s.play(0,1,at(50_210)); // old definition is not itself a play; new kernel edge is
+        assert_eq!(s.observed_output(at(50_210)),Some(((1000,2000),true)));
     }
 
     #[test]
