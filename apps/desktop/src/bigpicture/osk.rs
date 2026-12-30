@@ -5742,7 +5742,7 @@ fn paint_theme_preview_state(
 #[test]
 fn w52_theme_preview_native_candidates_switch_and_clip_without_live_edit() {
     let ctx = egui::Context::default();
-    crate::ui::install_fonts(&ctx);
+    ui::install_fonts(&ctx);
     let before = OskPreferences {
         current_layout: Some(OskInputLanguage::ZhCnPinyin),
         enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],

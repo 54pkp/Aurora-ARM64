@@ -799,8 +799,8 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
         return;
     }
 
-    let keyboard = draft.keyboard.clone();
-    let mut state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
+    let keyboard_state = draft.keyboard.clone();
+    let mut state = keyboard_state.lock().unwrap_or_else(|e| e.into_inner());
     let screen = ctx.content_rect();
     if !screen.is_finite() || !screen.is_positive() {
         state.discard_presses();
@@ -874,7 +874,7 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     if submit && !visible_save_request(submit, preview) {
         // A later resize may restore the preview, but not this old Save
         // gesture. Keep the draft and require a newly armed physical edge.
-        let mut state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = keyboard_state.lock().unwrap_or_else(|e| e.into_inner());
         state.cancel_confirm();
         state.discard_presses();
         drop(state);
