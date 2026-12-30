@@ -5374,7 +5374,7 @@ fn news_linked_paragraph(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, at: egui::Pos2, width: f32,
     kind: store::html::ArticleTextKind, runs: &[store::html::ArticleRun], ordinal: usize,
     focused_reader: bool, previous: Option<&NewsVideoFrame>, current: &mut NewsVideoFrame,
-) -> f32 {
+) -> (f32, std::sync::Arc<egui::Galley>) {
     use crate::builtin::store::{article_link_job, article_link_rects, article_review_url};
     let s = f.s;
     let (job, spans) = article_link_job(kind, runs, width, 21.0 * s, 27.0 * s, f.t.text_dim, f.t.accent);
@@ -5414,7 +5414,7 @@ fn news_linked_paragraph(
     }
     let Some((link_id, target, url)) = review.filter(|(id, target, _)|
         current.link_review.as_ref().is_some_and(|(active, active_target)| active == id && active_target == target))
-    else { return bottom + 16.0 * s; };
+    else { return (bottom + 16.0 * s, galley); };
     let y = bottom + 10.0 * s;
     let title = news_reading_text(t!("Open in browser"), w::font_semibold(22.0 * s), f.t.text, width);
     let title_r = news_reading_galley(ui.painter(), pos2(at.x, y), title, f.t.text);
@@ -5464,7 +5464,7 @@ fn news_linked_paragraph(
         current.link_review = None;
         ui.ctx().request_repaint();
     }
-    result_bottom
+    (result_bottom, galley)
 }
 
 fn news_link_direction(ids: &[Id], links: &[Id], source: Id, dir: super::focus::Dir) -> Option<Id> {
@@ -5885,13 +5885,11 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 }
                 store::html::Block::Linked { kind, runs } => {
                     if *kind == store::html::ArticleTextKind::Heading { y += 10.0 * s; }
+                    let (bottom, _galley) = news_linked_paragraph(bp, ui, f, pos2(left, y), width,
+                        *kind, runs, ordinal, focused_reader, previous.as_ref(), &mut video);
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let (job, _) = crate::builtin::store::article_link_job(
-                        *kind, runs, width, 21.0 * s, 27.0 * s, f.t.text_dim, f.t.accent);
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    flow.text(flow_scope.with(("linked", ordinal)), y - top, p.layout_job(job));
-                    y = news_linked_paragraph(bp, ui, f, pos2(left, y), width, *kind, runs, ordinal,
-                        focused_reader, previous.as_ref(), &mut video);
+                    flow.text(flow_scope.with(("linked", ordinal)), y - top, _galley);
+                    y = bottom;
                 }
                 store::html::Block::Image(url) => {
                     if let Some(url) = store::html::valid_http_url(url) {
@@ -5909,7 +5907,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                     y = news_video_card(bp, ui, f, box_head, steam_skin, ordinal, id,
                         previous.as_ref(), &mut video);
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    flow.extent(flow_scope.with(("video", ordinal, id)), start - top, y - top);
+                    flow.card_extent(flow_scope.with(("video", ordinal, id)), start - top, y - top - 20.0 * s);
                 }
             }
         }
@@ -5930,9 +5928,9 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         // Match the host clamp, including the reader's bottom padding, so a
-        // settled end follows a late image or scale reflow without disturbing
-        // a mid-article anchor or a still-pending scroll.
-        flow.set_view_end(content_height, f.view.height());
+        // settled or explicitly targeted end follows a reflow. A mid-article
+        // reading position and its unfinished movement keep separate anchors.
+        flow.set_home_view_end(content_height, f.view.height());
         let same_reader = focused_reader && bp.page() == Page::News(id, index);
         flow.apply(bp, ui.ctx(), Id::new("bp-home-news-flow"), same_reader);
     }

@@ -579,12 +579,12 @@ pub(super) fn reader_pointer_edges(ctx:&egui::Context)->(Option<Pos2>,bool,bool)
 #[derive(Clone)]
 struct FlowBlock {
     id:Id,start:f32,end:f32,galley:Option<Arc<egui::Galley>>,
-    image:bool,
+    relative:bool,
 }
 
 impl FlowBlock {
     fn same_reading_anchor(&self, other: &Self) -> bool {
-        self.id == other.id && self.image == other.image
+        self.id == other.id && self.relative == other.relative
             && match (&self.galley, &other.galley) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.job.text == b.job.text,
                 (None, None) => true,
@@ -597,32 +597,45 @@ impl FlowBlock {
 pub(super) struct ArticleFlow {
     scope:Id,frame:u64,blocks:Vec<FlowBlock>,
     scroll_end: Option<f32>,
+    forward_end: bool,
 }
 impl ArticleFlow {
-    pub(super) fn new(scope:Id,frame:u64)->Self{Self{scope,frame,blocks:Vec::new(),scroll_end:None}}
+    pub(super) fn new(scope:Id,frame:u64)->Self{Self{scope,frame,blocks:Vec::new(),scroll_end:None,forward_end:false}}
     pub(super) fn set_view_end(&mut self, measured_height: f32, viewport_height: f32) {
         self.scroll_end = (measured_height.is_finite() && measured_height > 0.0
             && viewport_height.is_finite() && viewport_height > 0.0)
             .then(|| (measured_height - viewport_height).max(0.0));
     }
-    fn settled_end(&self, old: &Self, pos: f32, target: f32) -> Option<f32> {
-        let previous_end = old.scroll_end?;
-        let end = self.scroll_end?;
-        // Only a previously reached, genuinely scrollable end follows a
-        // reflow. Nothing is carried across article visits, text revisions,
-        // or a pending move. Other callers lack the measured host extent.
-        if self.scope != old.scope || self.frame <= old.frame || previous_end <= 0.0
-            || pos != previous_end || target != previous_end
+    pub(super) fn set_home_view_end(&mut self, measured_height: f32, viewport_height: f32) {
+        self.set_view_end(measured_height, viewport_height);
+        self.forward_end = true;
+    }
+    fn matching_end(&self, old: &Self) -> Option<(f32, f32)> {
+        if self.scope != old.scope || self.frame <= old.frame
             || !self.blocks.last()?.same_reading_anchor(old.blocks.last()?)
         {
             return None;
         }
-        Some(end)
+        Some((old.scroll_end?, self.scroll_end?))
+    }
+    fn settled_end(&self, old: &Self, pos: f32, target: f32) -> Option<f32> {
+        let (previous_end, end) = self.matching_end(old)?;
+        (previous_end > 0.0 && pos == previous_end && target == previous_end).then_some(end)
+    }
+    fn forward_end(&self, old: &Self, pos: f32, target: f32) -> Option<(f32, f32)> {
+        if !self.forward_end || !old.forward_end || target <= pos {
+            return None;
+        }
+        let (previous_end, end) = self.matching_end(old)?;
+        // D-pad Down queues its target before the host clamps it. A target
+        // at/past the old end means go to the end, not a stale pixel, while a
+        // smaller move (or an Up from the end) still follows its own anchor.
+        (previous_end > 0.0 && target >= previous_end).then_some((previous_end, end))
     }
     pub(super) fn text(&mut self,id:Id,start:f32,galley:Arc<egui::Galley>){
         let end=start+galley.size().y;
-        if start.is_finite() && end>start && self.blocks.len()<1024 {
-            self.blocks.push(FlowBlock{id,start,end,galley:Some(galley),image:false});
+        if start.is_finite() && end.is_finite() && end>start && self.blocks.len()<1024 {
+            self.blocks.push(FlowBlock{id,start,end,galley:Some(galley),relative:false});
         }
     }
     pub(super) fn extent(&mut self,id:Id,start:f32,end:f32){
@@ -631,9 +644,12 @@ impl ArticleFlow {
     pub(super) fn image_extent(&mut self,id:Id,start:f32,end:f32){
         self.extent_kind(id,start,end,true);
     }
-    fn extent_kind(&mut self,id:Id,start:f32,end:f32,image:bool){
+    pub(super) fn card_extent(&mut self,id:Id,start:f32,end:f32){
+        self.extent_kind(id,start,end,true);
+    }
+    fn extent_kind(&mut self,id:Id,start:f32,end:f32,relative:bool){
         if start.is_finite() && end.is_finite() && end>start && self.blocks.len()<1024 {
-            self.blocks.push(FlowBlock{id,start,end,galley:None,image});
+            self.blocks.push(FlowBlock{id,start,end,galley:None,relative});
         }
     }
     pub(super) fn delta(&self,old:&Self,scroll:f32)->Option<f32> {
@@ -659,7 +675,7 @@ impl ArticleFlow {
             let target = new_pair[0].end + fraction * gap;
             return target.is_finite().then_some(target - scroll);
         };
-        let to=self.blocks.iter().find(|b|b.id==from.id && b.image==from.image)?;
+        let to=self.blocks.iter().find(|b|b.id==from.id && b.relative==from.relative)?;
         let offset=scroll-from.start;
         let target=match (&from.galley,&to.galley) {
             (Some(a),Some(b)) if Arc::ptr_eq(a, b) => to.start + offset,
@@ -682,10 +698,9 @@ impl ArticleFlow {
                 }).or_else(||b.rows.last())?;
                 to.start+row.min_y()+ratio*row.rect().height()
             }
-            // Image content is resized within its own exact identity. Keep
-            // the fraction of the visible image, not old pixels which may
-            // clamp to the exclusive end and adopt the next block on repaint.
-            (None,None) if from.image=>{
+            // Keep the relative position inside the same resized image/card.
+            // Old pixels may hit its exclusive end and adopt the next block.
+            (None,None) if from.relative=>{
                 let ratio=(offset/(from.end-from.start)).clamp(0.0,1.0);
                 // MSRV 1.85: the predecessor of a finite end keeps this
                 // anchor inside the half-open range even after float rounding.
@@ -707,6 +722,18 @@ impl ArticleFlow {
             return (end != pos).then_some((end, end));
         }
         let shift = self.delta(old, pos).filter(|d| d.abs() > 0.5).unwrap_or(0.0);
+        if let Some((previous_end, end)) = self.forward_end(old, pos, target) {
+            if previous_end != end || shift != 0.0 {
+                let next_pos = if pos == previous_end {
+                    end
+                } else {
+                    (pos + shift).clamp(0.0, end)
+                };
+                return Some((next_pos, end));
+            }
+            // With unchanged bounds the host will clamp the original press.
+            return None;
+        }
         // A queued page/drag scroll can target a different paragraph than the
         // current one. The reflow between them need not be the same (e.g. a
         // resized inline image). Map both coordinates against the drawn flow.
@@ -2305,13 +2332,87 @@ mod tests {
     }
 
     #[test]
+    fn w52_home_news_pending_down_still_reaches_the_resized_tail() {
+        let scope = Id::new("home-news-paging");
+        let (image, card, tail) = (scope.with("image"), scope.with("card"), scope.with("tail"));
+        let mut old = ArticleFlow::new(scope, 10);
+        old.image_extent(image, 10.0, 130.0);
+        old.card_extent(card, 150.0, 270.0);
+        old.extent(tail, 290.0, 500.0);
+        old.set_home_view_end(540.0, 140.0);
+
+        let mut new = ArticleFlow::new(scope, 11);
+        new.image_extent(image, 10.0, 330.0);
+        new.card_extent(card, 350.0, 430.0);
+        new.extent(tail, 450.0, 760.0);
+        new.set_home_view_end(800.0, 140.0);
+        assert_eq!(new.reflow_scroll(&old, 240.0, 410.0), Some((410.0, 660.0)));
+        assert_eq!(new.reflow_scroll(&old, 240.0, 400.0), Some((410.0, 660.0)));
+        assert_eq!(new.reflow_scroll(&old, 240.0, 320.0), Some((410.0, 480.0)));
+        assert_eq!(new.reflow_scroll(&old, 400.0, 240.0), Some((560.0, 410.0)));
+        assert_eq!(new.reflow_scroll(&old, 400.0, 400.0), Some((660.0, 660.0)));
+
+        let mut shortened = new.clone();
+        shortened.set_home_view_end(800.0, 800.0);
+        assert_eq!(shortened.reflow_scroll(&old, 240.0, 410.0), Some((0.0, 0.0)));
+        let mut changed_tail = new.clone();
+        changed_tail.blocks.last_mut().unwrap().id = scope.with("different-tail");
+        assert_eq!(changed_tail.forward_end(&old, 240.0, 410.0), None);
+        let mut changed_visit = new.clone();
+        changed_visit.scope = scope.with("another-visit");
+        assert_eq!(changed_visit.reflow_scroll(&old, 240.0, 410.0), None);
+        let mut originally_fit = old.clone();
+        originally_fit.set_home_view_end(540.0, 560.0);
+        assert_eq!(new.forward_end(&originally_fit, 0.0, 120.0), None);
+        let mut same_bounds = old.clone();
+        same_bounds.frame += 1;
+        assert_eq!(same_bounds.reflow_scroll(&old, 240.0, 410.0), None);
+    }
+
+    #[test]
+    fn w52_home_news_reflow_keeps_long_link_and_final_unicode_rows() {
+        let ctx = egui::Context::default();
+        let mut exercised = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let scope = Id::new("home-long-synthetic-news");
+            let text = format!("First paragraph\n\nhttps://example.invalid/{}\n\nFinal readable segment 尾段", "ab".repeat(140));
+            let wide = reader_galley(ui.painter(), &text, egui::FontId::proportional(20.0), Color32::WHITE, 410.0);
+            let narrow = reader_galley(ui.painter(), &text, egui::FontId::proportional(30.0), Color32::WHITE, 160.0);
+            assert_eq!(wide.job.text, text);
+            assert_eq!(narrow.job.text, text);
+            assert!(!wide.elided && !narrow.elided && narrow.rows.len() > wide.rows.len());
+            let mut old = ArticleFlow::new(scope, 1);
+            let mut new = ArticleFlow::new(scope, 2);
+            let link = scope.with("linked-paragraph");
+            let old_start = 240.0;
+            let new_start = 410.0;
+            old.text(link, old_start, wide.clone());
+            new.text(link, new_start, narrow.clone());
+            let old_end = old_start + wide.size().y;
+            let new_end = new_start + narrow.size().y;
+            old.set_home_view_end(old_end + 40.0, 145.0);
+            new.set_home_view_end(new_end + 60.0, 135.0);
+            let old_max = old.scroll_end.unwrap();
+            let (pos, goal) = new.reflow_scroll(&old, old_max - 60.0, old_max + 100.0).unwrap();
+            assert!(pos > old_max - 60.0 && pos <= goal);
+            assert_eq!(goal, new.scroll_end.unwrap());
+            let tail = narrow.rows.last().unwrap();
+            assert!(new_start + tail.min_y() >= goal);
+            assert!(new_start + tail.max_y() <= goal + 135.0);
+            exercised = true;
+        });
+        out.textures_delta.clear();
+        assert!(exercised);
+    }
+
+    #[test]
     fn w52_article_reflow_does_not_adopt_a_changed_heading_across_a_gap() {
         let ctx = egui::Context::default();
         let scope = Id::new("article-flow-caption");
         let title = scope.with("title");
         let body = scope.with("body");
         let mut exercised = false;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let p = ui.painter();
             let font = egui::FontId::proportional(20.0);
             let heading = reader_galley(p, "News headline", font.clone(), Color32::WHITE, 210.0);
@@ -2332,6 +2433,7 @@ mod tests {
             assert_eq!(changed.delta(&old, previous_end + 15.0), None);
             exercised = true;
         });
+        out.textures_delta.clear();
         assert!(exercised);
     }
 
