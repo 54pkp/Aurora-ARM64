@@ -440,8 +440,9 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
         let outcome = match result {
             CloudRunResult::Checked => t!("Checked; no transfer"),
             CloudRunResult::Transferred => t!("Files transferred"),
-            CloudRunResult::Conflicts => current_low_space(state, id, turn)
-                .unwrap_or_else(|| t!("Conflicts found")),
+            CloudRunResult::Conflicts => current_low_space_for_copy(
+                state, local, id, turn, current_check(id),
+            ).unwrap_or_else(|| t!("Conflicts found")),
             CloudRunResult::Failed => receipts.last_issue.map(super::super::cloud_conflict::issue_reason)
                 .unwrap_or_else(|| t!("Check or sync failed")),
             CloudRunResult::Changed => t!("Files changed; review again"),
@@ -504,10 +505,17 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
         game_row(online, active.contains(&id), id, action, || game_action(&visit, id, action, None))
     };
     for (&id, &turn) in &receipts.conflicts {
-        rows.push(match turn {
-            Some(turn) => game(id, GameAction::Review(turn)),
-            None => info(&t!("Review conflicts: App {id}", id = id), t!("Cloud action unavailable")),
-        });
+        let has_unique_install = local.is_none_or(|local|
+            crate::offline_ui::cloud_review_install(state, local, id).is_some());
+        rows.push(review_conflict_row(
+            online,
+            active.contains(&id),
+            id,
+            turn,
+            has_unique_install,
+            current_check(id),
+            |turn| game_action(&visit, id, GameAction::Review(turn), None),
+        ));
     }
     let mut browse = s.backup_apps;
     browse.extend(receipts.conflicts.keys().copied());
@@ -781,6 +789,53 @@ fn current_low_space(state: &State, id: AppId, turn: u64) -> Option<&'static str
     low_space_label(state.cloud.get(&id).filter(|report| report.app_id == id)?)
 }
 
+fn current_low_space_for_copy(
+    state: &State,
+    local: Option<&local::LocalState>,
+    id: AppId,
+    turn: u64,
+    progress: Option<CheckProgress>,
+) -> Option<&'static str> {
+    // A late low-space reply from a replaced or moved copy cannot claim the
+    // current volume lacks space; degrade to the generic conflict notice.
+    if matches!(progress, Some(CheckProgress::NewCopy { .. })) {
+        return None;
+    }
+    let label = current_low_space(state, id, turn)?;
+    if let Some(local) = local {
+        let dir = crate::offline_ui::cloud_review_install(state, local, id)?;
+        if client::STANDALONE_ARM
+            && !state.cloud.get(&id).is_some_and(|report|
+                state.cloud_source_for_manual_review(id, &dir, report).is_some())
+        {
+            return None;
+        }
+    }
+    Some(label)
+}
+
+fn review_conflict_row(
+    online: bool,
+    busy: bool,
+    id: AppId,
+    turn: Option<u64>,
+    has_unique_install: bool,
+    progress: Option<CheckProgress>,
+    make_action: impl FnOnce(u64) -> Act,
+) -> Row {
+    let label = t!("Review conflicts: App {id}", id = id);
+    if matches!(progress, Some(CheckProgress::NewCopy { .. })) {
+        return info(&label, t!("Not yet verified"));
+    }
+    if !has_unique_install {
+        return info(&label, t!("Cloud action unavailable"));
+    }
+    match turn {
+        Some(turn) => game_row(online, busy, id, GameAction::Review(turn), || make_action(turn)),
+        None => info(&label, t!("Cloud action unavailable")),
+    }
+}
+
 fn check_progress(request: u64, since: f64, now: f64, rejected: bool,
     report: Option<&model::CloudReport>) -> CheckProgress {
     if rejected {
@@ -996,8 +1051,10 @@ fn game_action(visit: &Visit, id: AppId, action: GameAction, check: Option<Check
                 if super::super::cloud_conflict::verified_origin(&f.app.state, &r) != Some(None) {
                     unavailable(f); return;
                 }
-                if client::STANDALONE_ARM && !f.app.state.cloud_source_for_manual_review(id, &dir, &r)
-                    .is_some_and(|(source, _)| source.still_current()) {
+                let bound_source = f.app.state.cloud_source_for_manual_review(id, &dir, &r);
+                if (client::STANDALONE_ARM && bound_source.is_none())
+                    || bound_source.is_some_and(|(source, _)| !source.still_current())
+                {
                     unavailable(f); return;
                 }
                 // Settings has no Properties copy selection. The native modal
@@ -1630,6 +1687,104 @@ mod tests {
         assert_eq!(prior_check(true, true), PriorCheck::Rejected);
         assert_eq!(waiting_check_label(12.0, 10.0), t!("Waiting for confirmation"));
         assert_eq!(waiting_check_label(40.0, 10.0), t!("Not confirmed"));
+    }
+
+    #[test]
+    fn w52_m28e_cross_volume_late_low_space_degrades_without_auto_action_or_wrong_drive_claim() {
+        use model::RestoreSpace::{Measured, Unknown};
+
+        let id = 41;
+        let mut state = online_state(7, 8);
+        let mut app = model::OwnedApp { app_id: id, name: "合成云存档测试".into(), ..Default::default() };
+        app.cloud = Some(Default::default());
+        state.apps = Some([(id, app)].into());
+        let mut page = Receipts::default();
+
+        // Sub-1KB shortage on a current live receipt is surfaced, while exact fit and Unknown are not.
+        let mut report = model::CloudReport {
+            app_id: id,
+            finished: 60,
+            review: Some(Arc::new(())),
+            conflicts: vec![model::CloudConflict {
+                name: "slot.sav".into(),
+                local_time: 1_767_225_600,
+                cloud_time: 1_767_225_600,
+                local_size: 512,
+                cloud_size: 768,
+            }],
+            ..Default::default()
+        };
+        report.bind_restore_space(Measured { required: 768, available: 512 });
+        assert_eq!(low_space_label(&report), Some(t!("Not enough free space on this drive.")));
+        let mut exact = report.clone();
+        exact.bind_restore_space(Measured { required: 768, available: 768 });
+        assert_eq!(low_space_label(&exact), None);
+        let mut unknown = report.clone();
+        unknown.bind_restore_space(Unknown);
+        assert_eq!(low_space_label(&unknown), None);
+
+        apply(&mut page, &mut state, Event::CloudSyncing { app_id: id });
+        apply(&mut page, &mut state, Event::CloudReport { report, held_launch: None });
+        let turn = state.cloud_readout_stamp(id).unwrap().turn;
+
+        // With a unique installed copy and no copy switch, low-space readout applies.
+        let mut local = local::LocalState::default();
+        let copy = model::InstalledGame {
+            app_id: id,
+            name: "合成云存档测试".into(),
+            install_dir: "fixture/vol-a/game".into(),
+            library: "fixture/vol-a".into(),
+            size_on_disk: 0,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        local.installations.push(copy.clone());
+        local.games.push(copy.clone());
+        assert_eq!(
+            current_low_space_for_copy(&state, Some(&local), id, turn, Some(CheckProgress::Idle)),
+            if client::STANDALONE_ARM { None } else { Some(t!("Not enough free space on this drive.")) }
+        );
+
+        // Cross-volume late reply: if the installed copy switched (NewCopy), do not attribute
+        // the old volume's shortage to the new drive and degrade the review row to read-only.
+        let switched = Some(CheckProgress::NewCopy { request: 9 });
+        assert_eq!(current_low_space_for_copy(&state, Some(&local), id, turn, switched), None);
+        assert!(matches!(
+            review_conflict_row(true, false, id, Some(turn), true, switched, |_| panic!("stale cross-volume review must not build an action")),
+            Row::Info { value, .. } if value == t!("Not yet verified")
+        ));
+
+        // Multiple copies across volumes (Internal + SD card) or missing install also degrade safely.
+        let mut sd_copy = copy;
+        sd_copy.library = "fixture/vol-b".into();
+        sd_copy.install_dir = "fixture/vol-b/game".into();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        local.installations.push(sd_copy.clone());
+        local.games.push(sd_copy);
+        assert_eq!(current_low_space_for_copy(&state, Some(&local), id, turn, Some(CheckProgress::Idle)), None);
+        assert!(matches!(
+            review_conflict_row(true, false, id, Some(turn), false, Some(CheckProgress::Idle), |_| panic!("ambiguous install must not build an action")),
+            Row::Info { value, .. } if value == t!("Cloud action unavailable")
+        ));
+
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            assert_eq!(
+                low_space_label(state.cloud.get(&id).unwrap()),
+                Some("此驱动器的可用空间不足。")
+            );
+            assert!(matches!(
+                review_conflict_row(true, false, id, Some(turn), true, switched, |_| panic!("no action")),
+                Row::Info { value, .. } if value == "尚未验证"
+            ));
+            assert!(matches!(
+                review_conflict_row(true, false, id, Some(turn), false, Some(CheckProgress::Idle), |_| panic!("no action")),
+                Row::Info { value, .. } if value == "云存档操作不可用"
+            ));
+        });
     }
 
 }

@@ -153,12 +153,21 @@ impl ConflictSummary {
         }
     }
 
+    #[cfg(test)]
     fn local_size_label(&self) -> String {
         review_size_label(self.local_size_exact.then_some(self.local_total_bytes))
     }
 
+    #[cfg(test)]
     fn cloud_size_label(&self) -> String {
         review_size_label(self.cloud_size_exact.then_some(self.cloud_total_bytes))
+    }
+
+    fn size_labels(&self) -> (String, String) {
+        distinct_size_labels(
+            self.local_size_exact.then_some(self.local_total_bytes),
+            self.cloud_size_exact.then_some(self.cloud_total_bytes),
+        )
     }
 }
 
@@ -300,6 +309,46 @@ pub(crate) fn timestamp_label(unix: u64) -> String {
 
 fn review_size_label(bytes: Option<u64>) -> String {
     bytes.map(ui::bytes).unwrap_or_else(|| "\u{2014}".to_owned())
+}
+
+/// Keep distinct known byte counts visibly distinguishable even when rounded
+/// display units (e.g. `1.0 KB` vs `1.0 KB`) would otherwise collide.
+fn distinct_size_labels(a: Option<u64>, b: Option<u64>) -> (String, String) {
+    match (a, b) {
+        (Some(x), Some(y)) if x != y => {
+            let fx = ui::bytes(x);
+            let fy = ui::bytes(y);
+            if fx == fy {
+                (format!("{fx} ({x} {})", t!("B")), format!("{fy} ({y} {})", t!("B")))
+            } else {
+                (fx, fy)
+            }
+        }
+        _ => (review_size_label(a), review_size_label(b)),
+    }
+}
+
+fn restore_space_notice(
+    space: Option<model::RestoreSpace>,
+) -> (&'static str, std::borrow::Cow<'static, str>, bool) {
+    use model::RestoreSpace;
+    match space {
+        Some(RestoreSpace::Measured { required, available }) if required > available => {
+            let (need, free) = distinct_size_labels(Some(required), Some(available));
+            let msg = t!("Not enough space: need {need}, {free} free",
+                need = need, free = free);
+            (icons::WARNING, std::borrow::Cow::Owned(msg.to_string()), true)
+        }
+        Some(RestoreSpace::Measured { required, available }) => {
+            let (need_size, free_size) = distinct_size_labels(Some(required), Some(available));
+            let need = t!("Space required: {size}", size = need_size);
+            let free = t!("Available: {size}", size = free_size);
+            (icons::SHIELD, std::borrow::Cow::Owned(format!("{need} · {free}")), false)
+        }
+        Some(RestoreSpace::Unknown) | None => {
+            (icons::WARNING, std::borrow::Cow::Borrowed(t!("Free space is unknown")), true)
+        }
+    }
 }
 
 /// Split a bounded conflict-file preview into visible rows and overflow rows.
@@ -536,6 +585,20 @@ fn current_held_review(state: &client::State, scope: client::LaunchScope) -> Opt
         && state.matches_applied_launch_outcome(&scope, &client::LaunchOutcome::HeldCloudReview)
         && verified_origin(state, report) == Some(Some(scope)))
     .then_some(report)
+}
+
+/// Prefer State's live report when it carries the exact same held review
+/// receipt, so a late cross-volume restore-space update does not ping-pong
+/// against Library's initially captured hold snapshot.
+fn live_held_report(
+    state: &client::State,
+    scope: client::LaunchScope,
+    fallback: CloudReport,
+) -> CloudReport {
+    current_held_review(state, scope)
+        .filter(|live| same_live_report(live, &fallback))
+        .cloned()
+        .unwrap_or(fallback)
 }
 
 /// A same-app terminal launch failure is not the old held offer or a
@@ -1603,9 +1666,10 @@ impl ReviewModal {
             }
             return;
         }
-        if self.session.as_ref().is_some_and(|s| {
+        if let Some(session) = self.session.as_mut().filter(|s| {
             s.held_launch.is_none() && s.install_dir == install_dir && s.drive == drive && s.same_receipt(owner, app_id, &report)
         }) {
+            session.refresh_presented_capacity(&report, frame);
             return;
         }
         self.session = Some(ReviewSession::open(
@@ -1624,8 +1688,10 @@ impl ReviewModal {
         &mut self, state: &client::State, source: client::CloudReportSource, read: u64,
         report: &CloudReport, drive: DriveLocation, visit: u64, frame: u64,
     ) {
-        if !source.still_current() || verified_origin(state, report) != Some(None)
-            || !state.cloud_report_for(&source, read).is_some_and(|r| same_live_report(report, r)) {
+        let live_report = (source.still_current() && verified_origin(state, report) == Some(None))
+            .then(|| state.cloud_report_for(&source, read).filter(|r| same_live_report(report, r)).cloned())
+            .flatten();
+        let Some(live_report) = live_report else {
             // An expired opener from another copy/visit must not dismiss the
             // newer open review. The normal live sync validates that review.
             if self.session.as_ref().is_some_and(|s| s.manual_copy.as_ref()
@@ -1633,8 +1699,8 @@ impl ReviewModal {
                     old == &source && *old_read == read && *old_visit == Some(visit)))
             { self.close(); }
             return;
-        }
-        self.open_manual(state.steam_id, source.app_id(), source.install_dir().to_owned(), report.clone(), drive, frame);
+        };
+        self.open_manual(state.steam_id, source.app_id(), source.install_dir().to_owned(), live_report, drive, frame);
         if let Some(s) = self.session.as_mut().filter(|s| s.held_launch.is_none()) {
             let copy = Some((source, read, Some(visit)));
             if s.manual_copy != copy {
@@ -1729,6 +1795,15 @@ impl ReviewModal {
                     return;
                 }
                 if report_ready(rep) && session.same_receipt(owner, session.app_id, rep) {
+                    if restore_space_changed(session.report.restore_space(), rep.restore_space()) {
+                        if session.resolving.as_ref().is_some_and(|res| {
+                            res.action == ConflictAction::CheckAgain && res.error.is_none()
+                        }) {
+                            session.resolving = None;
+                            session.manual_retry_unsent = false;
+                        }
+                        session.refresh_presented_capacity(rep, frame);
+                    }
                     return;
                 }
                 if !rep.errors.is_empty() {
@@ -2005,6 +2080,7 @@ pub(crate) fn sync_state(
             }
             if show && let Ok(Some(dir)) = resolve_hold_install_dir(app, scope.app_id, &args) {
                 let drive = DriveLocation::for_install(app, &dir);
+                let report = live_held_report(&app.state, scope, report);
                 let mut session = ReviewSession::open(owner, scope.app_id, dir, report, Some(args), drive, frame);
                 session.login_epoch = epoch;
                 session.origin = Some(scope);
@@ -2061,7 +2137,9 @@ pub(crate) fn sync_state(
                 && session.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain) {
                 // Preserve the non-held legacy manual reader on its own route.
                 if let Some(rep) = app.state.cloud.get(&session.app_id).filter(|r|
-                    !same_live_report(&session.report, r) && verified_origin(&app.state, r) == Some(None)) {
+                    (!same_live_report(&session.report, r)
+                        || restore_space_changed(session.report.restore_space(), r.restore_space()))
+                        && verified_origin(&app.state, r) == Some(None)) {
                     session.resolving = None;
                     session.replace_presented_report(rep.clone(), frame);
                 }
@@ -2080,6 +2158,7 @@ pub(crate) fn sync_state(
                         if bp.cloud_conflict.session.as_ref().is_some_and(|s| s.origin != Some(scope)) {
                             bp.cloud_conflict.close();
                         }
+                        let report = live_held_report(&app.state, scope, report);
                         bp.cloud_conflict.sync_launch_hold(owner, Some((app_id, dir, report, args, drive)), frame);
                         if let Some(session) = bp.cloud_conflict.session.as_mut() {
                             session.origin = Some(scope);
@@ -2547,15 +2626,16 @@ pub(crate) fn show(
     let narrow_comparison = stack_review_comparison(inner_w, gap, text_s);
     let cloud_files = if summary.cloud_file_count == 0 { t!("No cloud copy").to_string() }
         else { file_count_label(summary.cloud_file_count) };
+    let (local_size_text, cloud_size_text) = summary.size_labels();
     let local_metadata = [
         (t!("Files"), file_count_label(summary.local_file_count)),
         (t!("Modified"), timestamp_label(summary.local_latest_time)),
-        (t!("Total size"), summary.local_size_label()),
+        (t!("Total size"), local_size_text),
         (t!("Drive location"), summary.drive.label().to_string()),
     ];
     let cloud_metadata = [
         (t!("Files"), cloud_files), (t!("Modified"), timestamp_label(summary.cloud_latest_time)),
-        (t!("Total size"), summary.cloud_size_label()), (t!("Storage"), t!("Steam Cloud").to_string()),
+        (t!("Total size"), cloud_size_text), (t!("Storage"), t!("Steam Cloud").to_string()),
     ];
     let cloud_title = t!("Cloud saves");
     let local_title = t!("Local saves");
@@ -2563,7 +2643,7 @@ pub(crate) fn show(
     let cloud_meta = ReviewMetaCard::measure(p, t, s, text_s, col_w, cloud_title, &cloud_metadata);
     let compare_h = local_meta.height.max(cloud_meta.height);
     let compact_titles = [cloud_title, local_title].map(|title|
-        review_wrapped(p, title, w::font_bold(17.0 * text_s), t.text, col_w - 50.0 * s));
+        review_wrapped(p, title, w::font_bold(17.0 * text_s), Color32::PLACEHOLDER, col_w - 50.0 * s));
     let compact_source_h = compact_titles.iter().map(|title| title.size().y + 16.0 * s)
         .fold((38.0 * s).max(44.0), f32::max);
     // Start with measured warning and source geometry, not a nominal 40px.
@@ -2612,22 +2692,8 @@ pub(crate) fn show(
                 (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.accent)
             }
         } else if summary.can_use_cloud {
-            use model::RestoreSpace;
-            match session.report.restore_space() {
-                Some(RestoreSpace::Measured { required, available }) if required > available => {
-                    let msg = t!("Not enough space: need {need}, {free} free",
-                        need = ui::bytes(required), free = ui::bytes(available));
-                    (icons::WARNING, std::borrow::Cow::Owned(msg.to_string()), t.away)
-                }
-                Some(RestoreSpace::Measured { required, available }) => {
-                    let need = t!("Space required: {size}", size = ui::bytes(required));
-                    let free = t!("Available: {size}", size = ui::bytes(available));
-                    (icons::SHIELD, std::borrow::Cow::Owned(format!("{need} · {free}")), t.text_dim)
-                }
-                Some(RestoreSpace::Unknown) =>
-                    (icons::WARNING, std::borrow::Cow::Borrowed(t!("Free space is unknown")), t.away),
-                None => (icons::SHIELD, std::borrow::Cow::Borrowed(""), t.text_dim),
-            }
+            let (icon, msg, warning) = restore_space_notice(session.report.restore_space());
+            (icon, msg, if warning { t.away } else { t.text_dim })
         } else {
             (
                 icons::WARNING,
@@ -2765,7 +2831,8 @@ pub(crate) fn show(
         title_w,
     );
     game_name.paint(p, inner.min, t.text_dim);
-    let cloud_accent = if !summary.can_use_cloud { t.away }
+    let cloud_available = session.can_apply(ConflictAction::UseCloudWithBackup);
+    let cloud_accent = if !cloud_available { t.away }
         else if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent_2 };
     let local_accent = if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent };
     let in_scroll_view = body.source_strip.is_some();
@@ -2834,18 +2901,20 @@ pub(crate) fn show(
     for (i, (action, rect, icon, meta, accent)) in source_cards.into_iter().enumerate() {
         let control = ReviewControl::Action(action);
         let radius = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 12.0 * s });
+        let visible = painted.contains(control);
         if in_scroll_view {
             if steam_skin { zoo::paint_field_card(p, rect, false, s); }
             else { p.rect_filled(rect, radius, t.surface); }
+            let icon_color = if visible { accent } else { accent.gamma_multiply(0.55) };
+            let text_color = if visible { t.text } else { t.text_dim.gamma_multiply(0.65) };
             p.text(pos2(rect.left() + 14.0 * s, rect.center().y), Align2::LEFT_CENTER,
-                icon, w::font(19.0 * s), accent);
+                icon, w::font(19.0 * s), icon_color);
             let title = &compact_titles[i];
             p.galley(pos2(rect.left() + 42.0 * s, rect.center().y - title.size().y / 2.0),
-                title.clone(), t.text);
+                title.clone(), text_color);
         } else {
             meta.paint(p, t, s, steam_skin, rect, icon, accent);
         }
-        let visible = painted.contains(control);
         if ready && visible {
             let response = ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click());
             if pointer_focus && response.hovered() {
@@ -3169,6 +3238,7 @@ fn reviewed_cloud_time(conflict: &model::CloudConflict, listed: &model::CloudFil
     if conflict.cloud_time == listed.time { listed.time } else { 0 }
 }
 
+#[cfg(test)]
 fn review_cloud_file_label(c: &model::CloudConflict, remote: Option<&model::CloudFile>) -> String {
     let Some(remote) = remote else { return t!("No cloud copy").to_string(); };
     let size = if remote.size == c.cloud_size && remote.time == c.cloud_time {
@@ -3177,6 +3247,26 @@ fn review_cloud_file_label(c: &model::CloudConflict, remote: Option<&model::Clou
         None
     };
     format!("{} \u{00b7} {}", timestamp_label(reviewed_cloud_time(c, remote)), review_size_label(size))
+}
+
+fn review_file_version_labels(
+    c: &model::CloudConflict,
+    remote: Option<&model::CloudFile>,
+) -> (String, String) {
+    let cloud_size = remote.and_then(|r| {
+        if r.size == c.cloud_size && r.time == c.cloud_time {
+            r.size_for_display()
+        } else {
+            None
+        }
+    });
+    let (cloud_size_text, local_size_text) = distinct_size_labels(cloud_size, Some(c.local_size));
+    let cloud = match remote {
+        Some(r) => format!("{} \u{00b7} {}", timestamp_label(reviewed_cloud_time(c, r)), cloud_size_text),
+        None => t!("No cloud copy").to_string(),
+    };
+    let local = format!("{} · {}", timestamp_label(c.local_time), local_size_text);
+    (cloud, local)
 }
 
 fn stack_review_comparison(width: f32, gap: f32, text_s: f32) -> bool {
@@ -3220,10 +3310,10 @@ fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, reading: &mut Revie
             let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
             ui.add(egui::Label::new(egui::RichText::new(name)
                 .font(w::font(14.5 * s)).color(text)).wrap().selectable(false));
-            let local = format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size));
             // The exact current remote row distinguishes known zero from
-            // unavailable size; keep this signed readback inside C54's anchor.
-            let cloud = review_cloud_file_label(c, remote.get(c.name.as_str()).copied());
+            // unavailable size; keep this signed readback inside C54's anchor
+            // and disambiguate colliding rounded sizes when bytes differ.
+            let (cloud, local) = review_file_version_labels(c, remote.get(c.name.as_str()).copied());
             let versions = [(t!("Cloud saves"), cloud), (t!("Local saves"), local)];
             let paint_version = |ui: &mut Ui, (label, value): (&str, String)| {
                 ui.add(egui::Label::new(egui::RichText::new(label)
@@ -6900,6 +6990,252 @@ mod tests {
         assert_eq!(verified_origin(&state, &sample_report(true)), None);
         state.launch_epoch = 10;
         assert_eq!(verified_origin(&state, &report), None);
+    }
+
+    #[test]
+    fn w52_m28e_sub_kb_unknown_shortage_and_same_timestamp_sizes_keep_labels_and_cancel() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        use model::RestoreSpace::{Measured, Unknown};
+
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            // 1) Sub-1KB same-timestamp different sizes remain exact bytes without rounding loss.
+            let ts = 1_767_225_600u64;
+            let mut sub_kb = CloudReport {
+                app_id: 440,
+                finished: ts + 10,
+                review: Some(Arc::new(())),
+                conflicts: vec![CloudConflict {
+                    name: "存档目录/小于1KB测试存档/slot_01.sav".into(),
+                    local_time: ts,
+                    cloud_time: ts,
+                    local_size: 512,
+                    cloud_size: 768,
+                }],
+                files: vec![CloudFile {
+                    raw: "存档目录/小于1KB测试存档/slot_01.sav".into(),
+                    name: "存档目录/小于1KB测试存档/slot_01.sav".into(),
+                    size: 768,
+                    size_reported: true,
+                    time: ts,
+                }],
+                ..Default::default()
+            };
+            sub_kb.bind_restore_space(Measured { required: 512, available: 256 });
+            let summary = ConflictSummary::from_report(&sub_kb, DriveLocation::SdCard);
+            assert_eq!(summary.size_labels(), ("512 B".to_owned(), "768 B".to_owned()));
+            let (cloud_row, local_row) = review_file_version_labels(&sub_kb.conflicts[0], sub_kb.files.first());
+            assert!(cloud_row.ends_with("768 B") && local_row.ends_with("512 B"));
+            assert_ne!(cloud_row, local_row);
+            let (icon, shortage_msg, warn) = restore_space_notice(sub_kb.restore_space());
+            assert!(icon == icons::WARNING && warn);
+            assert!(shortage_msg.contains("512 B") && shortage_msg.contains("256 B"));
+
+            // Sub-1KB shortage disables cloud restore, keeps Cancel default focus and read-only recheck.
+            let session = ReviewSession::open(7, 440, PathBuf::from("fixture/sd"), sub_kb.clone(), None, DriveLocation::SdCard, 10);
+            assert_eq!(session.focused_control(), Action(Cancel));
+            assert!(!session.can_apply(UseCloudWithBackup));
+            assert!(session.can_apply(KeepLocalUpload));
+            assert!(session.can_apply(CheckAgain));
+            assert!(!session.control_enabled(Continue));
+
+            // 2) Same-timestamp >=1KB files whose rounded KB collide stay visibly distinct, and
+            // close-byte space shortages never render contradictory "1.0 KB / 1.0 KB".
+            let mut same_ts_kb = CloudReport {
+                app_id: 440,
+                finished: ts + 20,
+                review: Some(Arc::new(())),
+                conflicts: vec![CloudConflict {
+                    name: "合成中文超长存档路径/主线剧情章节与多周目进度备份/自动保存槽位_01.sav".into(),
+                    local_time: ts,
+                    cloud_time: ts,
+                    local_size: 1_024,
+                    cloud_size: 1_050,
+                }],
+                files: vec![CloudFile {
+                    raw: "合成中文超长存档路径/主线剧情章节与多周目进度备份/自动保存槽位_01.sav".into(),
+                    name: "合成中文超长存档路径/主线剧情章节与多周目进度备份/自动保存槽位_01.sav".into(),
+                    size: 1_050,
+                    size_reported: true,
+                    time: ts,
+                }],
+                ..Default::default()
+            };
+            same_ts_kb.bind_restore_space(Measured { required: 1_040, available: 1_025 });
+            let kb_summary = ConflictSummary::from_report(&same_ts_kb, DriveLocation::Internal);
+            let (local_total, cloud_total) = kb_summary.size_labels();
+            assert_ne!(local_total, cloud_total);
+            assert!(local_total.contains("1024 B") && cloud_total.contains("1050 B"));
+            let (cloud_line, local_line) = review_file_version_labels(&same_ts_kb.conflicts[0], same_ts_kb.files.first());
+            assert_ne!(cloud_line, local_line);
+            assert!(cloud_line.contains("1050 B") && local_line.contains("1024 B"));
+            let (_, tight_shortage, tight_warn) = restore_space_notice(same_ts_kb.restore_space());
+            assert!(tight_warn && tight_shortage.contains("1040 B") && tight_shortage.contains("1025 B"));
+
+            // 3) Unknown total size and missing/Unknown restore space keep explicit degraded notices
+            // without inventing zeros or auto-selecting.
+            let mut unknown = same_ts_kb.clone();
+            unknown.files[0].size_reported = false;
+            unknown.files[0].size = 0;
+            unknown.conflicts[0].cloud_size = 0;
+            unknown.restore_receipt = None;
+            let unk_summary = ConflictSummary::from_report(&unknown, DriveLocation::Internal);
+            assert_eq!(unk_summary.size_labels(), (ui::bytes(1_024), "\u{2014}".to_owned()));
+            for missing in [None, Some(Unknown)] {
+                let (u_icon, u_msg, u_warn) = restore_space_notice(missing);
+                assert!(u_icon == icons::WARNING && u_warn && u_msg == t!("Free space is unknown"));
+            }
+
+            // 4) Chinese long text at 100% and 150% scale (both side-by-side and stacked):
+            // Local/Cloud labels, disambiguated sizes, and degraded notices wrap without elision or overlap.
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let theme = ui::Theme::daylight();
+            for (view_w, view_h, scale, text_factor, expect_stacked) in [
+                (1280.0_f32, 800.0_f32, 1.0_f32, 1.0_f32, false),
+                (1280.0_f32, 800.0_f32, 1.5_f32, 1.0_f32, false),
+                (760.0_f32, 720.0_f32, 1.0_f32, 1.5_f32, true),
+            ] {
+                let text_s = scale * text_factor;
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(view_w, view_h));
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let width = cloud_review_width(screen.width(), 28.0 * scale, scale) - 56.0 * scale;
+                    let gap = 16.0 * scale;
+                    let stacked = stack_review_comparison(width, gap, text_s);
+                    assert_eq!(stacked, expect_stacked);
+                    let card_w = if stacked { width } else { (width - gap) / 2.0 };
+                    let local_rows = [
+                        (t!("Files"), file_count_label(kb_summary.local_file_count)),
+                        (t!("Modified"), timestamp_label(kb_summary.local_latest_time)),
+                        (t!("Total size"), local_total.clone()),
+                        (t!("Drive location"), kb_summary.drive.label().to_string()),
+                    ];
+                    let cloud_rows = [
+                        (t!("Files"), file_count_label(kb_summary.cloud_file_count)),
+                        (t!("Modified"), timestamp_label(kb_summary.cloud_latest_time)),
+                        (t!("Total size"), cloud_total.clone()),
+                        (t!("Storage"), t!("Steam Cloud").to_string()),
+                    ];
+                    let cloud_card = ReviewMetaCard::measure(ui.painter(), &theme, scale, text_s, card_w, t!("Cloud saves"), &cloud_rows);
+                    let local_card = ReviewMetaCard::measure(ui.painter(), &theme, scale, text_s, card_w, t!("Local saves"), &local_rows);
+                    let (cr, lr) = reading_comparison_cards(card_w, gap, cloud_card.height, local_card.height, stacked);
+                    assert!(!cr.intersect(lr).is_positive());
+                    let note = review_wrapped(ui.painter(), &tight_shortage, w::font(15.5 * text_s), theme.away, width - 26.0 * scale);
+                    assert!(!note.elided);
+                    let note_top = lr.bottom() + 8.0 * scale;
+                    let prefix_h = note_top + note.size().y.max(20.0 * scale) + 12.0 * scale;
+                    let (_, prefix) = ui.allocate_space(vec2(width, prefix_h));
+                    let offset = prefix.min.to_vec2();
+                    cloud_card.paint(ui.painter(), &theme, scale, true, cr.translate(offset), icons::CLOUD_CHECK, theme.away);
+                    local_card.paint(ui.painter(), &theme, scale, true, lr.translate(offset), icons::DESKTOP, theme.accent);
+                    paint_review_note(ui.painter(), prefix.min + vec2(0.0, note_top), scale, icons::WARNING, note, theme.away);
+                    paint_conflict_content(ui, &same_ts_kb, &mut ReviewReading::default(), text_s, Color32::WHITE, Color32::GRAY, theme.accent);
+                });
+                let has_text = |needle: &str| out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if !text.galley.elided && text.galley.job.text.as_str() == needle));
+                assert!(has_text(t!("Cloud saves")) && has_text(t!("Local saves")));
+                assert!(has_text(&local_total) && has_text(&cloud_total));
+                assert!(has_text(&cloud_line) && has_text(&local_line));
+                assert!(has_text(&tight_shortage));
+                out.textures_delta.clear();
+            }
+        });
+    }
+
+    #[test]
+    fn w52_m28e_late_cross_volume_space_reply_updates_once_without_oscillation_and_resets_to_cancel() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        use client::{Event, LaunchOutcome, LaunchPhase, LaunchScope};
+        use model::RestoreSpace::{Measured, Unknown};
+
+        // Held launch: Library retains the initial hold report (Unknown space), while State receives
+        // a late cross-volume shortage on the exact same live review token. live_held_report keeps
+        // sync_launch_hold and revalidate aligned so the modal resets once and arms cleanly next frame.
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 15, phase: LaunchPhase::Cloud };
+        let mut initial = sample_report(true);
+        initial.bind_restore_space(Unknown);
+        let mut late_shortage = initial.clone();
+        late_shortage.bind_restore_space(Measured { required: 700, available: 512 });
+
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Link(client::Link::Online));
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun });
+        state.apply(&Event::CloudReviewOrigin {
+            owner: 7, epoch: 9, app_id: 440, report: initial.review.clone().unwrap(), origin: Some(scope),
+        });
+        state.apply(&Event::CloudReport { report: initial.clone(), held_launch: Some(client::LaunchArgs::user(String::new())) });
+        state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::HeldCloudReview });
+
+        let mut modal = ReviewModal::default();
+        let args = client::LaunchArgs::user(String::new());
+        let dir = PathBuf::from("/run/media/sd0/SteamLibrary/steamapps/common/Game");
+        let resolved = live_held_report(&state, scope, initial.clone());
+        modal.sync_launch_hold(7, Some((440, dir.clone(), resolved, args.clone(), DriveLocation::SdCard)), 10);
+        {
+            let s = modal.session.as_mut().unwrap();
+            s.origin = Some(scope);
+            s.login_epoch = 9;
+            assert_eq!(s.click_control(Action(UseCloudWithBackup), 11), None);
+            assert_eq!(s.selected_source(), Some(UseCloudWithBackup));
+        }
+
+        // Late cross-volume space shortage lands in State while Library's cached hold still has `initial`.
+        state.cloud.insert(440, late_shortage.clone());
+        let resolved_12 = live_held_report(&state, scope, initial.clone());
+        assert_eq!(resolved_12.restore_space(), Some(Measured { required: 700, available: 512 }));
+        modal.sync_launch_hold(7, Some((440, dir.clone(), resolved_12, args.clone(), DriveLocation::SdCard)), 12);
+        modal.revalidate(12, 7, true, |_| false, None, None, |_| state.cloud.get(&440));
+        {
+            let s = modal.session.as_ref().unwrap();
+            assert_eq!(s.report.restore_space(), Some(Measured { required: 700, available: 512 }));
+            assert_eq!(s.focused_control(), Action(Cancel));
+            assert_eq!(s.selected_source(), None);
+            assert!(!s.armed(12));
+            assert!(!s.can_apply(UseCloudWithBackup));
+            assert!(s.can_apply(CheckAgain));
+        }
+
+        // Subsequent frame: sync_launch_hold + revalidate must NOT ping-pong or re-disarm the modal.
+        let resolved_13 = live_held_report(&state, scope, initial);
+        modal.sync_launch_hold(7, Some((440, dir.clone(), resolved_13, args, DriveLocation::SdCard)), 13);
+        modal.revalidate(13, 7, true, |_| false, None, None, |_| state.cloud.get(&440));
+        {
+            let s = modal.session.as_mut().unwrap();
+            assert!(s.armed(13), "late capacity update must settle once without per-frame reset");
+            assert_eq!(s.focused_control(), Action(Cancel));
+            assert_eq!(s.handle_press(Press::B, 13), Some(Cancel));
+        }
+
+        // Manual review: open_manual also refreshes capacity on the same receipt and resets to Cancel.
+        let mut manual = ReviewModal::default();
+        let mut open_report = sample_report(true);
+        open_report.restore_receipt = None;
+        manual.open_manual(7, 440, dir.clone(), open_report.clone(), DriveLocation::SdCard, 20);
+        assert_eq!(manual.session.as_mut().unwrap().click_control(Action(UseCloudWithBackup), 21), None);
+        assert_eq!(manual.session.as_ref().unwrap().selected_source(), Some(UseCloudWithBackup));
+        let mut manual_late = open_report.clone();
+        manual_late.bind_restore_space(Measured { required: 800, available: 300 });
+        manual.open_manual(7, 440, dir, manual_late.clone(), DriveLocation::SdCard, 22);
+        let ms = manual.session.as_mut().unwrap();
+        assert_eq!(ms.report.restore_space(), Some(Measured { required: 800, available: 300 }));
+        assert_eq!(ms.focused_control(), Action(Cancel));
+        assert_eq!(ms.selected_source(), None);
+        assert!(!ms.can_apply(UseCloudWithBackup));
+        assert!(ms.can_apply(CheckAgain));
+
+        // Clean CheckAgain resolving state settles when capacity refreshes on the same receipt.
+        ms.begin_resolving(CheckAgain);
+        let mut recovered = manual_late;
+        recovered.bind_restore_space(Measured { required: 800, available: 2_048 });
+        manual.revalidate(23, 7, true, |_| false, None, None, |_| Some(&recovered));
+        let ms = manual.session.as_ref().unwrap();
+        assert!(ms.resolving.is_none());
+        assert_eq!(ms.report.restore_space(), Some(Measured { required: 800, available: 2_048 }));
+        assert_eq!(ms.focused_control(), Action(Cancel));
+        assert!(ms.can_apply(UseCloudWithBackup));
     }
 
 }
