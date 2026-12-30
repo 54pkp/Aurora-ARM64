@@ -840,6 +840,50 @@ pub(crate) fn account_notification_geometry(row: Rect, scale: f32) -> Option<Acc
         .then_some(AccountNotificationGeometry { label, cells })
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AccountEmailMatrixGeometry {
+    pub(crate) label: Rect,
+    pub(crate) cells: [Rect; 4],
+}
+pub(crate) fn account_email_matrix_geometry(row: Rect, scale: f32) -> Option<AccountEmailMatrixGeometry> {
+    if !row.is_finite() || !row.is_positive() || !scale.is_finite() || scale <= 0.0 { return None; }
+    let width=row.width();
+    let left_inset=(12.0*scale).min(width*0.04);
+    let right_inset=(8.0*scale).min(width*0.025);
+    let gap=(4.0*scale).min(width*0.012);
+    let min_label=(48.0*scale).max(32.0);
+    let min_cell=(44.0*scale).max(44.0);
+    let cell_width=((width-left_inset-right_inset-4.0*gap-min_label)/4.0)
+        .min((56.0*scale).max(min_cell));
+    if !cell_width.is_finite() || cell_width < min_cell { return None; }
+    let right=row.right()-right_inset;
+    let cells=std::array::from_fn(|i| {
+        let offset=(3-i) as f32*(cell_width+gap);
+        Rect::from_min_max(pos2(right-offset-cell_width,row.top()),pos2(right-offset,row.bottom()))
+    });
+    let label=Rect::from_min_max(pos2(row.left()+left_inset,row.top()),pos2(cells[0].left()-gap,row.bottom()));
+    (label.is_positive() && label.width()>=min_label-0.01 && row.contains_rect(label)
+        && cells.into_iter().all(|cell| row.contains_rect(cell)))
+        .then_some(AccountEmailMatrixGeometry{label,cells})
+}
+
+#[test]
+fn w52_account_email_matrix_four_columns_keep_original_three_centres() {
+    for scale in [1.0,1.25,1.42,1.5] {
+        let row=Rect::from_min_size(pos2(10.0,20.0),vec2(1430.0,120.0));
+        let old=account_notification_geometry(row,scale).unwrap();
+        let new=account_email_matrix_geometry(row,scale).unwrap();
+        assert_eq!(&new.cells[1..], &old.cells);
+        assert!(new.label.right()<new.cells[0].left());
+        for (i,cell) in new.cells.iter().enumerate() {
+            assert!(row.contains_rect(*cell)&&cell.width()>=44.0);
+            assert!(new.cells.iter().enumerate().all(|(j,other)|i==j||!other.intersects(*cell)));
+        }
+        assert!((new.cells[1].center().x-new.cells[0].center().x-60.0*scale).abs()<0.01);
+        assert!(account_email_matrix_geometry(Rect::from_min_size(pos2(0.,0.),vec2(170.,100.)),scale).is_none());
+    }
+}
+
 /// Account settings use square checks, not the local audio/pop-up switches.
 /// A disabled linked or pending check still displays the observed value.
 pub(crate) fn paint_account_notification_checkbox(p: &Painter, cell: Rect, on: bool,

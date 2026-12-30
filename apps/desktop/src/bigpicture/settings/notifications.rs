@@ -881,7 +881,14 @@ pub(super) enum NotificationLayoutRow {
     Heading { label: String, columns: bool },
     Pair { label: String, popup: NotificationMatrixCell, sound: NotificationMatrixCell },
     AccountHeading { label: String },
-    Account { label: &'static str, cells: [NotificationMatrixCell; 3] },
+    Account { label: &'static str, cells: [NotificationMatrixCell; 3], email: AccountEmailCell },
+    AccountMailOnly { label: &'static str, email: AccountEmailCell },
+}
+
+pub(super) enum AccountEmailCell {
+    Blank,
+    Fixed,
+    Optional(Option<NotificationMatrixCell>),
 }
 
 fn matrix_cell(row: Row) -> NotificationMatrixCell {
@@ -969,46 +976,253 @@ pub(super) fn notification_matrix_layout(rows: Vec<Row>, paired: bool) -> (Vec<N
     (output, true)
 }
 
-/// Move exact existing account actions into three columns. Unknown/missing
-/// keys, wrong groups and unsupported widths retain every ordinary row.
+/// Move each original typed email Act at most once, with its own confirmation
+/// buttons. The delivery triple is still recognized using the original keys.
+struct MatrixMailRow {
+    option: client::EmailOption,
+    cell: NotificationMatrixCell,
+    review: Vec<NotificationLayoutRow>,
+}
+
+fn take_matrix_mail(
+    rows: &mut Vec<MatrixMailRow>, option: client::EmailOption,
+) -> (AccountEmailCell, Vec<NotificationLayoutRow>) {
+    match rows.iter().position(|row| row.option == option) {
+        Some(index) => {
+            let row = rows.remove(index);
+            (AccountEmailCell::Optional(Some(row.cell)), row.review)
+        }
+        None => (AccountEmailCell::Optional(None), Vec::new()),
+    }
+}
+
+fn append_matrix_mail_group(
+    output: &mut Vec<NotificationLayoutRow>, rows: &mut Vec<MatrixMailRow>,
+    seen: &mut Vec<client::EmailOption>, group: notification_provider::Group, include: bool,
+) {
+    if !include {return;}
+    for &option in notification_provider::group_email(group) {
+        if seen.contains(&option) {continue;}
+        let Some(label)=notification_provider::notification_email::option_label(option) else{continue;};
+        let (email,review)=take_matrix_mail(rows,option);
+        output.push(NotificationLayoutRow::AccountMailOnly{label,email});
+        output.extend(review);
+        seen.push(option);
+    }
+}
+
 pub(super) fn account_notification_layout(rows: Vec<NotificationLayoutRow>, enabled: bool)
     -> Vec<NotificationLayoutRow>
 {
     use NotificationLayoutRow::*;
-    if !enabled { return rows; }
+    use notification_provider::{notification_email as email, MatrixEmail};
+    let include = rows.iter().any(|row| match row {
+        Ordinary(Row::Button{key,..}) => email::matrix_anchor(key),
+        Ordinary(Row::Info{label,..}) => label==t!("Email preferences"),
+        _ => false,
+    });
+    if !enabled {
+        if !include {return rows;}
+        // A narrow pane cannot fit four safe targets. Keep every real
+        // original action in its labeled fallback and add the four known
+        // fixed email observations only for complete delivery triples.
+        let mut input=std::collections::VecDeque::from(rows);
+        let mut out=Vec::new();
+        while !input.is_empty() {
+            let position=|offset| match input.get(offset) {
+                Some(Ordinary(Row::Toggle{key,..}))=>notification_provider::matrix_position(key),
+                _=>None,
+            };
+            if let Some((row,0))=position(0)
+                && position(1)==Some((row,1))&&position(2)==Some((row,2))
+                && let Some(key)=notification_provider::fixed_email_fallback_key(row)
+                && let Some((label,_))=notification_provider::matrix_labels(row)
+            {
+                for _ in 0..3 {out.push(input.pop_front().unwrap());}
+                let label=format!("{label} — {}",t!("Email"));
+                out.push(Ordinary(toggle_enabled(key,&label,"",true,false,act(|_,_,_|{}))));
+            } else {
+                out.push(input.pop_front().unwrap());
+            }
+        }
+        return out;
+    }
+    let mut seen_source=Vec::new();
+    if rows.iter().any(|row| {
+        let Ordinary(Row::Toggle{key,..})=row else{return false;};
+        let Some(option)=email::matrix_option(key) else{return false;};
+        if seen_source.contains(&option){true}else{seen_source.push(option);false}
+    }) {return rows;} // malformed source: never duplicate or guess a write.
     let mut input: std::collections::VecDeque<_> = rows.into();
-    let mut output = Vec::new();
-    let mut group = None;
+    let mut other=std::collections::VecDeque::new();
+    let mut mail=Vec::new();
+    let mut global=Vec::new();
+    while let Some(row)=input.pop_front() {
+        let option=match &row {
+            Ordinary(Row::Toggle{key,..}) if include => email::matrix_option(key),
+            _=>None,
+        };
+        let global_row=matches!(&row,Ordinary(Row::Toggle{key,..}) if include &&
+            email::option_key(client::EmailOption::AllMarketing)==Some(key.as_str()));
+        if option.is_some() || global_row {
+            let mut review=Vec::new();
+            while matches!(input.front(),Some(Ordinary(Row::Button{key,..})) if email::matrix_review_button(key)) {
+                review.push(input.pop_front().unwrap());
+            }
+            if let Some(option)=option {
+                let Ordinary(row)=row else{unreachable!()};
+                mail.push(MatrixMailRow{option,cell:matrix_cell(row),review});
+            } else {
+                global.push(row);
+                global.extend(review);
+            }
+        } else {other.push_back(row);}
+    }
+    let mut input=other;
+    let mut output=Vec::new();
+    let mut seen=Vec::new();
+    let mut emitted=Vec::new();
+    let mut account_end=0;
+    let mut group=None;
     let triple = |input: &std::collections::VecDeque<NotificationLayoutRow>, offset: usize| {
         let position = |i| match input.get(offset+i)? {
             Ordinary(Row::Toggle {key,..}) => notification_provider::matrix_position(key),
             _ => None,
         };
         let (row,0) = position(0)? else {return None;};
-        (position(1)==Some((row,1)) && position(2)==Some((row,2)))
-            .then(||notification_provider::matrix_labels(row)).flatten()
+        if position(1)!=Some((row,1)) || position(2)!=Some((row,2)){return None;}
+        Some((row,notification_provider::matrix_labels(row)?.0,notification_provider::matrix_group(row)?))
     };
     while let Some(front) = input.front() {
         if let Ordinary(Row::Info {label,value}) = front
-            && value.is_empty() && triple(&input,1).is_some_and(|(_,g)| g==label.as_str())
+            && value.is_empty() && triple(&input,1).is_some_and(|(_,_,g)| g.label()==label.as_str())
         {
+            if let Some(old)=group.take() {
+                append_matrix_mail_group(&mut output,&mut mail,&mut seen,old,include);
+                account_end=output.len();
+            }
             let Ordinary(Row::Info {label,..})=input.pop_front().unwrap() else {unreachable!()};
-            group=triple(&input,0).map(|(_,g)|g);
+            group=triple(&input,0).map(|(_,_,g)|g);
+            if let Some(g)=group {
+                if include {
+                    for missing in notification_provider::MATRIX_GROUPS.into_iter().take_while(|prior|*prior!=g) {
+                        if !emitted.contains(&missing) && !notification_provider::group_email(missing).is_empty() {
+                            output.push(AccountHeading{label:missing.label().into()});
+                            append_matrix_mail_group(&mut output,&mut mail,&mut seen,missing,true);
+                            emitted.push(missing);
+                        }
+                    }
+                }
+                emitted.push(g);
+            }
             output.push(AccountHeading{label});
-        } else if let Some((label,g))=triple(&input,0)
+            account_end=output.len();
+        } else if let Some((row,label,g))=triple(&input,0)
             && group==Some(g)
         {
             let cells=std::array::from_fn(|_|{
                 let Ordinary(row)=input.pop_front().expect("validated three cells") else {unreachable!()};
                 matrix_cell(row)
             });
-            output.push(Account{label,cells});
+            let (email,review)=match notification_provider::matrix_email(row) {
+                MatrixEmail::Blank=>(AccountEmailCell::Blank,Vec::new()),
+                MatrixEmail::Fixed=>(AccountEmailCell::Fixed,Vec::new()),
+                MatrixEmail::Optional(option)=>{
+                    seen.push(option);
+                    take_matrix_mail(&mut mail,option)
+                }
+            };
+            output.push(Account{label,cells,email});
+            output.extend(review);
+            account_end=output.len();
         } else {
-            group=None;
-            output.push(input.pop_front().unwrap());
+            if let Some(g)=group.take(){
+                append_matrix_mail_group(&mut output,&mut mail,&mut seen,g,include);
+                account_end=output.len();
+            }
+            let row=input.pop_front().unwrap();
+            let anchor=matches!(&row,Ordinary(Row::Button{key,..}) if email::matrix_anchor(key))
+                || matches!(&row,Ordinary(Row::Info{label,..}) if label==t!("Account notification preferences") || label==t!("Email preferences"));
+            output.push(row);
+            if anchor{account_end=output.len();}
         }
     }
+    if let Some(g)=group {
+        append_matrix_mail_group(&mut output,&mut mail,&mut seen,g,include);
+        account_end=output.len();
+    }
+    if include {
+        let mut tail=Vec::new();
+        for g in notification_provider::MATRIX_GROUPS {
+            if !emitted.contains(&g) && !notification_provider::group_email(g).is_empty() {
+                tail.push(AccountHeading{label:g.label().into()});
+                append_matrix_mail_group(&mut tail,&mut mail,&mut seen,g,true);
+            }
+        }
+        // A globally opted-out account still shows the four fixed checks.
+        // The explicit marketing preference/review belongs after the matrix.
+        tail.extend(global);
+        // Defensive fallback: no original one-shot Act is dropped if a future
+        // mapped catalogue omits a cell. The current exact mapping exhausts mail.
+        for row in mail {
+            let NotificationMatrixCell{key,label,note,on,enabled,act,..}=row.cell;
+            tail.push(Ordinary(Row::Toggle{key,label,note,on,enabled,act}));
+            tail.extend(row.review);
+        }
+        output.splice(account_end..account_end,tail);
+    }
     output
+}
+
+#[test]
+fn w52_account_email_matrix_moves_exact_cells_and_review_without_inventing_delivery_bits() {
+    use NotificationLayoutRow::*;
+    use AccountEmailCell::*;
+    use client::EmailOption::*;
+    use notification_provider::{notification_email as email,MatrixEmail,Group};
+    let row=|option| Ordinary(toggle_enabled(email::option_key(option).unwrap(),
+        email::option_label(option).unwrap(),"",true,true,act(|_,_,_|{})));
+    let button=|key:&str| Ordinary(action_row(key,icons::BELL,"fixture",act(|_,_,_|{})));
+    let mut source=vec![button("notif-account-email-open"),row(AllMarketing),row(PartnerMessages),
+        row(SeasonalPromo),button("notif-account-email-cancel"),button("notif-account-email-confirm"),
+        row(WishlistSales),row(CreatorHomeReleases)];
+    for (group,cat) in [(Group::Store,0),(Group::Personal,4)] {
+        source.push(Ordinary(Row::Info{label:group.label().into(),value:String::new()}));
+        for col in 0..3 {
+            source.push(Ordinary(toggle_enabled(notification_provider::matrix_key(cat,col).unwrap(),
+                "delivery","",true,col!=2,act(|_,_,_|{}))));
+        }
+    }
+    let result=account_notification_layout(source,true);
+    let seasonal=result.iter().position(|r|matches!(r,Account{email:Optional(Some(c)),..}
+        if c.key==email::option_key(SeasonalPromo).unwrap())).unwrap();
+    assert!(matches!(&result[seasonal+1],Ordinary(Row::Button{key,..}) if key=="notif-account-email-cancel"));
+    assert!(matches!(&result[seasonal+2],Ordinary(Row::Button{key,..}) if key=="notif-account-email-confirm"));
+    assert_eq!(result.iter().filter(|r|matches!(r,Account{email:Fixed,..})).count(),1);
+    assert!(result.iter().any(|r|matches!(r,AccountMailOnly{email:Optional(Some(c)),..}
+        if c.key==email::option_key(WishlistSales).unwrap())));
+    assert!(result.iter().any(|r|matches!(r,AccountMailOnly{email:Optional(Some(c)),..}
+        if c.key==email::option_key(CreatorHomeReleases).unwrap())));
+    assert_eq!(result.iter().filter(|r|matches!(r,AccountMailOnly{..})).count(),11);
+    assert_eq!(result.iter().filter(|r|matches!(r,Ordinary(Row::Toggle{key,..})
+        if email::matrix_option(key).is_some())).count(),0,"no duplicated independent Act");
+    assert_eq!(result.iter().filter(|r|matches!(r,Ordinary(Row::Toggle{key,..})
+        if key==email::option_key(PartnerMessages).unwrap())).count(),1);
+    assert!(matches!(result.last(),Some(Ordinary(Row::Toggle{key,..})) if key==email::option_key(AllMarketing).unwrap()));
+    for r in [4,6,10,11] {assert_eq!(notification_provider::matrix_email(r),MatrixEmail::Fixed);}
+    assert_eq!(notification_provider::matrix_email(0),MatrixEmail::Optional(SeasonalPromo));
+    assert_eq!(notification_provider::matrix_email(9),MatrixEmail::Optional(WishlistSales));
+    assert_eq!(notification_provider::matrix_email(1),MatrixEmail::Blank);
+    assert!(notification_provider::matrix_position("notif-account-6-4").is_none());
+    let narrow=account_notification_layout(vec![
+        button("notif-account-email-open"),row(CuratorConnect),
+        Ordinary(toggle_enabled(notification_provider::matrix_key(4,0).unwrap(),"popup","",true,true,act(|_,_,_|{}))),
+        Ordinary(toggle_enabled(notification_provider::matrix_key(4,1).unwrap(),"mobile","",true,true,act(|_,_,_|{}))),
+        Ordinary(toggle_enabled(notification_provider::matrix_key(4,2).unwrap(),"feed","",true,false,act(|_,_,_|{}))),
+    ],false);
+    assert_eq!(narrow.len(),6);
+    assert!(matches!(narrow.last(),Some(Ordinary(Row::Toggle{key,on:true,enabled:false,..}))
+        if notification_provider::fixed_email_fallback(key)));
 }
 
 #[test]

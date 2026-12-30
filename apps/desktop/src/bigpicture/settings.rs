@@ -1177,15 +1177,18 @@ fn account_matrix_receipt_key(viewport:egui::ViewportId)->Id {Id::new(("w48-acco
 fn account_matrix_bookmark_key(viewport:egui::ViewportId)->Id {Id::new(("w48-account-bookmark",viewport))}
 fn account_matrix_restore_key(viewport:egui::ViewportId)->Id {Id::new(("w48-account-restore",viewport))}
 
+// Preserve the original delivery-only fixture API and physical cell IDs.
+#[cfg(test)]
 fn account_matrix_cell(row:usize,col:usize)->Option<Id> {
     Some(Id::unique(("bp-set-row",NOTIFICATIONS,notification_provider::matrix_key(row,col)?.as_str())))
 }
+fn account_matrix_nav_cell(row:usize,col:usize)->Option<Id> {
+    Some(Id::unique(("bp-set-row",NOTIFICATIONS,notification_provider::matrix_navigation_key(row,col)?.as_str())))
+}
 fn account_matrix_position(source:Id, rows:&[Id])->Option<(usize,usize)> {
     if !rows.contains(&source){return None;}
-    for row in 0.. {
-        let Some(first)=account_matrix_cell(row,0) else{break;};
-        if first==source{return Some((row,0));}
-        for col in 1..3 {if account_matrix_cell(row,col)==Some(source){return Some((row,col));}}
+    for row in 0..notification_provider::matrix_navigation_len() {
+        for col in 0..4 {if account_matrix_nav_cell(row,col)==Some(source){return Some((row,col));}}
     }
     None
 }
@@ -1195,8 +1198,9 @@ fn account_matrix_neighbour(source:Id, dir:Dir, rows:&[Id])->Option<Id> {
     let (mut r,mut c)=(row as isize,col as isize);
     loop {
         r+=dr;c+=dc;
-        let id=account_matrix_cell(usize::try_from(r).ok()?,usize::try_from(c).ok()?)?;
-        if rows.contains(&id){return Some(id);}
+        let (r,c)=(usize::try_from(r).ok()?,usize::try_from(c).ok()?);
+        if r>=notification_provider::matrix_navigation_len() || c>=4 {return None;}
+        if let Some(id)=account_matrix_nav_cell(r,c).filter(|id| rows.contains(id)){return Some(id);}
     }
 }
 
@@ -1209,6 +1213,17 @@ fn w48_account_matrix_traversal_stays_same_axis_and_checks_scope() {
     assert_eq!(account_matrix_neighbour(b,Dir::Down,&rows),Some(c)); // unreturned category skipped
     assert_eq!(account_matrix_neighbour(c,Dir::Right,&rows),Some(last));
     assert_eq!(account_matrix_neighbour(last,Dir::Right,&rows),None);
+    let mail=account_matrix_nav_cell(0,0).unwrap();
+    let popup=account_matrix_nav_cell(0,1).unwrap();
+    let mail_only=account_matrix_nav_cell(9,0).unwrap();
+    let all=vec![mail,popup,a,mail_only,c,last];
+    assert_eq!(account_matrix_neighbour(mail,Dir::Right,&all),Some(popup));
+    assert_eq!(account_matrix_neighbour(popup,Dir::Left,&all),Some(mail));
+    assert_eq!(account_matrix_neighbour(mail,Dir::Down,&all),Some(mail_only));
+    assert_eq!(account_matrix_neighbour(mail_only,Dir::Right,&all),None);
+    assert_eq!(account_matrix_neighbour(c,Dir::Right,&all),Some(last));
+    assert_eq!(account_matrix_neighbour(last,Dir::Right,&all),None);
+    assert_eq!(account_matrix_neighbour(a,Dir::Left,&rows),None);
     let scope=(7,9,11,egui::ViewportId::ROOT);
     let rect=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(60.0,55.0));
     let witness=(a,rect,true,true);
@@ -1246,7 +1261,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         && let (Some((from,_)),Some(dir))=(bp.focus.direction_source(),bp.focus.last_dir)
         && let Some(target)=account_matrix_neighbour(from,dir,&prior.rows)
             .or_else(||(dir==Dir::Right && account_matrix_position(from,&prior.rows)
-                .is_some_and(|(_,col)|col==2)).then_some(from))
+                .is_some()).then_some(from))
     {
         bp.focus.take_press();
         bp.focus.redirect_direction(target);

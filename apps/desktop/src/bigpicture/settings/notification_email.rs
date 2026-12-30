@@ -43,6 +43,20 @@ const OPTIONS: [OptionRow; 14] = [
 
 pub(in crate::bigpicture::settings) fn owns(key: &str) -> bool { key.starts_with(PREFIX) }
 
+pub(in crate::bigpicture::settings) fn option_key(option: EmailOption) -> Option<&'static str> {
+    OPTIONS.iter().find(|row| row.option == option).map(|row| row.key)
+}
+pub(in crate::bigpicture::settings) fn option_label(option: EmailOption) -> Option<&'static str> {
+    OPTIONS.iter().find(|row| row.option == option).map(|row| (row.label)())
+}
+pub(in crate::bigpicture::settings) fn matrix_option(key: &str) -> Option<EmailOption> {
+    OPTIONS.iter().find(|row| row.key == key && !matches!(row.option,
+        EmailOption::AllMarketing | EmailOption::PartnerMessages)).map(|row| row.option)
+}
+pub(in crate::bigpicture::settings) fn matrix_anchor(key: &str) -> bool { key == OPEN }
+pub(in crate::bigpicture::settings) fn matrix_review_button(key: &str) -> bool { key == CANCEL || key == CONFIRM }
+
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Scope {
     owner: u64,
@@ -97,14 +111,22 @@ struct PaintBook { prior: Option<Painted>, current: Option<Painted> }
 fn plan_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("w52-email-plan", ctx.viewport_id())) }
 fn book_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("w52-email-painted", ctx.viewport_id())) }
 fn handle_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("w52-email-watch", ctx.viewport_id())) }
+
+#[derive(Clone, Copy)]
+struct FocusReturn { scope: Scope, row: OptionRow }
+fn return_key(ctx:&egui::Context)->Id {Id::new(("w52-email-return-focus",ctx.viewport_id()))}
+fn return_owned(intent:FocusReturn, stamp:Stamp, current:Option<Id>)->bool {
+    intent.scope==stamp.scope && current==Some(Id::unique(("bp-set-row",NOTIFICATIONS,OPEN)))
+}
+
 fn current_handle(ctx: &egui::Context) -> Option<Handle> {
     let key = handle_key(ctx);
     ctx.data(|d| d.get_temp::<Handle>(key))
 }
 fn retire(ctx: &egui::Context) {
-    let key = handle_key(ctx);
+    let (key,return_id) = (handle_key(ctx),return_key(ctx));
     let handle = current_handle(ctx);
-    ctx.data_mut(|d| d.remove::<Handle>(key));
+    ctx.data_mut(|d| {d.remove::<Handle>(key);d.remove::<FocusReturn>(return_id);});
     // Explicitly drop the unique watch even if Back still has a weak handle.
     if let Some(handle) = handle { if let Ok(mut slot) = handle.try_lock() { drop(slot.take()); } }
 }
@@ -128,9 +150,20 @@ fn face(ctx: &egui::Context, key: &str) -> Option<Face> {
     ctx.data(|d| d.get_temp::<Plan>(id)).filter(|p| p.stamp.frame == frame && p.stamp.pass == pass)
         .and_then(|p| p.rows.iter().find(|(k, _)| *k == key).map(|(_, f)| *f))
 }
+pub(in crate::bigpicture::settings) fn matrix_value(ctx: &egui::Context, key: &str) -> Option<bool> {
+    // Global opt-out masks optional cells only; it does not change their
+    // retained underlying options or the original explicit write contract.
+    if OPTIONS.iter().any(|row| row.key == key && row.option != EmailOption::AllMarketing) && !matches!(
+        face(ctx, option_key(EmailOption::AllMarketing)?),
+        Some(Face::Toggle { value: Some(true), .. }))
+    { return None; }
+    match face(ctx, key) {
+        Some(Face::Toggle { value, .. }) => value,
+        _ => None,
+    }
+}
 pub(in crate::bigpicture::settings) fn unknown(ctx: &egui::Context, key: &str) -> bool {
-    // Missing plan/receipt also fails closed. Do not paint an invented Off thumb.
-    !matches!(face(ctx, key), Some(Face::Toggle { value: Some(_), .. }))
+    matrix_value(ctx, key).is_none()
 }
 
 /// Only called after this email row was actually drawn in the real settings body.
@@ -236,6 +269,29 @@ fn focus_row(bp: &mut BigPicture, key: &str) {
     bp.settings.last_focus = Some(id);
     bp.settings.last_row_index = None;
     bp.settings.rows_paused = None;
+}
+/// Pending cells are not focus targets. After the exact confirmed readback,
+/// restore the original cell only if the same visitor is still waiting on
+/// the explicit Close button; never steal a later independent focus.
+pub(in crate::bigpicture::settings) fn restore_matrix_focus(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context) {
+    let id=return_key(ctx);
+    let Some(intent)=ctx.data(|d|d.get_temp::<FocusReturn>(id)) else{return;};
+    let Some(stamp)=scope_for(bp,f,ctx).filter(|stamp|return_owned(intent,*stamp,bp.focus.current)) else{
+        ctx.data_mut(|d|d.remove::<FocusReturn>(id));return;
+    };
+    if ctx.will_discard() || ctx.current_pass_index()!=0 {return;}
+    let Some(handle)=current_handle(ctx) else{ctx.data_mut(|d|d.remove::<FocusReturn>(id));return;};
+    let Ok(slot)=handle.try_lock() else{return;};
+    let Some(view)=slot.as_ref().filter(|view|view.seen.continues(stamp)) else{
+        drop(slot);ctx.data_mut(|d|d.remove::<FocusReturn>(id));return;
+    };
+    if view.pending.is_some(){return;}
+    let confirmed=view.confirmed.as_ref().is_some_and(|snapshot|snapshot.is_current(&f.app.state))
+        && view.notice.is_some_and(|(option,_)|option==intent.row.option)
+        && matches!(face(ctx,intent.row.key),Some(Face::Toggle{value:Some(_),enabled:true}));
+    drop(slot);
+    ctx.data_mut(|d|d.remove::<FocusReturn>(id));
+    if confirmed {focus_row(bp,intent.row.key);}
 }
 fn cancel_review<T>(scope: Scope, seen: Scope, slot:&mut Option<T>) -> Option<T> {
     if scope != seen {return None;} slot.take()
@@ -386,6 +442,7 @@ fn review_effect(stamp: Stamp, expected: Face, confirm: bool) -> Act {
         // fails, the receipt closes or Steam cannot confirm the change.
         view.review=None;
         bp.settings.email_review_back=None;
+        let mut pending_return=false;
         if confirm {
             let state=&f.app.state;
             let current=matches!(view.read(state),State::Ready(now) if same_snapshot(&review.before,&now,state));
@@ -393,6 +450,7 @@ fn review_effect(stamp: Stamp, expected: Face, confirm: bool) -> Act {
                 .and_then(|confirmed|f.app.client.try_set_account_email_option_confirmed(state,confirmed));
             if let Some(receiver)=reply {
                 view.pending=Some(Pending{row:review.row,target:review.target,receiver});
+                pending_return=true;
                 view.confirmed=None;
                 view.notice=None;
             } else {
@@ -401,7 +459,12 @@ fn review_effect(stamp: Stamp, expected: Face, confirm: bool) -> Act {
             }
         }
         drop(slot);
-        focus_row(bp,review.row.key);
+        let return_id=return_key(ctx);
+        ctx.data_mut(|d| {
+            if pending_return {d.insert_temp(return_id,FocusReturn{scope:stamp.scope,row:review.row});}
+            else {d.remove::<FocusReturn>(return_id);}
+        });
+        focus_row(bp,if pending_return {OPEN} else {review.row.key});
         ctx.request_repaint();
     })
 }
@@ -416,6 +479,7 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&BigPicture,f:&Frame,ctx:&egui::Conte
         return;
     };
     register_retirement(ctx);
+    let starting_rows=rows.len();
     let mut plan=Plan{stamp,rows:Vec::new()};
     let mut handle=current_handle(ctx);
     if handle.as_ref().is_some_and(|h|h.try_lock().ok().and_then(|slot|slot.as_ref().map(|v|v.seen.continues(stamp)))!=Some(true)) {
@@ -466,6 +530,9 @@ pub(super) fn append(rows:&mut Vec<Row>,bp:&BigPicture,f:&Frame,ctx:&egui::Conte
     } else {
         push_button(rows,&mut plan,OPEN,t!("Email preferences").into(),Face::Open,open_action(stamp));
     }
+    if rows.len()==starting_rows {
+        rows.push(Row::Info{label:t!("Email preferences").into(),value:t!("Email preferences are currently unavailable.").into()});
+    }
     let key=plan_key(ctx);
     ctx.data_mut(|d|d.insert_temp(key,plan));
 }
@@ -488,6 +555,44 @@ mod tests {
         assert_eq!(shown_value(row,None,Some(false),None),None);
     }
     fn stamp() -> Stamp { Stamp{scope:Scope{owner:7,login:3,connection:9,visit:11,viewport:egui::ViewportId::ROOT},frame:20,pass:21} }
+    #[test]
+    fn w52_email_matrix_focus_return_is_same_visit_and_waiting_target_only() {
+        let s=stamp();
+        let intent=FocusReturn{scope:s.scope,row:OPTIONS[2]};
+        let waiting=Id::unique(("bp-set-row",NOTIFICATIONS,OPEN));
+        assert!(return_owned(intent,s,Some(waiting)));
+        assert!(!return_owned(intent,s,Some(Id::new("different-focus"))));
+        assert!(!return_owned(intent,s,None));
+        assert!(!return_owned(intent,Stamp{scope:Scope{visit:s.scope.visit+1,..s.scope},..s},Some(waiting)));
+        assert!(!return_owned(intent,Stamp{scope:Scope{connection:s.scope.connection+1,..s.scope},..s},Some(waiting)));
+    }
+
+    #[test]
+    fn w52_email_matrix_uses_current_plan_and_global_opt_out_without_changing_row_value() {
+        let ctx=egui::Context::default();
+        let global=option_key(EmailOption::AllMarketing).unwrap();
+        let optional=option_key(EmailOption::SeasonalPromo).unwrap();
+        for global_on in [Some(true),Some(false),None] {
+            let mut out=ctx.run_ui(Default::default(),|ui|{
+                let ctx=ui.ctx();
+                let mut s=stamp();
+                s.scope.viewport=ctx.viewport_id();
+                s.frame=ctx.cumulative_frame_nr();s.pass=ctx.cumulative_pass_nr();
+                let key=plan_key(ctx);
+                ctx.data_mut(|d|d.insert_temp(key,Plan{stamp:s,rows:vec![
+                    (global,Face::Toggle{value:global_on,enabled:global_on.is_some()}),
+                    (optional,Face::Toggle{value:Some(true),enabled:global_on==Some(true)}),
+                ]}));
+                assert_eq!(matrix_value(ctx,optional),global_on.filter(|on|*on).map(|_|true));
+                assert_eq!(matrix_value(ctx,global),global_on);
+                assert!(matches!(face(ctx,optional),Some(Face::Toggle{value:Some(true),..})),
+                    "masking does not rewrite retained provider value");
+                assert!(matrix_value(ctx,option_key(EmailOption::WishlistSales).unwrap()).is_none());
+            });
+            out.textures_delta.clear();
+        }
+    }
+
     #[test]
     fn w52_email_ui_painted_confirmation_requires_second_frame_same_scope_and_geometry() {
         let s=stamp();

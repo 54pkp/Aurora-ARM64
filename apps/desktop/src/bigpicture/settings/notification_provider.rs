@@ -25,15 +25,16 @@ fn channel_name(channel: Delivery) -> &'static str {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Group { Store, Personal, Wishlist, Family }
+pub(super) enum Group { Store, Personal, Wishlist, Family, Creator }
 
 impl Group {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Store => t!("Store news"),
             Self::Personal => t!("Personal activity"),
             Self::Wishlist => t!("Wishlist activity"),
             Self::Family => t!("Steam Family activity"),
+            Self::Creator => t!("Publisher and game news"),
         }
     }
 }
@@ -86,8 +87,65 @@ static CATEGORIES: [Category; 18] = [
 
 // The UI grid projects only these exact provider-owned keys. Its three
 // columns are delivery targets, never aliases of local Sound or email.
-pub(in crate::bigpicture::settings) fn matrix_columns() -> [&'static str; 3] {
-    CHANNELS.map(channel_name)
+pub(in crate::bigpicture::settings) fn matrix_columns() -> [&'static str; 4] {
+    [t!("Email"), channel_name(Delivery::Popup), channel_name(Delivery::Mobile), channel_name(Delivery::Feed)]
+}
+
+// Email is a separate typed preference, never a new delivery bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MatrixEmail { Blank, Fixed, Optional(client::EmailOption) }
+
+pub(super) fn matrix_email(row: usize) -> MatrixEmail {
+    use client::EmailOption::*;
+    match CATEGORIES.get(row).map(|c| c.kind) {
+        Some(6) => MatrixEmail::Optional(SeasonalPromo),
+        Some(8) => MatrixEmail::Optional(WishlistSales),
+        Some(2 | 11 | 16 | 17) => MatrixEmail::Fixed,
+        _ => MatrixEmail::Blank,
+    }
+}
+
+pub(super) const MATRIX_GROUPS: [Group; 5] =
+    [Group::Store, Group::Personal, Group::Wishlist, Group::Family, Group::Creator];
+
+pub(super) fn group_email(group: Group) -> &'static [client::EmailOption] {
+    use client::EmailOption::*;
+    match group {
+        Group::Store => &[SeasonalPromo],
+        Group::Personal => &[CuratorConnect, LoyaltyAwardsReceived, YearInReview],
+        Group::Wishlist => &[WishlistSales, WishlistReleases, WishlistDemoReleases],
+        Group::Family => &[],
+        Group::Creator => &[CreatorHomeReleases, CreatorHomeDemoReleases, InLibraryEvents, SeasonPassShip, RoadmapShip],
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NavigationRow { Delivery(usize), Email(client::EmailOption) }
+
+// Physical navigation order, separate from the three delivery-bit APIs.
+// A missing delivery row's optional email keeps its logical position.
+const NAV_ROWS: [NavigationRow; 28] = {
+    use client::EmailOption::*;
+    use NavigationRow::*;
+    [Delivery(0), Delivery(1), Delivery(2), Delivery(3), Delivery(4), Delivery(5),
+     Delivery(6), Delivery(7), Delivery(8), Email(CuratorConnect), Email(LoyaltyAwardsReceived),
+     Email(YearInReview), Delivery(9), Email(WishlistReleases), Email(WishlistDemoReleases),
+     Delivery(10), Delivery(11), Delivery(12), Delivery(13), Delivery(14), Delivery(15),
+     Delivery(16), Delivery(17), Email(CreatorHomeReleases), Email(CreatorHomeDemoReleases),
+     Email(InLibraryEvents), Email(SeasonPassShip), Email(RoadmapShip)]
+};
+
+pub(in crate::bigpicture::settings) fn matrix_navigation_len() -> usize { NAV_ROWS.len() }
+pub(in crate::bigpicture::settings) fn matrix_navigation_key(row: usize, col: usize) -> Option<String> {
+    match (*NAV_ROWS.get(row)?, col) {
+        (NavigationRow::Delivery(row), 0) => match matrix_email(row) {
+            MatrixEmail::Optional(option) => Some(notification_email::option_key(option)?.to_owned()),
+            _ => None,
+        },
+        (NavigationRow::Delivery(row), 1..=3) => matrix_key(row, col-1),
+        (NavigationRow::Email(option), 0) => Some(notification_email::option_key(option)?.to_owned()),
+        _ => None,
+    }
 }
 
 pub(in crate::bigpicture::settings) fn matrix_key(row: usize, column: usize) -> Option<String> {
@@ -101,6 +159,18 @@ pub(in crate::bigpicture::settings) fn matrix_position(key: &str) -> Option<(usi
     let row = CATEGORIES.iter().position(|c| c.kind == kind)?;
     let col = CHANNELS.iter().position(|c| *c as u32 == bit)?;
     (matrix_key(row, col).as_deref() == Some(key)).then_some((row, col))
+}
+
+pub(super) fn matrix_group(row: usize) -> Option<Group> { Some(CATEGORIES.get(row)?.group) }
+
+// Narrow fallback still displays the fixed email checks as read-only
+// observations, never a fourth NotificationDelivery mask.
+pub(super) fn fixed_email_fallback_key(row: usize) -> Option<String> {
+    (matrix_email(row)==MatrixEmail::Fixed)
+        .then(||format!("notif-account-fixed-email-{}",CATEGORIES[row].kind))
+}
+pub(in crate::bigpicture::settings) fn fixed_email_fallback(key: &str) -> bool {
+    (0..CATEGORIES.len()).any(|row|fixed_email_fallback_key(row).as_deref()==Some(key))
 }
 
 pub(super) fn matrix_labels(row: usize) -> Option<(&'static str, &'static str)> {
