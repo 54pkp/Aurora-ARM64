@@ -1033,6 +1033,7 @@ mod tests {
     fn w50_store_physical_back_restores_once_and_retires_request() {
         retire();
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture::default();
         bp.active=true;
         bp.open_settings_at(STORE_SETTINGS,1.0);
@@ -1069,11 +1070,11 @@ mod tests {
             assert_eq!(bp.focus.current,Some(opener));
             assert!(NAV.with(|slot|slot.borrow().is_none()));
         });
-        result.textures_delta.clear();
+        textures.finish(&mut result);
         let mut result=ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|_| {
             assert!(!consume_back(&mut bp),"a later fresh B is no longer owned by the closed child");
         });
-        result.textures_delta.clear();
+        textures.finish(&mut result);
         retire();
     }
 
@@ -1202,6 +1203,7 @@ mod tests {
     fn w52_store_typed_back_before_link_repaint_retires_without_old_focus_or_second_back() {
         retire();
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture::default();
         bp.active=true;
         bp.open_settings_at(STORE_SETTINGS,1.0);
@@ -1215,7 +1217,7 @@ mod tests {
         let (tx,rx)=oneshot::channel();
         let lease=Arc::new(());let weak=Arc::downgrade(&lease);
         let mut pending=Some(AccountPending{_lease:lease,reply:rx,deadline:Instant::now()+MAX_REQUEST});
-        ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui| {
+        let mut out = ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui| {
             if pending.is_none(){return;}
             let c=ui.ctx();
             NAV.with(|slot|*slot.borrow_mut()=Some(Active{
@@ -1236,7 +1238,8 @@ mod tests {
                 assert!(view.account_pending.is_none() && view.account_values.is_none());
                 assert_eq!(view.old_scroll,(42.0,47.0));
             });
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         retire();
     }
 
