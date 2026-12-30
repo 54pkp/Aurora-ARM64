@@ -207,6 +207,210 @@ fn close_menu(bp: &mut BigPicture, menu: &Menu, current: bool) {
     bp.focus.moved = false;
 }
 
+// This bookmark exists only between a witnessed What's New card activation,
+// a successful push of its exact article and the immediate Back to that Home
+// visit. It contains identities and geometry, never feed text or an action.
+#[derive(Clone)]
+struct ArticleReturn {
+    session: Id,
+    home_visit: u64,
+    frame: u64,
+    key: NewsKey,
+    post_index: usize,
+    order: usize,
+    old: Vec<Option<Id>>,
+    gap_columns: f32,
+    gap_y: f32,
+    sealed: bool,
+    first_back: Option<u64>,
+}
+fn article_return_id(ctx: &egui::Context) -> Id {
+    Id::unique(("home-news-article-return", ctx.viewport_id()))
+}
+
+// Only unique, newly authenticated stories are eligible. Prefer the opener,
+// then its closest surviving old neighbor (right before left on a tie). If
+// the entire old set disappeared, use the nearest real row in the new order.
+fn article_return_index<T: Copy + Eq>(old: &[Option<T>], current: &[Option<T>], at: usize) -> Option<usize> {
+    let origin = old.get(at).copied().flatten()?;
+    if old.iter().filter(|id| **id == Some(origin)).count() != 1 { return None; }
+    let visible = |id| {
+        let mut matches = current.iter().enumerate().filter(|(_, value)| **value == Some(id));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    };
+    (0..old.len()).filter_map(|i| {
+        let id = old[i]?;
+        if old.iter().filter(|v| **v == Some(id)).count() != 1 { return None; }
+        Some(((at.abs_diff(i), i < at), visible(id)?))
+    }).min_by_key(|(rank, _)| *rank).map(|(_, i)| i).or_else(|| {
+        current.iter().enumerate().filter_map(|(i, id)| {
+            (visible((*id)?) == Some(i)).then_some(i)
+        }).min_by_key(|&i| (at.abs_diff(i), i < at))
+    })
+}
+
+// Keep a partially visible opener at its original offset. If a smaller new
+// viewport would put it entirely outside, bring it to the nearer visible edge.
+fn article_return_gap(offset: f32, extent: f32, view: f32) -> Option<f32> {
+    if !offset.is_finite() || !extent.is_finite() || extent <= 0.0 || !view.is_finite() || view <= 0.0 {
+        return None;
+    }
+    Some(if offset >= view { (view - extent).max(0.0) }
+        else if offset + extent <= 0.0 { 0.0 } else { offset })
+}
+
+fn article_ids(live: &HomeNewsLive, model: &HomeModel) -> Vec<Option<Id>> {
+    model.news.iter().map(|card| card_key(live, card).map(|_| news_card_id(Some(live), card))).collect()
+}
+fn article_frame(ui: &Ui, live: &HomeNewsLive) -> Option<(HomeOpenScope, Id, bool, bool)> {
+    let key = home_open_state_id(ui);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (scope, active, manual) = ui.ctx().data_mut(|d| {
+        let h = d.get_temp_mut_or_default::<HomeOpenState>(key);
+        (h.frame == Some(frame)).then_some((h.scope?, h.active, h.manual))
+    })?;
+    let (owner, launch) = scope.account?;
+    if scope.tab != HomeTab::WhatsNew || owner == 0 || owner != live.owner || launch == 0
+        || live.login_epoch == 0 || !scope.scale.is_finite() || scope.scale <= 0.0
+        || !scope.view.is_finite() || !scope.view.is_positive() { return None; }
+    let session = Id::unique(("article-return-scope", owner, launch, live.login_epoch, &live.country, live.language));
+    Some((scope, session, active, manual))
+}
+
+pub(super) fn remember_article(ui: &Ui, live: &HomeNewsLive, model: &HomeModel, order: usize,
+    rect: Rect, clip: Rect, left: f32, stride: f32) {
+    let Some((home, session, true, false)) = article_frame(ui, live) else { return; };
+    let Some(card) = model.news.get(order) else { return; };
+    let Some(key) = card_key(live, card) else { return; };
+    if !rect.is_finite() || !rect.is_positive() || !left.is_finite() || !stride.is_finite() || stride <= 0.0 { return; }
+    let body = clip.intersect(home.view);
+    if !body.is_finite() || !body.is_positive() || !rect.intersect(body).is_positive() { return; }
+    let origin = ArticleReturn { session, home_visit: home.visit, frame: ui.ctx().cumulative_frame_nr(),
+        key, post_index: card.post_index, order, old: article_ids(live, model),
+        gap_columns: (rect.left() - left) / stride, gap_y: (rect.top() - body.top()) / home.scale,
+        sealed: false, first_back: None };
+    let key = article_return_id(ui.ctx());
+    ui.ctx().data_mut(|d| d.insert_temp(key, origin));
+}
+
+pub(in crate::bigpicture) fn seal_article(ctx: &egui::Context, visit: u64, app: AppId, index: usize, gid: &str) {
+    let key = article_return_id(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        if let Some(mut r) = take_home_temp::<ArticleReturn>(d, key)
+            && r.frame == frame && r.home_visit.wrapping_add(1) == visit
+            && r.key.0 == app && r.key.1 == gid && r.post_index == index {
+            r.sealed = true;
+            d.insert_temp(key, r);
+        }
+    });
+}
+
+pub(super) fn restore_article(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNewsLive>, model: &HomeModel,
+    rail: NewsRail, row_top: f32, clip: Rect) -> bool {
+    let ctx = ui.ctx();
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return false; }
+    let key = article_return_id(ctx);
+    let Some(mut r) = ctx.data_mut(|d| take_home_temp::<ArticleReturn>(d, key)) else { return false; };
+    let Some(live) = live else { return false; };
+    let Some((home, session, active, manual)) = article_frame(ui, live) else { return false; };
+    if !r.sealed || home.visit != r.home_visit.wrapping_add(2) || bp.page() != Page::Tab(Tab::Home)
+        || session != r.session || bp.focus.last_dir.is_some() || manual
+        || !model.show_whats_new || model.active_tab != HomeTab::WhatsNew { return false; }
+    let frame = ctx.cumulative_frame_nr();
+    let delayed = r.first_back.is_some();
+    let first = *r.first_back.get_or_insert(frame);
+    let old_focus = r.old.get(r.order).copied().flatten();
+    // sync_news_focus legitimately retires a missing card to the tab.
+    // Don't take focus back from a subsequent manual selection.
+    if frame.saturating_sub(first) > 120 || (bp.focus.current != old_focus && bp.focus.current != Some(HomeTab::WhatsNew.id()))
+        || bp.recording_fresh_a
+        || delayed && ui.input(|i| i.pointer.any_released()
+            || i.events.iter().any(|event| matches!(event, egui::Event::Touch { .. })))
+        || ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down()) {
+        return false;
+    }
+    let ids = article_ids(live, model);
+    let inactive = !active || !ui.is_enabled() || !ui.is_visible();
+    if inactive || !live.scope_valid || ((live.pending || model.news_loading) && !ids.iter().any(|id| id.is_some() && *id == old_focus)) {
+        if inactive || live.pending || model.news_loading { ctx.data_mut(|d| d.insert_temp(key, r)); }
+        return false;
+    }
+    let Some(i) = article_return_index(&r.old, &ids, r.order) else { return false; };
+    let Some(target) = ids[i] else { return false; };
+    let stride = rail.card_w + rail.gap;
+    if !stride.is_finite() || stride <= 0.0 { return false; }
+    let Some(dx) = article_return_gap(r.gap_columns * stride, rail.card_w, rail.width) else { return false; };
+    let body = clip.intersect(home.view);
+    if !body.is_finite() || !body.is_positive() { return false; }
+    let Some(dy) = article_return_gap(r.gap_y * home.scale, rail.img_h + rail.meta_h, body.height()) else { return false; };
+    let x = i as f32 * stride - dx;
+    let y = bp.scroller("page").pos + row_top - body.top() - dy;
+    if !x.is_finite() || !y.is_finite() { return false; }
+    let rail_scroll = bp.scroller("steam-home-news");
+    rail_scroll.pos = x.max(0.0);
+    rail_scroll.target = rail_scroll.pos;
+    rail_scroll.clamp((model.news.len() as f32 * stride - rail.gap).max(0.0), rail.width);
+    let page = bp.scroller("page");
+    page.pos = y.max(0.0);
+    page.target = page.pos;
+    bp.focus.take_press();
+    bp.focus.suppress_drawer_pointer();
+    bp.focus.current = Some(target);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = false;
+    bp.preferred = Some(target);
+    // The page top is already computed for this paint. A newly positioned
+    // story must not reuse the previous hit geometry or an old press.
+    let open_state = home_open_state_id(ui);
+    let rail_press = HomeRailInput::pointer_id(ui, "steam-home-news");
+    ctx.data_mut(|d| {
+        let h = d.get_temp_mut_or_default::<HomeOpenState>(open_state);
+        h.manual = true;
+        h.pointer = None;
+        d.remove::<(Id, u64)>(rail_press);
+    });
+    ctx.request_repaint();
+    true
+}
+
+
+#[cfg(test)]
+mod article_return_tests {
+    use super::{article_return_index, article_return_gap};
+
+    #[test]
+    fn w52_home_article_return_tracks_original_or_nearest_trusted_neighbor() {
+        let old = [Some(7), Some(8), Some(9), Some(10), Some(11)];
+        assert_eq!(article_return_index(&old, &[Some(20), Some(11), Some(7), Some(9)], 2), Some(3));
+        // Equal-distance neighbors: take the succeeding old card, not the same ordinal.
+        assert_eq!(article_return_index(&old, &[Some(10), Some(20), Some(8)], 2), Some(0));
+        assert_eq!(article_return_index(&old, &[Some(7), Some(8), None], 2), Some(1));
+        assert_eq!(article_return_index(&old, &[Some(20), Some(21), None], 2), Some(1));
+        assert_eq!(article_return_index(&old, &[Some(20), Some(20), None], 2), None);
+        assert_eq!(article_return_index(&old, &[Some(9), Some(9), Some(8)], 2), Some(2));
+        assert_eq!(article_return_index(&[Some(9), Some(9)], &[Some(9)], 1), None);
+        assert_eq!(article_return_index(&old, &[], 2), None);
+        assert_eq!(article_return_index(&old, &[Some(7)], 5), None);
+    }
+
+    #[test]
+    fn w52_home_article_return_preserves_partial_card_but_reveals_when_resized_offscreen() {
+        for scale in [0.85, 1.0, 1.42, 1.5, 2.0] {
+            let (extent, view) = (300.0 * scale, 540.0 * scale);
+            for gap in [-140.0 * scale, 0.0, 180.0 * scale, 360.0 * scale] {
+                assert_eq!(article_return_gap(gap, extent, view), Some(gap));
+            }
+            assert_eq!(article_return_gap(view + 15.0, extent, view), Some(view - extent));
+            assert_eq!(article_return_gap(-extent, extent, view), Some(0.0));
+            assert_eq!(article_return_gap(view, extent * 2.0, view), Some(0.0));
+        }
+        assert_eq!(article_return_gap(f32::NAN, 60.0, 200.0), None);
+        assert_eq!(article_return_gap(10.0, 60.0, 0.0), None);
+    }
+}
+
 fn back_matches(state: &State, current: Option<&Scope>, frame: u64) -> bool {
     current == Some(&state.scope) && frame >= state.frame && frame - state.frame <= 1
         && state.menu.as_ref().is_some_and(|m| m.painted == state.frame && m.painted_rect.is_some())
