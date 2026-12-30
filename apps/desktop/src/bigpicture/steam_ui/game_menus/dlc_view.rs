@@ -132,7 +132,15 @@ pub(super) fn draw(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame<'_>,app:AppId,
     let ctx=ui.ctx().clone();let frame=ctx.cumulative_frame_nr();
     let scope=binding(bp,owner,f.app.state.launch_epoch);
     let h=handle(&ctx);let mut v=h.lock().unwrap_or_else(|e|e.into_inner());
-    if v.scope!=scope{*v=View{scope,..Default::default()};}
+    if v.scope!=scope{
+        if v.editor.is_some(){
+            let _=take_enter(&ctx);
+            retire_private_beta_back(&ctx);
+            fence_private_beta_input(&ctx);
+            discard_private_beta_events(&ctx);
+        }
+        *v=View{scope,..Default::default()};
+    }
     let Some(scope)=scope else{
         let indices=dlc_filter::project(rows,sizes,"",Sort::NameAsc);
         return Projection{status:dlc_filter::status(loaded,rows.len(),indices.len()),indices,blocked:true,identity:Id::new("dlc-unowned")};
@@ -366,7 +374,7 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
     let owner=app.state.steam_id;
     let deep=catalog(&app.state,parent).and_then(|rows|rows.last().map(|r|r.0))
         .filter(|&id|id!=child).unwrap_or(sibling);
-    let enter_event=||egui::Event::Key{key:egui::Key::Enter,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE};
+    let enter_key=|pressed|egui::Event::Key{key:egui::Key::Enter,physical_key:Some(egui::Key::Enter),pressed,repeat:false,modifiers:egui::Modifiers::NONE};
     for base_scale in [1.0,1.5]{
         let ctx=egui::Context::default();
         ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
@@ -380,7 +388,11 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         bp.open(Page::GameManage(parent),0.0);
         let tick_full=|app:&mut crate::app::SteamApp,bp:&mut BigPicture,scale:f32,focused:bool,accept:bool,back:bool,events:Vec<egui::Event>|{
             let now=1.0+ctx.cumulative_frame_nr() as f64/60.0;
-            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused,events,..Default::default()},|ui|{
+            let mut raw=egui::RawInput{screen_rect:Some(screen),time:Some(now),focused,events,..Default::default()};
+            let vp=raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            vp.focused=Some(focused);
+            vp.native_pixels_per_point=Some(scale);
+            ctx.run_ui(raw,|ui|{
                 let editing=prepare_private_beta_input(bp,ui.ctx(),Some(owner),app.state.launch_epoch,true);
                 if back{
                     assert!(consume_private_beta_editor_back(bp,ui.ctx(),Some(owner),app.state.launch_epoch));
@@ -412,8 +424,8 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         assert!(handle(&ctx).lock().unwrap().editor.is_some());
         tick(app,&mut bp,false,false,vec![egui::Event::Text(child.to_string())]);
         assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,child.to_string());
-        tick(app,&mut bp,false,false,vec![enter_event()]);
-        tick(app,&mut bp,false,false,vec![]);
+        tick(app,&mut bp,false,false,vec![enter_key(true)]);
+        tick(app,&mut bp,false,false,vec![enter_key(false)]);
         assert_eq!(handle(&ctx).lock().unwrap().query,child.to_string());
         assert!(bp.focus.exists(dlc_payload_row_id(parent,child)));
         assert!(!bp.focus.exists(dlc_payload_row_id(parent,sibling)));
@@ -461,7 +473,7 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         tick(app,&mut bp,false,false,vec![]);
         assert_eq!(bp.focus.current,Some(field));
         assert_eq!(handle(&ctx).lock().unwrap().anchor,Some(deep),"OSK frames must not overwrite anchor with first row");
-        tick_full(app,&mut bp,base_scale,false,true,false,vec![egui::Event::Text("!".into()),enter_event()]);
+        tick_full(app,&mut bp,base_scale,false,true,false,vec![egui::Event::Text("!".into()),enter_key(true),egui::Event::WindowFocused(false)]);
         assert!(handle(&ctx).lock().unwrap().editor.is_none(),"focus loss cancels OSK");
         assert!(handle(&ctx).lock().unwrap().query.is_empty(),"focus loss discards unpublished draft");
         assert_eq!(bp.focus.current,Some(field),"focus loss keeps Search opener");
@@ -474,9 +486,11 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         // No-match query -> B-cancel inside OSK -> Clear returns to the long list
         // at the exact previously anchored row with zero checkbox mutations.
         tick(app,&mut bp,true,false,vec![]);
+        assert!(handle(&ctx).lock().unwrap().editor.is_some(),"search reopens cleanly after focus loss");
         tick(app,&mut bp,false,false,vec![egui::Event::Text("no-such-dlc-xyz".into())]);
-        tick(app,&mut bp,false,false,vec![enter_event()]);
-        tick(app,&mut bp,false,false,vec![]);
+        assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,"no-such-dlc-xyz");
+        tick(app,&mut bp,false,false,vec![enter_key(true)]);
+        tick(app,&mut bp,false,false,vec![enter_key(false)]);
         assert_eq!(handle(&ctx).lock().unwrap().query,"no-such-dlc-xyz");
         assert!(!bp.focus.exists(deep_row));
         assert_eq!(bp.focus.current,Some(field));
@@ -498,24 +512,30 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         assert!(bp.manage.dlc_plan.is_none());
 
         // Screen scale change mid-OSK disarms the reflow frame so stray text/Enter
-        // cannot corrupt or prematurely submit the draft; the next settled frame accepts input.
+        // cannot corrupt or prematurely submit the draft; held repeat Enter stays
+        // rejected until release, and a fresh Enter on the settled frame submits.
         let other_scale=if base_scale>1.25{1.0}else{1.5};
         bp.focus.current=Some(field);
         tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,true,false,vec![]);
         tick(app,&mut bp,false,false,vec![egui::Event::Text(deep.to_string())]);
         assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,deep.to_string());
-        ctx.set_pixels_per_point(other_scale);
-        tick_full(app,&mut bp,other_scale,true,false,false,vec![egui::Event::Text("9".into()),enter_event()]);
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![egui::Event::Text("9".into()),enter_key(true)]);
         assert!(handle(&ctx).lock().unwrap().editor.is_some(),"scale change keeps OSK open while disarming reflow frame");
         assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,deep.to_string());
         assert!(handle(&ctx).lock().unwrap().query.is_empty());
         assert_eq!(handle(&ctx).lock().unwrap().anchor,Some(deep));
-        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_event()]);
-        tick_full(app,&mut bp,other_scale,true,false,false,vec![]);
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(true)]);
+        assert!(handle(&ctx).lock().unwrap().editor.is_some(),"held Enter auto-repeat must not submit after reflow");
+        assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,deep.to_string());
+        assert!(handle(&ctx).lock().unwrap().query.is_empty());
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(false)]);
+        assert!(handle(&ctx).lock().unwrap().editor.is_some(),"Enter release alone must not submit");
+        assert!(handle(&ctx).lock().unwrap().query.is_empty());
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(true)]);
+        tick_full(app,&mut bp,other_scale,true,false,false,vec![enter_key(false)]);
         assert_eq!(handle(&ctx).lock().unwrap().query,deep.to_string());
         assert_eq!(bp.focus.current,Some(deep_row));
         assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
-        ctx.set_pixels_per_point(base_scale);
         bp.focus.current=Some(clear);
         tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,false,false,vec![]);
         tick(app,&mut bp,true,false,vec![]);
@@ -533,8 +553,8 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         assert!(!bp.focus.exists(deep_row));
         tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,true,false,vec![]);
         tick(app,&mut bp,false,false,vec![egui::Event::Text(deep.to_string())]);
-        tick(app,&mut bp,false,false,vec![enter_event()]);
-        tick(app,&mut bp,false,false,vec![]);
+        tick(app,&mut bp,false,false,vec![enter_key(true)]);
+        tick(app,&mut bp,false,false,vec![enter_key(false)]);
         assert_eq!(handle(&ctx).lock().unwrap().query,deep.to_string());
         assert_eq!(bp.focus.current,Some(field));
         app.state.downloads.get_mut(&parent).unwrap().phase=DownloadPhase::Done;
@@ -566,6 +586,29 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         app.state.apps.as_mut().unwrap().insert(child,removed);
         tick(app,&mut bp,false,false,vec![]);
         assert_eq!(bp.focus.current,Some(field), "the removed child must not re-steal focus");
+
+        // Leaving the DLC tab while the search OSK is open closes the editor
+        // and discards its unpublished draft before returning.
+        tick(app,&mut bp,false,false,vec![]);
+        tick(app,&mut bp,true,false,vec![]);
+        assert!(handle(&ctx).lock().unwrap().editor.is_some());
+        tick(app,&mut bp,false,false,vec![egui::Event::Text("tab-leave-draft".into())]);
+        assert_eq!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft,"tab-leave-draft");
+        bp.manage.property_tab=GamePropertiesTab::General;
+        tick(app,&mut bp,false,false,vec![egui::Event::Text("x".into()),enter_key(true),enter_key(false)]);
+        assert!(handle(&ctx).lock().unwrap().editor.is_none(),"leaving DLC tab closes search OSK");
+        assert!(handle(&ctx).lock().unwrap().query.is_empty(),"leaving DLC tab discards unpublished draft");
+        bp.manage.property_tab=GamePropertiesTab::Dlc;
+        bp.focus.current=Some(field);
+        tick(app,&mut bp,false,false,vec![]);
+        tick(app,&mut bp,true,false,vec![]);
+        assert!(handle(&ctx).lock().unwrap().editor.is_some(),"search reopens after returning to DLC tab");
+        assert!(handle(&ctx).lock().unwrap().editor.as_ref().unwrap().draft.is_empty(),"reopened draft starts from committed query");
+        tick(app,&mut bp,false,true,vec![]);
+        assert!(handle(&ctx).lock().unwrap().editor.is_none());
+        assert_eq!(bp.focus.current,Some(field));
+        assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
+        assert!(bp.manage.dlc_plan.is_none());
     }
 }
 
@@ -602,5 +645,35 @@ mod tests{
         assert_eq!(catalog(&state,42),Some(vec![(43,"Fixture child".into())]));
         state.apply(&client::Event::Link(client::Link::Offline));
         assert!(catalog(&state,42).is_none());
+    }
+    #[test]
+    fn m28li_dlc_reserve_enter_rejects_held_repeat_until_release_or_focus_loss(){
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let key=|pressed,modifiers|egui::Event::Key{
+            key:egui::Key::Enter,physical_key:Some(egui::Key::Enter),pressed,repeat:false,modifiers,
+        };
+        let run=|events:Vec<egui::Event>,consume:bool|{
+            let mut reserved=false;
+            ctx.run_ui(egui::RawInput{focused:true,events,..Default::default()},|ui|{
+                reserve_enter(ui.ctx());
+                assert!(!ui.ctx().input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:egui::Key::Enter,..}))));
+                if consume{reserved=take_enter(ui.ctx());}
+            }).textures_delta.clear();
+            reserved
+        };
+        assert!(run(vec![key(true,egui::Modifiers::NONE)],true),"fresh Enter is reserved");
+        assert!(!run(vec![key(true,egui::Modifiers::NONE)],true),"held repeat Enter without release is rejected");
+        assert!(!run(vec![key(false,egui::Modifiers::NONE)],true),"release alone never submits");
+        assert!(run(vec![key(true,egui::Modifiers::NONE)],true),"fresh Enter after release is reserved");
+        assert!(!run(vec![egui::Event::WindowFocused(false)],true),"focus loss clears held keys");
+        assert!(run(vec![key(true,egui::Modifiers::NONE),key(false,egui::Modifiers::NONE)],true),"same-frame press+release is accepted and leaves Enter up");
+        assert!(run(vec![key(true,egui::Modifiers::NONE),key(false,egui::Modifiers::NONE)],true),"next frame Enter stays fresh after tap");
+        assert!(!run(vec![key(true,egui::Modifiers::SHIFT),key(false,egui::Modifiers::SHIFT)],true),"modified Enter is rejected");
+        assert!(!run(vec![key(true,egui::Modifiers::NONE),key(false,egui::Modifiers::NONE),key(true,egui::Modifiers::NONE),key(false,egui::Modifiers::NONE)],true),"duplicate Enter presses in one batch are rejected");
+        assert!(!run(vec![key(true,egui::Modifiers::NONE),key(false,egui::Modifiers::NONE)],false));
+        ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui|{
+            assert!(!take_enter(ui.ctx()),"unconsumed Enter reservation cannot leak to the next frame");
+        }).textures_delta.clear();
     }
 }
