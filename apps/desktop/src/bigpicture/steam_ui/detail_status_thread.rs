@@ -165,13 +165,15 @@ fn saved(ctx: &Context) -> Option<Stored> {
     ctx.data(|d| d.get_temp::<Stored>(key))
 }
 fn real_pass(ctx: &Context) -> bool { ctx.current_pass_index() == 0 && !ctx.will_discard() }
-fn active_surface(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+fn active_surface_without_focus(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
     bp.active && bp.is_steam_skin() && !bp.in_game() && !f.app.demo && !f.app.exiting
         && f.app.state.playing.is_none() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.launch_modal_owns_input() && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
         && bp.game_gear_menu.is_none() && bp.menu.is_none() && bp.quick_access.is_none()
         && !bp.osk_open() && ui.is_visible() && ui.is_enabled() && ui.opacity() >= 0.99
-        && crate::bigpicture::handoff::focused(ui.ctx())
+}
+fn active_surface(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+    active_surface_without_focus(bp, ui, f) && crate::bigpicture::handoff::focused(ui.ctx())
 }
 
 fn current_source(reader: &Reader, app: &SteamApp) -> bool {
@@ -571,13 +573,18 @@ pub(super) fn capture_editor(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,
     let Ok(mut reader)=stored.lock() else{return;};
     if reader.actions.editor.is_none() {return;}
     let cover=presses.iter().find(|(p,_)|matches!(p,Press::Guide|Press::QuickAccess)).copied();
-    let owned=allowed && reader.origin.same_page(bp,app) && current_source(&reader,app)
+    let same_editor=allowed && reader.origin.same_page(bp,app) && current_source(&reader,app)
         && bp.active && bp.is_steam_skin() && !bp.in_game()
         && !app.overlay.is_visible() && !bp.osk_open()
         && !bp.is_lock_screen_active() && !bp.guide_chord_sheet
-        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
-        && crate::bigpicture::handoff::focused(ctx);
+        && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none();
     let access=reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
+    if same_editor && access && cover.is_none() && card::focus_only_blur(ctx) {
+        reader.actions.pause_editor_focus(ctx);
+        presses.clear(); bp.focus.take_press(); bp.recording_fresh_a=false;
+        return;
+    }
+    let owned=same_editor && crate::bigpicture::handoff::focused(ctx);
     if owned && cover.is_none() && !access {
         let scroll = (*bp.scroller("page"), reader.scale);
         reader.suspend_for_readback(scroll);
@@ -768,6 +775,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         }
         f.view.top()
     } else { top };
+    if reader.actions.editor.is_some() && active_surface_without_focus(bp, ui, f)
+        && card::focus_only_blur(ctx) && current_source(&reader, f.app)
+        && reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
+    {
+        // Hold only committed editor state. Do not paint private text or
+        // renew the reader lease while the window is unfocused.
+        if real_pass(ctx) { reader.actions.pause_editor_focus(ctx); }
+        return Some(f.view.height());
+    }
     let active = active_surface(bp, ui, f);
     let source = reader.origin.source(&f.app.state);
     let valid = active && source.is_some_and(|post| {
@@ -910,8 +926,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
     });
     let mut selection=None;
     let action_active=display && !stage.retries_older() && real_pass(ctx) && reader.pending.is_none();
-    let (height, action) = painter::draw_scoped_with_prefix(bp, ui, f, top, screen, revision,
+    let (height, action) = painter::draw_detail_scoped_with_prefix(bp, ui, f, top, screen, revision,
         stage, rows, display && reader.cursor.is_some(), real_pass(ctx) && !reader.actions.busy(),
+        action_active && !reader.actions.engaged(),
         |bp,ui,f,left,width,y,bounds|{
             if let (Some(author),Some(status))=(author,target_status) {
                 if display || reader.actions.feedback.is_some() {
@@ -936,6 +953,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
                 let older = stage.retries_older();
                 if !older { reader.actions.feedback = None; }
                 reader.begin(f, ctx, older);
+            }
+            Some(Action::Link(link)) if action_active && !reader.actions.engaged()
+                && reader.revision == revision && reader.origin.same_page(bp,f.app)
+                && current_source(&reader,f.app)
+                && reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
+                && link.is_current(&reader.rows) => {
+                // No generic web_action/route_link: those allow browser or commands.
+                // The verified in-app read route alone may leave this visit.
+                bp.recording_fresh_a=false;
+                bp.focus.take_press();
+                drop(reader);
+                let (page,arg)=link.destination();
+                bp.navigate(ctx,page,Some(arg));
+                return Some(height);
             }
             _ => {}
         }}
@@ -1021,6 +1052,83 @@ mod tests {
                 bp.focus.end(&[id], id);
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn m29v_detail_comment_internal_link_requires_current_visible_reply() {
+        use crate::test_textures::FrameTextures;
+        let scope = Id::new("synthetic-detail-comment-visit");
+        let row = FriendThreadComment { id: 71, author: 8, timestamp: 1,
+            text: "before \u{4e2d}\u{6587} (https://store.steampowered.com/app/42/) ordinary\nhttps://example.invalid/no steam://run/41 https://steamcommunity.com.evil/app/42 https://store.steampowered.com/cart/ steam://openurl/https://store.steampowered.com/app/42/ https://store.steampowered.com/app/42/../43/ \u{672b} steam://open/games/details/43".into() };
+        let links = painter::comment_links(&row);
+        assert_eq!(links.len(),2);
+        assert_eq!(links[0].destination(),("store","app:42"));
+        assert_eq!(links[1].destination(),("library","43"));
+        assert!(links[0].is_current(std::slice::from_ref(&row)));
+        let copy = |id| FriendThreadComment { id, author: row.author, timestamp: row.timestamp, text: row.text.clone() };
+        let replacement = copy(72);
+        assert!(!links[0].is_current(std::slice::from_ref(&replacement)));
+        assert!(!links[0].is_current(&[copy(71),copy(71)]));
+        let changed_body = FriendThreadComment { text: format!("{} changed",row.text), ..copy(71) };
+        assert!(!links[0].is_current(std::slice::from_ref(&changed_body)));
+
+        for scale in [1.0f32,1.5] {
+            let ctx = Context::default();
+            let mut textures = FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let view = Rect::from_min_size(Pos2::ZERO,vec2(640.0,480.0));
+            let mut bp = BigPicture::default();
+            // Real wrapped text and exact fragment geometry, not whole-row CTA.
+            let mut fragment = None;
+            let mut warm = ctx.run_ui(RawInput {screen_rect:Some(view),focused:true,..Default::default()}, |ui| {
+                let galley = painter::linked_galley(ui.painter(),&row.text,&links,520.0,scale);
+                let parts = painter::link_fragments(&galley,&row.text,&links[0],pos2(24.0,24.0));
+                assert!(!parts.is_empty());
+                fragment = parts.into_iter().enumerate().find(|(_,r)|
+                    r.width() >= crate::bigpicture::paint::MIN_HIT_TARGET_PX
+                    && r.height() >= crate::bigpicture::paint::MIN_HIT_TARGET_PX);
+            });
+            textures.finish(&mut warm);
+            let (part,rect) = fragment.expect("complete link fragment");
+            let point = rect.center();
+            let click = |pressed| egui::Event::PointerButton {
+                pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE,
+            };
+            let clip = Rect::from_min_max(view.min,pos2(view.right(),rect.center().y));
+            // Same visible receipt allows a fresh controller edge, a replaced
+            // receipt cancels the old press/release, and hidden/clipped frames
+            // invalidate both controller and touch witnesses.
+            let other_scope=scope.with("other-owner-or-visit");
+            for (visit,rev,active,bounds,fresh,events,expected) in [
+                (scope,1,true,view,false,vec![],false),
+                (scope,1,true,view,true,vec![],true),
+                (scope,1,true,view,false,vec![egui::Event::PointerMoved(point),click(true)],false),
+                (scope,2,true,view,false,vec![click(false)],false),
+                (scope,2,true,view,false,vec![click(true)],false),
+                (scope,2,true,view,false,vec![click(false)],true),
+                (scope,2,true,clip,true,vec![],false),
+                (scope,2,false,view,true,vec![],false),
+                (scope,2,true,view,true,vec![],false),
+                (scope,2,true,view,true,vec![],true),
+                (scope,2,true,view,false,vec![click(true)],false),
+                (other_scope,2,true,view,false,vec![click(false)],false),
+            ] {
+                let id=painter::comment_link_id(visit,rev,&row,&links[0],part);
+                let mut out=ctx.run_ui(RawInput{screen_rect:Some(view),focused:true,events,..Default::default()},|ui|{
+                    ui.set_clip_rect(view);
+                    bp.focus.current=Some(id);
+                    bp.focus.by_pointer=false;
+                    bp.recording_fresh_a=fresh;
+                    bp.focus.begin(ui,None,fresh);
+                    let accepted=painter::link_hit(&mut bp,ui,id,rect,bounds,"synthetic link",active,
+                        &mut |_,ui,id,r,clip,hit,eligible,controller|
+                            observe_detail_gesture(ui,("detail-thread-action",id),Some(visit.with((id,rev))),r,clip,hit,eligible,controller));
+                    assert_eq!(accepted,expected,"rev={rev} scale={scale} active={active}");
+                    bp.focus.end(&[id],id);
+                });
+                textures.finish(&mut out);
+            }
         }
     }
 
