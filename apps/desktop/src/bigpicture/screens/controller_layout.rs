@@ -10225,21 +10225,31 @@ pub(super) fn overview_control(
             let Some(opener) = source.opener(id, slot) else { return; };
             // A real visible opener's registered focus rectangle must match
             // the reported source. Mouse/touch and A use the same owner.
-            if bp.focus.current != Some(opener)
-                || bp.focus.focused().is_none_or(|(rect, _)| !rect.intersect(f.view).intersect(ui.clip_rect()).is_positive())
-            { return; }
-            if RearKey::at(slot).is_none() { return; }
+            let Some((rect, Place::Page)) = bp.focus.focused() else { return; };
+            if bp.focus.current != Some(opener) || !f.view.contains_rect(rect)
+                || RearKey::at(slot).is_none() { return; }
             let snapshot = client::poll_controllers();
-            let endpoint = bp.settings.layout.native_endpoint.as_ref();
-            let cfg = controller_config(id);
+            let Ok(record) = overview_config_readback(id) else { return; };
+            let selection_revision = client::ActionSetSummary::selection_revision(id);
+            let preferences_revision = client::preferences_revision();
             let saved = client::app_binding(id);
+            let fresh = overview_summary_scoped(bp, ui, f, id, Some(&snapshot));
+            if !controller::take_overview_paddle_witness(ui, id, opener, rect, &snapshot, &fresh)
+                || (matches!(source, PaddleSource::Subcommand | PaddleSource::Commands)
+                    && fresh.r5_sub_proof.is_none()) { return; }
+            let endpoint = bp.settings.layout.native_endpoint.as_ref();
+            let cfg = record.clone().unwrap_or_default();
             let bank = displayed_rear_identity(bp, ui, f, scope, &saved, endpoint, &cfg);
             let Some(editor) = R5EditorScope::capture(scope, catalog_login(f), wake, &snapshot, endpoint)
                 .map(|editor| editor.with_bank(bank.as_ref()))
                 .filter(|editor| editor.same_config_scope(&saved, &cfg)) else { return; };
             let devices = editor.devices.iter().map(|(d,_,_)| d.clone()).collect();
-            if matches!(source, PaddleSource::Subcommand | PaddleSource::Commands)
-                && overview_summary_scoped(bp,ui,f,id,None).r5_sub_proof.is_none() { return; }
+            // The independent read/selection must have survived the editor
+            // capture too. Later editor writes still revalidate their own gate.
+            if overview_config_readback(id).ok().as_ref() != Some(&record)
+                || client::ActionSetSummary::selection_revision(id) != selection_revision
+                || client::preferences_revision() != preferences_revision
+                || client::app_binding(id) != saved { return; }
             let view = View::R5(overview_root_for(source));
             (view, opener, true, Some(RearOverviewAnchor { editor, visit: scope, wake, devices, slot, source }))
         },
