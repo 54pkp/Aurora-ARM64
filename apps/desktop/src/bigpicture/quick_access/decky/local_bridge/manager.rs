@@ -445,6 +445,9 @@ struct PendingWsTarget {
     verify_peer_pid: bool,
 }
 
+type SelectionProjection = fn(Option<&Value>, Option<&std::path::Path>)
+    -> Option<(Value, wine_cellar::ShownRegistrations)>;
+
 struct Handle {
     state: HandleState,
 }
@@ -485,6 +488,8 @@ struct ReviewedWrite {
     /// Install-only witness of the exact verified catalog delivered to the
     /// initiating manager handle. Native/plan receipts do not override this.
     install_catalog_epoch: Option<u64>,
+    /// Exact host registration observed at review; not a capability or page argument.
+    named_registration: Option<client::runtime_config::WineCellarRegistration>,
     identity: BackendIdentity,
     until: Instant,
     key: (&'static str, Vec<Value>),
@@ -619,6 +624,9 @@ struct Manager {
     health: wine_cellar::BackendHealthTracker,
     known_releases: BTreeMap<(String, String), Value>,
     install_catalog: InstallCatalogEpoch,
+    shown_registrations: BTreeMap<u64, wine_cellar::ShownRegistrations>,
+    #[cfg(test)]
+    selection_projection_fixture: Option<SelectionProjection>,
     known_installed_tools: Vec<protocol::BackendToolRef>,
     pending_open: BTreeMap<u64,String>,
     view_id_high_water:u64,
@@ -655,6 +663,9 @@ pub(in super::super) fn start(
         health: wine_cellar::BackendHealthTracker::new(),
         known_releases: BTreeMap::new(),
         install_catalog: InstallCatalogEpoch::default(),
+        shown_registrations: BTreeMap::new(),
+        #[cfg(test)]
+        selection_projection_fixture: None,
         known_installed_tools: Vec::new(),
         pending_open:BTreeMap::new(), view_id_high_water:0,
         conn_tx,
@@ -799,6 +810,7 @@ impl Manager {
                     wine_cellar::retire_selection_handle(visit, id);
                 }
                 self.install_catalog.retire_handle(id);
+                self.shown_registrations.remove(&id);
                 self.by_handle.remove(&id);
                 self.senders.remove(&id);
                 if let Some(handle) = self.handles.remove(&id) {
@@ -1193,15 +1205,18 @@ impl Manager {
                     _ => false,
                 };
                 if !allowed { return; }
+                self.shown_registrations.remove(&id);
                 let has_root=self.config.steam_root.is_some();
+                let read = self.selection_projection();
                 let live = if let Some(root) = self.config.steam_root.clone() {
                     tokio::task::spawn_blocking(move || {
-                        wine_cellar::compat_tools_snapshot(None, Some(&root))
+                        read(None, Some(&root))
                     })
                     .await
                     .ok()
                     .flatten()
                 } else {None};
+                let (live, shown) = live.unzip();
                 let tools=catalog_readback(has_root,live,self.config.tools.as_ref());
                 let Some(text) = request_state_payload(tools.as_ref()) else {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
@@ -1240,6 +1255,7 @@ impl Manager {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::Disconnected)).await;
                     return;
                 }
+                if let Some(shown) = shown { self.shown_registrations.insert(id, shown); }
                 if let Some(HandleState::Open { role, .. }) = self.handles.get_mut(&id).map(|handle| &mut handle.state) {
                     *role = Role::Manager;
                 }
@@ -1247,6 +1263,24 @@ impl Manager {
                 // of host preference diagnostics from the planning snapshot.
             }
         }
+    }
+
+    fn matches_shown_registration(
+        &self, id: u64, action: &CompatWriteAction,
+        registration: Option<&client::runtime_config::WineCellarRegistration>,
+    ) -> bool {
+        match action {
+            CompatWriteAction::SelectAppTool { choice: client::compat::ToolChoice::Named(name), .. }
+                if client::compat::WINE_CELLAR_NEEDS_ARM64 => registration.is_some_and(|witness|
+                    self.shown_registrations.get(&id).and_then(|rows| rows.get(name)) == Some(witness)),
+            _ => registration.is_none(),
+        }
+    }
+
+    fn selection_projection(&self) -> SelectionProjection {
+        #[cfg(test)]
+        if let Some(read) = self.selection_projection_fixture { return read; }
+        wine_cellar::selection_tools_snapshot
     }
 
     async fn send_page_notice(&self, id: u64, message: &str) {
@@ -1426,7 +1460,7 @@ impl Manager {
                     &ctx.per_app,
                 );
             }
-            let planned = wine_cellar::validate_task(&ctx, &request);
+            let planned = wine_cellar::validate_reviewed_task(&ctx, &request);
             (ctx, planned)
         })
         .await
@@ -1436,7 +1470,10 @@ impl Manager {
             ));
         };
         self.config.write_context = Some(ctx.clone());
-        let plan = planned?;
+        let (plan, named_registration) = planned?;
+        if !self.matches_shown_registration(id, &plan.action, named_registration.as_ref()) {
+            return Err(TaskValidationError::Policy(CompatWriteError::SelectionRegistrationChanged));
+        }
         let install_catalog_epoch = if matches!(&plan.action,CompatWriteAction::InstallTool { .. }) {
             let Some((epoch,_)) = self.current_install_release(id,&plan.action,data) else { return Ok(None); };
             Some(epoch)
@@ -1445,6 +1482,7 @@ impl Manager {
         Ok(Some(ReviewedWrite {
             handle_id: id,
             install_catalog_epoch,
+            named_registration,
             identity,
             until: Instant::now() + REVIEW,
             key,
@@ -1501,6 +1539,11 @@ impl Manager {
             TaskValidationError::Policy(CompatWriteError::ReadOnlyRejected) => {
                 self.last_write_rejected = true;
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            }
+            TaskValidationError::Policy(CompatWriteError::SelectionRegistrationChanged) => {
+                self.last_write_rejected = true;
+                self.send_page_notice(id, &CompatWriteError::SelectionRegistrationChanged.to_string()).await;
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
             }
             TaskValidationError::Policy(CompatWriteError::MissingTool(_)) => {
                 // Do not return fallback settings to a plugin from a failed plan.
@@ -1609,7 +1652,7 @@ impl Manager {
         }
         let raw_request = data.clone();
         let ctx = reviewed.fresh.clone();
-        let planned = tokio::task::spawn_blocking(move || wine_cellar::validate_task(&ctx, &data))
+        let planned = tokio::task::spawn_blocking(move || wine_cellar::validate_reviewed_task(&ctx, &data))
             .await
             .unwrap_or(Err(TaskValidationError::Policy(
                 CompatWriteError::UnverifiedCompatRoot,
@@ -1625,8 +1668,8 @@ impl Manager {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
         }
-        let plan = match planned {
-            Ok(plan) => plan,
+        let (plan, named_registration) = match planned {
+            Ok(planned) => planned,
             Err(err) => {
                 self.report_write_validation_error(id, err).await;
                 return;
@@ -1636,6 +1679,14 @@ impl Manager {
         let key = wine_cellar::grant_key(declaration, &plan);
         if !reviewed.matches(id, self.last_identity.as_ref(), &key) {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            return;
+        }
+        if reviewed.named_registration != named_registration
+            || !self.matches_shown_registration(id, &plan.action, named_registration.as_ref())
+        {
+            self.report_write_validation_error(id, TaskValidationError::Policy(
+                CompatWriteError::SelectionRegistrationChanged,
+            )).await;
             return;
         }
 
@@ -1698,8 +1749,11 @@ impl Manager {
                 };
                 let active = reviewed.fresh.active.clone();
                 let plan_copy = plan.clone();
+                let root = reviewed.fresh.steam_root.clone();
+                let reviewed_registration = reviewed.named_registration.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    apply_local_selection(&plan_copy, &approval, &active)
+                    apply_local_selection(&plan_copy, &approval, &active, root.as_deref(),
+                        reviewed_registration.as_ref())
                 })
                 .await
                 .unwrap_or(Err(CompatWriteError::IoFailed("selection task cancelled".into())));
@@ -1781,15 +1835,18 @@ impl Manager {
                             && let Some(root) = self.config.steam_root.clone()
                             && let Some(sender) = self.senders.get(&id).cloned()
                         {
+                            let read = self.selection_projection();
                             let live = tokio::task::spawn_blocking(move || {
-                                wine_cellar::compat_tools_snapshot(None, Some(&root))
+                                read(None, Some(&root))
                             })
                             .await
                             .ok()
                             .flatten();
-                            if let Some(text) = request_state_payload(live.as_ref()) {
-                                let _ = sender.try_send(ConnCommand::Send(text));
-                            }
+                            self.shown_registrations.remove(&id);
+                            if let Some((rows, shown)) = live
+                                && let Some(text) = request_state_payload(Some(&rows))
+                                && sender.try_send(ConnCommand::Send(text)).is_ok()
+                            { self.shown_registrations.insert(id, shown); }
                         }
                     }
                     Err(CompatWriteError::MissingTool(notice)) => {
@@ -2212,6 +2269,7 @@ impl Manager {
             wine_cellar::retire_selection_handle(visit, id);
         }
         self.install_catalog.retire_handle(id);
+        self.shown_registrations.remove(&id);
         self.pending_open.remove(&id);
         let state = self.handles.remove(&id).map(|handle| handle.state);
         if let Some(task) = self.by_handle.remove(&id) { task.abort(); }
@@ -2249,6 +2307,7 @@ impl Manager {
         // Revoke live IO before yielding to a potentially full page output queue.
         self.tasks.abort_all();
         self.by_handle.clear();
+        self.shown_registrations.clear();
         self.last_identity = None;
         self.known_releases.clear();
         self.install_catalog = InstallCatalogEpoch::default();
@@ -2606,6 +2665,7 @@ mod tests {
         let reviewed_for = |handle_id: u64, identity: super::procfs::BackendIdentity, until: Instant| super::ReviewedWrite {
             handle_id,
             install_catalog_epoch: None,
+            named_registration: None,
             identity,
             until,
             key: ("wine_cellar.local.write.select_app_tool", vec![]),
@@ -2812,6 +2872,8 @@ mod tests {
             health: wine_cellar::BackendHealthTracker::new(),
             known_releases: BTreeMap::new(),
             install_catalog: InstallCatalogEpoch::default(),
+            shown_registrations: BTreeMap::new(),
+            selection_projection_fixture: None,
             known_installed_tools: Vec::new(),
             pending_open: BTreeMap::new(),
             view_id_high_water: 0,
@@ -3104,6 +3166,7 @@ mod tests {
         let receipt = super::ReviewedWrite {
             handle_id: 1,
             install_catalog_epoch: None,
+            named_registration: None,
             identity: id.clone(),
             until: Instant::now() + super::REVIEW,
             key: key.clone(),
@@ -3146,6 +3209,7 @@ mod tests {
         let receipt = super::ReviewedWrite {
             handle_id: 1,
             install_catalog_epoch: None,
+            named_registration: None,
             identity,
             until: Instant::now(),
             key: ("unrelated", vec![]),
@@ -3243,7 +3307,7 @@ mod tests {
             let (peer, mut forwarded) = mpsc::channel(1);
             manager.senders.insert(1, peer);
             let receipt = super::ReviewedWrite {
-                handle_id, install_catalog_epoch: None, identity: peer_identity, until,
+                handle_id, install_catalog_epoch: None, named_registration: None, identity: peer_identity, until,
                 key: ("unrelated", vec![]), fresh: ctx.clone(), plan_bound: false,
             };
             manager.handle_write_task(1, request.clone(), Some(receipt)).await;
@@ -4442,6 +4506,26 @@ mod tests {
         let (mut manager, mut out) = test_manager(WritePolicy::PermissionGated, Some(ctx));
         manager.config.steam_root = Some(root.clone());
         manager.config.live_host_context = true;
+        #[cfg(target_os = "linux")]
+        {
+            // An isolated on-disk ARM registration for the real selection
+            // projection. Never change HOME or consult process-global Steam.
+            let bin = sibling.join("files/bin-arm64");
+            fs::create_dir_all(&bin).unwrap();
+            let mut elf = [0u8;120];
+            elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+            elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+            elf[20] = 1; elf[32] = 64; elf[52] = 64; elf[54] = 56; elf[56] = 1;
+            fs::write(bin.join("wine"), elf).unwrap();
+            manager.selection_projection_fixture = Some(|snapshot, root| {
+                wine_cellar::selection_tools_with(snapshot, root, true, |r| {
+                    let r = r?;
+                    let candidates = local::compat::compat_tools_in(r, [r.join("compatibilitytools.d")]);
+                    Some(client::runtime_config::wine_cellar_catalog_from_candidates(candidates))
+                })
+            });
+        }
         manager.config.runtime_snapshot = Some(json!({
             "runtime": {"running": false},
             "game": null

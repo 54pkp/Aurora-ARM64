@@ -293,6 +293,8 @@ pub enum CompatWriteError {
     InvalidAppId,
     #[error("Invalid compatibility tool name: {0}")]
     InvalidToolName(String),
+    #[error("The selected tool is no longer the same eligible registration. Refresh Wine Cellar and review the choice again.")]
+    SelectionRegistrationChanged,
     #[error("Unsupported compatibility tool flavor: {0}")]
     InvalidFlavor(String),
     #[error("Invalid or untrusted release URL.")]
@@ -1592,12 +1594,46 @@ pub fn verify_approval(
     }
 }
 
+pub const WINE_CELLAR_NEEDS_ARM64: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+
+/// Keep the old choice on any failure: the write closure is reached only
+/// after an exact current registration check. Mode choices never read a registry.
+pub(crate) fn commit_wine_cellar_game_choice(
+    choice: &ToolChoice,
+    witnessed: Option<&crate::runtime_config::WineCellarRegistration>,
+    needs_registration: bool,
+    current_catalog: impl FnOnce() -> Option<crate::runtime_config::GlobalCompatCatalog>,
+    write: impl FnOnce(Option<String>) -> Result<(), CompatWriteError>,
+) -> Result<(), CompatWriteError> {
+    let value = match choice {
+        ToolChoice::Default => None,
+        ToolChoice::Native => Some(crate::NATIVE.to_owned()),
+        ToolChoice::DefaultProton => Some(crate::DEFAULT_PROTON.to_owned()),
+        ToolChoice::Named(name) => {
+            if !is_valid_tool_name(name) {
+                return Err(CompatWriteError::InvalidToolName(name.clone()));
+            }
+            if needs_registration {
+                let reviewed = witnessed.ok_or(CompatWriteError::SelectionRegistrationChanged)?;
+                let live = current_catalog().ok_or(CompatWriteError::SelectionRegistrationChanged)?;
+                if !reviewed.is_current(name, &live) {
+                    return Err(CompatWriteError::SelectionRegistrationChanged);
+                }
+            }
+            Some(name.clone())
+        }
+    };
+    write(value)
+}
+
 /// Apply a validated and explicitly approved local compatibility selection
 /// (`SelectAppTool` or `SetGlobalDefault`).
 pub fn apply_local_selection(
     plan: &CompatWritePlan,
     approval: &WriteApproval,
     active: &ActiveSession,
+    review_root: Option<&Path>,
+    registration: Option<&crate::runtime_config::WineCellarRegistration>,
 ) -> Result<(), CompatWriteError> {
     verify_approval(plan, approval)?;
     ensure_local_selection_scope(&plan.action)?;
@@ -1609,19 +1645,11 @@ pub fn apply_local_selection(
                     reason: format!("app {app_id} became active before selection was applied"),
                 });
             }
-            let value = match choice {
-                ToolChoice::Default => None,
-                ToolChoice::Native => Some(crate::NATIVE.to_owned()),
-                ToolChoice::DefaultProton => Some(crate::DEFAULT_PROTON.to_owned()),
-                ToolChoice::Named(name) => {
-                    if !is_valid_tool_name(name) {
-                        return Err(CompatWriteError::InvalidToolName(name.clone()));
-                    }
-                    Some(name.clone())
-                }
-            };
-            crate::try_set_app_proton(*app_id, value)
-                .map_err(|error| CompatWriteError::IoFailed(error.to_string()))
+            commit_wine_cellar_game_choice(choice, registration, WINE_CELLAR_NEEDS_ARM64,
+                || crate::runtime_config::wine_cellar_current_catalog(review_root),
+                |value| crate::try_set_app_proton(*app_id, value)
+                    .map_err(|error| CompatWriteError::IoFailed(error.to_string())),
+            )
         }
         CompatWriteAction::SetGlobalDefault { tool } => {
             if let Some(name) = tool
@@ -1931,7 +1959,15 @@ mod tests {
         let action = |app_id, choice| CompatWriteAction::SelectAppTool { app_id, choice };
         let apply = |action| {
             let plan = CompatWritePlan { action, confined_path: None, fallback_notice: None };
-            apply_local_selection(&plan, &WriteApproval::for_plan(&plan), &ActiveSession::idle())
+            let root = home.join(".local/share/Steam");
+            let registered = match &plan.action {
+                CompatWriteAction::SelectAppTool { choice: ToolChoice::Named(name), .. } =>
+                    crate::runtime_config::wine_cellar_current_catalog(Some(&root))
+                        .and_then(|catalog| catalog.wine_cellar_registration(name)),
+                _ => None,
+            };
+            apply_local_selection(&plan, &WriteApproval::for_plan(&plan), &ActiveSession::idle(),
+                Some(&root), registered.as_ref())
         };
         let named = || ToolChoice::Named("fixture-same".into());
         apply(action(APP, named())).unwrap();
@@ -2983,7 +3019,7 @@ mod tests {
         };
         let approval = WriteApproval::for_plan(&invalid_app_plan);
         assert_eq!(
-            apply_local_selection(&invalid_app_plan, &approval, &ActiveSession::idle()),
+            apply_local_selection(&invalid_app_plan, &approval, &ActiveSession::idle(), None, None),
             Err(CompatWriteError::InvalidToolName("../evil".into()))
         );
         let invalid_global_plan = CompatWritePlan {
@@ -2995,7 +3031,7 @@ mod tests {
         };
         let approval = WriteApproval::for_plan(&invalid_global_plan);
         assert_eq!(
-            apply_local_selection(&invalid_global_plan, &approval, &ActiveSession::idle()),
+            apply_local_selection(&invalid_global_plan, &approval, &ActiveSession::idle(), None, None),
             Err(CompatWriteError::InvalidToolName("..".into()))
         );
         let active_plan = CompatWritePlan {
@@ -3010,7 +3046,7 @@ mod tests {
         let mut active = ActiveSession::idle();
         active.add_active_app(42);
         assert!(matches!(
-            apply_local_selection(&active_plan, &approval, &active),
+            apply_local_selection(&active_plan, &approval, &active, None, None),
             Err(CompatWriteError::ActiveToolInUse { .. })
         ));
     }

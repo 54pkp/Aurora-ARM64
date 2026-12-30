@@ -1759,6 +1759,51 @@ pub(super) fn compat_tools_snapshot(
     Some(Value::Array(rows))
 }
 
+/// The backend maintains its installed-management inventory separately. Only
+/// the per-game chooser's available list is restricted to named Odin choices.
+pub(super) type ShownRegistrations = BTreeMap<String, client::runtime_config::WineCellarRegistration>;
+
+pub(super) fn selection_tools_snapshot(
+    snapshot: Option<&Value>, root: Option<&Path>,
+) -> Option<(Value, ShownRegistrations)> {
+    selection_tools_with(snapshot, root, client::compat::WINE_CELLAR_NEEDS_ARM64,
+        client::runtime_config::wine_cellar_current_catalog)
+}
+
+pub(super) fn selection_tools_with(
+    snapshot: Option<&Value>, root: Option<&Path>, require_registration: bool,
+    read_catalog: impl FnOnce(Option<&Path>) -> Option<client::runtime_config::GlobalCompatCatalog>,
+) -> Option<(Value, ShownRegistrations)> {
+    if !require_registration {
+        return Some((compat_tools_snapshot(snapshot, root)?, BTreeMap::new()));
+    }
+    if snapshot.is_some_and(|rows| !rows.is_array()) { return None; }
+    let root = root?;
+    scan_compat_tool_dir(root).ok()?;
+    let catalog = read_catalog(Some(root))?;
+    let mut shown = BTreeMap::new();
+    let rows = catalog.tools.iter().filter_map(|row| {
+        // Inspect the complete, uncollapsed snapshot BEFORE bounding the UI.
+        let (entry, registration) = selectable_entry(&catalog, row)?;
+        shown.insert(entry.name.clone(), registration);
+        Some(json!({"strToolName":entry.name,"strDisplayName":entry.display}))
+    }).take(protocol::MAX_TOOLS).collect();
+    Some((Value::Array(rows), shown))
+}
+
+fn selectable_entry(
+    catalog: &client::runtime_config::GlobalCompatCatalog,
+    row: &client::runtime_config::DiscoveredTool,
+) -> Option<(CompatToolEntry, client::runtime_config::WineCellarRegistration)> {
+    let witness = catalog.wine_cellar_registration(&row.name)?;
+    let entry = CompatToolEntry {
+        name: row.name.clone(), display: row.display.clone(),
+        dir: Some(witness.install_dir().to_owned()),
+        valve_managed: row.origin == client::runtime_config::CompatToolOrigin::ValveProton,
+    };
+    (protocol::tool_name_ok(&entry.name) && is_valid_catalog_entry(&entry)).then_some((entry, witness))
+}
+
 /// Derive active-tool protection state from the host's trusted snapshot `info`.
 ///
 /// If `runtime` is omitted while `apps` is present (e.g., `Playback::Multiple`
@@ -2141,10 +2186,27 @@ pub(super) fn evaluate_request(
 
 /// Parse and validate one Wine Cellar write task against the host's trusted
 /// compatibility context, enforcing active-tool and pinned-tool removal guards.
+#[cfg(test)]
 pub(super) fn validate_task(
     ctx: &CompatWriteContext,
     data: &str,
 ) -> Result<CompatWritePlan, TaskValidationError> {
+    validate_reviewed_task(ctx, data).map(|(plan, _)| plan)
+}
+
+/// Bind the exact physical registration to a native receipt, not to a page
+/// field or a reusable K07 capability. Non-named commands need no witness.
+pub(super) fn validate_reviewed_task(
+    ctx: &CompatWriteContext, data: &str,
+) -> Result<(CompatWritePlan, Option<client::runtime_config::WineCellarRegistration>), TaskValidationError> {
+    validate_reviewed_task_with(ctx, data, client::compat::WINE_CELLAR_NEEDS_ARM64,
+        client::runtime_config::wine_cellar_current_catalog)
+}
+
+fn validate_reviewed_task_with(
+    ctx: &CompatWriteContext, data: &str, require_registration: bool,
+    current_catalog: impl FnOnce(Option<&Path>) -> Option<client::runtime_config::GlobalCompatCatalog>,
+) -> Result<(CompatWritePlan, Option<client::runtime_config::WineCellarRegistration>), TaskValidationError> {
     if ctx.policy == WritePolicy::ReadOnly {
         return Err(TaskValidationError::Policy(
             CompatWriteError::ReadOnlyRejected,
@@ -2154,10 +2216,24 @@ pub(super) fn validate_task(
     // Tool metadata can outlive a removable drive or its launcher. Recheck
     // host-known paths for selections; never infer a new path from page data.
     let mut fresh;
+    let mut registration = None;
     let ctx = if matches!(&action, CompatWriteAction::SelectAppTool { choice: ToolChoice::Named(_), .. }
         | CompatWriteAction::SetGlobalDefault { tool: Some(_) }) {
         fresh = ctx.clone();
         fresh.installed.retain(is_valid_catalog_entry);
+        if require_registration
+            && let CompatWriteAction::SelectAppTool { app_id, choice: ToolChoice::Named(name) } = &action
+            && *app_id != 0 && !ctx.active.is_app_active(*app_id)
+            && let Some(catalog) = current_catalog(ctx.steam_root.as_deref())
+            && let Some(row) = catalog.tools.iter().find(|r| r.name.eq_ignore_ascii_case(name))
+            && let Some((entry, witnessed)) = selectable_entry(&catalog, row)
+        {
+            // The inventory is capped independently and is not selection
+            // evidence. Use this one verified native row in the existing plan.
+            fresh.installed.retain(|old| !old.name.eq_ignore_ascii_case(&entry.name));
+            fresh.installed.insert(0, entry);
+            registration = Some(witnessed);
+        }
         &fresh
     } else { ctx };
     let plan = match plan_compat_write(ctx, action.clone()) {
@@ -2196,8 +2272,13 @@ pub(super) fn validate_task(
             CompatWriteError::ActiveToolInUse { tool: blocked.tool, reason },
         ));
     }
+    if require_registration && registration.is_none()
+        && matches!(&plan.action, CompatWriteAction::SelectAppTool { choice: ToolChoice::Named(_), .. })
+    {
+        return Err(TaskValidationError::Policy(CompatWriteError::SelectionRegistrationChanged));
+    }
     // A validated plan is not a local execution or approval result.
-    Ok(plan)
+    Ok((plan, registration))
 }
 
 /// Per-operation K07 grant lookup key bound to the declaration, endpoint,
@@ -2613,6 +2694,19 @@ mod tests {
             }
             other => panic!("expected MissingTool with fallback notice, got {other:?}"),
         }
+
+        // A physically present legacy inventory name alone cannot authorize an
+        // Odin game pin. A reset never queries or requires a tool registration.
+        let named = json!({"type":"Task","task":{"type":"SelectAppCompatibilityTool","appid":42,"tool":"GE-Proton10-34"}}).to_string();
+        assert_eq!(validate_reviewed_task_with(&idle_ctx, &named, true, |root| {
+            assert_eq!(root, idle_ctx.steam_root.as_deref());
+            Some(Default::default())
+        }), Err(TaskValidationError::Policy(CompatWriteError::SelectionRegistrationChanged)));
+        let reset = json!({"type":"Task","task":{"type":"SelectAppCompatibilityTool","appid":42,"tool":null}}).to_string();
+        let (plan, witness) = validate_reviewed_task_with(&idle_ctx, &reset, true,
+            |_| panic!("default is not a named registration")).unwrap();
+        assert!(matches!(plan.action, CompatWriteAction::SelectAppTool { app_id:42, choice:ToolChoice::Default }));
+        assert!(witness.is_none());
 
         // 5. Approved install rebuilds a clean, minimal backend task frame.
         let install_json = json!({
