@@ -852,6 +852,32 @@ fn w52_host_telemetry_publish_rejects_pre_wake_late_and_expired_reads() {
 }
 
 #[test]
+fn m26o_hud_worker_wake_makes_a_same_instant_missing_sample_authoritative() {
+    let tick = Instant::now();
+    let old = HostReadStamp { started: tick, wake_epoch: 7 };
+    let first = HostReadStamp { started: tick, wake_epoch: 8 };
+    let recovery = HostReadStamp { started: tick + Duration::from_millis(16), wake_epoch: 8 };
+    let previous = HostHudSensorSample {
+        stamp: old,
+        readout: HudSensorReadout { fan_rpm: Some(1700), ..Default::default() },
+    };
+    let missing = HostHudSensorSample { stamp: first, readout: HudSensorReadout::default() };
+    let available = HostHudSensorSample {
+        stamp: recovery,
+        readout: HudSensorReadout { fan_rpm: Some(0), ..Default::default() },
+    };
+    assert_eq!(previous.at(tick, 7).unwrap().0.fan_rpm, Some(1700));
+    assert_eq!(previous.at(tick, 8), None);
+    assert!(first.can_publish(Some(old), tick, 8, HOST_HUD_SENSOR_MAX_AGE));
+    assert!(!old.can_publish(Some(first), tick, 8, HOST_HUD_SENSOR_MAX_AGE));
+    assert_eq!(missing.at(tick, 8).unwrap().0.fan_rpm, None);
+    assert!(recovery.can_publish(Some(first), recovery.started, 8, HOST_HUD_SENSOR_MAX_AGE));
+    assert!(!first.can_publish(Some(recovery), recovery.started, 8, HOST_HUD_SENSOR_MAX_AGE));
+    assert_eq!(available.at(recovery.started, 8).unwrap().0.fan_rpm, Some(0));
+    assert!(available.at(recovery.started + HOST_HUD_SENSOR_MAX_AGE, 8).is_none());
+}
+
+#[test]
 fn w52_hud_sensor_cache_keeps_zero_and_rejects_old_generations() {
     let started = Instant::now();
     let stamp = HostReadStamp { started, wake_epoch: 7 };

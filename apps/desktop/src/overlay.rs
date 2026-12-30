@@ -5634,18 +5634,42 @@ fn hud_copy(toast: &crate::app::Toast, hide_chat_previews: bool) -> (String, Str
     achievement_notifications::format_hud_toast(&title, &body, hide_chat_previews)
 }
 
-fn has_renderable_priority_feedback(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AwardPreemption {
+    ScopedScreenshot,
+    OtherPriority,
+}
+
+fn award_preemption(
     toasts: HudView<'_>, hide_chat_previews: bool, main_now: f64, feedback_only: bool,
-) -> bool {
-    hud_candidates(toasts, feedback_only).any(|toast| {
+) -> Option<AwardPreemption> {
+    let mut preemption = None;
+    for toast in hud_candidates(toasts, feedback_only) {
         if !toast.feedback_priority().survives_quiet()
             || hud_elapsed_ms(toast.until, main_now).is_none()
         {
-            return false;
+            continue;
         }
         let (title, body) = hud_copy(toast, hide_chat_previews);
-        !title.is_empty() || !body.is_empty()
-    })
+        if title.is_empty() && body.is_empty() {
+            continue;
+        }
+        // These two routes passed account/app/launch retirement in refresh_popups.
+        // Explicit failures, anonymous screenshots and other operation feedback
+        // retain the original preemption, even during a screenshot burst.
+        if toast.screenshot_feedback_key().is_none() && !toast.is_admitted_named_screenshot() {
+            return Some(AwardPreemption::OtherPriority);
+        }
+        preemption = Some(AwardPreemption::ScopedScreenshot);
+    }
+    preemption
+}
+
+#[cfg(test)]
+fn has_renderable_priority_feedback(
+    toasts: HudView<'_>, hide_chat_previews: bool, main_now: f64, feedback_only: bool,
+) -> bool {
+    award_preemption(toasts, hide_chat_previews, main_now, feedback_only).is_some()
 }
 
 fn overlay_toast_signature(toasts: HudView<'_>, hide_chat_previews: bool, feedback_only: bool) -> Vec<(String, String, u64, bool)> {
@@ -6643,11 +6667,16 @@ fn content(
         let feedback_only = app.overlay.game.is_some() && suppress_passive_in_drm();
         // A routine achievement must not reserve the only card's space ahead
         // of visible, higher-priority typed feedback. Both skins use this gate.
-        let feedback_preempts_award = award_visible && placement.bounds.is_positive()
-            && (in_game_renderer || !is_odin_session())
-            && has_renderable_priority_feedback(hud_toasts, app.prefs.hide_chat_previews, main_now, feedback_only);
-        let occupied = if feedback_preempts_award {
-            app.overlay.achievement_notifications.yield_to_priority_feedback();
+        let preemption = (award_visible && placement.bounds.is_positive()
+            && (in_game_renderer || !is_odin_session()))
+            .then(|| award_preemption(hud_toasts, app.prefs.hide_chat_previews, main_now, feedback_only))
+            .flatten();
+        let occupied = if let Some(preemption) = preemption {
+            if preemption == AwardPreemption::ScopedScreenshot && app.overlay.game.is_some() {
+                app.overlay.achievement_notifications.yield_to_verified_screenshot_at(Instant::now());
+            } else {
+                app.overlay.achievement_notifications.yield_to_priority_feedback();
+            }
             None
         } else if award_visible {
             app.overlay.achievement_notifications.show_at(&ctx, chrome_t, placement, reduced_motion)
@@ -10290,6 +10319,30 @@ mod overlay_page_tests {
         assert!(!has_renderable_priority_feedback(quiet.allowed(&blank), false, 100.0, true));
         let routine = [Toast::chat_for_test("Critical error", "not typed feedback", 104.5)];
         assert!(!has_renderable_priority_feedback(HudQuiet::default().allowed(&routine), false, 100.0, false));
+    }
+
+    #[test]
+    fn m26o_only_live_scoped_screenshot_success_can_suspend_award() {
+        use crate::app::{ScreenshotNoticeReceipt, Toast};
+        let launch = Instant::now();
+        let ticket = |id, until| Toast::scoped_screenshot_for_test(7, 2, 3, launch,
+            ScreenshotNoticeReceipt::Ticket(std::num::NonZeroU64::new(id).unwrap()),
+            "Saved", "", until);
+        let named = || Toast::scoped_screenshot_for_test(7, 2, 3, launch,
+            ScreenshotNoticeReceipt::AdmittedNamed, "Saved", "private detail", 104.5);
+        let anonymous = || Toast::saved_screenshot_for_test("Saved", "", 104.5);
+        let routine = || Toast::chat_for_test("Saved", "", 104.5);
+        let priority = || Toast::feedback_for_test("Other operation", "", 104.5);
+        let classify = |cards: &[Toast], now| {
+            award_preemption(HudQuiet::default().allowed(cards), true, now, false)
+        };
+        assert_eq!(classify(&[ticket(5, 104.5), ticket(6, 104.75), named(), routine()], 100.0),
+            Some(AwardPreemption::ScopedScreenshot));
+        assert_eq!(classify(&[named(), priority()], 100.0), Some(AwardPreemption::OtherPriority));
+        assert_eq!(classify(&[anonymous(), named()], 100.0), Some(AwardPreemption::OtherPriority));
+        assert_eq!(classify(&[ticket(5, 99.0), routine()], 100.0), None);
+        assert_eq!(classify(&[ticket(5, 104.5)], 99.0), None);
+        assert_eq!(classify(&[ticket(5, 104.5)], 104.5), None);
     }
 
     #[test]

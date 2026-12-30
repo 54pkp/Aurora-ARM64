@@ -126,6 +126,35 @@ mod tests {
     }
 
     #[test]
+    fn m26o_qam_hud_level_sequence_never_revives_a_covered_visit() {
+        use PerfOverlayLevel::{DetailVertical, FpsOnly, FullVertical, HorizontalBar, Off};
+
+        let game_a = session();
+        let game_b = ManagedHudSession { app: 43, playing_revision: 31, game_instance: 32, ..game_a };
+        let resumed_b = ManagedHudSession { wake: game_b.wake + 1, ..game_b };
+        let pane = paint();
+        let original = CoveredHudVisit::new(game_a, pane, Some(6), 10).unwrap();
+
+        for (i, level) in [FpsOnly, HorizontalBar, DetailVertical, FullVertical].into_iter().enumerate() {
+            let frame = 11 + i as u64;
+            let current = CoveredHudVisit::new(game_a, pane, Some(6), frame).unwrap();
+            assert_eq!(preview_level(Some(current), Some(original), Some(level)), None);
+            assert_eq!(preview_level(Some(current), Some(current), Some(level)), Some(level));
+            assert_eq!(state(Some(current), Some(current), None), None);
+            assert_eq!(preview_level(None, Some(current), Some(level)), None, "hidden");
+        }
+
+        let b = CoveredHudVisit::new(game_b, pane, Some(6), 15).unwrap();
+        let resumed = CoveredHudVisit::new(resumed_b, pane, Some(6), 15).unwrap();
+        let reopened_a = CoveredHudVisit::new(game_a, NativeQamPaintScope { visit: pane.visit + 1, ..pane }, Some(6), 16).unwrap();
+        assert_eq!(preview_level(Some(b), Some(original), Some(FullVertical)), None);
+        assert_eq!(preview_level(Some(resumed), Some(b), Some(FullVertical)), None, "same frame, new wake");
+        assert_eq!(preview_level(Some(resumed), Some(resumed), Some(FullVertical)), Some(FullVertical));
+        assert_eq!(preview_level(Some(reopened_a), Some(original), Some(FullVertical)), None, "A→B→A");
+        assert_eq!(state(Some(reopened_a), Some(reopened_a), Some(Off)), Some(CoveredHudState::OffPreference));
+    }
+
+    #[test]
     fn w52_qam_hud_cover_rejects_old_login_game_visit_output_clear_and_reopen() {
         let game = session();
         let screen = paint();

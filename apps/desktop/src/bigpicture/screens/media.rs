@@ -6274,7 +6274,10 @@ impl Gallery {
             return true;
         }
         if self.trim.as_mut().is_some_and(|trim|trim.rail_pointer.cancel_held()) {
-            if matches!(self.trim_scrub, Some(TrimScrubReview::Pending(_))) { self.trim_scrub = None; }
+            // B revokes only the transient drag. The independent scrub worker
+            // still belongs to the previously committed cursor/key. Preserve
+            // that result while draining this input batch and old release.
+            self.trim_child_return_edge = true;
             return true;
         }
         if let Some(trim) = self.trim.take() {
@@ -15907,6 +15910,65 @@ mod tests {
         assert_eq!(pointer.observe(6, view(12), w40_c51_release(31.0)).committed_x, Some(31.0));
         assert!(!pointer.observe(7, view(12), TimelinePointerSample::default()).continuous);
         assert!(!pointer.observe(8, view(12), idle).continuous);
+    }
+
+    #[test]
+    fn w52_trim_back_during_tail_drag_keeps_committed_subsecond_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("aurora_clip_42_431.mp4");
+        std::fs::write(&source, synthetic_movie_ms(431)).unwrap();
+        let visible = entry_stamp(source.file_name().unwrap(),
+            &std::fs::symlink_metadata(&source).unwrap()).unwrap();
+        let opener = clip_trim_action_id();
+        let draft = TrimModalState::open_bound(source, "synthetic".into(), 100, 431,
+            opener, visible).unwrap();
+        let mut gallery = Gallery::default();
+        let mut focus = Default::default();
+        gallery.begin_trim(&mut focus, draft);
+
+        let rect = Rect::from_min_max(pos2(20.0, 30.0), pos2(420.0, 74.0));
+        let geometry = TimelineGeometry::new(rect, rect, 1.5, 1.5).unwrap();
+        let visit = (7, 8, 9);
+        let idle = TimelinePointerSample { live: true, ..Default::default() };
+        let draft = gallery.trim.as_mut().unwrap();
+        assert_eq!(trim_track_ms(rect, rect.left(), 431), Some(0));
+        assert!(draft.place_cursor(37));
+        let committed = draft.scrub_key(visit).unwrap();
+        let range = draft.range;
+        let view = Some(TrimRailView { geometry, owner: visit.0, login_epoch: visit.1,
+            visit: visit.2, source_stamp: committed.source.stamp, scope: Id::new("clip-431"),
+            range, total: 431 });
+        draft.rail_pointer.observe(1, view, idle);
+        assert!(draft.rail_pointer.observe(2, view, w40_c51_press(50.0)).started);
+        let drag = draft.rail_pointer.observe(3, view, TimelinePointerSample {
+            down: true, drag_x: Some(rect.right() + 40.0), ..idle
+        });
+        assert_eq!(trim_track_ms(rect, drag.preview_x.unwrap(), 431), Some(431));
+        assert_eq!(trim_scrub_window(431, 431).unwrap().0.start_ms, 430);
+        assert!(drag.committed_x.is_none());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = oneshot::channel();
+        gallery.trim_scrub = Some(TrimScrubReview::Pending(PendingTrimScrub {
+            key: committed.clone(), cancel: Arc::clone(&cancel), receiver,
+        }));
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(gallery.trim_child_return_edge);
+        assert!(gallery.dismiss_active_dialog_or_fullscreen(), "same input batch cannot go up another level");
+        assert!(!cancel.load(Ordering::Acquire) && !sender.is_closed());
+        assert_eq!(gallery.trim_scrub.as_ref().map(TrimScrubReview::key), Some(&committed));
+        assert!(std::mem::take(&mut gallery.trim_child_return_edge));
+
+        let draft = gallery.trim.as_mut().unwrap();
+        let old_release = draft.rail_pointer.observe(4, None, w40_c51_release(rect.right()));
+        assert!(old_release.blocking && old_release.committed_x.is_none());
+        assert_eq!(draft.cursor_ms, 37);
+        assert_eq!(draft.range, range);
+        assert_eq!(draft.scrub_key(visit).as_ref(), Some(&committed));
+        assert!(gallery.dismiss_active_dialog_or_fullscreen(), "fresh Back exits trim");
+        assert!(gallery.trim.is_none());
+        assert_eq!(gallery.pending_focus, Some(opener));
+        assert!(cancel.load(Ordering::Acquire));
     }
 
     #[test]
