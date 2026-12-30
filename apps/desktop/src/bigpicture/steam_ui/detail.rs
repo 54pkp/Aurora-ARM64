@@ -3186,11 +3186,16 @@ pub(super) fn action_row_footer_select(bp: &BigPicture, ctx: &egui::Context, app
         // target, including another app's row, cannot advertise Select.
         return (!bp.focus.exists(id)).then_some(false);
     }
-    let key = private_ui_id(("detail-secondary-gesture", id, ctx.viewport_id()));
-    Some(ctx.current_pass_index() == 0 && !ctx.will_discard()
-        && bp.focus.reader_visible_focus(ctx) == Some(id)
-        && ctx.data(|d| d.get_temp::<DetailPrimaryGesture>(key).is_some_and(|receipt|
-            receipt.frame == ctx.cumulative_frame_nr() && receipt.visible.is_some())))
+    if ctx.current_pass_index() != 0 || ctx.will_discard()
+        || bp.focus.reader_visible_focus(ctx) != Some(id)
+    {
+        return Some(false);
+    }
+    let viewport = ctx.viewport_id();
+    let key = private_ui_id(("detail-secondary-gesture", id, viewport));
+    let frame = ctx.cumulative_frame_nr_for(viewport);
+    Some(ctx.data(|d| d.get_temp::<DetailPrimaryGesture>(key).is_some_and(|receipt|
+        receipt.frame == frame && receipt.visible.is_some())))
 }
 
 // Like the primary CTA, an intent needs a live visible witness. A secondary
@@ -3257,10 +3262,17 @@ fn w52_detail_footer_select_uses_only_current_focus_and_painted_action() {
     // Force a nonzero real pass before inspecting a default gesture slot.
     let mut initial = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
     textures.finish(&mut initial);
-    let mut frame = |bp: &mut BigPicture, bind: bool, draw: bool| {
-        let mut out = ctx.run_ui(egui::RawInput {
-            screen_rect: Some(screen), focused: true, ..Default::default()
-        }, |ui| {
+    let root = egui::ViewportId::ROOT;
+    let detached = egui::ViewportId::from_hash_of("w52-detached-action");
+    let mut frame = |bp: &mut BigPicture, viewport: egui::ViewportId, bind: bool, draw: bool| {
+        let mut input = egui::RawInput {
+            viewport_id: viewport, screen_rect: Some(screen), focused: true, ..Default::default()
+        };
+        if viewport != root {
+            input.viewports.entry(viewport).or_default().parent = Some(root);
+        }
+        let mut out = ctx.run_ui(input, |ui| {
+            assert_eq!(ui.ctx().viewport_id(), viewport);
             bp.focus.begin(ui, None, false);
             // No promise from the previous frame, even with the same ID.
             assert_eq!(action_row_footer_select(bp, ui.ctx(), app), Some(false));
@@ -3280,9 +3292,11 @@ fn w52_detail_footer_select_uses_only_current_focus_and_painted_action() {
         });
         textures.finish(&mut out);
     };
-    frame(&mut bp, true, true);
-    frame(&mut bp, false, true);
-    frame(&mut bp, false, false);
+    frame(&mut bp, root, true, true);
+    frame(&mut bp, detached, false, false);
+    frame(&mut bp, detached, true, true);
+    frame(&mut bp, root, false, true);
+    frame(&mut bp, root, false, false);
 }
 
 #[test]
