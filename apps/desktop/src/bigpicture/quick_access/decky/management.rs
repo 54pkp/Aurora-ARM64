@@ -1583,6 +1583,62 @@ struct WineCellarDefaultRead {
     reply: WineCellarDefaultReply,
 }
 
+struct CatalogOpener {
+    plugin: Option<controls::RefreshPlugin>,
+    neighbors: Vec<controls::RefreshPlugin>,
+    position: usize,
+}
+
+fn catalog_navigation_rows<'a>(
+    catalog: &'a Catalog,
+    filter: &'a controls::SearchTerms,
+) -> impl Iterator<Item = (Selection, Id)> + 'a {
+    // Follow the renderer: Loader rows, then local-only rows. The shared
+    // visibility check excludes ambiguous and filtered rows from navigation.
+    (0..catalog.entries().len()).map(Selection::Loader)
+        .chain((0..catalog.local.plugins.len()).map(Selection::Local))
+        .filter_map(move |selection| {
+            catalog.visible_plugin_row(selection, filter).map(|id| (selection, id))
+        })
+}
+
+impl CatalogOpener {
+    fn capture(catalog: &Catalog, selected: Selection, filter: &controls::SearchTerms) -> Option<Self> {
+        let mut rows: Vec<_> = catalog_navigation_rows(catalog, filter).enumerate().collect();
+        let position = rows.iter().position(|(_, (selection, _))| *selection == selected)?;
+        let (_, (selected, _)) = rows.remove(position);
+        let capture = |selection| controls::RefreshPlugin::capture(
+            catalog.entries(), &catalog.local, selection,
+        );
+        // Prefer the next former neighbor in a tie, like closing a list item.
+        rows.sort_by_key(|(index, _)| (index.abs_diff(position), *index < position));
+        Some(Self {
+            plugin: capture(selected),
+            neighbors: rows.into_iter().filter_map(|(_, (selection, _))| capture(selection)).collect(),
+            position,
+        })
+    }
+
+    fn target(&self, catalog: &Catalog, filter: &controls::SearchTerms) -> Option<Id> {
+        let existing = self.plugin.iter().chain(&self.neighbors).find_map(|identity| {
+            let selected = identity.resolve(catalog.entries(), &catalog.local)?;
+            catalog.visible_plugin_row(selected, filter)
+        });
+        existing.or_else(|| {
+            // New rows may be the only visible choices after a category or
+            // search change. The old ordinal is a distance hint, not identity.
+            let replaced = self.plugin.as_ref().map(controls::RefreshPlugin::name);
+            catalog_navigation_rows(catalog, filter).enumerate()
+                .filter(|(_, (selected, _))| {
+                    controls::RefreshPlugin::capture(catalog.entries(), &catalog.local, *selected)
+                        .is_some_and(|identity| Some(identity.name()) != replaced)
+                })
+                .min_by_key(|(index, _)| (index.abs_diff(self.position), *index < self.position))
+                .map(|(_, (_, id))| id)
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Management {
     parent: Option<SectionState>,
@@ -1591,8 +1647,8 @@ pub(super) struct Management {
     selected: Option<Selection>,
     list: Option<SectionState>,
     catalog_search: controls::PluginSearch,
-    // Capture on actual entry, never derive an opener from an old ordinal on Back.
-    catalog_opener: Option<controls::RefreshPlugin>,
+    // Captured on actual entry; no remembered row can authorize an action.
+    catalog_opener: Option<CatalogOpener>,
     detail_refresh: Option<DetailRefresh>,
     detail_stage_scope: Option<DetailStageScope>,
     detail_stage_visit: u64,
@@ -3034,13 +3090,29 @@ impl Management {
     }
 
     fn catalog_opener_target(&self) -> Id {
+        self.catalog_return_target(None)
+    }
+
+    fn catalog_return_target(&self, refreshed_row: Option<Id>) -> Id {
         let filter = self.catalog_search.filter();
-        self.catalog.as_ref().and_then(|c| {
-            let selected = self.catalog_opener.as_ref()?.resolve(c.entries(), &c.local)?;
-            c.visible_plugin_row(selected, &filter)
+        self.catalog.as_ref().and_then(|catalog| {
+            refreshed_row.and_then(|row| catalog.visible_row_id(row, &filter))
+                .or_else(|| self.catalog_opener.as_ref()?.target(catalog, &filter))
         }).unwrap_or_else(|| if self.catalog.is_some() && !filter.is_empty() {
             controls::catalog_search_id()
         } else { controls::list_refresh_id() })
+    }
+
+    fn settle_detail_refresh(&mut self, refresh: DetailRefresh) -> DetailRefreshLanding {
+        let fresh = self.catalog.as_ref().map(|catalog| (catalog.entries(), &catalog.local));
+        let landing = refresh.landing(fresh);
+        match landing {
+            DetailRefreshLanding::Detail(selected) => self.selected = Some(selected),
+            DetailRefreshLanding::Catalog(row) => {
+                self.refresh_catalog_return = Some(self.catalog_return_target(Some(row)));
+            }
+        }
+        landing
     }
 
     fn moved_catalog_target(&self, identity: Option<&controls::RefreshPlugin>) -> Id {
@@ -4594,8 +4666,9 @@ impl Management {
     fn select_management_item(&mut self, selected: Selection) -> Navigation {
         self.retire_detail_stage();
         self.wine_cellar_default = None;
-        self.catalog_opener = self.catalog.as_ref().and_then(|c|
-            controls::RefreshPlugin::capture(c.entries(), &c.local, selected));
+        self.catalog_opener = self.catalog.as_ref().and_then(|catalog| {
+            CatalogOpener::capture(catalog, selected, &self.catalog_search.filter())
+        });
         self.selected = Some(selected);
         self.suppress = true;
         Navigation::Focus(BACK)
@@ -4756,18 +4829,11 @@ impl Management {
                     return Some(Navigation::Back);
                 }
                 if loader_done && let Some(refresh) = self.detail_refresh.take() {
-                    let fresh = self.catalog.as_ref().map(|c| (c.entries(), &c.local));
-                    match refresh.landing(fresh) {
-                        DetailRefreshLanding::Detail(selected) => {
-                            self.selected = Some(selected);
+                    match self.settle_detail_refresh(refresh) {
+                        DetailRefreshLanding::Detail(_) => {
                             focus = Some(controls::detail_refresh_id());
                         }
-                        DetailRefreshLanding::Catalog(row) => {
-                            let target = self.catalog.as_ref().and_then(|catalog| {
-                                let filter = self.catalog_search.filter();
-                                catalog.visible_row_id(row, &filter)
-                            }).unwrap_or_else(controls::list_refresh_id);
-                            self.refresh_catalog_return = Some(target);
+                        DetailRefreshLanding::Catalog(_) => {
                             // The owner of SectionState restores the saved list
                             // on this transition, with no newly activated row.
                             return Some(Navigation::Back);
@@ -5596,6 +5662,73 @@ mod refresh_return_tests {
         assert_eq!((section.scroll.pos, section.scroll.target), (83.0, 83.0));
         assert!(!section.focus.by_pointer && section.steam_manual_row.is_none());
         assert!(page.catalog_opener.is_none() && page.selected.is_none() && !page.has_in_flight());
+    }
+
+    #[test]
+    fn filtered_detail_back_prefers_next_surviving_neighbor_after_reorder() {
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.catalog = Some(catalog(&["Visible left", "Opener", "Visible right"]));
+        section.scroll.pos = 91.0;
+        section.scroll.target = 280.0;
+        page.select_management_item(Selection::Loader(1));
+        page.remember_list(&mut section);
+
+        page.catalog = Some(catalog(&["Visible right", "Visible left", "Opener"]));
+        page.catalog_search = controls::PluginSearch::fixture("visible");
+        let next = Selection::Loader(0).id(page.catalog.as_ref().unwrap());
+        assert!(page.back(&mut section));
+        assert_eq!(section.focus.current, next);
+        assert_eq!((section.scroll.pos, section.scroll.target), (91.0, 91.0));
+        assert!(page.selected.is_none() && page.review.is_none() && !page.has_in_flight());
+    }
+
+    #[test]
+    fn pending_detail_refresh_uses_nearest_eligible_row_after_opener_disappears() {
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.catalog = Some(catalog(&["Left", "Opener", "Duplicate", "Right"]));
+        section.scroll.pos = 120.0;
+        section.scroll.target = 280.0;
+        section.steam_manual_row = Selection::Loader(1).id(page.catalog.as_ref().unwrap());
+        page.select_management_item(Selection::Loader(1));
+        page.remember_list(&mut section);
+
+        let selected = page.selected.take().unwrap();
+        let before = page.catalog.take().unwrap();
+        page.detail_refresh = Some(DetailRefresh {
+            plugin: RefreshPlugin::capture(before.entries(), &before.local, selected),
+            stay_in_detail: true,
+        });
+        assert!(page.back(&mut section));
+        page.catalog = Some(catalog(&["Right", "Duplicate", "Left", "Duplicate"]));
+        let nearest = Selection::Loader(2).id(page.catalog.as_ref().unwrap());
+        let refresh = page.detail_refresh.take().unwrap();
+        assert!(matches!(page.settle_detail_refresh(refresh), DetailRefreshLanding::Catalog(_)));
+        assert!(page.back(&mut section));
+        assert_eq!(section.focus.current, nearest);
+        assert_eq!((section.scroll.pos, section.scroll.target), (120.0, 120.0));
+        assert!(section.steam_manual_row.is_none());
+        assert!(page.selected.is_none() && page.catalog_opener.is_none() && page.review.is_none());
+    }
+
+    #[test]
+    fn detail_back_reaches_local_only_row_in_new_filtered_projection() {
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.catalog = Some(catalog(&["First", "Opener"]));
+        page.select_management_item(Selection::Loader(1));
+        page.remember_list(&mut section);
+
+        page.catalog.as_mut().unwrap().local.plugins.push(plugin("Local tools", "1"));
+        page.catalog_search = controls::PluginSearch::fixture("local tools");
+        let local_row = Selection::Local(2).id(page.catalog.as_ref().unwrap());
+        assert!(page.back(&mut section));
+        assert_eq!(section.focus.current, local_row);
+        assert!(page.selected.is_none() && page.grants.review.is_none());
     }
 
     #[test]
