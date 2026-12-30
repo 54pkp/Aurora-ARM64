@@ -211,6 +211,7 @@ impl WakeRawTouches {
         let mut cancel = Vec::new();
         let mut cancelled_keys = Vec::new();
         let closed = blocked && !self.was_blocked;
+        let was_blocked = self.was_blocked;
         self.was_blocked = blocked;
         let mut had_active_pointer = false;
         if changed || closed {
@@ -318,58 +319,58 @@ impl WakeRawTouches {
             }
         });
         if retired_batch || blocked {
-            for event in events.iter() {
-                if let Event::PointerButton { button, pressed, .. } = event {
+            // winit projects touch only as Primary, movement, and Gone.
+            // A Secondary edge in an already-open viewport is independent,
+            // but still needs a fresh down in this viewport before release.
+            let preserve_secondary = retired_batch && !blocked && !changed && !was_blocked;
+            let mut had_pointer = false;
+            let mut admitted_secondary = false;
+            events.retain(|event| match event {
+                Event::PointerButton { button, pressed, .. } => {
                     let (button, pressed) = (*button, *pressed);
+                    if preserve_secondary && button == egui::PointerButton::Secondary {
+                        let admitted = self.track_ready_pointer_button(button, pressed);
+                        admitted_secondary |= admitted;
+                        return admitted;
+                    }
+
+                    had_pointer = true;
+                    self.active_pointer_buttons.retain(|b| *b != button);
                     if pressed {
-                        self.active_pointer_buttons.retain(|b| *b != button);
                         if !self.fenced_pointer_buttons.contains(&button) {
                             self.fenced_pointer_buttons.push(button);
                         }
                     } else {
-                        self.active_pointer_buttons.retain(|b| *b != button);
                         self.fenced_pointer_buttons.retain(|b| *b != button);
                     }
+                    false
                 }
-            }
-            if retired_batch {
-                // The projected primary pointer may correspond to any finger in
-                // a multi-contact raw batch. Retire that projection together.
-                events.retain(|e| !matches!(e, Event::PointerButton { .. } | Event::PointerMoved(_)));
+                Event::PointerMoved(_) => {
+                    // There is no reliable source tag on a projected move.
+                    had_pointer = true;
+                    false
+                }
+                _ => true,
+            });
+            if admitted_secondary {
+                // Retire the ambiguous position before the fresh button sets
+                // its own position; do not erase the admitted mouse position.
+                events.insert(0, Event::PointerGone);
+            } else if (retired_batch || had_pointer)
+                && !(preserve_secondary
+                    && self.active_pointer_buttons.contains(&egui::PointerButton::Secondary))
+            {
+                // An ambiguous touch-only move must not cancel a currently
+                // held independent right click in egui.
                 events.push(Event::PointerGone);
-            } else {
-                let had_pointer = events
-                    .iter()
-                    .any(|e| matches!(e, Event::PointerButton { .. } | Event::PointerMoved(_)));
-                events.retain(|e| !matches!(e, Event::PointerButton { .. } | Event::PointerMoved(_)));
-                if had_pointer {
-                    events.push(Event::PointerGone);
-                }
             }
         } else {
             let mut pointer_retired = false;
             events.retain(|event| {
                 let Event::PointerButton { button, pressed, .. } = event else { return true; };
-                let (button, pressed) = (*button, *pressed);
-                if pressed {
-                    self.fenced_pointer_buttons.retain(|b| *b != button);
-                    if !self.active_pointer_buttons.contains(&button) {
-                        self.active_pointer_buttons.push(button);
-                    }
-                    true
-                } else if self.fenced_pointer_buttons.contains(&button) {
-                    self.fenced_pointer_buttons.retain(|b| *b != button);
-                    pointer_retired = true;
-                    false
-                } else if self.active_pointer_buttons.contains(&button) {
-                    self.active_pointer_buttons.retain(|b| *b != button);
-                    true
-                } else if self.retired {
-                    pointer_retired = true;
-                    false
-                } else {
-                    true
-                }
+                let admitted = self.track_ready_pointer_button(*button, *pressed);
+                pointer_retired |= !admitted;
+                admitted
             });
             if pointer_retired
                 && !events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }))
@@ -378,6 +379,24 @@ impl WakeRawTouches {
             }
         }
         events.extend(cancel);
+    }
+
+    fn track_ready_pointer_button(&mut self, button: egui::PointerButton, pressed: bool) -> bool {
+        if pressed {
+            self.fenced_pointer_buttons.retain(|b| *b != button);
+            if !self.active_pointer_buttons.contains(&button) {
+                self.active_pointer_buttons.push(button);
+            }
+            true
+        } else if self.fenced_pointer_buttons.contains(&button) {
+            self.fenced_pointer_buttons.retain(|b| *b != button);
+            false
+        } else if self.active_pointer_buttons.contains(&button) {
+            self.active_pointer_buttons.retain(|b| *b != button);
+            true
+        } else {
+            !self.retired
+        }
     }
 }
 
@@ -653,6 +672,135 @@ mod tests {
         fence.filter(stamp, false, &mut events);
         assert!(events.iter().all(|e| matches!(e, Event::PointerGone | Event::Touch { phase: TouchPhase::Cancel, .. })));
         assert!(events.iter().any(|e| matches!(e, Event::Touch { id: TouchId(99), phase: TouchPhase::Cancel, .. })));
+    }
+
+    #[test]
+    fn w53_wake_late_touch_does_not_consume_fresh_secondary() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+        let ctx = egui::Context::default();
+        let (tx, rx) = watch::channel(InputStamp::default());
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, Input(rx)));
+        Input::install_output_gate(&ctx);
+
+        let touch_pos = egui::pos2(24.0, 48.0);
+        let card_pos = egui::pos2(140.0, 100.0);
+        let card = egui::Rect::from_center_size(card_pos, egui::vec2(80.0, 60.0));
+        let touch = |id, phase| Event::Touch {
+            device_id: TouchDeviceId(7),
+            id: TouchId(id),
+            phase,
+            pos: touch_pos,
+            force: None,
+        };
+        let button = |button, pressed| Event::PointerButton {
+            button,
+            pressed,
+            pos: card_pos,
+            modifiers: Modifiers::NONE,
+        };
+        let secondary = |pressed| button(PointerButton::Secondary, pressed);
+        let primary = |pressed| button(PointerButton::Primary, pressed);
+        let frame = |events| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 240.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            Input::filter_wake_touches(&ctx, &mut raw, Input::output_blocked(&ctx));
+            let filtered = raw.events.clone();
+            let mut clicks = (false, false);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let response = ui.interact(card, egui::Id::new("wake-secondary-card"), egui::Sense::click());
+                clicks = (response.clicked_by(PointerButton::Primary), response.secondary_clicked());
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            (filtered, clicks)
+        };
+
+        assert_eq!(
+            frame(vec![touch(1, TouchPhase::Start), touch(2, TouchPhase::Start)]).1,
+            (false, false)
+        );
+        tx.send_modify(|s| s.invalidate(Action::PrepareForSleep));
+        assert!(Input::output_blocked(&ctx));
+        assert_eq!(frame(vec![]).1, (false, false));
+        tx.send_modify(|s| s.invalidate(Action::Resume));
+        let wake = Input::current_stamp(&ctx).unwrap();
+        Input::output_cleanup(&ctx, wake);
+        assert!(Input::output_blocked(&ctx));
+        let (blocked, clicks) = frame(vec![secondary(true), secondary(false)]);
+        assert!(blocked.iter().all(|e| matches!(e, Event::PointerGone)));
+        assert_eq!(clicks, (false, false));
+        Input::output_witness(&ctx, wake, true, false);
+        assert!(!Input::output_blocked(&ctx));
+        assert_eq!(frame(vec![]).1, (false, false));
+
+        // Backend projection: Touch End, ambiguous Primary release, Gone.
+        // A complete independent right click in the same batch must fire once.
+        let (end, clicks) = frame(vec![
+            touch(1, TouchPhase::End),
+            primary(false),
+            Event::PointerGone,
+            primary(true),
+            secondary(true),
+            secondary(false),
+        ]);
+        assert!(end.iter().all(|e| matches!(
+            e,
+            Event::PointerGone | Event::PointerButton { button: PointerButton::Secondary, .. }
+        )));
+        assert_eq!(clicks, (false, true));
+        assert_eq!(frame(vec![primary(false), secondary(false)]).1, (false, false));
+
+        let (moved, clicks) = frame(vec![
+            touch(2, TouchPhase::Move),
+            Event::PointerMoved(touch_pos),
+            secondary(true),
+        ]);
+        assert!(moved.contains(&secondary(true)));
+        assert!(!moved.iter().any(|e| matches!(e, Event::PointerMoved(_) | Event::Touch { phase: TouchPhase::Move, .. })));
+        assert_eq!(clicks, (false, false));
+
+        let (old_only, clicks) = frame(vec![
+            touch(2, TouchPhase::Move),
+            Event::PointerMoved(touch_pos),
+        ]);
+        assert!(old_only.is_empty(), "the old touch must not clear the held mouse position");
+        assert_eq!(clicks, (false, false));
+
+        // Another viewport cannot borrow the root's fresh press witness.
+        let mut other = egui::RawInput {
+            viewport_id: egui::ViewportId::from_hash_of("other-wake-viewport"),
+            events: vec![touch(2, TouchPhase::Move), secondary(false)],
+            ..Default::default()
+        };
+        Input::filter_wake_touches(&ctx, &mut other, Input::output_blocked(&ctx));
+        assert!(!other.events.contains(&secondary(false)));
+        assert_eq!(
+            frame(vec![touch(2, TouchPhase::Move), secondary(false)]).1,
+            (false, true)
+        );
+        assert_eq!(frame(vec![touch(2, TouchPhase::End), secondary(false)]).1, (false, false));
+        assert_eq!(frame(vec![]).1, (false, false));
+
+        // A new generation must still fence held/right-button tails.
+        assert_eq!(frame(vec![secondary(true)]).1, (false, false));
+        tx.send_modify(|s| s.invalidate(Action::PrepareForSleep));
+        let (sleep, clicks) = frame(vec![touch(2, TouchPhase::Move), secondary(false)]);
+        assert!(!sleep.contains(&secondary(false)));
+        assert_eq!(clicks, (false, false));
+        tx.send_modify(|s| s.invalidate(Action::Resume));
+        let wake2 = Input::current_stamp(&ctx).unwrap();
+        Input::output_cleanup(&ctx, wake2);
+        Input::output_witness(&ctx, wake, true, false);
+        assert!(Input::output_blocked(&ctx));
+        let (next, clicks) = frame(vec![touch(2, TouchPhase::End), secondary(true), secondary(false)]);
+        assert!(!next.contains(&secondary(true)) && !next.contains(&secondary(false)));
+        assert_eq!(clicks, (false, false));
     }
 
     #[test]
