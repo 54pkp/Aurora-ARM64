@@ -1201,6 +1201,12 @@ impl QuickRowsLayout {
         reason_notes: [Vec<QuickReasonGalley>; 4],
         mut radio_notes: [Option<QuickReasonGalley>; 2],
     ) -> Self {
+        // Keep official BT-off geometry exactly stock. Only the actual,
+        // actionable expanded Bluetooth routes justify denser spacing.
+        // This does not change any readback, permission or note visibility.
+        let expanded_bluetooth = bluetooth_navigation_visible(model, availability);
+        let section_gap = if expanded_bluetooth { panel_paint::QUICK_EXPANDED_SECTION_GAP_CSS }
+            else { panel_paint::SECTION_GAP_CSS };
         let enabled = [
             model.brightness_pct.is_some(),
             model.volume_pct.is_some() || availability.audio_navigation_available,
@@ -1210,8 +1216,8 @@ impl QuickRowsLayout {
             model.bluetooth_enabled.is_some() && availability.bluetooth_disabled.is_none(),
             model.night_mode.is_some() && availability.night_mode_disabled.is_none(),
             model.auto_scale_ui.is_some() && availability.auto_scale_disabled.is_none(),
-            bluetooth_navigation_visible(model, availability),
-            bluetooth_navigation_visible(model, availability),
+            expanded_bluetooth,
+            expanded_bluetooth,
             availability.adaptive.is_some_and(|view| view.on.is_some() && view.disabled.is_none()),
         ];
         let mut headers = [Rect::NOTHING; 4];
@@ -1232,6 +1238,7 @@ impl QuickRowsLayout {
                 if matches!(index, 8 | 9) && !enabled[index] { continue; }
                 if index == 10 && availability.adaptive.is_none() { continue; }
                 let height = if index < 3 { panel_paint::SLIDER_ROW_HEIGHT_CSS }
+                    else if matches!(index, 8 | 9) { panel_paint::QUICK_BT_NAV_ROW_HEIGHT_CSS }
                     else { panel_paint::TOGGLE_ROW_HEIGHT_CSS };
                 let rect = Rect::from_min_max(
                     egui::pos2(pane.left(), y),
@@ -1248,18 +1255,18 @@ impl QuickRowsLayout {
                     place_quick_reason(&mut notes, &mut y, span, s, note);
                 }
             }
-            let next_stock_section = y + panel_paint::SECTION_GAP_CSS * s;
+            let next_section = y + section_gap * s;
             if !group.is_empty() {
-                // A single short reason fits between stock groups. At high
-                // zoom or in a narrow pane reserve the complete measured
-                // text, without hiding it or overlapping the next header.
+                // A short reason may fit in the group gap. At high zoom or
+                // with a narrow pane always reserve its full measured height,
+                // without clipping it or overlapping the next header.
                 y += 3.0 * s;
                 for galley in group {
                     place_quick_reason(&mut notes, &mut y, span, s, galley);
                 }
             }
             if section != 3 {
-                y = y.max(next_stock_section);
+                y = y.max(next_section);
             }
         }
         Self { headers, rows, notes, end: y }
@@ -3292,6 +3299,109 @@ mod tests {
         h.focus.current = Some(row_id("system-wifi"));
         assert_eq!(h.frame(0.0, None, true, false).2, None);
         assert!(!h.focus.exists(row_id("system-wifi")));
+    }
+
+    #[test]
+    fn m27i_qam_expanded_radio_rows_keep_guard_and_reach_auto_scale_at_uiw107_geometry() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            let guard = t!("Wi-Fi changes blocked while SSH is active");
+            let mut h = RevealHarness::new(true, 590.0, 425.0);
+            h.model.wifi_enabled = Some(true);
+            h.model.bluetooth_enabled = Some(true);
+            h.availability.airplane_disabled = Some(guard);
+            h.availability.wifi_disabled = Some(guard);
+            h.availability.bluetooth_disabled = None;
+            h.availability.bluetooth_navigation_available = true;
+            h.availability.auto_scale_disabled = None;
+            let [add, options] = [BluetoothSettingsEntry::AddDevice, BluetoothSettingsEntry::Options];
+            let night = row_id("night-mode");
+            let auto = row_id("auto-scale-ui");
+            for (scale, width) in [(1.0, 300.0), (1.42, 425.0), (1.42 * 1.30, 425.0), (1.5, 235.0)] {
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let pane = Rect::from_min_max(egui::pos2(1920.0 - width, 57.0), egui::pos2(1920.0, 1021.0));
+                    let viewport = Rect::from_min_max(pane.min, egui::pos2(pane.right(),
+                        pane.bottom() - panel_paint::BOTTOM_SAFE_PAD_CSS * scale));
+                    let span = panel_paint::qam_content_span(pane, scale);
+                    let start = pane.top() + panel_paint::BODY_TOP_CSS * scale;
+                    let measure = |model: &QuickSettingsSectionsModel| QuickRowsLayout::measured(
+                        ui.painter(), pane, span, start, scale, model, h.availability,
+                        quick_level_reasons(model, h.availability));
+                    let on = measure(&h.model);
+                    let mut model_off = h.model;
+                    model_off.bluetooth_enabled = Some(false);
+                    let off = measure(&model_off);
+                    assert!(off.rows[8].is_none() && off.rows[9].is_none());
+                    // The public official BT-off scene has neither these
+                    // navigation links nor a platform-specific SSH warning.
+                    // Keep its original geometry as an independent fixture.
+                    let stock_availability = QuickSettingsAvailability {
+                        airplane_disabled: None, wifi_disabled: None, ..h.availability
+                    };
+                    let stock = QuickRowsLayout::measured(ui.painter(), pane, span, start, scale,
+                        &model_off, stock_availability, quick_level_reasons(&model_off, stock_availability));
+                    assert!(stock.notes.is_empty());
+                    let stock_auto = stock.rows[7].unwrap().rect;
+                    assert!(((stock_auto.top() - pane.top()) / scale - 558.0).abs() < 0.01);
+                    assert!((stock_auto.height() / scale - panel_paint::TOGGLE_ROW_HEIGHT_CSS).abs() < 0.01);
+                    assert!((off.headers[1].top() - off.rows[0].unwrap().rect.bottom()
+                        - panel_paint::SECTION_GAP_CSS * scale).abs() < 0.01);
+                    assert!((on.headers[1].top() - on.rows[0].unwrap().rect.bottom()
+                        - panel_paint::QUICK_EXPANDED_SECTION_GAP_CSS * scale).abs() < 0.01);
+                    for idx in [8, 9] {
+                        let r = on.rows[idx].unwrap();
+                        assert!(r.enabled);
+                        assert!((r.rect.height() - panel_paint::QUICK_BT_NAV_ROW_HEIGHT_CSS * scale).abs() < 0.01);
+                        assert_eq!(r.rect.width(), pane.width());
+                    }
+                    assert_eq!(on.notes.len(), 1);
+                    let (note, galley) = &on.notes[0];
+                    assert_eq!(galley.text(), format!("{} / {}: {}", t!("Airplane mode"), t!("Wi-Fi"), t!("SSH safety guard")));
+                    assert!(!galley.elided && galley.size().x <= note.width() + 1.0);
+                    assert!(note.top() >= on.rows[4].unwrap().rect.bottom());
+                    assert!(note.bottom() <= on.rows[5].unwrap().rect.top());
+                    assert!(!on.rows[3].unwrap().enabled && !on.rows[4].unwrap().enabled);
+                    assert_eq!(on.neighbor(add.id(), Dir::Down, viewport).unwrap().id, options.id());
+                    assert_eq!(on.neighbor(options.id(), Dir::Down, viewport).unwrap().id, night);
+                    assert_eq!(on.neighbor(night, Dir::Down, viewport).unwrap().id, auto);
+                    assert_eq!(on.neighbor(auto, Dir::Up, viewport).unwrap().id, night);
+                    let row = on.rows[7].unwrap().rect;
+                    if (scale - 1.42_f32).abs() < 0.001 {
+                        assert!(viewport.contains_rect(row), "ordinary UIW107 full-width Auto row fits above footer");
+                    }
+                    // Zoomed/narrow layouts may scroll; their actual Auto row
+                    // remains the reveal target, not a clipped or hidden item.
+                    assert!(row.height() <= viewport.height());
+                    assert!(on.end >= row.bottom());
+                }).textures_delta.clear();
+            }
+
+            // Real focus reveal at a short, enlarged viewport. A coalesced A
+            // during scroll must not trigger the Auto action or radio writes.
+            h.scale = 1.5;
+            h.viewport = Rect::from_min_size(egui::pos2(300.0, 100.0), vec2(300.0, 210.0 * h.scale));
+            ui::install_fonts(&h.ctx);
+            let mut night_top = 0.0;
+            h.ctx.run_ui(egui::RawInput::default(), |ui| {
+                let span = panel_paint::qam_content_span(h.viewport, h.scale);
+                let layout = QuickRowsLayout::measured(ui.painter(), h.viewport, span, h.viewport.top(),
+                    h.scale, &h.model, h.availability, quick_level_reasons(&h.model, h.availability));
+                night_top = (layout.rows[6].unwrap().rect.top() - h.viewport.top()) / h.scale;
+            }).textures_delta.clear();
+            let scroll = (night_top - 150.0).max(0.0);
+            h.focus.current = Some(night);
+            assert_eq!(h.frame(scroll, None, false, false).2, None);
+            assert!(h.focus.exists(night));
+            assert!(!h.focus.exists(auto));
+            let (offer, settled, intent) = h.frame(scroll, Some(Dir::Down), true, false);
+            let (id, target) = offer.expect("expanded radio page still reveals the Auto row");
+            assert_eq!((id, settled, intent), (auto, false, None));
+            let bottom_scroll = (target.bottom() - h.viewport.height()) / h.scale + 2.0;
+            assert_eq!(h.frame(bottom_scroll, None, true, false), (None, true, None));
+            assert_eq!(h.focus.current, Some(auto));
+        });
     }
 
     #[test]
