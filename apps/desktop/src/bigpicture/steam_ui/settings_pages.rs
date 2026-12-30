@@ -3586,30 +3586,62 @@ mod row_renderer {
         assert!(!keyboard_layout_group_heading(t!("Trackpad Input"), automatic));
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
+        // Classification above exercises the current locale. Geometry below
+        // uses the stable stock copy, shaped in the real installed UI fonts.
+        let title = "Active Keyboards";
+        let automatic = "Automatic (language and input field)";
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
-            for s in [1.0,1.25,1.42,1.5] {
-                for pct in [100,125,150] {
-                    for width in [210.0,720.0] {
-                        let text = settings_paint::text_scale_factor(pct);
-                        let band = settings_paint::section_subheader_rect(pos2(8.0,8.0),width,s,false);
-                        let explicit = KeyboardLayoutHeading::measure(ui.painter(),band,s,text,&title,"");
+            let painter = ui.painter();
+            for s in [1.0, 1.25, 1.42, 1.5] {
+                for pct in [100, 125, 150] {
+                    let text = settings_paint::text_scale_factor(pct);
+                    let title_line = painter.layout_no_wrap(
+                        title.to_owned(),
+                        settings_paint::with_text_scale(w::font_medium(16.0 * s), text),
+                        SpPalette::FIELD_LABEL,
+                    );
+                    let note_line = painter.layout_no_wrap(
+                        automatic.to_owned(),
+                        settings_paint::with_text_scale(w::font(12.0 * s), text),
+                        steam_skin_settings::COLOR_SETTING_SECONDARY,
+                    );
+                    let inline_width = title_line.size().x + 12.0 * s + note_line.size().x;
+                    let below_fit = inline_width.floor() - 2.0;
+                    let above_fit = inline_width.ceil() + 2.0;
+                    // A nominal 720-point column can be too small when both
+                    // scales are raised. Keep it, and test a genuinely wide
+                    // column plus both sides of the shaped width boundary.
+                    for width in [210.0, 720.0, 960.0, below_fit, above_fit] {
+                        let band = settings_paint::section_subheader_rect(pos2(8.0, 8.0), width, s, false);
+                        let explicit = KeyboardLayoutHeading::measure(painter, band, s, text, title, "");
                         assert!(explicit.note.is_none());
-                        let shown = KeyboardLayoutHeading::measure(ui.painter(),band,s,text,&title,automatic);
-                        let (at,g) = shown.note.as_ref().unwrap();
+                        let shown = KeyboardLayoutHeading::measure(painter, band, s, text, title, automatic);
+                        let (at, g) = shown.note.as_ref().unwrap();
                         assert!(!g.elided && !shown.title.1.elided);
-                        if at.x > shown.title.0.x {
+                        assert_eq!(g.text(), automatic);
+                        assert_eq!(shown.title.1.text(), title);
+                        let inline = at.x > shown.title.0.x;
+                        let height_fits = note_line.size().y + 8.0 * s <= explicit.band.height();
+                        assert_eq!(inline, width >= inline_width && height_fits,
+                            "scale={s}, text={pct}%, width={width}, required={inline_width}, height_fits={height_fits}");
+                        if inline {
                             assert!(at.x >= shown.title.0.x + shown.title.1.size().x + 12.0 * s);
+                            assert_eq!(g.rows.len(), 1);
                             assert_eq!(shown.band, explicit.band);
                         } else {
                             assert!(at.y >= shown.title.0.y + shown.title.1.size().y);
                         }
-                        if width == 720.0 {
-                            assert!(at.x > shown.title.0.x, "wide body keeps the stock one-line band");
+                        if width == 960.0 || (width == 720.0 && pct == 100) {
+                            assert!(inline, "wide body keeps the stock one-line band");
                         }
+                        if width == 210.0 || width == below_fit {
+                            assert!(!inline, "insufficient measured width stacks the full note");
+                        }
+                        assert!(at.y >= shown.band.top());
                         assert!(at.y + g.size().y <= shown.band.bottom());
-                        assert!(g.size().x <= shown.band.width()+0.5);
+                        assert!(g.size().x <= shown.band.width() + 0.5);
                         assert!(shown.band.bottom() >= explicit.band.bottom());
-                        shown.paint(ui.painter());
+                        shown.paint(painter);
                     }
                 }
             }
@@ -8980,7 +9012,13 @@ mod columns {
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
                     "--skip", "--no-auto-login"])
-                .env(CHILD, "1").output().expect("launch offline Settings fixture");
+                // The real SteamApp and Settings renderer share the child
+                // test thread. ARM debug frames can exceed libtest's default
+                // stack before reaching any focus or action assertion.
+                .env(CHILD, "1")
+                .env("RUST_MIN_STACK", "8388608")
+                .output()
+                .expect("launch offline Settings fixture");
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
             return;
