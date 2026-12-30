@@ -295,6 +295,9 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Embedded(page, arg) if page == super::shortcuts::DETAIL_ROUTE => super::shortcuts::shortcut_detail_page(bp, ui, f, top, arg.as_deref()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::Embedded(page, arg) if page == hub_reader::ROUTE => hub_reader::draw(bp, ui, f, arg.as_deref()),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::Embedded(page, None) if page == super::steam_ui::detail::DETAIL_ENTRY_ROUTE =>
+            super::steam_ui::detail::entry_page(bp,ui,f,top),
         Page::Embedded(page, arg) => embedded(bp, ui, f, &page, arg.as_deref()),
         Page::Video(id, i) => video_page(bp, ui, f, id, i),
         Page::Install(id) => install_page(bp, ui, f, top, id),
@@ -11761,8 +11764,46 @@ pub(crate) fn apply_game_detail_action(
         }
         current.cancel_scope
     } else { None };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if action == GameDetailAction::PrimaryCta && original_cancel.is_none()
+        && let Some((copy, _)) = native_detail_play_copy(bp,ui,f,id)
+        && let Some(Ok(rows)) = with_library(f.app,f.actions,|lib,cx| lib.launch_args_for(id).detail_entry_choices(cx.state,&copy))
+        && rows.len() > 1 {
+        super::steam_ui::detail::open_entry_page(bp,ui,f,id,rows);
+        return;
+    }
     dispatch_game_detail_action(bp, ui, f, id, action, original_cancel);
 }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn native_detail_play_copy(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, id: AppId)
+    -> Option<(model::InstalledGame, Option<local::odin_storage::LibraryId>)> {
+    if bp.page() != Page::Game(id) || !bp.is_steam_skin() || bp.in_game() || f.app.demo || f.app.exiting
+        || !detail_catalog_license(&f.app.state, id) || is_soundtrack_app(&f.app.state, &f.app.local, id)
+        || !super::steam_ui::detail::family_primary_release_current(bp,ui,f,id,false) { return None; }
+    let copy = bp.installation(f.app,id)?.clone();
+    let action = with_library(f.app,f.actions,|lib,cx| lib.detail_action_for_copy(cx,id,Some(&copy)))?;
+    let action = reconcile_detail_download_action(action,&f.app.state,id,Some(&copy));
+    if action != MainAction::Play || detail_game_button(bp.in_game(),f.app.state.playing,id,action) != GameButton::Normal {
+        return None;
+    }
+    let volume = bp.slot.volume_for_action(f.app,id,action).ok()?;
+    Some((copy,volume))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::bigpicture) fn submit_detail_entry(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, id: AppId, entry: client::LaunchArgs,
+) {
+    let Some((copy,volume)) = native_detail_play_copy(bp,ui,f,id) else {
+        f.actions.push(extensions::Action::Toast(t!("Game is unavailable").into()));
+        return;
+    };
+    with_library(f.app,f.actions,|lib,cx| {
+        lib.run_copy_action_with_entry(cx,id,Some(copy),volume,Some(entry));
+    });
+}
+
 
 fn dispatch_game_detail_action(
     bp: &mut BigPicture,
