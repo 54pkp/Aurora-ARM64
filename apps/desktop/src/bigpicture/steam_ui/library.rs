@@ -17478,7 +17478,7 @@ fn w52_library_custom_cover_resize_replace_neighbor_and_reset_keep_exact_pixels(
     const STOCK: &str = "https://cover-fixture.invalid/library_600x900.jpg";
     const OLD: &str = "file:///aurora-local-art/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png";
     const NEW: &str = "file:///aurora-local-art/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png";
-    struct Loader(AtomicU8);
+    struct Loader(AtomicU8, [egui::TextureId; 3]);
     impl egui::load::TextureLoader for Loader {
         fn id(&self) -> &str { "w52-library-custom-cover-fixture" }
         fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions,
@@ -17486,14 +17486,14 @@ fn w52_library_custom_cover_resize_replace_neighbor_and_reset_keep_exact_pixels(
         {
             use egui::load::{LoadError, TexturePoll, SizedTexture};
             let url = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
-            let id = match (url, self.0.load(Relaxed)) {
+            let slot = match (url, self.0.load(Relaxed)) {
                 (STOCK, 5) | (OLD, 2) | (NEW, 3) => return Ok(TexturePoll::Pending { size: None }),
-                (STOCK, _) => 101,
-                (OLD, _) => 102,
-                (NEW, _) => 103,
+                (STOCK, _) => 0,
+                (OLD, _) => 1,
+                (NEW, _) => 2,
                 _ => return Err(LoadError::NotSupported),
             };
-            Ok(TexturePoll::Ready { texture: SizedTexture { id: egui::TextureId::User(id),
+            Ok(TexturePoll::Ready { texture: SizedTexture { id: self.1[slot],
                 size: vec2(280.0, 420.0) } })
         }
         fn forget(&self, _: &str) {}
@@ -17509,8 +17509,35 @@ fn w52_library_custom_cover_resize_replace_neighbor_and_reset_keep_exact_pixels(
             _ => false,
         }
     }
+    // Model the renderer boundary, not just an opaque user texture ID. Consume
+    // each ordered upload before checking the painted shape; retire frees after.
+    fn upload(delta: &mut egui::TexturesDelta, resident: &mut std::collections::HashMap<egui::TextureId, Arc<egui::ColorImage>>) {
+        for (id, patches) in std::mem::take(&mut delta.set) {
+            for patch in patches {
+                let egui::ImageData::Color(pixels) = patch.image;
+                if let Some([x, y]) = patch.pos {
+                    let image = Arc::make_mut(resident.get_mut(&id).expect("patch without upload"));
+                    let [w, h] = pixels.size;
+                    assert!(x + w <= image.width() && y + h <= image.height());
+                    let stride = image.width();
+                    for row in 0..h {
+                        let dst = (y + row) * stride + x;
+                        image.pixels[dst..dst + w].copy_from_slice(&pixels.pixels[row * w..(row + 1) * w]);
+                    }
+                } else {
+                    resident.insert(id, pixels);
+                }
+            }
+        }
+    }
     let ctx = egui::Context::default();
-    let loader = Arc::new(Loader(AtomicU8::new(0)));
+    let sources = [30, 90, 150].map(|seed| egui::ColorImage::new([280, 420],
+        (0..280 * 420).map(|i| Color32::from_rgb(seed, (i % 280) as u8, (i / 280) as u8)).collect()));
+    let handles: [egui::TextureHandle; 3] = std::array::from_fn(|i| ctx.load_texture(
+        [STOCK, OLD, NEW][i], sources[i].clone(), egui::TextureOptions::NEAREST));
+    let ids = handles.each_ref().map(|handle| handle.id());
+    let loader = Arc::new(Loader(AtomicU8::new(0), ids));
+    let mut resident = std::collections::HashMap::new();
     ctx.add_texture_loader(loader.clone());
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 900.0));
     let upstream = Id::new("same checked Steam root");
@@ -17527,7 +17554,7 @@ fn w52_library_custom_cover_resize_replace_neighbor_and_reset_keep_exact_pixels(
         let probe = if upstream_pending { gap15::CardArtProbe::Pending(upstream) }
             else { gap15::CardArtProbe::Checked(upstream) };
         let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, width * 1.5));
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint::set_reduced_motion_ctx(ui.ctx(), true);
             let hit = Hit { focused: true, glow: 1.0, activated: false, response: None };
             primitives::sp_capsule_card_with_meta(ui, rect, urls,
@@ -17537,11 +17564,24 @@ fn w52_library_custom_cover_resize_replace_neighbor_and_reset_keep_exact_pixels(
                 }, &hit, SpCapsuleStyle::default(), 1.0, 0.0,
                 primitives::CapsuleArtTreatment::Standard, |_, _| {});
         });
-        for id in [101, 102, 103] {
-            assert_eq!(out.shapes.iter().any(|layer| records(&layer.shape, egui::TextureId::User(id))),
-                expected == Some(id), "stage={stage}, app={app}, texture={id}");
+        upload(&mut out.textures_delta, &mut resident);
+        let frees = std::mem::take(&mut out.textures_delta.free);
+        for (i, id) in ids.iter().copied().enumerate() {
+            let painted = out.shapes.iter().any(|layer| records(&layer.shape, id));
+            assert_eq!(painted, expected == Some(101 + i), "stage={stage}, app={app}, texture={id:?}");
+            if painted {
+                let seen = resident.get(&id).expect("painted a nonresident cover");
+                assert_eq!(seen.size, sources[i].size);
+                assert!(seen.pixels == sources[i].pixels, "cover content changed at stage={stage}, app={app}");
+            }
         }
+        for id in frees { resident.remove(&id); }
     }
+    drop(handles);
+    let mut retired = ctx.run_ui(Default::default(), |_| {});
+    upload(&mut retired.textures_delta, &mut resident);
+    for id in std::mem::take(&mut retired.textures_delta.free) { resident.remove(&id); }
+    assert!(ids.iter().all(|id| !resident.contains_key(id)), "retired covers must leave the renderer");
 }
 
 #[cfg(test)]
@@ -17828,9 +17868,27 @@ fn m27a_library_download_ring_compat_controller_focus_zoom_and_no_black_flash() 
         if r.fill == SpPalette::GREYNEUTRAL_6 && r.rect.intersects(card1))));
     assert!(flat.iter().any(|(_, sh)| matches!(sh, Shape::Text(t)
         if t.galley.text() == "Missing Art Game" && card1.contains(t.pos))));
-    // Account switch clears download ring immediately.
+    // A direct identity switch (even without LoggedOut) must retire both
+    // the previous owner's byte progress and their separately queued rows.
+    state.apply(&Event::DownloadQueue(vec![missing_app]));
+    assert_eq!(live_card_badges(Some(&state), &model.games[1]).download,
+        Some(gallery_paint::DownloadRingBadge { progress: None, paused: false }));
     state.apply(&Event::LoggedIn { steam_id: 9, account: "other".into() });
     assert_eq!(live_card_badges(Some(&state), &model.games[0]).download, None);
+    assert_eq!(live_card_badges(Some(&state), &model.games[1]).download, None);
+    // Even ownership of the same titles cannot revive the previous transfer.
+    state.apply(&Event::Apps(vec![
+        model::OwnedApp { app_id: app, ..Default::default() },
+        model::OwnedApp { app_id: missing_app, ..Default::default() },
+    ]));
+    assert_eq!(live_card_badges(Some(&state), &model.games[0]).download, None);
+    assert_eq!(live_card_badges(Some(&state), &model.games[1]).download, None);
+    state.apply(&Event::Download(model::DownloadStatus {
+        app_id: app, phase: model::DownloadPhase::Downloading, downloaded: 250,
+        download_total: 1000, ..Default::default()
+    }));
+    assert_eq!(live_card_badges(Some(&state), &model.games[0]).download,
+        Some(gallery_paint::DownloadRingBadge { progress: Some(0.25), paused: false }));
     let _ = &mut model;
 }
 
