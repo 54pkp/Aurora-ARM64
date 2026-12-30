@@ -4871,6 +4871,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
 
     #[test]
     fn m26u_ptt_review_blocks_only_current_route_session_and_visit() {
@@ -5146,6 +5147,7 @@ mod tests {
         // Actual stage_text measures complete text and advances following
         // controls. Long localized reason does not create a focus target.
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0, 1.42, 1.5] {
                 for width in [220.0, 360.0, 684.0] {
@@ -5167,12 +5169,13 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w52_voice_friend_readout_long_status_stays_above_volume_hit_targets() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0, 1.42, 1.5] {
                 for width in [180.0, 254.0, 684.0] {
@@ -5198,7 +5201,7 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -5234,6 +5237,7 @@ mod tests {
     #[test]
     fn w52_voice_long_caller_keeps_both_decisions_in_the_invite_aperture() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let name = "SyntheticLongCallerIdentity".repeat(24);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let width = 254.0;
@@ -5253,12 +5257,13 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w50_voice_review_compacts_without_eliding_disclosure_or_shrinking_hit_targets() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let name = "SyntheticChannelLongUnbrokenTitle".repeat(30);
         let description = "Start voice in listening mode? Your microphone stays off.";
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -5274,12 +5279,13 @@ mod tests {
                 if measured_height == 220.0 { assert!(fitted < requested); }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w52_room_review_group_cannot_consume_channel_or_controls() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let channel = "Squad 08";
         let group = "SyntheticUnbrokenGroupName".repeat(40);
         let description = "Start voice in listening mode? Your microphone stays off.";
@@ -5305,12 +5311,13 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w52_room_review_reserves_whole_channel_and_both_actions_in_clipped_aperture() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let group = "SyntheticVeryLongGroupName".repeat(40);
         let channel = "Squad 08 – Workshop North Annex / Salle vocale 2";
         let disclosure = "Start voice in listening mode? Your microphone stays off.";
@@ -5338,7 +5345,7 @@ mod tests {
                 assert!(cancel.height() >= paint::MIN_HIT_TARGET_PX && !cancel.intersects(apply));
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -5347,6 +5354,7 @@ mod tests {
         let disclosure = "以仅接听模式加入？麦克风保持关闭。 Your microphone stays off.";
         for themed in [false, true] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             if themed { ui::install_fonts(&ctx); }
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let width = 199.25;
@@ -5377,13 +5385,14 @@ mod tests {
                         tiny.title.size().y, tiny.disclosure.size().y) > 70.0);
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w50_voice_restore_bookmark_survives_fenced_registration_and_reveals_real_origin() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut bp = BigPicture::default();
         let origin = voice_id(("fixture", "origin"));
         let fallback = voice_id(("fixture", "fallback"));
@@ -5397,7 +5406,7 @@ mod tests {
             bp.focus.end(&[origin], fallback);
             assert_eq!(bp.focus.current, Some(fallback)); // origin is fenced from this paint
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.preferred = None; // same frame reset as the host
             bp.focus.begin(ui, None, false);
@@ -5408,12 +5417,13 @@ mod tests {
             assert_eq!(bp.focus.current, Some(origin));
             assert!(bp.focus.moved, "host must scroll the restored offscreen target");
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w44_voice_card_keeps_identity_member_count_and_action_in_the_measured_rect() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let name = "语音频道AlphaLongUnbrokenTitleНастольныйКанал";
         let count = "В голосовом канале 125 участников";
         let action = "Присоединиться к голосовому каналу";
@@ -5439,13 +5449,13 @@ mod tests {
                 }
             }
         });
-        // Layout-only fixture: no backend to consume its atlas delta.
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w48_voice_confirmation_long_identity_disclosure_and_controls_share_one_view() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let name = "SyntheticChannelLongUnbrokenTitle".repeat(30);
         let description = "Answer in listening mode? Your microphone stays off.";
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -5469,7 +5479,7 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -5703,6 +5713,7 @@ mod tests {
     #[test]
     fn w52_voice_participant_status_columns_do_not_overlap() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0, 1.25, 1.42, 1.5] {
                 for width in [254.0, 684.0] {
@@ -5725,12 +5736,13 @@ mod tests {
                 }
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w52_group_member_scroll_high_scale_reveals_identity_and_command() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ctx.set_pixels_per_point(1.5);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for width in [254.0, 684.0] {
@@ -5761,7 +5773,7 @@ mod tests {
                     review: Some(layout.name_rect.translate(shift)) }.fully_visible());
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -5899,6 +5911,7 @@ mod tests {
     #[test]
     fn w52_voice_member_gain_identity_and_hit_geometry_at_high_scale() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let long = "FixtureLongParticipantName_01234567890123456789_abcdef";
             for scale in [1.0, 1.25, 1.42, 1.5] {
@@ -5934,7 +5947,7 @@ mod tests {
                 assert!(compact.controls.contains_rect(compact.minus) && compact.controls.contains_rect(compact.plus));
             }
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -7761,6 +7774,7 @@ mod tests {
     #[test]
     fn w52_voice_pending_leave_preserves_current_focus_but_never_arms_retry() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let call = scope(7, 3, 9);
         let leave = leave_row_id(call, 11);
         let other_visit = leave_row_id(call, 12);
@@ -7782,7 +7796,7 @@ mod tests {
             assert_eq!(focus.current, Some(leave));
             assert!(!focus.controller_press_on(leave));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
 
         let surface = VoiceSurface { visit: 11, call: Some(call), ..w26_surface() };
         let waiting = VoiceGate::new(None, surface, 20, true, false);
@@ -7923,6 +7937,7 @@ mod tests {
             other: VoiceRoomTicket { session, group: 22, room: 9, lease: 1 }, visit: place.visit };
         let (source, destination) = (occupied.row(), occupied.leave_row());
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 320.0));
         let rom = Rect::from_min_size(pos2(20.0, 120.0), vec2(360.0, 55.0));
         let leave = rom.translate(vec2(0.0, -240.0));
@@ -7936,7 +7951,7 @@ mod tests {
             focus.item(ui, destination, leave, screen, Place::Page);
             assert!(!focus.end(&[source], source));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let mut out = ctx.run_ui(raw(), |ui| {
             focus.begin(ui, None, true);
             focus.item(ui, destination, leave, screen, Place::Page);
@@ -7947,7 +7962,7 @@ mod tests {
             assert!(!focus.controller_press_on(destination));
             assert!(!focus.take_press());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -7990,6 +8005,7 @@ mod tests {
         assert!(requests.refusal_for(FeedbackPlace { visit: place.visit + 1, ..place }, &state, ticket, same).is_none());
         assert!(requests.refusal_for(place, &state, ticket, |_| false).is_none());
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let name = "Synthetic room name with a very long title ".repeat(8);
             let id = room_row_id(Some(session), 22, 8, Some(ticket));
@@ -7998,7 +8014,7 @@ mod tests {
             assert!(card.height <= 384.0 && card.height >= paint::MIN_HIT_TARGET_PX);
             assert!(!card.value.as_ref().unwrap().elided);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         requests.note_admission(Confirm::JoinRoom(ticket), Some(place), &state, 2.0);
         assert!(requests.refusal_for(place, &state, ticket, same).is_none());
         assert!(!requests.allows_confirm(Confirm::JoinRoom(ticket)));
@@ -8275,6 +8291,7 @@ mod tests {
         let origin = voice_id((ticket, "accept"));
         let view = View::Friend(None); // side-by-side with another eligible friend
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut bp = BigPicture::default();
         bp.stack.push(Page::Voice(session, VoiceRoute::Friends(None)));
         let visit = bp.page_focus_epoch;
@@ -8313,12 +8330,13 @@ mod tests {
             assert!(!bp.focus.controller_press_on(row));
             assert!(route_visible(&state, view, session, Intent::Confirmed(action), |_| false).is_none());
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
     fn w52_voice_participant_long_name_reserves_both_real_safety_cards_at_150() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let name = "SyntheticLongVoiceParticipant".repeat(20);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for width in [250.0, 370.0] {
@@ -8345,7 +8363,7 @@ mod tests {
             assert!(!short.elided);
             assert_eq!(scale, 1.5);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
     }
 
     #[test]
@@ -8475,6 +8493,7 @@ mod tests {
         let returned = prior.observe(next, &state, Some(origin), true, |_| false).unwrap();
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut bp = BigPicture::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             bp.focus.begin(ui, None, true);
@@ -8490,7 +8509,7 @@ mod tests {
             assert!(keep_voice_return(&mut bp, ui, destination, Some(replay)));
             assert_eq!(bp.focus.current, Some(other), "a repeated pass cannot steal focus back");
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
 
         let surface = VoiceSurface { view: place.view, visit: place.visit, session: Some(session),
             call: None, call_presentation: None, review: None };
@@ -8617,6 +8636,7 @@ mod tests {
             (VoiceRoute::Friends(Some(9)), Confirm::Start(CallTarget::Friend(9)), voice_id((Some(session), 9u64, "call"))),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             let mut bp = BigPicture::default();
             bp.stack.push(Page::Voice(session, route));
             let visit = bp.page_focus_epoch;
@@ -8637,7 +8657,7 @@ mod tests {
                 assert!(!bookmark.current(view, Some(session), visit + 1, frame, &state,
                     &VoiceRequests::default(), |t| t == ticket));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
 
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let fallback = voice_id("cancel-delay-fixture-fallback");
@@ -8666,7 +8686,7 @@ mod tests {
                 assert!(!bp.focus.controller_press_on(origin));
                 assert!(!controls.requests.allows_confirm(action));
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
         }
     }
 
