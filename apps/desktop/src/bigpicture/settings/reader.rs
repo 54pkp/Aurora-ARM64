@@ -416,6 +416,20 @@ fn public_row_label(
         let name = t!("Mono Audio");
         if *enabled { format!("{name} {}", on_off(*on)) } else { name.to_owned() }
     } else {
+        if let Some(which) = Slider::ALL.into_iter().find(|which| which.key() == key) {
+            let Row::Choice { value, wide_slider: Some(slider), slider_fraction, .. } = row
+                else { return None; };
+            let prefs = cfg.reader_settings();
+            let current = which.get(prefs);
+            // A repaint can present an older layout/readback than the
+            // settings snapshot. Never speak an unpainted committed value.
+            if !prefs.enabled || !slider.enabled || slider.kind != WideSliderKind::Reader
+                || slider.steps != 101 || *value != format!("{current}%")
+                || *slider_fraction != Some(f32::from(current) / 100.0)
+            {
+                return None;
+            }
+        }
         label_for_key(key, cfg, reduced_motion, shown_text_pct)?
     };
     Some((Id::unique(("bp-set-row", ACCESSIBILITY, key)), label))
@@ -621,6 +635,32 @@ mod tests{
 
 
     use super::*;
+    #[test]
+    fn w52_reader_speaks_only_the_confirmed_value_of_the_painted_slider() {
+        let mut cfg = AccessibilityConfig::default();
+        let initial = ReaderSettings { enabled: true, ..Default::default() };
+        let scope = Scope { viewport: egui::ViewportId::ROOT, visit: 1, since: 2, in_game: false, wake: 0 };
+        for slider in Slider::ALL {
+            for pct in [0, 28, 72, 100] {
+                let painted = slider.next(initial, ChoiceChange::Pick(pct)).unwrap();
+                let row = slider_row(slider, painted, scope);
+                cfg.set_reader_settings(painted);
+                let (id, label) = public_row_label(&row, &cfg, false, 100, None, None).unwrap();
+                assert_eq!(id, Id::unique(("bp-set-row", ACCESSIBILITY, slider.key())));
+                assert!(label.ends_with(&format!(" {pct}%")));
+                for next in [0, 28, 72, 100] {
+                    let current = slider.next(initial, ChoiceChange::Pick(next)).unwrap();
+                    cfg.set_reader_settings(current);
+                    assert_eq!(public_row_label(&row, &cfg, false, 100, None, None).is_some(), pct == next);
+                }
+            }
+            cfg.set_reader_settings(initial);
+            let mut row = slider_row(slider, initial, scope);
+            if let Row::Choice { slider_fraction, .. } = &mut row { *slider_fraction = Some(f32::NAN); }
+            assert!(public_row_label(&row, &cfg, false, 100, None, None).is_none());
+        }
+    }
+
     #[test]
     fn w50_reader_sliders_bound_and_disable_without_modifying_other_fields(){
         let mut p=ReaderSettings::default();

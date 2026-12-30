@@ -93,7 +93,8 @@ struct Pickup {
 struct Arbiter {
     pass: Option<Pass>,
     last: Option<Utterance>,
-    // Dedupe only: this witness can never supply the next utterance.
+    // This witness only compares the next fully painted public offer;
+    // its stored prior label cannot supply a new utterance.
     pickup: Option<Pickup>,
     completed: Option<Stamp>,
     // A real private owner/focus loss belongs to the whole ROOT frame,
@@ -102,7 +103,13 @@ struct Arbiter {
     detail_seen:Option<DetailSeen>,
 }
 #[derive(PartialEq, Eq, Debug)]
-pub(crate) enum Effect { None, Cancel, Speak(String) }
+pub(crate) enum Effect {
+    None,
+    Cancel,
+    Speak(String),
+    CancelClipped,
+    RecoverClipped(String),
+}
 
 impl Arbiter {
     fn begin(&mut self, stamp: Stamp, enabled: bool) {
@@ -271,11 +278,18 @@ impl Arbiter {
         }
         self.detail_seen=None;
         if let Some(next) = pass.as_mut().and_then(|p| p.final_label.take()) {
-            let repeated = self.last.as_ref() == Some(&next)
-                || pickup.is_some_and(|p| {
-                    p.gap_frame.checked_add(1) == Some(stamp.frame) && p.previous == next
-                });
-            let effect = if repeated { Effect::None } else { Effect::Speak(next.label.clone()) };
+            let effect = if self.last.as_ref() == Some(&next) {
+                Effect::None
+            } else if pickup.is_some_and(|p| {
+                p.gap_frame.checked_add(1) == Some(stamp.frame) && p.previous == next
+            }) {
+                // An earlier claim can have been canceled before it reached
+                // the synthesizer. The mailbox decides from its handoff
+                // state; the only candidate text is this real retained offer.
+                Effect::RecoverClipped(next.label.clone())
+            } else {
+                Effect::Speak(next.label.clone())
+            };
             self.last = Some(next);
             return effect;
         }
@@ -293,6 +307,7 @@ impl Arbiter {
             })
         {
             self.pickup = Some(Pickup { gap_frame: stamp.frame, previous: last });
+            return Effect::CancelClipped;
         }
         Effect::Cancel
     }
@@ -556,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn w52_reader_pickup_same_visible_target_only_keeps_the_prior_announcement() {
+    fn w52_reader_pickup_reoffers_only_one_fresh_matching_visible_target() {
         let ctx = Context::default();
         let page = scope(Layer::Page);
         let row = Id::new("w52-public-text-size-fixture");
@@ -568,19 +583,19 @@ mod tests {
         let clipped = |scope| ui_frame(&ctx, Some(scope), None, None);
 
         assert_eq!(visible(page, row, first), Effect::Speak(first.into()));
-        assert_eq!(clipped(page), Effect::Cancel);
-        assert_eq!(visible(page, row, first), Effect::None);
+        assert_eq!(clipped(page), Effect::CancelClipped);
+        assert_eq!(visible(page, row, first), Effect::RecoverClipped(first.into()));
         assert_eq!(visible(page, row, first), Effect::None);
 
-        assert_eq!(clipped(page), Effect::Cancel);
+        assert_eq!(clipped(page), Effect::CancelClipped);
         assert_eq!(visible(page, row, changed), Effect::Speak(changed.into()));
 
         let other_row = Id::new("w52-public-other-row");
-        assert_eq!(clipped(page), Effect::Cancel);
+        assert_eq!(clipped(page), Effect::CancelClipped);
         assert_eq!(visible(page, other_row, changed), Effect::Speak(changed.into()));
 
         let revisit = Scope { visit: page.visit + 1, ..page };
-        assert_eq!(clipped(page), Effect::Cancel);
+        assert_eq!(clipped(page), Effect::CancelClipped);
         assert_eq!(visible(revisit, other_row, changed), Effect::Speak(changed.into()));
 
         let menu = Scope { layer: Layer::Menu, ..revisit };
@@ -631,7 +646,7 @@ mod tests {
             a.begin(gap, true);
             a.layer(gap, Some(page));
             a.select(gap, Some(page), None);
-            assert_eq!(a.end(gap, true, true), Effect::Cancel);
+            assert_eq!(a.end(gap, true, true), Effect::CancelClipped);
             let mut next = stamp(3,3);
             let mut owner = page;
             match lost {
