@@ -3716,6 +3716,28 @@ impl RecordingManager {
         GLOBAL_MANAGER.get()
     }
 
+    /// Read-only veto for the game input picker. An uninitialized manager owns
+    /// no in-process capture. External capture still needs separate live proof.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(in crate::bigpicture) fn qam_input_route_idle() -> bool {
+        Self::try_global().is_none_or(|m| m.try_lock().is_ok_and(|m| m.input_route_idle()))
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn input_route_idle(&self) -> bool {
+        if !matches!(self.state, RecordingState::Idle) || self.background_armed
+            || self.capture_scope.is_some() || self.pending_manual_start.is_some()
+            || self.pending_manual_close.is_some() || self.active_output.is_some()
+            || self.active_staging.is_some() || self.capture_dir.is_some()
+        { return false; }
+        #[cfg(target_os = "linux")]
+        if self.pending_ring.is_some() || self.ring.is_some() || self.sealed_manual.is_some()
+            || self.ring_stopping.as_ref().is_some_and(|done| !done.load(Ordering::Acquire))
+            || !self.child.try_lock().is_ok_and(|c| c.is_none())
+        { return false; }
+        self.async_save.try_lock().is_ok_and(|save| save.in_flight == 0)
+    }
+
     /// A passive Off summary may collapse duplicate information only when
     /// the manager can prove that no capture or publication is in flight.
     /// A missing scoped projection or an idle-looking pending ring is not
@@ -12102,6 +12124,29 @@ mod w33_qam_readback_tests {
         manager.state=RecordingState::Idle;
         manager.capture_scope=None;
         manager.consent.take().unwrap().revoke();
+    }
+
+    #[test]
+    fn w52_game_input_route_never_interrupts_recorder_or_waits_on_an_unknown_owner() {
+        let (mut m, scope) = fixture();
+        // Merely observing a current game is not recording or an input grant.
+        assert!(m.input_route_idle());
+        m.capture_scope = Some(scope.clone());
+        assert!(!m.input_route_idle());
+        m.capture_scope = None;
+        for state in [RecordingState::Recording { started_unix_secs:1, app_id:Some(scope.app_id) },
+            RecordingState::Unavailable { reason:"fixture" }, RecordingState::Saving] {
+            m.state = state;
+            assert!(!m.input_route_idle());
+        }
+        m.state = RecordingState::Idle;
+        m.background_armed = true;
+        assert!(!m.input_route_idle());
+        m.background_armed = false;
+        let held = m.async_save.lock().unwrap();
+        assert!(!m.input_route_idle());
+        drop(held);
+        assert!(m.input_route_idle());
     }
 
     #[test]
