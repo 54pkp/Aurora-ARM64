@@ -1525,23 +1525,29 @@ impl FriendWire {
         }
     }
 
-    fn observe_remote_end(&mut self, voice_chat: u64) {
-        if voice_chat == 0 { return; }
+    // The returned witness is for the exact current Answer, never an
+    // outgoing Request with an unknown ID or another call generation.
+    fn observe_remote_end(&mut self, voice_chat: u64, current: Option<VoiceCallScope>) -> bool {
+        if voice_chat == 0 { return false; }
+        let mut current_answer = false;
         // An Answer already knows its exact invitation ID. Preserve matched
         // departure proof until that RPC settles, including after local teardown
         // or enough unrelated terminal notices to evict the unbound cache.
-        for (_, phase) in self.calls.values_mut() {
+        for (owner, phase) in self.calls.values_mut() {
             if let FriendPhase::Opening { expected_chat: Some(id), retirement } = phase
                 && *id == voice_chat
             {
                 *retirement = FriendRetirement::Remote;
+                current_answer |= Some(*owner) == current;
             }
         }
-        if self.remote_ended.contains(&voice_chat) { return; }
-        if self.remote_ended.len() == MAX_SUPERSEDED {
-            self.remote_ended.pop_front();
+        if !self.remote_ended.contains(&voice_chat) {
+            if self.remote_ended.len() == MAX_SUPERSEDED {
+                self.remote_ended.pop_front();
+            }
+            self.remote_ended.push_back(voice_chat);
         }
-        self.remote_ended.push_back(voice_chat);
+        current_answer
     }
 
     // None: duplicate/stale receipt. Never replay a dial; the machine may
@@ -2694,13 +2700,13 @@ impl Runner {
         self.retired.remember(voice_chat);
     }
 
-    fn terminal_chat_notice(&mut self, voice_chat: u64) -> Option<Notice> {
+    fn terminal_chat_notice(&mut self, voice_chat: u64, current: Option<VoiceCallScope>) -> Option<Notice> {
         // Ended and an authenticated self-departure both retire this exact
         // chat locally. Neither permits a new peer-only End for that old chat.
-        self.friend_wire.observe_remote_end(voice_chat);
+        let current_answer = self.friend_wire.observe_remote_end(voice_chat, current);
         if voice_chat == 0 || self.retired.contains(&voice_chat) { return None; }
         let invited = self.pending.values().any(|p| p.ticket.voice_chat == voice_chat);
-        if self.voice_chat == Some(voice_chat) || invited {
+        if current_answer || self.voice_chat == Some(voice_chat) || invited {
             self.pending.retain(|_, p| p.ticket.voice_chat != voice_chat);
             self.remember_retired(voice_chat);
             Some(Notice::Ended { voice_chat })
@@ -3946,18 +3952,21 @@ impl Runner {
                 self.actions(actions, machine);
                 return;
             }
+            Wire::Call(Notice::Ended { voice_chat }) => {
+                let Some(ended) = self.terminal_chat_notice(voice_chat, call) else { return };
+                ended
+            }
+            // Even after local teardown, authenticated self-departure settles
+            // the old Answer's cleanup decision. A retired ID is not replayed
+            // to the reducer, and another member leaving is not this evidence.
+            Wire::Call(Notice::UserLeft { voice_chat, user }) if user == session.account => {
+                let Some(ended) = self.terminal_chat_notice(voice_chat, call) else { return };
+                ended
+            }
             Wire::Call(Notice::CallResponse { voice_chat, .. } | Notice::UserJoined { voice_chat, .. }
                 | Notice::UserLeft { voice_chat, .. } | Notice::Status { voice_chat, .. })
                 if voice_chat == 0 || self.retired.contains(&voice_chat) => return,
             Wire::Call(Notice::Rejoin { .. }) => return, // Only the pinned RejoinRoom message may request a move.
-            Wire::Call(Notice::Ended { voice_chat }) => {
-                let Some(ended) = self.terminal_chat_notice(voice_chat) else { return };
-                ended
-            }
-            Wire::Call(Notice::UserLeft { voice_chat, user }) if user == session.account => {
-                let Some(ended) = self.terminal_chat_notice(voice_chat) else { return };
-                ended
-            }
             Wire::Call(Notice::UserLeft { voice_chat, user }) => {
                 // A reducer leave fence for the exact current chat must not
                 // be cleared by a description seen *before* that leave.
@@ -5597,7 +5606,7 @@ mod tests {
         assert!(rx.try_recv().is_err(), "remote withdrawal must not send a peer-wide End");
         assert!(!runner.friend_wire.blocks(session, 9));
         for id in 1000..1000 + MAX_SUPERSEDED as u64 + 1 {
-            assert!(runner.terminal_chat_notice(id).is_none());
+            assert!(runner.terminal_chat_notice(id, machine.call_scope()).is_none());
         }
         assert!(runner.retired.known.contains(&77));
         assert!(!eligible_invite(session.account, false, &runner.pending, &runner.retired, 9, 77));
@@ -5854,6 +5863,40 @@ mod tests {
             assert!(matches!(rx.try_recv(), Ok(Msg::FriendOpened(scope, FriendOpen::Answer(id), FriendResult::NotSent))
                 if scope == fresh && id == chat + 1));
         }
+    }
+
+    #[test]
+    fn w53_unrelated_departure_keeps_the_original_answer_cleanup_fence() {
+        let (peer, chat) = (10, 46);
+        let session = friend_call(1, peer, 0).session;
+        let stale = VoiceSessionScope { epoch: session.epoch + 1, ..session };
+        let mut machine = Machine::new(session.account, VoiceSettings::default());
+        machine.bind_session(session);
+        let (mut runner, mut rx, _) = offline_friend_runner(session.epoch);
+        machine.handle_session(session, Input::Notice(Notice::CallRequested { voice_chat: chat, from: peer }));
+        let ticket = machine.invitation(peer).unwrap();
+        runner.pending.insert(peer, PendingInvite::new(ticket, tokio::time::Instant::now()));
+        // Use the actual pickup path. Hold the offline receipt while the
+        // authenticated actor receives other notices; no service is contacted.
+        runner.op(&mut machine, session, VoiceOp::Accept(ticket));
+        let call = machine.call_scope().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Msg::FriendOpened(origin, FriendOpen::Answer(id), FriendResult::NotSent))
+            if origin == call && id == chat));
+        runner.notice(&mut machine, session, Wire::Call(Notice::Ended { voice_chat: chat + 1 }));
+        assert_eq!(machine.call_scope(), Some(call));
+        runner.op(&mut machine, session, VoiceOp::Leave);
+        for (origin, id, who) in [(session, chat, peer), (session, chat + 1, session.account),
+            (stale, chat, session.account), (session, 0, session.account)] {
+            runner.notice(&mut machine, origin, Wire::Call(Notice::UserLeft { voice_chat: id, user: who }));
+        }
+        assert!(runner.friend_wire.blocks(session, peer));
+        runner.friend_opened(&mut machine, call, FriendOpen::Answer(chat), FriendResult::Opened(chat));
+        assert!(matches!(rx.try_recv(), Ok(Msg::FriendEnded(origin, false)) if origin == call),
+            "without matching remote departure the original cleanup is still required");
+        runner.friend_opened(&mut machine, call, FriendOpen::Answer(chat), FriendResult::Opened(chat));
+        assert!(rx.try_recv().is_err(), "a duplicate receipt cannot send cleanup twice");
+        assert!(runner.friend_wire.blocks(session, peer), "wait for the original End receipt");
+        assert!(machine.call_scope().is_none() && !machine.microphone_authorized());
     }
 
     #[test]
