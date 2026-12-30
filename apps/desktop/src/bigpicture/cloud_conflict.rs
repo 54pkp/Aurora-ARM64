@@ -948,6 +948,7 @@ pub(crate) struct ReviewSession {
     manual_retry_unsent: bool,
     held_retry: Option<HeldRefresh>,
     family_block: Option<crate::builtin::library::FamilyLaunchBlock>,
+    family_block_reason: Option<&'static str>,
 }
 
 impl ReviewSession {
@@ -988,6 +989,7 @@ impl ReviewSession {
             manual_retry_unsent: false,
             held_retry: None,
             family_block: None,
+            family_block_reason: None,
         }
     }
 
@@ -1088,21 +1090,38 @@ impl ReviewSession {
         out
     }
 
-    fn observe_family_block(&mut self, block: Option<crate::builtin::library::FamilyLaunchBlock>, frame: u64) {
-        if self.family_block != block {
+    fn observe_family_block(
+        &mut self,
+        block: Option<crate::builtin::library::FamilyLaunchBlock>,
+        reason: Option<&'static str>,
+        frame: u64,
+    ) {
+        let reason = block.map(|_| reason.unwrap_or_else(|| t!("Copy availability unknown")));
+        if self.family_block != block || self.family_block_reason != reason {
             self.family_block = block;
-            // Both acquisition and release retire staged choice, old focus,
-            // held confirmation and pointer identity. No automatic action.
+            self.family_block_reason = reason;
+            // Acquisition, release, and projected-reason changes retire staged
+            // choice, old focus, held confirmation and pointer identity. No automatic action.
             self.source_revision = self.source_revision.wrapping_add(1);
             self.reset_controls(frame);
         }
     }
 
+    fn observe_family_state(
+        &mut self,
+        state: &client::State,
+        frame: u64,
+    ) -> Option<crate::builtin::library::FamilyLaunchBlock> {
+        let block = crate::builtin::library::family_cloud_resume_block(state, self.origin);
+        let reason = block.map(|b| b.final_launch_reason(state, self.app_id));
+        self.observe_family_block(block, reason, frame);
+        block
+    }
+
     fn family_block_note(&self) -> Option<&'static str> {
-        use crate::builtin::library::FamilyLaunchBlock::*;
-        self.family_block.map(|b| match b {
-            AllCopiesInUse => t!("All family copies in use"),
-            PreferredLenderBusy => t!("Preferred copy in use"),
+        self.family_block.map(|_| {
+            self.family_block_reason
+                .unwrap_or_else(|| t!("Copy availability unknown"))
         })
     }
 
@@ -1185,6 +1204,7 @@ impl ReviewSession {
                 crate::builtin::library::FamilyLaunchBlock::AllCopiesInUse => 1u8,
                 crate::builtin::library::FamilyLaunchBlock::PreferredLenderBusy => 2u8,
             }))
+            .with(self.family_block_reason)
             .with((card.left().to_bits(), card.top().to_bits(), card.width().to_bits(),
                 card.height().to_bits(), scale.to_bits()))
             // Pixels-per-point/text scale can change while logical card
@@ -2580,8 +2600,9 @@ pub(crate) fn show(
     if input_pass && input_visible {
         session.observe_layout_scope(screen, s, text_s, ui.ctx().pixels_per_point(), frame);
     }
-    let block=crate::builtin::library::family_cloud_resume_block(&f.app.state,session.origin);
-    session.observe_family_block(block,frame);
+    if session.observe_family_state(&f.app.state, frame).is_some() {
+        super::identity::request_family_display_repaint(ui.ctx(), &f.app.state, session.app_id);
+    }
     let armed = session.armed(frame);
     // Capture Back ownership after session/scope/actor fences but before
     // the presentation can retire affirmative controls for clipping. A
@@ -3137,11 +3158,17 @@ pub(crate) fn show(
         // Both actual continuation actions must honor the latest same-turn
         // family negative receipt; keep the review and Cancel available.
         if matches!(action, ConflictAction::KeepLocalUpload | ConflictAction::UseCloudWithBackup | ConflictAction::PlayWithoutSyncing) {
-            let block=bp.cloud_conflict.session.as_ref().and_then(|session|
-                crate::builtin::library::family_cloud_resume_block(&f.app.state,session.origin));
-            if let Some(block)=block {
-                f.app.toast(f.now,block.notice(),"");
-                if let Some(session)=bp.cloud_conflict.session.as_mut(){session.reset_controls(frame);}
+            let blocked = bp.cloud_conflict.session.as_ref().and_then(|session| {
+                let block = crate::builtin::library::family_cloud_resume_block(&f.app.state, session.origin)?;
+                Some((block, block.final_launch_reason(&f.app.state, session.app_id), session.app_id))
+            });
+            if let Some((block, reason, app_id)) = blocked {
+                f.app.toast(f.now, reason, "");
+                if let Some(session) = bp.cloud_conflict.session.as_mut() {
+                    session.observe_family_block(Some(block), Some(reason), frame);
+                    session.reset_controls(frame);
+                }
+                super::identity::request_family_display_repaint(ui.ctx(), &f.app.state, app_id);
                 ui.ctx().request_repaint();
                 return;
             }
@@ -3716,20 +3743,196 @@ mod tests {
         s.login_epoch=9;
         s.origin=Some(client::LaunchScope {owner:s.owner,login_epoch:9,app_id:s.app_id,turn:4,phase:client::LaunchPhase::Cloud});
         for block in [AllCopiesInUse,PreferredLenderBusy] {
+            let reason = match block {
+                AllCopiesInUse => t!("All family copies in use"),
+                PreferredLenderBusy => t!("Preferred copy in use"),
+            };
             s.pending_source=Some(KeepLocalUpload);
             s.set_focus(Continue);
-            s.observe_family_block(Some(block),11);
+            s.observe_family_block(Some(block),Some(reason),11);
             assert_eq!(s.focused_control(),Action(Cancel));
             assert!(s.pending_source.is_none());
             assert_eq!(s.actions(),[Cancel,CheckAgain]);
             assert!(!s.control_enabled(Action(KeepLocalUpload)) && !s.control_enabled(Action(UseCloudWithBackup)));
             assert!(!s.control_enabled(Continue) && !s.can_apply(PlayWithoutSyncing));
             assert!(s.control_enabled(Action(Cancel)));
-            s.observe_family_block(None,12);
+            s.observe_family_block(None,None,12);
             assert!(!s.armed(12));
             assert!(s.pending_source.is_none());
             assert!(s.armed(13) && s.can_apply(KeepLocalUpload));
         }
+    }
+
+    #[test]
+    fn w53_m29p_family_block_distinguishes_own_copy_and_expired_report() {
+        use crate::builtin::library::FamilyLaunchBlock::*;
+        use ConflictAction::*;
+        use ReviewControl::*;
+        use model::{Family, FamilyMember, FamilyPlayingMember, FamilyRole, FamilyRunningApp, FamilyStatus, SharedApp};
+
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+        state.apply(&client::Event::Family {
+            steam_id: 7,
+            result: Ok(FamilyStatus {
+                role: FamilyRole::Adult,
+                family: Some(Family {
+                    id: 42,
+                    shared_available: true,
+                    members: [7, 8, 9, 10]
+                        .into_iter()
+                        .map(|steam_id| FamilyMember {
+                            steam_id,
+                            role: FamilyRole::Adult,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    shared: vec![
+                        SharedApp { app_id: 201, owners: vec![8, 9], ..Default::default() },
+                        SharedApp { app_id: 202, owners: vec![7, 8], ..Default::default() },
+                    ],
+                    preferred: vec![(201, 8), (202, 8)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        });
+        let report_running = |state: &mut client::State, app_id: AppId, playing: &[(SteamId, SteamId)]| {
+            state.apply(&client::Event::FamilyRunningApps {
+                steam_id: 7,
+                family_id: 42,
+                apps: vec![FamilyRunningApp {
+                    app_id,
+                    playing_members: playing
+                        .iter()
+                        .map(|&(member, owner)| FamilyPlayingMember { member, owner })
+                        .collect(),
+                }],
+            });
+        };
+
+        // (1) Directly owned multi-copy game where viewer's own copy is occupied
+        // while another family copy is free: must say "Your copy is in use",
+        // never "Preferred copy in use".
+        let scope_own = client::LaunchScope {
+            owner: 7,
+            login_epoch: 9,
+            app_id: 202,
+            turn: 4,
+            phase: client::LaunchPhase::Cloud,
+        };
+        state.apply(&client::Event::LaunchScoped { scope: scope_own, outcome: client::LaunchOutcome::Begun });
+        state.apply(&client::Event::LaunchScoped { scope: scope_own, outcome: client::LaunchOutcome::HeldCloudReview });
+        report_running(&mut state, 202, &[(10, 7)]);
+
+        let mut own_report = sample_report(true);
+        own_report.app_id = 202;
+        let mut s = ReviewSession::open(
+            7,
+            202,
+            PathBuf::from("w53-own-copy"),
+            own_report,
+            Some(client::LaunchArgs::user(String::new())),
+            DriveLocation::Internal,
+            10,
+        );
+        s.login_epoch = 9;
+        s.origin = Some(scope_own);
+        s.pending_source = Some(KeepLocalUpload);
+        s.set_focus(Continue);
+        let rev0 = s.source_revision;
+        assert_eq!(s.observe_family_state(&state, 11), Some(PreferredLenderBusy));
+        assert_eq!(s.family_block_note(), Some(t!("Your copy is in use")));
+        assert_ne!(s.family_block_note(), Some(t!("Preferred copy in use")));
+        assert!(s.pending_source.is_none());
+        assert_eq!(s.focused_control(), Action(Cancel));
+        assert_ne!(s.source_revision, rev0);
+        assert!(!s.armed(11));
+        assert_eq!(s.actions(), [Cancel, CheckAgain]);
+
+        // While family_block is active with a fresh report, request_family_display_repaint
+        // schedules a finite repaint so expiry can refresh the projected notice.
+        let ctx = egui::Context::default();
+        let mut live_textures = BTreeMap::new();
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                time: Some(1.0),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                super::super::identity::request_family_display_repaint(ui.ctx(), &state, s.app_id);
+            },
+        );
+        for (id, delta) in out.textures_delta.set {
+            live_textures.insert(id, delta);
+        }
+        for id in out.textures_delta.free {
+            live_textures.remove(&id);
+        }
+        let repaint_delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(repaint_delay > std::time::Duration::ZERO);
+        assert!(repaint_delay <= std::time::Duration::from_secs(120));
+
+        // Steady-state re-observation with unchanged block & reason preserves focus/revision.
+        s.set_focus(Action(CheckAgain));
+        let rev1 = s.source_revision;
+        let card = Rect::from_min_size(pos2(0.0, 0.0), vec2(720.0, 500.0));
+        let id_before = s.presentation_identity(0, 7, 9, card, 1.0, true);
+        assert_eq!(s.observe_family_state(&state, 12), Some(PreferredLenderBusy));
+        assert_eq!(s.source_revision, rev1);
+        assert_eq!(s.focused_control(), Action(CheckAgain));
+
+        // (2) When the display lifetime expires, the negative gate stays active while
+        // the projected reason shifts to "Copy availability unknown"; this must retire
+        // staged controls, bump source_revision, and update presentation_identity.
+        assert_eq!(PreferredLenderBusy.final_launch_reason(&state, 999), t!("Copy availability unknown"));
+        s.observe_family_block(Some(PreferredLenderBusy), Some(t!("Copy availability unknown")), 13);
+        assert_eq!(s.family_block_note(), Some(t!("Copy availability unknown")));
+        assert_eq!(s.focused_control(), Action(Cancel));
+        assert!(s.pending_source.is_none());
+        assert_ne!(s.source_revision, rev1);
+        assert!(!s.armed(13));
+        assert_eq!(s.actions(), [Cancel, CheckAgain]);
+        assert_ne!(s.presentation_identity(0, 7, 9, card, 1.0, true), id_before);
+
+        // (3) Borrowed explicit preferred copy vs all copies in use vs release.
+        let scope_borrowed = client::LaunchScope {
+            owner: 7,
+            login_epoch: 9,
+            app_id: 201,
+            turn: 5,
+            phase: client::LaunchPhase::Cloud,
+        };
+        state.apply(&client::Event::LaunchScoped { scope: scope_borrowed, outcome: client::LaunchOutcome::Begun });
+        state.apply(&client::Event::LaunchScoped { scope: scope_borrowed, outcome: client::LaunchOutcome::HeldCloudReview });
+        report_running(&mut state, 201, &[(10, 8)]);
+        let mut borrowed_report = sample_report(true);
+        borrowed_report.app_id = 201;
+        let mut borrowed = ReviewSession::open(
+            7,
+            201,
+            PathBuf::from("w53-borrowed-copy"),
+            borrowed_report,
+            Some(client::LaunchArgs::user(String::new())),
+            DriveLocation::Internal,
+            10,
+        );
+        borrowed.login_epoch = 9;
+        borrowed.origin = Some(scope_borrowed);
+        assert_eq!(borrowed.observe_family_state(&state, 11), Some(PreferredLenderBusy));
+        assert_eq!(borrowed.family_block_note(), Some(t!("Preferred copy in use")));
+        report_running(&mut state, 201, &[(10, 8), (9, 9)]);
+        assert_eq!(borrowed.observe_family_state(&state, 12), Some(AllCopiesInUse));
+        assert_eq!(borrowed.family_block_note(), Some(t!("All family copies in use")));
+        report_running(&mut state, 201, &[(9, 9)]);
+        assert_eq!(borrowed.observe_family_state(&state, 13), None);
+        assert_eq!(borrowed.family_block_note(), None);
+        assert!(!borrowed.armed(13));
+        assert!(borrowed.armed(14) && borrowed.can_apply(KeepLocalUpload));
     }
 
     #[test]
