@@ -112,7 +112,7 @@ pub(in crate::bigpicture::quick_access) struct FrameInput {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum Action { Load, Retry, RecoverFirstPage, Topic(TopicId), Page(Read), Back, ThreadEndBack }
+enum Action { Load, Retry, RecoverFirstPage, Topic(TopicId), Page(Read), Fold(usize), Back, ThreadEndBack }
 impl Action {
     fn is_back(self) -> bool {
         matches!(self, Self::Back | Self::ThreadEndBack)
@@ -209,13 +209,18 @@ pub(in crate::bigpicture::quick_access) struct View {
     restored: Option<(Id, Layout)>,
     // One exact, validated later-page receipt awaiting real row geometry.
     reply_landing: Option<Read>,
+    // One bit per measured post (OP + at most 15 replies), relative to
+    // the receipt's defaults. Never retain body text or reuse an ordinal
+    // across a read/retry/accepted content generation or authorization.
+    fold_overrides: u16,
     history: Option<History>,
 }
 impl Default for View {
     fn default() -> Self {
         Self { scope: None, access: Access::Unavailable, opener: None, read: None,
             status: Status::Idle, bookmark: None, returning: None, attempt: 0, revision: 0, ordinal: 0,
-            gate: Presented::default(), layout: None, restored: None, reply_landing: None, history: None }
+            gate: Presented::default(), layout: None, restored: None, reply_landing: None,
+            fold_overrides: 0, history: None }
     }
 }
 
@@ -224,6 +229,7 @@ impl View {
         self.gate.retire();
         self.restored = None;
         self.reply_landing = None;
+        self.fold_overrides = 0;
         self.history = None;
         let Some(value) = self.ordinal.checked_add(1) else { self.close(); return false; };
         self.ordinal = value;
@@ -237,6 +243,7 @@ impl View {
         self.layout = None;
         self.restored = None;
         self.reply_landing = None;
+        self.fold_overrides = 0;
         self.history = None;
     }
 
@@ -290,6 +297,10 @@ impl View {
     fn post_id(&self, ordinal: usize) -> Id {
         let visit = self.scope.map(|s| (s.visit.drawer,s.visit.visit,s.visit.page,s.visit.viewport,s.authorization_epoch));
         Id::unique(("qam-group-reader-post", visit, self.revision, ordinal))
+    }
+    fn post_collapsed(&self, read: Read, ordinal: usize) -> bool {
+        let default = ordinal == 0 && read.page() > 1;
+        default ^ (post_bit(ordinal).is_some_and(|bit| self.fold_overrides & bit != 0))
     }
     fn home_position(&self) -> Position { Position::new(self.action_id(Action::Back), 0.0, false) }
     fn failure_position(&self, problem: Problem) -> Position {
@@ -419,6 +430,16 @@ impl View {
                 // immediately after this genuine topic activation.
                 self.history = Some(History { read: bookmark.read, bookmark: Some(bookmark) });
                 Some(intent)
+            }
+            Action::Fold(ordinal) => {
+                if !matches!(self.status, Status::Ready(read) if read == current) { return None; }
+                let Some(Page::Thread(thread)) = page.filter(|p| valid_page(current, p)) else { return None; };
+                if ordinal > thread.replies.len() { return None; }
+                // Draw only admits Fold for a current, measured and fully
+                // painted action. Keep its ID and offset; the control is
+                // placed before the body, so hiding body anchors cannot move it.
+                self.fold_overrides ^= post_bit(ordinal)?;
+                Some(Intent::Reveal(Position::new(self.action_id(key), scroll, true)))
             }
             Action::Page(target) => {
                 if !matches!(self.status, Status::Ready(read) if read == current) { return None; }
@@ -550,6 +571,10 @@ impl View {
     }
 }
 
+fn post_bit(ordinal: usize) -> Option<u16> {
+    1_u16.checked_shl(u32::try_from(ordinal).ok()?)
+}
+
 fn previous(read: Read) -> Option<Read> {
     let p = read.page().checked_sub(1)?;
     match read.topic() {
@@ -624,17 +649,56 @@ fn reading_paragraph(rows: &mut DrawerRows<'_>, text: &str, title: bool, anchor:
     let color = if title { rows.theme.text } else { rows.theme.text_dim };
     let p = rows.ui.painter().clone();
     let galley = qam_full_text_layout(&p,text,font,color,(width-2.0*pad).max(1.0));
-    let rect = Rect::from_min_size(pos2(rows.span.min,rows.y),vec2(width,galley.size().y+2.0*pad));
+    paint_paragraph(rows, pad, galley, color, anchor);
+}
+
+fn paint_paragraph(rows: &mut DrawerRows<'_>, pad: f32, galley: std::sync::Arc<egui::Galley>,
+    color: Color32, anchor: Option<Id>,
+) {
+    let rect = Rect::from_min_size(pos2(rows.span.min,rows.y),vec2(rows.span.span(),galley.size().y+2.0*pad));
     let origin = rect.min + vec2(pad,pad) - galley.rect.min.to_vec2();
     if let Some(id) = anchor && galley.size().y > reveal_budget(rows) {
         reveal_text(rows, id, &galley, origin.y);
     }
     let clipped=rows.clip.intersect(rows.ui.clip_rect()).intersect(rect);
     if clipped.is_positive() {
-        p.with_clip_rect(clipped).galley(origin,galley,color);
+        rows.ui.painter().with_clip_rect(clipped).galley(origin,galley,color);
     }
     rows.y=rect.bottom()+4.0*rows.s;
 }
+
+fn post_body(view: &View, rows: &mut DrawerRows<'_>, read: Read, ordinal: usize, text: &str,
+    button: &mut impl FnMut(&mut DrawerRows<'_>, Action, &str, bool),
+) {
+    const PREVIEW_ROWS: usize = 3;
+    let width = rows.span.span();
+    if !width.is_finite() || width <= 0.0 || !rows.s.is_finite() || rows.s <= 0.0 { return; }
+    let pad = (8.0 * rows.s).min(width * 0.15);
+    let room = (width - 2.0 * pad).max(1.0);
+    let font = w::font(16.0 * rows.s);
+    let color = rows.theme.text_dim;
+    let p = rows.ui.painter().clone();
+    let full = qam_full_text_layout(&p, text, font.clone(), color, room);
+    let budget = reveal_budget(rows);
+    let foldable = post_bit(ordinal).is_some() && budget.is_finite() && budget > 0.0
+        && full.size().y > budget && full.rows.len() > PREVIEW_ROWS;
+    let anchor = view.post_id(ordinal).with("body");
+    let collapsed = foldable && view.post_collapsed(read, ordinal);
+    if foldable {
+        let label = if collapsed { t!("Show more") } else { t!("Show less") };
+        button(rows, Action::Fold(ordinal), label, true);
+    }
+    if collapsed {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, room);
+        job.wrap.break_anywhere = true;
+        job.wrap.max_rows = PREVIEW_ROWS;
+        job.wrap.overflow_character = Some('\u{2026}');
+        paint_paragraph(rows, pad, p.layout_job(job), color, None);
+    } else {
+        paint_paragraph(rows, pad, full, color, Some(anchor));
+    }
+}
+
 fn topic_card(rows: &mut DrawerRows<'_>, id: Id, topic: &client::hub::big_picture_topics::TopicRow) {
     let width=rows.span.span();
     if !width.is_finite() || width<=0.0 || !rows.s.is_finite() || rows.s<=0.0 { return; }
@@ -778,7 +842,7 @@ fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>, page:Opt
                 paragraph(rows,&format!("{} {}",t!("Page"),page.read.page()),false);
                 let _ = post_anchor(rows,view.post_id(0),t!("Original post"));
                 paragraph(rows,page.original.author.as_str(),true);
-                reading_paragraph(rows,page.original.text.as_str(),false,Some(view.post_id(0).with("body")));
+                post_body(view, rows, page.read, 0, page.original.text.as_str(), &mut button);
                 if page.replies.is_empty() {paragraph(rows,t!("No replies"),false);}
                 for (i,post) in page.replies.iter().enumerate() {
                     let number=(page.read.page()-1)*15+i as u32+1;
@@ -788,7 +852,7 @@ fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>, page:Opt
                         first_reply = rect.map(|rect| (page.read, id, rect));
                     }
                     paragraph(rows,post.author.as_str(),true);
-                    reading_paragraph(rows,post.text.as_str(),false,Some(view.post_id(i+1).with("body")));
+                    post_body(view, rows, page.read, i + 1, post.text.as_str(), &mut button);
                 }
                 if let Some(prev)=previous(page.read) {button(rows,Action::Page(prev),t!("Previous"),true);}
                 if let Some(next)=page.next {button(rows,Action::Page(next),t!("Next"),true);}
@@ -1410,6 +1474,13 @@ mod tests {
         fn frame_with_back(&mut self, view: &mut View, page: Option<&Page>,
             dir: Option<crate::bigpicture::focus::Dir>, press: bool, back: bool, events: Vec<Event>,
         ) -> ReaderFrame {
+            self.frame_on_surface(view, page, dir, press, back, true, events)
+        }
+
+        fn frame_on_surface(&mut self, view: &mut View, page: Option<&Page>,
+            dir: Option<crate::bigpicture::focus::Dir>, press: bool, back: bool, foreground: bool,
+            events: Vec<Event>,
+        ) -> ReaderFrame {
             let scope = view.scope.unwrap();
             let ctx = self.ctx.clone();
             let clip = self.clip;
@@ -1425,7 +1496,7 @@ mod tests {
                     span: clip.x_range(), y: clip.top() + 8.0 - self.scroll, s: self.scale,
                     place: Place::Page, active: true, open_style: true };
                 result.intent = view.draw(&mut rows, None, FrameInput { scope, access: Access::Ready,
-                    foreground: true, neutral: !press && !back, back, scroll: self.scroll }, page);
+                    foreground, neutral: !press && !back, back, scroll: self.scroll }, page);
                 result.end = rows.y;
                 let back = view.action_id(Action::Back);
                 rows.focus.end(&[back], back);
@@ -1534,7 +1605,11 @@ mod tests {
                             reached_tail = true;
                             break;
                         }
-                        assert!(!painted.has_response && !painted.footer_select);
+                        if in_thread && id == view.action_id(Action::Fold(0)) {
+                            assert!(painted.has_response && painted.footer_select, "only the new fold control is actionable");
+                        } else {
+                            assert!(!painted.has_response && !painted.footer_select);
+                        }
                         sampled_ink(&painted, title, &mut titles);
                         post_height = post_height.max(sampled_ink(&painted, body, &mut lines));
                         if in_thread && id == post {
@@ -1690,7 +1765,7 @@ mod tests {
                 let receipt = frames.frame(&mut view, Some(page), None, false, vec![]);
                 let Some(Intent::Reveal(position)) = receipt.intent else { panic!("exact receipt reveals its first row") };
                 assert_eq!(position.focus, view.post_id(1));
-                assert!(position.scroll > frames.clip.height());
+                assert!(view.post_collapsed(target, 0), "the repeated long original defaults to folded");
                 frames.apply(position);
                 let landed = frames.frame(&mut view, Some(page), None, false, vec![]);
                 assert!(landed.intent.is_none() && !landed.has_response && !landed.footer_select);
@@ -1724,6 +1799,177 @@ mod tests {
                 assert!(matches!(ended.intent, Some(Intent::Exit(pos)) if pos == origin()));
                 assert!(back_view.complete(waiting, Ok(&page2)).is_none());
                 assert!(back_view.reply_landing.is_none());
+            }
+        }
+    }
+
+
+    fn fold_row(frames: &mut NativeReaderFrames, view: &mut View, page: &Page, id: Id) -> Rect {
+        frames.focus(id);
+        let layout = frames.frame(view, Some(page), None, false, vec![]);
+        let (focused, rect) = layout.focus.expect("fold control registers actual geometry");
+        assert_eq!(focused, id);
+        frames.scroll = (frames.scroll + rect.top() - frames.clip.top() - 18.0).max(0.0);
+        let neutral = frames.frame(view, Some(page), None, false, vec![]);
+        let (focused, rect) = neutral.focus.expect("fresh fully painted control");
+        assert_eq!(focused, id);
+        assert!(neutral.intent.is_none() && neutral.has_response && neutral.footer_select);
+        assert!(frames.clip.contains_rect(rect));
+        rect
+    }
+
+    #[test]
+    fn m30a_group_board_long_post_fold_preserves_current_anchor() {
+        for language in ["english", "schinese"] {
+            let s = Scope { language: Language::from_steam(language).unwrap(), ..scope(1) };
+            let word = if language == "schinese" { "\u{9605}\u{8bfb}\u{6b63}\u{6587}" } else { "Read the synthetic post" };
+            let body = (0..90).map(|i| format!("{word} {i:03} ")).collect::<String>();
+            let topic = TopicId::new(42).unwrap();
+            for scale in [1.0, 1.42, 1.5] {
+                let mut view = View::default();
+                view.observe_from(Some(s), Access::Ready, origin(), Some(topic));
+                let ticket = load(&mut view);
+                let page = paged_thread_with(ticket.read(), 2, "Fold fixture", body.trim(), |_| "Short reply.".to_owned());
+                let mut frames = NativeReaderFrames::new(scale, 260.0);
+                frames.apply(view.complete(ticket, Ok(&page)).unwrap());
+                let id = view.action_id(Action::Fold(0));
+                let body_anchor = view.post_id(0).with("body").with(0usize);
+                let rect = fold_row(&mut frames, &mut view, &page, id);
+                let expanded = frames.frame(&mut view, Some(&page), None, false, vec![]);
+                assert!(frames.drawer.active_focus_mut().exists(body_anchor));
+                assert!(!frames.drawer.active_focus_mut().exists(view.action_id(Action::Fold(1))),
+                    "short reply never exposes a fold control");
+                assert!(expanded.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == body.trim() && !text.galley.elided)));
+
+                // Clipping the row rejects Confirm even though it remains in focus order.
+                let scroll = frames.scroll;
+                frames.scroll += rect.center().y - frames.clip.top();
+                let clipped = frames.frame(&mut view, Some(&page), None, false, vec![]);
+                assert!(!clipped.footer_select);
+                assert!(frames.frame(&mut view, Some(&page), None, true, vec![]).intent.is_none());
+                frames.scroll = scroll;
+                assert!(frames.frame(&mut view, Some(&page), None, true, vec![]).intent.is_none());
+                let rect = fold_row(&mut frames, &mut view, &page, id);
+
+                // Actual pointer down + release on the fully painted native action.
+                let at = rect.center();
+                let pointer = |pressed| Event::PointerButton { pos: at, pressed, button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE };
+                assert!(frames.frame(&mut view, Some(&page), None, false,
+                    vec![Event::PointerMoved(at), pointer(true)]).intent.is_none());
+                let Some(Intent::Reveal(pos)) = frames.frame(&mut view, Some(&page), None, false,
+                    vec![pointer(false)]).intent
+                else { panic!("fold is local navigation, never Read") };
+                assert_eq!(pos.focus, id);
+                assert_eq!(pos.scroll, frames.scroll);
+                frames.apply(pos);
+                let folded = frames.frame(&mut view, Some(&page), None, false, vec![]);
+                assert_eq!(folded.focus.map(|(id, _)| id), Some(id));
+                assert!(folded.footer_select && folded.end < expanded.end);
+                assert!(!frames.drawer.active_focus_mut().exists(body_anchor));
+                assert!(folded.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == body.trim()
+                    && text.galley.elided && text.galley.rows.len() <= 3)));
+
+                let Some(Intent::Reveal(pos)) = frames.frame(&mut view, Some(&page), None, true, vec![]).intent
+                else { panic!("fresh native Confirm expands in place") };
+                frames.apply(pos);
+                let full = frames.frame(&mut view, Some(&page), None, true, vec![]);
+                assert!(full.intent.is_none() && frames.drawer.active_focus_mut().exists(body_anchor));
+                assert_eq!(full.focus.map(|(id, _)| id), Some(id));
+                assert!(matches!(view.status, Status::Ready(read) if read == ticket.read()));
+                assert_eq!(view.attempt, ticket.attempt());
+            }
+        }
+    }
+
+    #[test]
+    fn m30a_group_board_fold_cannot_cross_page_or_access_epoch() {
+        for language in ["english", "schinese"] {
+            let s = Scope { language: Language::from_steam(language).unwrap(), ..scope(1) };
+            let (title, first_line, next_line) = if language == "schinese" {
+                ("\u{516c}\u{544a}\u{677f}", "\u{9996}\u{9875}\u{56de}\u{590d} ", "\u{540e}\u{9875}\u{56de}\u{590d} ")
+            } else { ("Notice board", "First-page reply ", "Later-page reply ") };
+            let op = "Long original; always readable on demand. ".repeat(65);
+            let topic = TopicId::new(42).unwrap();
+            for scale in [1.0, 1.42, 1.5] {
+                let mut view = View::default();
+                view.observe_from(Some(s), Access::Ready, origin(), Some(topic));
+                let old = load(&mut view);
+                let page1 = paged_thread_with(old.read(), 17, title, op.trim(), |n|
+                    if n == 1 { first_line.repeat(95) } else { "Short reply.".to_owned() });
+                let mut frames = NativeReaderFrames::new(scale, 260.0);
+                frames.apply(view.complete(old, Ok(&page1)).unwrap());
+                let id1 = view.action_id(Action::Fold(1));
+                fold_row(&mut frames, &mut view, &page1, id1);
+                let Some(Intent::Reveal(folded)) = frames.frame(&mut view, Some(&page1), None, true, vec![]).intent
+                else { panic!("long first reply folds locally"); };
+                frames.apply(folded);
+                assert!(view.post_collapsed(old.read(), 1));
+
+                let end = frames.frame(&mut view, Some(&page1), None, false, vec![]).end;
+                let read2 = Read::thread(topic, 2, s.language).unwrap();
+                frames.scroll = (frames.scroll + end - frames.clip.bottom() + 12.0).max(0.0);
+                frames.focus(view.action_id(Action::Page(read2)));
+                assert!(frames.frame(&mut view, Some(&page1), None, false, vec![]).footer_select);
+                let Some(Intent::Read { ticket, landing }) =
+                    frames.frame(&mut view, Some(&page1), None, true, vec![]).intent
+                else { panic!("explicit Next starts only page two"); };
+                frames.apply(landing);
+                assert_eq!(ticket.read(), read2);
+                assert!(view.complete(old, Ok(&page1)).is_none());
+                let page2 = paged_thread_with(read2, 17, title, op.trim(), |n|
+                    if n == 16 { next_line.repeat(95) } else { "Short second reply.".to_owned() });
+                frames.apply(view.complete(ticket, Ok(&page2)).unwrap());
+                let Some(Intent::Reveal(first_reply)) =
+                    frames.frame(&mut view, Some(&page2), None, false, vec![]).intent
+                else { panic!("M29ZW exact first reply landing remains"); };
+                assert_eq!(first_reply.focus, view.post_id(1));
+                frames.apply(first_reply);
+                let id2 = view.action_id(Action::Fold(1));
+                assert_ne!(id1, id2);
+                assert!(view.post_collapsed(read2, 0) && !view.post_collapsed(read2, 1));
+                let original2 = view.action_id(Action::Fold(0));
+                fold_row(&mut frames, &mut view, &page2, original2);
+                let preview = frames.frame(&mut view, Some(&page2), None, false, vec![]);
+                assert!(preview.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == op.trim()
+                    && text.galley.elided && text.galley.rows.len() <= 3)));
+                let Some(Intent::Reveal(unfolded)) =
+                    frames.frame(&mut view, Some(&page2), None, true, vec![]).intent
+                else { panic!("later-page original can still be read in full"); };
+                assert_eq!(unfolded.focus, original2);
+                assert!(!view.post_collapsed(read2, 0));
+                frames.apply(unfolded);
+                assert_eq!(view.attempt, ticket.attempt());
+
+                let at = fold_row(&mut frames, &mut view, &page2, id2).center();
+                let pointer = |pressed| Event::PointerButton { pos: at, pressed, button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE };
+                assert!(frames.frame(&mut view, Some(&page2), None, false,
+                    vec![Event::PointerMoved(at), pointer(true)]).intent.is_none());
+                assert!(frames.frame_on_surface(&mut view, Some(&page2), None, false, false, false, vec![]).intent.is_none());
+                assert!(frames.frame(&mut view, Some(&page2), None, false, vec![pointer(false)]).intent.is_none());
+                assert!(frames.frame(&mut view, Some(&page2), None, true, vec![]).intent.is_none());
+                assert!(!view.post_collapsed(read2, 1));
+                fold_row(&mut frames, &mut view, &page2, id2);
+
+                // Authority advances with a held Confirm; old receipts and rows cannot revive.
+                let next_scope = Scope { authorization_epoch: 2, ..s };
+                frames.apply(view.observe_from(Some(next_scope), Access::Ready, origin(), Some(topic)).unwrap());
+                frames.focus(id2);
+                assert!(frames.frame(&mut view, Some(&page2), None, true, vec![]).intent.is_none());
+                assert!(!frames.drawer.active_focus_mut().exists(id2));
+                assert!(view.complete(ticket, Ok(&page2)).is_none());
+                let fresh = load(&mut view);
+                let page1 = paged_thread_with(fresh.read(), 17, title, op.trim(), |_| "Short reply.".to_owned());
+                frames.apply(view.complete(fresh, Ok(&page1)).unwrap());
+                let id = view.action_id(Action::Fold(0));
+                fold_row(&mut frames, &mut view, &page1, id);
+                assert!(matches!(frames.frame_with_back(&mut view, Some(&page1), None, true, true, vec![]).intent,
+                    Some(Intent::Exit(pos)) if pos == origin()));
+                assert!(view.scope.is_none() && view.fold_overrides == 0);
             }
         }
     }
