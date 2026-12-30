@@ -10,6 +10,8 @@ use model::ProfileItemChoice;
 use crate::app::SteamApp;
 use super::input::Press;
 
+const ENTRY_WINDOW: Duration = Duration::from_secs(3);
+const MAX_FAILED_SOURCES: usize = 32;
 const LOAD_LIMIT: Duration = Duration::from_secs(4);
 const PLAY_LIMIT: Duration = Duration::from_secs(60);
 const FAILED_SOURCE_COOLDOWN: Duration = Duration::from_secs(30);
@@ -44,32 +46,23 @@ impl Cause {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Choice { id:u64, app_id:model::AppId, url:String }
 
-fn source_key(url: &str) -> Id {
-    // Different owned IDs may resolve to the same admitted decoder source.
-    Id::new(("startup-movie-decoder-source", url))
-}
-
-impl Choice {
-    fn source_key(&self) -> Id { source_key(&self.url) }
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FailedSource {
     scope: Scope,
-    source: Id,
+    url: String,
     at: Instant,
 }
-
 impl FailedSource {
-    fn current(self, scope: Scope, now: Instant) -> Option<Id> {
-        self.remaining(scope, now).map(|_| self.source)
-    }
-
-    fn remaining(self, scope: Scope, now: Instant) -> Option<Duration> {
+    fn remaining(&self, scope: Scope, now: Instant) -> Option<Duration> {
         if self.scope != scope { return None; }
         let left = FAILED_SOURCE_COOLDOWN.saturating_sub(now.saturating_duration_since(self.at));
         (!left.is_zero()).then_some(left)
     }
+}
+
+fn failed_remaining(failures: &[FailedSource], scope: Scope, url: &str, now: Instant) -> Option<Duration> {
+    failures.iter().find(|failed| failed.scope == scope && failed.url == url)
+        .and_then(|failed| failed.remaining(scope, now))
 }
 
 /// The poster is public art from the same admitted inventory item, not a
@@ -89,7 +82,7 @@ pub(crate) fn playable_url(item:&ProfileItemChoice)->Option<String> {
 }
 
 fn choose(items:&[ProfileItemChoice], prefs:Prefs, cause:Cause, seed:u64,
-    unavailable: Option<Id>) -> Option<Choice> {
+    unavailable: impl Fn(&str) -> bool) -> Option<Choice> {
     let mut unique=std::collections::BTreeMap::new();
     for item in items {
         use std::collections::btree_map::Entry;
@@ -100,7 +93,7 @@ fn choose(items:&[ProfileItemChoice], prefs:Prefs, cause:Cause, seed:u64,
         }
     }
     let mut candidates: Vec<_> = unique.into_values().flatten()
-        .filter(|candidate| cause.preview() || unavailable != Some(candidate.source_key()))
+        .filter(|candidate| cause.preview() || !unavailable(&candidate.url))
         .collect();
     match cause {
         Cause::Preview(id)=>candidates.into_iter().find(|c| c.id==id && id!=0),
@@ -233,33 +226,63 @@ fn preview_cause(preview:&Preview,scope:Scope,last:Option<Scope>,preview_visit:O
 
 #[derive(Default)]
 struct EntryGate {
-    pending:bool,
-    consumed:bool,
-    last_safe:Option<Scope>,
-    wake:Option<Scope>,
+    pending: bool,
+    consumed: bool,
+    owner: Option<u64>,
+    epoch: Option<u64>,
+    since: Option<Instant>,
+    last_safe: Option<Scope>,
+    wake: Option<Scope>,
 }
 impl EntryGate {
-    fn arm(&mut self) { if !self.consumed { self.pending=true; } }
-    fn consume_launch(&mut self,logged_in:bool)->bool {
-        if !logged_in { return false; }
-        let now=std::mem::take(&mut self.pending);
-        self.consumed|=now;
-        now
+    fn arm(&mut self) { if !self.consumed { self.pending = true; } }
+    fn cancel_launch(&mut self) {
+        self.consumed |= std::mem::take(&mut self.pending);
+    }
+    // Login events are independent. LoggedIn with epoch zero or offline
+    // starts a short permit but is not authority to consume or request media.
+    fn watch_login(&mut self, owner: Option<u64>, now: Instant) {
+        if !self.pending { return; }
+        if self.owner.is_some() && self.owner != owner {
+            self.cancel_launch();
+        } else if let Some(owner) = owner {
+            self.owner = Some(owner);
+            let since = *self.since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= ENTRY_WINDOW {
+                self.cancel_launch();
+            }
+        }
+    }
+    fn watch_epoch(&mut self, epoch: u64) {
+        if !self.pending || self.owner.is_none() { return; }
+        if self.epoch.is_some_and(|old| old != epoch) {
+            self.cancel_launch();
+        } else if epoch != 0 {
+            self.epoch = Some(epoch);
+        }
+    }
+    fn admit_launch(&mut self, owner: Option<u64>, scope: Option<Scope>,
+        allowed: bool, interacted: bool, now: Instant) -> bool
+    {
+        self.watch_login(owner, now);
+        if let Some(scope) = scope { self.watch_epoch(scope.epoch); }
+        if !self.pending || self.owner.is_none() { return false; }
+        if !allowed || interacted { self.cancel_launch(); return false; }
+        if !scope.is_some_and(|s| s.epoch != 0 && Some(s.owner) == self.owner) { return false; }
+        self.cancel_launch();
+        true
     }
     fn confirmed_wake(&mut self) {
-        // Duplicate notifications before the next root frame must not
-        // erase an already validated wake ticket.
-        if let Some(scope)=self.last_safe.take() {self.wake=Some(scope);}
+        if let Some(scope) = self.last_safe.take() { self.wake = Some(scope); }
     }
-    fn take_wake(&mut self,scope:Scope)->bool { self.wake.take()==Some(scope) }
-    fn retire(&mut self) { self.last_safe=None;self.wake=None; }
+    fn take_wake(&mut self, scope: Scope) -> bool { self.wake.take() == Some(scope) }
+    fn retire(&mut self) { self.last_safe = None; self.wake = None; }
 }
 struct Attempt {
     scope:Scope,
     cause:Cause,
     prefs:Prefs,
     at:Instant,
-    requested:bool,
     retiring: bool,
     preview:Option<Preview>,
     selected:Option<Choice>,
@@ -340,7 +363,7 @@ pub(super) struct Runtime {
     preview_return: Option<PreviewReturn>,
     runtime_return: Option<(Scope, CoverReturnKeys)>,
     handed_off_home: Option<Scope>,
-    failed_source: Option<FailedSource>,
+    failed_sources: Vec<FailedSource>,
     suppress_legacy:bool,
 }
 impl Runtime {
@@ -353,24 +376,21 @@ impl Runtime {
         let Some(item) = matching.next() else { return CardSourceStatus::Missing; };
         if matching.next().is_some() { return CardSourceStatus::Missing; }
         let Some(url) = playable_url(item) else { return CardSourceStatus::Missing; };
-        if let Some(failed) = self.failed_source.filter(|failed| failed.source == source_key(&url))
-            && let Some(remaining) = failed.remaining(Scope { owner, epoch }, now)
-        {
+        if let Some(remaining) = failed_remaining(&self.failed_sources, Scope { owner, epoch }, &url, now) {
             return CardSourceStatus::RecentFailure(remaining);
         }
         CardSourceStatus::Unknown
     }
 
-    /// Settings supplies only current, admitted automatic candidates. The
-    /// status is a temporary fallback, not a write to the saved selection or
-    /// proof that anything is downloaded.
+    /// All automatic sources are unavailable only while every exact URL
+    /// has a live cooldown. The earliest expiry re-enables a candidate.
     pub(super) fn automatic_fallback_remaining<'a>(&self, owner: u64, epoch: u64, now: Instant,
         mut sources: impl Iterator<Item = &'a str>) -> Option<Duration>
     {
-        let failed = self.failed_source?;
-        let remaining = failed.remaining(Scope { owner, epoch }, now)?;
-        (source_key(sources.next()?) == failed.source
-            && sources.all(|url| source_key(url) == failed.source)).then_some(remaining)
+        let scope = Scope { owner, epoch };
+        let first = failed_remaining(&self.failed_sources, scope, sources.next()?, now)?;
+        sources.try_fold(first, |left, url|
+            failed_remaining(&self.failed_sources, scope, url, now).map(|next| left.min(next)))
     }
 
     pub(super) fn arm_entry(&mut self) {
@@ -379,6 +399,7 @@ impl Runtime {
     }
 
     pub(super) fn confirmed_wake(&mut self) {
+        self.gate.cancel_launch();
         self.active=None; // an older decoder must never resume automatically
         self.preview_return=None;
         self.runtime_return=None;
@@ -388,7 +409,18 @@ impl Runtime {
 
     pub(super) fn retire(&mut self,ctx:&Context) {
         self.handed_off_home = None;
-        self.failed_source = None;
+        self.failed_sources.clear();
+        if self.gate.owner.is_some() { self.gate.cancel_launch(); }
+        self.retire_cover(ctx);
+    }
+
+    pub(super) fn watch_entry_login(&mut self, owner: Option<u64>, epoch: u64, now: Instant) {
+        self.gate.watch_login(owner, now);
+        self.gate.watch_epoch(epoch);
+    }
+
+    pub(super) fn wait_for_live_login(&mut self, ctx: &Context) {
+        self.failed_sources.clear();
         self.retire_cover(ctx);
     }
 
@@ -404,6 +436,7 @@ impl Runtime {
     /// but a genuine confirmed wake can still be resolved on the next safe
     /// visible frame for the exact previous account/login.
     pub(super) fn hide(&mut self,ctx:&Context) {
+        if self.gate.owner.is_some() { self.gate.cancel_launch(); }
         if self.active.take().is_some_and(|attempt| !attempt.cause.preview()) {self.suppress_legacy=true;}
         self.preview_return=None;
         self.runtime_return=None;
@@ -414,9 +447,8 @@ impl Runtime {
     pub(super) fn check_login(&mut self,ctx:&Context,owner:u64,epoch:u64) {
         let next=Scope{owner,epoch};
         if self.handed_off_home != Some(next) { self.handed_off_home=None; }
-        if self.failed_source.is_some_and(|failed| failed.scope != next) {
-            self.failed_source = None;
-        }
+        self.failed_sources.retain(|failed| failed.scope == next
+            && failed.remaining(next, Instant::now()).is_some());
         if self.gate.last_safe.is_some_and(|old|old!=next)
             || self.gate.wake.is_some_and(|old|old!=next)
             || self.active.as_ref().is_some_and(|a|a.scope!=next)
@@ -426,7 +458,7 @@ impl Runtime {
 
     pub(super) fn leave(&mut self,ctx:&Context) {
         self.retire(ctx);
-        if self.gate.pending { self.gate.consume_launch(true); }
+        self.gate.cancel_launch();
     }
 
     pub(super) fn legacy_intro(&self)->bool { !self.suppress_legacy }
@@ -473,7 +505,7 @@ impl Runtime {
 
     /// Own the entire frame only after checking the actual launcher surface.
     /// This never starts a player while a PIN, exit or game is in foreground.
-    pub(super) fn prepare(&mut self,app:&SteamApp,ctx:&Context,safe:bool,preview_visit:Option<u64>)->bool {
+    pub(super) fn prepare(&mut self,app:&SteamApp,ctx:&Context,safe:bool,preview_visit:Option<u64>, launch_home:bool, interacted:bool)->bool {
         let scope=Scope::live(app);
         let safe_scope = scope.filter(|_| safe);
         self.filter_preview_return(ctx, safe_scope, preview_visit);
@@ -482,16 +514,14 @@ impl Runtime {
             return self.prepare_replay(ctx, scope.filter(|_| safe), Prefs::from_app(app), preview_visit,
                 |choice| app.state.owned_startup_movies().is_some_and(|items| choice_still_owned(items, choice)));
         }
-        let launch=self.gate.consume_launch(app.state.phase==client::state::Phase::LoggedIn);
+        let owner = (app.state.phase == client::state::Phase::LoggedIn && app.state.steam_id != 0)
+            .then_some(app.state.steam_id);
+        let launch = self.gate.admit_launch(owner, scope, safe && launch_home, interacted, Instant::now());
         let last=self.gate.last_safe;
         if !safe || scope.is_none() {
             // An ordinary Guide drawer covers the movie but remains in the
             // same session. The ROOT host will recheck the Home release fence.
-            if scope.is_some() { self.retire_cover(ctx); } else { self.retire(ctx); }
-            if launch && scope.is_some_and(|s| {
-                let p=Prefs::from_app(app);
-                p.owner==s.owner && (p.shuffle || p.id!=0)
-            }) {self.suppress_legacy=true;}
+            if scope.is_some() { self.retire_cover(ctx); } else { self.wait_for_live_login(ctx); }
             return false;
         }
         let scope=scope.unwrap();
@@ -521,15 +551,24 @@ impl Runtime {
             // same fallback even when no paid/owned movie was selected.
             if cause==Cause::Wake && prefs.owner==scope.owner {
                 self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
-                    requested:false,retiring:false,preview:None,selected:None,player:None});
+                    retiring:false,preview:None,selected:None,player:None});
                 self.suppress_legacy=true;
                 return true;
             }
             return false;
         }
         self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
-            requested:false,retiring:false,preview,selected:None,player:None});
-        if !cause.preview(){self.suppress_legacy=true;}
+            retiring:false,preview,selected:None,player:None});
+        if !cause.preview() {
+            self.suppress_legacy = true;
+            // One CM read at the admitted root entry, before decoder polling.
+            // A pending/terminal actor receipt is shared, never duplicated.
+            if app.state.startup_movies_receipt().is_none() {
+                app.client.send(client::Command::LoadStartupMovies {
+                    language: i18n::language().steam_name().to_owned(),
+                });
+            }
+        }
         true
     }
 
@@ -623,8 +662,13 @@ impl Runtime {
         {
             // Store only a short-lived, login-scoped identity. Preview, a
             // skipped cover and an ownership change are not decoder failures.
-            self.failed_source = Some(FailedSource {
-                scope: attempt.scope, source: choice.source_key(), at: now,
+            self.failed_sources.retain(|failed| failed.remaining(attempt.scope, now).is_some()
+                && failed.url != choice.url);
+            if self.failed_sources.len() >= MAX_FAILED_SOURCES {
+                self.failed_sources.remove(0);
+            }
+            self.failed_sources.push(FailedSource {
+                scope: attempt.scope, url: choice.url.clone(), at: now,
             });
         }
         self.finish(true)
@@ -679,6 +723,12 @@ impl Runtime {
         // No catch-up decoder poll or cover paint on a transitioning frame.
 
         let skip = cancel || cover.as_ref().is_some_and(|cover| cover.skip(ui, attempt.at));
+        if !skip && !attempt.retiring && attempt.selected.as_ref().is_some_and(|choice|
+            !app.state.owned_startup_movies().is_some_and(|items| choice_still_owned(items, choice)))
+        {
+            // Revocation is not a source/decoder failure even at the deadline.
+            return self.finish(true);
+        }
         if let Some(result) = self.finish_if_due(skip, Instant::now()) {
             return result;
         }
@@ -701,8 +751,9 @@ impl Runtime {
         if a.selected.is_none() {
             if let Some(items)=items {
                 let now = Instant::now();
-                let unavailable = self.failed_source.and_then(|failed| failed.current(a.scope, now));
-                let Some(choice)=choose(items,a.prefs,a.cause,random_seed(),unavailable)
+                let failures = &self.failed_sources;
+                let Some(choice)=choose(items,a.prefs,a.cause,random_seed(), |url|
+                    failed_remaining(failures, a.scope, url, now).is_some())
                     else{return self.finish(true);};
                 if a.preview.as_ref().is_some_and(|preview|preview.choice!=choice) {return self.finish(true);}
                 a.selected=Some(choice);
@@ -711,10 +762,12 @@ impl Runtime {
                 a.player=Some(playback::Movie::probe(app._rt.handle(),&ctx));
             } else {
                 if a.cause.preview() {return self.finish(true);}
-                if !a.requested {
-                    a.requested=true;
-                    app.client.send(client::Command::LoadProfileEdit { language:i18n::language().steam_name().to_owned() });
+                if app.state.startup_movies_receipt().is_some_and(|receipt|
+                    matches!(receipt.status, model::StartupMovieStatus::Failed(_))) {
+                    return self.finish(true);
                 }
+                // The admitted root attempt already sent/attached to one read.
+                // No background polling or replacement request can restart it.
             }
         }
         if let Some(choice)=a.selected.as_ref() {
@@ -760,7 +813,7 @@ mod tests {
         let prefs=Prefs{owner:41,id:77,shuffle:true,resume:true};
         let request=|ctx:&Context,owner,epoch,visit,id,app_id,url:&str|
             enqueue_preview(ctx,Scope{owner,epoch},visit,Choice{id,app_id,url:url.into()},prefs);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx=ui.ctx();
             for (owner,epoch,id,app_id) in [(0,7,8,10),(41,0,8,10),(41,7,0,10),(41,7,8,0)] {
                 assert!(!request(ctx,owner,epoch,visit,id,app_id,witness));
@@ -778,22 +831,25 @@ mod tests {
             assert_eq!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).unwrap().choice.id,id);
             assert!(take_preview(ctx,scope,Some(scope),Some(visit)).is_none());
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_some());
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx=ui.ctx();
             let accepted=take_preview(ctx,scope,Some(scope),Some(visit)).expect("fresh next frame");
             assert_eq!(accepted.choice,Choice{id,app_id,url:witness.into()});
             assert!(take_preview(ctx,scope,Some(scope),Some(visit)).is_none());
             assert!(request(ctx,scope.owner,scope.epoch,visit,id,app_id,witness));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx=ui.ctx();
             let next=Scope{owner:scope.owner,epoch:scope.epoch+1};
             assert!(take_preview(ctx,next,Some(scope),Some(visit)).is_none());
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
             assert!(request(ctx,scope.owner,scope.epoch,visit,id,app_id,witness));
-        }).textures_delta.clear();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx=ui.ctx();
             assert!(take_preview(ctx,scope,Some(scope),Some(visit+1)).is_none());
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
@@ -804,7 +860,8 @@ mod tests {
             assert!(request(ctx,scope.owner,scope.epoch,visit,id,app_id,witness));
             runtime.retire(ctx);
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
     #[test]
@@ -814,7 +871,7 @@ mod tests {
         let make=|shown|Runtime {
             active:Some(Attempt{scope,cause:Cause::Launch,
                 prefs:Prefs{owner:12,id:9,shuffle:false,resume:false},
-                at:Instant::now(),requested:true,retiring:false,preview:None,selected:None,
+                at:Instant::now(),retiring:false,preview:None,selected:None,
                 player:Some(playback::Movie::synthetic(shown))}),
             suppress_legacy:true,
             ..Default::default()
@@ -834,7 +891,7 @@ mod tests {
         let mut leaving=make(true);
         leaving.gate.arm();
         leaving.leave(&ctx);
-        assert!(leaving.active.is_none() && !leaving.gate.consume_launch(true));
+        assert!(leaving.active.is_none() && !leaving.gate.pending && leaving.gate.consumed);
     }
 
     #[test]
@@ -842,8 +899,7 @@ mod tests {
         let scope=Scope{owner:12,epoch:4};
         let prefs=Prefs{owner:12,id:9,shuffle:false,resume:false};
         let preview=Preview{scope,visit:8,choice:Choice{id:9,app_id:10,url:"fixture".into()},prefs,frame:4};
-        let attempt=Attempt{scope,prefs,cause:Cause::Preview(9),at:Instant::now(),requested:false,
-            retiring:false,preview:Some(preview),selected:None,player:None};
+        let attempt=Attempt{scope,prefs,cause:Cause::Preview(9),at:Instant::now(),retiring:false,preview:Some(preview),selected:None,player:None};
         assert!(attempt.current(scope,prefs,Some(8)));
         assert!(!attempt.current(scope,Prefs{id:5,..prefs},Some(8)));
         assert!(!attempt.current(scope,Prefs{owner:13,..prefs},Some(8)));
@@ -867,7 +923,8 @@ mod tests {
         };
         let mut runtime = Runtime::default();
         let mut key_events = |events, check: &mut dyn FnMut(&mut Runtime, &Context)| {
-            ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut runtime, ui.ctx())).textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut runtime, ui.ctx()));
+            crate::test_textures::finish_frame(&ctx, &mut out);
         };
         use egui::Key::{ArrowDown, Enter, Escape, Space};
         key_events(vec![edge(Enter,true,false), edge(Escape,true,false), edge(Space,true,false)], &mut |rt,ctx| {
@@ -900,7 +957,7 @@ mod tests {
             let choice = Choice { id, app_id: 10, url: url.into() };
             let (player, probe) = playback::Movie::pending_fixture();
             (Attempt {
-                scope, cause: Cause::Preview(id), prefs, at, requested: false, retiring: false,
+                scope, cause: Cause::Preview(id), prefs, at, retiring: false,
                 preview: Some(Preview { scope, visit: 8, choice: choice.clone(), prefs, frame }),
                 selected: Some(choice), player: Some(player),
             }, probe)
@@ -938,7 +995,6 @@ mod tests {
                 cause: Cause::Launch,
                 prefs: Prefs { owner: 12, id: 9, shuffle: false, resume: false },
                 at,
-                requested: false,
                 retiring: false,
                 preview: None,
                 selected: None,
@@ -954,7 +1010,7 @@ mod tests {
         let scope=Scope{owner:12,epoch:4};
         let prefs=Prefs{owner:12,id:9,shuffle:true,resume:true};
         let item=ProfileItemChoice {id:17,app_id:10,movie:"items/10/fixture.webm".into(),..Default::default()};
-        let choice=choose(std::slice::from_ref(&item),prefs,Cause::Preview(17),0,None).expect("real admitted fixture");
+        let choice=choose(std::slice::from_ref(&item),prefs,Cause::Preview(17),0, |_| false).expect("real admitted fixture");
         let ticket=Preview{scope,visit:8,choice:choice.clone(),prefs,frame:4};
         assert!(ticket.current(scope,prefs,Some(8),17));
         assert!(!ticket.current(scope,Prefs{id:17,..prefs},Some(8),17));
@@ -962,8 +1018,7 @@ mod tests {
         assert!(!ticket.current(scope,prefs,Some(9),17));
         assert!(choice_still_owned(std::slice::from_ref(&item),&choice));
         assert!(!choice_still_owned(&[],&choice));
-        let attempt=Attempt{scope,prefs,cause:Cause::Preview(17),at:Instant::now(),requested:false,
-            retiring:false,preview:Some(ticket),selected:None,player:None};
+        let attempt=Attempt{scope,prefs,cause:Cause::Preview(17),at:Instant::now(),retiring:false,preview:Some(ticket),selected:None,player:None};
         assert!(attempt.current(scope,prefs,Some(8)));
         assert!(!attempt.current(scope,Prefs{resume:false,..prefs},Some(8)));
         assert!(!attempt.current(scope,Prefs{shuffle:false,..prefs},Some(8)));
@@ -1092,7 +1147,8 @@ mod tests {
             key, physical_key: Some(key), pressed, repeat, modifiers: Default::default(),
         };
         let mut key_events = |events, check: &mut dyn FnMut(&mut Runtime, &Context)| {
-            ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut rt, ui.ctx())).textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut rt, ui.ctx()));
+            crate::test_textures::finish_frame(&ctx, &mut out);
         };
         key_events(vec![edge(Escape,true,false), edge(Enter,true,false)], &mut |rt,ctx| {
             assert_eq!(rt.finish_if_due(true, at), Some(FrameResult::Completed));
@@ -1141,7 +1197,8 @@ mod tests {
             key: Home, physical_key: Some(Home), pressed, repeat, modifiers: Default::default(),
         };
         let mut key_events = |events, check: &mut dyn FnMut(&mut Runtime, &Context)| {
-            ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut rt, ui.ctx())).textures_delta.clear();
+            let mut out = ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut rt, ui.ctx()));
+            crate::test_textures::finish_frame(&ctx, &mut out);
         };
         key_events(vec![edge(true,false)], &mut |rt,ctx| rt.filter_handed_off_home(ctx, Some(scope), true));
         key_events(vec![edge(true,true)], &mut |rt,ctx| {
@@ -1181,8 +1238,12 @@ mod tests {
         let old=Scope { owner:1,epoch:2 };
         let new=Scope { owner:1,epoch:3 };
         let mut gate=EntryGate::default();gate.arm();
-        assert!(!gate.consume_launch(false));assert!(gate.consume_launch(true));
-        gate.arm();assert!(!gate.consume_launch(true));
+        let now = Instant::now();
+        assert!(!gate.admit_launch(None, None, true, false, now));
+        assert!(!gate.admit_launch(Some(old.owner), None, true, false, now));
+        assert!(gate.admit_launch(Some(old.owner), Some(old), true, false, now));
+        gate.arm();
+        assert!(!gate.admit_launch(Some(old.owner), Some(old), true, false, now));
         gate.last_safe=Some(old);gate.confirmed_wake();
         assert!(!gate.take_wake(new));assert!(!gate.take_wake(old));
         gate.last_safe=Some(new);gate.confirmed_wake();gate.confirmed_wake();
@@ -1204,13 +1265,13 @@ mod tests {
         let alias = fixture(9, "items/10/failed.webm");
         let other = fixture(10, "items/10/other.mp4");
         let rows = [first.clone(), alias, other];
-        let picked = choose(&rows, prefs, Cause::Launch, 0, None).unwrap();
+        let picked = choose(&rows, prefs, Cause::Launch, 0, |_| false).unwrap();
         runtime.active.as_mut().unwrap().selected = Some(picked.clone());
         assert_eq!(runtime.finish_failed_source(now), FrameResult::RestartIntro);
-        let failed = runtime.failed_source.unwrap();
+        let failed = runtime.failed_sources[0].clone();
         let window = now + Duration::from_secs(1);
-        let current = failed.current(scope, window);
-        assert_eq!(current, Some(picked.source_key()));
+        let current = |url: &str| failed_remaining(&runtime.failed_sources, scope, url, window).is_some();
+        assert!(current(&picked.url));
         assert_eq!(runtime.automatic_fallback_remaining(scope.owner, scope.epoch, window,
             [picked.url.as_str(), picked.url.as_str()].into_iter()), Some(FAILED_SOURCE_COOLDOWN - Duration::from_secs(1)));
         let different = playable_url(&rows[2]).unwrap();
@@ -1227,14 +1288,89 @@ mod tests {
         }
         assert_eq!(choose(&rows, shuffle, Cause::Preview(8), 0, current).unwrap().id, 8);
         assert_eq!(choose(&rows, shuffle, Cause::Preview(9), 0, current).unwrap().id, 9);
-        assert_eq!(failed.current(Scope { epoch: scope.epoch + 1, ..scope }, window), None);
-        assert_eq!(failed.current(Scope { owner: scope.owner + 1, ..scope }, window), None);
-        assert_eq!(failed.current(scope, now + FAILED_SOURCE_COOLDOWN), None);
+        assert_eq!(failed.remaining(Scope { epoch: scope.epoch + 1, ..scope }, window), None);
+        assert_eq!(failed.remaining(Scope { owner: scope.owner + 1, ..scope }, window), None);
+        assert_eq!(failed.remaining(scope, now + FAILED_SOURCE_COOLDOWN), None);
         let replacement = fixture(8, "items/10/replacement.webm");
         assert_eq!(choose(&[replacement], prefs, Cause::Wake, 0, current).unwrap().id, 8);
         assert!(choose(&[first.clone(), first], prefs, Cause::Preview(8), 0, current).is_none());
         runtime.check_login(&Context::default(), scope.owner, scope.epoch + 1);
-        assert!(runtime.failed_source.is_none());
+        assert!(runtime.failed_sources.is_empty());
+    }
+
+    #[test]
+    fn m29yn_launch_waits_for_live_scope_but_never_reopens_after_handoff() {
+        let now = Instant::now();
+        let a = Scope { owner: 11, epoch: 9 };
+        let b = Scope { owner: 22, epoch: 10 };
+        let mut gate = EntryGate::default();
+        gate.arm();
+        assert!(!gate.admit_launch(Some(a.owner), Some(Scope { epoch:0, ..a }), true, false, now));
+        assert!(gate.pending && !gate.consumed);
+        assert!(gate.admit_launch(Some(a.owner), Some(a), true, false, now + Duration::from_secs(1)));
+        assert!(!gate.admit_launch(Some(a.owner), Some(a), true, false, now + Duration::from_secs(2)));
+        for (allowed, interacted) in [(false,false), (true,true)] {
+            let mut gate = EntryGate::default();
+            gate.arm();
+            assert!(!gate.admit_launch(Some(a.owner), None, allowed, interacted, now));
+            assert!(gate.consumed);
+            assert!(!gate.admit_launch(Some(a.owner), Some(a), true, false, now + Duration::from_secs(1)));
+        }
+        let mut changed = EntryGate::default();
+        changed.arm();
+        changed.watch_login(Some(a.owner), now);
+        assert!(!changed.admit_launch(Some(b.owner), Some(b), true, false, now + Duration::from_secs(1)));
+        assert!(!changed.admit_launch(Some(a.owner), Some(a), true, false, now + Duration::from_secs(2)));
+        let mut reconnected = EntryGate::default();
+        reconnected.arm();
+        reconnected.watch_login(Some(a.owner), now);
+        reconnected.watch_epoch(a.epoch);
+        reconnected.watch_epoch(a.epoch + 1);
+        assert!(!reconnected.admit_launch(Some(a.owner), Some(Scope {epoch:a.epoch+1,..a}),
+            true, false, now + Duration::from_secs(1)));
+        let mut expired = EntryGate::default();
+        expired.arm();
+        expired.watch_login(Some(a.owner), now);
+        assert!(!expired.admit_launch(Some(a.owner), Some(a), true, false, now + ENTRY_WINDOW));
+        expired.arm();
+        assert!(!expired.pending && expired.consumed);
+    }
+
+    #[test]
+    fn m29yn_two_failed_urls_stay_retired_until_first_exact_expiry() {
+        let now = Instant::now();
+        let mut rt = synthetic_launch(now, false);
+        let scope = rt.active.as_ref().unwrap().scope;
+        let prefs = Prefs { id: 8, shuffle: true, resume: true, ..rt.active.as_ref().unwrap().prefs };
+        let rows = [
+            ProfileItemChoice{ id:8, app_id:10, movie:"items/10/a.mp4".into(), ..Default::default() },
+            ProfileItemChoice{ id:9, app_id:10, movie:"items/10/b.webm".into(), ..Default::default() },
+            ProfileItemChoice{ id:10, app_id:10, movie:"items/10/a.mp4".into(), ..Default::default() },
+        ];
+        let a = choose(&rows, prefs, Cause::Launch, 0, |_| false).unwrap();
+        rt.active.as_mut().unwrap().selected = Some(a.clone());
+        assert_eq!(rt.finish_failed_source(now), FrameResult::RestartIntro);
+        let later = now + Duration::from_secs(2);
+        let b = choose(&rows, prefs, Cause::Wake, 0, |url|
+            failed_remaining(&rt.failed_sources, scope, url, later).is_some()).unwrap();
+        assert_ne!(a.url, b.url);
+        rt.active = synthetic_launch(later, false).active.take();
+        rt.active.as_mut().unwrap().selected = Some(b.clone());
+        assert_eq!(rt.finish_failed_source(later), FrameResult::RestartIntro);
+        assert_eq!(rt.failed_sources.len(), 2);
+        assert!(choose(&rows, prefs, Cause::Wake, 0, |url|
+            failed_remaining(&rt.failed_sources, scope, url, later).is_some()).is_none());
+        assert_eq!(rt.automatic_fallback_remaining(scope.owner, scope.epoch, later,
+            [a.url.as_str(), b.url.as_str()].into_iter()), Some(FAILED_SOURCE_COOLDOWN - Duration::from_secs(2)));
+        let expired = now + FAILED_SOURCE_COOLDOWN;
+        assert_eq!(choose(&rows, prefs, Cause::Wake, 0, |url|
+            failed_remaining(&rt.failed_sources, scope, url, expired).is_some()).unwrap().url, a.url);
+        assert_eq!(rt.automatic_fallback_remaining(scope.owner, scope.epoch, expired,
+            [a.url.as_str(), b.url.as_str()].into_iter()), None);
+        assert_eq!(choose(&rows, prefs, Cause::Preview(9), 0, |url|
+            failed_remaining(&rt.failed_sources, scope, url, later).is_some()).unwrap().url, b.url);
+        rt.check_login(&Context::default(), scope.owner, scope.epoch + 1);
+        assert!(rt.failed_sources.is_empty());
     }
 
     #[test]
@@ -1244,24 +1380,24 @@ mod tests {
         let mut skipped = synthetic_launch(now, false);
         skipped.active.as_mut().unwrap().selected = Some(choice.clone());
         assert_eq!(skipped.finish_if_due(true, now + LOAD_LIMIT), Some(FrameResult::Completed));
-        assert!(skipped.failed_source.is_none());
+        assert!(skipped.failed_sources.is_empty());
 
         let mut painted = synthetic_launch(now, true);
         painted.active.as_mut().unwrap().selected = Some(choice.clone());
         assert_eq!(painted.finish_if_due(false, now + PLAY_LIMIT), Some(FrameResult::Completed));
-        assert!(painted.failed_source.is_none());
+        assert!(painted.failed_sources.is_empty());
 
         let mut expired = synthetic_launch(now, false);
         expired.active.as_mut().unwrap().selected = Some(choice.clone());
         assert_eq!(expired.finish_if_due(false, now + LOAD_LIMIT), Some(FrameResult::RestartIntro));
-        assert_eq!(expired.failed_source.unwrap().source, choice.source_key());
+        assert_eq!(expired.failed_sources[0].url, choice.url);
 
         let mut preview = synthetic_launch(now, false);
         let active = preview.active.as_mut().unwrap();
         active.cause = Cause::Preview(8);
         active.selected = Some(choice);
         assert_eq!(preview.finish_failed_source(now), FrameResult::PreviewFailed);
-        assert!(preview.failed_source.is_none());
+        assert!(preview.failed_sources.is_empty());
     }
 
     #[test]
@@ -1282,8 +1418,8 @@ mod tests {
         invalid.movie.clear();
         assert_eq!(status(&rt, 11, 1, Some(std::slice::from_ref(&invalid)), now), Missing);
         assert!(public_thumbnail(&invalid).is_some(), "poster is not a playable movie");
-        rt.failed_source = Some(FailedSource { scope: Scope { owner: 11, epoch: 1 },
-            source: source_key(&url), at: now });
+        rt.failed_sources.push(FailedSource { scope: Scope { owner: 11, epoch: 1 },
+            url: url.clone(), at: now });
         assert_eq!(status(&rt, 11, 1, Some(std::slice::from_ref(&item)), now),
             RecentFailure(FAILED_SOURCE_COOLDOWN));
         assert_eq!(status(&rt, 12, 1, Some(std::slice::from_ref(&item)), now), Unknown);
@@ -1308,38 +1444,38 @@ mod tests {
         assert!(preview_cause(&preview,owner,Some(owner),Some(42),21).is_none());
         assert!(preview_cause(&preview,owner,Some(owner),Some(41),22).is_none());
         let p=Prefs{owner:1,id:0,shuffle:false,resume:true};
-        assert!(choose(&[],p,Cause::Preview(0),1,None).is_none());
-        assert!(choose(&[],p,Cause::Launch,1,None).is_none());
+        assert!(choose(&[],p,Cause::Preview(0),1, |_| false).is_none());
+        assert!(choose(&[],p,Cause::Launch,1, |_| false).is_none());
         let item=ProfileItemChoice {id:8,app_id:10,movie:"file:///tmp/test.mp4".into(),..Default::default()};
         assert!(playable_url(&item).is_none());
         let mut item=item;item.movie="https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/10/fixture.webm".into();
         let url=playable_url(&item).expect("owned canonical WebM");
         assert!(matches!(playback::source(&url),Some(video::Source::Webm(_))));
-        assert!(choose(std::slice::from_ref(&item),p,Cause::Preview(8),0,None).is_some());
+        assert!(choose(std::slice::from_ref(&item),p,Cause::Preview(8),0, |_| false).is_some());
         item.movie="items/11/fixture.webm".into();
         assert!(playable_url(&item).is_none());
         item.movie="items/10/synthetic.mp4".into();
         let mut second=item.clone();second.id=9;second.movie="items/10/synthetic2.mp4".into();
         let mut selected=p;selected.id=item.id;
         let rows=[item.clone(),second.clone()];
-        let first=choose(&rows,selected,Cause::Launch,0,None).expect("owned canonical MP4");
+        let first=choose(&rows,selected,Cause::Launch,0, |_| false).expect("owned canonical MP4");
         assert_eq!(first.id,item.id);
         assert!(choice_still_owned(&rows,&first));
         assert!(!choice_still_owned(&[second.clone()],&first));
-        assert_eq!(choose(&rows,selected,Cause::Preview(second.id),0,None).unwrap().id,second.id);
+        assert_eq!(choose(&rows,selected,Cause::Preview(second.id),0, |_| false).unwrap().id,second.id);
         selected.shuffle=true;
-        assert_eq!(choose(&rows,selected,Cause::Launch,1,None).unwrap().id,second.id);
+        assert_eq!(choose(&rows,selected,Cause::Launch,1, |_| false).unwrap().id,second.id);
         let mut revoked=item.clone();revoked.movie="items/10/changed.mp4".into();
         assert!(!choice_still_owned(&[revoked],&first));
-        assert!(choose(&[item.clone(),item.clone()],p,Cause::Preview(item.id),0,None).is_none());
+        assert!(choose(&[item.clone(),item.clone()],p,Cause::Preview(item.id),0, |_| false).is_none());
         // Same ID and convenient valid URL are not the exact selected movie.
         let ticket=Preview { scope:owner,visit:41,choice:first.clone(),prefs:selected,frame:21 };
         assert!(choice_still_owned(&rows,&ticket.choice));
         let changed_url=ProfileItemChoice {movie:"items/10/replacement.webm".into(),..item.clone()};
-        assert!(choose(std::slice::from_ref(&changed_url),p,Cause::Preview(item.id),0,None).is_some());
+        assert!(choose(std::slice::from_ref(&changed_url),p,Cause::Preview(item.id),0, |_| false).is_some());
         assert!(!choice_still_owned(&[changed_url],&ticket.choice));
         let changed_app=ProfileItemChoice {app_id:11,movie:"items/11/replacement.webm".into(),..item.clone()};
-        assert!(choose(std::slice::from_ref(&changed_app),p,Cause::Preview(item.id),0,None).is_some());
+        assert!(choose(std::slice::from_ref(&changed_app),p,Cause::Preview(item.id),0, |_| false).is_some());
         assert!(!choice_still_owned(&[changed_app],&ticket.choice));
         assert!(!choice_still_owned(&[item.clone(),item],&ticket.choice));
     }
@@ -1356,7 +1492,6 @@ mod tests {
             cause: Cause::Preview(choice.id),
             prefs,
             at,
-            requested: false,
             retiring: false,
             preview: Some(Preview { scope, visit: 8, choice: choice.clone(), prefs, frame: 1 }),
             selected: Some(choice.clone()),
@@ -1371,7 +1506,7 @@ mod tests {
         };
         assert_eq!(played.finish_if_due(false, at + PLAY_LIMIT), Some(FrameResult::Completed));
         assert!(played.active.is_none());
-        assert!(played.failed_source.is_none());
+        assert!(played.failed_sources.is_empty());
         assert!(played.legacy_intro());
 
         // 2. An unpainted preview hitting LOAD_LIMIT still reports PreviewFailed
@@ -1381,7 +1516,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(load_timed_out.finish_if_due(false, at + LOAD_LIMIT), Some(FrameResult::PreviewFailed));
-        assert!(load_timed_out.failed_source.is_none());
+        assert!(load_timed_out.failed_sources.is_empty());
         assert!(load_timed_out.legacy_intro());
 
         // 3. B cancel during preview drops the live probe immediately, never
@@ -1394,7 +1529,7 @@ mod tests {
         assert!(skip);
         assert_eq!(b_cancel.finish_if_due(skip, at), Some(FrameResult::Completed));
         assert!(probe_tx.try_send(true).is_err());
-        assert!(b_cancel.failed_source.is_none());
+        assert!(b_cancel.failed_sources.is_empty());
         assert!(b_cancel.legacy_intro());
 
         // 4. App switch (hide) retires an active preview, drops its probe, clears
@@ -1412,7 +1547,7 @@ mod tests {
             repeat: false,
             modifiers: Default::default(),
         };
-        ctx.run_ui(egui::RawInput { events: vec![escape_down], focused: true, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![escape_down], focused: true, ..Default::default() }, |ui| {
             let ctx = ui.ctx();
             assert!(enqueue_preview(ctx, scope, 8, choice.clone(), prefs));
             hidden.preview_return = PreviewReturn::capture(ctx, scope, 8);
@@ -1421,9 +1556,10 @@ mod tests {
             assert!(hidden.active.is_none());
             assert!(hidden.preview_return.is_none());
             assert!(ctx.data(|d| d.get_temp::<Preview>(preview_key())).is_none());
-        }).textures_delta.clear();
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
         assert!(hide_probe_tx.try_send(true).is_err());
-        assert!(hidden.failed_source.is_none());
+        assert!(hidden.failed_sources.is_empty());
         assert!(hidden.legacy_intro());
         assert!(hidden.gate.take_wake(scope));
     }
