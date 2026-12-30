@@ -1622,23 +1622,34 @@ mod tests {
 
     #[test]
     fn w53_m28v_profile_subroutes_keep_offline_games_but_gate_remote_cards() {
-        use ProfileContentAccess::*;
+        use super::{ProfileContentAccess::*, Section};
         let mut profile = Profile::default();
         profile.on_navigate("profile", Some("10/badges"));
         assert_eq!(profile.section, Section::Badges);
         assert_eq!(profile.access_for_section(Open, false, false), Offline);
+        assert_eq!(profile.access_for_section(FriendsOnly, true, true), FriendsOnly);
         profile.on_navigate("profile", Some("10/cards/42/foil"));
         assert_eq!(profile.section, Section::Cards);
+        assert_eq!(profile.access_for_section(Open, false, false), Offline);
         assert_eq!(profile.access_for_section(Open, true, false), Unconfirmed);
         assert_eq!(profile.access_for_section(Open, true, true), Open);
         assert_eq!(profile.access_for_section(Private, true, true), Private);
+        assert_eq!(profile.access_for_section(FriendsOnly, true, true), FriendsOnly);
+        assert_eq!(profile.access_for_section(Unconfirmed, true, true), Unconfirmed);
         profile.on_navigate("profile", Some("10/games"));
+        assert_eq!(profile.section, Section::Games);
         assert_eq!(profile.access_for_section(Open, false, false), Open);
         assert_eq!(profile.access_for_section(Offline, false, false), Offline);
+        assert_eq!(profile.access_for_section(FriendsOnly, true, true), FriendsOnly);
+        profile.on_navigate("profile", Some("20/reviews"));
+        assert_eq!(profile.section, Section::Reviews);
+        assert_eq!(profile.access_for_section(Open, false, false), Offline);
+        assert_eq!(profile.access_for_section(Private, true, true), Private);
     }
 
     #[test]
     fn w53_m28v_profile_header_lanes_do_not_intersect_at_zoom() {
+        use super::{GUTTER, PAGE_W, ProfileHeaderLanes, RIGHT_W};
         for width in [100.0_f32, 250.0, 430.0, 550.0, 700.0, PAGE_W] {
             let right_width = RIGHT_W.min(width * 0.32);
             let right_x = GUTTER * 2.0 + (width - right_width - GUTTER * 3.0).max(200.0);
@@ -1656,6 +1667,9 @@ mod tests {
 
     #[test]
     fn w53_m28v_profile_name_does_not_show_an_old_account_info_string() {
+        use super::profile_public_name;
+        use i18n::t;
+        use model::Persona;
         let mut state = client::State::default();
         state.account = "current-login".into();
         state.persona_name = "previous viewer".into();
