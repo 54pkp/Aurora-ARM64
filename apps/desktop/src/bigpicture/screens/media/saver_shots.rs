@@ -519,7 +519,13 @@ impl SaverShotSource{
     /// No blocking join. A retiring worker retains the globally bounded seat
     /// until no filesystem operation can continue.
     pub(in crate::bigpicture) fn revoke(&mut self){
-        if let Some(worker)=&self.worker{worker.revoke();}
+        if let Some(worker)=self.worker.take() {
+            // Flag the exact lease before disconnecting both mailboxes. A
+            // ready reply left in an old mailbox must drop its pixel Arc now,
+            // not wait for a later enabled visit to poll the retired worker.
+            // Dropping the JoinHandle does not wait or release WorkerSeat.
+            worker.revoke();
+        }
         self.scope=None;self.cached=None;self.next=None;
     }
 
@@ -668,6 +674,32 @@ mod tests{
             catalog_turn:1,playing_revision:0,root:root.to_owned(),
             apps:apps.iter().copied().map(|id|(id,0)).collect(),general_unknown:false}
     }
+    #[test]
+    fn w52_saver_revocation_drops_a_ready_reply_without_a_later_poll() {
+        let now = Instant::now();
+        let scope = fixture_scope(Path::new("/synthetic"), model::account_to_steam_id(1), &[42]);
+        let lease = Arc::new(Lease::new(now));
+        let (send, receive_work) = mpsc::sync_channel(1);
+        let (send_reply, receive) = mpsc::sync_channel(1);
+        let pixels: Arc<[SaverShot]> = Arc::from(vec![SaverShot {
+            id: ShotId::synthetic(1), app: 42,
+            pixels: egui::ColorImage::filled([2, 2], egui::Color32::RED),
+        }]);
+        let retained = Arc::downgrade(&pixels);
+        let reply = |images| Reply { kind: ReplyKind::Ready(images), checked: now };
+        assert!(send_reply.try_send(reply(pixels.clone())).is_ok());
+        let worker = Worker { scope: scope.clone(), lease: lease.clone(), send, receive,
+            thread: thread::spawn(|| {}), inflight: true };
+        let mut source = SaverShotSource { scope: Some(scope), worker: Some(worker),
+            cached: Some(reply(pixels)), next: Some(now) };
+        assert!(retained.upgrade().is_some());
+        source.revoke();
+        assert!(!lease.current_at(now));
+        assert!(retained.upgrade().is_none(), "both cached and undrained pixels must be dropped");
+        assert!(matches!(receive_work.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        assert!(source.worker.is_none() && source.cached.is_none() && source.scope.is_none());
+    }
+
     fn shot_dir(root:&Path,owner:u64,app:AppId)->PathBuf{
         root.join("userdata").join(model::account_id(owner).to_string()).join("760").join("remote")
             .join(app.to_string()).join("screenshots")
