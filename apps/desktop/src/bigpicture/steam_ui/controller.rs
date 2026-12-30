@@ -539,6 +539,84 @@ fn safe_device_label(pad: &DetectedController) -> String {
     }
 }
 
+
+/* Device labels are presentation only. Backend ids are never printed. */
+pub(in crate::bigpicture) fn roster_device_labels(snapshot: &DetectionSnapshot) -> Vec<String> {
+    let pads = &snapshot.controllers;
+    let names: Vec<_> = pads.iter().map(safe_device_label).collect();
+    let keys: Vec<_> = pads.iter().map(|pad| (pad.backend, pad.id.as_str(), pad.slot.map(|s| s as usize))).collect();
+    disambiguate_device_labels(&names, &keys)
+}
+
+fn disambiguate_device_labels(names: &[String], keys: &[(&str, &str, Option<usize>)]) -> Vec<String> {
+    let mut groups = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+    for (index, name) in names.iter().enumerate() {
+        groups.entry(name).or_default().push(index);
+    }
+    let mut labels = names.to_vec();
+    for indices in groups.values_mut().filter(|indices| indices.len() > 1) {
+        let slots: Option<std::collections::BTreeSet<_>> =
+            indices.iter().map(|&index| keys[index].2).collect();
+        let all_slots = slots.is_some_and(|slots| slots.len() == indices.len());
+        // Preserve visible player slots when known and distinct. Otherwise
+        // derive local ordinals from this same inventory, not list order.
+        indices.sort_by_key(|&index| keys[index]);
+        for (ordinal, &index) in indices.iter().enumerate() {
+            let number = if all_slots { keys[index].2.unwrap() + 1 } else { ordinal + 1 };
+            // Put the discriminator before the possibly very long name.
+            labels[index] = format!("#{number} {}", names[index]);
+        }
+    }
+    labels
+}
+
+pub(in crate::bigpicture) fn device_title_galley(
+    p: &egui::Painter, label: &str, font: egui::FontId, ink: egui::Color32, width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, ink, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_device_badges_use_slots_or_stable_private_key_order_without_showing_keys() {
+    let names = vec!["Twin".to_owned(), "Twin".to_owned(), "Other".to_owned()];
+    let ids = [
+        ("SDL3", "private-endpoint-b", Some(0)),
+        ("SDL3", "private-endpoint-a", Some(1)),
+        ("SDL3", "private-endpoint-c", None),
+    ];
+    assert_eq!(disambiguate_device_labels(&names, &ids), ["#1 Twin", "#2 Twin", "Other"]);
+    let unknown = [("SDL3", "private-endpoint-b", None), ("SDL3", "private-endpoint-a", None), ids[2]];
+    let labels = disambiguate_device_labels(&names, &unknown);
+    assert_eq!(labels, ["#2 Twin", "#1 Twin", "Other"]);
+    let reordered = disambiguate_device_labels(&names, &[unknown[1], unknown[0], unknown[2]]);
+    assert_eq!(reordered, ["#1 Twin", "#2 Twin", "Other"]);
+    assert!(labels.iter().all(|label| !label.contains("private") && !label.contains("SDL3")));
+    let duplicate_slot = [ids[0], ("SDL3", "private-endpoint-a", Some(0)), ids[2]];
+    assert_eq!(disambiguate_device_labels(&names, &duplicate_slot), labels);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_device_long_labels_wrap_at_150_percent_without_losing_discriminator() {
+    let ctx = egui::Context::default();
+    let label = "#2 LangerContr\u{00f4}leurSansEspace\u{2013}mandat\u{00e9}\u{2013}\u{041a}\u{043e}\u{043d}\u{0442}\u{0440}\u{043e}\u{043b}\u{043b}\u{0435}\u{0440}UltraLongEdition";
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let width = 150.0;
+        let galley = device_title_galley(ui.painter(), label, egui::FontId::proportional(16.0 * 1.5),
+            egui::Color32::WHITE, width);
+        assert!(galley.rows.len() > 2);
+        assert!(!galley.elided);
+        assert_eq!(galley.text(), label);
+        assert!(galley.size().x <= width + 1.0);
+        assert!(galley.size().y + 14.0 * 1.5 > 64.0 * 1.5);
+    });
+    out.textures_delta.clear();
+}
+
 pub(crate) fn settings_id(app_id: AppId) -> Id {
     Id::unique(("bp-game-controller-settings", app_id))
 }
@@ -2039,7 +2117,21 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
     let heading_galley=overview_paint::controller_label_galley(&p,quick_heading,w::font_medium(16.0*s),
         SpPalette::HIGH_EMPHASIS,quick_width,Align2::LEFT_TOP);
     let quick_heading_h=(42.0*s).max(heading_galley.size().y+18.0*s);
-    let bottom_layout_h = (100.0 + 44.0 * shown as f32) * s + step * quick_rows as f32
+    let device_status = section_w >= 220.0 * s;
+    let device_caps = section_w >= 280.0 * s;
+    let device_rows: Vec<_> = model.observed.into_iter().flat_map(|snapshot| {
+        snapshot.controllers.iter().zip(roster_device_labels(snapshot)).take(shown)
+    }).map(|(pad, title)| {
+        let family = device_glyph_family(pad).filter(|_| device_status);
+        let inset = if family.is_some() { 50.0 * s } else { 0.0 };
+        let name_w = (section_w * if device_status { 0.60 } else { 1.0 } - inset).max(1.0);
+        let name = device_title_galley(&p, &title, w::font(14.0 * s), SpPalette::HIGH_EMPHASIS, name_w);
+        let text_h = name.size().y + if device_caps { 16.0 * s } else { 0.0 };
+        let row_h = (44.0 * s).max(text_h + 9.0 * s);
+        (pad, family, name, name_w, inset, text_h, row_h)
+    }).collect();
+    let device_rows_h: f32 = device_rows.iter().map(|row| row.6).sum();
+    let bottom_layout_h = 100.0 * s + device_rows_h + step * quick_rows as f32
         + target_h + saved_summary_h + actual_quick_h + quick_heading_h-33.0*s;
     overview_paint::paint_overview_shell(
         &p, view, top, &layout, bottom_layout_h, s, t!("Current Button Layout"),
@@ -2158,48 +2250,40 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
     paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &heading, w::font_semibold(16.0 * s),
         SpPalette::HIGH_EMPHASIS, section_w);
     y += 28.0 * s;
-    if let Some(snapshot) = model.observed {
-        for pad in snapshot.controllers.iter().take(shown) {
-            let cy = y + 19.0 * s;
-            let family = device_glyph_family(pad);
-            let has_glyphs = family.is_some() && section_w >= 220.0 * s;
-            if let Some(family) = family.filter(|_| has_glyphs) {
-                for (idx, glyph) in [SteamGlyph::FaceConfirm, SteamGlyph::FaceBack].into_iter().enumerate() {
-                    let rect = Rect::from_center_size(
-                        pos2(left + (12.0 + 24.0 * idx as f32) * s, cy), vec2(20.0 * s, 20.0 * s),
-                    );
-                    glyphs::paint_glyph(&p, rect, glyph, family, GlyphStyle::FooterLight, s);
-                }
+    for (pad, family, name, name_w, inset, text_h, row_h) in device_rows {
+        let cy = y + row_h * 0.5 - 3.0 * s;
+        let name_top = cy - text_h * 0.5;
+        if let Some(family) = family {
+            for (idx, glyph) in [SteamGlyph::FaceConfirm, SteamGlyph::FaceBack].into_iter().enumerate() {
+                let rect = Rect::from_center_size(
+                    pos2(left + (12.0 + 24.0 * idx as f32) * s, cy), vec2(20.0 * s, 20.0 * s),
+                );
+                glyphs::paint_glyph(&p, rect, glyph, family, GlyphStyle::FooterLight, s);
             }
-            let inset = if has_glyphs { 50.0 * s } else { 0.0 };
-            let live = has_input(pad);
-            let cap_rows = [
-                ReadbackRow { label: t!("Gyro"), value: observed_capability(live, pad.has_gyro) },
-                ReadbackRow { label: t!("Game rumble"), value: observed_capability(live, pad.has_rumble) },
-            ];
-            let cap_pairs = deep_panel_labels(t!("Status")).display_rows(PanelRows::Ready(&cap_rows));
-            let name_w = (section_w * 0.60 - inset).max(1.0);
-            if section_w >= 280.0 * s {
-                paint::line(&p, pos2(left + inset, cy - 7.0 * s), Align2::LEFT_CENTER, &safe_device_label(pad),
-                    w::font(14.0 * s), SpPalette::HIGH_EMPHASIS, name_w);
-                let caps = format!("{}: {} · {}: {}", cap_pairs[0].0, cap_pairs[0].1, cap_pairs[1].0, cap_pairs[1].1);
-                paint::line(&p, pos2(left + inset, cy + 9.0 * s), Align2::LEFT_CENTER, &caps,
-                    w::font(11.5 * s), SpPalette::GREYNEUTRAL_11, name_w);
-            } else {
-                paint::line(&p, pos2(left + inset, cy), Align2::LEFT_CENTER, &safe_device_label(pad),
-                    w::font(14.0 * s), SpPalette::HIGH_EMPHASIS, name_w);
-            }
-            if section_w >= 220.0 * s {
-                let (label, ink) = if live {
-                    (t!("Connected"), SpPalette::PLAY_GREEN)
-                } else {
-                    (t!("Input unavailable"), SpPalette::GREYNEUTRAL_12)
-                };
-                paint::line(&p, pos2(right, cy), Align2::RIGHT_CENTER, label, w::font(13.0 * s),
-                    ink, section_w * 0.35);
-            }
-            y += 44.0 * s;
         }
+        let live = has_input(pad);
+        let cap_rows = [
+            ReadbackRow { label: t!("Gyro"), value: observed_capability(live, pad.has_gyro) },
+            ReadbackRow { label: t!("Game rumble"), value: observed_capability(live, pad.has_rumble) },
+        ];
+        let cap_pairs = deep_panel_labels(t!("Status")).display_rows(PanelRows::Ready(&cap_rows));
+        let caps_y = name_top + name.size().y + 7.0 * s;
+        p.galley(pos2(left + inset, name_top), name, SpPalette::HIGH_EMPHASIS);
+        if device_caps {
+            let caps = format!("{}: {} · {}: {}", cap_pairs[0].0, cap_pairs[0].1, cap_pairs[1].0, cap_pairs[1].1);
+            paint::line(&p, pos2(left + inset, caps_y), Align2::LEFT_CENTER, &caps,
+                w::font(11.5 * s), SpPalette::GREYNEUTRAL_11, name_w);
+        }
+        if device_status {
+            let (label, ink) = if live {
+                (t!("Connected"), SpPalette::PLAY_GREEN)
+            } else {
+                (t!("Input unavailable"), SpPalette::GREYNEUTRAL_12)
+            };
+            paint::line(&p, pos2(right, cy), Align2::RIGHT_CENTER, label, w::font(13.0 * s),
+                ink, section_w * 0.35);
+        }
+        y += row_h;
     }
 
     let summary_h = controller_calibration_paint::CalibrationReadbackLayout::for_section(
