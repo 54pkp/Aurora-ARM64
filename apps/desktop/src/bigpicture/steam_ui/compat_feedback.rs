@@ -862,13 +862,28 @@ fn consume_properties_back(bp: &mut BigPicture) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn property_fixture() -> (BigPicture, client::State, PropertiesVisit) {
-        let mut state = client::State::default();
+
+    /// Construct BigPicture in an isolated non-inlined frame and keep only the
+    /// heap pointer on test stacks so unoptimized ARM64 debug frames never
+    /// accumulate multiple ~hundred-KiB BigPicture locals or tuple return slots.
+    #[inline(never)]
+    fn boxed_bigpicture() -> Box<BigPicture> {
+        Box::new(BigPicture::default())
+    }
+
+    #[inline(never)]
+    fn boxed_client_state() -> Box<client::State> {
+        Box::new(client::State::default())
+    }
+
+    #[inline(never)]
+    fn property_fixture() -> (Box<BigPicture>, Box<client::State>, PropertiesVisit) {
+        let mut state = boxed_client_state();
         state.steam_id = 1;
         state.launch_epoch = 7;
         state.phase = client::state::Phase::LoggedIn;
         state.link = client::Link::Online;
-        let mut bp = BigPicture::default();
+        let mut bp = boxed_bigpicture();
         bp.stack.push(Page::GameManage(42));
         bp.page_focus_epoch = 11;
         bp.manage.property_tab = GamePropertiesTab::Feedback;
@@ -880,8 +895,8 @@ mod tests {
         (bp, state, PropertiesVisit { flow, eligible: true, selected: true, blocked: false, unverified: false })
     }
 
-
-    fn detail_fixture() -> (BigPicture, client::State, DetailVisit) {
+    #[inline(never)]
+    fn detail_fixture() -> (Box<BigPicture>, Box<client::State>, DetailVisit) {
         let (mut bp, state, visit) = property_fixture();
         bp.stack.pop();
         bp.stack.push(Page::Game(42));
@@ -1055,7 +1070,7 @@ mod tests {
             assert!(v.intent.is_none() && v.presented.is_none());
             assert!(v.recheck(&state).is_none());
             assert!(v.apply(&state, Intent::Confirm).is_none());
-            let offline = client::State::default();
+            let offline = boxed_client_state();
             v.stage = Stage::Result;
             v.event = Event::Failed(Error::Busy);
             assert!(v.recheck(&offline).is_none());
@@ -1239,7 +1254,7 @@ mod tests {
     }
     #[test]
     fn w52_store_feedback_detail_cannot_mint_a_command_from_faked_projection_or_stale_app() {
-        let mut state = client::State::default();
+        let mut state = boxed_client_state();
         state.steam_id = 1;
         state.launch_epoch = 7;
         state.phase = client::state::Phase::LoggedIn;
@@ -1269,7 +1284,7 @@ mod tests {
         ] {
             let (mut old, opening) = state.open_compatibility_feedback(42).unwrap();
             drop(opening);
-            let mut changed = client::State::default();
+            let mut changed = boxed_client_state();
             changed.steam_id = owner;
             changed.launch_epoch = epoch;
             changed.phase = client::state::Phase::LoggedIn;
